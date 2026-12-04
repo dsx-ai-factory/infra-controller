@@ -394,7 +394,9 @@ Field importance levels:
 
 ## Sensors and Thermal (Health Monitoring)
 
-**Code**: `monitor.rs` in health crate; `get_thermal_metrics()`, `get_power_metrics()` in libredfish
+Chassis sensor discovery runs in `crates/health/src/collectors/discovery.rs`.
+Member reads run in `crates/health/src/collectors/sensors.rs` and
+`crates/health/src/collectors/sensors/source.rs`.
 
 The sensor collector polls discovered sensor readings at `sensor_fetch_interval`
 (default 60 seconds). Use
@@ -403,7 +405,8 @@ readings the collector fetches.
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
-| `/redfish/v1/Chassis/{id}/Sensors` | GET | Environmental sensors |
+| `/redfish/v1/Chassis/{id}/Sensors` | GET | Discover chassis sensor links |
+| `/redfish/v1/Chassis/{id}/Sensors/{sensor_id}` | GET | Read a chassis sensor |
 | `/redfish/v1/Chassis/{id}/Thermal` | GET | Temperature/fan readings |
 | `/redfish/v1/Chassis/{id}/Power` | GET | Power consumption/PSU |
 | `/redfish/v1/Chassis/{id}/PowerSupplies` | GET | Power supply collection |
@@ -420,9 +423,12 @@ readings the collector fetches.
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `Reading` / `ReadingCelsius` | Required | Sensor value for Prometheus metrics |
+| `@odata.id` | Required for chassis sensor member reads | Member resource URI used as the metric key |
+| `@odata.type` | Required for chassis sensor member reads through nv-telemetry | Identifies the versioned Sensor schema, for example `#Sensor.v1_2_0.Sensor` |
+| `Reading` / `ReadingCelsius` | Required | Sensor value for Prometheus metrics. Chassis sensor members use `Reading`. |
 | `ReadingUnits` / `ReadingType` | Required | Sensor classification: Cel, RPM, W, A |
-| `Name` | Required | Sensor identification in Prometheus labels |
+| `Id` | Required | Chassis sensor identifier in the Prometheus `sensor_name` label and health report target |
+| `Name` | Required | Redfish display name |
 | `Status.Health` | Required | Health state: Ok, Warning, Critical |
 | `Thresholds.UpperCritical` | Optional | Alert thresholds (configurable via `include_sensor_thresholds`) |
 | `Thresholds.LowerCritical` | Optional | Alert thresholds |

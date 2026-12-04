@@ -119,6 +119,7 @@ pub struct SensorCollector<B: Bmc> {
     include_sensor_thresholds: bool,
     include_sensor_paths: Arc<Vec<Pattern>>,
     sensor_paths_unmatched: bool,
+
     // Discovery can temporarily omit a sensor. Keep its warning suppressed
     // until this runner gets a usable reading for the same resource.
     warned_incomplete: Mutex<HashSet<ODataId>>,
@@ -213,14 +214,8 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for SensorCollector<B> {
         // Building a future per sensor up front multiplies sweep memory.
         let sensors = self.select_sensors(&inventory, sensor_limit);
 
-        // A recovery probe must reach the protected resource directly.
-        let source = if !probe_only && !self.include_sensor_paths.is_empty() {
-            let bmc = self.endpoint.bmc();
-            bmc.service_root_snapshot()
-                .map(|root| SensorSource::new(bmc.clone(), root))
-        } else {
-            None
-        };
+        let source = (!self.include_sensor_paths.is_empty())
+            .then(|| SensorSource::new(self.endpoint.bmc(), probe_only));
 
         let mut in_flight = FuturesUnordered::new();
         let mut processed = 0;
@@ -338,7 +333,7 @@ impl<B: Bmc + 'static> SensorCollector<B> {
         &self,
         entity: &DiscoveredEntity<B>,
         sensor_link: &SensorLink<B>,
-        source: Option<&SensorSource>,
+        source: Option<&SensorSource<'_>>,
         fetch_failures: &AtomicUsize,
     ) -> usize {
         let selected_source = source
@@ -1692,10 +1687,10 @@ mod tests {
 
         for (description, patterns, probe, fault, expected_failures, requests_made, reported) in [
             (
-                "unfiltered",
+                "unfiltered accepts a sensor without a versioned type",
                 &[][..],
                 false,
-                None,
+                Some((unversioned.clone(), 1)),
                 0,
                 &[0, 1, 2][..],
                 &[0, 1, 2][..],
@@ -1838,6 +1833,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sensor_path_filter_reuses_etag_across_recovery_probe() {
+        const ETAG: &str = "\"sensor-v1\"";
+
+        let (router, fixture) = bmc_mock::test_support::liteon_powershelf_router_with_auth();
+        let conditional_headers = Arc::new(StdMutex::new(Vec::new()));
+        let observed = conditional_headers.clone();
+
+        let router = router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = observed.clone();
+
+                async move {
+                    if is_chassis_sensor(request.uri().path()) {
+                        let etag = request.headers().get(http::header::IF_NONE_MATCH);
+                        observed.lock().unwrap().push(etag.cloned());
+
+                        if etag.is_some_and(|value| value == ETAG) {
+                            return http::Response::builder()
+                                .status(http::StatusCode::NOT_MODIFIED)
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                    }
+
+                    next.run(request).await
+                }
+            },
+        ));
+
+        let SensorPathFixture {
+            mut server,
+            endpoint,
+            requests,
+            shared,
+            paths,
+        } = sensor_path_fixture(router).await;
+
+        fixture.injection.upsert(Rule {
+            id: RuleId::from("sensor ETag"),
+            selector: Selector::OdataId(paths[0].clone()),
+            action: Action::JsonMerge(serde_json::json!({"@odata.etag": ETAG})),
+            remaining: None,
+        });
+
+        let selected = std::slice::from_ref(&paths[0]);
+        let (mut collector, _) = sensor_path_test_collector(&endpoint, &shared, selected);
+
+        requests.lock().unwrap().clear();
+
+        let bmc = endpoint.bmc();
+        for sweep in [
+            CollectorSweep::Full,
+            CollectorSweep::Probe,
+            CollectorSweep::Full,
+        ] {
+            if sweep == CollectorSweep::Probe {
+                bmc.reject_credentials_for_test();
+                bmc.credentials_changed();
+            }
+
+            assert_eq!(bmc.collector_sweep(), sweep);
+            let result = collector.run_iteration().await.unwrap();
+            assert_eq!(result.entity_count, Some(1));
+            assert_eq!(result.fetch_failures, 0);
+        }
+
+        let etag = http::HeaderValue::from_static(ETAG);
+
+        assert_eq!(*requests.lock().unwrap(), [paths[0].as_str(); 3]);
+
+        assert_eq!(
+            *conditional_headers.lock().unwrap(),
+            [None, Some(etag.clone()), Some(etag)]
+        );
+
+        server.stop().await.expect("stop fixture BMC");
+    }
+
+    #[tokio::test]
     async fn selected_sensor_failures_keep_safe_diagnostics() {
         let (router, fixture) = bmc_mock::test_support::liteon_powershelf_router_with_auth();
 
@@ -1853,28 +1927,28 @@ mod tests {
             id: RuleId::from("invalid Sensor reading"),
             selector: Selector::OdataId(paths[0].clone()),
             action: Action::JsonMerge(serde_json::json!({"Reading": "invalid-reading"})),
-            remaining: Some(1),
+            remaining: Some(2),
         });
 
         let bmc = endpoint.bmc().clone();
 
-        let root = bmc
-            .service_root_snapshot()
-            .expect("discovered service root");
-
-        let source = SensorSource::new(bmc.clone(), root);
+        let source = SensorSource::new(&bmc, false);
+        let probe_source = SensorSource::new(&bmc, true);
 
         requests.lock().unwrap().clear();
 
-        let error = source.read(&paths[0]).await.expect_err("invalid Sensor");
+        for reader in [&source, &probe_source] {
+            let error = reader.read(&paths[0]).await.expect_err("invalid Sensor");
+            let diagnostic = format!("{error:?}");
 
-        assert!(matches!(
-            error,
-            HealthError::GenericError(ref detail)
-                if detail == "Redfish response did not match the Sensor schema"
-        ));
+            assert!(
+                diagnostic.contains("Redfish response did not match the Sensor schema at Reading")
+            );
 
-        assert_eq!(*requests.lock().unwrap(), paths[..1]);
+            assert!(!diagnostic.contains("invalid-reading"));
+        }
+
+        assert_eq!(*requests.lock().unwrap(), [paths[0].as_str(); 2]);
 
         bmc.reject_credentials_for_test();
         requests.lock().unwrap().clear();
@@ -1974,8 +2048,10 @@ mod tests {
             )
             .expect("sensor collector")
         };
+
         let mut collector = new_collector(test_endpoint(mac("00:11:22:33:44:55")));
         let chassis = first_chassis(&handle.service_root).await;
+
         let sensors: Vec<_> = chassis
             .sensor_links()
             .await

@@ -24,35 +24,53 @@ use nv_telemetry_redfish::{EventFrames, RedfishService, RedfishTransport, Transp
 use serde_json::Value;
 
 use crate::HealthError;
-use crate::bmc::{BmcClient, sensor_transport_fault};
+use crate::bmc::{BmcClient, sensor_transport_failure};
 
-pub(super) struct SensorSource {
-    service: RedfishService<SensorTransport>,
+pub(super) struct SensorSource<'a> {
+    bmc: &'a BmcClient,
+    service: Option<RedfishService<SensorTransport>>,
 }
 
 tokio::task_local! {
     static SENSOR_READ_ERROR: RefCell<Option<HealthError>>;
 }
 
-impl SensorSource {
-    pub(super) fn new(bmc: Arc<BmcClient>, root: Arc<Raw>) -> Self {
-        Self {
-            service: RedfishService::new(SensorTransport { bmc, root }),
-        }
+impl<'a> SensorSource<'a> {
+    pub(super) fn new(bmc: &'a Arc<BmcClient>, probe_only: bool) -> Self {
+        // A recovery probe must reach the protected sensor directly.
+        let service = if probe_only {
+            None
+        } else {
+            bmc.service_root_snapshot().map(|root| {
+                RedfishService::new(SensorTransport {
+                    bmc: bmc.clone(),
+                    root,
+                })
+            })
+        };
+
+        Self { bmc, service }
     }
 
     pub(super) async fn read(&self, uri: &str) -> Result<Arc<Sensor>, HealthError> {
-        let document = SENSOR_READ_ERROR
-            .scope(RefCell::new(None), async {
-                self.service.read_sensor_source(uri).await.map_err(|error| {
-                    SENSOR_READ_ERROR
-                        .with(|reason| reason.borrow_mut().take())
-                        .unwrap_or_else(|| {
-                            HealthError::GenericError(format!("Redfish sensor read: {error:?}"))
-                        })
+        let document = if let Some(service) = &self.service {
+            SENSOR_READ_ERROR
+                .scope(RefCell::new(None), async {
+                    service.read_sensor_source(uri).await.map_err(|error| {
+                        SENSOR_READ_ERROR
+                            .with(|reason| reason.borrow_mut().take())
+                            .unwrap_or_else(|| {
+                                HealthError::GenericError(format!("Redfish sensor read: {error:?}"))
+                            })
+                    })
                 })
-            })
-            .await?;
+                .await?
+        } else {
+            // Use the same cached document as a normal filtered read.
+            self.bmc
+                .get_sensor_document(&ODataId::from(uri.to_owned()))
+                .await?
+        };
 
         Ok(Arc::new(serde_json::from_value(document)?))
     }
@@ -86,16 +104,7 @@ impl RedfishTransport for SensorTransport {
         }
 
         self.bmc.get_sensor_document(&id).await.map_err(|error| {
-            let (fault, schema_error) = sensor_transport_fault(&error);
-
-            // Keep local refusals and sanitized schema errors through classification.
-            let detail = match error {
-                HealthError::BmcCircuitOpen(_) | HealthError::GenericError(_) => Some(error),
-                _ if schema_error => Some(HealthError::GenericError(
-                    "Redfish response did not match the Sensor schema".to_owned(),
-                )),
-                _ => None,
-            };
+            let (fault, detail) = sensor_transport_failure(error);
 
             SENSOR_READ_ERROR.with(|reason| *reason.borrow_mut() = detail);
             fault

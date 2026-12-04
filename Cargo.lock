@@ -8651,16 +8651,18 @@ dependencies = [
 
 [[package]]
 name = "nv-telemetry-model"
-version = "0.1.0"
-source = "git+https://github.com/dsx-ai-factory/nv-telemetry?tag=v0.3.0#fdc75bc4757148a30247286348bab77b3d5b1ccd"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583eb439e5aaacdea4baea5b2deaa09f9aa4e33b8d4599026faa8cb59b01ace8"
 dependencies = [
  "prost",
 ]
 
 [[package]]
 name = "nv-telemetry-redfish"
-version = "0.1.0"
-source = "git+https://github.com/dsx-ai-factory/nv-telemetry?tag=v0.3.0#fdc75bc4757148a30247286348bab77b3d5b1ccd"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb56ffad1f820b38a0698ece885f355c1f45cef6344e228305e956bd4c29411b"
 dependencies = [
  "futures-timer",
  "futures-util",
@@ -8675,8 +8677,9 @@ dependencies = [
 
 [[package]]
 name = "nv-telemetry-source"
-version = "0.1.0"
-source = "git+https://github.com/dsx-ai-factory/nv-telemetry?tag=v0.3.0#fdc75bc4757148a30247286348bab77b3d5b1ccd"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "904a06695ea7198bc03f015cdda08e59c7e54b540808251eef09635a34abfefb"
 dependencies = [
  "nv-telemetry-model",
 ]

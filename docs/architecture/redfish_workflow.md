@@ -317,8 +317,8 @@ During a normal filtered sweep, nv-telemetry reads selected references to
 `/redfish/v1/Chassis/{id}/Sensors/{sensor_id}`. It uses the latest successful
 `/redfish/v1` response already read by hw-health, so selection adds no service-root
 GET. These sensor reads fail if the response lacks a versioned Sensor `@odata.type`.
-Discovery, recovery probes, other URI forms, expanded sensor links, and sweeps
-without a saved root use the existing Redfish reader.
+Discovery, recovery probes, other URI forms, and sweeps without a saved root use
+the existing Redfish reader.
 
 Sensor types include: Temperature (Cel), Rotational/Fan (RPM), Power (W), and Current (A).
 
