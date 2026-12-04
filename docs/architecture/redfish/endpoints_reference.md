@@ -423,10 +423,10 @@ readings the collector fetches.
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `@odata.id` | Required for chassis sensor member reads | Chassis sensor resource URI used as the metric key. |
-| `@odata.type` | Required for chassis sensor reads through `nv-telemetry-redfish` | Versioned Sensor schema, for example `#Sensor.v1_2_0.Sensor`. |
+| `@odata.id` | Required | For chassis sensor member reads, NICo uses the resource URI as the metric key. |
+| `@odata.type` | Required | For chassis sensor reads through `nv-telemetry-redfish`, identifies the versioned Sensor schema, for example `#Sensor.v1_2_0.Sensor`. |
 | `Reading` | Required | Chassis Sensor value for Prometheus metrics. |
-| `ReadingCelsius` | Required in legacy Thermal payloads | Temperature value for Prometheus metrics. |
+| `ReadingCelsius` | Required | Temperature value for Prometheus metrics in legacy Thermal payloads. |
 | `ReadingType` | Required | Chassis Sensor reading category, for example `Power`. |
 | `ReadingUnits` | Required | Nonempty unit for a chassis Sensor reading, for example `W`. |
 | `Id` | Required | Chassis sensor identifier in the Prometheus `sensor_name` label and health report target. |
