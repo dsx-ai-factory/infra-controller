@@ -20,10 +20,11 @@ request fields, validation constraints, permissions, and responses.
 
 Rack groups describe membership; they do not create the individual machine,
 switch, power-shelf, or rack records. Each group member has a component type,
-manufacturer, opaque external device identifier, and required `cartridgeIndex`
-(an integer from 0 through 4294967295). Legacy records can return a null index;
+manufacturer, opaque external device identifier, and required rack-unit (U) `position`
+(an integer from 0 through 4294967295). Legacy records can return a null position;
 new create or replacement requests and PATCH requests supplying `racks` must
-provide it for every member. A PATCH omitting `racks` preserves membership.
+provide it for every member. A PATCH omitting `racks` preserves membership. The removed `cartridgeIndex`
+field is not converted to `position`; supply the member’s rack U from inventory.
 Preserve the declared rack and member ordering and use consistent identities
 across DCIM records. A group cannot contain duplicate rack IDs or duplicate
 device identity tuples.

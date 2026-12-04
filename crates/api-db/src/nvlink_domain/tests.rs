@@ -12,13 +12,13 @@ async fn inventory(pool: &sqlx::PgPool) -> NvLinkDomain {
     sqlx::raw_sql(
         r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
         VALUES ('group', 'topology', '[{"rack_id":"rack","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","cartridge_index":0},
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-2","cartridge_index":1},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-2","cartridge_index":1}]},
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","position":0},
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-2","position":1},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-2","position":1}]},
         {"rack_id":"rack-2","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-3","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-3","cartridge_index":0}]}]');"#,
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-3","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-3","position":0}]}]');"#,
     )
     .execute(pool)
     .await
