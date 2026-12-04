@@ -1529,6 +1529,125 @@ async fn test_handle_redfish_error_powers_on_machine(
 }
 
 #[sqlx_test]
+async fn test_report_and_error_write_failures_are_independent(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut good = env.new_machine("02:00:00:00:17:01", "Vendor1");
+    let mut failed = env.new_machine("02:00:00:00:17:02", "Vendor2");
+    good.discover_dhcp(env.api()).await?;
+    failed.discover_dhcp(env.api()).await?;
+    let good_ip = good.ip.parse()?;
+    let failed_ip = failed.ip.parse()?;
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 2,
+        create_machines: Arc::new(false.into()),
+        ..Default::default()
+    });
+
+    let mut txn = env.pool.txn_begin().await?;
+    db::expected_machine::create(
+        &mut txn,
+        ExpectedMachine {
+            id: None,
+            bmc_mac_address: failed.mac,
+            data: ExpectedMachineData {
+                serial_number: "failed-exploration".to_owned(),
+                ..Default::default()
+            },
+        },
+    )
+    .await?;
+    // Reject just the failed probe's write in this test database.
+    sqlx::query(
+        "ALTER TABLE explored_endpoints ADD CONSTRAINT reject_exploration_error
+                 CHECK ((exploration_report->>'LastExplorationError') IS NULL)",
+    )
+    .execute(txn.as_pgconn())
+    .await?;
+    txn.commit().await?;
+    let error = EndpointExplorationError::RedfishError {
+        details: "simulated redfish failure".to_owned(),
+        response_body: None,
+        response_code: Some(500),
+    };
+    explorer.insert_endpoint_result(
+        good_ip,
+        Ok(EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                model: Some("healthy host".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    );
+    explorer.insert_endpoint_result(failed_ip, Err(error.clone()));
+    explorer
+        .endpoint_explorer()
+        .power_states
+        .lock()
+        .unwrap()
+        .insert(failed_ip, BmcPowerState::Off);
+
+    let write_error = explorer.run_single_iteration().await.unwrap_err();
+    assert!(
+        write_error.to_string().contains("reject_exploration_error"),
+        "{write_error}"
+    );
+    let report = db::explored_endpoints::find_report_by_ip(&env.pool, good_ip)
+        .await?
+        .unwrap();
+    assert_eq!(report.model.as_deref(), Some("healthy host"));
+    assert!(report.last_exploration_latency.is_some());
+    assert!(
+        db::explored_endpoints::find_report_by_ip(&env.pool, failed_ip)
+            .await?
+            .is_none()
+    );
+    assert!(
+        explorer
+            .endpoint_explorer()
+            .redfish_power_control_calls
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::request_exploration_for_addresses(&[good_ip], txn.as_mut()).await?;
+    // On retry, fail the successful report's update instead. Its failure must
+    // still allow the failed endpoint to record its error and recover.
+    sqlx::query(
+        "ALTER TABLE explored_endpoints DROP CONSTRAINT reject_exploration_error,
+             ADD CONSTRAINT reject_good_report
+             CHECK (exploration_report->>'LastExplorationError' IS NOT NULL) NOT VALID",
+    )
+    .execute(txn.as_pgconn())
+    .await?;
+    txn.commit().await?;
+    let write_error = explorer.run_single_iteration().await.unwrap_err();
+    assert!(
+        write_error.to_string().contains("reject_good_report"),
+        "{write_error}"
+    );
+    let report = db::explored_endpoints::find_report_by_ip(&env.pool, failed_ip)
+        .await?
+        .unwrap();
+    assert_eq!(report.last_exploration_error, Some(error));
+    assert!(report.last_exploration_latency.is_some());
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .redfish_power_control_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[(std::net::SocketAddr::new(failed_ip, 443), ResetType::On)]
+    );
+    Ok(())
+}
+
+#[sqlx_test]
 async fn test_rejected_exploration_error_skips_only_its_remediation(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
