@@ -663,6 +663,29 @@ run_tls_policy_tests() (
 )
 run_tls_policy_tests || exit $?
 
+echo "cloud-init document URLs accept seed URLs with or without a trailing slash"
+run_cloud_init_url_tests() (
+	local cloud_init_function
+	cloud_init_function=$(declare -f add_cloud_init)
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-url-root}"
+	curl_download() {
+		printf '%s\n' "$1" >>"$temp_dir/cloud-url-requests"
+	}
+	local seed_url expected_requests
+	expected_requests=$(printf '%s\n' \
+		https://cloud.example/seed/user-data \
+		https://cloud.example/seed/meta-data \
+		https://cloud.example/seed/network-config)
+	for seed_url in https://cloud.example/seed https://cloud.example/seed/; do
+		cloud_init_url=$seed_url
+		: >"$temp_dir/cloud-url-requests"
+		add_cloud_init >/dev/null || exit 1
+		assert_eq "$seed_url document requests" "$expected_requests" \
+			"$(cat "$temp_dir/cloud-url-requests")"
+	done
+)
+run_cloud_init_url_tests || exit $?
+
 # Exercise main's cloud-init failure branch with all disk operations replaced.
 # Keep the real cloud-init downloader and its curl/tee status handling.
 echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
