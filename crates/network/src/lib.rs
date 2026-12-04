@@ -49,6 +49,36 @@ pub const MELLANOX_SF_VF_MAC_ADDRESS_IN: &str = "ch:64";
 /// as this.
 pub const MELLANOX_SF_VF_MAC_ADDRESS_OUT: &str = "00:00:00:00:00:64";
 
+/// Distinguishes MAC parsing failures from unsupported spellings so callers preserve their diagnostics.
+#[derive(Debug, thiserror::Error)]
+pub enum StrictMacParseError {
+    /// Retains the MAC parser's failure detail for caller-specific error mapping.
+    #[error("{0}")]
+    Parse(#[from] MacParseError),
+    /// Rejects parser-accepted input outside the exact supported six-octet spellings.
+    #[error("expected six hexadecimal octets")]
+    InvalidSpelling,
+}
+
+/// Parses a complete six-octet MAC so caller spellings cannot select an unintended interface.
+/// Accepts case-insensitive colon-separated, hyphen-separated, or compact hexadecimal forms.
+///
+/// # Arguments
+/// * `input` - MAC spelling to validate without trimming whitespace or accepting mixed separators.
+pub fn parse_strict_mac(input: &str) -> Result<MacAddress, StrictMacParseError> {
+    // Retain dependency parse failures before checking the complete supported spelling.
+    let mac = input.parse::<MacAddress>()?;
+    let canonical_mac = mac.to_string();
+    // Match the supported spellings because MacAddress parsing can ignore extra components.
+    if !input.eq_ignore_ascii_case(&canonical_mac)
+        && !input.eq_ignore_ascii_case(&canonical_mac.replace(':', "-"))
+        && !input.eq_ignore_ascii_case(&canonical_mac.replace(':', ""))
+    {
+        return Err(StrictMacParseError::InvalidSpelling);
+    }
+    Ok(mac)
+}
+
 /// sanitized_mac takes a potentially nasty input MAC address
 /// string (e.g. `"a088c2    460c68"`, cleans up anything that
 /// isn't base-16, adds colons, and returns you a nice MAC address
