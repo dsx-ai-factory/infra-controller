@@ -911,7 +911,7 @@ assert_eq "override source" "override" "$boot_part_source"
 assert_log_contains "Resolved /boot from bootfs_uuid=boot-override to /dev/targetp2"
 bootfs_uuid=
 
-echo "modify_grub_template: preserves ordinary and exported kernel assignments"
+echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
 (
 	grub_root="$temp_dir/grub-root"
 	mkdir -p "$grub_root/etc/default"
@@ -919,16 +919,31 @@ echo "modify_grub_template: preserves ordinary and exported kernel assignments"
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
-	for assignment_prefix in '' 'export '; do
+	grub_marker="$grub_root/substitution-executed"
+	while IFS='|' read -r assignment expected_args; do
 		grub_file="$grub_root/etc/default/grub"
-		printf '%s\n' "${assignment_prefix}GRUB_CMDLINE_LINUX=\"loglevel=3\"" >"$grub_file"
+		printf '%s\n' "$assignment" >"$grub_file"
 		bash -n "$grub_file" || fail "GRUB input is not valid shell"
 		modify_grub_template
-		bash -n "$grub_file" || fail "rewritten ${assignment_prefix}assignment is not valid shell"
-		assert_eq "${assignment_prefix}kernel assignment" \
-			'GRUB_CMDLINE_LINUX="loglevel=3 console=tty0 console=ttyS0,115200"' \
+		bash -n "$grub_file" || fail "rewritten [$assignment] is not valid shell"
+		assert_eq "rewrite of [$assignment]" \
+			"GRUB_CMDLINE_LINUX=\"$expected_args console=tty0 console=ttyS0,115200\"" \
 			"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
-	done
+	done <<-'CASES'
+	GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
+	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
+	GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet"|some_option=\" #suffix\" quiet
+	export GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet" # discard this comment|some_option=\" #suffix\" quiet
+	GRUB_CMDLINE_LINUX="some_option=value\\" # discard this comment|some_option=value\\
+	GRUB_CMDLINE_LINUX="$(printf " #tag") quiet"|$(printf " #tag") quiet
+	export GRUB_CMDLINE_LINUX="$(printf "%s" "$(printf " #tag")") quiet" # discard "this" comment|$(printf "%s" "$(printf " #tag")") quiet
+	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
+	CASES
+	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
@@ -1016,6 +1031,57 @@ if get_distro_image >/dev/null 2>&1; then
 	fail "get_distro_image succeeded when the checksum was missing"
 fi
 assert_log_contains "not found in"
+
+for distro_name in ubuntu debian; do
+	case "$distro_name" in
+		ubuntu)
+			distro_version=22.04
+			image_name="ubuntu-22.04-server-cloudimg-$distro_arch.img"
+			digest_tool=sha256sum
+			;;
+		debian)
+			distro_version=12
+			image_name="debian-12-generic-$distro_arch-daily.qcow2"
+			digest_tool=sha512sum
+			;;
+	esac
+	printf 'target image\n' >"$image_name"
+	printf 'old image\n' >"$image_name.old"
+	good_digest=$("$digest_tool" "$image_name")
+	good_digest=${good_digest%% *}
+	bad_digest=$("$digest_tool" "$image_name.old")
+	bad_digest=${bad_digest%% *}
+	for manifest_case in neighbour text binary missing; do
+		echo "get_distro_image: $distro_name checksum $manifest_case"
+		marker='*'
+		if [ "$manifest_case" == text ]; then
+			marker=' '
+		fi
+		curl() {
+			: >shafile
+			if [ "$manifest_case" == neighbour ] || [ "$manifest_case" == missing ]; then
+				printf '%s *%s.old\n' "$bad_digest" "$image_name" >>shafile
+			fi
+			if [ "$manifest_case" != missing ]; then
+				printf '%s %s%s\n' "$good_digest" "$marker" "$image_name" >>shafile
+			fi
+		}
+		if [ "$manifest_case" == missing ]; then
+			if get_distro_image >/dev/null 2>&1; then
+				fail "$distro_name accepted a neighbouring filename without an exact entry"
+			fi
+			assert_eq "$distro_name missing checksum" "" "$image_sha"
+			assert_log_contains "Checksum for $image_name not found in"
+		else
+			get_distro_image >/dev/null 2>&1 || fail "$distro_name checksum lookup failed"
+			assert_eq "$distro_name $manifest_case checksum line" \
+				"$good_digest $marker$image_name" "$image_sha"
+			# Match main's argument splitting of the manifest line.
+			# shellcheck disable=SC2086
+			verify_sha $image_sha >/dev/null 2>&1 || fail "$distro_name image verification failed"
+		fi
+	done
+done
 
 popd >/dev/null || fail "cannot leave $distro_workdir"
 unset -f curl

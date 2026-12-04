@@ -21,6 +21,7 @@ use std::sync::Arc;
 use mac_address::MacAddress;
 use serde_json::json;
 
+use crate::state::update::UpdateModeConfig;
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct Bluefield3<'a> {
@@ -238,6 +239,9 @@ impl Bluefield3<'_> {
             .into_iter()
             .map(|b| b.build())
             .collect(),
+            mode: UpdateModeConfig::BlueField {
+                bfb_install_target: "DPU_OS",
+            },
             ..Default::default()
         }
     }

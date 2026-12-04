@@ -26,6 +26,7 @@ mod check;
 mod checklists;
 mod collaterals;
 mod derived;
+mod fill;
 #[cfg(test)]
 mod fixture;
 mod gate;
@@ -91,7 +92,7 @@ enum Command {
     Validate(ValidateArgs),
     /// The decision register: list it, or write the `decisions` section of a site definition
     Decisions(DecisionsArgs),
-    /// Write a complete site definition to fill in: every key with its meaning, REQUIRED where a value is due
+    /// Write a complete site definition to fill in (--template), or fill one in at the prompt (--fill)
     #[command(name = "site-def")]
     SiteDef(SiteDefArgs),
     /// The check catalogue: every registered check by id, implemented or not
@@ -164,12 +165,21 @@ struct DecisionsArgs {
 
 #[derive(Args, Clone)]
 struct SiteDefArgs {
-    /// Write the template (the only mode today; present for symmetry with `decisions`)
-    #[arg(long)]
+    /// Write the template to stdout: every key with its meaning, REQUIRED where a value is due
+    #[arg(long, conflicts_with = "fill")]
     template: bool,
     /// Carry this site definition's values into the fresh template
-    #[arg(long = "site-def", value_name = "PATH")]
+    #[arg(long = "site-def", value_name = "PATH", requires = "template")]
     site_def: Option<PathBuf>,
+    /// Experimental: answer every REQUIRED of this file at the prompt, saved in place as you
+    /// go. Writes the template first when the file does not exist; refreshes a file from an
+    /// older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
+    /// the separate `validate` step.
+    #[arg(long, value_name = "PATH")]
+    fill: Option<PathBuf>,
+    /// Columns the prompts wrap at; default: `COLUMNS` from the environment, else 100
+    #[arg(long, value_name = "COLS", requires = "fill")]
+    width: Option<usize>,
 }
 
 #[derive(Args, Clone)]
@@ -495,10 +505,17 @@ fn validate(args: &ValidateArgs) -> ExitCode {
         .started_at(started)
         .with_exit(exit);
     match args.output {
-        Output::Text => print!(
-            "{}",
-            report::text(&result, &layout(args.width, args.verbose))
-        ),
+        Output::Text => {
+            let layout = layout(args.width, args.verbose);
+            print!("{}", report::text(&result, &layout));
+            // What the file leaves to defaults and rules, after the rows: not failures.
+            if let Some(summary) = std::fs::read_to_string(&args.site_def)
+                .ok()
+                .and_then(|text| fill::assumed_summary(&text, reg, layout.width))
+            {
+                print!("\n{summary}");
+            }
+        }
         Output::Table => print!("{}", report::table(&result)),
         Output::Json => match report::json(&result) {
             Ok(s) => println!("{s}"),
@@ -534,11 +551,30 @@ fn decisions(args: &DecisionsArgs) -> ExitCode {
 /// `nico-pre site-def --template`: the whole file to fill in, on stdout; with `--site-def`,
 /// an existing definition's values carried into it.
 fn site_def_template(args: &SiteDefArgs) -> ExitCode {
+    let reg = Register::builtin();
+    if let Some(path) = &args.fill {
+        use std::io::IsTerminal as _;
+        if !std::io::stdin().is_terminal() {
+            eprintln!("nico-pre: site-def --fill asks at the prompt and needs a terminal on stdin");
+            return ExitCode::ToolFailure;
+        }
+        let width = layout(args.width, false).width;
+        let mut input = std::io::stdin().lock();
+        let mut out = std::io::stdout().lock();
+        return match fill::run(path, reg, width, &mut input, &mut out) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("nico-pre: {e:#}");
+                ExitCode::ToolFailure
+            }
+        };
+    }
     if !args.template {
-        eprintln!("nico-pre: site-def writes a template; pass --template");
+        eprintln!(
+            "nico-pre: site-def writes a template (--template) or fills one in (--fill <PATH>)"
+        );
         return ExitCode::ToolFailure;
     }
-    let reg = Register::builtin();
     let (existing, decisions) = match &args.site_def {
         None => (None, indexmap::IndexMap::new()),
         Some(path) => {
