@@ -98,7 +98,9 @@ Enable log collection only through the target site's deployment values.
 
 #### Sensor Selection
 
-Set the sensor path list as a string in the site's Helm values.
+Set the sensor path list as a string in the site's Helm values. The same list
+applies to every BMC that the hardware health service monitors. Before rollout,
+verify the patterns against the sensor paths for each BMC type at the site.
 
 ```yaml
 nico-hardware-health:
@@ -108,7 +110,14 @@ nico-hardware-health:
 
 Apply the values to roll out new hardware health pods. The `NICO_HEALTH__`
 value takes precedence over the equivalent `CARBIDE_HEALTH__` value and the
-TOML setting. Set the list to `'[]'` to restore full sensor polling. See
+TOML setting. When a nonempty list matches no sensors on a BMC, hw-health skips
+sensor reads on that BMC and logs the following warning when it enters that state.
+
+```text
+Sensor path patterns matched no sensors. Skipping sensor reads
+```
+
+Set the list to `'[]'` to restore full sensor polling. See
 [pattern matching and health-report behavior](../architecture/redfish_workflow.md#sensor-collection).
 
 ### Hardware Health Service Configuration
@@ -192,7 +201,7 @@ Collector defaults from the example config:
 | Sensor collector | `sensor_fetch_interval` | `"1m"` | Sensor polling cadence. |
 | Sensor collector | `rediscover_interval` | `"5m"` | Sensor inventory rediscovery cadence. |
 | Sensor collector | `state_refresh_interval` | `"30m"` | Broader BMC state refresh cadence. |
-| Sensor collector | `include_sensor_thresholds` | `true` | Include BMC threshold data when available. |
+| Sensor collector | `include_sensor_thresholds` | `true` | Export critical-threshold metric attributes and reading-range series. |
 | Sensor collector | `include_sensor_paths` | `[]` | Select sensor paths to poll. See [Sensor Selection](#sensor-selection). |
 | Entity discovery | `refresh_interval` | `"5m"` | Redfish entity inventory rediscovery cadence. |
 | Entity discovery | `discovery_concurrency` | `1` | Concurrent endpoint identity resolutions. |

@@ -423,16 +423,22 @@ readings the collector fetches.
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `@odata.id` | Required for chassis sensor member reads | Member resource URI used as the metric key |
-| `@odata.type` | Required for chassis sensor member reads through nv-telemetry | Identifies the versioned Sensor schema, for example `#Sensor.v1_2_0.Sensor` |
-| `Reading` / `ReadingCelsius` | Required | Sensor value for Prometheus metrics. Chassis sensor members use `Reading`. |
-| `ReadingUnits` / `ReadingType` | Required | Sensor classification: Cel, RPM, W, A |
-| `Id` | Required | Chassis sensor identifier in the Prometheus `sensor_name` label and health report target |
-| `Name` | Required | Redfish display name |
-| `Status.Health` | Required | Health state: Ok, Warning, Critical |
-| `Thresholds.UpperCritical` | Optional | Alert thresholds (configurable via `include_sensor_thresholds`) |
-| `Thresholds.LowerCritical` | Optional | Alert thresholds |
-| `ReadingRangeMax` / `ReadingRangeMin` | Optional | Valid reading range |
+| `@odata.id` | Required for chassis sensor member reads | Chassis sensor resource URI used as the metric key. |
+| `@odata.type` | Required for chassis sensor reads through `nv-telemetry-redfish` | Versioned Sensor schema, for example `#Sensor.v1_2_0.Sensor`. |
+| `Reading` | Required | Chassis Sensor value for Prometheus metrics. |
+| `ReadingCelsius` | Required in legacy Thermal payloads | Temperature value for Prometheus metrics. |
+| `ReadingType` | Required | Chassis Sensor reading category, for example `Power`. |
+| `ReadingUnits` | Required | Nonempty unit for a chassis Sensor reading, for example `W`. |
+| `Id` | Required | Chassis sensor identifier in the Prometheus `sensor_name` label and health report target. |
+| `Name` | Required | Redfish display name. |
+| `Status.Health` | Required | Reported health state, for example `OK`, `Warning`, or `Critical`. |
+| `Thresholds.UpperCritical` | Optional | Upper critical alert threshold. |
+| `Thresholds.LowerCritical` | Optional | Lower critical alert threshold. |
+| `ReadingRangeMax` / `ReadingRangeMin` | Optional | Valid reading range. |
+
+The collector uses thresholds reported by the BMC to evaluate sensor health.
+`include_sensor_thresholds` controls whether metrics include critical-threshold
+attributes and reading-range series.
 
 ---
 
