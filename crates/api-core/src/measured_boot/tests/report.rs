@@ -21,22 +21,27 @@
 //! [x] test_report_crudl: Make sure basic CRUDL works as expected.
 //! [x] test_report_journal: Make sure journal is updated on reports.
 //! [x] test_report_to_active_bundle: Make sure active bundle promotion works.
-//! [x] test_report_to_revoked_bundle: Ensure revoked bundle promotion works.
+//! [x] test_revoked_bundle_blocks_later_approval: Preserve revocation across later reports and promotions.
 
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
     use std::fmt::Write;
 
-    use carbide_uuid::measured_boot::MeasurementReportId;
+    use carbide_uuid::measured_boot::{MeasurementReportId, TrustedMachineId};
     use db::TransactionVending as _;
     use db::db_read::PgPoolReader;
     use db::measured_boot::interface::common::pcr_register_values_to_map;
     use db::measured_boot::interface::report::{
         get_all_measurement_report_records, get_all_measurement_report_value_records,
     };
+    use db::measured_boot::interface::site::{
+        get_approval_for_machine_id, insert_into_approved_machines,
+    };
     use measured_boot::pcr::{PcrRegisterValue, parse_pcr_index_input};
-    use measured_boot::records::{MeasurementBundleState, MeasurementMachineState};
+    use measured_boot::records::{
+        MeasurementApprovedType, MeasurementBundleState, MeasurementMachineState,
+    };
     use rand::prelude::*;
     use rpc::forge::forge_server::Forge;
 
@@ -485,10 +490,8 @@ mod tests {
         Ok(())
     }
 
-    // test_report_to_revoked_bundle "promotes" a report to a
-    // revoked bundle and makes sure all is well.
     #[crate::sqlx_test]
-    async fn test_report_to_revoked_bundle(
+    async fn test_revoked_bundle_blocks_later_approval(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
@@ -520,59 +523,388 @@ mod tests {
                 pcr_register: 4,
                 sha_any: "ee".to_string(),
             },
-            PcrRegisterValue {
-                pcr_register: 5,
-                sha_any: "ff".to_string(),
-            },
-            PcrRegisterValue {
-                pcr_register: 6,
-                sha_any: "gg".to_string(),
-            },
         ];
 
-        // And then make a report. At this point, we should have a:
-        // - machine_id
-        // - report_id
-        // - profile_id
-        //
-        // ...which means we have what we need to promote a new bundle,
-        // which will result in a second journal entry.
+        let trusted_machine = TrustedMachineId::MachineId(machine.machine_id);
+        insert_into_approved_machines(
+            &mut txn,
+            trusted_machine,
+            MeasurementApprovedType::Oneshot,
+            Some("0-2".to_string()),
+            None,
+        )
+        .await?;
         let report = db::measured_boot::report::new(&mut txn, machine.machine_id, &values).await?;
-        let journals =
-            db::measured_boot::journal::get_all_for_machine_id(&mut txn, report.machine_id).await?;
-        assert_eq!(journals.len(), 1);
-        let is_latest_journal =
+        let latest_journal =
             db::measured_boot::journal::get_latest_for_machine_id(&mut txn, report.machine_id)
-                .await?;
-        assert!(is_latest_journal.is_some());
-        let latest_journal = is_latest_journal.unwrap();
-        assert_eq!(latest_journal.state, MeasurementMachineState::PendingBundle);
-        assert_eq!(latest_journal.bundle_id, None);
-
-        // Make a bundle with some of the values from the report,
-        // and make sure everything gets updated accordingly.
-        let pcr_set = parse_pcr_index_input("0-3")?;
-        let bundle_partial =
-            db::measured_boot::report::create_revoked_bundle(&mut txn, &report, &Some(pcr_set))
-                .await?;
-        let bundles = db::measured_boot::bundle::get_all(txn.as_mut()).await?;
-        assert_eq!(bundles.len(), 1);
-        let journals =
-            db::measured_boot::journal::get_all_for_machine_id(&mut txn, report.machine_id).await?;
-        assert_eq!(journals.len(), 2);
+                .await?
+                .unwrap();
+        assert_eq!(latest_journal.state, MeasurementMachineState::Measured);
         let first_bundle =
-            db::measured_boot::bundle::from_id(&mut txn, bundle_partial.bundle_id).await?;
-        assert_eq!(first_bundle.pcr_values().len(), 4);
-        let is_latest_journal =
-            db::measured_boot::journal::get_latest_for_machine_id(&mut txn, report.machine_id)
-                .await?;
-        assert!(is_latest_journal.is_some());
-        let latest_journal = is_latest_journal.unwrap();
+            db::measured_boot::bundle::from_id(&mut txn, latest_journal.bundle_id.unwrap()).await?;
+        assert_eq!(first_bundle.pcr_values().len(), 3);
+        assert_eq!(first_bundle.state, MeasurementBundleState::Active);
+
+        txn.commit().await?;
+
+        // A report can finish while an operator is revoking the enrolled bundle.
+        // The revocation then reconciles the committed report.
+        let mut reporting = pool.txn_begin().await?;
+        let mut new_values = values.clone();
+        new_values[4].sha_any = "ff".into();
+        let in_flight =
+            db::measured_boot::report::new(&mut reporting, machine.machine_id, &new_values).await?;
+        assert_ne!(in_flight.report_id, report.report_id);
+        let reporting_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(reporting.as_mut())
+            .await?;
+        let mut revoking = pool.txn_begin().await?;
+        let revoke = async {
+            db::measured_boot::bundle::set_state_for_id(
+                &mut revoking,
+                first_bundle.bundle_id,
+                MeasurementBundleState::Revoked,
+            )
+            .await?;
+            revoking.commit().await
+        };
+        let finish_report = async {
+            crate::tests::wait_for_blocked_query(&pool, reporting_pid, "FOR NO KEY UPDATE").await;
+            reporting.commit().await
+        };
+        tokio::try_join!(revoke, finish_report)?;
+        let mut txn = pool.txn_begin().await?;
+        let after_revocation =
+            db::measured_boot::journal::get_latest_for_machine_id(&mut txn, machine.machine_id)
+                .await?
+                .unwrap();
+        assert_eq!(after_revocation.report_id, in_flight.report_id);
+        assert_eq!(after_revocation.profile_id, Some(first_bundle.profile_id));
+        assert_eq!(after_revocation.bundle_id, Some(first_bundle.bundle_id));
+        assert_eq!(
+            after_revocation.state,
+            MeasurementMachineState::MeasuringFailed
+        );
+
+        let approval = insert_into_approved_machines(
+            &mut txn,
+            trusted_machine,
+            MeasurementApprovedType::Oneshot,
+            None,
+            None,
+        )
+        .await?;
+
+        // Provisioning approval cannot override the operator's revocation.
+        let later_report =
+            db::measured_boot::report::new(&mut txn, machine.machine_id, &values).await?;
+        let latest_journal =
+            db::measured_boot::journal::get_latest_for_machine_id(&mut txn, machine.machine_id)
+                .await?
+                .unwrap();
+        assert_eq!(latest_journal.report_id, later_report.report_id);
         assert_eq!(latest_journal.bundle_id, Some(first_bundle.bundle_id));
         assert_eq!(
             latest_journal.state,
             MeasurementMachineState::MeasuringFailed
         );
+        assert_eq!(
+            db::measured_boot::bundle::get_all(txn.as_mut())
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(
+            get_approval_for_machine_id(&mut *txn, trusted_machine)
+                .await?
+                .unwrap()
+                .approval_id,
+            approval.approval_id
+        );
+
+        let before_promotion = latest_journal.journal_id;
+
+        // A more specific Active bundle must also preserve the revoked decision
+        // when its creation updates journals for matching reports.
+        let more_specific =
+            db::measured_boot::report::create_active_bundle(&mut txn, &later_report, &None).await?;
+        assert_eq!(more_specific.state, MeasurementBundleState::Active);
+        assert_eq!(more_specific.values.len(), 5);
+        let duplicate = db::measured_boot::bundle::exact_from_values(
+            &mut txn,
+            first_bundle.profile_id,
+            &values,
+        )
+        .await?
+        .expect("the five-value active bundle is an exact duplicate");
+        assert_eq!(duplicate.bundle_id, more_specific.bundle_id);
+        let latest_journal =
+            db::measured_boot::journal::get_latest_for_machine_id(&mut txn, machine.machine_id)
+                .await?
+                .unwrap();
+        assert_ne!(latest_journal.journal_id, before_promotion);
+        assert_eq!(latest_journal.report_id, later_report.report_id);
+        assert_eq!(latest_journal.bundle_id, Some(first_bundle.bundle_id));
+        assert_eq!(
+            latest_journal.state,
+            MeasurementMachineState::MeasuringFailed
+        );
+
+        txn.commit().await?;
+
+        // Submit a distinct report that contains both the five-value approved
+        // bundle and the three-value revocation.
+        let mut txn = pool.txn_begin().await?;
+        let mut both = values.clone();
+        both.push(PcrRegisterValue {
+            pcr_register: 5,
+            sha_any: "11".into(),
+        });
+        let contested = db::measured_boot::report::new(&mut txn, machine.machine_id, &both).await?;
+        txn.commit().await?;
+        let mut txn = pool.txn_begin().await?;
+        let persisted =
+            db::measured_boot::journal::get_latest_for_machine_id(&mut txn, machine.machine_id)
+                .await?
+                .unwrap();
+        assert_eq!(persisted.report_id, contested.report_id);
+        assert_eq!(persisted.bundle_id, Some(first_bundle.bundle_id));
+        assert_eq!(persisted.state, MeasurementMachineState::MeasuringFailed);
+        assert_eq!(
+            get_approval_for_machine_id(&mut *txn, trusted_machine)
+                .await?
+                .unwrap()
+                .approval_id,
+            approval.approval_id
+        );
+
+        // Two of the three revoked register/digest pairs still match. The new
+        // collection can use the outstanding enrollment approval.
+        let mut partial_values = values.clone();
+        partial_values[0].sha_any = "hh".to_string();
+        let partial_report =
+            db::measured_boot::report::new(&mut txn, machine.machine_id, &partial_values).await?;
+        let latest_journal =
+            db::measured_boot::journal::get_latest_for_machine_id(&mut txn, machine.machine_id)
+                .await?
+                .unwrap();
+        assert_eq!(latest_journal.report_id, partial_report.report_id);
+        assert_eq!(latest_journal.state, MeasurementMachineState::Measured);
+        let approved_bundle =
+            db::measured_boot::bundle::from_id(&mut txn, latest_journal.bundle_id.unwrap()).await?;
+        assert_eq!(approved_bundle.state, MeasurementBundleState::Active);
+        assert_eq!(
+            pcr_register_values_to_map(&approved_bundle.pcr_values())?,
+            pcr_register_values_to_map(&partial_values)?
+        );
+        assert!(
+            get_approval_for_machine_id(&mut *txn, trusted_machine)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn discovery_waits_for_the_evaluated_report_to_commit(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        let mut setup = pool.txn_begin().await?;
+        let machine = create_test_machine(
+            &mut setup,
+            "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530",
+            &load_topology_json("dell_r750.json"),
+        )
+        .await?;
+        setup.commit().await?;
+
+        let id = machine.machine_id;
+        let mut reporting = pool.txn_begin().await?;
+        db::measured_boot::report::new(
+            &mut reporting,
+            id,
+            &[PcrRegisterValue {
+                pcr_register: 0,
+                sha_any: "aa".into(),
+            }],
+        )
+        .await?;
+        let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(reporting.as_mut())
+            .await?;
+        let mut discovery = pool.txn_begin().await?;
+        {
+            let update = db::machine_topology::update_firmware_version_by_machine_id(
+                discovery.as_mut(),
+                &id,
+                "updated-bmc",
+                "updated-bios",
+            );
+            tokio::pin!(update);
+            tokio::select! {
+                result = &mut update => panic!("discovery finished before report commit: {result:?}"),
+                _ = crate::tests::wait_for_blocked_query(&pool, blocker, "UPDATE machine_topologies") => {}
+            }
+            reporting.commit().await?;
+            update.await?;
+        }
+        discovery.commit().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn overlapping_submissions_record_the_same_approved_bundle(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut setup = pool.txn_begin().await?;
+        let machine = create_test_machine(
+            &mut setup,
+            "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530",
+            &load_topology_json("dell_r750.json"),
+        )
+        .await?;
+        let id = machine.machine_id;
+        let trusted = TrustedMachineId::MachineId(id);
+        let values = [PcrRegisterValue {
+            pcr_register: 0,
+            sha_any: "aa".into(),
+        }];
+        let pending = db::measured_boot::report::new(&mut setup, id, &values).await?;
+        insert_into_approved_machines(
+            &mut setup,
+            trusted,
+            MeasurementApprovedType::Oneshot,
+            None,
+            None,
+        )
+        .await?;
+        setup.commit().await?;
+
+        let mut first = pool.txn_begin().await?;
+        db::measured_boot::report::new(&mut first, id, &values).await?;
+        let approved = db::measured_boot::journal::get_latest_for_machine_id(&mut first, id)
+            .await?
+            .unwrap()
+            .bundle_id
+            .unwrap();
+        let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(first.as_mut())
+            .await?;
+        let mut second = pool.txn_begin().await?;
+        let second_report = {
+            let submit = db::measured_boot::report::new(&mut second, id, &values);
+            tokio::pin!(submit);
+            tokio::select! {
+                result = &mut submit => panic!("second submission finished before the first committed: {result:?}"),
+                _ = crate::tests::wait_for_blocked_query(&pool, blocker_pid, "UPDATE measurement_reports") => {}
+            }
+            first.commit().await?;
+            submit.await?
+        };
+        second.commit().await?;
+
+        let mut reader = PgPoolReader::from(pool);
+        let current = db::measured_boot::journal::get_latest_for_machine_id(&mut reader, id)
+            .await?
+            .unwrap();
+        assert_eq!(second_report.report_id, pending.report_id);
+        assert_eq!(current.report_id, pending.report_id);
+        assert_eq!(current.bundle_id, Some(approved));
+        assert_eq!(current.state, MeasurementMachineState::Measured);
+        assert!(
+            get_approval_for_machine_id(&mut reader, trusted)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn test_reports_share_a_profile_and_wait_for_its_revocation(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut setup = pool.txn_begin().await?;
+        let topology = load_topology_json("dell_r750.json");
+        let first = create_test_machine(
+            &mut setup,
+            "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530",
+            &topology,
+        )
+        .await?;
+        let second = create_test_machine(
+            &mut setup,
+            "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30",
+            &topology,
+        )
+        .await?;
+        let values = [PcrRegisterValue {
+            pcr_register: 0,
+            sha_any: "aa".into(),
+        }];
+        let report = db::measured_boot::report::new(&mut setup, first.machine_id, &values).await?;
+        let bundle =
+            db::measured_boot::report::create_active_bundle(&mut setup, &report, &None).await?;
+        setup.commit().await?;
+
+        let mut first_report = pool.txn_begin().await?;
+        db::measured_boot::report::new(&mut first_report, first.machine_id, &values).await?;
+        let mut second_report = pool.txn_begin().await?;
+        // The other machine can finish a report while the first holds its profile lock.
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(second_report.as_mut())
+            .await?;
+        db::measured_boot::report::new(&mut second_report, second.machine_id, &values).await?;
+        let before = db::measured_boot::journal::get_latest_for_machine_id(
+            &mut second_report,
+            second.machine_id,
+        )
+        .await?
+        .unwrap();
+        assert_eq!(before.profile_id, Some(bundle.profile_id));
+        assert_eq!(before.state, MeasurementMachineState::Measured);
+        second_report.commit().await?;
+        first_report.commit().await?;
+
+        let mut revoking = pool.txn_begin().await?;
+        db::measured_boot::bundle::set_state_for_id(
+            &mut revoking,
+            bundle.bundle_id,
+            MeasurementBundleState::Revoked,
+        )
+        .await?;
+        let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(revoking.as_mut())
+            .await?;
+        let mut reporting = pool.txn_begin().await?;
+        let updated = [
+            values[0].clone(),
+            PcrRegisterValue {
+                pcr_register: 1,
+                sha_any: "bb".into(),
+            },
+        ];
+        let submitted = {
+            let submit =
+                db::measured_boot::report::new(&mut reporting, second.machine_id, &updated);
+            tokio::pin!(submit);
+            tokio::select! {
+                result = &mut submit => panic!("report finished before revocation committed: {result:?}"),
+                _ = crate::tests::wait_for_blocked_query(&pool, blocker_pid, "FOR SHARE") => {}
+            }
+            revoking.commit().await?;
+            submit.await?
+        };
+        reporting.commit().await?;
+        let latest = db::measured_boot::journal::get_latest_for_machine_id(
+            &mut PgPoolReader::from(pool.clone()),
+            second.machine_id,
+        )
+        .await?
+        .unwrap();
+        assert_ne!(submitted.report_id, before.report_id);
+        assert_eq!(latest.report_id, submitted.report_id);
+        assert_eq!(latest.bundle_id, Some(bundle.bundle_id));
+        assert_eq!(latest.state, MeasurementMachineState::MeasuringFailed);
         Ok(())
     }
 
