@@ -27262,8 +27262,12 @@ type MachineStatus struct {
 	// Read the host's status for that reservation. Without a saved record this protobuf field
 	// is unset and the Rust machine JSON renders it as null.
 	NicFirmwareDispatch *NicFirmwareDispatchStatus `protobuf:"bytes,27,opt,name=nic_firmware_dispatch,json=nicFirmwareDispatch,proto3,oneof" json:"nic_firmware_dispatch,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Distinct SKU IDs, sorted, that the host BMC reports as Redfish `SKU` on its GPU
+	// chassis (`HGX_GPU_*` with a `Model`), exactly as reported, for example `0x6C070000`.
+	// A blank SKU or `NA` is not reported. Empty when the GPU SKUs are unknown, and on DPUs.
+	GpuSkus       []string `protobuf:"bytes,28,rep,name=gpu_skus,json=gpuSkus,proto3" json:"gpu_skus,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MachineStatus) Reset() {
@@ -27481,6 +27485,13 @@ func (x *MachineStatus) GetBmcStatus() *BmcStatus {
 func (x *MachineStatus) GetNicFirmwareDispatch() *NicFirmwareDispatchStatus {
 	if x != nil {
 		return x.NicFirmwareDispatch
+	}
+	return nil
+}
+
+func (x *MachineStatus) GetGpuSkus() []string {
+	if x != nil {
+		return x.GpuSkus
 	}
 	return nil
 }
@@ -86212,7 +86223,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x11_instance_type_idB\x06\n" +
 	"\x04_dpfB\t\n" +
 	"\a_hw_skuB\x1a\n" +
-	"\x18_nic_firmware_profile_idJ\x04\b\b\x10\tR\x1bnic_firmware_card_overrides\"\xe5\x10\n" +
+	"\x18_nic_firmware_profile_idJ\x04\b\b\x10\tR\x1bnic_firmware_card_overrides\"\x80\x11\n" +
 	"\rMachineStatus\x127\n" +
 	"\n" +
 	"interfaces\x18\x01 \x03(\v2\x17.forge.MachineInterfaceR\n" +
@@ -86250,7 +86261,8 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x0elldp_neighbors\x18\x19 \x03(\v2\x14.forge.InterfaceLldpR\rlldpNeighbors\x12/\n" +
 	"\n" +
 	"bmc_status\x18\x1a \x01(\v2\x10.forge.BmcStatusR\tbmcStatus\x12Y\n" +
-	"\x15nic_firmware_dispatch\x18\x1b \x01(\v2 .forge.NicFirmwareDispatchStatusH\x0fR\x13nicFirmwareDispatch\x88\x01\x01B\x11\n" +
+	"\x15nic_firmware_dispatch\x18\x1b \x01(\v2 .forge.NicFirmwareDispatchStatusH\x0fR\x13nicFirmwareDispatch\x88\x01\x01\x12\x19\n" +
+	"\bgpu_skus\x18\x1c \x03(\tR\agpuSkusB\x11\n" +
 	"\x0f_discovery_infoB\x1d\n" +
 	"\x1b_associated_host_machine_idB\x1d\n" +
 	"\x1b_last_reboot_requested_timeB\x1d\n" +

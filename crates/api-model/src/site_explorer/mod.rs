@@ -16,7 +16,7 @@
  */
 mod host_serial;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -2155,18 +2155,40 @@ pub const GPU_CHASSIS_ID_PREFIX: &str = "HGX_GPU_";
 /// Serial number and Redfish `SKU` of one GPU chassis in a stored exploration report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuChassisSku {
-    pub serial_number: String,
-    /// `None` when the chassis reports no SKU or a blank one.
+    /// `None` when the chassis reports no serial number.
+    pub serial_number: Option<String>,
+    /// `None` when the chassis reports no SKU, a blank one, or `NA`.
     pub sku: Option<String>,
 }
 
 impl GpuChassisSku {
+    /// Builds the SKU view of a chassis whose ID starts with [`GPU_CHASSIS_ID_PREFIX`].
+    ///
+    /// Returns `None` for a chassis without a model: Vera Rubin NVL72 BMCs list an
+    /// extra `HGX_GPU_*` chassis that has a SKU but no model and is not a GPU.
+    /// Degraded boards report the SKU `NA`, which is treated as no SKU.
+    pub fn from_reported(
+        serial_number: Option<String>,
+        model: Option<&str>,
+        sku: Option<String>,
+    ) -> Option<Self> {
+        model.filter(|model| !model.trim().is_empty())?;
+        Some(Self {
+            serial_number,
+            sku: sku.filter(|sku| {
+                let sku = sku.trim();
+                !sku.is_empty() && !sku.eq_ignore_ascii_case("NA")
+            }),
+        })
+    }
+
     /// Returns the SKU of the host-discovered GPU with `gpu_serial`.
     ///
     /// A GPU board can carry several GPUs under one serial, so a serial can match
     /// several GPU chassis. The SKU is returned only when every match reports the
     /// same value; no match, a match without a SKU, or matches that disagree
-    /// return `None`.
+    /// return `None`. GB200 and GB300 boards report different SKUs for the two
+    /// GPUs that share a serial, so their GPUs get `None`; see [`Self::distinct_skus`].
     pub fn sku_for_gpu_serial<'a>(gpu_chassis: &'a [Self], gpu_serial: &str) -> Option<&'a str> {
         let gpu_serial = gpu_serial.trim();
         if gpu_serial.is_empty() {
@@ -2174,10 +2196,21 @@ impl GpuChassisSku {
         }
         let mut skus = gpu_chassis
             .iter()
-            .filter(|chassis| chassis.serial_number.trim() == gpu_serial)
+            .filter(|chassis| chassis.serial_number.as_deref().map(str::trim) == Some(gpu_serial))
             .map(|chassis| chassis.sku.as_deref());
         let sku = skus.next()??;
         skus.all(|other| other == Some(sku)).then_some(sku)
+    }
+
+    /// Returns the distinct SKUs that `gpu_chassis` report, sorted. Empty when
+    /// none reports a SKU.
+    pub fn distinct_skus(gpu_chassis: &[Self]) -> Vec<String> {
+        gpu_chassis
+            .iter()
+            .filter_map(|chassis| chassis.sku.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 }
 
@@ -5693,55 +5726,115 @@ mod tests {
     /// one value. Serials compare after trimming; SKUs are returned as reported.
     #[test]
     fn gpu_chassis_sku_for_gpu_serial() {
-        fn chassis(serial_number: &str, sku: &str) -> GpuChassisSku {
-            GpuChassisSku {
-                serial_number: serial_number.to_string(),
-                sku: Some(sku.to_string()),
-            }
-        }
-
-        fn chassis_without_sku(serial_number: &str) -> GpuChassisSku {
-            GpuChassisSku {
-                serial_number: serial_number.to_string(),
-                sku: None,
-            }
-        }
-
         value_scenarios!(
             run = |(gpu_chassis, gpu_serial): (Vec<GpuChassisSku>, &str)| {
                 GpuChassisSku::sku_for_gpu_serial(&gpu_chassis, gpu_serial).map(str::to_string)
             };
             "single matching chassis" {
-                (vec![chassis("1653A", "0x6C070000"), chassis("1653B", "0x6D070000")], "1653B")
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis("1653B", "0x6D070000")], "1653B")
                     => Some("0x6D070000".to_string()),
             }
 
             "board serial shared by GPUs with the same SKU" {
-                (vec![chassis("1653A", "0x6C070000"), chassis("1653A", "0x6C070000")], "1653A")
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis("1653A", "0x6C070000")], "1653A")
                     => Some("0x6C070000".to_string()),
             }
 
-            "board serial shared by GPUs with different SKUs" {
-                (vec![chassis("1653A", "0x6C070000"), chassis("1653A", "0x6D070000")], "1653A")
+            "GB300 board serial shared by GPUs with different SKUs" {
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis("1653A", "0x6D070000")], "1653A")
                     => None,
             }
 
             "board serial shared with a GPU that reports no SKU" {
-                (vec![chassis("1653A", "0x6C070000"), chassis_without_sku("1653A")], "1653A")
+                (vec![gpu_chassis("1653A", "0x6C070000"), gpu_chassis_without_sku(Some("1653A"))], "1653A")
                     => None,
             }
 
             "serials compare after trimming" {
-                (vec![chassis(" 1653A ", "0x6C070000")], "1653A\n") => Some("0x6C070000".to_string()),
+                (vec![gpu_chassis(" 1653A ", "0x6C070000")], "1653A\n") => Some("0x6C070000".to_string()),
             }
 
             "no chassis with the GPU serial" {
-                (vec![chassis("1653A", "0x6C070000")], "1653C") => None,
+                (vec![gpu_chassis("1653A", "0x6C070000")], "1653C") => None,
+            }
+
+            "chassis without a serial does not match" {
+                (vec![GpuChassisSku { serial_number: None, sku: Some("0x6C070000".to_string()) }], "1653A")
+                    => None,
             }
 
             "blank GPU serial does not match a blank chassis serial" {
-                (vec![chassis("", "0x6C070000")], " ") => None,
+                (vec![gpu_chassis("", "0x6C070000")], " ") => None,
             }
         );
+    }
+
+    /// A GPU chassis needs a model, and `NA` or a blank value is no SKU.
+    #[test]
+    fn gpu_chassis_sku_from_reported() {
+        value_scenarios!(
+            run = |(model, sku): (Option<&str>, Option<&str>)| {
+                GpuChassisSku::from_reported(Some("1653A".to_string()), model, sku.map(str::to_string))
+            };
+            "GPU chassis keeps its SKU as reported" {
+                (Some("NVIDIA GB300"), Some("0x6C070000")) => Some(gpu_chassis("1653A", "0x6C070000")),
+            }
+
+            "NA is no SKU" {
+                (Some("NVIDIA GB300"), Some("NA")) => Some(gpu_chassis_without_sku(Some("1653A"))),
+            }
+
+            "blank is no SKU" {
+                (Some("NVIDIA GB300"), Some(" ")) => Some(gpu_chassis_without_sku(Some("1653A"))),
+            }
+
+            "Vera Rubin chassis without a model is not a GPU" {
+                (None, Some("0x18000002")) => None,
+            }
+
+            "blank model is not a GPU" {
+                (Some(" "), Some("0x18000002")) => None,
+            }
+        );
+    }
+
+    /// A Machine reports each SKU its GPU chassis report once, regardless of which
+    /// GPU carries it.
+    #[test]
+    fn gpu_chassis_distinct_skus() {
+        value_scenarios!(
+            run = |gpu_chassis: Vec<GpuChassisSku>| GpuChassisSku::distinct_skus(&gpu_chassis);
+            "GB300 tray with two boards sharing serials" {
+                vec![
+                    gpu_chassis("1653A", "0x6D070000"),
+                    gpu_chassis("1653A", "0x6C070000"),
+                    gpu_chassis("1653B", "0x6D070000"),
+                    gpu_chassis("1653B", "0x6C070000"),
+                ] => vec!["0x6C070000".to_string(), "0x6D070000".to_string()],
+            }
+
+            "chassis without a SKU are skipped" {
+                vec![gpu_chassis("1653A", "0xF1050000"), gpu_chassis_without_sku(Some("1653A"))]
+                    => vec!["0xF1050000".to_string()],
+            }
+
+            "no SKU reported" {
+                vec![gpu_chassis_without_sku(None)] => Vec::<String>::new(),
+            }
+        );
+    }
+
+    fn gpu_chassis(serial_number: &str, sku: &str) -> GpuChassisSku {
+        GpuChassisSku {
+            serial_number: Some(serial_number.to_string()),
+            sku: Some(sku.to_string()),
+        }
+    }
+
+    fn gpu_chassis_without_sku(serial_number: Option<&str>) -> GpuChassisSku {
+        GpuChassisSku {
+            serial_number: serial_number.map(str::to_string),
+            sku: None,
+        }
     }
 }

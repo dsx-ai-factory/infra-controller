@@ -6,15 +6,23 @@ tags: ["unreleased", "rest-api"]
 
 [Retrieve all Machines](api:GET/v2/org/:org/nico/machine) and
 [Retrieve a Machine](api:GET/v2/org/:org/nico/machine/:machineId) now report
-`metadata.gpus[].sku` when `includeMetadata=true`, and
+`metadata.gpuSkus` and `metadata.gpus[].sku` when `includeMetadata=true`, and
 [Update Machine](api:PATCH/v2/org/:org/nico/machine/:machineId) always reports
-it. The value is the GPU's SKU ID,
-exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with
-`HGX_GPU_` and whose serial number matches the GPU's serial number, for example
-`0x6C070000`.
+them. The values are GPU SKU IDs, exactly as the host BMC reports them on its
+Redfish GPU chassis, for example `0x6C070000`. A GPU chassis has an ID that starts
+with `HGX_GPU_` and a model. A blank SKU or `NA` counts as no SKU.
 
-The value is `null` when the host BMC does not report a SKU, when no such GPU chassis
-matches the GPU's serial number, or when the matching GPU chassis report different
-SKUs. A Machine reports its SKUs after Site Explorer has explored its host BMC with
-a NICo Core build that collects them and Site inventory has synced the Machine to
+`metadata.gpuSkus` lists the Machine's distinct GPU SKU IDs, sorted, for example
+`["0x6C070000", "0x6D070000"]` for a GB300 compute tray. It is empty when the GPU
+SKUs are unknown. A GPU whose chassis reports no SKU adds no value, so a non-empty
+list does not show that every GPU reported one.
+
+`metadata.gpus[].sku` is the SKU of the GPU chassis whose serial number matches the
+GPU's serial number. It is `null` when no such chassis reports a SKU, or when the
+matching GPU chassis report different SKUs. GB200 and GB300 boards report
+different SKUs for the two GPUs that share a serial number, so their GPUs report
+`null`; use `metadata.gpuSkus` for these Machines.
+
+A Machine reports its SKUs after Site Explorer has explored its host BMC with a
+NICo Core build that collects them and Site inventory has synced the Machine to
 the REST API.
