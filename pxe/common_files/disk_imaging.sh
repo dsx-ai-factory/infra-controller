@@ -265,7 +265,7 @@ function add_cloud_init() {
 	mkdir -p "$seed_dir"
 	local cloud_init_file download_status
 	for cloud_init_file in user-data meta-data network-config; do
-		curl_download "$cloud_init_url/$cloud_init_file" -L \
+		curl_download "${cloud_init_url%/}/$cloud_init_file" -L \
 			--output "$seed_dir/$cloud_init_file" 2>&1 | tee "$log_output"
 		download_status=${PIPESTATUS[0]}
 		if [ "$download_status" -ne 0 ]; then
