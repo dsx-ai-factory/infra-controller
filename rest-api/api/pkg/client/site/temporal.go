@@ -4,6 +4,7 @@
 package site
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -31,6 +32,9 @@ type ClientPool struct {
 
 // GetClientByID returns a Temporal client for given cluster ID
 func (cp *ClientPool) GetClientByID(siteID uuid.UUID) (tsdkClient.Client, error) {
+	if cp == nil {
+		return nil, errors.New("site client pool is not configured")
+	}
 	cp.mutex.RLock()
 
 	client, found := cp.IDClientMap[siteID.String()]

@@ -30,6 +30,7 @@ use crate::PowerState;
 pub(crate) struct ComputerSystemState {
     power_state: Mutex<Option<PowerState>>,
     serial_console_ssh_port: Mutex<Option<u16>>,
+    serial_console_ipmi_port: Mutex<Option<u16>>,
     pub(crate) virtual_media: Option<VirtualMediaState>,
     pub(crate) boot: BootState,
     secure_boot_enabled: AtomicBool,
@@ -59,6 +60,7 @@ impl ComputerSystemState {
         Self {
             power_state: Mutex::new(None),
             serial_console_ssh_port: Mutex::new(None),
+            serial_console_ipmi_port: Mutex::new(None),
             virtual_media,
             boot: BootState::new(ilo_boot_order),
             secure_boot_enabled: AtomicBool::new(false),
@@ -85,6 +87,20 @@ impl ComputerSystemState {
 
     pub(crate) fn set_serial_console_ssh_port(&self, port: Option<u16>) {
         *self.serial_console_ssh_port.lock().expect("mutex poisoned") = port;
+    }
+
+    pub(crate) fn serial_console_ipmi_port(&self) -> Option<u16> {
+        *self
+            .serial_console_ipmi_port
+            .lock()
+            .expect("mutex poisoned")
+    }
+
+    pub(crate) fn set_serial_console_ipmi_port(&self, port: Option<u16>) {
+        *self
+            .serial_console_ipmi_port
+            .lock()
+            .expect("mutex poisoned") = port;
     }
 
     pub(crate) fn secure_boot_enabled(&self) -> bool {

@@ -941,8 +941,9 @@ count(carbide_object_unhealthy_by_classification_count{object_type="machine",cla
 
 NICo can expose current state progress for individual machines, switches,
 power shelves, and racks (plus network segments, VPC prefixes, SPDM
-attestation, and IB partitions) from a dedicated Prometheus listener. This
-endpoint is disabled by default and uses a separate registry, so enabling it
+attestation, IB partitions, NVLink domains, and extension services) from a
+dedicated Prometheus listener. This endpoint is disabled by default and uses a
+separate registry, so enabling it
 does not add high-cardinality series to the existing `/metrics` endpoint.
 
 ```toml
@@ -950,7 +951,8 @@ does not add high-cardinality series to the existing `/metrics` endpoint.
 enabled = true
 listen_address = "[::]:9091"
 # Defaults to all supported object types; also valid: "network_segment",
-# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain".
+# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain",
+# "extension_service".
 object_types = ["machine", "switch", "power_shelf", "rack"]
 ```
 
