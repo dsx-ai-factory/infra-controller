@@ -123,6 +123,7 @@ async fn replace_service_vpc_endpoints(
 }
 
 mod authentication;
+mod remote_loopbacks;
 
 async fn set_use_admin_network_changed(
     env: &api_fixtures::TestEnv,
@@ -1546,18 +1547,16 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
     let mut snapshot = managed_host.snapshot(&mut txn).await;
     let booturl = None;
     let (non_fnn_admin_interface, _) = crate::ethernet_virtualization::admin_network(
-        txn.as_mut(),
+        &mut txn,
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
             fnn_enabled: false,
             l3_only: false,
-            common_pools: &env.common_pools,
             booturl: &booturl,
-            use_vpc_vrf_loopback: false,
             routing_profile: None,
         },
-        &env.api.instrumentation,
+        &mut crate::vpc_dpu_loopback::RenderLoopbacks::new(&env.api, dpu_machine_id, false),
     )
     .await
     .unwrap();
@@ -1588,18 +1587,16 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
     assert_eq!(active_interface.addresses, vec![persisted_ipv6]);
     let mut txn = env.db_txn().await;
     let error = crate::ethernet_virtualization::admin_network(
-        txn.as_mut(),
+        &mut txn,
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
             fnn_enabled: true,
             l3_only: false,
-            common_pools: &env.common_pools,
             booturl: &booturl,
-            use_vpc_vrf_loopback: false,
             routing_profile: None,
         },
-        &env.api.instrumentation,
+        &mut crate::vpc_dpu_loopback::RenderLoopbacks::new(&env.api, dpu_machine_id, false),
     )
     .await
     .unwrap_err();
@@ -1811,18 +1808,16 @@ async fn test_managed_host_network_config_supports_ipv6_only_admin(pool: sqlx::P
     let mut txn = env.db_txn().await;
     let snapshot = managed_host.snapshot(&mut txn).await;
     let error = crate::ethernet_virtualization::admin_network(
-        txn.as_mut(),
+        &mut txn,
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
             fnn_enabled: false,
             l3_only: false,
-            common_pools: &env.common_pools,
             booturl: &None,
-            use_vpc_vrf_loopback: false,
             routing_profile: None,
         },
-        &env.api.instrumentation,
+        &mut crate::vpc_dpu_loopback::RenderLoopbacks::new(&env.api, dpu_machine_id, false),
     )
     .await
     .unwrap_err();
@@ -4739,43 +4734,71 @@ async fn service_vpc_local_vpcs_preserve_policy_and_rollback(pool: sqlx::PgPool)
     // Persist both endpoints in creation order so the later prefix failure follows the first loopback allocation.
     replace_service_vpc_endpoints(&env, instance.id, &endpoints).await;
 
+    let pool_name = env.common_pools.ethernet.pool_vpc_dpu_loopback_ip.name();
+    let loopback_pool_state = || async {
+        let inventory: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(entry) FROM resource_pool entry WHERE name = $1 ORDER BY id",
+        )
+        .bind(pool_name)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        let receipts: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(allocation) FROM resource_pool_allocations allocation
+             WHERE pool_name = $1 ORDER BY allocation_id",
+        )
+        .bind(pool_name)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        let mut associations = Vec::new();
+        for endpoint in &endpoints {
+            let address = db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
+                .await
+                .unwrap()
+                .map(|row| row.loopback_ip);
+            associations.push(address);
+        }
+        (inventory, receipts, associations)
+    };
+    let before = loopback_pool_state().await;
+    assert!(before.2.iter().all(Option::is_none));
+
+    // An Instance update holds the service membership stable. Until it commits,
+    // rendering must reject the busy membership before allocating either address.
+    let mut writer = env.db_txn().await;
+    db::instance::find_by_id_for_update(writer.as_mut(), instance.id)
+        .await
+        .unwrap()
+        .expect("service instance exists");
+    let get = || {
+        env.api.get_managed_host_network_config(tonic::Request::new(
+            ManagedHostNetworkConfigRequest {
+                dpu_machine_id: Some(managed_host.dpu_ids[1]),
+            },
+        ))
+    };
+    let busy = tokio::time::timeout(std::time::Duration::from_secs(5), get())
+        .await
+        .expect("the renderer must return while the writer holds the instance")
+        .expect_err("a concurrent service update prevents allocation");
+    assert_eq!(busy.code(), tonic::Code::FailedPrecondition);
+    assert!(busy.message().contains(&format!(
+        "network configuration for instance {} is busy or changed",
+        instance.id
+    )));
+    assert_eq!(loopback_pool_state().await, before);
+    writer.rollback().await.unwrap();
+
     // Hide only the later endpoint's VPC prefix while preserving its endpoint/network-prefix IDs.
     sqlx::query("UPDATE network_vpc_prefixes SET deleted = NOW() WHERE id = $1")
         .bind(endpoints[1].vpc_prefix_id)
         .execute(&env.pool)
         .await
         .unwrap();
-    let pool_name = env.common_pools.ethernet.pool_vpc_dpu_loopback_ip.name();
-    let pool_before: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(entry) FROM resource_pool entry WHERE name = $1 ORDER BY id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    let allocations_before: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(allocation) FROM resource_pool_allocations allocation
-         WHERE pool_name = $1 ORDER BY allocation_id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    for endpoint in &endpoints {
-        assert!(
-            db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
 
     // The second endpoint's diagnostic proves rendering progressed beyond the first allocation.
-    let error = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
-            dpu_machine_id: Some(managed_host.dpu_ids[1]),
-        }))
+    let error = get()
         .await
         .expect_err("later endpoint failure must withhold the entire response");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
@@ -4785,31 +4808,7 @@ async fn service_vpc_local_vpcs_preserve_policy_and_rollback(pool: sqlx::PgPool)
     )));
 
     // Reload the loopback pool, allocation records, and VPC/DPU loopback rows to prove the failed response left no allocation changes.
-    let pool_after: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(entry) FROM resource_pool entry WHERE name = $1 ORDER BY id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    let allocations_after: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(allocation) FROM resource_pool_allocations allocation
-         WHERE pool_name = $1 ORDER BY allocation_id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    assert_eq!(pool_after, pool_before);
-    assert_eq!(allocations_after, allocations_before);
-    for endpoint in &endpoints {
-        assert!(
-            db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
+    assert_eq!(loopback_pool_state().await, before);
 
     // Restore the later prefix before retrying both independently selected VPCs.
     sqlx::query("UPDATE network_vpc_prefixes SET deleted = NULL WHERE id = $1")
@@ -4817,14 +4816,7 @@ async fn service_vpc_local_vpcs_preserve_policy_and_rollback(pool: sqlx::PgPool)
         .execute(&env.pool)
         .await
         .unwrap();
-    let response = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
-            dpu_machine_id: Some(managed_host.dpu_ids[1]),
-        }))
-        .await
-        .unwrap()
-        .into_inner();
+    let response = get().await.unwrap().into_inner();
     assert_eq!(response.service_interfaces.len(), 2);
     assert!(response.tenant_interfaces.is_empty());
 

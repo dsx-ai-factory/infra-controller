@@ -58729,8 +58729,13 @@ type NVLinkLogicalPartitionConfig struct {
 	Metadata *Metadata              `protobuf:"bytes,1,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	// The ID of tenant that NVLPartition belong to
 	TenantOrganizationId string `protobuf:"bytes,2,opt,name=tenant_organization_id,json=tenantOrganizationId,proto3" json:"tenant_organization_id,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// When true, each physical partition of this logical partition is created with a
+	// multicast groups limit proportional to the number of GPUs assigned to it in that
+	// NVLink domain, instead of the flat default. Unset on create means false; unset on
+	// update leaves the stored value unchanged.
+	ScaleMulticastWithGpuCount *bool `protobuf:"varint,3,opt,name=scale_multicast_with_gpu_count,json=scaleMulticastWithGpuCount,proto3,oneof" json:"scale_multicast_with_gpu_count,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *NVLinkLogicalPartitionConfig) Reset() {
@@ -58775,6 +58780,13 @@ func (x *NVLinkLogicalPartitionConfig) GetTenantOrganizationId() string {
 		return x.TenantOrganizationId
 	}
 	return ""
+}
+
+func (x *NVLinkLogicalPartitionConfig) GetScaleMulticastWithGpuCount() bool {
+	if x != nil && x.ScaleMulticastWithGpuCount != nil {
+		return *x.ScaleMulticastWithGpuCount
+	}
+	return false
 }
 
 // Describe the status and applied configuration of an Logical Partition
@@ -89863,10 +89875,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x0finclude_history\x18\x02 \x01(\bR\x0eincludeHistory\"W\n" +
 	"\x15NVLinkPartitionIdList\x12>\n" +
 	"\rpartition_ids\x18\x01 \x03(\v2\x19.common.NVLinkPartitionIdR\fpartitionIds\"\x1a\n" +
-	"\x18NVLinkFabricSearchFilter\"\x81\x01\n" +
+	"\x18NVLinkFabricSearchFilter\"\xed\x01\n" +
 	"\x1cNVLinkLogicalPartitionConfig\x12+\n" +
 	"\bmetadata\x18\x01 \x01(\v2\x0f.forge.MetadataR\bmetadata\x124\n" +
-	"\x16tenant_organization_id\x18\x02 \x01(\tR\x14tenantOrganizationId\"H\n" +
+	"\x16tenant_organization_id\x18\x02 \x01(\tR\x14tenantOrganizationId\x12G\n" +
+	"\x1escale_multicast_with_gpu_count\x18\x03 \x01(\bH\x00R\x1ascaleMulticastWithGpuCount\x88\x01\x01B!\n" +
+	"\x1f_scale_multicast_with_gpu_count\"H\n" +
 	"\x1cNVLinkLogicalPartitionStatus\x12(\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x12.forge.TenantStateR\x05state\"\xa1\x02\n" +
 	"\x16NVLinkLogicalPartition\x120\n" +
@@ -97883,6 +97897,7 @@ func file_nico_nico_proto_init() {
 	file_nico_nico_proto_msgTypes[775].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[780].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[781].OneofWrappers = []any{}
+	file_nico_nico_proto_msgTypes[785].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[789].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[792].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[795].OneofWrappers = []any{}
