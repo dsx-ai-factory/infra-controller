@@ -40,9 +40,9 @@ NICo's control plane pods (DHCP, DNS, API, PXE, SSH console, and others) must be
 - The admin network
 - Tenant VPCs
 
-The reference architecture is MetalLB advertising L3 LoadBalancer VIPs to the site controller's DPU uplinks (if DPUs are present) or directly to the ToR switches (if site controller nodes have no DPUs).
-
-For better traffic isolation and routing, configure the LoadBalancer endpoints for NICo pods as route-tagged prefixes and import them into the admin and VPC routing profiles. See [VPC Routing Profiles](../../manuals/vpc/vpc_routing_profiles.md).
+In the reference architecture, MetalLB advertises Layer 3 `LoadBalancer` VIPs to BGP peers on the site controller DPUs or, without DPUs, on the ToR
+switches. For FNN sites, refer to the [NICo service VIP reachability](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability) section
+to determine the EVPN route target (`<asn>:50100` by convention) and the import and export policies for both topologies.
 
 ## Compute Systems (Managed Hosts)
 

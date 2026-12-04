@@ -75,7 +75,9 @@ Even if a site has legacy objects that use `ETHERNET_VIRTUALIZER`, production op
 
 At a minimum, the API server should define every routing profile type that may be assigned to a tenant or used by a VPC.
 
-A representative TOML example is shown below:
+The following TOML shows the profile structure. The empty lists add no
+profile-specific route targets. For a working service VIP policy, see
+[NICo service VIP reachability](#nico-service-vip-reachability).
 
 ```toml
 [fnn]
@@ -136,6 +138,66 @@ leak_tenant_host_routes_to_underlay = false
 ```
 
 The exact route-target values, leak settings, and `access_tier` values are site-specific, but the profile names must exist and must match the API values exactly. The `access_tier` values must be assigned consistently across all profiles to reflect the intended access hierarchy.
+
+## NICo Service VIP Reachability
+
+In an FNN deployment, the service VIP route target (RT) identifies the EVPN routes to the NICo control-plane service endpoints. The conventional number
+is `50100`, but the full target is `<controller-routes-asn>:<number>`. For example, `64513:50100` is `{ asn = 64513, vni = 50100 }` in Core API server
+TOML. The ASN is used in the controller-side export policy, which can differ from Core `datacenter_asn`. The `vni` field here is the RT number, not an allocation of a VXLAN VNI.
+
+### Advertise the VIP Routes
+
+The site controller DPUs export the routes to the service VIPs into EVPN with the service VIP RT. If the site controller nodes have no DPUs, configure
+the ToR switches that learn the VIP routes to export them with that target instead. Configure any network-device VRF that needs to reach those VIPs, such
+as a managed-host Secure Management Network (SMN) VRF, to import the same full RT. The Core import settings do not configure those network devices.
+
+### Configure managed-host DPU Imports and Exports
+
+In the Core API server TOML, choose the import scope:
+
+- **Site-wide:** Use `fnn.additional_route_target_imports` if every FNN VPC VRF on managed-host DPUs needs access, including the admin VPC if enabled.
+  This adds to each VRF's other imports regardless of its routing profile.
+- **Per profile:** If only selected VRFs need access, omit the VIP RT from the site-wide list and add it to `fnn.routing_profiles.<name>.route_target_imports`
+  for each applicable tenant profile. For an enabled FNN admin VPC, use `fnn.admin_vpc.routing_profile.route_target_imports`.
+
+To import the example VIP RT site-wide, use the following setting in the
+existing `[fnn]` table. If the list already exists, append the entry to it.
+
+```toml
+[fnn]
+additional_route_target_imports = [{ asn = 64513, vni = 50100 }]
+```
+
+Managed-host DPUs export admin and tenant routes for the return path. `route_targets_on_exports` in the same admin or tenant profile adds tags to
+those routes; it does not advertise the controller's VIPs. Configure the controller-side VRF on the DPU or ToR to import the admin and tenant tags
+in use so it can route replies. In the site-controller DPU reference design, the admin import is built in and the tenant tags are listed in
+`fnn.routeTargetsToImport` in the DPU site YAML.
+
+For example, with datacenter ASN `64512`, the following excerpts show profile-scoped VIP imports and separate internal tenant and admin export tags.
+Merge the entries into the existing tables and retain any other required tags. If you import the VIP RT site-wide, keep the return-path exports but
+omit the duplicate VIP import from the profiles.
+
+```toml
+[fnn.routing_profiles.INTERNAL]
+route_target_imports = [{ asn = 64513, vni = 50100 }]
+route_targets_on_exports = [{ asn = 64512, vni = 50200 }]
+
+[fnn.admin_vpc.routing_profile]
+route_target_imports = [{ asn = 64513, vni = 50100 }]
+route_targets_on_exports = [{ asn = 64512, vni = 50400 }]
+```
+
+An omitted or empty list in the server TOML adds no entries from that field. If a VPC overrides the profile's imports, preserve the VIP RT
+in the override when that VPC needs it and the site-wide list does not supply it.
+
+### Use a site-specific VIP Route Target
+
+If you change the ASN or number, coordinate the change to the controller-side export and all VRF imports, including Core and the network devices.
+For the [site-controller DPU reference design](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/control-plane-dpu/README.md#step-1--prepare-the-site-config),
+set `siteControllerRoutesAsn` and `fnn.commonSiteControllerRouteTarget` in the DPU site YAML. If `siteControllerRoutesAsn` differs from `datacenterAsn`,
+add the full controller RT to `fnn.routeTargetsToImport` in that YAML as well, because the built-in controller import uses `datacenterAsn`. For a ToR-based
+deployment, configure the new export on the ToR instead. For example, changing `64513:50100` to `64513:45100` requires `vni = 45100` in every Core entry
+that imports the VIP routes. Verify that the intended VRFs learn the VIP routes and can reach the services, and that the controller-side VRF learns the routes needed for replies.
 
 ## How Tenant Routing Profiles Affect VPC Creation
 
