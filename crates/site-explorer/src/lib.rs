@@ -2451,37 +2451,36 @@ impl SiteExplorer {
         metrics.record_update_explored_endpoints_count("endpoint_error_update_attempts", 0);
         metrics.record_update_explored_endpoints_count("redfish_remediation_candidates", 0);
         let persist_start = Instant::now();
-        let remediation = self.persist_exploration_failures(failures, metrics).await?;
+        let write = self.persist_exploration_failures(&failures, metrics).await;
         let write_duration = persist_start.elapsed();
 
-        metrics.record_update_explored_endpoints_count(
-            "redfish_remediation_candidates",
-            remediation.len(),
-        );
+        // The probe determines whether to consider recovery, even if recording it failed.
         let remediate_start = Instant::now();
-        for (endpoint, error) in remediation {
-            self.handle_redfish_error(&endpoint, metrics, &error).await;
+        for (endpoint, failure) in failures {
+            if failure.error.is_redfish() {
+                metrics.increment_update_explored_endpoints_count("redfish_remediation_candidates");
+                self.handle_redfish_error(&endpoint, metrics, &failure.error)
+                    .await;
+            }
         }
         metrics.record_phase_latency(
             "update_explored_endpoints_remediate",
             remediate_start.elapsed(),
         );
-        Ok(write_duration)
+        write.map(|()| write_duration)
     }
 
-    async fn persist_exploration_failures<'a>(
+    async fn persist_exploration_failures(
         &self,
-        failures: Vec<(Endpoint<'a>, EndpointProbeFailure)>,
+        failures: &[(Endpoint<'_>, EndpointProbeFailure)],
         metrics: &mut SiteExplorationMetrics,
-    ) -> SiteExplorerResult<Vec<(Endpoint<'a>, EndpointExplorationError)>> {
-        let mut remediation = Vec::new();
+    ) -> SiteExplorerResult<()> {
         if failures.is_empty() {
-            return Ok(remediation);
+            return Ok(());
         }
         let mut txn = self.txn_begin().await?;
         for (endpoint, failure) in failures {
             let address = endpoint.target.ip();
-            let redfish_error = failure.error.is_redfish().then(|| failure.error.clone());
             if let Some(previous) = endpoint.last_explored {
                 metrics.increment_update_explored_endpoints_count("endpoint_error_update_attempts");
                 if let ConditionalWrite::NotApplied(EndpointReportNotCurrent) =
@@ -2494,17 +2493,15 @@ impl SiteExplorer {
                     )
                     .await?
                 {
-                    continue;
+                    tracing::debug!(bmc_ip_address = %address, "Skipping stale exploration error update");
                 }
             } else {
-                Self::insert_initial_report(&endpoint, &failure.into(), &mut txn, metrics).await?;
-            }
-            if let Some(error) = redfish_error {
-                remediation.push((endpoint, error));
+                Self::insert_initial_report(endpoint, &failure.clone().into(), &mut txn, metrics)
+                    .await?;
             }
         }
         txn.commit().await?;
-        Ok(remediation)
+        Ok(())
     }
 
     async fn insert_initial_report(
@@ -2566,8 +2563,32 @@ impl SiteExplorer {
         metrics: &mut SiteExplorationMetrics,
         error: &EndpointExplorationError,
     ) {
-        // Check if remediation is paused for this endpoint first.
-        // New endpoints haven't been explored yet, so pause_remediation defaults to false
+        // The endpoint may have been removed or paused since the probe started.
+        let address = endpoint.target.ip();
+        let current = match db::explored_endpoints::find_all_by_ip(
+            address,
+            &self.database_connection,
+        )
+        .await
+        {
+            Ok(endpoints) => endpoints.into_iter().next(),
+            Err(e) => {
+                tracing::error!(%endpoint, error = %e, "Failed to load endpoint for remediation");
+                return;
+            }
+        };
+        if current.is_none() && endpoint.last_explored.is_some() {
+            return;
+        }
+        let endpoint = &Endpoint {
+            last_explored: current.as_ref(),
+            pause_ingestion_and_poweron: current
+                .as_ref()
+                .map_or(endpoint.pause_ingestion_and_poweron, |e| {
+                    e.pause_ingestion_and_poweron
+                }),
+            ..*endpoint
+        };
         if endpoint.last_explored.is_some_and(|e| e.pause_remediation) {
             tracing::info!(
                 %endpoint,

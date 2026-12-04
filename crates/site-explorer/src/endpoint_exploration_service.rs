@@ -76,7 +76,7 @@ struct EndpointProbeResult {
     _guard: EndpointExplorationGuard,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct EndpointProbeFailure {
     pub(super) error: EndpointExplorationError,
     pub(super) latency: Duration,

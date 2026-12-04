@@ -1423,6 +1423,13 @@ async fn test_exploration_failure_logs_error_once(
         assert_eq!(report.last_exploration_error.as_ref(), Some(&error));
         assert!(report.last_exploration_latency.is_some());
     }
+    let counts: HashMap<_, _> = env
+        .test_harness
+        .test_meter
+        .parsed_metrics("carbide_site_explorer_update_explored_endpoints_count")
+        .into_iter()
+        .collect();
+    assert_eq!(counts["{kind=\"redfish_remediation_candidates\"}"], "0");
     let expected_error = error.to_string();
 
     value_scenarios!(
@@ -1604,13 +1611,15 @@ async fn test_report_and_error_write_failures_are_independent(
             .await?
             .is_none()
     );
-    assert!(
+    let power_on = (std::net::SocketAddr::new(failed_ip, 443), ResetType::On);
+    assert_eq!(
         explorer
             .endpoint_explorer()
             .redfish_power_control_calls
             .lock()
             .unwrap()
-            .is_empty()
+            .as_slice(),
+        &[power_on],
     );
 
     let mut txn = env.pool.txn_begin().await?;
@@ -1642,19 +1651,21 @@ async fn test_report_and_error_write_failures_are_independent(
             .lock()
             .unwrap()
             .as_slice(),
-        &[(std::net::SocketAddr::new(failed_ip, 443), ResetType::On)]
+        &[power_on, power_on]
     );
     Ok(())
 }
 
 #[sqlx_test]
-async fn test_rejected_exploration_error_skips_only_its_remediation(
+async fn test_redfish_remediation_uses_current_endpoint_state(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
     let mut machines = vec![
         env.new_machine("02:00:00:00:13:01", "Vendor1"),
         env.new_machine("02:00:00:00:13:02", "Vendor2"),
+        env.new_machine("02:00:00:00:13:03", "Vendor3"),
+        env.new_machine("02:00:00:00:13:04", "Vendor4"),
     ];
     machines.discover_dhcp(env.api()).await?;
     let report = EndpointExplorationReport {
@@ -1684,13 +1695,14 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
 
     let mut endpoints = db::explored_endpoints::find_all(&env.pool).await?;
     endpoints.sort_by_key(|endpoint| endpoint.address);
-    assert_eq!(endpoints.len(), 2);
+    assert_eq!(endpoints.len(), 4);
     let stale_endpoint = &endpoints[0];
     let sibling_endpoint = &endpoints[1];
+    let removed_endpoint = &endpoints[2];
+    let paused_endpoint = &endpoints[3];
 
-    // Set `exploration_requested` to probe this endpoint first. The persistence
-    // loop sorts by IP, so rejecting the first write must still allow the
-    // sibling's update.
+    // Hold the first probe while the operator clears one report, removes one
+    // endpoint and pauses another.
     let mut txn = env.pool.txn_begin().await?;
     assert_eq!(
         db::explored_endpoints::re_explore_if_version_matches(
@@ -1706,7 +1718,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
     let explorer = env.test_site_explorer(SiteExplorerConfig {
         enabled: Arc::new(true.into()),
         retained_boot_interface_window: None,
-        explorations_per_run: 2,
+        explorations_per_run: 4,
         concurrent_explorations: 1,
         create_machines: Arc::new(false.into()),
         ..Default::default()
@@ -1750,6 +1762,11 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
                 .await?
                 .pop()
                 .unwrap();
+        let mut txn = env.pool.txn_begin().await?;
+        db::explored_endpoints::delete(&mut txn, removed_endpoint.address).await?;
+        db::explored_endpoints::set_pause_remediation(paused_endpoint.address, true, &mut txn)
+            .await?;
+        txn.commit().await?;
         blocker.release();
         Ok::<_, Box<dyn std::error::Error>>(cleared_endpoint)
     };
@@ -1761,7 +1778,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
 
     let mut persisted = db::explored_endpoints::find_all(&env.pool).await?;
     persisted.sort_by_key(|endpoint| endpoint.address);
-    assert_eq!(persisted.len(), 2);
+    assert_eq!(persisted.len(), 3);
     assert_eq!(cleared_endpoint.report.last_exploration_error, None);
     assert_eq!(
         cleared_endpoint.report_version.version_nr(),
@@ -1769,8 +1786,14 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
     );
     assert_eq!(persisted[0].report, cleared_endpoint.report);
     assert_eq!(persisted[0].report_version, cleared_endpoint.report_version);
-    assert_eq!(persisted[1].report.last_exploration_error, Some(error));
+    assert_eq!(
+        persisted[1].report.last_exploration_error.as_ref(),
+        Some(&error)
+    );
     assert_eq!(persisted[1].report.model, report.model);
+    assert_eq!(persisted[2].address, paused_endpoint.address);
+    assert!(persisted[2].pause_remediation);
+    assert_eq!(persisted[2].report.last_exploration_error, Some(error));
     assert_eq!(
         persisted[1].report_version.version_nr(),
         sibling_endpoint.report_version.version_nr() + 1,
@@ -1782,10 +1805,16 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
             .lock()
             .unwrap()
             .as_slice(),
-        &[(
-            std::net::SocketAddr::new(sibling_endpoint.address, 443),
-            ResetType::On,
-        )],
+        &[
+            (
+                std::net::SocketAddr::new(stale_endpoint.address, 443),
+                ResetType::On
+            ),
+            (
+                std::net::SocketAddr::new(sibling_endpoint.address, 443),
+                ResetType::On
+            ),
+        ],
     );
 
     let counts: HashMap<_, _> = env
@@ -1794,8 +1823,8 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
         .parsed_metrics("carbide_site_explorer_update_explored_endpoints_count")
         .into_iter()
         .collect();
-    assert_eq!(counts["{kind=\"endpoint_error_update_attempts\"}"], "2");
-    assert_eq!(counts["{kind=\"redfish_remediation_candidates\"}"], "1");
+    assert_eq!(counts["{kind=\"endpoint_error_update_attempts\"}"], "4");
+    assert_eq!(counts["{kind=\"redfish_remediation_candidates\"}"], "4");
     Ok(())
 }
 
