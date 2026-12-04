@@ -65,30 +65,31 @@ func (h GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
-	provider, tenant, apiErr := resolveRoutingProfileTenant(ctx, logger, h.dbSession, org, dbUser, c.Param("id"), true)
+	provider, tenant, ownTenant, apiErr := resolveRoutingProfileTenant(ctx, logger, h.dbSession, org, dbUser, c.Param("id"), true)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 	siteID := c.QueryParam("siteId")
 	site, err := common.GetSiteFromIDString(ctx, nil, siteID, h.dbSession)
 	if err != nil {
-		if errors.Is(err, cdb.ErrDoesNotExist) {
+		switch {
+		case errors.Is(err, common.ErrInvalidID):
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Site ID in query", nil)
+		case errors.Is(err, cdb.ErrDoesNotExist):
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find Site with ID specified in query", nil)
+		default:
+			logger.Error().Err(err).Msg("failed to retrieve Site")
+			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site", nil)
 		}
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Site ID in query", nil)
-	}
-	if site.Status != cdbm.SiteStatusRegistered {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in query must be in Registered state", nil)
-	}
-	if site.Config == nil || !site.Config.NativeNetworking {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in query must have native networking enabled", nil)
 	}
 
-	if provider != nil {
-		if site.InfrastructureProviderID != provider.ID {
+	if provider != nil && site.InfrastructureProviderID != provider.ID {
+		if !ownTenant {
 			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Site does not belong to org's Provider", nil)
 		}
-	} else {
+		provider = nil
+	}
+	if provider == nil {
 		hasSiteAccess, err := common.TenantHasSiteAccess(ctx, nil, h.dbSession, tenant, site.ID)
 		if err != nil {
 			logger.Error().Err(err).Msg("error checking Tenant access to Site")
@@ -97,6 +98,12 @@ func (h GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		if !hasSiteAccess {
 			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant does not have access to Site specified in query", nil)
 		}
+	}
+	if site.Status != cdbm.SiteStatusRegistered {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in query must be in Registered state", nil)
+	}
+	if site.Config == nil || !site.Config.NativeNetworking {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in query must have native networking enabled", nil)
 	}
 	stc, err := h.scp.GetClientByID(site.ID)
 	if err != nil {
@@ -110,7 +117,14 @@ func (h GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to verify privileges for Site", nil)
 	}
 
-	return tenantRoutingProfileResponse(c, ctx, logger, stc, tenant.Org, allowAlternatives)
+	current, apiErr := findRoutingProfileTenant(ctx, stc, tenant.Org)
+	if apiErr != nil {
+		logAPIError(logger, apiErr, "failed to retrieve Tenant routing profile")
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+	}
+	var response model.APITenantRoutingProfile
+	response.FromProto(current, allowAlternatives)
+	return c.JSON(http.StatusOK, response)
 }
 
 // UpdateTenantRoutingProfileHandler changes a Tenant's default at one Site.
@@ -153,7 +167,7 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
 
-	provider, tenant, apiErr := resolveRoutingProfileTenant(ctx, logger, h.dbSession, org, dbUser, c.Param("id"), false)
+	provider, tenant, ownTenant, apiErr := resolveRoutingProfileTenant(ctx, logger, h.dbSession, org, dbUser, c.Param("id"), false)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
@@ -176,10 +190,10 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site", nil)
 	}
 	if provider != nil && site.InfrastructureProviderID != provider.ID {
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Site does not belong to org's Provider", nil)
-	}
-	if site.Status != cdbm.SiteStatusRegistered || site.Config == nil || !site.Config.NativeNetworking {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site must be Registered with native networking enabled", nil)
+		if !ownTenant {
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Site does not belong to org's Provider", nil)
+		}
+		provider = nil
 	}
 	privileged, err := common.TenantHasTargetedInstanceCreation(ctx, nil, h.dbSession, tenant, &common.TenantPrivilegeScope{
 		SiteID: &site.ID,
@@ -190,6 +204,9 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	}
 	if provider == nil && !privileged {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant does not have Targeted Instance Creation capability enabled for Site", nil)
+	}
+	if site.Status != cdbm.SiteStatusRegistered || site.Config == nil || !site.Config.NativeNetworking {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site must be Registered with native networking enabled", nil)
 	}
 	stc, err := h.scp.GetClientByID(site.ID)
 	if err != nil {
@@ -212,46 +229,64 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	updated := &corev1.UpdateTenantResponse{}
 	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_UpdateTenant_FullMethodName, req.ToProto(current.Tenant), updated, "")
 	if apiErr != nil {
-		logAPIError(logger, apiErr, "failed to update Tenant routing profile")
 		if apiErr.Code == http.StatusNotFound {
 			apiErr.Code = http.StatusBadRequest
 		}
-		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		return tenantRoutingMutationError(c, logger, apiErr)
 	}
 	if updated.GetTenant().GetOrganizationId() != tenant.Org || updated.GetTenant().GetRoutingProfileType() != requestedName {
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Site returned incomplete or mismatched Tenant routing profile", nil)
+		return tenantRoutingMutationError(c, logger, cutil.NewAPIError(http.StatusInternalServerError, "Site returned incomplete or mismatched Tenant routing profile", nil))
 	}
-	return tenantRoutingProfileResponse(c, ctx, logger, stc, tenant.Org, privileged)
+
+	// An unprivileged Tenant's response lists only its default, which the update already confirmed.
+	refreshed := &corev1.FindTenantResponse{Tenant: updated.GetTenant()}
+	if privileged {
+		refreshed, apiErr = findRoutingProfileTenant(ctx, stc, tenant.Org)
+		if apiErr != nil {
+			logAPIError(logger, apiErr, "failed to retrieve Tenant routing profile after update")
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message+"; the default routing profile was updated, retrieve the Tenant routing profile before submitting another request", nil)
+		}
+	}
+	var response model.APITenantRoutingProfile
+	response.FromProto(refreshed, privileged)
+	return c.JSON(http.StatusOK, response)
 }
 
-func resolveRoutingProfileTenant(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, org string, dbUser *cdbm.User, id string, allowProviderViewer bool) (*cdbm.InfrastructureProvider, *cdbm.Tenant, *cutil.APIError) {
+// resolveRoutingProfileTenant returns the target Tenant and, when Provider rules may apply, the Provider.
+// ownTenant reports that the target is the org's own Tenant, which falls back to Tenant rules
+// wherever its Provider lacks a Ready account with that Tenant or does not own the Site.
+func resolveRoutingProfileTenant(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, org string, dbUser *cdbm.User, id string, allowProviderViewer bool) (provider *cdbm.InfrastructureProvider, tenant *cdbm.Tenant, ownTenant bool, apiErr *cutil.APIError) {
 	if id == "" || id == "current" {
-		tenant, apiErr := common.IsTenant(ctx, logger, dbSession, org, dbUser, nil)
-		return nil, tenant, apiErr
+		tenant, apiErr = common.IsTenant(ctx, logger, dbSession, org, dbUser, nil)
+		return nil, tenant, true, apiErr
 	}
 	provider, callerTenant, apiErr := common.IsProviderOrTenant(ctx, logger, dbSession, org, dbUser, allowProviderViewer, nil)
 	if apiErr != nil {
-		return nil, nil, apiErr
+		return nil, nil, false, apiErr
 	}
 
 	tenantID, err := uuid.Parse(id)
 	if err != nil {
-		return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Invalid Tenant ID in URL", nil)
+		return nil, nil, false, cutil.NewAPIError(http.StatusBadRequest, "Invalid Tenant ID in URL", nil)
 	}
+	ownTenant = callerTenant != nil && callerTenant.ID == tenantID
 	if provider == nil {
-		if callerTenant.ID != tenantID {
-			return nil, nil, cutil.NewAPIError(http.StatusForbidden, "Tenant ID does not match org's Tenant", nil)
+		if !ownTenant {
+			return nil, nil, false, cutil.NewAPIError(http.StatusForbidden, "Tenant ID does not match org's Tenant", nil)
 		}
-		return nil, callerTenant, nil
+		return nil, callerTenant, true, nil
 	}
 
-	tenant, err := cdbm.NewTenantDAO(dbSession).GetByID(ctx, nil, tenantID, nil)
-	if err != nil {
-		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return nil, nil, cutil.NewAPIError(http.StatusNotFound, "Could not find Tenant", nil)
+	tenant = callerTenant
+	if !ownTenant {
+		tenant, err = cdbm.NewTenantDAO(dbSession).GetByID(ctx, nil, tenantID, nil)
+		if err != nil {
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				return nil, nil, false, cutil.NewAPIError(http.StatusNotFound, "Could not find Tenant", nil)
+			}
+			logger.Error().Err(err).Msg("failed to retrieve Tenant")
+			return nil, nil, false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Tenant", nil)
 		}
-		logger.Error().Err(err).Msg("failed to retrieve Tenant")
-		return nil, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Tenant", nil)
 	}
 
 	accounts, _, err := cdbm.NewTenantAccountDAO(dbSession).GetAll(ctx, nil, cdbm.TenantAccountFilterInput{
@@ -262,16 +297,19 @@ func resolveRoutingProfileTenant(ctx context.Context, logger zerolog.Logger, dbS
 	}, nil)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Tenant Account")
-		return nil, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Tenant Account", nil)
+		return nil, nil, false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Tenant Account", nil)
+	}
+	if ownTenant && (len(accounts) == 0 || accounts[0].Status != cdbm.TenantAccountStatusReady) {
+		return nil, tenant, true, nil
 	}
 	if len(accounts) == 0 {
-		return nil, nil, cutil.NewAPIError(http.StatusForbidden, "Tenant is not associated with org's Provider", nil)
+		return nil, nil, false, cutil.NewAPIError(http.StatusForbidden, "Tenant is not associated with org's Provider", nil)
 	}
 	if accounts[0].Status != cdbm.TenantAccountStatusReady {
-		return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Tenant Account must be Ready", nil)
+		return nil, nil, false, cutil.NewAPIError(http.StatusBadRequest, "Tenant Account must be Ready", nil)
 	}
 
-	return provider, tenant, nil
+	return provider, tenant, ownTenant, nil
 }
 
 func findRoutingProfileTenant(ctx context.Context, stc tclient.Client, org string) (*corev1.FindTenantResponse, *cutil.APIError) {
@@ -289,15 +327,15 @@ func findRoutingProfileTenant(ctx context.Context, stc tclient.Client, org strin
 	return response, nil
 }
 
-func tenantRoutingProfileResponse(c echo.Context, ctx context.Context, logger zerolog.Logger, stc tclient.Client, org string, allowAlternatives bool) error {
-	current, apiErr := findRoutingProfileTenant(ctx, stc, org)
-	if apiErr != nil {
-		logAPIError(logger, apiErr, "failed to retrieve Tenant routing profile")
-		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+// tenantRoutingMutationError logs a failed update and returns its HTTP error,
+// warning the caller to retrieve the Tenant routing profile when the update may have committed.
+func tenantRoutingMutationError(c echo.Context, logger zerolog.Logger, apiErr *cutil.APIError) error {
+	logAPIError(logger, apiErr, "Tenant routing profile update failed")
+	message := apiErr.Message
+	if apiErr.Code >= http.StatusInternalServerError && apiErr.Code != http.StatusNotImplemented {
+		message += "; the update may have committed, retrieve the Tenant routing profile before submitting another request"
 	}
-	var response model.APITenantRoutingProfile
-	response.FromProto(current, allowAlternatives)
-	return c.JSON(http.StatusOK, response)
+	return cutil.NewAPIErrorResponse(c, apiErr.Code, message, nil)
 }
 
 // vpcRoutingProfileHandler provides shared dependencies and provider authorization
@@ -625,6 +663,11 @@ func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
 
+	provider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, h.dbSession, org, user, true, nil)
+	if apiErr != nil {
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+	}
+
 	req := model.APIVpcRoutingProfileGetAllRequest{
 		SiteID: c.QueryParam("siteId"),
 	}
@@ -640,11 +683,6 @@ func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 	if err != nil {
 		logger.Warn().Err(err).Msg("error validating site ID for routing profile query")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
-	}
-
-	provider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, h.dbSession, org, user, true, nil)
-	if apiErr != nil {
-		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 
 	// Echo retains escaped path parameters. Decode once, preserving '+' and case.
@@ -831,19 +869,20 @@ func (h siteRoutingProfileHandler) authorizeProfileDefinition(ctx context.Contex
 		return nil, 0, false, cutil.NewAPIError(http.StatusForbidden, "Site does not belong to org's Provider", nil)
 	}
 
-	if site.Status != cdbm.SiteStatusRegistered || site.Config == nil || !site.Config.NativeNetworking {
-		return nil, 0, false, cutil.NewAPIError(http.StatusBadRequest, "Site must be Registered with native networking enabled", nil)
-	}
-
 	// handle validation for privileged tenant case
 	if !providerOwnsSite {
-		hasAccess, accessErr := ValidateProviderOrTenantSiteAccess(ctx, logger, h.dbSession, site, provider, tenant)
+		hasAccess, accessErr := common.TenantHasTargetedInstanceCreation(ctx, nil, h.dbSession, tenant, &common.TenantPrivilegeScope{SiteID: &site.ID})
 		if accessErr != nil {
-			return nil, 0, false, accessErr
+			logger.Error().Err(accessErr).Msg("error resolving TargetedInstanceCreation for Tenant/Site")
+			return nil, 0, false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to resolve Tenant capability for Site due to DB error", nil)
 		}
 		if !hasAccess {
 			return nil, 0, false, cutil.NewAPIError(http.StatusForbidden, "Tenant does not have Targeted Instance Creation capability enabled for Site", nil)
 		}
+	}
+
+	if site.Status != cdbm.SiteStatusRegistered || site.Config == nil || !site.Config.NativeNetworking {
+		return nil, 0, false, cutil.NewAPIError(http.StatusBadRequest, "Site must be Registered with native networking enabled", nil)
 	}
 
 	stc, err := h.scp.GetClientByID(site.ID)

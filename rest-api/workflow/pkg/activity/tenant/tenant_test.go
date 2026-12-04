@@ -250,6 +250,38 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 			wantNoWorkflow:   true,
 		},
 		{
+			name: "test Tenant inventory processing, out-of-sync Tenant without a version",
+			fields: fields{
+				dbSession:        dbSession,
+				siteClientPool:   tSiteClientPool,
+				clientPoolClient: &tmocks.Client{},
+				env:              env,
+			},
+			args: args{
+				ctx:    ctx,
+				siteID: st.ID,
+				vpcInventory: &corev1.TenantInventory{
+					Tenants: []*corev1.Tenant{{
+						OrganizationId: pagedTenants[0].Org,
+						Metadata:       &corev1.Metadata{},
+					}},
+					Timestamp:       timestamppb.Now(),
+					InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+					InventoryPage: &corev1.InventoryPage{
+						CurrentPage: 1,
+						TotalPages:  2,
+						PageSize:    20,
+						TotalItems:  38,
+						ItemIds:     []string{pagedTenants[0].Org},
+					},
+				},
+			},
+			wantLogMessage:   "skipping Tenant update because Site did not report a Tenant version",
+			wantLogLevel:     "warn",
+			absentLogMessage: "workflow to update Tenant",
+			wantNoWorkflow:   true,
+		},
+		{
 			name:            "test paged Tenant inventory processing, empty inventory",
 			tenantsToCreate: []*cdbm.Tenant{pagedTenants[0]},
 			fields: fields{

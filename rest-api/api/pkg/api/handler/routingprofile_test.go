@@ -47,6 +47,7 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 		prepare       func(*testing.T, *tenantRoutingProfileFixture)
 		status        int
 		calls         int
+		commitWarning string
 	}{
 		{
 			name:          "tenant cannot select an unlisted profile",
@@ -66,13 +67,24 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 			calls:  1,
 		},
 		{
-			name:          "failure to read updated permissions propagates after one mutation",
+			name:          "failure to read updated permissions reports the committed update",
 			currentTenant: true,
 			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 				f.refreshErr = temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
 			},
-			status: http.StatusServiceUnavailable,
-			calls:  3,
+			status:        http.StatusServiceUnavailable,
+			calls:         3,
+			commitWarning: "the default routing profile was updated",
+		},
+		{
+			name:          "Core failure during update may have committed",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.updateErr = temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
+			},
+			status:        http.StatusServiceUnavailable,
+			calls:         2,
+			commitWarning: "the update may have committed",
 		},
 		{
 			name:          "privileged tenant updates its own default",
@@ -94,6 +106,16 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 			currentTenant: true,
 			prepare:       func(t *testing.T, f *tenantRoutingProfileFixture) { f.setPrivilege(t, false) },
 			status:        http.StatusForbidden,
+		},
+		{
+			name:          "unprivileged tenant cannot probe an unregistered site",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.setPrivilege(t, false)
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("status = ?", cdbm.SiteStatusPending).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusForbidden,
 		},
 		{
 			name:          "site denial overrides account privilege",
@@ -154,9 +176,9 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 			status:        http.StatusForbidden,
 		},
 		{
-			name:   "provider changes default with metadata and version preserved",
+			name:   "provider changes unprivileged default without rereading permissions",
 			status: http.StatusOK,
-			calls:  3,
+			calls:  2,
 		},
 		{
 			name: "configured profile is passed unchanged",
@@ -165,7 +187,7 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 				f.updated.Tenant.RoutingProfileType = cutil.GetPtr(f.profile)
 			},
 			status: http.StatusOK,
-			calls:  3,
+			calls:  2,
 		},
 		{
 			name:    "missing user",
@@ -190,6 +212,29 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 			prepare:       func(t *testing.T, f *tenantRoutingProfileFixture) { f.tenantID = f.tenant.ID.String() },
 			status:        http.StatusOK,
 			calls:         3,
+		},
+		{
+			name: "dual-role org updates its own Tenant by UUID under Provider rules at its own Site",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.org = f.tenant.Org
+				provider := f.addProviderRole(t)
+				common.TestBuildTenantAccount(t, f.db, provider, &f.tenant.ID, f.tenant.Org, cdbm.TenantAccountStatusReady, f.user)
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("infrastructure_provider_id = ?", provider.ID).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusOK,
+			calls:  2,
+		},
+		{
+			name:          "dual-role org updates its own Tenant by UUID under Tenant rules at another Provider's Site",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				provider := f.addProviderRole(t)
+				common.TestBuildTenantAccount(t, f.db, provider, &f.tenant.ID, f.tenant.Org, cdbm.TenantAccountStatusReady, f.user)
+				f.tenantID = f.tenant.ID.String()
+			},
+			status: http.StatusOK,
+			calls:  3,
 		},
 		{
 			name:          "tenant cannot update another tenant by UUID",
@@ -339,18 +384,20 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 			calls:  2,
 		},
 		{
-			name:    "empty mutation response is not success",
-			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.updated.Tenant = nil },
-			status:  http.StatusInternalServerError,
-			calls:   2,
+			name:          "empty mutation response is not success",
+			prepare:       func(t *testing.T, f *tenantRoutingProfileFixture) { f.updated.Tenant = nil },
+			status:        http.StatusInternalServerError,
+			calls:         2,
+			commitWarning: "the update may have committed",
 		},
 		{
 			name: "unchanged response is not success",
 			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 				f.updated.Tenant.RoutingProfileType = cutil.GetPtr("EXTERNAL")
 			},
-			status: http.StatusInternalServerError,
-			calls:  2,
+			status:        http.StatusInternalServerError,
+			calls:         2,
+			commitWarning: "the update may have committed",
 		},
 	}
 	for _, tc := range cases {
@@ -398,6 +445,12 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 			assert.Equal(t, tc.status, rec.Code, rec.Body.String())
 			require.Len(t, f.calls, tc.calls)
 			f.client.AssertExpectations(t)
+			if tc.commitWarning != "" {
+				assert.Contains(t, rec.Body.String(), tc.commitWarning)
+				assert.Contains(t, rec.Body.String(), "retrieve the Tenant routing profile before submitting another request")
+			} else {
+				assert.NotContains(t, rec.Body.String(), "retrieve the Tenant routing profile before submitting another request")
+			}
 			if tc.calls > 0 {
 				var read corev1.FindTenantRequest
 				require.NoError(t, protojson.Unmarshal(f.calls[0].RequestJSON, &read))
@@ -417,6 +470,8 @@ func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
 				} else {
 					assert.JSONEq(t, fmt.Sprintf(`{"defaultRoutingProfile":%q,"permittedRoutingProfiles":[%q]}`, f.profile, f.profile), rec.Body.String())
 				}
+			}
+			if tc.calls == 3 {
 				var read corev1.FindTenantRequest
 				require.NoError(t, protojson.Unmarshal(f.calls[2].RequestJSON, &read))
 				assert.Equal(t, f.tenant.Org, read.TenantOrganizationId)
@@ -432,29 +487,70 @@ func TestGetTenantRoutingProfileHandler_Handle(t *testing.T) {
 		current      bool
 		prepare      func(*testing.T, *tenantRoutingProfileFixture)
 		status       int
+		calls        int
+		message      string
 		wantProfiles string
 	}{
 		{name: "provider viewer reads linked tenant", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 			f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.ProviderViewerRole})
 			f.setPrivilege(t, true)
-		}, status: http.StatusOK, wantProfiles: `["external","internal"]`},
+		}, status: http.StatusOK, calls: 1, wantProfiles: `["external","internal"]`},
 		{name: "tenant with an allocation reads its own default without alternatives", tenantAdmin: true, current: true,
 			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 				common.TestBuildAllocation(t, f.db, f.site, f.tenant, "test allocation", f.user)
-			}, status: http.StatusOK, wantProfiles: `["external"]`},
+			}, status: http.StatusOK, calls: 1, wantProfiles: `["external"]`},
+		{name: "missing user", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.user = nil
+		}, status: http.StatusInternalServerError},
+		{name: "unknown site", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.siteID = uuid.NewString()
+		}, status: http.StatusBadRequest, message: "Could not find Site with ID specified in query"},
+		{name: "unregistered site", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			_, err := f.db.DB.NewUpdate().Model(f.site).Set("status = ?", cdbm.SiteStatusPending).WherePK().Exec(context.Background())
+			require.NoError(t, err)
+		}, status: http.StatusBadRequest, message: "Site specified in query must be in Registered state"},
+		{name: "site without native networking", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			_, err := f.db.DB.NewUpdate().Model(f.site).Set("config = NULL").WherePK().Exec(context.Background())
+			require.NoError(t, err)
+		}, status: http.StatusBadRequest, message: "Site specified in query must have native networking enabled"},
+		{name: "Core failure is returned", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.readErr = temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
+		}, status: http.StatusServiceUnavailable, calls: 1},
 		{name: "provider cannot read a foreign site", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 			other := common.TestBuildInfrastructureProvider(t, f.db, "Other", "other-provider", f.user)
 			_, err := f.db.DB.NewUpdate().Model(f.site).Set("infrastructure_provider_id = ?", other.ID).WherePK().Exec(context.Background())
 			require.NoError(t, err)
 		}, status: http.StatusForbidden},
+		{name: "provider cannot probe a foreign unregistered site", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			other := common.TestBuildInfrastructureProvider(t, f.db, "Other", "other-provider", f.user)
+			_, err := f.db.DB.NewUpdate().Model(f.site).Set("infrastructure_provider_id = ?", other.ID).Set("status = ?", cdbm.SiteStatusPending).WherePK().Exec(context.Background())
+			require.NoError(t, err)
+		}, status: http.StatusForbidden},
+		{name: "malformed site ID", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.siteID = "invalid"
+		}, status: http.StatusBadRequest, message: "Invalid Site ID in query"},
 		{name: "provider requires linked account", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 			_, err := f.db.DB.NewUpdate().Model(f.account).Set("tenant_id = NULL").WherePK().Exec(context.Background())
 			require.NoError(t, err)
 		}, status: http.StatusForbidden},
 		{name: "tenant admin reads its own routing profile by UUID", tenantAdmin: true, prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 			f.setPrivilege(t, true)
-		}, status: http.StatusOK, wantProfiles: `["external","internal"]`},
+		}, status: http.StatusOK, calls: 1, wantProfiles: `["external","internal"]`},
+		{name: "dual-role org reads its own Tenant by UUID without a Tenant Account from its own Provider", tenantAdmin: true, prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.addProviderRole(t)
+			f.setPrivilege(t, true)
+		}, status: http.StatusOK, calls: 1, wantProfiles: `["external","internal"]`},
+		{name: "dual-role org reads its own Tenant by UUID under Tenant rules at another Provider's Site", tenantAdmin: true, prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			provider := f.addProviderRole(t)
+			common.TestBuildTenantAccount(t, f.db, provider, &f.tenant.ID, f.tenant.Org, cdbm.TenantAccountStatusReady, f.user)
+			f.setPrivilege(t, true)
+		}, status: http.StatusOK, calls: 1, wantProfiles: `["external","internal"]`},
 		{name: "tenant admin needs site access to read by its own UUID", tenantAdmin: true, status: http.StatusForbidden},
+		{name: "tenant without site access cannot probe an unregistered site", tenantAdmin: true, current: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("status = ?", cdbm.SiteStatusPending).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			}, status: http.StatusForbidden},
 		{name: "tenant admin cannot read another tenant by UUID", tenantAdmin: true, prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
 			f.setPrivilege(t, true)
 			other := common.TestBuildTenant(t, f.db, "Other Tenant", "other-tenant", f.user)
@@ -475,27 +571,32 @@ func TestGetTenantRoutingProfileHandler_Handle(t *testing.T) {
 			if tc.prepare != nil {
 				tc.prepare(t, f)
 			}
-			if tc.status == http.StatusOK {
-				f.expectProxy(t, corev1.Forge_FindTenant_FullMethodName, f.current, nil)
+			if tc.calls > 0 {
+				f.expectProxy(t, corev1.Forge_FindTenant_FullMethodName, f.current, f.readErr)
 			}
 			e := echo.New()
 			handler := NewGetTenantRoutingProfileHandler(f.db, f.scp)
-			e.GET("/org/:orgName/nico/tenant/:id/routing-profile", func(c echo.Context) error {
+			withUser := func(c echo.Context) error {
 				c.Set("user", f.user)
 				return handler.Handle(c)
-			})
+			}
+			e.GET("/org/:orgName/nico/tenant/current/routing-profile", withUser)
+			e.GET("/org/:orgName/nico/tenant/:id/routing-profile", withUser)
 			rec := httptest.NewRecorder()
 			path := fmt.Sprintf("/org/%s/nico/tenant/%s/routing-profile?siteId=%s", f.org, f.tenantID, f.siteID)
 			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 			require.Equal(t, tc.status, rec.Code, rec.Body.String())
-			if tc.status == http.StatusOK {
-				assert.JSONEq(t, `{"defaultRoutingProfile":"external","permittedRoutingProfiles":`+tc.wantProfiles+`}`, rec.Body.String())
-				require.Len(t, f.calls, 1)
+			if tc.message != "" {
+				assert.Contains(t, rec.Body.String(), tc.message)
+			}
+			require.Len(t, f.calls, tc.calls)
+			if tc.calls > 0 {
 				var read corev1.FindTenantRequest
 				require.NoError(t, protojson.Unmarshal(f.calls[0].RequestJSON, &read))
 				assert.Equal(t, f.tenant.Org, read.TenantOrganizationId)
-			} else {
-				assert.Empty(t, f.calls)
+			}
+			if tc.status == http.StatusOK {
+				assert.JSONEq(t, `{"defaultRoutingProfile":"external","permittedRoutingProfiles":`+tc.wantProfiles+`}`, rec.Body.String())
 			}
 		})
 	}
@@ -603,6 +704,12 @@ func (f *tenantRoutingProfileFixture) setPrivilege(t *testing.T, enabled bool) {
 		},
 	})
 	require.NoError(t, err)
+}
+
+func (f *tenantRoutingProfileFixture) addProviderRole(t *testing.T) *cdbm.InfrastructureProvider {
+	t.Helper()
+	f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.TenantAdminRole, authz.ProviderAdminRole})
+	return common.TestBuildInfrastructureProvider(t, f.db, "Tenant's Provider", f.org, f.user)
 }
 
 func TestGetVPCRoutingProfileHandler_Handle(t *testing.T) {
@@ -1248,6 +1355,18 @@ func TestGetAllSiteRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			},
 		},
 		{
+			name:    "unprivileged tenant cannot probe an unregistered site",
+			tenant:  true,
+			status:  http.StatusForbidden,
+			calls:   0,
+			message: "Tenant does not have Targeted Instance Creation capability enabled for Site",
+			prepare: func(t *testing.T, f *profileQueryFixture) {
+				f.setPrivilege(t, false)
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("status = ?", cdbm.SiteStatusPending).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+		},
+		{
 			name:   "site denial overrides account grant",
 			tenant: true,
 			status: http.StatusForbidden,
@@ -1799,6 +1918,16 @@ func TestGetSiteRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 				f.query.Set("minimumAccessTier", "5")
 			},
 		},
+		{
+			name:   "wrong role is rejected before query validation",
+			tenant: false,
+			status: http.StatusForbidden,
+			calls:  0,
+			prepare: func(t *testing.T, f *profileQueryFixture) {
+				f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, nil)
+				f.query.Set("minimumAccessTier", "5")
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1874,12 +2003,6 @@ type profileQueryFixture struct {
 	namesErr          error
 	profilesErr       error
 	defaultProfileErr error
-}
-
-func (f *profileQueryFixture) addProviderRole(t *testing.T) {
-	t.Helper()
-	f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.TenantAdminRole, authz.ProviderAdminRole})
-	common.TestBuildInfrastructureProvider(t, f.db, "Tenant's Provider", f.org, f.user)
 }
 
 func newProfileQueryFixture(t *testing.T, tenant bool) *profileQueryFixture {

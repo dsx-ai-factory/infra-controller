@@ -196,6 +196,9 @@ func (mt ManageTenant) CreateOrUpdateTenantOnSite(ctx context.Context, siteID uu
 		} else {
 			logger.Info().Str("Workflow ID", we.GetID()).Msg("triggered workflow to create Tenant")
 		}
+	} else if controllerTenant.Version == "" {
+		// Core rejects an empty version, and omitting it would let a stale snapshot overwrite newer metadata.
+		logger.Warn().Msg("skipping Tenant update because Site did not report a Tenant version")
 	} else {
 		workflowOptions := client.StartWorkflowOptions{
 			ID:        "site-tenant-update-" + tenant.Org,

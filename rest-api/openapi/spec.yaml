@@ -580,6 +580,10 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
     patch:
@@ -590,9 +594,11 @@ paths:
       description: |-
         Change the current Tenant's default VPC routing profile at one Site. Requires `TENANT_ADMIN` authorization and effective TargetedInstanceCreation for this Tenant at the requested Site.
 
-        A Tenant can select only a profile whose access tier is numerically greater than or equal to that of its current default routing profile; otherwise, the request fails with 403. Unset tiers count as zero. After a Tenant moves to a higher tier, it cannot select broader profiles for its default or for new VPCs. Only the Provider can restore a broader default.
+        A Tenant can select only a profile whose access tier is numerically greater than or equal to that of its current default routing profile; otherwise, the request fails with 403. Unset tiers count as zero. After a Tenant moves to a numerically higher tier (lower access level), it cannot select broader profiles (those with lower numeric access tiers) for its default or for new VPCs. Only the Provider can restore a broader default.
 
         The Tenant must have no active FNN VPCs when changing the profile.
+
+        If Core accepts the update but the permitted profiles cannot then be retrieved, the request fails with the retrieval error, and its message states that the default was updated.
 
       requestBody:
         required: true
@@ -620,10 +626,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '500':
+          description: The request failed or Core returned an invalid acknowledgement. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
           $ref: '#/components/responses/GenericHttpError'
         '503':
+          description: Core or the Site Agent is unavailable. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
           $ref: '#/components/responses/GenericHttpError'
         '504':
+          description: The request exceeded its time budget. A submitted update may still commit; retrieve the Tenant routing profile before another request.
           $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/tenant/account':
     parameters:
@@ -823,7 +832,7 @@ paths:
       operationId: get-tenant-routing-profile
       description: |-
         Retrieve a Tenant's default and permitted VPC routing profiles at a registered Site with native networking enabled.
-        A `TENANT_ADMIN` can read its own Tenant's profile at a Site the Tenant can access. A `PROVIDER_ADMIN` or `PROVIDER_VIEWER` can read a Tenant's profile when the Provider owns the Site and the Tenant has a Ready account with that Provider.
+        A `TENANT_ADMIN` can read its own Tenant's profile at a Site the Tenant can access. A `PROVIDER_ADMIN` or `PROVIDER_VIEWER` can read a Tenant's profile when the Provider owns the Site and the Tenant has a Ready account with that Provider. When a user with `TENANT_ADMIN` and a Provider role reads the org's own Tenant, the Provider rule applies if the Provider owns the Site and has a Ready account with that Tenant; otherwise, the `TENANT_ADMIN` rule applies.
         The result includes alternatives only when the Tenant has effective TargetedInstanceCreation at the Site.
       tags:
         - Tenant
@@ -864,8 +873,10 @@ paths:
 
         The Tenant must have no active FNN VPCs when changing the profile.
 
+        If the Tenant has effective TargetedInstanceCreation at the Site, the response lists its permitted profiles, which are retrieved after the update. If Core accepts the update but they cannot be retrieved, the request fails with the retrieval error, and its message states that the default was updated. Otherwise, the response lists only the new default.
+
         A `TENANT_ADMIN` can update its own Tenant by UUID under the same privilege and profile restrictions as [the current Tenant endpoint](#tag/Tenant/operation/update-current-tenant-routing-profile).
-        A `PROVIDER_ADMIN` can update a Tenant with a Ready account linked to the Provider that owns the Site. The Site must be Registered with native networking enabled.
+        A `PROVIDER_ADMIN` can update a Tenant with a Ready account linked to the Provider that owns the Site. When a user with both `TENANT_ADMIN` and `PROVIDER_ADMIN` updates the org's own Tenant, the `PROVIDER_ADMIN` rule applies if the Provider owns the Site and has a Ready account with that Tenant; otherwise, the `TENANT_ADMIN` restrictions apply. The Site must be Registered with native networking enabled.
       requestBody:
         required: true
         content:
@@ -892,10 +903,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '500':
+          description: The request failed or Core returned an invalid acknowledgement. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
           $ref: '#/components/responses/GenericHttpError'
         '503':
+          description: Core or the Site Agent is unavailable. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
           $ref: '#/components/responses/GenericHttpError'
         '504':
+          description: The request exceeded its time budget. A submitted update may still commit; retrieve the Tenant routing profile before another request.
           $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/tenant/account/{accountId}':
     parameters:
@@ -21754,7 +21768,7 @@ components:
     TenantRoutingProfile:
       title: TenantRoutingProfile
       type: object
-      description: Site-scoped VPC routing profiles available to the current Tenant
+      description: Site-scoped VPC routing profiles available to a Tenant
       properties:
         defaultRoutingProfile:
           type: string
