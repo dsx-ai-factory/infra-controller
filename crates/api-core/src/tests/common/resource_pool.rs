@@ -234,10 +234,18 @@ impl RemotePoolFixture {
     /// `start_ipv6` moves the optional DPU IPv6 loopback pool to the provider.
     /// The three provisioned values can be exposed incrementally by growth.
     pub(in crate::tests) async fn start_ipv6(database: PgPool) -> eyre::Result<Self> {
+        Self::start_ipv6_pool(database, model::resource_pool::common::LOOPBACK_IP_V6).await
+    }
+
+    /// Give the selected address pool an IPv6-only provider and a matching definition.
+    pub(in crate::tests) async fn start_ipv6_pool(
+        database: PgPool,
+        pool_name: &'static str,
+    ) -> eyre::Result<Self> {
         let mut fixture = Self::start_with_typed_values(
             database,
             &[RemotePool {
-                name: model::resource_pool::common::LOOPBACK_IP_V6,
+                name: pool_name,
                 start: 0xa,
                 auto_assign: true,
             }],
@@ -252,7 +260,7 @@ impl RemotePoolFixture {
         // Address fixtures are not registered until initialize; replace the
         // generic fixture's IPv4 declaration with this pool's actual family.
         fixture.definitions.insert(
-            model::resource_pool::common::LOOPBACK_IP_V6.to_owned(),
+            pool_name.to_owned(),
             ResourcePoolDef {
                 pool_type: ResourcePoolType::Ipv6,
                 prefix: None,

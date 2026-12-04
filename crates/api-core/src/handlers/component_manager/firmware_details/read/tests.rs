@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use carbide_instrument::testing::capture_logs;
-use carbide_test_support::{Check, check_values};
+use carbide_test_support::{Check, check_values, value_scenarios};
 use component_manager::firmware_inventory::{FirmwareComponent, FirmwareInventoryEntry};
 use component_manager::firmware_jobs::FirmwareJobObservation;
 use model::firmware::FirmwareComponentType;
@@ -369,8 +369,10 @@ fn host_targets_preserve_component_names_and_typed_references() {
     );
 }
 
-/// Wire conversion preserves recorded targets and times; replacement requests
-/// do not inherit current-work metadata, and NVOS recovery keeps its own handle.
+/// Wire conversion preserves job and recovery handles, timestamps, request
+/// sources, and initiators when an unsafe object ID is omitted. Current work and
+/// replacement requests keep independent targets and times so clients can follow
+/// each operation.
 #[test]
 fn stored_actions_preserve_recorded_metadata_and_target_variants() {
     use self::rpc::component_firmware_work_target::Target as WorkTarget;
@@ -383,19 +385,20 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
 
     check_values(
         [
+            // Object ID filtering must leave host targets and request metadata alone.
             Check {
                 scenario: "host mapper preserves the supplied request version and metadata",
                 input: (
-                    CurrentFirmwareWork {
+                    vec![CurrentFirmwareWork {
                         work: FirmwareWork::Host {
                             component: Some(FirmwareComponentType::Bmc),
-                            version: Some("current-host-version".into()),
+                            version: Some("current:host/version".into()),
                         },
                         job_id: Some("scout-task".into()),
                         started_at: Some(started_at),
                         password_recovery_job_id: None,
-                    },
-                    FirmwareRequestEvidence {
+                    }],
+                    vec![FirmwareRequestEvidence {
                         source: FirmwareRequestSource::HostReprovision,
                         work: FirmwareWork::Host {
                             component: None,
@@ -403,14 +406,14 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                         },
                         requested_at: Some(requested_at),
                         initiator: Some("host-operator".into()),
-                    },
+                    }],
                 ),
                 expect: rpc::ComponentStoredFirmwareActions {
                     current: vec![rpc::ComponentCurrentFirmwareWork {
                         target: Some(rpc::ComponentFirmwareWorkTarget {
                             target: Some(WorkTarget::Host(rpc::ComponentHostFirmwareTarget {
                                 component: Some("bmc".into()),
-                                version: Some("current-host-version".into()),
+                                version: Some("current:host/version".into()),
                                 component_ref: Some(rpc::HostFirmwareComponentRef {
                                     r#type: rpc::HostFirmwareComponentType::Bmc as i32,
                                     drive_model: None,
@@ -436,33 +439,33 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                     ..Default::default()
                 },
             },
+            // Current work and replacement requests remain independent: omit the
+            // unsafe current ID while retaining the safe request and legacy absence.
             Check {
-                scenario: "firmware-object request preserves absent legacy metadata",
+                scenario: "firmware-object keeps a safe request and absent metadata",
                 input: (
-                    CurrentFirmwareWork {
+                    vec![CurrentFirmwareWork {
                         work: FirmwareWork::FirmwareObject {
-                            object_id: Some("submitted-object".into()),
+                            object_id: Some("https://artifacts.example/current-object".into()),
                         },
                         job_id: Some("firmware-job".into()),
                         started_at: None,
                         password_recovery_job_id: None,
-                    },
-                    FirmwareRequestEvidence {
+                    }],
+                    vec![FirmwareRequestEvidence {
                         source: FirmwareRequestSource::RackMaintenance,
                         work: FirmwareWork::FirmwareObject {
                             object_id: Some("requested-object".into()),
                         },
                         requested_at: None,
                         initiator: None,
-                    },
+                    }],
                 ),
                 expect: rpc::ComponentStoredFirmwareActions {
                     current: vec![rpc::ComponentCurrentFirmwareWork {
                         target: Some(rpc::ComponentFirmwareWorkTarget {
                             target: Some(WorkTarget::FirmwareObject(
-                                rpc::ComponentFirmwareObjectTarget {
-                                    object_id: Some("submitted-object".into()),
-                                },
+                                rpc::ComponentFirmwareObjectTarget { object_id: None },
                             )),
                         }),
                         job_id: Some("firmware-job".into()),
@@ -484,10 +487,12 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                     ..Default::default()
                 },
             },
+            // Withholding a replacement NVOS ID must preserve current image work,
+            // recovery handles, and the request's explicitly empty initiator.
             Check {
-                scenario: "NVOS keeps image and recovery handles and a recorded empty initiator",
+                scenario: "NVOS keeps its current ID and empty request initiator",
                 input: (
-                    CurrentFirmwareWork {
+                    vec![CurrentFirmwareWork {
                         work: FirmwareWork::Nvos {
                             object_id: Some("submitted-image".into()),
                             version: Some("current-nvos-version".into()),
@@ -495,16 +500,16 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                         job_id: Some("image-job".into()),
                         started_at: Some(started_at),
                         password_recovery_job_id: Some("recovery-job".into()),
-                    },
-                    FirmwareRequestEvidence {
+                    }],
+                    vec![FirmwareRequestEvidence {
                         source: FirmwareRequestSource::SwitchReprovision,
                         work: FirmwareWork::Nvos {
-                            object_id: Some("requested-image".into()),
+                            object_id: Some("https://artifacts.example/requested-image".into()),
                             version: None,
                         },
                         requested_at: Some(requested_at),
                         initiator: Some(String::new()),
-                    },
+                    }],
                 ),
                 expect: rpc::ComponentStoredFirmwareActions {
                     current: vec![rpc::ComponentCurrentFirmwareWork {
@@ -522,7 +527,7 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                         source: rpc::ComponentFirmwareRequestSource::SwitchReprovision as i32,
                         target: Some(rpc::ComponentFirmwareWorkTarget {
                             target: Some(WorkTarget::Nvos(rpc::ComponentNvosFirmwareTarget {
-                                object_id: Some("requested-image".into()),
+                                object_id: None,
                                 version: None,
                             })),
                         }),
@@ -532,13 +537,140 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                     ..Default::default()
                 },
             },
+            // The other two caller/target paths must also withhold unsafe IDs.
+            // Mixed actions preserve ordering, an already absent ID, and populated
+            // request metadata; the version's colon and slash remain unchanged.
+            Check {
+                scenario: "withheld and absent IDs preserve their actions and metadata",
+                input: (
+                    vec![
+                        CurrentFirmwareWork {
+                            work: FirmwareWork::Nvos {
+                                object_id: Some(
+                                    "https://user:private-token@artifacts.example/image".into(),
+                                ),
+                                version: Some("current:nvos/version".into()),
+                            },
+                            job_id: Some("image-job".into()),
+                            started_at: Some(started_at),
+                            password_recovery_job_id: Some("recovery-job".into()),
+                        },
+                        CurrentFirmwareWork {
+                            work: FirmwareWork::FirmwareObject { object_id: None },
+                            job_id: None,
+                            started_at: None,
+                            password_recovery_job_id: None,
+                        },
+                    ],
+                    vec![FirmwareRequestEvidence {
+                        source: FirmwareRequestSource::RackMaintenance,
+                        work: FirmwareWork::FirmwareObject {
+                            object_id: Some(
+                                "https://user:private-token@artifacts.example/fw".into(),
+                            ),
+                        },
+                        requested_at: Some(requested_at),
+                        initiator: Some("rack-operator".into()),
+                    }],
+                ),
+                expect: rpc::ComponentStoredFirmwareActions {
+                    current: vec![
+                        rpc::ComponentCurrentFirmwareWork {
+                            target: Some(rpc::ComponentFirmwareWorkTarget {
+                                target: Some(WorkTarget::Nvos(rpc::ComponentNvosFirmwareTarget {
+                                    object_id: None,
+                                    version: Some("current:nvos/version".into()),
+                                })),
+                            }),
+                            job_id: Some("image-job".into()),
+                            started_at: Some(started_at.into()),
+                            password_recovery_job_id: Some("recovery-job".into()),
+                        },
+                        rpc::ComponentCurrentFirmwareWork {
+                            target: Some(rpc::ComponentFirmwareWorkTarget {
+                                target: Some(WorkTarget::FirmwareObject(
+                                    rpc::ComponentFirmwareObjectTarget { object_id: None },
+                                )),
+                            }),
+                            job_id: None,
+                            started_at: None,
+                            password_recovery_job_id: None,
+                        },
+                    ],
+                    outstanding_requests: vec![rpc::ComponentFirmwareRequest {
+                        source: rpc::ComponentFirmwareRequestSource::RackMaintenance as i32,
+                        target: Some(rpc::ComponentFirmwareWorkTarget {
+                            target: Some(WorkTarget::FirmwareObject(
+                                rpc::ComponentFirmwareObjectTarget { object_id: None },
+                            )),
+                        }),
+                        requested_at: Some(requested_at.into()),
+                        initiator: Some("rack-operator".into()),
+                    }],
+                    ..Default::default()
+                },
+            },
         ],
         |(current, request)| {
             stored_actions(StoredFirmwareActions {
-                current: vec![current],
-                outstanding_requests: vec![request],
+                current,
+                outstanding_requests: request,
             })
         },
+    );
+}
+
+/// Display filtering must hide locations and structured input without rewriting
+/// safe opaque IDs. Each group protects a distinct way private input could be
+/// mistaken for an ID; the action conversion test covers the caller wiring.
+#[test]
+fn displayed_firmware_object_ids_exclude_private_input() {
+    value_scenarios!(run = |id: &str| displayable_firmware_object_id(id.to_owned());
+        // Inspection trims edge whitespace and permits interior U+0085 whitespace;
+        // neither that inspection nor unquoting may rewrite accepted bytes.
+        "accepted bytes stay exact" {
+            "\t fw-é%41\u{0085}id\r\n" => Some("\t fw-é%41\u{0085}id\r\n".into()),
+            r#""fw\u002d1""# => Some(r#""fw\u002d1""#.into()),
+        }
+        // A nonempty stored ID does not become absent just because inspection trims it.
+        "whitespace-only ID stays exact" { " \t " => Some(" \t ".into()) }
+        // Absent identity must not become a displayed empty string.
+        "empty ID has no identity" { "" => None }
+        // Escaped locations remain withheld after decoding.
+        "quoted location" { r#""https:\/\/user:private-token@artifacts.example/fw""# => None }
+        // A Unicode escape must reveal its forbidden delimiter before inspection.
+        "quoted Unicode path delimiter" { r#""fw\u002fprivate-token""# => None }
+        // Repeated unquoting would turn this nested quoted value into an accepted ID.
+        "nested quotes are not decoded twice" { r#""\"fw-1\"""# => None }
+        // A valid string prefix does not make trailing non-JSON input displayable.
+        "quoted value with trailing data" { r#""fw-1" trailing"# => None }
+        // Rust rejects malformed UTF-16 rather than accepting Go's replacement character.
+        "unpaired UTF-16 escape" { r#""fw-\ud800""# => None }
+        // Structured text may be embedded after an otherwise ordinary prefix.
+        "inline payload" { r#"fw {"token":"private-token"}"# => None }
+        // Bracketed input must not rely on quotes or braces to be rejected.
+        "bracketed payload" { "[private-token]" => None }
+        // Locations need not have a scheme, and a scheme need not have slashes.
+        "relative path" { "images/fw.bin" => None }
+        "scheme without path" { "mailto:private-token" => None }
+        // Backslash paths have no forward slash for the URI guard to catch.
+        "backslash path" { r"images\private-token" => None }
+        // Query, userinfo, and fragment text can each expose credentials by itself.
+        "URI metadata delimiters" {
+            "fw?private-token" => None,
+            "user@private-token" => None,
+            "fw#private-token" => None,
+        }
+        // Assignment syntax can expose a token without any URI delimiter.
+        "credential assignment" { "token=private-token" => None }
+        // Invisible text must not make an unsafe value look like an ordinary ID.
+        "format character" { "fw\u{200b}private-token" => None }
+        "embedded ASCII control" { "fw\nprivate-token" => None }
+        // A C1 control is neither ASCII nor the permitted whitespace exception.
+        "embedded C1 control" { "fw\u{009f}private-token" => None }
+        // Inspect every escape: a valid first escape must not hide a malformed later one.
+        "later malformed percent escape" { "fw%41%2z" => None }
+        "incomplete percent escape" { "fw%2" => None }
     );
 }
 

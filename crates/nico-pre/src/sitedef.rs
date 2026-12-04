@@ -99,7 +99,7 @@ impl DecisionValue {
 
 /// A string as a YAML plain scalar when YAML reads it back unchanged, else double-quoted
 /// with `"` and `\` escaped. Option names are plain words; this guards the odd one.
-fn yaml_scalar(s: &str) -> String {
+pub(crate) fn yaml_scalar(s: &str) -> String {
     let plain = !s.is_empty()
         && !s.starts_with([
             ' ', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"',

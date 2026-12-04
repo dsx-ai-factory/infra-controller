@@ -117,6 +117,10 @@ jobs:
         timeout-minutes: 5
         run: node --test .github/ci/test_pr_push.cjs
 
+      - name: Test commit verification
+        timeout-minutes: 5
+        run: node --test .github/ci/test_commit_verification.cjs
+
       - name: Check Core CI concurrency policy
         run: bash scripts/check-ci-concurrency.sh core
 
@@ -146,6 +150,9 @@ jobs:
 
       - name: Test Scout interface readiness
         run: python3 -B pxe/tests/test_scout_network.py
+
+      - name: Test Scout update checks
+        run: python3 -B pxe/tests/test_scout_updates.py
 
       - name: Check Core CI final-gate inventory
         run: python3 -B .github/ci/check_ci_gate.py inventory --policy core .github/workflows/ci.yaml
@@ -283,15 +290,25 @@ jobs:
             build_container:
               - 'dev/docker/Dockerfile.build-container-x86_64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             runtime_container:
               - 'dev/docker/Dockerfile.runtime-container-x86_64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/configure-kea-runtime.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             runtime_container_aarch64:
               - 'dev/docker/Dockerfile.runtime-container-aarch64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/configure-kea-runtime.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             build_container_aarch64:
               - 'dev/docker/Dockerfile.build-container-aarch64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             build_artifacts_x86_64:
               - 'dev/docker/Dockerfile.build-artifacts-container-x86_64'
             build_artifacts_aarch64:
@@ -2631,7 +2648,7 @@ jobs:
       - name: Validate IPv6 Prometheus scrape configuration
         run: |
           set -euo pipefail
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml python3-tomli
           # Use upstream promtool with Kubernetes discovery, matching kube-prometheus-stack 59.1.0.
           prometheus_version=2.52.0
@@ -2826,7 +2843,7 @@ jobs:
 
       - name: Test Core legacy alias namespaces
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml python3-tomli
           PATH="/usr/bin:${PATH}" bash helm-prereqs/tests/setup-legacy-alias-namespaces_test.sh
 
@@ -3122,7 +3139,7 @@ jobs:
 
       - name: Test nico-dhcp-server listener command
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-dhcp-server/tests/test_listener_command.py
 
@@ -3135,7 +3152,7 @@ jobs:
 
       - name: Test nico-fmds listener command
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-fmds/tests/test_listener_command.py
 
@@ -3151,13 +3168,13 @@ jobs:
       # proven rather than read.
       - name: Test nico-unbound-local nic-init command
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-unbound-local/tests/test_nic_init_command.py
 
       - name: Test site-controller OTEL configuration
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml jq
           /usr/bin/python3 -B bluefield/otel/site-controller/otel-agent/test_render_pod.py
           /usr/bin/python3 -B bluefield/otel/site-controller/otel-agent/test_resolve_host.py

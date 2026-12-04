@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct GenericAmi<'a> {
@@ -181,8 +182,10 @@ impl GenericAmi<'_> {
                 .build()
             })
             .collect(),
-            host_bmc_inventory_id: Some("HostBMC_0".to_string()),
-            host_uefi_inventory_id: Some("HostBIOS_0".to_string()),
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "HostBMC_0".into(),
+                uefi_inventory_id: Some("HostBIOS_0".into()),
+            }),
             ..Default::default()
         }
     }

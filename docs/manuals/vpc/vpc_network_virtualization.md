@@ -47,7 +47,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 │  DPU (BlueField, running HBN / Cumulus Linux)                           │
 │                                                                         │
 │  loopback (lo-ip pool)     ◄── VTEP for underlay BGP EVPN peering       │
-│  per-VPC loopback          ◄── VTEP used as EVPN next-hop in VPC VRF    │
+│  per-VPC loopback          ◄── Loopback address in the VPC VRF          │
 │    (vpc-dpu-lo pool)                                                    │
 │                                                                         │
 │  VPC VRF  ◄─── VPC VNI (vpc-vni or external-vpc-vni pool)               │
@@ -67,7 +67,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 | Component | Pool / Config field | Role |
 | --------- | ------------------- | ---- |
 | DPU loopback IP | `lo-ip` pool | VTEP address for underlay BGP peering and EVPN sessions with route servers or TOR switches |
-| Per-VPC DPU loopback IP | `vpc-dpu-lo` pool | Per-VPC VTEP; used as the EVPN next-hop for type-5 routes in that VPC's VRF |
+| Per-VPC DPU loopback IP | `vpc-dpu-lo` pool | Loopback address on this DPU in the VPC’s VRF |
 | VPC VNI | `vpc-vni` pool (internal VPCs) or `external-vpc-vni` pool (external VPCs) | Identifies the VXLAN L3 tunnel and forms the native route-target `<datacenter_asn>:<vpc_vni>` |
 | DPU BGP ASN | `fnn-asn` pool | Per-DPU ASN allocated from the pool; used in BGP session setup and route-target construction |
 | Site BGP ASN | `asn` in the API server config | Ethernet-virtualization ASN; still present in the config but superseded by per-DPU ASNs |
@@ -115,7 +115,7 @@ The handler proceeds as follows:
 1. **Resolve the routing profile**. When an instance is allocated, the VPC's routing profile is
    looked up in `fnn.routing_profiles`. If the profile name is not defined there, the DPU
    configuration call fails.
-1. **Allocate or retrieve the per-VPC loopback IP** from the `vpc-dpu-lo` pool.
+1. **Allocate or retrieve the per-VPC loopback IP** from `vpc-dpu-lo` when `fnn.use_vpc_vrf_loopback` is enabled.
 1. **Build tenant interface configs**, including VLAN IDs, VNI, gateway, prefixes, and the FQDN
    derived from the instance hostname or its IP address.
 1. **Assemble the response**, including:
@@ -398,7 +398,7 @@ with the network team before proceeding to the next.
 <Step title="Configure IP pools">
 
 - [ ] Define the `lo-ip` pool for DPU loopback IPs. One IP per DPU.
-- [ ] Define the `vpc-dpu-lo` pool for per-VPC DPU loopback IPs. One IP per DPU per VPC.
+- [ ] When `fnn.use_vpc_vrf_loopback` is enabled, size `vpc-dpu-lo` for one address per distinct (DPU, VPC) pair.
 - [ ] Define the `fnn-asn` pool for per-DPU BGP ASNs. One ASN per DPU.
 
 Refer to [IP Resource Pools](../networking/ip_resource_pools.md) for sizing guidance.
@@ -503,4 +503,4 @@ For routing-profile-specific troubleshooting, see
 | Intra-VPC connectivity works but internet access fails | `route_target_imports` missing or network not advertising the expected route-target |
 | Internet access works but no return traffic | Network VRF has no matching import for the VPC's [export RTs](#export-route-targets-and-return-path-reachability) |
 | All connectivity fails after adding a second VPC | VNI pool exhausted; check pool capacity in [VNI Resource Pools](vni_resource_pools.md) |
-| `vpc-dpu-lo` allocation error | Per-VPC DPU loopback pool exhausted; check [IP Resource Pools](../networking/ip_resource_pools.md) |
+| `vpc-dpu-lo` allocation error | For Integrated `ResourceExhausted` (`pool vpc-dpu-lo-ip`), check eligible capacity in `vpc-dpu-lo`. For `FailedPrecondition`, read the details. A busy DPU or outstanding allocation can clear on a later poll. Refer to [IP Resource Pools](../networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips). |

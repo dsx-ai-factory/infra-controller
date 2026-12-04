@@ -3222,8 +3222,18 @@ fn setup_env(ctx: &Ctx) -> eyre::Result<Outcome> {
     // required one (`NICO_SKIP_DFP`) would pass every check above; it warns here.
     // A variable the command line itself expands (`--core-values "$CORE_VALUES"`) is read,
     // by the shell rather than setup.sh.
+    // `$CORE` is not `$CORE_VALUES`: the name ends where a character that cannot continue
+    // it begins.
     let referenced = |k: &str| {
-        setup.command.contains(&format!("${k}")) || setup.command.contains(&format!("${{{k}"))
+        ["$", "${"].iter().any(|open| {
+            setup
+                .command
+                .match_indices(&format!("{open}{k}"))
+                .any(|(i, found)| {
+                    !setup.command[i + found.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+        })
     };
     let unknown: Vec<&str> = setup
         .env
@@ -3823,6 +3833,21 @@ mod setup_tests {
                 observed_has: "not read by setup.sh: NICO_SKIP_DFP",
             },
             Case {
+                name: "a variable that is a prefix of one the command expands is not read",
+                splices: &[
+                    (
+                        "    KUBECONFIG: ~/.kube/site1\n",
+                        "    KUBECONFIG: ~/.kube/site1\n    CORE: values\n",
+                    ),
+                    (
+                        COMMAND,
+                        "command: ./setup.sh -y --core-values \"$CORE_VALUES\" --metallb-config values/metallb-config.yaml --skip-rms",
+                    ),
+                ],
+                pass: false,
+                observed_has: "not read by setup.sh: CORE",
+            },
+            Case {
                 name: "a variable assigned on the command line counts as set",
                 splices: &[
                     ("    NICO_DPF_DPU_INTERFACE: ens1f0np0\n", ""),
@@ -4224,6 +4249,16 @@ fn metallb_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
         }
     }
 
+    // Notes that hold in either mode, read before the modes part.
+    // With every pool `autoAssign: false`, a Service pinning nothing gets no VIP.
+    if !m.pools.is_empty() && m.pools.iter().all(|p| !p.auto_assign) {
+        restricted.push(
+            "every IPAddressPool has autoAssign: false, so a LoadBalancer Service with no loadBalancerIPs pin and no address-pool request gets no VIP"
+                .to_string(),
+        );
+    }
+    restricted.extend(vip_notes);
+
     // One announcement mode: MetalLB is set up here over BGP or in L2, not both, and
     // setup.sh's preflight refuses a manifest carrying both.
     if !m.peers.is_empty() && !m.l2_advertisements.is_empty() {
@@ -4478,13 +4513,6 @@ fn metallb_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
             ));
         }
     }
-    // With every pool `autoAssign: false`, a Service pinning nothing gets no VIP.
-    if !m.pools.is_empty() && m.pools.iter().all(|p| !p.auto_assign) {
-        restricted.push(
-            "every IPAddressPool has autoAssign: false, so a LoadBalancer Service with no loadBalancerIPs pin and no address-pool request gets no VIP"
-                .to_string(),
-        );
-    }
     let pool_names: Vec<&str> = m.pools.iter().map(|p| p.name.as_str()).collect();
     let mut observed = format!(
         "{} VIPs in {} pools ({}); {}",
@@ -4503,7 +4531,6 @@ fn metallb_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
             unevaluated.join(", ")
         ));
     }
-    restricted.extend(vip_notes);
     if !problems.is_empty() {
         Ok(Outcome::Fail {
             observed: format!("{observed}; {}", problems.join("; ")),
@@ -9819,7 +9846,12 @@ fn helm_prereqs_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
         Some(got) => {
             let mut listed: Vec<String> = got.split(',').map(|s| canonical(s.trim())).collect();
             listed.sort();
-            let mut want: Vec<String> = ntp_vips.iter().map(|v| canonical(v)).collect();
+            // A dual-stack pin names both addresses in one annotation, as Kea lists them.
+            let mut want: Vec<String> = ntp_vips
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(|v| canonical(v.trim()))
+                .collect();
             want.sort();
             if !want.is_empty() && listed != want {
                 problems.push(format!(
@@ -10379,6 +10411,36 @@ fn compare_derived(
 
 #[cfg(test)]
 mod rules_tests {
+    /// A dual-stack nico-ntp pin names both addresses in one annotation; Kea's `ntpServer`
+    /// lists them one by one, and the two agree.
+    #[test]
+    fn a_dual_stack_ntp_pin_matches_the_kea_ntp_servers_listed_per_address() {
+        use super::*;
+        use crate::fixture::{Example, observed};
+        let core = "helm-prereqs/values/nico-core.yaml";
+        let ex = Example::new();
+        ex.splice(
+            core,
+            "    perPodAnnotations:\n      - metallb.universe.tf/loadBalancerIPs: 10.10.126.199\n",
+            "    ipFamilyPolicy: RequireDualStack\n    ipFamilies: [IPv4, IPv6]\n    perPodAnnotations:\n      - metallb.universe.tf/loadBalancerIPs: 10.10.126.199,2001:db8::123\n",
+        );
+        ex.splice(
+            core,
+            "ntpServer: 10.10.126.199,10.10.126.200,10.10.126.201",
+            "ntpServer: 10.10.126.199,2001:db8::123,10.10.126.200,10.10.126.201",
+        );
+        let o = ex.run(helm_prereqs_rules);
+        let obs = observed(&o);
+        assert!(!obs.contains("the nico-ntp VIPs are"), "observed `{obs}`");
+        ex.splice(
+            core,
+            "ntpServer: 10.10.126.199,2001:db8::123,10.10.126.200,10.10.126.201",
+            "ntpServer: 10.10.126.199,10.10.126.200,10.10.126.201",
+        );
+        let o = ex.run(helm_prereqs_rules);
+        let obs = observed(&o);
+        assert!(obs.contains("the nico-ntp VIPs are"), "observed `{obs}`");
+    }
     use super::*;
     use crate::fixture::{Example, observed};
 
@@ -12078,6 +12140,36 @@ mod rules_tests {
         std::fs::write(&path, serde_yaml::to_string(&list).unwrap()).unwrap();
         let o = ex.run(metallb_rules);
         assert!(matches!(o, Outcome::Pass(_)), "{o:?}");
+    }
+
+    /// The notes that hold in either mode (every pool `autoAssign: false`, a pin MetalLB
+    /// may not assign) reach the L2 row as they do the BGP row.
+    #[test]
+    fn l2_mode_keeps_the_notes_shared_with_bgp() {
+        use serde::Deserialize as _;
+        let ex = Example::new();
+        let path = ex.path("helm-prereqs/values/metallb-config.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut docs: Vec<String> = serde_yaml::Deserializer::from_str(&text)
+            .map(|d| serde_yaml::Value::deserialize(d).unwrap())
+            .filter(|v| v.get("kind").and_then(serde_yaml::Value::as_str) == Some("IPAddressPool"))
+            .map(|mut v| {
+                v["spec"]["autoAssign"] = serde_yaml::Value::Bool(false);
+                serde_yaml::to_string(&v).unwrap()
+            })
+            .collect();
+        docs.push(
+            "apiVersion: metallb.io/v1beta1\nkind: L2Advertisement\nmetadata:\n  name: all\nspec: {}\n"
+                .to_string(),
+        );
+        std::fs::write(&path, docs.join("---\n")).unwrap();
+        let o = ex.run(metallb_rules);
+        assert!(matches!(o, Outcome::Warn { .. }), "{o:?}");
+        let obs = observed(&o);
+        assert!(
+            obs.contains("L2 mode") && obs.contains("every IPAddressPool has autoAssign: false"),
+            "observed `{obs}`"
+        );
     }
 
     #[test]

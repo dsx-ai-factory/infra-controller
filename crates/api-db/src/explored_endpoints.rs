@@ -483,6 +483,7 @@ pub struct ExploredBmcMetadata {
     pub vendor: Option<String>,
     pub ipmi_port: Option<u16>,
     pub serial_console_ssh_port: Option<u16>,
+    pub serial_console_ipmi_port: Option<u16>,
 }
 
 pub async fn lookup_bmc_metadata_by_ip(
@@ -491,25 +492,36 @@ pub async fn lookup_bmc_metadata_by_ip(
 ) -> Result<ExploredBmcMetadata, DatabaseError> {
     let query = "SELECT exploration_report ->> 'Vendor' AS vendor, \
                  exploration_report #>> '{Managers,0,IpmiPort}' AS ipmi_port, \
-                 exploration_report #>> '{Systems,0,SerialConsoleSshPort}' AS serial_console_ssh_port \
+                 exploration_report #>> '{Systems,0,SerialConsoleSshPort}' AS serial_console_ssh_port, \
+                 exploration_report #>> '{Systems,0,SerialConsoleIpmiPort}' AS serial_console_ipmi_port \
                  FROM explored_endpoints WHERE address = $1";
 
-    let metadata: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(query)
+    #[derive(FromRow)]
+    struct MetadataRow {
+        vendor: Option<String>,
+        ipmi_port: Option<String>,
+        serial_console_ssh_port: Option<String>,
+        serial_console_ipmi_port: Option<String>,
+    }
+    let metadata = sqlx::query_as::<_, MetadataRow>(query)
         .bind(address)
         .fetch_optional(db_reader)
         .await
         .map_err(|e| DatabaseError::new("explored_endpoints lookup_bmc_metadata_by_ip", e))?;
 
-    Ok(metadata.map_or_else(
-        ExploredBmcMetadata::default,
-        |(vendor, ipmi_port, serial_console_ssh_port)| ExploredBmcMetadata {
-            vendor,
-            ipmi_port: ipmi_port.and_then(|port| port.parse().ok()),
-            serial_console_ssh_port: serial_console_ssh_port
-                .and_then(|port| port.parse().ok())
-                .filter(|port| *port != 0),
-        },
-    ))
+    let console_port = |value: Option<String>| {
+        value
+            .and_then(|v| v.parse::<std::num::NonZeroU16>().ok())
+            .map(std::num::NonZeroU16::get)
+    };
+    Ok(
+        metadata.map_or_else(ExploredBmcMetadata::default, |row| ExploredBmcMetadata {
+            vendor: row.vendor,
+            ipmi_port: row.ipmi_port.and_then(|port| port.parse().ok()),
+            serial_console_ssh_port: console_port(row.serial_console_ssh_port),
+            serial_console_ipmi_port: console_port(row.serial_console_ipmi_port),
+        }),
+    )
 }
 
 /// Reads the hardware class recorded for an endpoint, distinguishing a class
