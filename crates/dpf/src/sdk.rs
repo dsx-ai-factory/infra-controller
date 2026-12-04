@@ -1544,6 +1544,93 @@ pub fn build_effective_dpu_interfaces(
     interfaces
 }
 
+/// Extends a topology-free static inventory so every retained static VF chains the DHCP server.
+///
+/// The legacy static inventory gives VF0 through VF7 both HBN and DHCP endpoints, while VF8
+/// through VF13 are HBN-only, so tenants on those VFs get no address unless they configure a
+/// static IP. This opt-in adds the missing `d_pf0vfN_if` DHCP endpoint to every static VF that
+/// already has an HBN endpoint. Each added endpoint consumes one SF from the legacy
+/// `dpf.pf_total_sf_reserved` pool and adds one DHCP ServiceInterface, so enabling it on an
+/// existing site is an inventory transition that requires DPU re-ingestion. The function is
+/// idempotent and leaves physical ports, PFs and intercept-topology inventories unchanged.
+pub fn with_dhcp_on_all_static_vfs(
+    mut interfaces: Vec<DpuServiceInterfaceTemplateDefinition>,
+) -> Vec<DpuServiceInterfaceTemplateDefinition> {
+    for interface in &mut interfaces {
+        if !matches!(interface.iface_type, DpuServiceInterfaceTemplateType::Vf) {
+            continue;
+        }
+        let Some(chains) = interface.chained_svc_if.as_mut() else {
+            continue;
+        };
+        let has_hbn = chains
+            .iter()
+            .any(|(service, _)| service == DOCA_HBN_SERVICE_NAME);
+        let has_dhcp = chains
+            .iter()
+            .any(|(service, _)| service == DHCP_SERVER_SERVICE_NAME);
+        if has_hbn && !has_dhcp {
+            chains.push((
+                DHCP_SERVER_SERVICE_NAME.to_string(),
+                format!("d_{}_if", interface.name),
+            ));
+        }
+    }
+    interfaces
+}
+
+/// Highest VF ID that the topology-free static inventory may claim with
+/// [`with_static_vfs_through_vf15`]. Matches the intercept-bridging `vf_id <= 15` bound.
+const STATIC_INVENTORY_MAX_VF_ID: u32 = 15;
+
+/// Extends a topology-free static inventory with `pf0vf14` and `pf0vf15`, each chaining HBN and
+/// the DHCP server.
+///
+/// The legacy static inventory claims VF0 through VF13 although BF3 and generic BF4 provision 16
+/// host VFs by default and the topology-free DHCP ACL already covers `pf0vf0_if` through
+/// `pf0vf15_if`. Instances admitted on VF14 or VF15 therefore get neither an HBN port nor a DHCP
+/// endpoint. This opt-in adds each missing VF directly after its predecessor, only while the
+/// VF ID is below `num_of_vfs` and not above VF15, using the same names intercept bridging uses
+/// (`pf0vfN_if`, `d_pf0vfN_if`). Each added VF consumes two SFs from the legacy
+/// `dpf.pf_total_sf_reserved` pool, adds one HBN interface, and adds two ServiceInterfaces, so
+/// enabling it on an existing site is an inventory transition that requires DPU re-ingestion.
+/// The function is idempotent and leaves inventories without the preceding static VF, such as
+/// intercept-topology inventories, unchanged.
+pub fn with_static_vfs_through_vf15(
+    mut interfaces: Vec<DpuServiceInterfaceTemplateDefinition>,
+    num_of_vfs: u32,
+) -> Vec<DpuServiceInterfaceTemplateDefinition> {
+    for vf_id in 14..=STATIC_INVENTORY_MAX_VF_ID.min(num_of_vfs.saturating_sub(1)) {
+        let name = format!("pf0vf{vf_id}");
+        if interfaces.iter().any(|interface| interface.name == name) {
+            continue;
+        }
+        // Insert after the preceding static VF so the inventory keeps its VF order. Without that
+        // VF this is not the static layout, so leave it unchanged.
+        let previous = format!("pf0vf{}", vf_id - 1);
+        let Some(position) = interfaces.iter().position(|interface| {
+            interface.name == previous
+                && matches!(interface.iface_type, DpuServiceInterfaceTemplateType::Vf)
+        }) else {
+            break;
+        };
+        interfaces.insert(
+            position + 1,
+            DpuServiceInterfaceTemplateDefinition {
+                iface_type: DpuServiceInterfaceTemplateType::Vf,
+                pf_id: 0,
+                vf_id: i64::from(vf_id),
+                chained_svc_if: Some(vec![
+                    (DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if")),
+                    (DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if")),
+                ]),
+                name,
+            },
+        );
+    }
+    interfaces
+}
+
 /// Builds the interface inventory for a deployment's platform profile.
 ///
 /// Without intercept bridging, BF3 and generic BF4 derive their inventory from
@@ -5340,6 +5427,195 @@ mod tests {
                 126 => (14, 18, 18, 9, 1),
             }
         );
+    }
+
+    /// Verifies the opt-in chains DHCP on every retained static VF without touching other entries.
+    #[test]
+    fn dhcp_on_all_static_vfs_chains_every_retained_static_vf() {
+        let legacy = build_effective_dpu_interfaces(16, None);
+        let extended = with_dhcp_on_all_static_vfs(legacy.clone());
+
+        // VF8 through VF13 gain a DHCP endpoint: 9 legacy DHCP endpoints become 15.
+        assert_eq!(interface_counts(&legacy), (14, 18, 18, 9, 1));
+        assert_eq!(interface_counts(&extended), (14, 18, 18, 15, 1));
+        for vf_id in 0..=13 {
+            let name = format!("pf0vf{vf_id}");
+            let interface = extended
+                .iter()
+                .find(|interface| interface.name == name)
+                .expect("static VF should be present");
+            let chains = interface
+                .chained_svc_if
+                .as_ref()
+                .expect("VF should chain services");
+            assert!(chains.contains(&(DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if"))));
+            assert!(
+                chains.contains(&(DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if"))),
+                "{name} should chain the DHCP server"
+            );
+        }
+
+        // Physical ports and PFs are unchanged, and applying the opt-in twice adds nothing.
+        for (before, after) in legacy.iter().zip(&extended) {
+            if !matches!(before.iface_type, DpuServiceInterfaceTemplateType::Vf) {
+                assert_eq!(before, after);
+            }
+        }
+        assert_eq!(with_dhcp_on_all_static_vfs(extended.clone()), extended);
+    }
+
+    /// Verifies the opt-in respects the provisioned VF count and leaves intercept inventories alone.
+    #[test]
+    fn dhcp_on_all_static_vfs_follows_inventory_it_is_given() {
+        // With eight hardware VFs, only VF0 through VF7 exist and already have DHCP.
+        let eight = build_effective_dpu_interfaces(8, None);
+        assert_eq!(with_dhcp_on_all_static_vfs(eight.clone()), eight);
+
+        // A configured intercept inventory already chains DHCP on every selected VF.
+        let topology = configured_topology();
+        let configured = build_effective_dpu_interfaces(16, Some(&topology));
+        assert_eq!(with_dhcp_on_all_static_vfs(configured.clone()), configured);
+    }
+
+    /// Verifies the extra DHCP endpoints must fit the legacy pool, so a too-small pool fails at
+    /// startup instead of leaving DHCP pods without SFs on the DPU.
+    #[test]
+    fn dhcp_on_all_static_vfs_must_fit_legacy_sf_pool() {
+        let interfaces = with_dhcp_on_all_static_vfs(build_deployment_dpu_interfaces(
+            DpuDeploymentType::Bf3,
+            16,
+            None,
+        ));
+        assert!(calculate_pf_total_sf(&interfaces, None, DEFAULT_PF_TOTAL_SF_RESERVED, 0).is_err());
+        assert_eq!(calculate_pf_total_sf(&interfaces, None, 40, 0).unwrap(), 40);
+    }
+
+    /// Verifies the VF14/VF15 opt-in claims each missing VF in order with HBN and DHCP, without
+    /// touching any other entry.
+    #[test]
+    fn static_vfs_through_vf15_claims_vf14_and_vf15_in_order() {
+        let legacy = with_dhcp_on_all_static_vfs(build_effective_dpu_interfaces(16, None));
+        let extended = with_static_vfs_through_vf15(legacy.clone(), 16);
+
+        // Two VFs gain one HBN and one DHCP endpoint each: 18 HBN become 20, 15 DHCP become 17.
+        assert_eq!(interface_counts(&legacy), (14, 18, 18, 15, 1));
+        assert_eq!(interface_counts(&extended), (16, 20, 20, 17, 1));
+
+        // VF14 and VF15 follow VF13 directly and use the intercept-bridging endpoint names.
+        let names: Vec<_> = extended
+            .iter()
+            .map(|interface| interface.name.as_str())
+            .collect();
+        let vf13 = names
+            .iter()
+            .position(|name| *name == "pf0vf13")
+            .expect("static VF13 should be present");
+        assert_eq!(&names[vf13..vf13 + 3], ["pf0vf13", "pf0vf14", "pf0vf15"]);
+        for vf_id in 14..=15 {
+            let name = format!("pf0vf{vf_id}");
+            let interface = extended
+                .iter()
+                .find(|interface| interface.name == name)
+                .expect("claimed VF should be present");
+            assert!(matches!(
+                interface.iface_type,
+                DpuServiceInterfaceTemplateType::Vf
+            ));
+            assert_eq!((interface.pf_id, interface.vf_id), (0, i64::from(vf_id)));
+            assert_eq!(
+                interface.chained_svc_if,
+                Some(vec![
+                    (DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if")),
+                    (DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if")),
+                ])
+            );
+        }
+
+        // Every pre-existing entry is unchanged, and applying the opt-in twice adds nothing.
+        let without_claimed: Vec<_> = extended
+            .iter()
+            .filter(|interface| interface.name != "pf0vf14" && interface.name != "pf0vf15")
+            .cloned()
+            .collect();
+        assert_eq!(without_claimed, legacy);
+        assert_eq!(with_static_vfs_through_vf15(extended.clone(), 16), extended);
+    }
+
+    /// Verifies the VF14/VF15 opt-in follows the provisioned VF count, stops at VF15, and leaves
+    /// inventories without the static layout alone.
+    #[test]
+    fn static_vfs_through_vf15_follows_inventory_it_is_given() {
+        value_scenarios!(
+            run = |num_of_vfs| interface_counts(&with_static_vfs_through_vf15(
+                build_effective_dpu_interfaces(num_of_vfs, None),
+                num_of_vfs,
+            ));
+            "hardware without VF14" {
+                // VF14 does not exist, so nothing is claimed.
+                8 => (8, 12, 12, 9, 1),
+                14 => (14, 18, 18, 9, 1),
+            }
+
+            "hardware with VF14 only" {
+                15 => (15, 19, 19, 10, 1),
+            }
+
+            "default and maximum VF population" {
+                // VF15 is the highest claimed VF, matching the intercept-bridging bound.
+                16 => (16, 20, 20, 11, 1),
+                126 => (16, 20, 20, 11, 1),
+            }
+        );
+
+        // A configured intercept inventory has no static VF entries and stays unchanged.
+        let topology = configured_topology();
+        let configured = build_effective_dpu_interfaces(16, Some(&topology));
+        assert_eq!(
+            with_static_vfs_through_vf15(configured.clone(), 16),
+            configured
+        );
+    }
+
+    /// Verifies VF14 and VF15 stay below HBN's interface limit and must fit the legacy pool, so a
+    /// too-small pool fails at startup instead of leaving services without SFs on the DPU.
+    #[test]
+    fn static_vfs_through_vf15_fits_hbn_limit_and_must_fit_legacy_sf_pool() {
+        for (deployment_type, hbn, endpoints) in [
+            (DpuDeploymentType::Bf3, 19, 37),
+            (DpuDeploymentType::Bf4Generic, 20, 38),
+        ] {
+            let interfaces = with_static_vfs_through_vf15(
+                with_dhcp_on_all_static_vfs(build_deployment_dpu_interfaces(
+                    deployment_type,
+                    16,
+                    None,
+                )),
+                16,
+            );
+            let (_, _, hbn_count, dhcp_count, fmds_count) = interface_counts(&interfaces);
+            assert_eq!(hbn_count, hbn, "{deployment_type:?}");
+            assert!(
+                hbn_count <= MAX_HBN_SERVICE_INTERFACES,
+                "{deployment_type:?}"
+            );
+            assert_eq!(
+                hbn_count + dhcp_count + fmds_count,
+                endpoints,
+                "{deployment_type:?}"
+            );
+
+            let endpoints = u32::try_from(endpoints).unwrap();
+            assert!(
+                calculate_pf_total_sf(&interfaces, None, endpoints - 1, 0).is_err(),
+                "{deployment_type:?}"
+            );
+            assert_eq!(
+                calculate_pf_total_sf(&interfaces, None, endpoints, 0).unwrap(),
+                endpoints,
+                "{deployment_type:?}"
+            );
+            assert_eq!(calculate_pf_total_sf(&interfaces, None, 48, 0).unwrap(), 48);
+        }
     }
 
     /// Verifies configured intercept bridging is the complete PF/VF inventory and service policy.
