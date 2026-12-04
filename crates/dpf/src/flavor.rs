@@ -409,7 +409,7 @@ fn bf4_pf_variable(controller_id: u8, pf_id: u8) -> String {
 /// * `partial_multiplane_enabled` enables maintenance initialization for Cerebro interfaces.
 // The OVS scripts have strict checks to exit on failure. DPF will retry the
 // entire OVS scripts operation on failure. This includes the
-// initialize-sox-maintenance script for the newer cerebro based implementation.
+// initialize-spx-maintenance.sh script for the newer cerebro based implementation.
 fn get_bf4_astra_ovs_defaults(
     topology: Option<&DpfInterceptBridging>,
     service_vpc_slots: ServiceVpcSlots,
@@ -419,7 +419,7 @@ fn get_bf4_astra_ovs_defaults(
     // remain stable, while resolving configured PF identities before the fixed scripts mutate OVS.
     let mut script = String::from("#!/bin/bash\n");
     if topology.is_some() || !service_vpc_slots.is_empty() {
-        // Stop after a required stage fails because later topology setup assumes it completed.
+        // Stop after a required stage fails because later topology or slot setup assumes it completed.
         script.push_str("set -e\n");
     }
     append_pre_ovs_hook(&mut script);
@@ -968,8 +968,8 @@ pub fn flavor_bf4_astra(
 /// Production Astra template builder called by the SDK with the resolved topology, interface
 /// inventory, and site-level partial-multiplane setting. Topology and inventory may be absent.
 ///
-/// Keeping both inputs here ensures the OVS bootstrap and DHCP ACL consume the same PF/VF
-/// projection as the generated ServiceInterfaces and service chains.
+/// Callers must supply SDK-resolved inputs so the OVS bootstrap and DHCP ACL consume the same
+/// PF/VF projection as the generated ServiceInterfaces and service chains.
 /// The DPF operator renders this template for each DPU and creates the resulting DPUFlavor.
 ///
 /// # Arguments
