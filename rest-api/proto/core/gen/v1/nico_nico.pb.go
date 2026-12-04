@@ -83530,9 +83530,10 @@ func (*ForgeAgentControlResponse_MlxDeviceLockdown_Unlock) isForgeAgentControlRe
 }
 
 // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-// The report has no correlation token. Core keeps it only when the report's
-// own timestamp is at least as new as the stored inventory, and acknowledges
-// an older report without replacing that inventory.
+// The report has no correlation token. A confirmed empty inventory is accepted
+// only if Scout collected it after firmware activation and Core is still
+// requesting inventory. Among eligible reports, an older
+// collection timestamp is acknowledged without replacing the stored inventory.
 type ForgeAgentControlResponse_MlxDeviceInfoReport struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields

@@ -406,6 +406,7 @@ async fn poll_firmware_task() {
         &Instrumentation::noop(),
         script_poll,
         None,
+        &mut false,
     ))
     .await;
     assert!(!format!("{logs:?}").contains("staging-path-signature"));

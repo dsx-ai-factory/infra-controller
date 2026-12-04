@@ -67,6 +67,7 @@ mod firmware_update_tests;
 /// fixed message instead.
 async fn create_device_report_request(
     machine_id: MachineId,
+    budget: discovery::RunningVersionBudget,
 ) -> Result<Option<PublishMlxDeviceReportRequest>, String> {
     let config = SupervisorConfig::from_env()
         .map_err(|_| "firmware supervisor configuration is invalid".to_string())?;
@@ -74,14 +75,14 @@ async fn create_device_report_request(
         // Core compares collection time with its post-activation boundary. Keep
         // it before the query so an in-flight inventory cannot appear fresh.
         let mut report = MlxDeviceReport::new();
-        report.devices = discovery::discover_pci_devices_bounded().await?;
+        report.devices = discovery::discover_pci_devices_with_budget(budget).await?;
         Ok(report)
     })
     .await
 }
 
-/// Retry the startup inventory until Core accepts it. A firmware claim can
-/// outlive Scout, so deferring the first query must not discard the publication.
+/// Keep startup inventory pending while firmware owns the hardware. A confirmed
+/// empty scan finishes locally, and a populated scan finishes when Core accepts it.
 pub(super) async fn publish_device_report_if_pending(
     config: &Options,
     machine_id: MachineId,
@@ -90,7 +91,7 @@ pub(super) async fn publish_device_report_if_pending(
 ) {
     publish_pending_device_report(
         pending,
-        create_device_report_request(machine_id),
+        create_device_report_request(machine_id, discovery::RunningVersionBudget::Startup),
         |request| async {
             publish_mlx_device_report(config, request)
                 .await
@@ -101,15 +102,18 @@ pub(super) async fn publish_device_report_if_pending(
     .await;
 }
 
-/// `publish_requested_device_report` answers Core's `MlxDeviceInfoReport`
-/// action with the same whole-host inventory Scout publishes at startup.
+/// Answer Core's inventory request, including for a host with no NICs.
+/// The requested scan gives the running-version readers more time than startup.
 pub(super) async fn publish_requested_device_report(
     config: &Options,
     machine_id: MachineId,
+    startup_pending: &mut bool,
 ) -> CarbideClientResult<()> {
-    publish_requested_report(create_device_report_request(machine_id), |request| {
-        publish_mlx_device_report(config, request)
-    })
+    publish_requested_report(
+        startup_pending,
+        create_device_report_request(machine_id, discovery::RunningVersionBudget::Requested),
+        |request| publish_mlx_device_report(config, request),
+    )
     .await
 }
 
@@ -117,6 +121,7 @@ pub(super) async fn publish_requested_device_report(
 /// run again on a later poll. Query and publication failures return errors,
 /// which the action's result records.
 async fn publish_requested_report<PublishFuture>(
+    startup_pending: &mut bool,
     query: impl std::future::Future<Output = Result<Option<PublishMlxDeviceReportRequest>, String>>,
     publish: impl FnOnce(PublishMlxDeviceReportRequest) -> PublishFuture,
 ) -> CarbideClientResult<()>
@@ -131,6 +136,8 @@ where
         return Ok(());
     };
     publish(request).await?;
+    // Core acknowledged this collection. It may already have a newer report.
+    *startup_pending = false;
     Ok(())
 }
 
@@ -155,6 +162,16 @@ async fn publish_pending_device_report<PublishFuture>(
             return;
         }
     };
+    // Core accepts an empty host only when the controller has requested inventory.
+    // An empty startup scan has nothing to announce.
+    if request
+        .report
+        .as_ref()
+        .is_some_and(|report| report.devices.is_empty())
+    {
+        *pending = false;
+        return;
+    }
     match publish(request).await {
         Ok(response) => {
             *pending = false;
@@ -3334,45 +3351,61 @@ mod tests {
         assert!(has_unresolved_firmware_claim(&config).unwrap());
     }
 
-    /// Unknown completion during MST alias resolution must survive the inventory
-    /// wrapper, keeping later queries out until the operator reconciles it.
+    /// A stuck inventory tool retains the hardware claim even after its error is
+    /// converted for the report. Later Scout polls must defer to that claim.
     #[tokio::test]
     async fn startup_inventory_uncertainty_keeps_host_exclusion() {
         use libmlx::firmware::error::{AttemptError, AttemptFailure};
 
-        let directory = firmware_state_directory();
-        let config = SupervisorConfig {
-            state_directory: directory.path().to_path_buf(),
-            ..Default::default()
-        };
-        let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
-            .parse()
+        type InventoryError =
+            fn(discovery::DeviceQueryAttemptError) -> discovery::DeviceDiscoveryError;
+        let readers: [(&str, InventoryError); 2] = [
+            // A lost mst status result leaves that process unresolved after MFT exits.
+            (
+                "mst status",
+                discovery::DeviceDiscoveryError::MstQueryAttempt,
+            ),
+            // A driver read can remain blocked across its timeout during a reset.
+            (
+                "cat fw_ver",
+                discovery::DeviceDiscoveryError::RunningVersionAttempt,
+            ),
+        ];
+        for (command, error_kind) in readers {
+            let directory = firmware_state_directory();
+            let config = SupervisorConfig {
+                state_directory: directory.path().to_path_buf(),
+                ..Default::default()
+            };
+            let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+                .parse()
+                .unwrap();
+            let error = create_device_report_request_with_query(machine_id, &config, async {
+                Err(error_kind(
+                    AttemptError::Started {
+                        command: command.into(),
+                        status: None,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        reason: AttemptFailure::Io(std::io::Error::other("lost process status")),
+                        cleanup_errors: Vec::new(),
+                    }
+                    .into(),
+                ))
+            })
+            .await
+            .expect_err("unknown inventory process must not produce a report");
+            assert!(error.contains("process completion is unknown"));
+            assert!(error.contains(command), "{error}");
+            assert!(error.contains("lost process status"), "{error}");
+            assert!(has_unresolved_firmware_claim(&config).unwrap());
+            let next = create_device_report_request_with_query(machine_id, &config, async {
+                panic!("retained inventory ownership must prevent another query")
+            })
+            .await
             .unwrap();
-        let error = create_device_report_request_with_query(machine_id, &config, async {
-            Err(discovery::DeviceDiscoveryError::MstQueryAttempt(
-                AttemptError::Started {
-                    command: "mst status".into(),
-                    status: None,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                    reason: AttemptFailure::Io(std::io::Error::other("lost process status")),
-                    cleanup_errors: Vec::new(),
-                }
-                .into(),
-            ))
-        })
-        .await
-        .expect_err("unknown inventory process must not produce a report");
-        assert!(error.contains("process completion is unknown"));
-        assert!(error.contains("mst status"), "{error}");
-        assert!(error.contains("lost process status"), "{error}");
-        assert!(has_unresolved_firmware_claim(&config).unwrap());
-        let next = create_device_report_request_with_query(machine_id, &config, async {
-            panic!("retained inventory ownership must prevent another query")
-        })
-        .await
-        .unwrap();
-        assert!(next.is_none());
+            assert!(next.is_none());
+        }
     }
 
     /// Startup inventory remains pending through query and publish failures.
@@ -3499,6 +3532,24 @@ mod tests {
         assert_eq!(requests.len(), 2);
     }
 
+    /// A host with no Mellanox hardware completes startup inventory without an
+    /// unsolicited empty report. Core can still request that inventory later.
+    #[tokio::test]
+    async fn startup_inventory_with_no_cards_skips_publication() {
+        let mut pending = true;
+        let request = PublishMlxDeviceReportRequest {
+            report: Some(MlxDeviceReportPb::default()),
+        };
+        publish_pending_device_report(
+            &mut pending,
+            std::future::ready(Ok(Some(request))),
+            |_| async { panic!("empty startup inventory must not be published") },
+            MetricsCapture::owned().instrumentation(),
+        )
+        .await;
+        assert!(!pending);
+    }
+
     /// A requested inventory publishes when the query yields a report. Busy
     /// hardware is a deferral, not an action error, while query and publication
     /// failures return errors so the action records them.
@@ -3513,7 +3564,11 @@ mod tests {
         }
 
         let request = PublishMlxDeviceReportRequest {
-            report: Some(MlxDeviceReportPb::default()),
+            report: Some(MlxDeviceReportPb {
+                hostname: "scout-inventory-fixture".into(),
+                timestamp: Some(std::time::SystemTime::UNIX_EPOCH.into()),
+                ..Default::default()
+            }),
         };
         for case in [
             RequestedCase {
@@ -3524,7 +3579,7 @@ mod tests {
                 expect: Ok(()),
             },
             RequestedCase {
-                scenario: "a fresh report is published",
+                scenario: "a requested empty inventory is published",
                 query: Ok(Some(request.clone())),
                 publish_fails: false,
                 publishes: true,
@@ -3547,18 +3602,39 @@ mod tests {
         ] {
             let mut published = None;
 
-            let result = publish_requested_report(std::future::ready(case.query), |request| {
-                published = Some(request);
-                std::future::ready(if case.publish_fails {
-                    Err(crate::CarbideClientError::GenericError(
-                        "fixture publication failed".to_string(),
-                    ))
-                } else {
-                    Ok(PublishMlxDeviceReportResponse::default())
-                })
-            })
+            let mut startup_pending = true;
+            let result = publish_requested_report(
+                &mut startup_pending,
+                std::future::ready(case.query),
+                |request| {
+                    published = Some(request);
+                    std::future::ready(if case.publish_fails {
+                        Err(crate::CarbideClientError::GenericError(
+                            "fixture publication failed".to_string(),
+                        ))
+                    } else {
+                        Ok(PublishMlxDeviceReportResponse::default())
+                    })
+                },
+            )
             .await;
 
+            assert_eq!(
+                startup_pending,
+                !(case.publishes && case.expect.is_ok()),
+                "{}",
+                case.scenario
+            );
+            if case.publishes && result.is_ok() {
+                // The next service poll must not collect or publish startup inventory again.
+                publish_pending_device_report(
+                    &mut startup_pending,
+                    async { panic!("requested inventory already cleared startup") },
+                    |_| async { panic!("requested inventory already published") },
+                    MetricsCapture::owned().instrumentation(),
+                )
+                .await;
+            }
             let result = result.map_err(|error| match error {
                 crate::CarbideClientError::GenericError(message) => message,
                 other => panic!("{}: unexpected error {other:?}", case.scenario),
