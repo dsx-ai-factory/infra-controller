@@ -24,10 +24,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Args, Debug)]
 pub(super) struct Attributes {
     /// Rack JSON; repeat for each rack. Example:
-    /// {"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","position":0}]}
+    /// {"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","position":19}]}
     /// Both fields are required; use "members": [] for a rack without devices.
     /// Member type must be Compute, Switch, or PowerShelf. Omitting --rack supplies no racks.
-    /// Each member requires position in rack U as an integer from 0 to 4294967295.
+    /// Each member requires a rack-unit (U) position as an integer from 0 to 4294967295.
     #[arg(long = "rack", value_parser = parse_rack)]
     racks: Vec<ExpectedRackGroupRack>,
     /// Metadata name (ASCII, at most 256 characters). Defaults to empty.

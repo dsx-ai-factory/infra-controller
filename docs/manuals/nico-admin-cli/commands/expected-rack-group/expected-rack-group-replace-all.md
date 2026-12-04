@@ -33,14 +33,15 @@ rack_group_id, protocol, topology, racks, and metadata. The optional
 expected_rack_groups_count must match the array length. An empty array
 clears all groups.
 
-Each rack has rack_id and members; each member requires type,
-manufacturer, id, and position. position is rack U and must be an
+Each rack has rack_id and members. Each member requires type,
+manufacturer, id, and position. Specify the rack-unit (U) position as an
 integer from 0 to 4294967295. Each group requires a protocol string. Use
 an empty string to leave it unspecified. Metadata contains name,
 description, and labels as an array of {key, value} objects. To export
 the full list, run --format json expected-rack-group show without a
-group ID. For legacy members, fill missing or null position values with
-valid rack U positions from your inventory before replacement.
+group ID. If a saved export contains cartridge_index, replace that key
+with position and use the rack-unit value from your inventory. Fill in
+missing or null positions before replacement.
 
 `-h, --help`
 

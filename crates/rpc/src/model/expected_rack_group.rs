@@ -300,12 +300,12 @@ mod tests {
 
     #[test]
     fn position_round_trip() {
-        for index in [None, Some(0), Some(7), Some(u32::MAX)] {
+        for position in [None, Some(0), Some(7), Some(u32::MAX)] {
             let mut input = wire();
-            input.racks[0].members[0].position = index;
+            input.racks[0].members[0].position = position;
             assert_eq!(
                 ExpectedRackGroup::try_from(input.clone()).is_ok(),
-                index.is_some()
+                position.is_some()
             );
             let mut group = stored_expected_rack_group(input.clone()).unwrap();
             let stored = serde_json::to_value(&group.racks).unwrap();
