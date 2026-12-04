@@ -130,6 +130,9 @@ pub struct AttesterFailure {
     pub category: SpdmFailureCategory,
     pub reason: Option<SpdmFailureReason>,
     pub text: String,
+    /// Set only when publishing cut `text`. Stored messages keep the full text.
+    #[serde(default)]
+    pub text_truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +242,7 @@ mod tests {
             category,
             reason: None,
             text: "failed".to_string(),
+            text_truncated: false,
         }))
     }
 
