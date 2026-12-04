@@ -278,7 +278,7 @@ impl<'r> sqlx::FromRow<'r, PgRow> for Vpc {
     }
 }
 
-#[derive(Clone, Debug, FromRow, carbide_macros::DbTable)]
+#[derive(Clone, Debug, PartialEq, Eq, FromRow, carbide_macros::DbTable)]
 #[db_table(name = "vpc_dpu_loopbacks")]
 pub struct VpcDpuLoopback {
     pub dpu_id: DpuMachineId,
@@ -287,6 +287,11 @@ pub struct VpcDpuLoopback {
 }
 
 impl VpcDpuLoopback {
+    /// Allocation and release use this same slot to find the saved grant for a DPU and VPC.
+    pub fn allocation_slot(vpc_id: &VpcId) -> String {
+        format!("vpc-loopback-{vpc_id}")
+    }
+
     pub fn new(dpu_id: DpuMachineId, vpc_id: VpcId, loopback_ip: IpAddr) -> Self {
         Self {
             dpu_id,

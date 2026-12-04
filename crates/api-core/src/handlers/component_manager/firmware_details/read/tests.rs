@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use carbide_instrument::testing::capture_logs;
-use carbide_test_support::{Check, check_values};
+use carbide_test_support::{Check, check_values, value_scenarios};
 use component_manager::firmware_inventory::{FirmwareComponent, FirmwareInventoryEntry};
 use component_manager::firmware_jobs::FirmwareJobObservation;
 use model::firmware::FirmwareComponentType;
@@ -305,11 +305,15 @@ fn inventory_projection_preserves_members_and_rejects_foreign_results() {
     }
 }
 
-/// Frozen host targets and configured defaults must use the same component
-/// names so a client can compare them without translating display labels.
+/// Frozen host targets and configured defaults use the same component names so
+/// clients can compare them without translating display labels. Typed references
+/// also preserve identity without parsing those names.
 #[test]
-fn host_targets_use_configuration_component_names() {
+fn host_targets_preserve_component_names_and_typed_references() {
     use model::firmware::DriveModel;
+
+    use self::rpc::HostFirmwareComponentType as RpcComponentType;
+    use self::rpc::component_firmware_work_target::Target;
 
     check_values(
         [
@@ -317,7 +321,27 @@ fn host_targets_use_configuration_component_names() {
             Check {
                 scenario: "ordinary component uses its stored slug",
                 input: FirmwareComponentType::Bmc,
-                expect: Some("bmc".to_string()),
+                expect: Some(Target::Host(rpc::ComponentHostFirmwareTarget {
+                    component: Some("bmc".into()),
+                    version: None,
+                    component_ref: Some(rpc::HostFirmwareComponentRef {
+                        r#type: RpcComponentType::Bmc as i32,
+                        drive_model: None,
+                    }),
+                })),
+            },
+            // The action mapper must use the shared conversion for Cx8 too.
+            Check {
+                scenario: "Cx8 retains its own type",
+                input: FirmwareComponentType::Cx8,
+                expect: Some(Target::Host(rpc::ComponentHostFirmwareTarget {
+                    component: Some("cx8".into()),
+                    version: None,
+                    component_ref: Some(rpc::HostFirmwareComponentRef {
+                        r#type: RpcComponentType::Cx8 as i32,
+                        drive_model: None,
+                    }),
+                })),
             },
             // A generic drive slug would discard the configured model selector.
             Check {
@@ -325,28 +349,30 @@ fn host_targets_use_configuration_component_names() {
                 input: FirmwareComponentType::Drive {
                     model: DriveModel::new("ACME Disk").expect("valid fixture model"),
                 },
-                expect: Some("drive-ACME Disk".to_string()),
+                expect: Some(Target::Host(rpc::ComponentHostFirmwareTarget {
+                    component: Some("drive-ACME Disk".into()),
+                    version: None,
+                    component_ref: Some(rpc::HostFirmwareComponentRef {
+                        r#type: RpcComponentType::Drive as i32,
+                        drive_model: Some("ACME Disk".into()),
+                    }),
+                })),
             },
         ],
         |component| {
-            assert_eq!(
-                serde_json::to_value(component).unwrap(),
-                serde_json::Value::String(component.config_name().into_owned())
-            );
-            let target = work_target(FirmwareWork::Host {
+            work_target(FirmwareWork::Host {
                 component: Some(component),
                 version: None,
-            });
-            match target.target {
-                Some(rpc::component_firmware_work_target::Target::Host(target)) => target.component,
-                _ => None,
-            }
+            })
+            .target
         },
     );
 }
 
-/// Wire conversion preserves recorded targets and times; replacement requests
-/// do not inherit current-work metadata, and NVOS recovery keeps its own handle.
+/// Wire conversion preserves job and recovery handles, timestamps, request
+/// sources, and initiators when an unsafe object ID is omitted. Current work and
+/// replacement requests keep independent targets and times so clients can follow
+/// each operation.
 #[test]
 fn stored_actions_preserve_recorded_metadata_and_target_variants() {
     use self::rpc::component_firmware_work_target::Target as WorkTarget;
@@ -359,19 +385,20 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
 
     check_values(
         [
+            // Object ID filtering must leave host targets and request metadata alone.
             Check {
-                scenario: "host replacement retains its own version and request metadata",
+                scenario: "host mapper preserves the supplied request version and metadata",
                 input: (
-                    CurrentFirmwareWork {
+                    vec![CurrentFirmwareWork {
                         work: FirmwareWork::Host {
                             component: Some(FirmwareComponentType::Bmc),
-                            version: Some("current-host-version".into()),
+                            version: Some("current:host/version".into()),
                         },
                         job_id: Some("scout-task".into()),
                         started_at: Some(started_at),
                         password_recovery_job_id: None,
-                    },
-                    FirmwareRequestEvidence {
+                    }],
+                    vec![FirmwareRequestEvidence {
                         source: FirmwareRequestSource::HostReprovision,
                         work: FirmwareWork::Host {
                             component: None,
@@ -379,14 +406,18 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                         },
                         requested_at: Some(requested_at),
                         initiator: Some("host-operator".into()),
-                    },
+                    }],
                 ),
                 expect: rpc::ComponentStoredFirmwareActions {
                     current: vec![rpc::ComponentCurrentFirmwareWork {
                         target: Some(rpc::ComponentFirmwareWorkTarget {
                             target: Some(WorkTarget::Host(rpc::ComponentHostFirmwareTarget {
                                 component: Some("bmc".into()),
-                                version: Some("current-host-version".into()),
+                                version: Some("current:host/version".into()),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Bmc as i32,
+                                    drive_model: None,
+                                }),
                             })),
                         }),
                         job_id: Some("scout-task".into()),
@@ -399,6 +430,7 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                             target: Some(WorkTarget::Host(rpc::ComponentHostFirmwareTarget {
                                 component: None,
                                 version: Some("requested-host-version".into()),
+                                component_ref: None,
                             })),
                         }),
                         requested_at: Some(requested_at.into()),
@@ -407,33 +439,33 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                     ..Default::default()
                 },
             },
+            // Current work and replacement requests remain independent: omit the
+            // unsafe current ID while retaining the safe request and legacy absence.
             Check {
-                scenario: "firmware-object request preserves absent legacy metadata",
+                scenario: "firmware-object keeps a safe request and absent metadata",
                 input: (
-                    CurrentFirmwareWork {
+                    vec![CurrentFirmwareWork {
                         work: FirmwareWork::FirmwareObject {
-                            object_id: Some("submitted-object".into()),
+                            object_id: Some("https://artifacts.example/current-object".into()),
                         },
                         job_id: Some("firmware-job".into()),
                         started_at: None,
                         password_recovery_job_id: None,
-                    },
-                    FirmwareRequestEvidence {
+                    }],
+                    vec![FirmwareRequestEvidence {
                         source: FirmwareRequestSource::RackMaintenance,
                         work: FirmwareWork::FirmwareObject {
                             object_id: Some("requested-object".into()),
                         },
                         requested_at: None,
                         initiator: None,
-                    },
+                    }],
                 ),
                 expect: rpc::ComponentStoredFirmwareActions {
                     current: vec![rpc::ComponentCurrentFirmwareWork {
                         target: Some(rpc::ComponentFirmwareWorkTarget {
                             target: Some(WorkTarget::FirmwareObject(
-                                rpc::ComponentFirmwareObjectTarget {
-                                    object_id: Some("submitted-object".into()),
-                                },
+                                rpc::ComponentFirmwareObjectTarget { object_id: None },
                             )),
                         }),
                         job_id: Some("firmware-job".into()),
@@ -455,10 +487,12 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                     ..Default::default()
                 },
             },
+            // Withholding a replacement NVOS ID must preserve current image work,
+            // recovery handles, and the request's explicitly empty initiator.
             Check {
-                scenario: "NVOS keeps image and recovery handles and a recorded empty initiator",
+                scenario: "NVOS keeps its current ID and empty request initiator",
                 input: (
-                    CurrentFirmwareWork {
+                    vec![CurrentFirmwareWork {
                         work: FirmwareWork::Nvos {
                             object_id: Some("submitted-image".into()),
                             version: Some("current-nvos-version".into()),
@@ -466,16 +500,16 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                         job_id: Some("image-job".into()),
                         started_at: Some(started_at),
                         password_recovery_job_id: Some("recovery-job".into()),
-                    },
-                    FirmwareRequestEvidence {
+                    }],
+                    vec![FirmwareRequestEvidence {
                         source: FirmwareRequestSource::SwitchReprovision,
                         work: FirmwareWork::Nvos {
-                            object_id: Some("requested-image".into()),
+                            object_id: Some("https://artifacts.example/requested-image".into()),
                             version: None,
                         },
                         requested_at: Some(requested_at),
                         initiator: Some(String::new()),
-                    },
+                    }],
                 ),
                 expect: rpc::ComponentStoredFirmwareActions {
                     current: vec![rpc::ComponentCurrentFirmwareWork {
@@ -493,7 +527,7 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                         source: rpc::ComponentFirmwareRequestSource::SwitchReprovision as i32,
                         target: Some(rpc::ComponentFirmwareWorkTarget {
                             target: Some(WorkTarget::Nvos(rpc::ComponentNvosFirmwareTarget {
-                                object_id: Some("requested-image".into()),
+                                object_id: None,
                                 version: None,
                             })),
                         }),
@@ -503,13 +537,140 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                     ..Default::default()
                 },
             },
+            // The other two caller/target paths must also withhold unsafe IDs.
+            // Mixed actions preserve ordering, an already absent ID, and populated
+            // request metadata; the version's colon and slash remain unchanged.
+            Check {
+                scenario: "withheld and absent IDs preserve their actions and metadata",
+                input: (
+                    vec![
+                        CurrentFirmwareWork {
+                            work: FirmwareWork::Nvos {
+                                object_id: Some(
+                                    "https://user:private-token@artifacts.example/image".into(),
+                                ),
+                                version: Some("current:nvos/version".into()),
+                            },
+                            job_id: Some("image-job".into()),
+                            started_at: Some(started_at),
+                            password_recovery_job_id: Some("recovery-job".into()),
+                        },
+                        CurrentFirmwareWork {
+                            work: FirmwareWork::FirmwareObject { object_id: None },
+                            job_id: None,
+                            started_at: None,
+                            password_recovery_job_id: None,
+                        },
+                    ],
+                    vec![FirmwareRequestEvidence {
+                        source: FirmwareRequestSource::RackMaintenance,
+                        work: FirmwareWork::FirmwareObject {
+                            object_id: Some(
+                                "https://user:private-token@artifacts.example/fw".into(),
+                            ),
+                        },
+                        requested_at: Some(requested_at),
+                        initiator: Some("rack-operator".into()),
+                    }],
+                ),
+                expect: rpc::ComponentStoredFirmwareActions {
+                    current: vec![
+                        rpc::ComponentCurrentFirmwareWork {
+                            target: Some(rpc::ComponentFirmwareWorkTarget {
+                                target: Some(WorkTarget::Nvos(rpc::ComponentNvosFirmwareTarget {
+                                    object_id: None,
+                                    version: Some("current:nvos/version".into()),
+                                })),
+                            }),
+                            job_id: Some("image-job".into()),
+                            started_at: Some(started_at.into()),
+                            password_recovery_job_id: Some("recovery-job".into()),
+                        },
+                        rpc::ComponentCurrentFirmwareWork {
+                            target: Some(rpc::ComponentFirmwareWorkTarget {
+                                target: Some(WorkTarget::FirmwareObject(
+                                    rpc::ComponentFirmwareObjectTarget { object_id: None },
+                                )),
+                            }),
+                            job_id: None,
+                            started_at: None,
+                            password_recovery_job_id: None,
+                        },
+                    ],
+                    outstanding_requests: vec![rpc::ComponentFirmwareRequest {
+                        source: rpc::ComponentFirmwareRequestSource::RackMaintenance as i32,
+                        target: Some(rpc::ComponentFirmwareWorkTarget {
+                            target: Some(WorkTarget::FirmwareObject(
+                                rpc::ComponentFirmwareObjectTarget { object_id: None },
+                            )),
+                        }),
+                        requested_at: Some(requested_at.into()),
+                        initiator: Some("rack-operator".into()),
+                    }],
+                    ..Default::default()
+                },
+            },
         ],
         |(current, request)| {
             stored_actions(StoredFirmwareActions {
-                current: vec![current],
-                outstanding_requests: vec![request],
+                current,
+                outstanding_requests: request,
             })
         },
+    );
+}
+
+/// Display filtering must hide locations and structured input without rewriting
+/// safe opaque IDs. Each group protects a distinct way private input could be
+/// mistaken for an ID; the action conversion test covers the caller wiring.
+#[test]
+fn displayed_firmware_object_ids_exclude_private_input() {
+    value_scenarios!(run = |id: &str| displayable_firmware_object_id(id.to_owned());
+        // Inspection trims edge whitespace and permits interior U+0085 whitespace;
+        // neither that inspection nor unquoting may rewrite accepted bytes.
+        "accepted bytes stay exact" {
+            "\t fw-é%41\u{0085}id\r\n" => Some("\t fw-é%41\u{0085}id\r\n".into()),
+            r#""fw\u002d1""# => Some(r#""fw\u002d1""#.into()),
+        }
+        // A nonempty stored ID does not become absent just because inspection trims it.
+        "whitespace-only ID stays exact" { " \t " => Some(" \t ".into()) }
+        // Absent identity must not become a displayed empty string.
+        "empty ID has no identity" { "" => None }
+        // Escaped locations remain withheld after decoding.
+        "quoted location" { r#""https:\/\/user:private-token@artifacts.example/fw""# => None }
+        // A Unicode escape must reveal its forbidden delimiter before inspection.
+        "quoted Unicode path delimiter" { r#""fw\u002fprivate-token""# => None }
+        // Repeated unquoting would turn this nested quoted value into an accepted ID.
+        "nested quotes are not decoded twice" { r#""\"fw-1\"""# => None }
+        // A valid string prefix does not make trailing non-JSON input displayable.
+        "quoted value with trailing data" { r#""fw-1" trailing"# => None }
+        // Rust rejects malformed UTF-16 rather than accepting Go's replacement character.
+        "unpaired UTF-16 escape" { r#""fw-\ud800""# => None }
+        // Structured text may be embedded after an otherwise ordinary prefix.
+        "inline payload" { r#"fw {"token":"private-token"}"# => None }
+        // Bracketed input must not rely on quotes or braces to be rejected.
+        "bracketed payload" { "[private-token]" => None }
+        // Locations need not have a scheme, and a scheme need not have slashes.
+        "relative path" { "images/fw.bin" => None }
+        "scheme without path" { "mailto:private-token" => None }
+        // Backslash paths have no forward slash for the URI guard to catch.
+        "backslash path" { r"images\private-token" => None }
+        // Query, userinfo, and fragment text can each expose credentials by itself.
+        "URI metadata delimiters" {
+            "fw?private-token" => None,
+            "user@private-token" => None,
+            "fw#private-token" => None,
+        }
+        // Assignment syntax can expose a token without any URI delimiter.
+        "credential assignment" { "token=private-token" => None }
+        // Invisible text must not make an unsafe value look like an ordinary ID.
+        "format character" { "fw\u{200b}private-token" => None }
+        "embedded ASCII control" { "fw\nprivate-token" => None }
+        // A C1 control is neither ASCII nor the permitted whitespace exception.
+        "embedded C1 control" { "fw\u{009f}private-token" => None }
+        // Inspect every escape: a valid first escape must not hide a malformed later one.
+        "later malformed percent escape" { "fw%41%2z" => None }
+        "incomplete percent escape" { "fw%2" => None }
     );
 }
 
@@ -698,15 +859,16 @@ async fn deadlines_reject_late_ready_results_and_drop_cancelled_work() {
     assert!(release.is_closed());
 }
 
-/// Host defaults distinguish unavailable configuration from a matched model with
-/// no defaults. Synchronous projection still gives expiry precedence over absence.
+/// Host defaults preserve component identity and deterministic ordering for clients
+/// comparing versions. Unavailable configuration stays distinct from an empty
+/// match, and expiry takes precedence over absence.
 #[test]
 fn host_default_projection_distinguishes_absence_and_expiry() {
     use std::collections::HashMap;
 
     use bmc_vendor::BMCVendor;
     use carbide_firmware::FirmwareConfig;
-    use model::firmware::{Firmware, FirmwareComponent, FirmwareEntry};
+    use model::firmware::{DriveModel, Firmware, FirmwareComponent, FirmwareEntry};
     use model::site_explorer::EndpointExplorationReport;
 
     let host: model::machine::HostMachine =
@@ -734,9 +896,45 @@ fn host_default_projection_distinguishes_absence_and_expiry() {
         )]),
         ..Default::default()
     };
+    // Distinct defaults exercise name ordering, the drive selector and the
+    // unknown-component sentinel in the configured-default projection itself.
+    let with_defaults = Firmware {
+        vendor: BMCVendor::Dell,
+        model: "host-with-defaults".into(),
+        components: [
+            (FirmwareComponentType::Uefi, "uefi-default"),
+            (
+                FirmwareComponentType::Drive {
+                    model: DriveModel::new("ACME Disk").unwrap(),
+                },
+                "drive-default",
+            ),
+            (FirmwareComponentType::Cx8, "cx8-default"),
+            (FirmwareComponentType::Unknown, "unknown-default"),
+        ]
+        .into_iter()
+        .map(|(component, version)| {
+            (
+                component,
+                FirmwareComponent {
+                    known_firmware: vec![FirmwareEntry {
+                        version: version.into(),
+                        default: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+        })
+        .collect(),
+        ..Default::default()
+    };
     let config = FirmwareConfig::new(
         Default::default(),
-        &HashMap::from([("host".into(), configured)]),
+        &HashMap::from([
+            ("host".into(), configured),
+            ("defaults".into(), with_defaults),
+        ]),
         &HashMap::new(),
     );
 
@@ -771,6 +969,50 @@ fn host_default_projection_distinguishes_absence_and_expiry() {
                         vendor: "dell".into(),
                         model: "configured-host".into(),
                         entries: vec![],
+                    },
+                )),
+            },
+            Check {
+                scenario: "populated defaults retain exact references in component-name order",
+                input: (Some("host-with-defaults"), false),
+                expect: expected(ExpectedResult::Host(
+                    rpc::ComponentHostFirmwareExpectations {
+                        vendor: "dell".into(),
+                        model: "host-with-defaults".into(),
+                        entries: vec![
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "cx8".into(),
+                                version: "cx8-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Cx8 as i32,
+                                    drive_model: None,
+                                }),
+                            },
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "drive-ACME Disk".into(),
+                                version: "drive-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Drive as i32,
+                                    drive_model: Some("ACME Disk".into()),
+                                }),
+                            },
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "uefi".into(),
+                                version: "uefi-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Uefi as i32,
+                                    drive_model: None,
+                                }),
+                            },
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "unknown".into(),
+                                version: "unknown-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Unspecified as i32,
+                                    drive_model: None,
+                                }),
+                            },
+                        ],
                     },
                 )),
             },

@@ -68,9 +68,9 @@ use model::machine::{
     MachineLastRebootRequested, MachineLastRebootRequestedMode, MachineMaintenanceOperation,
     MachineState, MachineValidatingState, MachineValidationContext, ManagedHostState,
     MeasuringState, PowerState, ReadyBootConfigPostLockAction, ReadyBootConfigState,
-    ReadyBootLockdownRecovery, ReadyBootLockdownStage, ResetState, SecureEraseBossState,
-    SetBootOrderInfo, SetBootOrderState, SetSecureBootState, SpdmMeasuringState, StateMachineArea,
-    ValidationState,
+    ReadyBootLockdownRecovery, ReadyBootLockdownStage, ResetState, SecureEraseBossContext,
+    SecureEraseBossState, SetBootOrderInfo, SetBootOrderState, SetSecureBootState,
+    SpdmMeasuringState, StateMachineArea, ValidationState,
 };
 use model::machine_boot_interface::{BootInterfaceSelectionSource, MachineBootInterfaceTarget};
 use model::machine_validation::MachineValidationState;
@@ -1246,7 +1246,13 @@ async fn test_dell_boss_initial_discovery_skips_lockdown_states(pool: sqlx::PgPo
     let env = create_test_env(pool).await;
     let mh = create_managed_host(&env).await;
     env.redfish_sim
-        .set_boss_controller_id(Some("RAID.Slot.1".to_string()));
+        .set_boss_controller(Some(libredfish::BossController {
+            id: "RAID.Slot.1".to_string(),
+            drives: Some(vec![
+                libredfish::model::ODataId::from("drive-1"),
+                libredfish::model::ODataId::from("drive-2"),
+            ]),
+        }));
 
     let mut txn = env.db_txn().await;
     let host = mh.host().db_machine(&mut txn).await;
@@ -1312,6 +1318,422 @@ async fn test_dell_boss_initial_discovery_skips_lockdown_states(pool: sqlx::PgPo
             machine_state: MachineState::WaitingForDiscovery,
         }
     ));
+}
+
+/// Checks that Init distinguishes an explicitly empty BOSS controller from an
+/// unreported drive count so only the explicit empty case skips BOSS cleanup.
+#[crate::sqlx_test]
+async fn test_dell_boss_init_uses_reported_drive_count(pool: sqlx::PgPool) {
+    enum ExpectedState {
+        HostCleanup,
+        SecureEraseBoss,
+    }
+
+    struct Case {
+        name: &'static str,
+        drives: Option<Vec<libredfish::model::ODataId>>,
+        expected_state: ExpectedState,
+    }
+
+    let cases = [
+        // An explicit empty drive list proves there is no BOSS media to erase.
+        Case {
+            name: "reported zero drives skips BOSS cleanup",
+            drives: Some(Vec::new()),
+            expected_state: ExpectedState::HostCleanup,
+        },
+        // Missing drive data is not evidence of absence, so cleanup must remain enabled.
+        Case {
+            name: "unreported drives preserve BOSS cleanup",
+            drives: None,
+            expected_state: ExpectedState::SecureEraseBoss,
+        },
+    ];
+
+    let env = create_test_env(pool).await;
+    let mut hosts = Vec::with_capacity(cases.len());
+    for _ in &cases {
+        hosts.push(create_managed_host(&env).await);
+    }
+    for (case, mh) in cases.into_iter().zip(hosts) {
+        // Replace the environment-wide BOSS response for this row's host.
+        env.redfish_sim
+            .set_boss_controller(Some(libredfish::BossController {
+                id: "BOSS.SL.16-1".to_string(),
+                drives: case.drives,
+            }));
+
+        // Start at the shared cleanup decision and execute one controller iteration.
+        let mut txn = env.db_txn().await;
+        let host = mh.host().db_machine(&mut txn).await;
+        db::machine::advance(
+            &host,
+            &mut txn,
+            &ManagedHostState::WaitingForCleanup {
+                cleanup_state: CleanupState::Init,
+                cleanup_context: CleanupContext::InitialDiscovery,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+
+        // Reload the persisted result and apply the assertion owned by this case.
+        let host = mh.host().db_machine(&env.pool).await;
+        match case.expected_state {
+            ExpectedState::HostCleanup => assert!(
+                matches!(
+                    host.current_state(),
+                    ManagedHostState::WaitingForCleanup {
+                        cleanup_state: CleanupState::HostCleanup {
+                            boss_controller_id: None,
+                        },
+                        cleanup_context: CleanupContext::InitialDiscovery,
+                    }
+                ),
+                "{}: expected HostCleanup, got {:?}",
+                case.name,
+                host.current_state(),
+            ),
+            ExpectedState::SecureEraseBoss => assert!(
+                matches!(
+                    host.current_state(),
+                    ManagedHostState::WaitingForCleanup {
+                        cleanup_state: CleanupState::SecureEraseBoss {
+                            secure_erase_boss_context,
+                        },
+                        cleanup_context: CleanupContext::InitialDiscovery,
+                    } if secure_erase_boss_context.boss_controller_id == "BOSS.SL.16-1"
+                        && secure_erase_boss_context.secure_erase_jid.is_none()
+                        && secure_erase_boss_context.secure_erase_boss_state
+                            == SecureEraseBossState::SecureEraseBoss
+                        && secure_erase_boss_context.iteration == Some(0)
+                ),
+                "{}: expected SecureEraseBoss, got {:?}",
+                case.name,
+                host.current_state(),
+            ),
+        }
+    }
+}
+
+/// Checks that saved pre-job BOSS states recover empty controllers without
+/// losing normal erase behavior or the cleanup context's lockdown policy.
+#[crate::sqlx_test]
+async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sqlx::PgPool) {
+    enum ExpectedState {
+        HostCleanup,
+        SecureEraseBoss,
+        WaitForJobCompletion,
+    }
+
+    enum ExpectedLockdown {
+        NoActions,
+        Exactly(Vec<libredfish::EnabledDisabled>),
+        Unchecked,
+    }
+
+    struct Case {
+        name: &'static str,
+        saved_state: SecureEraseBossState,
+        cleanup_context: CleanupContext,
+        drives: Option<Vec<libredfish::model::ODataId>>,
+        fail_boot_controller_read: bool,
+        disable_lockdown: bool,
+        starting_lockdown: libredfish::EnabledDisabled,
+        expected_state: ExpectedState,
+        expected_decommissioned_controller: Option<&'static str>,
+        expected_lockdown: ExpectedLockdown,
+    }
+
+    let cases = [
+        // Initial discovery skips an empty saved erase without storage or lockdown writes.
+        Case {
+            name: "saved initial-discovery erase skips an empty controller",
+            saved_state: SecureEraseBossState::SecureEraseBoss,
+            cleanup_context: CleanupContext::InitialDiscovery,
+            drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Disabled,
+            expected_state: ExpectedState::HostCleanup,
+            expected_decommissioned_controller: None,
+            expected_lockdown: ExpectedLockdown::NoActions,
+        },
+        // Deprovision resumes after unlock, so skipping the erase must restore lockdown.
+        Case {
+            name: "saved deprovision erase restores lockdown when skipping",
+            saved_state: SecureEraseBossState::SecureEraseBoss,
+            cleanup_context: CleanupContext::Deprovision,
+            drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Disabled,
+            expected_state: ExpectedState::HostCleanup,
+            expected_decommissioned_controller: None,
+            expected_lockdown: ExpectedLockdown::Exactly(vec![
+                libredfish::EnabledDisabled::Enabled,
+            ]),
+        },
+        // A saved pre-unlock state must skip before issuing the obsolete disable command.
+        Case {
+            name: "saved unlock skips before disabling lockdown",
+            saved_state: SecureEraseBossState::UnlockHost,
+            cleanup_context: CleanupContext::Deprovision,
+            drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Disabled,
+            expected_state: ExpectedState::HostCleanup,
+            expected_decommissioned_controller: None,
+            expected_lockdown: ExpectedLockdown::Exactly(vec![
+                libredfish::EnabledDisabled::Enabled,
+            ]),
+        },
+        // Reported drives keep the original erase request and job-waiting transition.
+        Case {
+            name: "saved erase with drives requests decommissioning",
+            saved_state: SecureEraseBossState::SecureEraseBoss,
+            cleanup_context: CleanupContext::InitialDiscovery,
+            drives: Some(vec![
+                libredfish::model::ODataId::from("drive-1"),
+                libredfish::model::ODataId::from("drive-2"),
+            ]),
+            fail_boot_controller_read: false,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Disabled,
+            expected_state: ExpectedState::WaitForJobCompletion,
+            expected_decommissioned_controller: Some("BOSS.SL.16-1"),
+            expected_lockdown: ExpectedLockdown::Unchecked,
+        },
+        // The lifecycle profile overrides the normal deprovision relock policy.
+        Case {
+            name: "saved deprovision erase honors disabled lockdown",
+            saved_state: SecureEraseBossState::SecureEraseBoss,
+            cleanup_context: CleanupContext::Deprovision,
+            drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
+            disable_lockdown: true,
+            starting_lockdown: libredfish::EnabledDisabled::Disabled,
+            expected_state: ExpectedState::HostCleanup,
+            expected_decommissioned_controller: None,
+            expected_lockdown: ExpectedLockdown::NoActions,
+        },
+        // A transient rediscovery failure must not block erase with the saved controller ID.
+        Case {
+            name: "saved erase continues after controller rediscovery fails",
+            saved_state: SecureEraseBossState::SecureEraseBoss,
+            cleanup_context: CleanupContext::Deprovision,
+            drives: Some(vec![
+                libredfish::model::ODataId::from("drive-1"),
+                libredfish::model::ODataId::from("drive-2"),
+            ]),
+            fail_boot_controller_read: true,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Disabled,
+            expected_state: ExpectedState::WaitForJobCompletion,
+            expected_decommissioned_controller: Some("BOSS.SL.16-1"),
+            expected_lockdown: ExpectedLockdown::NoActions,
+        },
+        // A transient read failure before UnlockHost must preserve the saved unlock transition.
+        Case {
+            name: "saved unlock continues after controller rediscovery fails",
+            saved_state: SecureEraseBossState::UnlockHost,
+            cleanup_context: CleanupContext::Deprovision,
+            drives: Some(vec![
+                libredfish::model::ODataId::from("drive-1"),
+                libredfish::model::ODataId::from("drive-2"),
+            ]),
+            fail_boot_controller_read: true,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Enabled,
+            expected_state: ExpectedState::SecureEraseBoss,
+            expected_decommissioned_controller: None,
+            expected_lockdown: ExpectedLockdown::Exactly(vec![
+                libredfish::EnabledDisabled::Disabled,
+            ]),
+        },
+    ];
+
+    let env = create_test_env(pool).await;
+    let mut hosts = Vec::with_capacity(cases.len());
+    for case in &cases {
+        hosts.push(if case.disable_lockdown {
+            let mut expected_machine_data = ExpectedMachineData::default();
+            expected_machine_data
+                .host_lifecycle_profile
+                .disable_lockdown = Some(true);
+            create_managed_host_with_config(
+                &env,
+                ManagedHostConfig::default().with_expected_machine_data(expected_machine_data),
+            )
+            .await
+        } else {
+            create_managed_host(&env).await
+        });
+    }
+    for (case, mh) in cases.into_iter().zip(hosts) {
+        // Reset the environment-wide simulator inputs for this row's host.
+        env.redfish_sim
+            .set_boss_controller(Some(libredfish::BossController {
+                id: "BOSS.SL.16-1".to_string(),
+                drives: case.drives,
+            }));
+        if case.fail_boot_controller_read {
+            env.redfish_sim.fail_next_boss_controller_read(
+                libredfish::RedfishError::GenericError {
+                    error: "transient boss controller read failure".to_string(),
+                },
+            );
+        }
+        env.redfish_sim.set_lockdown(case.starting_lockdown);
+        let redfish_checkpoint = env.redfish_sim.timepoint();
+        let platform_action_count = env.redfish_sim.platform_actions().len();
+        let bmc_host = mh
+            .host()
+            .db_machine(&env.pool)
+            .await
+            .status
+            .bmc_info
+            .ip
+            .expect("managed-host fixture must have a BMC address")
+            .to_string();
+
+        // Resume the saved pre-job state and execute exactly one controller iteration.
+        set_host_controller_state_stuck_in(
+            &env,
+            mh.host().id,
+            &ManagedHostState::WaitingForCleanup {
+                cleanup_state: CleanupState::SecureEraseBoss {
+                    secure_erase_boss_context: SecureEraseBossContext {
+                        boss_controller_id: "BOSS.SL.16-1".to_string(),
+                        secure_erase_jid: None,
+                        secure_erase_boss_state: case.saved_state,
+                        iteration: Some(0),
+                    },
+                },
+                cleanup_context: case.cleanup_context,
+            },
+            0,
+        )
+        .await;
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+
+        // Reload the persisted branch result before checking its external effects.
+        let host = mh.host().db_machine(&env.pool).await;
+        match case.expected_state {
+            ExpectedState::HostCleanup => assert!(
+                matches!(
+                    host.current_state(),
+                    ManagedHostState::WaitingForCleanup {
+                        cleanup_state: CleanupState::HostCleanup {
+                            boss_controller_id: None,
+                        },
+                        cleanup_context,
+                    } if *cleanup_context == case.cleanup_context
+                ),
+                "{}: expected HostCleanup, got {:?}",
+                case.name,
+                host.current_state(),
+            ),
+            ExpectedState::SecureEraseBoss => assert!(
+                matches!(
+                    host.current_state(),
+                    ManagedHostState::WaitingForCleanup {
+                        cleanup_state: CleanupState::SecureEraseBoss {
+                            secure_erase_boss_context: SecureEraseBossContext {
+                                boss_controller_id,
+                                secure_erase_jid: None,
+                                secure_erase_boss_state: SecureEraseBossState::SecureEraseBoss,
+                                iteration: Some(0),
+                            },
+                        },
+                        cleanup_context,
+                    } if boss_controller_id == "BOSS.SL.16-1"
+                        && *cleanup_context == case.cleanup_context
+                ),
+                "{}: expected SecureEraseBoss, got {:?}",
+                case.name,
+                host.current_state(),
+            ),
+            ExpectedState::WaitForJobCompletion => assert!(
+                matches!(
+                    host.current_state(),
+                    ManagedHostState::WaitingForCleanup {
+                        cleanup_state: CleanupState::SecureEraseBoss {
+                            secure_erase_boss_context: SecureEraseBossContext {
+                                boss_controller_id,
+                                secure_erase_jid: None,
+                                secure_erase_boss_state:
+                                    SecureEraseBossState::WaitForJobCompletion,
+                                iteration: Some(0),
+                            },
+                        },
+                        cleanup_context,
+                    } if boss_controller_id == "BOSS.SL.16-1"
+                        && *cleanup_context == case.cleanup_context
+                ),
+                "{}: expected WaitForJobCompletion, got {:?}",
+                case.name,
+                host.current_state(),
+            ),
+        }
+
+        let decommissioned: Vec<_> = env
+            .redfish_sim
+            .actions_since(&redfish_checkpoint)
+            .for_host(&bmc_host)
+            .into_iter()
+            .filter_map(|action| match action {
+                RedfishSimAction::DecommissionStorageController { controller_id } => {
+                    Some(controller_id)
+                }
+                _ => None,
+            })
+            .collect();
+        match case.expected_decommissioned_controller {
+            Some(controller_id) => assert_eq!(
+                decommissioned,
+                vec![controller_id],
+                "{}: unexpected BOSS decommission requests",
+                case.name,
+            ),
+            None => assert!(
+                decommissioned.is_empty(),
+                "{}: zero-drive recovery must not request BOSS decommissioning; got {decommissioned:?}",
+                case.name,
+            ),
+        }
+
+        let lockdown_actions: Vec<_> = env.redfish_sim.platform_actions()[platform_action_count..]
+            .iter()
+            .filter_map(|action| match action {
+                RedfishSimPlatformAction::SetIdracLockdown { host, enabled }
+                    if host == &bmc_host =>
+                {
+                    Some(*enabled)
+                }
+                _ => None,
+            })
+            .collect();
+        match case.expected_lockdown {
+            ExpectedLockdown::NoActions => assert!(
+                lockdown_actions.is_empty(),
+                "{}: expected no lockdown commands, got {lockdown_actions:?}",
+                case.name,
+            ),
+            ExpectedLockdown::Exactly(expected) => assert_eq!(
+                lockdown_actions, expected,
+                "{}: unexpected lockdown commands",
+                case.name,
+            ),
+            ExpectedLockdown::Unchecked => {}
+        }
+    }
 }
 
 #[crate::sqlx_test]

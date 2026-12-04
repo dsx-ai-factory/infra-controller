@@ -84,6 +84,11 @@ pub struct DhcpConfig {
     /// Optional NICo PXE service URL carried in the agent's DHCP configuration.
     /// Omission means unconfigured; supplied strings, including empty strings,
     /// are preserved unchanged.
+    ///
+    /// For IPv4 HTTP boot, an explicit `booturl` takes precedence. For the default
+    /// filename, the DHCP server uses a nonempty service URL if the resulting
+    /// filename fits in 255 bytes. Otherwise it uses the provisioning IPv4
+    /// address on port 8080.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nico_pxe_service_url: Option<String>,
 }
@@ -538,6 +543,14 @@ pub struct InterfaceInfo {
     pub prefix: Option<String>,
     pub fqdn: String,
     pub booturl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booturl_v4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booturl_v6: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_servers_v4: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_servers_v6: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,12 +659,26 @@ impl TryFrom<::rpc::forge::FlatInterfaceConfig> for InterfaceInfo {
             })
             .transpose()?;
 
+        // An External OS boots only from its set, so a family without a tenant boot URL gets an
+        // empty one, which suppresses NICo's.
+        let external_boot = value.tenant_dhcp_options.is_some();
+        let tenant_dhcp_options = value.tenant_dhcp_options.unwrap_or_default();
+        let tenant_v4 = tenant_dhcp_options.v4.unwrap_or_default();
+        let tenant_v6 = tenant_dhcp_options.v6.unwrap_or_default();
         Ok(InterfaceInfo {
             address,
             gateway,
             prefix,
             fqdn: value.fqdn,
             booturl: value.booturl,
+            booturl_v4: tenant_v4
+                .boot_url
+                .or_else(|| external_boot.then(String::new)),
+            booturl_v6: tenant_v6
+                .boot_url
+                .or_else(|| external_boot.then(String::new)),
+            dns_servers_v4: tenant_v4.dns_servers,
+            dns_servers_v6: tenant_v6.dns_servers,
             mtu: value.mtu,
             ipv6,
         })
@@ -786,8 +813,8 @@ mod tests {
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{scenarios, value_scenarios};
     use rpc::forge::{
-        AddressFamily, FlatInterfaceConfig, InterfaceAddressConfig, InterfaceFunctionType,
-        ManagedHostNetworkConfigResponse, VpcVirtualizationType,
+        AddressFamily, DhcpOptions, DhcpOptionsV4, FlatInterfaceConfig, InterfaceAddressConfig,
+        InterfaceFunctionType, ManagedHostNetworkConfigResponse, VpcVirtualizationType,
     };
 
     use super::*;
@@ -1398,6 +1425,29 @@ mod tests {
     }
 
     #[test]
+    fn tenant_dhcp_options_replace_nico_boot_urls_per_family() {
+        value_scenarios!(run = |tenant_dhcp_options: Option<DhcpOptions>| {
+            let mut config = ipv6_only_interface_config();
+            config.tenant_dhcp_options = tenant_dhcp_options;
+            let interface = InterfaceInfo::try_from(config).unwrap();
+            (interface.booturl_v4, interface.booturl_v6)
+        };
+            "without tenant options NICo's boot URL applies" {
+                None => (None, None),
+            }
+            "a family without a tenant boot URL gets none" {
+                Some(DhcpOptions {
+                    v4: Some(DhcpOptionsV4 {
+                        boot_url: Some("http://tenant.example/boot.efi".to_string()),
+                        ..Default::default()
+                    }),
+                    v6: None,
+                }) => (Some("http://tenant.example/boot.efi".to_string()), Some(String::new())),
+            }
+        );
+    }
+
+    #[test]
     fn converts_host_network_config() {
         scenarios!(summarize_host_config:
             "admin network uses vlan circuit id" {
@@ -1690,6 +1740,10 @@ mod tests {
             prefix: Some("192.0.2.0/24".to_string()),
             fqdn: "host.example.com".to_string(),
             booturl: None,
+            booturl_v4: None,
+            booturl_v6: None,
+            dns_servers_v4: vec![],
+            dns_servers_v6: vec![],
             mtu: Some(9000),
             ipv6: Some(InterfaceInfoV6 {
                 address: Some("2001:db8::10".parse().unwrap()),

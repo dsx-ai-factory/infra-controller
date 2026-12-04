@@ -329,6 +329,10 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 
 		nvllPartition, err := nvllpDAO.GetByID(ctx, nil, nvllpID, nil)
 		if err != nil {
+			if err == cdb.ErrDoesNotExist {
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find NVLink Logical Partition with ID specified in request data", nil)
+			}
+
 			logger.Error().Err(err).Msg("error retrieving NVLink Logical Partition with ID specified in request data")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve NVLink Logical Partition with ID specified in request data", nil)
 		}
@@ -814,6 +818,10 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 
 			nvllPartition, err := nvllpDAO.GetByID(ctx, nil, nvllpID, nil)
 			if err != nil {
+				if err == cdb.ErrDoesNotExist {
+					return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find NVLink Logical Partition with ID specified in request data", nil)
+				}
+
 				logger.Error().Err(err).Msg("error retrieving NVLink Logical Partition with ID specified in request data")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve NVLink Logical Partition with ID specified in request data", nil)
 			}

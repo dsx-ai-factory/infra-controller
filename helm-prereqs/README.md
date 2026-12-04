@@ -232,7 +232,7 @@ The tables below summarize the keys that must be set per site.
 |-----|---------|-------------|-------------|
 | `siteName` | `"TMP_SITE"` | **Yes** | Site identifier, injected into postgres pods as `TMP_SITE` |
 | `imagePullSecrets.ngcNicoPull` | `""` | No (auto) | Pull secret for NICo Core images. Set automatically by `setup.sh` from `REGISTRY_PULL_SECRET` when provided. |
-| `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR`, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
+| `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
 | `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates and, with `--skip-vault`, the Core, RMS, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` must exist before the Core release. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
 | `vault.nicoCliClientRole.enabled` | `true` | No | Create the Vault PKI role for short-lived NICo CLI client certificates. This only defines the certificate profile; issuance access must be granted separately. |
 | `vault.nicoCliClientRole.name` | `"nico-cli-client"` | No | Vault role name, and the certificate `SubjectOU` when `ou` is empty. |
@@ -645,16 +645,23 @@ With `--skip-vault`:
   `vault` namespace; without that Secret it prints
   `nico-vault-token is absent, so the sync reads vaultroottoken in the vault namespace`
   and reads it. A
-  consumer is a Deployment in `nico-system` whose environment has `VAULT_ADDR`
+  consumer is a Deployment in `nico-system` that references Vault
   (a renamed Core such as `nico-api.nameOverride: carbide-api` counts too), or
   a cert-manager `Certificate` in any namespace whose `issuerRef.name` is
   `vault-nico-issuer`, whether it belongs to Core, RMS, Flow, the site-agent,
-  or anything else; an absent Certificate CRD counts as no Certificates. Setup
+  or anything else; an absent Certificate CRD counts as no Certificates. A
+  Deployment references Vault when a container or init container has an
+  environment variable named `VAULT_ADDR`, or when its pod references the
+  `nico-vault-token` or `nico-vault-approle-tokens` Secret or the
+  `vault-cluster-info` ConfigMap through `env[].valueFrom`, `envFrom`, or a
+  `secret`, `configMap`, or `projected` volume. Setup
   prints `These still reference Vault:`, the consumers as
-  `deployment/nico-system/<name> (VAULT_ADDR)` and
+  `deployment/nico-system/<name> (VAULT_ADDR)`, or, for a Deployment without
+  `VAULT_ADDR`, with the Secrets and ConfigMap it references, as in
+  `deployment/nico-system/<name> (secret/nico-vault-token)`, and
   `certificate/<namespace>/<name> (vault-nico-issuer)` lines, and
   `Keeping the Vault resources in nico-prereqs (the Vault ConfigMap and token Secrets, and the cert-manager Vault-auth ServiceAccount and token that vault-nico-issuer renews through) until no consumer references Vault.`
-  A `kubectl` failure during that probe stops setup before phase 5 with
+  A `kubectl` failure during that probe, or a missing `jq`, stops setup before phase 5 with
   `Error: could not inspect the Vault consumers (Deployments in nico-system and cert-manager Certificates) to decide whether the Vault resources can go; fix cluster access and rerun`
   instead of being read as "no consumers". Whether the resources are removed
   is decided at the end of the run; refer to the last bullet below and to
@@ -874,10 +881,10 @@ under the default `nico-api.credentials.bmcSiteWideRootSource: local_first`.
 Set each password to the value in use, or leave `siteCredentials` disabled and
 keep the credentials where they are.
 
-The DPF bootstrap is unchanged: `NICO_DPF_BMC_ROOT_PASSWORD` still seeds the
-watched version-0 Secret, with the same rules as on a Vault site. Refer to
-[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147) for the
-status of DPF credential rotation support.
+On a Vault-free site, `NICO_DPF_BMC_ROOT_PASSWORD` seeds the watched version-0
+Secret using the same rules as on a Vault-backed site. See
+[DPF BMC credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+for per-DPU Secrets and shared credential retention.
 
 ### Admin CLI credential without Vault
 
@@ -910,14 +917,16 @@ The health check detects the NICo namespace from the
 - **Is NICo integrated with Vault?** Yes when any Deployment in the NICo
   namespace references `VAULT_ADDR` in its environment, which the nico-api
   chart renders only while `nico-api.vault.enabled` is `true`, under whatever
-  name the Core Deployment has, or when any cert-manager `Certificate` in any
+  name the Core Deployment has, or references the Vault Secrets or ConfigMap
+  as described for the installer, or when any cert-manager `Certificate` in any
   namespace is issued by `vault-nico-issuer`, the same consumer rule the
   installer applies. The check looks at Deployments first, then Certificates,
   and consults the `vault-cluster-info` ConfigMap, which `nico-prereqs`
   renders only while `vault.enabled` is `true`, only when no Deployment exists
   or the Deployment list failed, as before Core is installed. When the
-  Deployments cannot be listed, it warns
-  `could not list the Deployments in <namespace>; Vault integration is decided from Certificates and vault-cluster-info alone`;
+  Deployments cannot be inspected, because `kubectl` failed or `jq` is not
+  installed, it warns
+  `could not inspect the Deployments in <namespace> (kubectl failed or jq is not installed); Vault integration is decided from Certificates and vault-cluster-info alone`;
   when the Certificates cannot be listed, it warns
   `could not list cert-manager Certificates; Vault integration is decided without them`,
   while a missing Certificate CRD counts as no Certificates. When NICo is
@@ -945,7 +954,9 @@ while Flow or site-agent Certificates are still issued by `vault-nico-issuer`,
 stays integrated and gets no such warning. A site that is integrated but has
 lost its StatefulSet fails with
 `statefulset/vault: not found, but NICo is configured to use Vault (<evidence>)`,
-where the evidence is `deployment/<name> references VAULT_ADDR` for the first
+where the evidence is `deployment/<name> references VAULT_ADDR`, or
+`deployment/<name> references secret/nico-vault-token` with the Secrets and
+ConfigMap it references, for the first
 Deployment found, `certificate/<namespace>/<name> is issued by vault-nico-issuer`
 for the first such Certificate, or, when no Deployment exists or the
 Deployment list failed, `vault-cluster-info exists in <namespace>`.
@@ -1029,7 +1040,8 @@ Three things differ from a fresh install:
 
 - Phase 5 keeps the release's Vault resources while any consumer still
   references Vault: a Deployment in `nico-system` whose environment has
-  `VAULT_ADDR`, or a cert-manager `Certificate` in any namespace issued by
+  `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a
+  cert-manager `Certificate` in any namespace issued by
   `vault-nico-issuer`, which covers Core, RMS, Flow, and the site-agent. Those
   consumers keep working during the run, and their certificates keep renewing
   while Vault stays unsealed.
@@ -1088,10 +1100,9 @@ Three things differ from a fresh install:
   that message covers live rows only, and restoring a Postgres backup taken
   before the re-wrap still needs the Transit key. Third,
   nothing outside the installer's releases may still use this Vault. The
-  consumer probe sees only Deployments in `nico-system` whose container
-  environment names `VAULT_ADDR`, as the chart renders it, and cert-manager
-  Certificates; a workload that consumes the Vault Secrets through `envFrom`
-  or a volume mount is invisible to it; a REST `powershelf-manager` or
+  consumer probe sees only Deployments in `nico-system` and cert-manager
+  Certificates; a StatefulSet, DaemonSet, Job, or CronJob that consumes the
+  Vault Secrets or ConfigMap is invisible to it; a REST `powershelf-manager` or
   `nvswitch-manager` deployed
   outside the installer with its persistent credential store on this Vault
   (`VAULT_ADDR` and `VAULT_TOKEN`), or any other client, loses access to its
@@ -1666,17 +1677,9 @@ higher precedence, `bmc_site_wide_root` is authoritative over the same
 unversioned entry in Vault or Postgres. API add/delete operations for version 0
 are rejected in this mode, and a Vault import excludes that path. Use
 coordinated BMC rotation to advance to version 1 or later in the persistent
-backend. Do not stage that rotation while DPF manages any DPU. New DPUDevices
-use per-DPU credential Secrets, while existing DPUDevices can retain a
-reference to the shared `bmc-shared-password` Secret. Devices that still use
-the shared Secret can lose BMC access if that Secret changes before their
-passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support. NICo creates the shared Secret only when it is
-absent and does not change an existing one. During a rolling update, a Core
-replica older than NICo 2.5
-([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
-still overwrite the Secret with a newly staged target password.
+backend. On DPF sites, follow the
+[shared credential rotation procedure](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,
 for this credential. See
 [Credential Sources](../docs/configuration/credential-sources.md) for precedence
@@ -1689,7 +1692,8 @@ Registration that uses the shared password waits for
 `dpf-operator-system/bmc-shared-password`. On a transient rotation-target read
 failure, a present local v0 permits startup and retry. NICo creates the shared
 Secret once and keeps its value. If the local v0 entry is lost, restore the
-original value.
+original value. For rotation, follow the
+[DPF shared credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret).
 
 Each `setup.sh` run removes the obsolete `dpf-set-bmc-root` Job and its
 `dpf-bmc-root-pw` and `dpf-admincli-cert` Secrets before installing DPF. This
@@ -1698,6 +1702,10 @@ before its exit handler ran.
 
 Teardown is part of `clean.sh` (step 1b); `health-check.sh` gains a DPF
 section automatically when the stack is present.
+
+With `--skip-dpf`, setup preserves an explicit `dpf.enabled` value in the Core site or custom base configuration. When neither sets the value, setup adds `enabled = false` to the Helm-managed site configuration or, if the site ConfigMap is external, to a nonempty custom base. It retains other DPF settings. Preflight validates the rendering before the deployment phases. It requires Python 3.11 or later, or the `tomli` package, in the Python environment that provides PyYAML.
+
+With `siteConfig.enabled: false`, you [manage the mounted site ConfigMap externally](../docs/configuration/secrets-storage.md). The mounted site TOML takes precedence over the base. With an external ConfigMap and no custom base, setup leaves the values as supplied, and Core defaults to `true` if the site TOML omits `dpf.enabled`. On a site without DPF, verify that the effective `dpf.enabled` is `false`.
 
 ### DPF images and registries
 
@@ -1857,7 +1865,7 @@ handful of legacy hostnames in the `.forge` zone:
 |---|---|---|---|
 | `carbide-api.forge` | 443 | DPU agents, CLI, PXE, DHCP — gRPC/TLS to NICo API | `nico-api` external VIP |
 | `carbide-pxe.forge` | 80 | DPU agents (hardcoded in agent binary) — HTTP boot artifacts | `nico-pxe` VIP |
-| `carbide-static-pxe.forge` | 80 | Host PXE loader (hardcoded in boot images) | `nico-pxe` VIP |
+| `carbide-static-pxe.forge` | 80 | Scout loader and update checker fallback; refer to [Static Boot Asset Server](../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) | `nico-pxe` VIP |
 | `carbide-ntp.forge` | 123 | DPU agents (hardcoded in agent binary) — NTP/UDP | `nico-ntp` VIPs (one per replica) |
 | `unbound.forge` | 53 | DPUs (distributed via DHCP option 6) — DNS | unbound VIP |
 | `otel-receiver.forge` | 443 | otel-collector sidecars — gRPC/TLS | otel receiver VIP |

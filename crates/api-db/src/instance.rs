@@ -969,6 +969,7 @@ pub async fn update_config(
     let mut os_ipxe_script = String::new();
     let os_user_data = config.os.user_data;
     let mut os_image_id = None;
+    let mut os_external_boot_id = None;
     let operating_system_id = match &config.os.variant {
         OperatingSystemVariant::Ipxe(ipxe) => {
             os_ipxe_script = ipxe.ipxe_script.clone();
@@ -979,13 +980,19 @@ pub async fn update_config(
             None
         }
         OperatingSystemVariant::OperatingSystemId(id) => Some(*id),
+        OperatingSystemVariant::External(id) => {
+            os_external_boot_id = Some(*id);
+            None
+        }
     };
 
+    // An External host never reaches NICo's iPXE to consume the one-time flag.
     let query = "UPDATE instances SET config_version=$1,
             operating_system_id=$2, os_ipxe_script=$3, os_user_data=$4, os_always_boot_with_ipxe=$5, os_phone_home_enabled=$6,
             os_image_id=$7, keyset_ids=$8,
             name=$9, description=$10, labels=$11::json, network_security_group_id=$14,
-            power_profile=$15
+            power_profile=$15, os_external_boot_id=$16,
+            use_custom_pxe_on_boot = use_custom_pxe_on_boot AND $16::uuid IS NULL
             WHERE id=$12 AND config_version=$13 AND deleted IS NULL
             RETURNING id";
     let query_result: Result<(InstanceId,), _> = sqlx::query_as(query)
@@ -1004,6 +1011,7 @@ pub async fn update_config(
         .bind(expected_version)
         .bind(config.network_security_group_id)
         .bind(config.power_profile)
+        .bind(os_external_boot_id)
         .fetch_one(&mut *txn)
         .await;
 
@@ -1037,6 +1045,7 @@ pub async fn update_os(
     let mut os_ipxe_script = String::new();
     let os_user_data = os.user_data;
     let mut os_image_id = None;
+    let mut os_external_boot_id = None;
     let operating_system_id = match &os.variant {
         OperatingSystemVariant::Ipxe(ipxe) => {
             os_ipxe_script = ipxe.ipxe_script.clone();
@@ -1047,10 +1056,17 @@ pub async fn update_os(
             None
         }
         OperatingSystemVariant::OperatingSystemId(id) => Some(*id),
+        OperatingSystemVariant::External(id) => {
+            os_external_boot_id = Some(*id);
+            None
+        }
     };
 
+    // An External host never reaches NICo's iPXE to consume the one-time flag.
     let query = "UPDATE instances SET config_version=$1,
-            operating_system_id=$2, os_ipxe_script=$3, os_user_data=$4, os_always_boot_with_ipxe=$5, os_phone_home_enabled=$6, os_image_id=$7
+            operating_system_id=$2, os_ipxe_script=$3, os_user_data=$4, os_always_boot_with_ipxe=$5, os_phone_home_enabled=$6, os_image_id=$7,
+            os_external_boot_id=$10,
+            use_custom_pxe_on_boot = use_custom_pxe_on_boot AND $10::uuid IS NULL
             WHERE id=$8 AND config_version=$9 AND deleted IS NULL
             RETURNING id";
     let query_result: Result<(InstanceId,), _> = sqlx::query_as(query)
@@ -1063,6 +1079,7 @@ pub async fn update_os(
         .bind(os_image_id)
         .bind(instance_id)
         .bind(expected_version)
+        .bind(os_external_boot_id)
         .fetch_one(&mut *txn)
         .await;
 
@@ -1523,24 +1540,15 @@ pub async fn terminate_service_vpc_attachments(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceVpcReclamationNotCurrent;
 
-/// Supplies the post-cleanup host memberships needed to release a final shared DPU/VPC loopback.
-/// The caller must derive these memberships from the same network configuration version passed to
-/// reclamation.
-pub struct ServiceVpcLoopbackReleaseContext<'a> {
-    /// Resource pools containing the loopback allocation released with the database row.
-    pub common_pools: &'a model::resource_pool::common::CommonPools,
-    /// Host memberships that still require exact DPU/VPC loopbacks after endpoint removal.
-    pub retained_host_memberships: &'a HashSet<(DpuMachineId, VpcId)>,
-}
-
 /// Reclaims one nonempty terminating attachment only when its extension-service and network
 /// configuration versions and exact persisted service-interface set still match; callers must
 /// validate current external cleanup observations in the same transaction before committing an
 /// applied result. Applied reclamation advances both configuration versions, invalidating
 /// observations from before cleanup.
 ///
-/// `loopback_release = None` leaves shared DPU/VPC loopbacks unchanged; `Some` releases a candidate
-/// only when no remaining service interface or supplied host membership still requires it.
+/// Read the retained host memberships under the Instance lock from the network version
+/// being reclaimed. An empty set checks only remaining service interfaces. Passing
+/// `None` skips loopback cleanup. Release the IPs in the returned associations before commit.
 pub async fn reclaim_service_vpc_attachment(
     txn: &mut PgConnection,
     instance_id: InstanceId,
@@ -1548,8 +1556,11 @@ pub async fn reclaim_service_vpc_attachment(
     expected_extension_version: ConfigVersion,
     expected_network_version: ConfigVersion,
     expected_endpoints: &[InstanceServiceInterfaceConfig],
-    loopback_release: Option<ServiceVpcLoopbackReleaseContext<'_>>,
-) -> Result<ConditionalWrite<(), ServiceVpcReclamationNotCurrent>, DatabaseError> {
+    retained_host_memberships: Option<&HashSet<(DpuMachineId, VpcId)>>,
+) -> Result<
+    ConditionalWrite<Vec<model::vpc::VpcDpuLoopback>, ServiceVpcReclamationNotCurrent>,
+    DatabaseError,
+> {
     // Share the prelock used while the controller validates cleanup evidence.
     let Some(locked) = find_by_id_for_service_vpc_reclamation(&mut *txn, instance_id).await? else {
         return Ok(ConditionalWrite::NotApplied(
@@ -1678,18 +1689,19 @@ pub async fn reclaim_service_vpc_attachment(
         crate::network_segment::mark_as_deleted(&segment, &mut *txn).await?;
     }
 
-    if let Some(loopback_release) = loopback_release {
-        crate::vpc_dpu_loopback::release_unretained_instance_loopbacks(
-            loopback_release.common_pools,
-            &mut *txn,
-            instance_id,
-            &candidate_memberships,
-            loopback_release.retained_host_memberships,
-        )
-        .await?;
-    }
-
-    Ok(ConditionalWrite::Applied(()))
+    let removed = match retained_host_memberships {
+        Some(retained) => {
+            crate::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
+                &mut *txn,
+                instance_id,
+                &candidate_memberships,
+                retained,
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
+    Ok(ConditionalWrite::Applied(removed))
 }
 
 /// `update_extension_services_config` replaces attachments only when both
@@ -1774,7 +1786,7 @@ pub async fn update_extension_services_config(
 /// (126k binds) would fail outright. `batch_persist` chunks the INSERT into
 /// sub-batches of `BIND_LIMIT / BATCH_PERSIST_BINDS_PER_ROW` rows, all issued
 /// on the caller's transaction so the write stays all-or-nothing.
-const BATCH_PERSIST_BINDS_PER_ROW: usize = 28;
+const BATCH_PERSIST_BINDS_PER_ROW: usize = 29;
 
 /// Batch insert for multiple instances.
 /// This is optimized for inserting many instances in a single database operation.
@@ -1822,7 +1834,8 @@ pub async fn batch_persist<'a>(
                         nvlink_config_version,
                         spx_config,
                         spx_config_version,
-                        power_profile
+                        power_profile,
+                        os_external_boot_id
                     )
                     SELECT 
                             vals.id, vals.machine_id, vals.operating_system_id, vals.os_user_data, vals.os_ipxe_script,
@@ -1831,11 +1844,11 @@ pub async fn batch_persist<'a>(
                             vals.ib_config::json, vals.ib_config_version, vals.keyset_ids, 
                             vals.os_phone_home_enabled, vals.name, vals.description, 
                             vals.labels::json, vals.config_version, vals.hostname, 
-                            vals.network_security_group_id, true,
+                            vals.network_security_group_id, vals.os_external_boot_id IS NULL,
                             vals.instance_type_id, vals.extension_services_config::json, 
                             vals.extension_services_config_version, vals.nvlink_config::json, 
                             vals.nvlink_config_version, vals.spx_config::json, vals.spx_config_version,
-                            vals.power_profile
+                            vals.power_profile, vals.os_external_boot_id
                     FROM (VALUES ";
 
     let expected_count = values.len() as u64;
@@ -1850,6 +1863,7 @@ pub async fn batch_persist<'a>(
             let mut os_ipxe_script = String::new();
             let os_user_data = value.config.os.user_data.clone();
             let mut os_image_id: Option<uuid::Uuid> = None;
+            let mut os_external_boot_id = None;
             let operating_system_id = match &value.config.os.variant {
                 OperatingSystemVariant::Ipxe(ipxe) => {
                     os_ipxe_script = ipxe.ipxe_script.clone();
@@ -1860,6 +1874,10 @@ pub async fn batch_persist<'a>(
                     None
                 }
                 OperatingSystemVariant::OperatingSystemId(id) => Some(*id),
+                OperatingSystemVariant::External(id) => {
+                    os_external_boot_id = Some(*id);
+                    None
+                }
             };
 
             separated.push("(");
@@ -1931,6 +1949,8 @@ pub async fn batch_persist<'a>(
             separated.push_bind_unseparated(value.spx_config_version);
             separated.push_unseparated(",");
             separated.push_bind_unseparated(&value.config.power_profile);
+            separated.push_unseparated(",");
+            separated.push_bind_unseparated(os_external_boot_id);
             separated.push_unseparated(")");
         }
 
@@ -1940,7 +1960,7 @@ pub async fn batch_persist<'a>(
                        description, labels, config_version, hostname, network_security_group_id,
                        instance_type_id, extension_services_config, extension_services_config_version,
                        nvlink_config, nvlink_config_version, spx_config, spx_config_version,
-                       power_profile)
+                       power_profile, os_external_boot_id)
             INNER JOIN machines m ON m.id = vals.machine_id
                 AND (vals.instance_type_id IS NULL OR m.instance_type_id = vals.instance_type_id)");
 
@@ -3918,14 +3938,11 @@ mod tests {
                 fixture.baseline.extension_services_config_version,
                 fixture.baseline.network_config_version,
                 std::slice::from_ref(&fixture.endpoint),
-                Some(ServiceVpcLoopbackReleaseContext {
-                    common_pools: &common_pools,
-                    retained_host_memberships: &retained_host_memberships,
-                }),
+                Some(&retained_host_memberships),
             )
             .await
             .expect("reclaim while host membership remains"),
-            ConditionalWrite::Applied(())
+            ConditionalWrite::Applied(Vec::new())
         );
 
         // The VPC/DPU loopback row and its pool allocation remain available to host networking.
@@ -4300,7 +4317,7 @@ mod tests {
             Some(1)
         );
 
-        // Reclaim without a retained host membership so the final target loopback can be released.
+        // Reclaim without a retained host membership so the final target association can be removed.
         let retained_host_memberships = HashSet::new();
         assert_eq!(
             reclaim_service_vpc_attachment(
@@ -4310,14 +4327,15 @@ mod tests {
                 fixture.baseline.extension_services_config_version,
                 fixture.baseline.network_config_version,
                 std::slice::from_ref(&fixture.endpoint),
-                Some(ServiceVpcLoopbackReleaseContext {
-                    common_pools: &common_pools,
-                    retained_host_memberships: &retained_host_memberships,
-                }),
+                Some(&retained_host_memberships),
             )
             .await
             .expect("reclaim exact service-VPC attachment"),
-            ConditionalWrite::Applied(())
+            ConditionalWrite::Applied(vec![model::vpc::VpcDpuLoopback::new(
+                fixture.dpu_id,
+                fixture.vpc_id,
+                fixture.target_loopback
+            )])
         );
 
         // Reload every affected row and both configuration versions to prove exact cleanup.
@@ -4389,20 +4407,9 @@ mod tests {
         assert!(
             crate::vpc_dpu_loopback::find(txn.as_mut(), &fixture.dpu_id, &fixture.vpc_id)
                 .await
-                .expect("read released service-only loopback")
+                .expect("read removed service-only loopback")
                 .is_none()
         );
-        let released_pool_entry =
-            crate::resource_pool::find_value(txn.as_mut(), &fixture.target_loopback.to_string())
-                .await
-                .expect("read released service-only loopback allocation")
-                .into_iter()
-                .find(|entry| entry.pool_name == VPC_DPU_LOOPBACK)
-                .expect("released loopback remains in its resource pool");
-        assert_eq!(released_pool_entry.state.0, ResourcePoolEntryState::Free);
-
-        // Roll back after reloading the Instance configurations, addresses, segments, retained slot,
-        // and loopback allocation.
         txn.rollback().await.expect("rollback reclamation fixture");
     }
 

@@ -33,12 +33,12 @@ use crate::db_read::DbReader;
 use crate::measured_boot::interface::common;
 use crate::measured_boot::interface::common::acquire_advisory_txn_lock;
 use crate::measured_boot::interface::profile::{
-    delete_profile_attr_records_for_id, delete_profile_record_for_id,
-    get_all_measurement_profile_records, get_machines_for_profile_id,
-    get_measurement_profile_attrs_for_profile_id, get_measurement_profile_record_by_attrs,
-    get_measurement_profile_record_by_id, get_measurement_profile_record_by_name,
-    insert_measurement_profile_attr_records, insert_measurement_profile_record,
-    rename_profile_for_profile_id, rename_profile_for_profile_name,
+    delete_profile_attr_records_for_id, delete_profile_record_for_id, get_all_measurement_profiles,
+    get_machines_for_profile_id, get_measurement_profile_attrs_for_profile_id,
+    get_measurement_profile_record_by_attrs, get_measurement_profile_record_by_id,
+    get_measurement_profile_record_by_name, insert_measurement_profile_attr_records,
+    insert_measurement_profile_record, rename_profile_for_profile_id,
+    rename_profile_for_profile_name,
 };
 use crate::{DatabaseError, DatabaseResult};
 
@@ -191,11 +191,10 @@ pub async fn rename_for_name(
     from_info_and_attrs(info, attrs)
 }
 
-pub async fn get_all<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    get_all_profiles(txn).await
+/// `get_all` returns all profiles and their attributes from one database snapshot.
+/// Profiles without attributes have an empty `attrs`; neither list has a defined order.
+pub async fn get_all(db: impl DbReader<'_>) -> DatabaseResult<Vec<MeasurementSystemProfile>> {
+    get_all_profiles(db).await
 }
 
 /// get_machines gets a list of all MachineIds for a given
@@ -393,23 +392,11 @@ pub async fn delete_profile_for_name(
     delete_profile_for_id(txn, profile.profile_id).await
 }
 
-pub async fn get_all_profiles<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let mut res: Vec<MeasurementSystemProfile> = Vec::new();
-    let mut infos = get_all_measurement_profile_records(&mut *txn).await?;
-    for info in infos.drain(..) {
-        let attrs =
-            get_measurement_profile_attrs_for_profile_id(&mut *txn, info.profile_id).await?;
-        res.push(MeasurementSystemProfile {
-            profile_id: info.profile_id,
-            name: info.name,
-            ts: info.ts,
-            attrs,
-        });
-    }
-    Ok(res)
+/// `get_all_profiles` loads the same complete profiles as [`get_all`] in one statement.
+pub async fn get_all_profiles(
+    db: impl DbReader<'_>,
+) -> DatabaseResult<Vec<MeasurementSystemProfile>> {
+    get_all_measurement_profiles(db).await
 }
 
 /// attr_map_to_string takes a hashmap of attribute key/val

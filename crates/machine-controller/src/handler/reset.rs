@@ -132,7 +132,14 @@ async fn handle_deleting_instance(
 
     release_network_segments_with_vpc_prefix(&instance.config.network.interfaces, &mut txn).await?;
 
-    release_vpc_dpu_loopback(state, common_pools, &mut txn).await?;
+    release_vpc_dpu_loopback(
+        state,
+        common_pools,
+        &ctx.services.resource_pool_registry,
+        &mut txn,
+    )
+    .await
+    .map_err(super::loopback_cleanup_error)?;
 
     // Cleanup is not exempt from failure parking, so an old failure record would stop the reset.
     db::machine::clear_failure_details(&state.host_snapshot.id, &mut txn).await?;
