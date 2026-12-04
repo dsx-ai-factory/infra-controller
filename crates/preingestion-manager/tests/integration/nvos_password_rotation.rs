@@ -4,9 +4,11 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use api_test_helper::mock_rms::MockRmsApi;
 use carbide_preingestion_manager::PreingestionManager;
+use carbide_preingestion_manager::test_support::set_switch_certificate_request_timeout;
 use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_secrets::credentials::{CredentialKey, Credentials};
 use carbide_test_harness::prelude::*;
@@ -1888,6 +1890,198 @@ async fn certificate_failures_block_firmware_without_repeating_mutations(
             0.0,
             "{}",
             case.scenario
+        );
+    }
+    Ok(())
+}
+
+#[sqlx_test]
+async fn certificate_submission_timeout_fails_without_resubmitting(pool: PgPool) -> TestResult {
+    let fixture = Fixture::new(&pool, true).await?;
+    fixture
+        .store_credentials(&Credentials::new("nvos-admin", TARGET_PASSWORD))
+        .await;
+    for rotation_state in [
+        SwitchCertificateRotationState::DisableMtls { job_id: None },
+        SwitchCertificateRotationState::ConfigureCertificate { job_id: None },
+    ] {
+        let disable = matches!(
+            rotation_state,
+            SwitchCertificateRotationState::DisableMtls { .. }
+        );
+        let scenario = format!("{rotation_state:?}");
+        let mut txn = pool.txn_begin().await?;
+        db::explored_endpoints::set_preingestion_for_addresses(
+            &[fixture.bmc_ip],
+            certificate_state(rotation_state),
+            &mut txn,
+        )
+        .await?;
+        txn.commit().await?;
+        let disable_before = fixture.rms.batch_disable_switch_mtls_calls().await.len();
+        let certificate_before = fixture.rms.configure_switch_certificate_calls().await.len();
+        let (mut arrived, release) = if disable {
+            fixture.rms.block_next_batch_disable_switch_mtls().await
+        } else {
+            fixture.rms.block_next_configure_switch_certificate().await
+        };
+        let mut manager = fixture.manager(&pool);
+        set_switch_certificate_request_timeout(&mut manager, Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(10), manager.run_single_iteration()).await??;
+
+        assert_eq!(arrived.try_recv(), Ok(()), "{scenario}");
+        assert!(
+            release.is_closed(),
+            "{scenario}: timed-out submission must be cancelled"
+        );
+        let failed = fixture.state(&pool).await?;
+        let PreingestionState::Failed { reason } = &failed else {
+            panic!("{scenario}: expected failed preingestion, got {failed:?}");
+        };
+        assert!(
+            reason.contains("operation outcome unknown"),
+            "{scenario}: {reason}"
+        );
+        assert!(reason.contains("1-second deadline"), "{scenario}: {reason}");
+        assert!(
+            reason.contains("reconcile the RMS job"),
+            "{scenario}: {reason}"
+        );
+
+        // Reload the persisted terminal state, as a restarted manager would.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture.manager(&pool).run_single_iteration(),
+        )
+        .await??;
+        assert_eq!(fixture.state(&pool).await?, failed, "{scenario}");
+        assert_eq!(
+            fixture.rms.batch_disable_switch_mtls_calls().await.len() - disable_before,
+            usize::from(disable),
+            "{scenario}"
+        );
+        assert_eq!(
+            fixture.rms.configure_switch_certificate_calls().await.len() - certificate_before,
+            usize::from(!disable),
+            "{scenario}"
+        );
+    }
+    Ok(())
+}
+
+#[sqlx_test]
+async fn certificate_polling_timeout_preserves_job_and_retries(pool: PgPool) -> TestResult {
+    let fixture = Fixture::new(&pool, true).await?;
+    fixture
+        .store_credentials(&Credentials::new("nvos-admin", TARGET_PASSWORD))
+        .await;
+    for rotation_state in [
+        SwitchCertificateRotationState::DisableMtls { job_id: None },
+        SwitchCertificateRotationState::ConfigureCertificate { job_id: None },
+    ] {
+        let disable = matches!(
+            rotation_state,
+            SwitchCertificateRotationState::DisableMtls { .. }
+        );
+        let scenario = format!("{rotation_state:?}");
+        let job_id = "tls-poll-timeout-job";
+        let mut txn = pool.txn_begin().await?;
+        db::explored_endpoints::set_preingestion_for_addresses(
+            &[fixture.bmc_ip],
+            certificate_state(rotation_state),
+            &mut txn,
+        )
+        .await?;
+        txn.commit().await?;
+        let disable_before = fixture.rms.batch_disable_switch_mtls_calls().await.len();
+        let certificate_before = fixture.rms.configure_switch_certificate_calls().await.len();
+        if disable {
+            enqueue_mtls_disable(&fixture, job_id).await;
+        } else {
+            enqueue_certificate(&fixture, &fixture.bmc_mac.to_string(), job_id).await;
+        }
+        let mut manager = fixture.manager(&pool);
+        set_switch_certificate_request_timeout(&mut manager, Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(10), manager.run_single_iteration()).await??;
+        let pending = certificate_state(if disable {
+            SwitchCertificateRotationState::DisableMtls {
+                job_id: Some(job_id.to_string()),
+            }
+        } else {
+            SwitchCertificateRotationState::ConfigureCertificate {
+                job_id: Some(job_id.to_string()),
+            }
+        });
+        assert_eq!(fixture.state(&pool).await?, pending, "{scenario}");
+
+        let (mut arrived, release) = if disable {
+            enqueue_mtls_completed(&fixture, job_id).await;
+            fixture
+                .rms
+                .block_next_job_status_requests(1)
+                .await
+                .pop()
+                .unwrap()
+        } else {
+            fixture
+                .rms
+                .enqueue_get_configure_switch_certificate_job_status(Ok(
+                    MockRmsApi::configure_switch_certificate_job_status_ok("completed"),
+                ))
+                .await;
+            fixture
+                .rms
+                .block_next_get_configure_switch_certificate_job_status()
+                .await
+        };
+        tokio::time::timeout(Duration::from_secs(10), manager.run_single_iteration()).await??;
+        assert_eq!(arrived.try_recv(), Ok(()), "{scenario}");
+        assert!(
+            release.is_closed(),
+            "{scenario}: timed-out poll must be cancelled"
+        );
+        assert_eq!(fixture.state(&pool).await?, pending, "{scenario}");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture.manager(&pool).run_single_iteration(),
+        )
+        .await??;
+        let (expected, polled_jobs) = if disable {
+            (
+                certificate_state(SwitchCertificateRotationState::ConfigureCertificate {
+                    job_id: None,
+                }),
+                fixture
+                    .rms
+                    .get_job_status_calls()
+                    .await
+                    .into_iter()
+                    .map(|call| call.job_id)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (
+                PreingestionState::CheckFirmware,
+                fixture
+                    .rms
+                    .get_configure_switch_certificate_job_status_calls()
+                    .await
+                    .into_iter()
+                    .map(|call| call.job_id)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(fixture.state(&pool).await?, expected, "{scenario}");
+        assert_eq!(polled_jobs, vec![job_id, job_id], "{scenario}");
+        assert_eq!(
+            fixture.rms.batch_disable_switch_mtls_calls().await.len() - disable_before,
+            usize::from(disable),
+            "{scenario}"
+        );
+        assert_eq!(
+            fixture.rms.configure_switch_certificate_calls().await.len() - certificate_before,
+            usize::from(!disable),
+            "{scenario}"
         );
     }
     Ok(())

@@ -90,25 +90,37 @@ impl PreingestionManagerStatic {
                 .endpoint?;
 
                 // Without a saved job ID, restart may submit the operation again.
-                let submission = match state {
-                    DisableMtls { .. } => {
-                        manager
-                            .batch_disable_switch_mtls(
-                                std::slice::from_ref(&switch_endpoint),
-                                &dependencies.switch_mtls_services,
-                            )
-                            .await
-                    }
-                    _ => {
-                        manager
-                            .configure_switch_certificate(
-                                &switch_endpoint,
-                                None,
-                                Some(&dependencies.switch_mtls_services),
-                            )
-                            .await
-                    }
-                };
+                let submission = tokio::time::timeout(
+                    self.switch_certificate_submission_timeout,
+                    async {
+                        match state {
+                            DisableMtls { .. } => {
+                                manager
+                                    .batch_disable_switch_mtls(
+                                        std::slice::from_ref(&switch_endpoint),
+                                        &dependencies.switch_mtls_services,
+                                    )
+                                    .await
+                            }
+                            _ => {
+                                manager
+                                    .configure_switch_certificate(
+                                        &switch_endpoint,
+                                        None,
+                                        Some(&dependencies.switch_mtls_services),
+                                    )
+                                    .await
+                            }
+                        }
+                    },
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ComponentManagerError::OperationOutcomeUnknown(format!(
+                        "RMS switch TLS submission exceeded the {}-second deadline; reconcile the RMS job before retrying pre-ingestion",
+                        self.switch_certificate_submission_timeout.as_secs(),
+                    )))
+                });
                 match submission {
                     Ok(job_id) if !job_id.trim().is_empty() => {
                         let rotation_state = match state {
@@ -146,7 +158,14 @@ impl PreingestionManagerStatic {
             DisableMtls {
                 job_id: Some(job_id),
             } => {
-                let status = manager.get_disable_switch_mtls_job_status(job_id).await?;
+                let status = tokio::time::timeout(
+                    self.switch_certificate_status_timeout,
+                    manager.get_disable_switch_mtls_job_status(job_id),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    Err(ComponentManagerError::Unavailable(error.to_string()))
+                })?;
                 match status.state {
                     SwitchMtlsDisableState::Pending => {
                         tracing::info!(
@@ -184,9 +203,14 @@ impl PreingestionManagerStatic {
             ConfigureCertificate {
                 job_id: Some(job_id),
             } => {
-                let status = manager
-                    .get_configure_switch_certificate_job_status(job_id)
-                    .await?;
+                let status = tokio::time::timeout(
+                    self.switch_certificate_status_timeout,
+                    manager.get_configure_switch_certificate_job_status(job_id),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    Err(ComponentManagerError::Unavailable(error.to_string()))
+                })?;
                 match status.state {
                     ConfigureSwitchCertificateState::Started
                     | ConfigureSwitchCertificateState::InProgress => {

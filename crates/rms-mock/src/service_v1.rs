@@ -341,6 +341,24 @@ rack_manager_impl! {
             ))
         }
 
+        /// Simulate disabling mTLS with a parent job and a child per matched
+        /// node. Unmatched nodes are per-node failures with no job.
+        async fn batch_disable_switch_mtls(
+            &self,
+            request: tonic::Request<rms::BatchDisableSwitchMtlsRequest>,
+        ) -> std::result::Result<tonic::Response<rms::BatchDisableSwitchMtlsResponse>, tonic::Status>
+        {
+            let inventory = self.inventory.nodes();
+            let refs = crate::resolve::resolve_nodes(&inventory, request.get_ref().nodes.as_ref());
+            let batch = self
+                .jobs
+                .start_batch(refs.iter().filter(|r| r.matched()), None);
+
+            Ok(tonic::Response::new(rms::BatchDisableSwitchMtlsResponse {
+                response: Some(node_batch(&matched_or_not(&refs), Some(batch.parent))),
+            }))
+        }
+
         /// Begin configuring certificates on the given switches.
         ///
         /// Nothing is installed; the batch is a parent job with a child per
@@ -460,7 +478,6 @@ rack_manager_impl! {
         get_scale_up_fabric_state(GetScaleUpFabricStateRequest) -> GetScaleUpFabricStateResponse,
         batch_set_scale_up_fabric_state(BatchSetScaleUpFabricStateRequest) -> BatchSetScaleUpFabricStateResponse,
         set_scale_up_fabric_telemetry_interface_state(SetScaleUpFabricTelemetryInterfaceStateRequest) -> SetScaleUpFabricTelemetryInterfaceStateResponse,
-        batch_disable_switch_mtls(BatchDisableSwitchMtlsRequest) -> BatchDisableSwitchMtlsResponse,
         list_switch_system_images(ListSwitchSystemImagesRequest) -> ListSwitchSystemImagesResponse,
     }
 }
