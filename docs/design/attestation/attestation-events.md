@@ -138,7 +138,7 @@ Both checks hold a database lock, so API replicas that start together do not bot
 
 ## 5 The event message
 
-This section describes the current attestation event contract. The versioned AsyncAPI contract (`carbide.yaml`) is its authoritative form.
+This section describes the current attestation event contract. The versioned AsyncAPI contract (§8) is its authoritative form.
 
 Each message carries the machine's full attestation state, with a typed status, what changed, and a revision. A consumer acts on the typed fields only. The failure text and alert messages are for people.
 
@@ -260,28 +260,32 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
     {
       "attester_id": "HGX_IRoT_GPU_0",
       "firmware_version": "96.00.5E.00.01",
-      "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
-      "started_at": "2026-11-23T18:01:07Z",
-      "completed_at": "2026-11-23T18:03:52Z",
-      "result": "Failed",
-      "failure": {
-        "category": "Evidence",
-        "reason": "VerifierRejectedEvidence",
-        "text": "Failed NRAS: ...",
-        "text_truncated": false
+      "result": {
+        "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
+        "started_at": "2026-11-23T18:01:07Z",
+        "completed_at": "2026-11-23T18:03:52Z",
+        "outcome": {
+          "Failed": {
+            "category": "Evidence",
+            "reason": "VerifierRejectedEvidence",
+            "text": "Failed NRAS: ...",
+            "text_truncated": false
+          }
+        },
+        "operator_request": null
       },
-      "operator_request": null,
       "unfinished_job": null
     },
     {
       "attester_id": "HGX_IRoT_GPU_1",
       "firmware_version": "96.00.5E.00.01",
-      "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
-      "started_at": "2026-11-23T18:01:07Z",
-      "completed_at": "2026-11-23T18:05:10Z",
-      "result": "Passed",
-      "failure": null,
-      "operator_request": null,
+      "result": {
+        "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
+        "started_at": "2026-11-23T18:01:07Z",
+        "completed_at": "2026-11-23T18:05:10Z",
+        "outcome": "Passed",
+        "operator_request": null
+      },
       "unfinished_job": null
     }
   ]
@@ -314,23 +318,25 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
     {
       "attester_id": "HGX_IRoT_GPU_0",
       "firmware_version": "96.00.61.00.01",
-      "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84",
-      "started_at": "2026-11-24T09:10:02Z",
-      "completed_at": "2026-11-24T09:12:40Z",
-      "result": "Passed",
-      "failure": null,
-      "operator_request": null,
+      "result": {
+        "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84",
+        "started_at": "2026-11-24T09:10:02Z",
+        "completed_at": "2026-11-24T09:12:40Z",
+        "outcome": "Passed",
+        "operator_request": null
+      },
       "unfinished_job": null
     },
     {
       "attester_id": "HGX_IRoT_GPU_1",
       "firmware_version": "96.00.61.00.01",
-      "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84",
-      "started_at": "2026-11-24T09:10:02Z",
-      "completed_at": "2026-11-24T09:12:31Z",
-      "result": "Passed",
-      "failure": null,
-      "operator_request": null,
+      "result": {
+        "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84",
+        "started_at": "2026-11-24T09:10:02Z",
+        "completed_at": "2026-11-24T09:12:31Z",
+        "outcome": "Passed",
+        "operator_request": null
+      },
       "unfinished_job": null
     }
   ]
@@ -371,12 +377,13 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
     {
       "attester_id": "HGX_ERoT_GPU_6",
       "firmware_version": "96.00.61.00.01",
-      "job_id": "7c3f1f0e-1d2a-4f7b-9a21-0b5e3c8d41a6",
-      "started_at": "2026-11-10T18:08:46Z",
-      "completed_at": "2026-11-10T18:15:02Z",
-      "result": "Passed",
-      "failure": null,
-      "operator_request": null,
+      "result": {
+        "job_id": "7c3f1f0e-1d2a-4f7b-9a21-0b5e3c8d41a6",
+        "started_at": "2026-11-10T18:08:46Z",
+        "completed_at": "2026-11-10T18:15:02Z",
+        "outcome": "Passed",
+        "operator_request": null
+      },
       "unfinished_job": null
     }
   ]
@@ -388,7 +395,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
 ```json
 {
   "revision": 43,
-  "what_changed": { "kind": "StandingWaiverSet", "job_id": null },
+  "what_changed": { "kind": "StandingWaiverSet" },
   "status": "Waived",
   "status_reason": ["StandingWaiver"],
   "standing_waiver": {
@@ -416,7 +423,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "machine_created_at": "2026-09-02T14:20:11Z",
   "revision": 45,
   "updated_at": "2026-11-25T08:00:00Z",
-  "what_changed": { "kind": "MachineRemoved", "job_id": null },
+  "what_changed": { "kind": "MachineRemoved" },
   "status": "NotAttested",
   "status_reason": ["MachineRemoved"],
   "standing_waiver": null,
@@ -450,7 +457,6 @@ For every status other than `Failed`, the consumer acts on the status and its st
 | `NotAttested` | `NoProfile`, `ClassNotRecorded` | Add a profile if the machine must be attested |
 | `NotAttested` | `NoDecision` | Attest it (§6.5) if the work requires a pass |
 | `NotAttested` | `AttestationDisabled` | None, unless the work requires a pass |
-| `NotAttested` | `AttesterOverrideScheduled` | Attest again without an attester override |
 | `Passed` | Empty | Release any quarantine, and allocate |
 
 ### 6.3 Quarantine and release
@@ -484,8 +490,6 @@ A consumer can attest a machine at any time, in any machine state:
 3. If a later message shows a different job in the scheduling decision, a newer job replaced yours, from another trigger or the machine's lifecycle. Follow the newer job.
 4. Act on the status.
 
-Do not use an attester override for periodic attestation: the status stays `NotAttested` (§6.2).
-
 ### 6.6 `InProgress` for too long
 
 A job with many attesters can still take minutes. If no `JobFinished`, `JobWaived`, or `OperatorFailed` arrives well past the normal time, measured from the job's start time:
@@ -518,7 +522,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 ## 8 Contract and publishing
 
-The topic and payload are in the AsyncAPI contract (`carbide.yaml`), with a version, updated together with the code. NICo publishes whenever the event bus (`DsxExchangeEventBusConfig`) is on, with SPDM on or off.
+The topic and payload are in the AsyncAPI contract ([`schemas/asyncapi/nico/nico.yaml`](https://github.com/dsx-ai-factory/dsx-exchange/blob/main/schemas/asyncapi/nico/nico.yaml) in DSX Exchange), with a version, updated together with the code. NICo publishes whenever the event bus (`DsxExchangeEventBusConfig`) is on, with SPDM on or off.
 
 ## 9 Implementation
 

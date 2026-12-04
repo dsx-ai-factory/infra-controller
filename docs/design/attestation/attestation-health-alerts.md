@@ -265,7 +265,7 @@ One failed attester, as stored in `machines.health_reports`. The other sources s
           "id": "SpdmAttestationFailed",
           "target": "HGX_ERoT_GPU_3",
           "in_alert_since": "2026-11-10T18:08:46.715149530Z",
-          "message": "Exceeded redfish retry limit while attempting to collect evidence (job 7c3f1f0e-1d2a-4f7b-9a21-0b5e3c8d41a6)",
+          "message": "Exceeded redfish retry limit while attempting to collect evidence (job 7c3f1f0e-1d2a-4f7b-9a21-0b5e3c8d41a6, category Attester, reason RedfishRetriesExhausted)",
           "classifications": ["PreventAllocations"]
         }
       ]
@@ -438,7 +438,7 @@ These are known gaps, listed so nobody expects more from the **Health Alerts** c
 
 **Turning `spdm.enabled` off clears failure alerts at the next startup.** At startup with SPDM disabled, NICo deletes all attestation results and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. Failures then no longer block allocation.
 
-**Failure text stays unstructured.** Two very different failures read the same to software: a device whose evidence the verifier rejected, and a verifier NICo could not reach. A person can read the message and tell them apart. A program cannot match on it safely. Typed failure categories and reasons are follow-up work, and they can improve the message without changing the alert ID, target, or classification this phase establishes.
+**Failure text stays unstructured.** The message ends with the failure category and reason (see [attestation events](attestation-events.md) §3.1), but the text before them is free-form. Software should match on the category and reason, not the text.
 
 **An unsupported firmware version fails the attester.** When the Redfish driver answers `NotSupported` for an attester's firmware version, the pipeline records `Failed` with the reason `FirmwareVersionUnavailable`. The default `libredfish` implementation answers that way for every component, so on a BMC with no vendor driver every selected attester fails. A standing waiver keeps such a machine allocatable.
 
