@@ -1028,10 +1028,11 @@ async fn test_get_machine_position_info(pool: PgPool) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// A host GPU reports the SKU of the GPU chassis with its serial in the host
-/// BMC's Site Explorer report; GPUs without such a chassis report none.
+/// A GB200 host reports the distinct SKUs of the GPU chassis in its BMC's Site
+/// Explorer report. Each board serial appears on two GPU chassis with different
+/// SKUs, as on real GB200 trays, so no single GPU gets a SKU.
 #[sqlx_test]
-async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
+async fn test_find_machines_by_ids_reports_gpu_skus_from_host_bmc_report(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = api_fixtures::create_test_env(pool).await;
@@ -1052,12 +1053,21 @@ async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
         .pop()
         .expect("host should have a Site Explorer report");
     let mut report = existing.report;
-    report.chassis.push(Chassis {
-        id: "HGX_GPU_0".to_string(),
-        serial_number: Some("1654422005699".to_string()),
-        sku: Some("0x6C070000".to_string()),
-        ..Default::default()
-    });
+    report.chassis.extend(
+        [
+            ("HGX_GPU_0", "1654422005699", "0xF1050000"),
+            ("HGX_GPU_1", "1654422005699", "0xF3050000"),
+            ("HGX_GPU_2", "1754422005699", "0xF1050000"),
+            ("HGX_GPU_3", "1754422005699", "0xF3050000"),
+        ]
+        .map(|(id, serial_number, sku)| Chassis {
+            id: id.to_string(),
+            model: Some("NVIDIA GB200".to_string()),
+            serial_number: Some(serial_number.to_string()),
+            sku: Some(sku.to_string()),
+            ..Default::default()
+        }),
+    );
     assert_eq!(
         db::explored_endpoints::try_update(
             bmc_ip,
@@ -1072,10 +1082,11 @@ async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
     txn.commit().await?;
 
     let machine = host.rpc_machine().await;
-    let gpus = &machine
-        .status
+    let status = machine.status.as_ref().expect("host should have a status");
+    assert_eq!(status.gpu_skus, vec!["0xF1050000", "0xF3050000"]);
+    let gpus = &status
+        .discovery_info
         .as_ref()
-        .and_then(|status| status.discovery_info.as_ref())
         .expect("host should have discovery info")
         .gpus;
     assert_eq!(
@@ -1083,7 +1094,7 @@ async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
             .map(|gpu| (gpu.serial.as_str(), gpu.sku.as_deref()))
             .collect::<Vec<_>>(),
         vec![
-            ("1654422005699", Some("0x6C070000")),
+            ("1654422005699", None),
             ("1754422005699", None),
             ("1854422005699", None),
             ("1954422005699", None),

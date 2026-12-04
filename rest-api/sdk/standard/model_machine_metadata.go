@@ -30,6 +30,8 @@ type MachineMetadata struct {
 	BmcInfo NullableMachineBMCInfo `json:"bmcInfo"`
 	// GPU inventory reported for the Machine
 	Gpus []MachineGPUInfo `json:"gpus"`
+	// Distinct SKU IDs of the Machine's GPUs, sorted, exactly as the host BMC reports them on its Redfish GPU chassis, for example `0x6C070000`. A GPU chassis has an ID that starts with `HGX_GPU_` and a model; chassis without a model are not GPUs. A blank SKU or `NA` is not listed. Lists SKUs without attributing them to GPUs, so it reports GB200 and GB300 boards, whose two GPUs share a serial number but report different SKUs. A GPU whose chassis reports no SKU adds no value, so a non-empty list does not show that every GPU reported one. Empty when the GPU SKUs are unknown: the host BMC has not been explored, or none of its GPU chassis reports a SKU.
+	GpuSkus []string `json:"gpuSkus"`
 	// Disks reported by the Machine. Use model and serial to pick the disk for imageDisk when creating an image-based Operating System
 	Disks []MachineDisk `json:"disks"`
 	// List of Ethernet interfaces of the machine
@@ -48,11 +50,12 @@ type _MachineMetadata MachineMetadata
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineMetadata(dmiData NullableMachineDMIData, bmcInfo NullableMachineBMCInfo, gpus []MachineGPUInfo, disks []MachineDisk, networkInterfaces []MachineNetworkInterface, infinibandInterfaces []MachineInfiniBandInterface, lifecycleState NullableMachineLifecycleState, lldpNeighbors []MachineLldpNeighbor) *MachineMetadata {
+func NewMachineMetadata(dmiData NullableMachineDMIData, bmcInfo NullableMachineBMCInfo, gpus []MachineGPUInfo, gpuSkus []string, disks []MachineDisk, networkInterfaces []MachineNetworkInterface, infinibandInterfaces []MachineInfiniBandInterface, lifecycleState NullableMachineLifecycleState, lldpNeighbors []MachineLldpNeighbor) *MachineMetadata {
 	this := MachineMetadata{}
 	this.DmiData = dmiData
 	this.BmcInfo = bmcInfo
 	this.Gpus = gpus
+	this.GpuSkus = gpuSkus
 	this.Disks = disks
 	this.NetworkInterfaces = networkInterfaces
 	this.InfinibandInterfaces = infinibandInterfaces
@@ -143,6 +146,30 @@ func (o *MachineMetadata) GetGpusOk() ([]MachineGPUInfo, bool) {
 // SetGpus sets field value
 func (o *MachineMetadata) SetGpus(v []MachineGPUInfo) {
 	o.Gpus = v
+}
+
+// GetGpuSkus returns the GpuSkus field value
+func (o *MachineMetadata) GetGpuSkus() []string {
+	if o == nil {
+		var ret []string
+		return ret
+	}
+
+	return o.GpuSkus
+}
+
+// GetGpuSkusOk returns a tuple with the GpuSkus field value
+// and a boolean to check if the value has been set.
+func (o *MachineMetadata) GetGpuSkusOk() ([]string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.GpuSkus, true
+}
+
+// SetGpuSkus sets field value
+func (o *MachineMetadata) SetGpuSkus(v []string) {
+	o.GpuSkus = v
 }
 
 // GetDisks returns the Disks field value
@@ -280,6 +307,7 @@ func (o MachineMetadata) ToMap() (map[string]interface{}, error) {
 	toSerialize["dmiData"] = o.DmiData.Get()
 	toSerialize["bmcInfo"] = o.BmcInfo.Get()
 	toSerialize["gpus"] = o.Gpus
+	toSerialize["gpuSkus"] = o.GpuSkus
 	toSerialize["disks"] = o.Disks
 	toSerialize["networkInterfaces"] = o.NetworkInterfaces
 	toSerialize["infinibandInterfaces"] = o.InfinibandInterfaces
@@ -296,6 +324,7 @@ func (o *MachineMetadata) UnmarshalJSON(data []byte) (err error) {
 		"dmiData",
 		"bmcInfo",
 		"gpus",
+		"gpuSkus",
 		"disks",
 		"networkInterfaces",
 		"infinibandInterfaces",

@@ -680,14 +680,17 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 		name               string
 		machine            *corev1.Machine
 		wantLifecycleState *APIMachineLifecycleState
+		wantGPUSkus        []string
 		wantJSON           string
 	}{
 		{
-			name: "missing machine clears metadata",
+			name:        "missing machine clears metadata",
+			wantGPUSkus: []string{},
 			wantJSON: `{
 				"dmiData": null,
 				"bmcInfo": null,
 				"gpus": [],
+				"gpuSkus": [],
 				"disks": [],
 				"networkInterfaces": [],
 				"infinibandInterfaces": [],
@@ -699,10 +702,36 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 			name:               "missing BMC data remains null",
 			machine:            &corev1.Machine{},
 			wantLifecycleState: &APIMachineLifecycleState{},
+			wantGPUSkus:        []string{},
 			wantJSON: `{
 				"dmiData": null,
 				"bmcInfo": null,
 				"gpus": [],
+				"gpuSkus": [],
+				"disks": [],
+				"networkInterfaces": [],
+				"infinibandInterfaces": [],
+				"lifecycleState": {
+					"value": "",
+					"isAboveSLA": false,
+					"updated": null,
+					"slaSeconds": 0
+				},
+				"lldpNeighbors": []
+			}`,
+		},
+		{
+			name: "GPU SKUs come from the Core status",
+			machine: &corev1.Machine{
+				Status: &corev1.MachineStatus{GpuSkus: []string{"0x6C070000", "0x6D070000"}},
+			},
+			wantLifecycleState: &APIMachineLifecycleState{},
+			wantGPUSkus:        []string{"0x6C070000", "0x6D070000"},
+			wantJSON: `{
+				"dmiData": null,
+				"bmcInfo": null,
+				"gpus": [],
+				"gpuSkus": ["0x6C070000", "0x6D070000"],
 				"disks": [],
 				"networkInterfaces": [],
 				"infinibandInterfaces": [],
@@ -722,6 +751,7 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 				DMIData:              &APIDMIData{},
 				BMCInfo:              &APIBMCInfo{},
 				GPUs:                 []APIMachineGPUInfo{{}},
+				GPUSkus:              []string{"stale"},
 				NetworkInterfaces:    []APIMachineNetworkInterface{{}},
 				InfiniBandInterfaces: []APIMachineInfiniBandInterface{{}},
 				LifecycleState:       &APIMachineLifecycleState{},
@@ -734,6 +764,7 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 			assert.Nil(t, metadata.BMCInfo)
 			assert.NotNil(t, metadata.GPUs)
 			assert.Empty(t, metadata.GPUs)
+			assert.Equal(t, tc.wantGPUSkus, metadata.GPUSkus)
 			assert.NotNil(t, metadata.NetworkInterfaces)
 			assert.Empty(t, metadata.NetworkInterfaces)
 			assert.NotNil(t, metadata.InfiniBandInterfaces)
