@@ -1055,6 +1055,11 @@ async fn post_reset_system<C: Callbacks>(
 /// cycle. iLO accepts it only while the system is off, so its clients force the
 /// system off first. The effect on the host and its DPUs belongs to the backend,
 /// see [`DeviceEffect::AuxPowerCycle`].
+///
+/// The precondition reads the power state the backend last published. A backend
+/// that polls for it can be one poll behind a start made outside the BMC, and in
+/// that window the mock accepts a request iLO would refuse. The effect itself
+/// applies in any power state.
 async fn post_hpe_system_reset<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,

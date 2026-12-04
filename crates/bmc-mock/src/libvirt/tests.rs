@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::io::Write;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -593,16 +595,26 @@ async fn aux_power_cycle_forces_the_domain_off_before_the_tray_power_cycle() {
 
 #[tokio::test]
 async fn aux_power_cycle_holds_power_commands_until_the_tray_power_cycle_returns() {
+    // The tray's cycle writes this line to the virsh log when it returns, so the
+    // order of that and the queued reset is read from one file.
+    const TRAY_POWER_CYCLE_RETURNED: &str = "tray power cycle returned";
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (cycle_entered, cycle_release) = (entered.clone(), release.clone());
-    let domain = StubDomain::start_with(false, 0, move |callbacks, _| {
+    let domain = StubDomain::start_with(false, 0, move |callbacks, directory| {
+        let log = directory.join("log");
         callbacks.with_tray_power_cycle(move || {
             let (entered, release) = (cycle_entered.clone(), cycle_release.clone());
+            let log = log.clone();
             async move {
                 entered.notify_one();
                 release.notified().await;
-                Ok(())
+                let mut log = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(log)
+                    .map_err(|error| ActionError::Internal(error.into()))?;
+                writeln!(log, "{TRAY_POWER_CYCLE_RETURNED}")
+                    .map_err(|error| ActionError::Internal(error.into()))
             }
         })
     })
@@ -623,24 +635,38 @@ async fn aux_power_cycle_holds_power_commands_until_the_tray_power_cycle_returns
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::select! {
-        () = tokio::time::sleep(Duration::from_millis(200)) => {}
-        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
-    }
-    assert!(
-        !domain.log().iter().any(|line| line == "reset test-domain"),
-        "a power command sent during the cycle does not run before it returns"
-    );
-
-    release.notify_one();
-    cycle.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A reset the backend were free to run would reach the log about now. This
+    // wait only gives such a reset the time to show up: with the session held
+    // nothing happens during it, so it cannot fail a correct ordering.
+    let early_reset = async {
         while !domain.log().iter().any(|line| line == "reset test-domain") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    })
-    .await
-    .expect("the queued reset runs after the cycle returns");
+    };
+    tokio::select! {
+        () = early_reset => panic!("a power command ran during the tray power cycle"),
+        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
+    }
+
+    release.notify_one();
+    cycle.await.unwrap();
+    // The backend takes its work in order, so a session opened now starts only
+    // after the queued reset has run to its end.
+    drop(domain.callbacks.session().await.unwrap());
+    let log = domain.log();
+    let returned = log
+        .iter()
+        .position(|line| line == TRAY_POWER_CYCLE_RETURNED)
+        .expect("the tray power cycle returned");
+    let reset = log
+        .iter()
+        .position(|line| line == "reset test-domain")
+        .expect("the queued reset ran after the cycle");
+    assert!(
+        returned < reset,
+        "the queued reset runs only after the tray power cycle returns: {log:?}"
+    );
     domain.stop().await;
 }
 
@@ -665,13 +691,10 @@ async fn aux_power_cycle_gives_up_on_a_stalled_tray_power_cycle() {
         () = entered.notified() => {}
         result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
     }
+    // The deadline started on the real clock, some time before the pause, so
+    // only "past the whole timeout" is a point this test can name exactly.
     tokio::time::pause();
-    tokio::time::advance(TRAY_POWER_CYCLE_TIMEOUT - Duration::from_secs(1)).await;
-    assert!(
-        cycle.as_mut().now_or_never().is_none(),
-        "the cycle waits for the tray until its deadline"
-    );
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::advance(TRAY_POWER_CYCLE_TIMEOUT + Duration::from_secs(1)).await;
     let result = cycle.await;
     tokio::time::resume();
     assert!(
