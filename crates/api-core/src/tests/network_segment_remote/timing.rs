@@ -785,6 +785,14 @@ async fn check_pair_cleanup(database: PgPool, stall_cleanup: bool) -> eyre::Resu
              '{completion_authority,attach_before}', to_jsonb(clock_timestamp() - interval '1 second'))
              WHERE allocation_id = ANY($1)",
         ).bind(&[issued_vlan.allocation_id, issued_vni.allocation_id][..]).execute(&fixture.env.pool).await?;
+
+        // Dropping a timed-out SQLx write queues its rollback on pool return.
+        // Drain those returns before recovery starts a fresh database deadline.
+        let mut connections = Vec::new();
+        for _ in 0..fixture.env.pool.options().get_max_connections() {
+            connections.push(fixture.env.pool.acquire().await?);
+        }
+        drop(connections);
     }
 
     for (pool, slot) in [(VLANID, VLAN_ALLOCATION_SLOT), (VNI, VNI_ALLOCATION_SLOT)] {
