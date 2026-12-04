@@ -1114,11 +1114,17 @@ fn build_dpf_interfaces_and_services(
     );
     // Opt-in: give every static VF a DHCP endpoint. Intercept topologies already chain DHCP on
     // every selected VF, and Astra keeps its own fixed inventory.
-    let interfaces = if carbide_config.dpf.dhcp_on_all_static_vfs
-        && intercept_bridging.is_none()
-        && deployment_type != DpuDeploymentType::Bf4Astra
-    {
+    let static_inventory =
+        intercept_bridging.is_none() && deployment_type != DpuDeploymentType::Bf4Astra;
+    let interfaces = if carbide_config.dpf.dhcp_on_all_static_vfs && static_inventory {
         carbide_dpf::with_dhcp_on_all_static_vfs(interfaces)
+    } else {
+        interfaces
+    };
+    // Opt-in: claim VF14 and VF15 with HBN and DHCP. Startup validation requires
+    // `dhcp_on_all_static_vfs` with this setting so every claimed static VF serves DHCP.
+    let interfaces = if carbide_config.dpf.static_vfs_through_vf15 && static_inventory {
+        carbide_dpf::with_static_vfs_through_vf15(interfaces, carbide_config.dpu_config.num_of_vfs)
     } else {
         interfaces
     };
@@ -1173,6 +1179,13 @@ fn build_dpf_init_config(
     service_vpc_slots: ServiceVpcSlots,
     intercept_bridging: Option<&DpfInterceptBridging>,
 ) -> eyre::Result<carbide_dpf::InitDpfResourcesConfig> {
+    // VF14 and VF15 would otherwise be the only VFs above VF7 with DHCP, so require the setting
+    // that gives every static VF a DHCP endpoint.
+    if carbide_config.dpf.static_vfs_through_vf15 && !carbide_config.dpf.dhcp_on_all_static_vfs {
+        return Err(eyre::eyre!(
+            "dpf.static_vfs_through_vf15 requires dpf.dhcp_on_all_static_vfs = true"
+        ));
+    }
     let (interfaces, services) = build_dpf_interfaces_and_services(
         carbide_config,
         deployment,
@@ -2959,6 +2972,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Verifies VF14 and VF15 are claimed only for opted-in static BF3 and generic-BF4
+    /// inventories, and that the omitted setting keeps the established VF0-VF13 layout.
+    #[test]
+    fn dpf_static_vfs_through_vf15_extends_only_opted_in_static_inventories() {
+        use carbide_dpf::types::{DHCP_SERVER_SERVICE_NAME, DOCA_HBN_SERVICE_NAME};
+
+        let vfs_with =
+            |interfaces: &[carbide_dpf::types::DpuServiceInterfaceTemplateDefinition],
+             service_name: &str| {
+                interfaces
+                    .iter()
+                    .filter(|interface| {
+                        interface.name.starts_with("pf0vf")
+                            && interface
+                                .chained_svc_if
+                                .iter()
+                                .flatten()
+                                .any(|(service, _)| service == service_name)
+                    })
+                    .count()
+            };
+
+        // (config, HBN VFs, DHCP VFs): only the combined opt-in claims VF14 and VF15.
+        for (input, hbn_vfs, dhcp_vfs) in [
+            ("", 14, 8),
+            ("dhcp_on_all_static_vfs = true", 14, 14),
+            (
+                "dhcp_on_all_static_vfs = true\nstatic_vfs_through_vf15 = false",
+                14,
+                14,
+            ),
+            (
+                "dhcp_on_all_static_vfs = true\nstatic_vfs_through_vf15 = true",
+                16,
+                16,
+            ),
+        ] {
+            let mut config = crate::test_support::default_config::get();
+            config.dpf = toml::from_str(input).unwrap();
+            for deployment_type in [DpuDeploymentType::Bf3, DpuDeploymentType::Bf4Generic] {
+                let (interfaces, _) = build_dpf_interfaces_and_services(
+                    &config,
+                    &config.dpf.deployments.bf3,
+                    deployment_type,
+                    ServiceVpcSlots::default(),
+                    None,
+                );
+                assert_eq!(
+                    (
+                        vfs_with(&interfaces, DOCA_HBN_SERVICE_NAME),
+                        vfs_with(&interfaces, DHCP_SERVER_SERVICE_NAME),
+                    ),
+                    (hbn_vfs, dhcp_vfs),
+                    "{input:?} {deployment_type:?}"
+                );
+            }
+        }
+    }
+
+    /// Verifies startup rejects VF14/VF15 without DHCP on every static VF or with a pool that
+    /// cannot hold the claimed endpoints, and accepts the documented configuration.
+    #[test]
+    fn dpf_static_vfs_through_vf15_is_validated_at_startup() {
+        let build = |dhcp_on_all_static_vfs: bool, pool: u32| {
+            let mut config = minimal_carbide_config();
+            config.dpf.static_vfs_through_vf15 = true;
+            config.dpf.dhcp_on_all_static_vfs = dhcp_on_all_static_vfs;
+            config.dpf.pf_total_sf_reserved = pool;
+            build_dpf_init_config(
+                &config,
+                &config.dpf.deployments.bf3,
+                DpuDeploymentType::Bf3,
+                None,
+                ServiceVpcSlots::default(),
+                None,
+            )
+        };
+
+        // VF14 and VF15 must not be the only DHCP VFs above VF7.
+        let error = build(false, 48).expect_err("VF14/VF15 must require DHCP on every static VF");
+        assert!(
+            error
+                .to_string()
+                .contains("dpf.static_vfs_through_vf15 requires dpf.dhcp_on_all_static_vfs"),
+            "{error}"
+        );
+
+        // BF3 chains 37 endpoints with both settings, so smaller pools fail before any write.
+        for pool in [30, 36] {
+            let error = build(true, pool).expect_err("a pool below BF3's 37 endpoints must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("configured DPF managed SFs (37)"),
+                "{error}"
+            );
+        }
+        build(true, 48).expect("the documented 48-SF pool must be accepted");
     }
 
     #[test]
