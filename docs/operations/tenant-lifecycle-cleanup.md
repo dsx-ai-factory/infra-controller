@@ -130,13 +130,16 @@ for the FNN setting that enables these loopbacks and their retention rules.
 
 **Check the interface role during release.** With `use_admin_network` set,
 only the primary DPU configures a host-facing admin port. Secondary DPUs omit
-that port. For DPA/Spectrum-X interfaces, NICo requests VNI `0` with no tenant
-attachment.
+that port. For DPA/Spectrum-X interfaces, NICo sets `use_admin_network` on
+the DPA interface. The [Astra configuration handler][astra-admin] translates
+that setting into VNI `0` with no tenant attachment.
 
-If NICo has no configuration for the DPU, the DPU enters isolated mode and
-detaches every interface from any overlay (fail-closed). This can occur when
-the host is unknown and the lookup returns `NOT_FOUND`. On transient errors,
-the DPU keeps its last-known configuration.
+[astra-admin]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/api-core/src/handlers/astra.rs#L234-L246
+
+**Missing DPU configuration.** When NICo returns `NOT_FOUND` for an unknown
+DPU, the agent clears its cached configuration. The intended state is
+isolation, with every host interface detached from tenant overlays. On a
+transient lookup error, the agent keeps its last-known configuration.
 
 **Check the discovery boot interface.** When the host boots through the primary
 DPU, its DHCP server supplies the admin lease, including NTP, nameservers, and
@@ -379,8 +382,15 @@ nico-admin-cli -a <core-api-url> att mb machine show <machine-id>
 A released host is ready for reuse when all required gates pass:
 
 - The prior instance is released and no longer active.
-- NICo has removed the instance's address associations and completed
-  [network cleanup](#network-cleanup-between-tenants) for the host's interfaces.
+- NICo has removed the prior instance's address records.
+- For each managed DPU, `Use Admin Network` is `true` in the desired
+  configuration and the reported version matches the desired version. See
+  [Network Cleanup](#network-cleanup-between-tenants) for the fields to compare.
+- If East-West Ethernet is enabled, check the host's
+  [state history](#track-progress) for a transition past
+  `Assigned/WaitingForNetworkReconfig`. Before advancing, NICo checks that
+  each DPA outside `Provisioning` has reported its expected configuration
+  revision.
 - Extension services from the prior tenant have terminated.
 - Scout cleanup has completed.
 - NVMe and HDD/SAS cleanup have succeeded, or an approved exception exists.

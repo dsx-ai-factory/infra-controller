@@ -69,6 +69,12 @@ materialises as a Linux VRF; every host interface drawing from a prefix
 in that VPC lives in that VRF. DPUs advertise these host routes as EVPN
 type-5 (IP-prefix) routes.
 
+ETV separates tenant segments into Layer 2 broadcast domains. The DPU assigns
+the host port to the segment's VLAN and maps the VLAN to its Layer 2 VNI when
+one is configured. With Flat networking, the host attaches directly to a
+`HostInband` segment. The operator controls isolation on the physical or SDN
+fabric. See [Flat VPCs and Zero-DPU Hosts](vpc/flat_vpcs_zero_dpu.md).
+
 FNN Ethernet isolation has three layers:
 
 - **Routing isolation (VPC / VRF).** VRFs are isolated by default. A route
