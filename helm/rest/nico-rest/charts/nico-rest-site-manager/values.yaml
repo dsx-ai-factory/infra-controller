@@ -92,6 +92,27 @@ certificate:
 rbac:
   create: true
 
+# Callers of the Site routes are authenticated by the SPIFFE workload URI in
+# their client certificate. The credentials route stays authenticated by its
+# OTP, because a Site bootstrapping itself has no certificate yet, and the
+# probe and metrics routes stay open.
+authorization:
+  # -- DISABLED serves the Site routes to anyone, which is how Site Manager
+  # behaved before callers had identities; AUDIT logs rejected callers and
+  # serves them anyway; ENFORCE rejects them. AUDIT and ENFORCE need a client
+  # CA.
+  mode: DISABLED
+  # -- Exact SPIFFE workload URIs allowed to call the Site routes, such as the
+  # API and workflow client identities. ENFORCE requires at least one.
+  allowedIdentities: []
+  # -- Secret holding the ca.crt of the issuer that signs caller certificates;
+  # mounted read-only. Mutually exclusive with clientCaFile. Required unless
+  # mode is DISABLED.
+  clientCaSecretName: ""
+  # -- Path to a bundle in an existing mount; use clientCaSecretName for a
+  # separate Secret.
+  clientCaFile: ""
+
 # -- Extra container environment, name->value. Mainly for OTEL_* variables:
 # the binary exports traces when OTEL_EXPORTER_OTLP_ENDPOINT (or the traces
 # specific endpoint) is set and otherwise only forwards trace context.

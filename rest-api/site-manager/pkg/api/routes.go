@@ -47,40 +47,49 @@ func NewSystemRoutes(version string) []Route {
 }
 
 // NewSiteRoutes returns the routes that manage Sites in sites and hand out
-// their credentials. OTPs expire after otpDuration.
+// their credentials. OTPs expire after otpDuration. The administrative routes
+// require an authenticated caller; the credentials route is authenticated by
+// the OTP in its body.
 func NewSiteRoutes(sites crdclientv1.SiteInterface, otpDuration time.Duration, certManager *certmanager.Client) []Route {
 	return []Route{
 		{
-			Name:    CreateSiteRouteName,
-			Path:    "/v1/site",
-			Method:  http.MethodPost,
-			Handler: apiHandler.NewCreateSiteHandler(sites, otpDuration),
+			Name:            CreateSiteRouteName,
+			Path:            "/v1/site",
+			Method:          http.MethodPost,
+			Handler:         apiHandler.NewCreateSiteHandler(sites, otpDuration),
+			RequireIdentity: true,
 		},
 		{
-			Name:    GetSiteRouteName,
-			Path:    "/v1/site/:uuid",
-			Method:  http.MethodGet,
-			Handler: apiHandler.NewGetSiteHandler(sites),
+			Name:            GetSiteRouteName,
+			Path:            "/v1/site/:uuid",
+			Method:          http.MethodGet,
+			Handler:         apiHandler.NewGetSiteHandler(sites),
+			RequireIdentity: true,
 		},
 		{
-			Name:    DeleteSiteRouteName,
-			Path:    "/v1/site/:uuid",
-			Method:  http.MethodDelete,
-			Handler: apiHandler.NewDeleteSiteHandler(sites),
+			Name:            DeleteSiteRouteName,
+			Path:            "/v1/site/:uuid",
+			Method:          http.MethodDelete,
+			Handler:         apiHandler.NewDeleteSiteHandler(sites),
+			RequireIdentity: true,
 		},
 		{
-			Name:    RollSiteRouteName,
-			Path:    "/v1/site/roll/:uuid",
-			Method:  http.MethodPost,
-			Handler: apiHandler.NewRollSiteHandler(sites, otpDuration),
+			Name:            RollSiteRouteName,
+			Path:            "/v1/site/roll/:uuid",
+			Method:          http.MethodPost,
+			Handler:         apiHandler.NewRollSiteHandler(sites, otpDuration),
+			RequireIdentity: true,
 		},
 		{
-			Name:    RegisterSiteRouteName,
-			Path:    "/v1/site/register/:uuid",
-			Method:  http.MethodPost,
-			Handler: apiHandler.NewRegisterSiteHandler(sites),
+			Name:            RegisterSiteRouteName,
+			Path:            "/v1/site/register/:uuid",
+			Method:          http.MethodPost,
+			Handler:         apiHandler.NewRegisterSiteHandler(sites),
+			RequireIdentity: true,
 		},
 		{
+			// A Site bootstrapping itself has only its OTP, so this route
+			// stays open to callers without a client certificate.
 			Name:    CreateSiteCredsRouteName,
 			Path:    "/v1/sitecreds",
 			Method:  http.MethodPost,

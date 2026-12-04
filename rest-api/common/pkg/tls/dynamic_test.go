@@ -296,6 +296,17 @@ func TestNewDynTLSCfg(t *testing.T) {
 			require.ErrorContains(t, err, "at most one TLS logger")
 			assert.Nil(t, d)
 		}},
+		"an omitted CA path leaves the trust pool unset": {check: func(t *testing.T) {
+			// An earlier case may have left the mismatched key in place.
+			require.NoError(t, os.WriteFile(key, []byte(test1Key), 0600))
+			d, err := NewDynTLSCfg(key, cert, "")
+			require.NoError(t, err)
+			defer d.Close()
+			assert.Nil(t, d.caCertPool)
+			assert.Empty(t, d.cachedCa)
+			assert.Empty(t, d.observedCa)
+			assert.NotNil(t, d.cachedCert, "the identity still loads without a bundle")
+		}},
 		"invalid startup identity": {bundle: testCaCert, wantErr: true, mismatchedKey: true},
 		"no certificates":          {bundle: "not a certificate", wantErr: true},
 		"partially valid bundle":   {bundle: testCaCert + "\n" + string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("invalid DER")}))},
@@ -373,11 +384,104 @@ func TestParseCABundle(t *testing.T) {
 	}
 }
 
+// newTestDynTLSCfg returns a config over a fresh keypair, naming the CA
+// bundle only when withCA. Its poller is stopped so a test drives refresh.
+func newTestDynTLSCfg(t *testing.T, withCA bool) *DynTLSCfg {
+	t.Helper()
+
+	dir := t.TempDir()
+	key, cert, ca := filepath.Join(dir, "tls.key"), filepath.Join(dir, "tls.crt"), filepath.Join(dir, "ca.crt")
+	require.NoError(t, os.WriteFile(key, []byte(test1Key), 0600))
+	require.NoError(t, os.WriteFile(cert, []byte(test1Cert), 0644))
+	require.NoError(t, os.WriteFile(ca, []byte(testCaCert), 0644))
+	cacertPath := ""
+	if withCA {
+		cacertPath = ca
+	}
+	d, err := NewDynTLSCfg(key, cert, cacertPath)
+	require.NoError(t, err)
+	t.Cleanup(d.Close)
+	d.ticker.Stop()
+	return d
+}
+
+// poolCases covers how the two config builders treat the bundle against a
+// pool the caller installed through WithTLSCfg. A nil want means unset.
+func poolCases(t *testing.T) map[string]struct {
+	withCA bool
+	caller *x509.CertPool
+	want   *x509.CertPool
+} {
+	t.Helper()
+
+	bundle := x509.NewCertPool()
+	require.True(t, bundle.AppendCertsFromPEM([]byte(testCaCert)))
+	caller := x509.NewCertPool()
+	require.True(t, caller.AppendCertsFromPEM([]byte(test2Cert)))
+
+	return map[string]struct {
+		withCA bool
+		caller *x509.CertPool
+		want   *x509.CertPool
+	}{
+		"bundle installs its pool":             {withCA: true, want: bundle},
+		"bundle replaces a caller pool":        {withCA: true, caller: caller, want: bundle},
+		"omitted bundle leaves the pool unset": {},
+		"omitted bundle keeps the caller pool": {caller: caller, want: caller},
+	}
+}
+
+func TestDynTLSCfg_ServerCfg(t *testing.T) {
+	for name, tc := range poolCases(t) {
+		t.Run(name, func(t *testing.T) {
+			d := newTestDynTLSCfg(t, tc.withCA)
+			serverCfg, err := d.WithTLSCfg(&tls.Config{
+				MinVersion: tls.VersionTLS12,
+				ClientAuth: tls.RequestClientCert,
+				ClientCAs:  tc.caller,
+				RootCAs:    tc.caller,
+			}).ServerCfg().GetConfigForClient(nil)
+			require.NoError(t, err)
+
+			if tc.want == nil {
+				assert.Nil(t, serverCfg.ClientCAs, "an unset ClientCAs still serves a listener that only requests certificates")
+				assert.Nil(t, serverCfg.RootCAs)
+			} else {
+				assert.True(t, tc.want.Equal(serverCfg.ClientCAs))
+				assert.True(t, tc.want.Equal(serverCfg.RootCAs))
+			}
+			// The keypair is served either way.
+			require.Len(t, serverCfg.Certificates, 1)
+			assert.Equal(t, tls.RequestClientCert, serverCfg.ClientAuth)
+		})
+	}
+}
+
+func TestDynTLSCfg_ClientCfg(t *testing.T) {
+	for name, tc := range poolCases(t) {
+		t.Run(name, func(t *testing.T) {
+			d := newTestDynTLSCfg(t, tc.withCA)
+			cfg := d.WithTLSCfg(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: tc.caller}).ClientCfg()
+
+			if tc.want == nil {
+				assert.Nil(t, cfg.RootCAs, "a nil pool leaves the client on the platform roots")
+			} else {
+				assert.True(t, tc.want.Equal(cfg.RootCAs))
+			}
+			// The identity is presented either way.
+			clientCert, err := cfg.GetClientCertificate(nil)
+			require.NoError(t, err)
+			assert.NotNil(t, clientCert)
+		})
+	}
+}
+
 func TestDynTLSCfg_Refresh(t *testing.T) {
-	cases := map[string]struct{ client, missingCA bool }{
+	cases := map[string]struct{ client, missingCA, noCA bool }{
 		"server retains pool on invalid CA": {},
 		"server retains pool on missing CA": {missingCA: true},
 		"client retains pool on missing CA": {client: true, missingCA: true},
+		"omitted CA path renews identity":   {noCA: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -386,6 +490,33 @@ func TestDynTLSCfg_Refresh(t *testing.T) {
 			require.NoError(t, os.WriteFile(key, []byte(test1Key), 0600))
 			require.NoError(t, os.WriteFile(cert, []byte(test1Cert), 0644))
 			require.NoError(t, os.WriteFile(ca, []byte(testCaCert), 0644))
+
+			// The bundle exists on disk but is never named, so refresh must
+			// leave it alone rather than poll a path the caller omitted.
+			if tc.noCA {
+				d, err := NewDynTLSCfg(key, cert, "")
+				require.NoError(t, err)
+				defer d.Close()
+				d.ticker.Stop()
+				hook := logtest.NewLocal(d.logger)
+				serverCfg := d.ServerCfg()
+
+				d.refresh()
+				assert.Empty(t, hook.AllEntries(), "an omitted CA path must not report a read failure")
+				assert.Nil(t, d.caCertPool)
+
+				require.NoError(t, os.WriteFile(key, []byte(test2Key), 0600))
+				require.NoError(t, os.WriteFile(cert, []byte(test2Cert), 0644))
+				d.refresh()
+				renewed, err := serverCfg.GetConfigForClient(nil)
+				require.NoError(t, err)
+				expected, err := tls.LoadX509KeyPair(cert, key)
+				require.NoError(t, err)
+				assert.Equal(t, expected, renewed.Certificates[0])
+				assert.Nil(t, renewed.ClientCAs)
+				return
+			}
+
 			d, err := NewDynTLSCfg(key, cert, ca)
 			require.NoError(t, err)
 			defer d.Close()
