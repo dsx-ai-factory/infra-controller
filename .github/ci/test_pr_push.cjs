@@ -221,6 +221,7 @@ test("base-container decisions preserve event-specific rebuild requests", async 
   const targetRegistry = "registry.example/target";
   const sourceRegistry = "registry.example/source";
   const rebuildMessage = "Refresh base dependencies\n\nci-rebuild-base-containers";
+  const digest = "sha256:" + "b".repeat(64);
   const baseImages = [
     "build-container-x86_64",
     "runtime-container-x86_64",
@@ -250,6 +251,10 @@ test("base-container decisions preserve event-specific rebuild requests", async 
       name: "push without event message", eventName: "push",
       eventMessage: "", rebuild: false,
     },
+    {
+      name: "only the incompatible compiler rebuilds", eventName: "push",
+      eventMessage: "", rebuild: false, missingBase: "build-container-aarch64",
+    },
     // Failed required reads must stop before publication can consume fallback base decisions.
     {
       name: "dispatch commit lookup fails", eventName: "workflow_dispatch",
@@ -263,22 +268,22 @@ test("base-container decisions preserve event-specific rebuild requests", async 
   ];
   for (const scenario of cases) {
     await t.test(scenario.name, (t) => {
-      // Leave watched paths unchanged so the message source alone controls rebuilding.
+      // Supply reusable bases so the message source alone controls rebuilding.
       const result = runWorkflowScript(t, {
         workflow: "ci.yaml", section: "      - name: Decide if build-container-x86_64 must run",
         field: "run", indent: 10,
         environment: {
           TARGET_REGISTRY: targetRegistry, SOURCE_REGISTRY: sourceRegistry,
-          VERSION: imageVersion, GITHUB_SHA: currentSha,
+          VERSION: imageVersion, GITHUB_SHA: currentSha, CAN_PUBLISH_BASES: "true",
           GITHUB_REF: "refs/heads/pull-request/123",
           EVENT_NAME: scenario.eventName, // Select dispatch recovery or push payload semantics.
           COMMIT_MESSAGE: scenario.eventMessage, // Supply the event message independently of Git.
           CAPTURED_COMMIT_MESSAGE: scenario.capturedMessage || "",
           FAIL_COMMIT_LOOKUP: String(scenario.lookupFails || false),
-          BUILD_CONTAINER_X86_64_DOCKERFILE_CHANGED: "false",
-          RUNTIME_CONTAINER_X86_64_DOCKERFILE_CHANGED: "false",
-          RUNTIME_CONTAINER_AARCH64_DOCKERFILE_CHANGED: "false",
-          BUILD_CONTAINER_AARCH64_DOCKERFILE_CHANGED: "false",
+          BUILD_CONTAINER_X86_64_REF: `${sourceRegistry}/build-container-x86_64@${digest}`,
+          RUNTIME_CONTAINER_X86_64_REF: `${sourceRegistry}/runtime-container-x86_64@${digest}`,
+          RUNTIME_CONTAINER_AARCH64_REF: `${sourceRegistry}/runtime-container-aarch64@${digest}`,
+          BUILD_CONTAINER_AARCH64_REF: scenario.missingBase ? "" : `${sourceRegistry}/build-container-aarch64@${digest}`,
           BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED: "false",
           BUILD_ARTIFACTS_AARCH64_DOCKERFILE_CHANGED: "false",
           PROTO_FILES_CHANGED: "false", CORE_RPC_PROTO_FILES_CHANGED: "false",
@@ -309,15 +314,19 @@ test("base-container decisions preserve event-specific rebuild requests", async 
       const outputs = Object.fromEntries(
         result.output.trim().split("\n").map((line) => line.split("=")),
       );
-      const selectedRegistry = scenario.rebuild ? targetRegistry : sourceRegistry;
-      const selectedVersion = scenario.rebuild ? imageVersion : "latest";
       for (const image of baseImages) {
         const outputPrefix = image.replaceAll("-", "_");
-        assert.equal(outputs[outputPrefix + "_run"], String(scenario.rebuild), image);
+        const rebuild = scenario.rebuild || scenario.missingBase === image;
+        const selectedRegistry = rebuild ? targetRegistry : sourceRegistry;
+        const reuseDigest = !rebuild && !image.startsWith("build-artifacts-");
+        const selectedVersion = rebuild ? imageVersion : "latest";
+        const reference = reuseDigest ? `${selectedRegistry}/${image}@${digest}`
+          : `${selectedRegistry}/${image}:${selectedVersion}`;
+        assert.equal(outputs[outputPrefix + "_run"], String(rebuild), image);
         assert.equal(outputs[outputPrefix + "_version"], selectedVersion, image);
         assert.equal(
           outputs[outputPrefix + "_ref"],
-          `${selectedRegistry}/${image}:${selectedVersion}`,
+          reference,
           image,
         );
       }
