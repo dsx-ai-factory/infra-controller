@@ -123,12 +123,14 @@ subscriber configuration and surrounding spans, which is why the example log lin
 
 Pass the service's `Instrumentation` to metric writers and clone it when starting a worker.
 Retain the service's meter provider while its workers and metrics endpoint are running.
-Workspace-wide Clippy checks reject the free Event recording functions and
-`Instrumentation::global()`. Pass the owner’s handle to new callers.
+Clippy rejects calls to the free Event recording functions and
+`Instrumentation::global()` unless a call site has an explicit exemption.
+Record new events with the service handle, for example `instrumentation.emit(event)`.
 
-For compatibility callers, install the global meter provider before the first metric
-recording or counter-series initialization. The free functions share the cache used by
-`Instrumentation::global()`. Its instruments retain the provider selected on first use.
+For callers that use the global compatibility API, install the global meter
+provider before the first metric recording or counter-series initialization.
+The free functions share the `Instrumentation::global()` cache and retain the
+provider selected on first use.
 
 ## Log and metric options
 
