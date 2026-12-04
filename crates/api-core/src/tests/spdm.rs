@@ -2086,7 +2086,7 @@ pub(in crate::tests) mod tests {
                 assert!(!snapshot.evidence_collection_locked, "{scenario}");
                 assert_eq!(
                     snapshot.completed_at.is_some(),
-                    operator_outcome.is_some(),
+                    snapshot.state.is_terminal(),
                     "{scenario}"
                 );
                 assert!(
@@ -3374,11 +3374,24 @@ pub(in crate::tests) mod tests {
             set_waiver().await?;
         }
 
-        env.run_machine_state_controller_iteration_until_state_matches(
+        // Without requeue, each iteration makes one transition, so a pass
+        // through `Failed` is seen.
+        env.run_machine_state_controller_iteration_until_state_condition_with_requeue(
             &host_id,
-            5,
-            ManagedHostState::HostInit {
-                machine_state: MachineState::WaitingForDiscovery,
+            10,
+            false,
+            |machine| {
+                assert!(
+                    !waive_before_failure
+                        || !matches!(machine.current_state(), ManagedHostState::Failed { .. }),
+                    "a waived failure in the poll state must not stop the host in Failed"
+                );
+                matches!(
+                    machine.current_state(),
+                    ManagedHostState::HostInit {
+                        machine_state: MachineState::WaitingForDiscovery,
+                    }
+                )
             },
         )
         .await;

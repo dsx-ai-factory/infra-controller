@@ -886,6 +886,8 @@ pub async fn persist_outcome(
 
 /// `persist_controller_state` writes the state, its failure reason, and the supplied
 /// replacement version only when the device's state version matches `old_version`.
+/// A terminal state also sets `completed_at`, so the message recorded with it
+/// has the finish time.
 ///
 /// Returns `NotApplied(ControllerStateNotCurrent)` for a missing device or changed
 /// version; database failures remain errors. An accepted write stores
@@ -901,7 +903,8 @@ pub async fn persist_controller_state(
     let query = r#"
             UPDATE 
                 spdm_machine_devices_attestation
-            SET state= $1, state_version=$2, failure_reason = $7
+            SET state= $1, state_version=$2, failure_reason = $7,
+                completed_at = CASE WHEN $8 THEN COALESCE(completed_at, now()) ELSE completed_at END
             WHERE machine_id = $3 AND device_id = $4 AND job_id = $5 AND state_version = $6
         "#;
     let rows_affected = sqlx::query(query)
@@ -912,6 +915,7 @@ pub async fn persist_controller_state(
         .bind(object_id.2)
         .bind(old_version)
         .bind(new_state.failure_reason().map(<&'static str>::from))
+        .bind(new_state.is_terminal())
         .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?
@@ -1152,6 +1156,59 @@ mod tests {
             ],
             "an unknown reason reads as none"
         );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_terminal_state_is_completed_in_the_same_write(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x76; 32],
+            MachineType::Host,
+        );
+        let object_id = SpdmObjectId(machine_id, "GPU_0".into(), uuid::Uuid::new_v4());
+        let version = ConfigVersion::initial();
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(machine_id)
+            .execute(&mut *txn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO spdm_machine_devices_attestation
+             (machine_id, device_id, nonce, state, state_version, job_id, started_at)
+             VALUES ($1, $2, gen_random_uuid(), $3, $4, $5, now())",
+        )
+        .bind(machine_id)
+        .bind(&object_id.1)
+        .bind(sqlx::types::Json(SpdmAttestationState::FetchMetadata))
+        .bind(version)
+        .bind(object_id.2)
+        .execute(&mut *txn)
+        .await?;
+
+        let mut completed = Vec::new();
+        let mut current = version;
+        for state in [
+            SpdmAttestationState::FetchMetadata,
+            SpdmAttestationState::Passed,
+        ] {
+            let next = current.increment();
+            assert_eq!(
+                persist_controller_state(&mut txn, &object_id, current, next, &state).await?,
+                ConditionalWrite::Applied(())
+            );
+            current = next;
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT completed_at FROM spdm_machine_devices_attestation WHERE job_id = $1",
+            )
+            .bind(object_id.2)
+            .fetch_one(&mut *txn)
+            .await?;
+            completed.push(completed_at.is_some());
+        }
+        assert_eq!(completed, vec![false, true]);
         Ok(())
     }
 
