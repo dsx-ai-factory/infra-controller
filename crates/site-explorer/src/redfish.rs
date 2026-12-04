@@ -1223,9 +1223,10 @@ pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationErr
 
 /// Some BMCs answer an unlicensed Redfish request with 403 even when the
 /// credentials are valid. That is not an auth failure and must not count
-/// toward lockout, so both mappers keep it as a plain Redfish error.
+/// toward lockout, so both mappers keep it as a plain Redfish error. The text
+/// is matched in any capitalization.
 fn not_licensed(status: http::StatusCode, body: &str) -> bool {
-    status == http::StatusCode::FORBIDDEN && body.contains("Not licensed")
+    status == http::StatusCode::FORBIDDEN && body.to_ascii_lowercase().contains("not licensed")
 }
 
 pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError {
@@ -1543,6 +1544,8 @@ mod tests {
                     => ("RedfishError", Some(403), Some(NOT_LICENSED.to_string())),
                 (http::StatusCode::FORBIDDEN, "UpdateService/FirmwareInventory", NOT_LICENSED)
                     => ("RedfishError", Some(403), Some(NOT_LICENSED.to_string())),
+                (http::StatusCode::FORBIDDEN, "Systems/1", "NOT LICENSED")
+                    => ("RedfishError", Some(403), Some("NOT LICENSED".to_string())),
             }
             "other auth failures" {
                 (http::StatusCode::FORBIDDEN, "Systems/1", "")
