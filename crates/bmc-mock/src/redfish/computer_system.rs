@@ -41,8 +41,8 @@ use crate::state::system::{ComputerSystemState, PersistedSystemState};
 use crate::state::update::UpdateServiceState;
 use crate::state::virtual_media::VirtualMediaState;
 use crate::{
-    ActionError, BootOptionKind, Callbacks, MachineRouterOptions, VirtualMediaDeviceConfig, http,
-    redfish,
+    ActionError, BootOptionKind, Callbacks, DeviceEffect, MachineRouterOptions,
+    VirtualMediaDeviceConfig, http, redfish,
 };
 
 pub(super) fn collection() -> redfish::Collection<'static> {
@@ -69,6 +69,17 @@ pub(super) fn reset_target(system_id: &str) -> String {
         resource(system_id).odata_id
     )
 }
+
+/// HPE iLO's OEM system reset. This BMC serves its auxiliary power cycle only.
+pub(super) fn hpe_system_reset_target(system_id: &str) -> String {
+    format!(
+        "{}/Actions/Oem/Hpe/HpeComputerSystemExt.SystemReset",
+        resource(system_id).odata_id
+    )
+}
+
+/// The `ResetType` of iLO's auxiliary (AC) power cycle.
+const HPE_AUX_CYCLE: &str = "AuxCycle";
 
 /// Return the HPE iLO boot settings resource used for persistent boot ordering.
 fn hpe_boot_resource(system_id: &str) -> redfish::Resource<'static> {
@@ -218,10 +229,16 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         // routing them, while the Redfish resource still advertises canonical
         // trailing-slash OData identifiers.
         let hpe_boot_path = hpe_boot.odata_id.trim_end_matches('/');
-        routes.route(hpe_boot_path, get(get_hpe_boot::<C>)).route(
-            &format!("{hpe_boot_path}/settings"),
-            patch(patch_hpe_boot_settings::<C>),
-        )
+        routes
+            .route(hpe_boot_path, get(get_hpe_boot::<C>))
+            .route(
+                &format!("{hpe_boot_path}/settings"),
+                patch(patch_hpe_boot_settings::<C>),
+            )
+            .route(
+                &hpe_system_reset_target(SYSTEM_ID),
+                post(post_hpe_system_reset::<C>),
+            )
     } else {
         routes
     }
@@ -276,6 +293,8 @@ pub(crate) enum BootOrderMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Oem {
     NvidiaBluefield,
+    /// HPE iLO: the system advertises `HpeComputerSystemExt.SystemReset`.
+    Hpe,
     Generic,
 }
 
@@ -823,6 +842,17 @@ async fn get_system<C: Callbacks>(
     if matches!(config.oem, Oem::NvidiaBluefield) {
         document = document.patch(json!({"Oem": {"Nvidia": redfish::oem::nvidia::bluefield::resource(&system_id).entity_ref()}}));
     }
+    // Bound actions are not emitted by the server schema generator yet.
+    if matches!(config.oem, Oem::Hpe) && config.callbacks.is_some() {
+        document = document.patch(json!({"Oem": {"Hpe": {
+            "@odata.context": "/redfish/v1/$metadata#HpeComputerSystemExt.HpeComputerSystemExt",
+            "@odata.type": "#HpeComputerSystemExt.v2_10_0.HpeComputerSystemExt",
+            "Actions": {"#HpeComputerSystemExt.SystemReset": {
+                "target": hpe_system_reset_target(&system_id),
+                "ResetType@Redfish.AllowableValues": [HPE_AUX_CYCLE],
+            }},
+        }}}));
+    }
     let port = system_state.state.serial_console_ssh_port();
     let serial_console = match (&config.serial_console, port) {
         (Some(console), Some(port)) => Some(console.with_ssh_port(port)),
@@ -1018,6 +1048,41 @@ async fn post_reset_system<C: Callbacks>(
         }
         Err(ActionError::BadRequest(_)) => StatusCode::BAD_REQUEST.into_response(),
         Err(ActionError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// `HpeComputerSystemExt.SystemReset` with `ResetType` `AuxCycle`: iLO's AC power
+/// cycle. iLO accepts it only while the system is off, so its clients force the
+/// system off first. The effect on the host and its DPUs belongs to the backend,
+/// see [`DeviceEffect::AuxPowerCycle`].
+async fn post_hpe_system_reset<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path(system_id): Path<String>,
+    request: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let supported = state
+        .system_state
+        .find(&system_id)
+        .is_some_and(|system| matches!(system.config.oem, Oem::Hpe));
+    let Some(callbacks) = state.callbacks.as_ref().filter(|_| supported) else {
+        return http::not_found();
+    };
+    let Ok(Json(request)) = request else {
+        return http::bad_request("SystemReset requires a JSON body");
+    };
+    if request.get("ResetType").and_then(serde_json::Value::as_str) != Some(HPE_AUX_CYCLE) {
+        return http::bad_request("SystemReset requires a `ResetType` of `AuxCycle`");
+    }
+    if state.system_state.power_state() != Some(PowerState::Off) {
+        return http::bad_request("AuxCycle requires the system to be powered off");
+    }
+    match callbacks.device_effect(DeviceEffect::AuxPowerCycle).await {
+        Ok(()) => json!({}).into_ok_response(),
+        Err(ActionError::BadRequest(error)) => http::bad_request(&error.to_string()),
+        Err(ActionError::Internal(error)) => {
+            tracing::error!(%error, system_id, "HPE AuxCycle failed");
+            http::redfish_error(StatusCode::INTERNAL_SERVER_ERROR, "AuxCycle failed")
+        }
     }
 }
 
@@ -1806,6 +1871,112 @@ mod tests {
     }
 
     /// HPE OEM ordering round-trips without corrupting standard BootOption IDs.
+    async fn post_json(router: &Router, path: &str, body: &str) -> StatusCode {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// iLO's AC power cycle is advertised under `Oem.Hpe.Actions`, where nv-redfish
+    /// looks for it, and served at the path libredfish posts to. iLO refuses it
+    /// unless the system is off, and an accepted request reaches the backend as one
+    /// device effect that leaves the system off for the controller to power on.
+    #[tokio::test]
+    async fn hpe_aux_cycle_needs_the_system_off_and_reaches_the_backend() {
+        let (router, state) = create_test_bmc(
+            &host_info(HardwareType::HpeProliantDl380aGen11),
+            TestBmcConfig::default(),
+            "test-host-id".into(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        let target = hpe_system_reset_target("1");
+        let system = get_json(&router, "/redfish/v1/Systems/1").await;
+        let action = &system["Oem"]["Hpe"]["Actions"]["#HpeComputerSystemExt.SystemReset"];
+        assert_eq!(action["target"], json!(target));
+        assert_eq!(
+            action["ResetType@Redfish.AllowableValues"],
+            json!(["AuxCycle"])
+        );
+        let effects = |state: &BmcState<TestCallbacks>| {
+            state
+                .callbacks
+                .as_ref()
+                .unwrap()
+                .effects
+                .lock()
+                .unwrap()
+                .len()
+        };
+        const AUX_CYCLE: &str = r#"{"ResetType":"AuxCycle"}"#;
+
+        assert!(state.system_state.set_power_state(PowerState::On));
+        assert_eq!(
+            post_json(&router, &target, AUX_CYCLE).await,
+            StatusCode::BAD_REQUEST,
+            "a system that is on"
+        );
+        assert_eq!(effects(&state), 0);
+
+        assert!(state.system_state.set_power_state(PowerState::Off));
+        for (scenario, body) in [
+            ("another reset type", r#"{"ResetType":"ColdBoot"}"#),
+            ("the standard reset type", r#"{"ResetType":"ForceRestart"}"#),
+            ("no reset type", "{}"),
+            ("malformed JSON", "{"),
+        ] {
+            assert_eq!(
+                post_json(&router, &target, body).await,
+                StatusCode::BAD_REQUEST,
+                "{scenario}"
+            );
+            assert_eq!(effects(&state), 0, "{scenario}");
+        }
+
+        assert_eq!(post_json(&router, &target, AUX_CYCLE).await, StatusCode::OK);
+        assert_eq!(effects(&state), 1);
+        let system = get_json(&router, "/redfish/v1/Systems/1").await;
+        assert_eq!(system["PowerState"], json!("Off"));
+    }
+
+    /// Only an HPE system advertises or serves the HPE action.
+    #[tokio::test]
+    async fn other_vendors_have_no_hpe_system_reset() {
+        let (router, state) = dell_router();
+        assert!(state.system_state.set_power_state(PowerState::Off));
+        let system = get_json(&router, "/redfish/v1/Systems/System.Embedded.1").await;
+        assert!(system["Oem"]["Hpe"].is_null());
+        assert_eq!(
+            post_json(
+                &router,
+                &hpe_system_reset_target("System.Embedded.1"),
+                r#"{"ResetType":"AuxCycle"}"#,
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+        assert!(
+            state
+                .callbacks
+                .as_ref()
+                .unwrap()
+                .effects
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn hpe_boot_order_is_persisted_separately_from_standard_boot_order() {
         let create_bmc = || {
