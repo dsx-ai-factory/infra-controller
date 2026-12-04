@@ -8419,8 +8419,17 @@ path = "credentials.yaml"
         ];
 
         // Deprecated keys, which `SiteConfig` does not report.
-        const DEPRECATED_NOT_REPORTED: &[&str] =
-            &["max_concurrent_machine_updates", "anycast_site_prefixes"];
+        const DEPRECATED_NOT_REPORTED: &[&str] = &[
+            "max_concurrent_machine_updates",
+            "anycast_site_prefixes",
+            "force_dpu_nic_mode",
+            "rack_management_enabled",
+            "web_ui_sidebar_tools",
+            "web_ui_logs_link_template",
+        ];
+
+        // Other spellings that the loader accepts for a reported key.
+        const ALIASES: &[&str] = &["lockdown_ikm_rotation_enabled"];
 
         // Values that `SiteConfig` withholds. The database URL names the
         // database host even with its credentials removed.
@@ -8480,22 +8489,22 @@ path = "credentials.yaml"
             "supernic_firmware_profiles",
         ];
 
-        let config: CarbideConfig = Figment::new()
-            .merge(Toml::file(format!("{TEST_DATA_DIR}/full_config.toml")))
-            .extract()
-            .unwrap();
-        let serialized = serde_json::to_value(config).expect("config serializes");
-        let keys: BTreeSet<&str> = serialized
-            .as_object()
-            .expect("config serializes to an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
+        // The loader answers an unknown key with every key it accepts. That
+        // list covers a key that a configuration leaves unset.
+        let error = Figment::new()
+            .merge(Toml::string("unclassified_key = 1"))
+            .extract::<CarbideConfig>()
+            .unwrap_err();
+        let Kind::UnknownField(_, accepted) = &error.kind else {
+            panic!("expected the loader to reject an unknown key: {error}");
+        };
+        let keys: BTreeSet<&str> = accepted.iter().copied().collect();
 
         let mut classified = BTreeSet::new();
         for key in REPORTED
             .iter()
             .chain(DEPRECATED_NOT_REPORTED)
+            .chain(ALIASES)
             .chain(WITHHELD)
             .chain(SECTIONS_NOT_REPORTED)
         {
@@ -8510,7 +8519,7 @@ path = "credentials.yaml"
         let stale: Vec<_> = classified.difference(&keys).collect();
         assert!(
             stale.is_empty(),
-            "these listed keys are no longer serialized configuration keys: {stale:?}"
+            "these listed keys are no longer configuration keys: {stale:?}"
         );
     }
 

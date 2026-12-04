@@ -26,7 +26,7 @@ type SiteConfigNetworkSecurityGroup struct {
 	MaxNetworkSecurityGroupSize *uint32 `json:"maxNetworkSecurityGroupSize,omitempty"`
 	// Whether Network Security Groups may enable stateful egress
 	StatefulAclsEnabled *bool `json:"statefulAclsEnabled,omitempty"`
-	// Rules applied before the rules of every Network Security Group, in declared order. Empty when none are configured.
+	// Rules applied before the rules of every Network Security Group, in declared order. A rule is reported as declared, so its `priority` can exceed the maximum for a Network Security Group rule. Empty when none are configured.
 	PolicyOverrides []NetworkSecurityGroupRule `json:"policyOverrides,omitempty"`
 }
 

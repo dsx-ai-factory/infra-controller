@@ -44,9 +44,10 @@ service Forge {
 
   // Returns the site configuration of this nico-api instance: the
   // configuration it loaded at startup, with secrets removed. A value changes
-  // only through the configuration files and a restart. Requires an authorized
-  // caller. Returns Internal when a declared pool range or policy override has
-  // no reportable form, with a message that names the configuration key.
+  // only when nico-api restarts with a changed configuration file or
+  // CARBIDE_API_ environment variable. Requires an authorized caller. Returns
+  // Internal when a declared pool range or policy override has no reportable
+  // form, with a message that names the configuration key.
   // Returns PermissionDenied on older nico-api servers that predate
   // this RPC: the RBAC middleware rejects unknown RPC names with HTTP 403
   // before gRPC dispatch, so Unimplemented is never reached on those servers.
@@ -2303,8 +2304,8 @@ message SiteConfig {
   repeated string route_servers = 4;
   // Whether route servers are added to DPU routing configuration.
   bool enable_route_servers = 5;
-  // IPv4 and IPv6 prefixes in CIDR notation that tenant instances are blocked
-  // from reaching.
+  // Configured IPv4 and IPv6 prefixes in CIDR notation that tenant instances
+  // are blocked from reaching. Only FNN applies the IPv6 prefixes.
   repeated string deny_prefixes = 6;
   // IPv4 and IPv6 prefixes in CIDR notation assigned for tenant use within the
   // Site.
@@ -2534,7 +2535,9 @@ message SiteConfigRange {
   // in, decimal or 0x-prefixed hexadecimal. An IPv6 prefix pool reports a
   // prefix in CIDR notation.
   string first = 1;
-  // Last value of the range, in the same form as first.
+  // Last value of the range. An integer keeps the notation the exclusive end
+  // was declared in, which can differ from the notation of first. A negative
+  // integer is decimal.
   string last = 2;
   // Whether nico-api hands out values of this range on its own. False reserves
   // the range for requests that name a value.
@@ -2743,7 +2746,8 @@ message SiteConfigNetworkSecurityGroup {
   // Whether network security groups may enable stateful egress.
   bool stateful_acls_enabled = 2;
   // Rules applied before the rules of every network security group, in
-  // declared order.
+  // declared order. A rule is reported as declared, so its priority can exceed
+  // the maximum for a rule of a network security group.
   repeated NetworkSecurityGroupRuleAttributes policy_overrides = 3;
 }
 

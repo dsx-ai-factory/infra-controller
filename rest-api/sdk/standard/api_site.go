@@ -800,7 +800,7 @@ GetSiteConfig Retrieve Site config
 
 Retrieve the site config of NICo Core on the Site. This is the config Core loaded when it started, with secrets removed.
 
-The response is read from Core on each request and is read-only. A value changes only when the config files are edited and Core is restarted. Nothing under this path can be written.
+The response is read from Core on each request and is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable. Nothing under this path can be written.
 
 The response mirrors the top-level keys of the Core config file in camelCase. A duration is reported in whole seconds. The database URL and deprecated config keys are not reported.
 

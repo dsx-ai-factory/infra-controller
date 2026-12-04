@@ -1612,7 +1612,7 @@ paths:
       description: |-
         Retrieve the site config of NICo Core on the Site. This is the config Core loaded when it started, with secrets removed.
 
-        The response is read from Core on each request and is read-only. A value changes only when the config files are edited and Core is restarted. Nothing under this path can be written.
+        The response is read from Core on each request and is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable. Nothing under this path can be written.
 
         The response mirrors the top-level keys of the Core config file in camelCase. A duration is reported in whole seconds. The database URL and deprecated config keys are not reported.
 
@@ -24010,7 +24010,7 @@ components:
     SiteConfig:
       title: SiteConfig
       type: object
-      description: Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds. Every attribute is read-only. A value changes only when the config files are edited and Core is restarted.
+      description: Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds. Every attribute is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable.
       properties:
         sitename:
           type:
@@ -24047,7 +24047,7 @@ components:
           items:
             type: string
           readOnly: true
-          description: IPv4 and IPv6 prefixes in CIDR notation that Tenant Instances are blocked from reaching. Empty when none are configured.
+          description: Configured IPv4 and IPv6 prefixes in CIDR notation that Tenant Instances are blocked from reaching. Only FNN applies the IPv6 prefixes. Empty when none are configured.
         siteFabricPrefixes:
           type: array
           items:
@@ -24544,7 +24544,7 @@ components:
         last:
           type: string
           readOnly: true
-          description: Last value of the range, in the same form as `first`
+          description: Last value of the range. An integer keeps the notation the exclusive end was declared in, which can differ from the notation of `first`. A negative integer is decimal.
         autoAssign:
           type: boolean
           readOnly: true
@@ -25140,7 +25140,7 @@ components:
           items:
             $ref: '#/components/schemas/NetworkSecurityGroupRule'
           readOnly: true
-          description: Rules applied before the rules of every Network Security Group, in declared order. Empty when none are configured.
+          description: Rules applied before the rules of every Network Security Group, in declared order. A rule is reported as declared, so its `priority` can exceed the maximum for a Network Security Group rule. Empty when none are configured.
     SiteMachineStats:
       title: SiteMachineStats
       type: object

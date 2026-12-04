@@ -93,6 +93,7 @@ action_groups:
       - rack_validation
       - service_account_info
       - site
+      - site_config_info
       - site_explorer_endpoint_action
       - site_explorer_endpoint_info
       - site_info

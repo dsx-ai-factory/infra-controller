@@ -24,7 +24,7 @@ var _ MappedNullable = &SiteConfigRange{}
 type SiteConfigRange struct {
 	// First value of the range. An integer keeps the notation it was declared in, decimal or `0x`-prefixed hexadecimal. An IPv6 prefix pool reports a prefix in CIDR notation.
 	First *string `json:"first,omitempty"`
-	// Last value of the range, in the same form as `first`
+	// Last value of the range. An integer keeps the notation the exclusive end was declared in, which can differ from the notation of `first`. A negative integer is decimal.
 	Last *string `json:"last,omitempty"`
 	// Whether Core hands out values of the range on its own. `false` reserves the range for requests that name a value.
 	AutoAssign *bool `json:"autoAssign,omitempty"`

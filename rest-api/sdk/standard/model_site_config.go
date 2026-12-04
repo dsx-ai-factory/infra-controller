@@ -20,7 +20,7 @@ import (
 // checks if the SiteConfig type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &SiteConfig{}
 
-// SiteConfig Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds. Every attribute is read-only. A value changes only when the config files are edited and Core is restarted.
+// SiteConfig Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds. Every attribute is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable.
 type SiteConfig struct {
 	// Human-readable name of the Site. Null when the config does not set it.
 	Sitename NullableString `json:"sitename,omitempty"`
@@ -32,7 +32,7 @@ type SiteConfig struct {
 	RouteServers []string `json:"routeServers,omitempty"`
 	// Whether route servers are added to DPU routing configs
 	EnableRouteServers *bool `json:"enableRouteServers,omitempty"`
-	// IPv4 and IPv6 prefixes in CIDR notation that Tenant Instances are blocked from reaching. Empty when none are configured.
+	// Configured IPv4 and IPv6 prefixes in CIDR notation that Tenant Instances are blocked from reaching. Only FNN applies the IPv6 prefixes. Empty when none are configured.
 	DenyPrefixes []string `json:"denyPrefixes,omitempty"`
 	// IPv4 and IPv6 prefixes in CIDR notation assigned for Tenant use within the Site. Empty when none are configured.
 	SiteFabricPrefixes []string `json:"siteFabricPrefixes,omitempty"`

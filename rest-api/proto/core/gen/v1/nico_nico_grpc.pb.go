@@ -612,9 +612,10 @@ type ForgeClient interface {
 	Version(ctx context.Context, in *VersionRequest, opts ...grpc.CallOption) (*BuildInfo, error)
 	// Returns the site configuration of this nico-api instance: the
 	// configuration it loaded at startup, with secrets removed. A value changes
-	// only through the configuration files and a restart. Requires an authorized
-	// caller. Returns Internal when a declared pool range or policy override has
-	// no reportable form, with a message that names the configuration key.
+	// only when nico-api restarts with a changed configuration file or
+	// CARBIDE_API_ environment variable. Requires an authorized caller. Returns
+	// Internal when a declared pool range or policy override has no reportable
+	// form, with a message that names the configuration key.
 	// Returns PermissionDenied on older nico-api servers that predate
 	// this RPC: the RBAC middleware rejects unknown RPC names with HTTP 403
 	// before gRPC dispatch, so Unimplemented is never reached on those servers.
@@ -7640,9 +7641,10 @@ type ForgeServer interface {
 	Version(context.Context, *VersionRequest) (*BuildInfo, error)
 	// Returns the site configuration of this nico-api instance: the
 	// configuration it loaded at startup, with secrets removed. A value changes
-	// only through the configuration files and a restart. Requires an authorized
-	// caller. Returns Internal when a declared pool range or policy override has
-	// no reportable form, with a message that names the configuration key.
+	// only when nico-api restarts with a changed configuration file or
+	// CARBIDE_API_ environment variable. Requires an authorized caller. Returns
+	// Internal when a declared pool range or policy override has no reportable
+	// form, with a message that names the configuration key.
 	// Returns PermissionDenied on older nico-api servers that predate
 	// this RPC: the RBAC middleware rejects unknown RPC names with HTTP 403
 	// before gRPC dispatch, so Unimplemented is never reached on those servers.

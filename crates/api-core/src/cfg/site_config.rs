@@ -46,8 +46,10 @@ impl DeclaredObjects {
     /// Merges each kind of object from both files.
     ///
     /// An entry in the initial objects file takes precedence over one of the
-    /// same name in the main file. Startup accepts such a pair only when both
-    /// declare the same object, so the result is what startup works from.
+    /// same name in the main file. Startup refuses a pair of pools that
+    /// differ. It compares a pair of networks or VPCs only on an instance that
+    /// seeds the database, so a listen-only instance reports the entry of the
+    /// initial objects file when such a pair differs.
     pub(crate) fn resolve(
         config: &CarbideConfig,
         initial_objects: Option<&InitialObjectsConfig>,
