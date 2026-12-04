@@ -31,7 +31,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use super::common;
-use crate::periodic_config_fetcher::{PeriodicConfigFetcher, PeriodicConfigFetcherConfig};
+use crate::periodic_config_fetcher::{
+    LinuxConfigSource, PeriodicConfigFetcher, PeriodicConfigFetcherConfig,
+};
 
 const FETCH_INTERVAL: Duration = Duration::from_millis(100);
 const SLOW_RESPONSE: Duration = Duration::from_millis(300);
@@ -217,7 +219,7 @@ async fn dropping_config_fetcher_releases_state_before_next_interval() {
     });
     let (address, server) = run_server(state).await;
     let config = fetcher_config(address, Duration::from_secs(30));
-    let client_config = Arc::downgrade(&config.carbide_client_config);
+    let source = Arc::downgrade(&config.source);
     let fetcher =
         PeriodicConfigFetcher::new(config, carbide_instrument::Instrumentation::noop()).await;
     // Allow the background task to enter its first wait. Keep no reader, which
@@ -226,7 +228,7 @@ async fn dropping_config_fetcher_releases_state_before_next_interval() {
     drop(fetcher);
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while client_config.upgrade().is_some() {
+        while source.upgrade().is_some() {
             tokio::task::yield_now().await;
         }
     })
@@ -250,8 +252,10 @@ async fn failed_initial_fetch_retries_before_host_id_lookup_expires() {
     });
     let (address, server) = run_server(state.clone()).await;
     let config = fetcher_config(address, Duration::from_secs(30));
-    let client_config = config.carbide_client_config.clone();
-    let forge_api = config.forge_api.clone();
+    let LinuxConfigSource {
+        forge_api,
+        carbide_client_config: client_config,
+    } = fetcher_source(address);
     let agent_config = AgentConfig::default();
     assert!(agent_config.machine.interface_id.is_none());
     let (fetcher, logs) = tokio::time::timeout(
@@ -433,6 +437,12 @@ fn fetcher_config(address: SocketAddr, interval: Duration) -> PeriodicConfigFetc
         machine_id: "fm100dsasb5dsh6e6ogogslpovne4rj82rp9jlf00qd7mcvmaadv85phk3g"
             .parse()
             .unwrap(),
+        source: Arc::new(fetcher_source(address)),
+    }
+}
+
+fn fetcher_source(address: SocketAddr) -> LinuxConfigSource {
+    LinuxConfigSource {
         forge_api: format!("https://{address}"),
         carbide_client_config: Arc::new(CarbideClientConfig {
             root_ca_path: concat!(env!("CARGO_MANIFEST_DIR"), "/test-certs/tls.crt").into(),

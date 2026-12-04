@@ -334,8 +334,10 @@ pub(super) async fn setup_and_run(
                 agent_config.period.network_config_fetch_secs,
             ),
             machine_id,
-            forge_api: forge_api_server.clone(),
-            carbide_client_config: Arc::clone(&carbide_client_config),
+            source: Arc::new(periodic_config_fetcher::LinuxConfigSource {
+                forge_api: forge_api_server.clone(),
+                carbide_client_config: Arc::clone(&carbide_client_config),
+            }),
         },
         instrumentation.clone(),
     )

@@ -603,8 +603,10 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                         agent.period.network_config_fetch_secs,
                     ),
                     machine_id,
-                    forge_api: forge_api_server.clone(),
-                    carbide_client_config: Arc::clone(&carbide_client_config),
+                    source: Arc::new(periodic_config_fetcher::LinuxConfigSource {
+                        forge_api: forge_api_server.clone(),
+                        carbide_client_config: Arc::clone(&carbide_client_config),
+                    }),
                 },
                 crate::instrumentation::get_event_instrumentation(),
             )

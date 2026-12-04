@@ -381,6 +381,7 @@ async fn poll_firmware_task() {
         &machine,
         uuid::Uuid::nil(),
         &config,
+        &LinuxScout,
         &Instrumentation::noop(),
         script_poll,
     ))
