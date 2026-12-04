@@ -19,13 +19,14 @@
 //! work they start, and PollingBiosSetup escalation.
 
 use bmc_backend::{BackendBmc, idrac_job};
-use bmc_platform::{OperationStatus, PlatformError, PowerState, ResetType, VendorJobId};
+use bmc_platform::{
+    BootProgress, BootProgressTypes, OperationStatus, PlatformError, PowerState, ResetType,
+    VendorJobId,
+};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use chrono::{DateTime, Utc};
 use eyre::eyre;
-use libredfish::RedfishError;
-use libredfish::model::{BootProgress, BootProgressTypes};
 use model::machine::{
     BiosConfigInfo, BiosConfigState, ManagedHostState, ManagedHostStateSnapshot,
     PowerState as ExpectedPowerState,
@@ -81,33 +82,29 @@ enum BiosApplySettle {
 }
 
 fn bios_apply_settle(
-    boot_progress: Result<Option<&BootProgress>, &RedfishError>,
-    settle_since: DateTime<Utc>,
+    boot_progress: Result<Option<&BootProgress>, &PlatformError>,
+    rebooted_at: DateTime<Utc>,
+    step_entered_at: DateTime<Utc>,
     now: DateTime<Utc>,
     settle_timeout: chrono::Duration,
 ) -> BiosApplySettle {
     let pending = match boot_progress {
         Err(error) => format!("host BootProgress could not be read: {error}"),
         Ok(None) => return BiosApplySettle::Proceed,
-        Ok(Some(boot_progress)) => match &boot_progress.last_state {
-            None | Some(BootProgressTypes::OEM) => return BiosApplySettle::Proceed,
-            Some(state @ (BootProgressTypes::OSBootStarted | BootProgressTypes::OSRunning)) => {
-                match boot_progress
-                    .last_state_time
-                    .as_deref()
-                    .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                    .map(|time| time.with_timezone(&Utc))
-                {
-                    Some(time) if time <= settle_since => {
-                        format!("host BootProgress {state} dates from {time}, before the reboot")
+        Ok(Some(boot_progress)) => match boot_progress.last_state {
+            None | Some(BootProgressTypes::Oem) => return BiosApplySettle::Proceed,
+            Some(state @ (BootProgressTypes::OsBootStarted | BootProgressTypes::OsRunning)) => {
+                match boot_progress.last_state_time.map(DateTime::<Utc>::from) {
+                    Some(time) if time <= rebooted_at => {
+                        format!("host BootProgress {state:?} dates from {time}, before the reboot")
                     }
                     _ => return BiosApplySettle::Proceed,
                 }
             }
-            Some(state) => format!("host BootProgress is {state}"),
+            Some(state) => format!("host BootProgress is {state:?}"),
         },
     };
-    if now - settle_since >= settle_timeout {
+    if now - rebooted_at.max(step_entered_at) >= settle_timeout {
         BiosApplySettle::TimedOut(pending)
     } else {
         BiosApplySettle::Wait(pending)
@@ -484,6 +481,11 @@ pub(super) async fn vendor_job_status(
     bmc.operation_status(&idrac_job(job_id.clone())).await
 }
 
+async fn host_boot_progress(bmc: &BackendBmc) -> Result<Option<BootProgress>, PlatformError> {
+    let power = bmc.power()?;
+    Box::pin(power.boot_progress()).await
+}
+
 pub(super) async fn advance_polling_bios_setup(
     services: &MachineStateHandlerServices,
     bmc: &BackendBmc,
@@ -497,21 +499,18 @@ pub(super) async fn advance_polling_bios_setup(
     match platform_config::in_effect(bmc, &services.site_config, boot_interface).await {
         Ok(true) => {
             let host = &mh_snapshot.host_snapshot;
-            let settle_since = host
+            let step_entered_at = host.state.version.timestamp();
+            let rebooted_at = host
                 .status
                 .last_reboot_requested
                 .as_ref()
                 .map(|request| request.time)
-                .unwrap_or_else(|| host.state.version.timestamp());
-            let boot_progress = match bmc {
-                BackendBmc::Libredfish(client) => {
-                    client.get_system().await.map(|system| system.boot_progress)
-                }
-                BackendBmc::Drivers(_) => Ok(None),
-            };
+                .unwrap_or(step_entered_at);
+            let boot_progress = host_boot_progress(bmc).await;
             match bios_apply_settle(
                 boot_progress.as_ref().map(Option::as_ref),
-                settle_since,
+                rebooted_at,
+                step_entered_at,
                 Utc::now(),
                 machine_controller_config.bios_apply_settle_timeout,
             ) {
@@ -519,7 +518,8 @@ pub(super) async fn advance_polling_bios_setup(
                 BiosApplySettle::TimedOut(reason) => tracing::warn!(
                     machine_id = %host.id,
                     %reason,
-                    %settle_since,
+                    %rebooted_at,
+                    %step_entered_at,
                     settle_timeout_minutes = machine_controller_config
                         .bios_apply_settle_timeout
                         .num_minutes(),
@@ -527,7 +527,7 @@ pub(super) async fn advance_polling_bios_setup(
                 ),
                 BiosApplySettle::Wait(reason) => {
                     return Ok(PollingBiosSetupOutcome::Wait(format!(
-                        "BIOS settings are staged; waiting for the host to apply them and finish booting after the reboot at {settle_since}: {reason}"
+                        "BIOS settings are staged; waiting for the host to apply them and finish booting after the reboot at {rebooted_at}: {reason}"
                     )));
                 }
             }
@@ -713,58 +713,96 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 10, 24, hour, 0, 0).unwrap()
     }
 
+    type ReadBootProgress = Result<Option<BootProgress>, PlatformError>;
+
+    fn progress(
+        last_state: Option<BootProgressTypes>,
+        last_state_time: Option<&str>,
+    ) -> ReadBootProgress {
+        Ok(Some(BootProgress {
+            last_state,
+            last_state_time: last_state_time
+                .map(|time| DateTime::parse_from_rfc3339(time).unwrap().into()),
+            oem_last_state: None,
+        }))
+    }
+
+    fn unreadable() -> ReadBootProgress {
+        Err(PlatformError::Unreachable)
+    }
+
+    fn settle(
+        boot_progress: &ReadBootProgress,
+        rebooted_at: DateTime<Utc>,
+        step_entered_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> &'static str {
+        match bios_apply_settle(
+            boot_progress.as_ref().map(Option::as_ref),
+            rebooted_at,
+            step_entered_at,
+            now,
+            chrono::Duration::minutes(20),
+        ) {
+            BiosApplySettle::Proceed => "proceed",
+            BiosApplySettle::TimedOut(_) => "proceed after timeout",
+            BiosApplySettle::Wait(_) => "wait",
+        }
+    }
+
     #[test]
     fn bios_apply_settles_once_the_host_has_booted_after_the_reboot() {
         let rebooted_at = at(1);
         let minutes_after_reboot = |minutes| rebooted_at + chrono::Duration::minutes(minutes);
-        let progress = |last_state, last_state_time: Option<&str>| {
-            Ok(Some(BootProgress {
-                last_state,
-                last_state_time: last_state_time.map(str::to_string),
-                oem_last_state: None,
-            }))
-        };
-        let unreadable = || {
-            Err(RedfishError::GenericError {
-                error: "connection reset".to_string(),
-            })
-        };
         value_scenarios!(
-            run = |(boot_progress, minutes): (Result<Option<BootProgress>, RedfishError>, i64)| {
-                match bios_apply_settle(
-                    boot_progress.as_ref().map(Option::as_ref),
-                    rebooted_at,
-                    minutes_after_reboot(minutes),
-                    chrono::Duration::minutes(20),
-                ) {
-                    BiosApplySettle::Proceed => "proceed",
-                    BiosApplySettle::TimedOut(_) => "proceed after timeout",
-                    BiosApplySettle::Wait(_) => "wait",
-                }
+            run = |(boot_progress, minutes): (ReadBootProgress, i64)| {
+                settle(&boot_progress, rebooted_at, rebooted_at, minutes_after_reboot(minutes))
             };
             "a BMC without a standard BootProgress keeps today's behaviour" {
                 (Ok(None), 1) => "proceed",
                 (progress(None, None), 1) => "proceed",
-                (progress(Some(BootProgressTypes::OEM), None), 1) => "proceed",
+                (progress(Some(BootProgressTypes::Oem), None), 1) => "proceed",
             }
             "the host has booted since the reboot" {
-                (progress(Some(BootProgressTypes::OSRunning), None), 9) => "proceed",
-                (progress(Some(BootProgressTypes::OSBootStarted), Some("2026-10-24T01:08:00Z")), 9) => "proceed",
-                (progress(Some(BootProgressTypes::OSRunning), Some("2026-10-24T01:08:00+00:00")), 30) => "proceed",
-                (progress(Some(BootProgressTypes::OSRunning), Some("not a timestamp")), 9) => "proceed",
+                (progress(Some(BootProgressTypes::OsRunning), None), 9) => "proceed",
+                (progress(Some(BootProgressTypes::OsBootStarted), Some("2026-10-24T01:08:00Z")), 9) => "proceed",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T01:08:00+00:00")), 30) => "proceed",
             }
             "the host is still applying the settings" {
                 (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 4) => "wait",
                 (progress(Some(BootProgressTypes::None), None), 4) => "wait",
                 (progress(Some(BootProgressTypes::SetupEntered), None), 4) => "wait",
-                (progress(Some(BootProgressTypes::OSRunning), Some("2026-10-24T00:55:00Z")), 4) => "wait",
-                (progress(Some(BootProgressTypes::OSRunning), Some("2026-10-24T01:00:00Z")), 4) => "wait",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T00:55:00Z")), 4) => "wait",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T01:00:00Z")), 4) => "wait",
                 (unreadable(), 4) => "wait",
             }
             "the settle timeout bounds the wait" {
-                (progress(Some(BootProgressTypes::PCIResourceConfigStarted), None), 20) => "proceed after timeout",
-                (progress(Some(BootProgressTypes::OSRunning), Some("2026-10-24T00:55:00Z")), 25) => "proceed after timeout",
+                (progress(Some(BootProgressTypes::PciResourceConfigStarted), None), 20) => "proceed after timeout",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T00:55:00Z")), 25) => "proceed after timeout",
                 (unreadable(), 21) => "proceed after timeout",
+            }
+        );
+    }
+
+    #[test]
+    fn bios_apply_settle_times_out_from_this_step_after_an_earlier_reboot() {
+        let rebooted_at = at(0);
+        let step_entered_at = at(1);
+        let minutes_into_step = |minutes| step_entered_at + chrono::Duration::minutes(minutes);
+        value_scenarios!(
+            run = |(boot_progress, minutes): (ReadBootProgress, i64)| {
+                settle(&boot_progress, rebooted_at, step_entered_at, minutes_into_step(minutes))
+            };
+            "the BIOS job completed without a reboot and the host is still booting" {
+                (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 1) => "wait",
+                (unreadable(), 1) => "wait",
+            }
+            "the host has booted since that reboot" {
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T00:59:00Z")), 1) => "proceed",
+            }
+            "the settle timeout counts from this step" {
+                (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 19) => "wait",
+                (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 20) => "proceed after timeout",
             }
         );
     }
