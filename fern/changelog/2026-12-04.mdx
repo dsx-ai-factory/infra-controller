@@ -2,7 +2,7 @@
 tags: ["unreleased", "rest-api"]
 ---
 
-## Org Provider and Tenant created on first request (unreleased)
+## Upcoming: Org Provider and Tenant created on first request
 
 The org's first REST request from a user with a Provider or Tenant role now creates the org's Infrastructure Provider or Tenant, whichever endpoint it calls. Previously, only `GET /v2/org/{org}/nico/infrastructure-provider/current`, `GET /v2/org/{org}/nico/tenant/current` and `GET /v2/org/{org}/nico/service-account/current` created them. Other endpoints returned an error until one of them was called.
 
