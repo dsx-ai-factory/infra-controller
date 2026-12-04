@@ -442,10 +442,10 @@ name (`<device-id>-initial` or `<device-id>-v<version>`). NICo enforces these
 ownership checks itself; Kubernetes RBAC grants access throughout the namespace.
 
 <Note>
-With DPF 26.8.0 or later (excluding prereleases of 26.8.0), NICo registers each
-new DPUDevice with its own immutable, version-labeled BMC credential Secret
-containing the DPU's established ingestion password, including retained
-credentials. Registration preserves existing DPUDevice credential references.
+On a NICo 2.5 site with DPF 30.0.0 or later, NICo registers each new DPUDevice
+with its own immutable, version-labeled BMC credential Secret containing the
+DPU's established ingestion password, including retained credentials.
+Registration preserves existing DPUDevice credential references.
 
 Reset, forced deletion, and decommissioning wait for the host's DPUNode,
 DPUDevices, and DPUs to drain before deleting its credential Secrets. Forced
@@ -458,18 +458,23 @@ and immutability match and it is not being deleted. A conflicting Secret blocks
 registration until you reset or force-delete the host and let credential Secret
 cleanup finish.
 
-In this mode, NICo can select a DPU for BMC root rotation on a host that was
-ingested through DPF. It selects the DPU when a forced rotation is requested for
-it, or when site-wide BMC rotation is enabled and the DPU is behind the rotation
-target and not quarantined. NICo then creates the per-DPU Secret for the target
-version, updates the credential reference of the DPUDevice, and waits for DPF
-to report the new credential as ready. Host BMC rotation remains available.
-For staging a site-wide rotation on a DPF site, refer to the warning in
-[Set the site-wide BMC root credential](#36-set-the-site-wide-bmc-root-credential).
+On a DPF-ingested host, NICo selects a DPU for BMC root rotation when an
+operator forces rotation, or when site-wide BMC rotation is enabled and the
+DPU is behind the target and not quarantined. NICo creates a per-DPU Secret
+for the target version, updates the DPUDevice reference, and waits for DPF to
+report the credential as ready. Follow the
+[rotation prerequisites](#rotate-a-dpu-that-uses-the-shared-secret) before
+staging a site-wide target.
 
-NICo does not rotate the DPU BMC `service` account on these hosts, including
-forced requests. NICo manages that account only on BlueField-4 DPUs, and in
-this mode it leaves the account unchanged when it ingests a DPU.
+On BF4, DPF applies the root password to the `service`
+account when the BMC exposes that account through Redfish. The separate
+`credential rotate --type=dpu-bmc-service` target applies to NICo-managed
+service-account rotation outside the DPF-managed host workflow. The host BMC
+continues to use Redfish.
+
+Force deletion can interrupt a versioned rotation. When DPF might have changed
+the root password, NICo preserves the recovery credentials and verifies the
+active password before re-ingestion.
 
 The DPF simulator does not write `status.bmcCredentialSecretName` or the
 `BMCCredentialsReady` condition on a DPUDevice, and this rotation waits for
@@ -1421,19 +1426,10 @@ It retries every 60 seconds if bootstrap starts before the credential is
 available. After NICo creates the Secret, it stops polling and keeps the
 original value across restarts and later site-wide rotations.
 
-<Warning>
-Do not stage a site-wide BMC credential rotation while DPF manages any DPU. New
-DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
-a reference to the shared `bmc-shared-password` Secret. Devices that still use
-the shared Secret can lose BMC access if that Secret changes before their
-passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support. NICo creates the shared Secret only when it is
-absent and does not change an existing one. During a rolling update, a Core
-replica older than NICo 2.5
-([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
-still overwrite the Secret with a newly staged target password.
-</Warning>
+During a rolling update, Core replicas older than NICo 2.5 can copy a newly
+staged target password into the shared Secret while DPUs still use the
+previous password. See the
+[shared Secret retention change](https://github.com/dsx-ai-factory/infra-controller/pull/9649).
 
 Configure it through a watched Kubernetes Secret, through the API, or by seeding
 the persistent credential store directly.
@@ -1457,9 +1453,9 @@ and chart values are in [helm-prereqs → DPF](https://github.com/dsx-ai-factory
 Set `nico-api.credentials.bmcSiteWideRootSource: local` with the
 `existingSecret` values before Core is deployed. Creating the Secret after
 installation does not mount it; adding the mount later requires a Core values
-update and rollout. Once mounted, a Secret update can supply or correct version
-0 before any managed device begins using it, and reloads without restarting
-NICo. With DPF enabled, local v0 is required before Core starts on fresh and
+update and rollout. The mounted Secret can supply version 0 before NICo
+creates the shared Secret. NICo reloads the mounted credential file without
+a restart. With DPF enabled, local v0 is required before Core starts on fresh and
 existing sites whenever v0 is current or the current target cannot be resolved.
 This prevents a rolling update from activating local ownership while an older
 replica can still register a DPU that uses the shared credential.
@@ -1472,8 +1468,7 @@ and rejects API add/delete operations for v0 with instructions to update the
 local source. After any managed device begins using version 0, keep that local
 value unchanged: replacing it does not update BMC hardware or convergence
 records. Use coordinated BMC credential rotation to advance to version 1 or
-later. On DPF sites, do not stage that rotation while DPF manages any DPU; see
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147).
+later. For DPF sites, see [Rotate a DPU that uses the shared Secret](#rotate-a-dpu-that-uses-the-shared-secret).
 The versioned credential then comes from the persistent backend; the file
 schema has no versioned BMC root key. See
 [Credential Sources](../configuration/credential-sources.md#precedence).
@@ -1525,6 +1520,41 @@ present.
 <Note>
 The BMC site-wide root seeds SuperNIC lockdown IKM version 0 only when that lockdown credential is absent. Lockdown IKM and BMC credentials then remain independent. Before locking a card, follow the [IKM security requirements](../architecture/supernic_lockdown_key_management.md#key-derivation-function-kdf). Preserve the [credential and Core database backups required for recovery](../architecture/supernic_lockdown_key_management.md#backup-and-recovery).
 </Note>
+
+#### Rotate a DPU that uses the shared Secret
+
+<Warning>
+Before staging a new target, verify that `DPFOperatorConfig.status.version`
+reports a supported release at or above 30.0.0 and that every NICo API replica
+runs NICo 2.5. Core checks this field at startup, including when the operator
+uses a custom image tag. Keep the site-wide target fixed while upgrading these
+components.
+</Warning>
+
+For a separately managed DPF installation, follow your site's DPF upgrade
+procedure and verify that `DPFOperatorConfig.spec.deploymentMode` is
+`zero-trust` for Redfish provisioning. Use the
+[Core-only Helm upgrade](upgrade.md#core-only-helm-upgrade) to preserve the
+installed DPF release. Deploy or restart every NICo API replica after the DPF
+upgrade so Core reads the installed DPF version.
+
+Existing DPUDevices keep using `bmc-shared-password` until their next BMC
+credential rotation. After the updated NICo API replicas are running, stage
+the next site-wide target with
+[`credential rotate --type=bmc`](nico-admin-cli/commands/credential/credential-rotate.md).
+
+NICo starts rotation when the managed host is idle in `Ready`. A forced
+request for a DPU on an assigned host waits until the host returns to `Ready`.
+
+- With `bmc_rotation_enabled = true`, eligible DPUs converge automatically.
+- With `bmc_rotation_enabled = false` (the default), request convergence with
+  [`credential force-bmc set`](nico-admin-cli/commands/credential/credential-force-bmc-set.md)
+  using the DPU's BMC MAC address.
+
+On rotation, DPF moves the DPUDevice directly to a per-DPU Secret for the
+target version. Confirm that `spec.bmcCredentialSecretName` and
+`status.bmcCredentialSecretName` name that same Secret and that
+`BMCCredentialsReady` is `True` for the current generation.
 
 ### 3.7. Mark hosts as DPF-managed in expected machines
 
