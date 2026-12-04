@@ -146,7 +146,7 @@ fn items(text: &str) -> Vec<&str> {
 }
 
 /// Greedy wrap on spaces; a word longer than the width stays whole on its own line.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {

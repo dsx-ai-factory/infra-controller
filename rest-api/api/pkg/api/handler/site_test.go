@@ -80,9 +80,10 @@ func (csm *testCsm) setup(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodGet {
+			expiry := time.Now().Add(24 * time.Hour)
 			resp := &csmtypes.SiteGetResponse{
 				OTP:       "test-otp",
-				OTPExpiry: time.Now().Add(24 * time.Hour).String(),
+				OTPExpiry: &expiry,
 			}
 
 			c, err := json.Marshal(resp)
@@ -623,6 +624,7 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 		fields             fields
 		args               args
 		wantErr            bool
+		wantRespCode       int
 		query              url.Values
 		wantStatus         *string
 		respMessage        string
@@ -633,6 +635,22 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 		verifyFlow         bool
 		verifyVpcSlaac     bool
 	}{
+		{
+			name: "test Site update rejects a name used by another Site in the Provider",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        &tmocks.Client{},
+				cfg:       cfg,
+			},
+			args: args{
+				site:    st3,
+				org:     ipOrg,
+				user:    ipu,
+				reqData: &model.APISiteUpdateRequest{Name: cutil.GetPtr(st4.Name)},
+			},
+			wantErr:      true,
+			wantRespCode: http.StatusConflict,
+		},
 		{
 			name: "test Site update API endpoint success",
 			fields: fields{
@@ -1039,6 +1057,9 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 				t.Logf("body: %s", rec.Body.Bytes())
 			}
 			require.Equal(t, tt.wantErr, rec.Code != http.StatusOK)
+			if tt.wantRespCode != 0 {
+				assert.Equal(t, tt.wantRespCode, rec.Code)
+			}
 			if tt.respMessage != "" {
 				assert.Contains(t, rec.Body.String(), tt.respMessage)
 			}
