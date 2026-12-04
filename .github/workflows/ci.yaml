@@ -444,6 +444,12 @@ jobs:
             runtime_container_aarch64_run=true
             build_artifacts_container_x86_64_run=true
             build_artifacts_container_aarch64_run=true
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            # Release the DHCP hook and daemon with the Kea bases from this checkout.
+            build_container_x86_64_run=true
+            runtime_container_x86_64_run=true
+            build_container_aarch64_run=true
+            runtime_container_aarch64_run=true
           elif [[ "${BUILD_CONTAINER_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
             build_container_x86_64_run=true
           fi
