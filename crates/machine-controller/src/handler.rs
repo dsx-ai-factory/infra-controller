@@ -6367,7 +6367,13 @@ impl DpuMachineStateHandler {
                     .await
                     .map_err(|e| platform_error("certificate_upload_status", e))?
                 {
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { percent_complete } => {
+                        return Ok(StateHandlerOutcome::wait(format!(
+                            "Waiting for certificate upload task {task_id} to complete{}",
+                            task_progress(percent_complete),
+                        )));
+                    }
+                    OperationStatus::AwaitingReset => {
                         return Ok(StateHandlerOutcome::wait(format!(
                             "Waiting for certificate upload task {task_id} to complete"
                         )));
@@ -14540,7 +14546,7 @@ async fn wait_for_boss_controller_job_to_scheduled(
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
             );
         }
-        OperationStatus::Running => {
+        OperationStatus::Running { .. } => {
             return Ok(StateHandlerOutcome::wait(format!(
                 "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
             )));
@@ -14679,9 +14685,11 @@ async fn wait_for_boss_controller_job_to_complete(
             )
         }
         // The job is still running (hopefully...); wait for the job to complete
-        OperationStatus::Running | OperationStatus::AwaitingReset => Ok(StateHandlerOutcome::wait(
-            format!("waiting for job {job_id} to complete; current state: {job_status:#?}"),
-        )),
+        OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
+            Ok(StateHandlerOutcome::wait(format!(
+                "waiting for job {job_id} to complete; current state: {job_status:#?}"
+            )))
+        }
     }
 }
 
@@ -15952,7 +15960,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running => {
+                    OperationStatus::Running { .. } => {
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
                         )));
@@ -16038,7 +16046,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
                         // Job is still running, wait for completion
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to complete; current state: {job_status:#?}"

@@ -173,8 +173,11 @@ impl OperationReference {
 /// Where asynchronous BMC work stands, read once from its [`OperationReference`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OperationStatus {
-    /// The work is queued or executing.
-    Running,
+    /// The work is queued or executing, `percent_complete` of the way through
+    /// when the BMC reports it.
+    Running {
+        percent_complete: Option<u32>,
+    },
     /// The work is staged and runs on the next host reset, such as an iDRAC
     /// configuration job in `Scheduled`.
     AwaitingReset,
