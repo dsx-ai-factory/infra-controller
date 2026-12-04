@@ -253,7 +253,7 @@ claimMappings:
     isServiceAccount: true
 ```
 
-In service account mode, the org's first request from the service account creates its Infrastructure Provider, Tenant and Tenant Account. The [Retrieve Service Account endpoint](/infra-controller/rest-api-reference/api-reference/service-account/get-current-service-account) returns their IDs. The service account organization can act as both provider and tenant for common bootstrap and automation workflows.
+In service account mode, the org's first request from the service account creates its Infrastructure Provider, Tenant and Tenant Account. The [Retrieve Service Account endpoint](/infra-controller/rest-api-reference/api-reference/service-account/get-current-service-account) returns the Infrastructure Provider and Tenant IDs. The service account organization can act as both provider and tenant for common bootstrap and automation workflows.
 
 #### Static Organization and Static Roles
 
