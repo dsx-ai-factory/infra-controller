@@ -84,3 +84,28 @@ pub fn operation() -> NicFirmwareOperation {
         lockdown: Default::default(),
     }
 }
+
+/// A previously verified image for testing later writes from another hardware flow.
+pub fn verified_card(
+    guid: &str,
+    device_type: &str,
+) -> crate::machine::nic_firmware::baseline::VerifiedNicFirmware {
+    use crate::machine::nic_firmware::baseline::VerifiedNicFirmware;
+
+    let target = target();
+    let identity = NicFirmwareCardSelector::Guid(guid.into());
+    let now = chrono::Utc::now();
+    VerifiedNicFirmware {
+        identity: identity.clone(),
+        selector: identity,
+        base_mac: None,
+        verified_pci_name: target.pci_name,
+        device_type: device_type.into(),
+        profile_id: target.resolution.profile_id,
+        profile_version: target.resolution.profile_version,
+        firmware: target.resolution.entry.firmware,
+        image: target.resolution.entry.image,
+        observed_at: now,
+        received_at: now,
+    }
+}

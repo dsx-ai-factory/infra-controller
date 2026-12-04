@@ -41,6 +41,8 @@ use crate::nic_firmware::{
 };
 use crate::pci::PciBdfOrderingKey;
 
+pub mod baseline;
+
 #[cfg(test)]
 mod tests;
 
@@ -307,10 +309,8 @@ pub enum NicFirmwarePhase {
     /// Wait for fresh ordinary inventory that reports each card's exact
     /// requested version.
     Reobserving {
-        /// Database time of the activation boundary, comparable with
-        /// `MlxDeviceObservation::received_at`. Inventory received at or before
-        /// it cannot establish success. Receipt time alone does not prove when
-        /// Scout collected a report.
+        /// Database time after activation or after an intervening write or
+        /// conflicting observation. Both collection and receipt must follow it.
         not_before: DateTime<Utc>,
     },
     /// Restore and independently read back each card's original lockdown policy.
@@ -698,6 +698,20 @@ impl std::fmt::Display for NicFirmwarePhase {
 }
 
 impl NicFirmwareTarget {
+    /// A whole-host report must confirm both firmware versions at the frozen PCI
+    /// address before it can verify this target or resume a disputed lock read.
+    pub fn matches_firmware_inventory(
+        &self,
+        device: &carbide_libmlx_model::device::info::MlxDeviceInfo,
+    ) -> bool {
+        let firmware = &self.resolution.entry.firmware;
+        device.pci_name == self.pci_name
+            && device.part_number.as_deref() == Some(firmware.part_number.as_str())
+            && device.psid.as_deref() == Some(firmware.psid.as_str())
+            && device.fw_version_current.as_deref() == Some(firmware.version.as_str())
+            && device.fw_version_running.as_deref() == Some(firmware.version.as_str())
+    }
+
     /// Whether this card's execution has settled safely enough to restore its
     /// lockdown policy: a completed receipt, or a failure or cancellation
     /// before configuration or burn with no reported mutation. A terminal label

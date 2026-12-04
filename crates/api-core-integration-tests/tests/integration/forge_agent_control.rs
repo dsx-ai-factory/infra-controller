@@ -15,15 +15,19 @@
  * limitations under the License.
  */
 
+use carbide_api_core::AuthContext;
+use carbide_authn::middleware::Principal;
 use carbide_test_harness::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::FixtureDefault as _;
 use model::firmware::FirmwareComponentType;
+use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
 use model::machine::{
     CleanupContext, CleanupState, FailureCause, FailureDetails, FailureSource,
     HostReprovisionState, InstanceState, MachineState, ManagedHostState, MeasuringState, RetryInfo,
 };
 use model::test_support::ManagedHostConfig;
+use model::test_support::nic_firmware::verified_card;
 use rpc::forge::forge_agent_control_response::LegacyAction;
 use rpc::forge_agent_control_response::Action;
 
@@ -146,7 +150,7 @@ async fn assigned_discovery_boot_does_not_reset_without_cleanup_timestamp(pool: 
 
 #[sqlx_test]
 async fn waiting_for_scout_upgrade_returns_task_without_cleanup_timestamp(pool: PgPool) {
-    let TestContext { env, mh, .. } = init(pool).await;
+    let TestContext { env, mh, .. } = init(pool.clone()).await;
     let upgrade_task_id = uuid::Uuid::new_v4().to_string();
     let task_json = serde_json::json!({
         "upgrade_task_id": &upgrade_task_id,
@@ -182,6 +186,14 @@ async fn waiting_for_scout_upgrade_returns_task_without_cleanup_timestamp(pool: 
         retry_count: 0,
     };
     host.advance_state(&mut txn, waiting_state).await;
+    // Handing out a BMC upgrade must preserve an already verified CX7.
+    let before = NicFirmwareBaseline {
+        cards: vec![verified_card("cx7-card", "ConnectX7")],
+        ..Default::default()
+    };
+    db::nic_firmware::baseline::update(&mut txn, mh.host.id, |record| *record = before.clone())
+        .await
+        .unwrap();
     host.clear_cleanup_time(&mut txn).await;
     txn.commit().await.unwrap();
 
@@ -193,6 +205,12 @@ async fn waiting_for_scout_upgrade_returns_task_without_cleanup_timestamp(pool: 
         panic!("expected typed firmware upgrade action");
     };
     let task = firmware_upgrade.task.as_ref().expect("typed task");
+    assert_eq!(
+        db::nic_firmware::baseline::find(&pool, mh.host.id)
+            .await
+            .unwrap(),
+        Some(before)
+    );
     let legacy_pair = response
         .data
         .as_ref()
@@ -223,7 +241,21 @@ async fn waiting_for_scout_upgrade_returns_task_without_cleanup_timestamp(pool: 
 
 #[sqlx_test]
 async fn assigned_waiting_for_scout_upgrade_returns_task(pool: PgPool) {
-    let TestContext { mh, .. } = init(pool).await;
+    use db::db_read::PgPoolReader;
+
+    let TestContext { mh, env, .. } = init(pool.clone()).await;
+    let cx7 = verified_card("cx7-card", "ConnectX7");
+    let other = verified_card("bluefield-card", "BlueField-3");
+    let before = NicFirmwareBaseline {
+        cards: vec![cx7.clone(), other.clone()],
+        ..Default::default()
+    };
+    sqlx::query("UPDATE machines SET nic_firmware_baseline = $2 WHERE id = $1")
+        .bind(mh.host.id)
+        .bind(sqlx::types::Json(&before))
+        .execute(&pool)
+        .await
+        .unwrap();
     let upgrade_task_id = uuid::Uuid::new_v4().to_string();
     let task_json = serde_json::json!({
         "upgrade_task_id": &upgrade_task_id,
@@ -249,7 +281,7 @@ async fn assigned_waiting_for_scout_upgrade_returns_task(pool: PgPool) {
                 final_version: "28.47.2682".to_string(),
                 power_drains_needed: Some(1),
                 started_at: chrono::Utc::now(),
-                deadline: chrono::Utc::now() + chrono::TimeDelta::hours(3),
+                deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(60),
                 delivered_at: None,
                 task_json,
                 result: None,
@@ -258,16 +290,168 @@ async fn assigned_waiting_for_scout_upgrade_returns_task(pool: PgPool) {
     })
     .await;
 
-    let response = mh.host.forge_agent_control().await;
+    let request = |principal| {
+        let mut request = tonic::Request::new(rpc::forge::ForgeAgentControlRequest {
+            machine_id: Some(mh.host.id.into()),
+            ..Default::default()
+        });
+        let mut auth = AuthContext::default();
+        auth.principals.push(principal);
+        request.extensions_mut().insert(auth);
+        request
+    };
+
+    let initial = mh.host.machine().await;
+    // Neither a different machine nor an unrelated service can obtain this host's task.
+    for principal in [
+        Principal::SpiffeMachineIdentifier(mh.dpu(0).id.to_string()),
+        Principal::SpiffeServiceIdentifier("nico-dns".into()),
+    ] {
+        let error = env
+            .api()
+            .forge_agent_control(request(principal))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let denied = mh.host.machine().await;
+        assert_eq!(denied.current_state(), initial.current_state());
+        assert_eq!(
+            denied.status.last_scout_contact_time,
+            initial.status.last_scout_contact_time
+        );
+        assert_eq!(
+            db::nic_firmware::baseline::find(&pool, mh.host.id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&before)
+        );
+    }
+
+    // The first poll starts in time but expires at the post-lock clock check.
+    // A Noop must leave neither form of first-delivery evidence behind.
+    let now = chrono::Utc::now();
+    let first_read = std::sync::atomic::AtomicBool::new(true);
+    let response = env
+        .api()
+        .forge_agent_control_with_firmware_clock(
+            request(Principal::SpiffeMachineIdentifier(mh.host.id.to_string())),
+            || {
+                if first_read.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    now
+                } else {
+                    now + chrono::TimeDelta::hours(2)
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(response.action, Some(Action::Noop(_))));
+    let skipped = mh.host.machine().await;
+    assert_eq!(skipped.current_state(), initial.current_state());
+    assert_eq!(
+        skipped.status.last_scout_contact_time,
+        initial.status.last_scout_contact_time
+    );
+    assert_eq!(
+        db::nic_firmware::baseline::find(&pool, mh.host.id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&before)
+    );
+
+    // Machine-a-tron is also authorized by ForgeAgentControl's endpoint policy.
+    let response = env
+        .api()
+        .forge_agent_control(request(Principal::SpiffeServiceIdentifier(
+            "machine-a-tron".into(),
+        )))
+        .await
+        .unwrap()
+        .into_inner();
     let Some(Action::FirmwareUpgrade(firmware_upgrade)) = response.action else {
         panic!("expected typed firmware upgrade action");
     };
     let task = firmware_upgrade.task.expect("typed task");
+    // A lost task reply cannot leave a potentially flashed CX7 approved, and a
+    // fabric firmware reprovision has no reason to dirty the other NIC family.
+    let sqlx::types::Json(after): sqlx::types::Json<NicFirmwareBaseline> =
+        sqlx::query_scalar("SELECT nic_firmware_baseline FROM machines WHERE id = $1")
+            .bind(mh.host.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after.cards, before.cards);
+    assert_eq!(after.writes.len(), 1);
+    assert_eq!(after.writes[0].identity, cx7.identity);
 
     assert_eq!(response.legacy_action, LegacyAction::FirmwareUpgrade as i32);
     assert_eq!(task.component_type, "cx7");
     assert_eq!(task.target_version, "28.47.2682");
     assert_eq!(task.upgrade_task_id, upgrade_task_id);
+
+    // A repeat poll can reach the host lock before completion expires and
+    // acquire it afterwards. Its no-op must leave the latest approvals intact.
+    let delivered = mh.host.machine().await;
+    let ManagedHostState::Assigned {
+        instance_state:
+            InstanceState::HostReprovision {
+                reprovision_state:
+                    HostReprovisionState::WaitingForScoutUpgrade {
+                        delivered_at: Some(_),
+                        deadline,
+                        ..
+                    },
+            },
+    } = delivered.current_state()
+    else {
+        panic!("the first poll should have recorded delivery");
+    };
+    let mut holder = pool.begin().await.unwrap();
+    let holder_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE machines SET nic_firmware_baseline = $2 WHERE id = $1")
+        .bind(mh.host.id)
+        .bind(sqlx::types::Json(&before))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (clock, time) = tokio::sync::watch::channel(*deadline);
+    let poll = env.api().forge_agent_control_with_firmware_clock(
+        request(Principal::SpiffeMachineIdentifier(mh.host.id.to_string())),
+        || *time.borrow(),
+    );
+    tokio::pin!(poll);
+    let mut reader = PgPoolReader::from(pool.clone());
+    tokio::select! {
+        _ = &mut poll => panic!("poll should be waiting for the CX7 handout lock"),
+        _ = db::test_support::postgres::wait_for_blocked_query(
+            &mut reader, holder_pid, "controller_state_version = $2 FOR UPDATE"
+        ) => {}
+    }
+    // Only this request sees time advance, after PostgreSQL has confirmed the wait.
+    clock
+        .send(*deadline + chrono::TimeDelta::milliseconds(1))
+        .unwrap();
+    holder.commit().await.unwrap();
+    assert!(matches!(
+        poll.await.unwrap().into_inner().action,
+        Some(Action::Noop(_))
+    ));
+    assert_eq!(
+        mh.host.machine().await.current_version(),
+        delivered.current_version()
+    );
+    assert_eq!(
+        db::nic_firmware::baseline::find(&pool, mh.host.id)
+            .await
+            .unwrap(),
+        Some(before)
+    );
 }
 
 #[sqlx_test]
