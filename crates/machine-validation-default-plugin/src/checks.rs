@@ -43,6 +43,50 @@ pub(crate) async fn run_check(check: &RequestedCheck) -> Result<Option<Finding>,
     handler(&check.parameters).await
 }
 
+/// Runs `command` to completion, bounded by `limit`.
+///
+/// A timeout cancels the wait but does not by itself end the child, so on expiry
+/// the child is explicitly killed and reaped before this returns: nothing of it
+/// may still be running when the caller carries on, because DCGM must not start
+/// while a timed-out nvidia-smi still holds the GPU.
+///
+/// The exit status is awaited before the output is collected — the second `wait`
+/// inside `wait_with_output` returns the cached status at once — so the child's
+/// handle is still owned here and can be terminated by hand. `kill_on_drop`
+/// remains as the safeguard for an unexpected drop of the handle. Callers only
+/// run commands that print little enough for their pipes to be read after exit.
+async fn output_within(
+    command: &mut TokioCommand,
+    limit: Duration,
+    what: &str,
+) -> Result<Output, String> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("{what}: {error}"))?;
+
+    match timeout(limit, child.wait()).await {
+        Ok(Ok(_)) => child
+            .wait_with_output()
+            .await
+            .map_err(|error| format!("{what}: {error}")),
+        Ok(Err(error)) => Err(format!("{what}: {error}")),
+        Err(_elapsed) => {
+            child
+                .kill()
+                .await
+                .map_err(|error| format!("{what}: terminate: {error}"))?;
+            child
+                .wait()
+                .await
+                .map_err(|error| format!("{what}: reap: {error}"))?;
+            Err(format!("{what}: timed out after {}s", limit.as_secs()))
+        }
+    }
+}
+
 /// Ensures GPU persistence mode is enabled on all GPUs.
 /// Uses nvidia-smi to enable persistence mode, which works in the chroot environment.
 /// Returns Ok(()) if persistence mode is already enabled or was enabled successfully.
@@ -53,18 +97,13 @@ async fn ensure_gpu_persistence_mode(
     const NVSMI_TIMEOUT: Duration = Duration::from_secs(30);
 
     // Get list of GPU UUIDs
-    let output = timeout(NVSMI_TIMEOUT, async {
-        TokioCommand::new("chroot")
-            .env("LC_ALL", "C")
-            .arg(host_root)
-            .args([nvidia_smi_path, "--query-gpu=uuid", "--format=csv,noheader"])
-            .kill_on_drop(true)
-            .output()
-            .await
-    })
-    .await
-    .map_err(|_| "timeout querying GPU UUIDs".to_owned())?
-    .map_err(|error| format!("query GPU UUIDs: {error}"))?;
+    let mut command = TokioCommand::new("chroot");
+    command.env("LC_ALL", "C").arg(host_root).args([
+        nvidia_smi_path,
+        "--query-gpu=uuid",
+        "--format=csv,noheader",
+    ]);
+    let output = output_within(&mut command, NVSMI_TIMEOUT, "query GPU UUIDs").await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -83,29 +122,23 @@ async fn ensure_gpu_persistence_mode(
         return Ok(());
     }
 
-    // Enable persistence mode on each GPU
+    // Enable persistence mode on each GPU. A GPU whose nvidia-smi timed out or
+    // failed is left to the next check: the other GPUs still get their mode
+    // enabled, and no timed-out child outlives this loop.
     for uuid in uuids {
-        let result = timeout(NVSMI_TIMEOUT, async {
-            TokioCommand::new("chroot")
-                .env("LC_ALL", "C")
-                .arg(host_root)
-                .args([nvidia_smi_path, "-i", uuid, "-pm", "1"])
-                .kill_on_drop(true)
-                .output()
-                .await
-        })
-        .await;
-
-        match result {
-            Err(_) => {
-                tracing::warn!("timeout enabling persistence mode for GPU {}", uuid);
-                continue;
-            }
-            Ok(Err(error)) => {
-                tracing::warn!("I/O error enabling persistence mode for GPU {}: {}", uuid, error);
-                continue;
-            }
-            Ok(Ok(result)) => {
+        let mut command = TokioCommand::new("chroot");
+        command
+            .env("LC_ALL", "C")
+            .arg(host_root)
+            .args([nvidia_smi_path, "-i", uuid, "-pm", "1"]);
+        match output_within(
+            &mut command,
+            NVSMI_TIMEOUT,
+            &format!("enable persistence mode for GPU {uuid}"),
+        )
+        .await
+        {
+            Ok(result) => {
                 if !result.status.success() {
                     let stderr = String::from_utf8_lossy(&result.stderr);
                     tracing::warn!(
@@ -116,6 +149,7 @@ async fn ensure_gpu_persistence_mode(
                     // Continue with other GPUs - don't fail the whole check
                 }
             }
+            Err(error) => tracing::warn!("{error}"),
         }
     }
 
@@ -330,5 +364,68 @@ mod tests {
         for path in ["dcgmi", "/usr/bin/../dcgmi"] {
             assert!(host_binary_path(Path::new("/host"), path).is_err());
         }
+    }
+
+    /// A child that hangs must be gone before `output_within` reports the timeout,
+    /// because DCGM is started only once this check has finished: a timed-out
+    /// nvidia-smi that still held the GPU would otherwise run alongside it.
+    /// The child records its pid and hangs, so the test can look the pid up
+    /// afterwards; a pid that survives means it was neither killed nor reaped.
+    #[tokio::test]
+    async fn a_timed_out_child_is_terminated_and_reaped() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "nico-basic-plugin-timeout-{}-{}",
+            std::process::id(),
+            "hanging"
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+
+        let mut command = TokioCommand::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 60", pid_file.display()))
+            .kill_on_drop(true);
+
+        let error = output_within(&mut command, Duration::from_millis(200), "test command")
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+
+        let pid = std::fs::read_to_string(&pid_file)
+            .expect("the child must have recorded its pid before hanging")
+            .trim()
+            .to_owned();
+        // `kill -0` still succeeds for a zombie, so this fails both for a child
+        // left running and for one killed but never reaped.
+        let still_present = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(&pid)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(
+            !still_present,
+            "a timed-out child must be terminated and reaped, but pid {pid} is still present"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// The exit status is awaited before the pipes are read, so a child that
+    /// exits in time still reports its status and both streams.
+    #[tokio::test]
+    async fn a_child_that_exits_in_time_reports_its_output() {
+        let mut command = TokioCommand::new("sh");
+        command
+            .arg("-c")
+            .arg("echo out; echo err >&2; exit 3")
+            .kill_on_drop(true);
+
+        let output = output_within(&mut command, Duration::from_secs(30), "test command")
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
     }
 }
