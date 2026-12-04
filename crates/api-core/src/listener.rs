@@ -536,7 +536,23 @@ pub(crate) async fn start(
         cancel_token.clone(),
         join_set,
     )?;
-    if admission_control.is_none() {
+    if admission_control.is_some() {
+        tracing::info!(
+            max_work_in_flight = admission_config.max_work_in_flight,
+            max_pending = admission_config.max_pending,
+            max_work_in_flight_per_client = admission_config.max_work_in_flight_per_client,
+            max_pending_per_client = admission_config.max_pending_per_client,
+            "API admission control enabled"
+        );
+        for (service_identifier, limits) in &admission_config.service_limits {
+            tracing::info!(
+                service_identifier,
+                max_work_in_flight = limits.max_work_in_flight,
+                max_pending = limits.max_pending,
+                "API admission control service limits"
+            );
+        }
+    } else {
         tracing::info!("API admission control disabled");
     }
 

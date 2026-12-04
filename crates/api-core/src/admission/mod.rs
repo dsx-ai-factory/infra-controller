@@ -25,6 +25,7 @@ mod engine;
 mod in_flight;
 mod limits;
 mod peak_ewma;
+mod rejections;
 mod retry;
 
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ use in_flight::{ClientKindLabel, ExecutionRegistry, client_identifier, parse_grp
 pub(crate) use limits::{AdmissionLimits, ClientLimits};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Meter, ObservableGauge};
+use rejections::{REJECTION_WINDOW, RejectionWindow, SustainedRejection, TopCounts};
 use retry::{RejectionScope, RetryAdvice};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -246,6 +248,38 @@ struct ExecutionTimedOut {
     client_identifier: String,
 }
 
+#[derive(carbide_instrument::Event)]
+#[event(
+    event_name = "api_admission_rejection_sustained",
+    metric_name = "carbide_api_admission_sustained_rejection_windows_total",
+    component = "nico-api",
+    log = error,
+    metric = counter,
+    message = "API admission control is rejecting at least half of all requests",
+    describe = "Number of one-minute windows in which API admission control rejected at least 100 requests and at least as many as it admitted, counted from the third consecutive such window"
+)]
+struct RejectionSustained {
+    #[label]
+    scope: RejectionScopeLabel,
+    #[context]
+    consecutive_window_count: u32,
+    #[context]
+    rejected_request_count: u64,
+    #[context]
+    admitted_request_count: u64,
+    #[context]
+    top_rejected_services: TopCounts,
+    #[context]
+    top_rejected_routes: TopCounts,
+}
+
+/// The request an admission rejection is attributed to.
+struct RejectedRequest<'a> {
+    route: &'a str,
+    client_kind: ClientKindLabel,
+    client_identifier: &'a str,
+}
+
 struct CarbideAdmissionObserver {
     instrumentation: carbide_instrument::Instrumentation,
 }
@@ -271,6 +305,7 @@ pub(crate) struct ApiAdmissionControl {
     default_client_limits: ClientLimits,
     service_limits: HashMap<String, ClientLimits>,
     in_flight: Arc<ExecutionRegistry>,
+    rejections: RejectionWindow,
     rejection_log_limiter: LogLimiter<(RejectionReason, RequestTransport)>,
     execution_watchdog_log_limiter: LogLimiter<(String, String)>,
     _work_in_flight_gauge: ObservableGauge<u64>,
@@ -365,12 +400,28 @@ impl ApiAdmissionControl {
             register_oldest_execution_age_gauge(meter, Arc::clone(&in_flight));
         let work_in_flight_by_client_kind_gauge =
             register_work_in_flight_by_client_kind_gauge(meter, Arc::clone(&in_flight));
+        for scope in [
+            RejectionScopeLabel::Global,
+            RejectionScopeLabel::Client,
+            RejectionScopeLabel::Other,
+        ] {
+            let initialized = instrumentation.initialize_counter_series(&RejectionSustained {
+                scope,
+                consecutive_window_count: 0,
+                rejected_request_count: 0,
+                admitted_request_count: 0,
+                top_rejected_services: TopCounts::default(),
+                top_rejected_routes: TopCounts::default(),
+            });
+            debug_assert!(initialized, "sustained rejection Event must be a counter");
+        }
         let control = Arc::new(Self {
             instrumentation,
             engine,
             default_client_limits: limits.default_client(),
             service_limits,
             in_flight,
+            rejections: RejectionWindow::new(),
             rejection_log_limiter: LogLimiter::default(),
             execution_watchdog_log_limiter: LogLimiter::default(),
             _work_in_flight_gauge: work_in_flight_gauge,
@@ -379,11 +430,18 @@ impl ApiAdmissionControl {
             _work_in_flight_by_client_kind_gauge: work_in_flight_by_client_kind_gauge,
         });
         let watchdog_control = Arc::clone(&control);
+        let watchdog_shutdown = shutdown.clone();
         join_set
             .build_task()
             .name("API admission execution watchdog")
-            .spawn(async move { run_execution_watchdog(watchdog_control, shutdown).await })
+            .spawn(async move { run_execution_watchdog(watchdog_control, watchdog_shutdown).await })
             .expect("spawning API admission execution watchdog must succeed");
+        let monitor_control = Arc::clone(&control);
+        join_set
+            .build_task()
+            .name("API admission rejection monitor")
+            .spawn(async move { run_rejection_monitor(monitor_control, shutdown).await })
+            .expect("spawning API admission rejection monitor must succeed");
         Ok(Some(control))
     }
 
@@ -391,12 +449,21 @@ impl ApiAdmissionControl {
         &self,
         transport: RequestTransport,
         rejection: AdmissionRejection,
+        request: RejectedRequest<'_>,
     ) -> Response<Body> {
         let AdmissionRejection { reason, retry } = rejection;
         self.instrumentation.emit(RequestRejected {
             reason: reason.into(),
             scope: reason.scope().into(),
         });
+        let service = match request.client_kind {
+            ClientKindLabel::Service => Some(request.client_identifier),
+            ClientKindLabel::ExternalUser | ClientKindLabel::Machine | ClientKindLabel::Default => {
+                None
+            }
+        };
+        self.rejections
+            .record_rejected(reason.scope().into(), service, request.route);
         if self.rejection_log_limiter.should_log(
             &(reason, transport),
             "API request rejected by admission control",
@@ -407,10 +474,31 @@ impl ApiAdmissionControl {
                 retry_pressure_scope = ?retry.pressure_scope(),
                 retry_delay_seconds = retry.delay_seconds(),
                 request_transport = ?transport,
+                route = request.route,
+                client_kind = request.client_kind.label_value().as_str(),
+                client_identifier = request.client_identifier,
                 "API request rejected by admission control"
             );
         }
         transport.overloaded_response(retry)
+    }
+
+    /// Closes the current rejection window and reports it when it extends a
+    /// sustained run of rejecting windows.
+    fn close_rejection_window(&self, sustained: &mut SustainedRejection) {
+        let window = self.rejections.close();
+        let Some(consecutive_window_count) = sustained.observe(window.admitted, window.rejected)
+        else {
+            return;
+        };
+        self.instrumentation.emit(RejectionSustained {
+            scope: window.scope,
+            consecutive_window_count,
+            rejected_request_count: window.rejected,
+            admitted_request_count: window.admitted,
+            top_rejected_services: window.top_services,
+            top_rejected_routes: window.top_routes,
+        });
     }
 
     #[cfg(test)]
@@ -506,6 +594,22 @@ async fn run_execution_watchdog(control: Arc<ApiAdmissionControl>, shutdown: Can
     }
 }
 
+async fn run_rejection_monitor(control: Arc<ApiAdmissionControl>, shutdown: CancellationToken) {
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + REJECTION_WINDOW,
+        REJECTION_WINDOW,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sustained = SustainedRejection::default();
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            _ = interval.tick() => control.close_rejection_window(&mut sustained),
+        }
+    }
+}
+
 fn register_occupancy_gauge(
     meter: &Meter,
     name: &'static str,
@@ -596,8 +700,21 @@ async fn enforce_transport(
     let client_id = client_identifier(client_key);
     let arrived = tokio::time::Instant::now();
     let permit = match control.engine.acquire(client_key, client_limits).await {
-        Ok(permit) => permit,
-        Err(rejection) => return control.rejection_response(transport, rejection),
+        Ok(permit) => {
+            control.rejections.record_admitted();
+            permit
+        }
+        Err(rejection) => {
+            return control.rejection_response(
+                transport,
+                rejection,
+                RejectedRequest {
+                    route: &route,
+                    client_kind,
+                    client_identifier: &client_id,
+                },
+            );
+        }
     };
     let deadline = execution_deadline(&request, transport, client_limits, arrived.elapsed());
     let in_flight =
@@ -630,7 +747,7 @@ mod tests {
     use axum::http::Request;
     use axum::routing::get;
     use carbide_authn::middleware::Principal;
-    use carbide_instrument::testing::MetricsCapture;
+    use carbide_instrument::testing::{MetricsCapture, capture_logs};
     use futures::poll;
     use prost::Message;
     use prost_types::FileDescriptorSet;
@@ -695,6 +812,14 @@ mod tests {
         AdmissionRejection {
             reason,
             retry: RetryAdvice::for_test(seconds, reason.scope().unwrap_or(RejectionScope::Global)),
+        }
+    }
+
+    fn rejected_request<'a>(service_id: &'a str, route: &'a str) -> RejectedRequest<'a> {
+        RejectedRequest {
+            route,
+            client_kind: ClientKindLabel::Service,
+            client_identifier: service_id,
         }
     }
 
@@ -828,7 +953,11 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(5)).await;
         let timeout_rejection = pending.await.expect_err("pending work must time out");
-        let response = control.rejection_response(RequestTransport::Grpc, timeout_rejection);
+        let response = control.rejection_response(
+            RequestTransport::Grpc,
+            timeout_rejection,
+            rejected_request("test-client", ::rpc::service_path!("Test")),
+        );
         assert_eq!(response.headers().get("grpc-status").unwrap(), "8");
         drop(executing);
 
@@ -858,7 +987,11 @@ mod tests {
             (RejectionReason::ShuttingDown, "shutting_down", "other"),
         ];
         for (reason, label, scope) in cases {
-            let response = control.rejection_response(RequestTransport::Http, rejection(reason, 3));
+            let response = control.rejection_response(
+                RequestTransport::Http,
+                rejection(reason, 3),
+                rejected_request("test-client", "/admin/machine"),
+            );
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(
                 metrics.counter_delta(
@@ -902,6 +1035,76 @@ mod tests {
             &(RejectionReason::QueueTimeout, RequestTransport::Grpc),
             summary
         ));
+    }
+
+    #[tokio::test]
+    async fn sustained_rejection_reports_the_saturated_service() {
+        let _serial = ADMISSION_TEST_SERIAL.lock().await;
+        let (control, _join_set, test_meter) =
+            controller(1, 1, Duration::from_secs(5), CancellationToken::new());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
+        let route = ::rpc::service_path!("GetManagedHostNetworkConfig");
+        let queue_full = rejection(RejectionReason::QueueFull(RejectionScope::Client), 1);
+        let mut sustained = SustainedRejection::default();
+        let mut close_saturated_window = || {
+            for _ in 0..100 {
+                control.rejection_response(
+                    RequestTransport::Grpc,
+                    queue_full,
+                    rejected_request("machine-a-tron", route),
+                );
+            }
+            // A rejected machine is counted but not named.
+            control.rejection_response(
+                RequestTransport::Grpc,
+                queue_full,
+                RejectedRequest {
+                    route,
+                    client_kind: ClientKindLabel::Machine,
+                    client_identifier: "test-machine",
+                },
+            );
+            capture_logs(|| control.close_rejection_window(&mut sustained))
+        };
+
+        assert!(close_saturated_window().is_empty());
+        assert!(close_saturated_window().is_empty());
+        let logs = close_saturated_window();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, tracing::Level::ERROR);
+        let top_routes = format!("{route}=101");
+        for (field, value) in [
+            ("event_name", "api_admission_rejection_sustained"),
+            ("scope", "client"),
+            ("consecutive_window_count", "3"),
+            ("rejected_request_count", "101"),
+            ("admitted_request_count", "0"),
+            ("top_rejected_services", "machine-a-tron=100"),
+            ("top_rejected_routes", top_routes.as_str()),
+        ] {
+            assert_eq!(logs[0].field(field), Some(value), "log field {field}");
+        }
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_api_admission_sustained_rejection_windows_total",
+                &[("scope", "client")],
+            ),
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_rejection_series_start_at_zero() {
+        let (_control, _join_set, test_meter) =
+            controller(1, 1, Duration::from_secs(1), CancellationToken::new());
+        assert_eq!(
+            test_meter.formatted_metrics("carbide_api_admission_sustained_rejection_windows_total"),
+            [
+                r#"{scope="client"} 0"#,
+                r#"{scope="global"} 0"#,
+                r#"{scope="other"} 0"#,
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1329,6 +1532,41 @@ mod tests {
         assert_eq!(recovered.status(), StatusCode::OK);
         assert_eq!(grpc_status(&recovered), None);
         assert_eq!(in_flight_total(&controller), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_through_the_middleware_feed_the_rejection_window() {
+        let _serial = ADMISSION_TEST_SERIAL.lock().await;
+        let (control, _join_set, _test_meter) =
+            controller(1, 1, Duration::from_secs(5), CancellationToken::new());
+        let stuck_started = Arc::new(Notify::new());
+        let router = stuck_and_ready_router(&control, Arc::clone(&stuck_started));
+
+        let _stuck = tokio::spawn(router.clone().oneshot(grpc_request(
+            ::rpc::service_path!("Stuck"),
+            Some("service-a"),
+        )));
+        stuck_started.notified().await;
+        // Queues behind the stuck handler and times out after 5 s, before the
+        // rejection monitor closes the first window at 60 s.
+        let rejected = router
+            .oneshot(grpc_request(
+                ::rpc::service_path!("Ready"),
+                Some("service-a"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(grpc_status(&rejected), Some("8"));
+
+        let window = control.rejections.close();
+        assert_eq!(
+            (
+                window.admitted,
+                window.rejected,
+                window.top_services.to_string()
+            ),
+            (1, 1, "service-a=1".to_owned())
+        );
     }
 
     #[test]

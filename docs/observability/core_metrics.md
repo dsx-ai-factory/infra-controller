@@ -13,6 +13,7 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_api_admission_pending_requests</td><td>gauge</td><td>Number of API requests currently waiting for an execution slot</td></tr>
 <tr><td>carbide_api_admission_pending_wait_duration_seconds</td><td>histogram</td><td>Duration API requests spent waiting for admission</td></tr>
 <tr><td>carbide_api_admission_rejected_total</td><td>counter</td><td>Number of API requests rejected before handler execution</td></tr>
+<tr><td>carbide_api_admission_sustained_rejection_windows_total</td><td>counter</td><td>Number of one-minute windows in which API admission control rejected at least 100 requests and at least as many as it admitted, counted from the third consecutive such window</td></tr>
 <tr><td>carbide_api_admission_work_in_flight</td><td>gauge</td><td>Number of API requests currently holding an execution slot</td></tr>
 <tr><td>carbide_api_admission_work_in_flight_by_client_kind</td><td>gauge</td><td>Number of API requests currently holding an execution slot, grouped by client kind</td></tr>
 <tr><td>carbide_api_bmc_proxy_client_reload_failures_total</td><td>counter</td><td>Number of failed rebuilds of the nico-bmc-proxy-facing client from on-disk certificates.</td></tr>

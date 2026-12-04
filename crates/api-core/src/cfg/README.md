@@ -454,6 +454,12 @@ SPIFFE services without an override, and requests without a recognized client
 identity. An exact SPIFFE service override can give a trusted internal service a
 different share without allowing it to exceed either global bound.
 
+Every caller that presents the same SPIFFE service identifier is one client,
+however many processes or replicas use that identity. A service that calls
+nico-api for the whole fleet, such as hardware health monitoring, runs every
+request under the limits of that one client. When admission rejects such a
+service, give it a `service_limits` entry.
+
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
 | `enabled` | `bool` | `true` | Enable fair, bounded API admission. When `false`, admission is bypassed and the other fields in this section are not validated. |
@@ -496,6 +502,71 @@ prefixes, or interpreted as globs. Configure `scout`, not the full SPIFFE URI
 and not the rendered principal `spiffe-service-id/scout`. An override key must
 contain at least one non-whitespace character. Quote a TOML key when the
 extracted identifier contains characters such as `/` or `.`.
+
+#### Sustained Rejection
+
+With admission enabled, each nico-api replica counts the requests that admission
+admits and rejects in one-minute windows, over all clients together. A window is
+rejecting when it has at least 100 rejections and at least as many rejections as
+admissions. From the third consecutive rejecting window, each rejecting window
+writes one `ERROR` log line with
+`event_name=api_admission_rejection_sustained` and adds one to the counter
+`carbide_api_admission_sustained_rejection_windows_total`. A window that is not
+rejecting ends the run. The window length and the thresholds are fixed and have
+no configuration keys.
+
+The counter has one label, `scope`, with the values `global`, `client`, and
+`other`. The value is the scope with the most rejections in the window. On a
+tie, `global` comes before `client`, and `client` comes before `other`. With
+admission enabled, each replica exports the counter at zero for every `scope`
+value from startup. The log line carries the same `scope` and these fields:
+
+| Field | Description |
+| ------- | ------------- |
+| `consecutive_window_count` | Length of the current run of rejecting windows, `3` or more. |
+| `rejected_request_count` | Requests rejected in the window. |
+| `admitted_request_count` | Requests admitted in the window. |
+| `top_rejected_services` | Up to three SPIFFE service identifiers with the most rejections in the window, as `name=count` pairs separated by a comma and a space. Ordered by count, highest first, then by name. Empty when no rejected request came from a service identity. Machines, external users, and callers without a recognized identity are not listed. Only the first 64 distinct service identifiers rejected in a window are counted. |
+| `top_rejected_routes` | Up to three request paths with the most rejections in the window, in the same format and order. A gRPC path has the form `/forge.Forge/<method>`. Only the first 256 distinct paths rejected in a window are counted. |
+
+Use `scope` to decide what to change:
+
+| `scope` | Most rejections in the window | What to change |
+| --------- | ------------------------------- | ---------------- |
+| `client` | Found the pending queue of their client full, or its estimated queue delay above the pending timeout. | When `top_rejected_services` names a service, add or raise its `service_limits` entry. When it is empty, review `max_work_in_flight_per_client` and `max_pending_per_client`, or the request rate of the callers. |
+| `global` | Found the global pending queue full. | Raise `max_work_in_flight` and `max_pending`. |
+| `other` | Timed out while pending, or arrived while admission was shutting down or unavailable. | Read the `reason` label of `carbide_api_admission_rejected_total` to tell these cases apart. With `queue_timeout`, requests waited the full pending timeout for an execution slot. Review `max_work_in_flight`, the limits of the calling client, and handler latency in `carbide_api_admission_handler_execution_duration_seconds`. |
+
+The signal reports a replica that rejects at least half of all its requests.
+One starved client among many admitted clients does not reach the threshold.
+For that case, read the `ResourceExhausted` responses per method. A gRPC
+request that admission rejects returns the status `ResourceExhausted`:
+
+```promql
+sum by (grpc_method) (
+  rate(carbide_api_grpc_server_duration_milliseconds_count{grpc_status_code="ResourceExhausted"}[5m])
+)
+```
+
+Handlers also return `ResourceExhausted` for their own reasons, such as an
+exhausted resource pool or a tenant quota, so compare the result with
+`carbide_api_admission_rejected_total` before changing a limit.
+
+#### Admission Log Lines
+
+When admission rejects a request, nico-api writes the `WARN` line
+`API request rejected by admission control` at most once every five minutes for
+each combination of rejection reason, scope, and transport. It carries the
+`route`, `client_kind`, and `client_identifier` of the rejected request.
+`client_kind` is `external_user`, `service`, `machine`, or `default`.
+
+At startup, nico-api logs the limits in effect. With admission enabled, it
+writes one `INFO` line `API admission control enabled` with
+`max_work_in_flight`, `max_pending`, `max_work_in_flight_per_client`, and
+`max_pending_per_client`. It then writes one `INFO` line
+`API admission control service limits` for each `service_limits` entry, with
+`service_identifier`, `max_work_in_flight`, and `max_pending`. With admission
+disabled, it writes `API admission control disabled`.
 
 ### `TlsConfig`
 
