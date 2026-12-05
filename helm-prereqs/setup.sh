@@ -1837,6 +1837,21 @@ _wait_for_dpf_operator_version() {
 }
 
 _create_dpf_existing_cluster_secret() {
+    local _restore_xtrace=false
+    local _create_rc=0
+
+    if [[ "$-" == *x* ]]; then
+        set +x
+        _restore_xtrace=true
+    fi
+    _create_dpf_existing_cluster_secret_untraced "$@" || _create_rc=$?
+    if "${_restore_xtrace}"; then
+        set -x
+    fi
+    return "${_create_rc}"
+}
+
+_create_dpf_existing_cluster_secret_untraced() {
     local _file="$1"
     local _name="carbide-dpf-cluster-existing-kubeconfig"
     local _existing=""
