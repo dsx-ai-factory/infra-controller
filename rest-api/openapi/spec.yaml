@@ -22441,8 +22441,8 @@ components:
       type: string
       title: HostFirmwareComponentType
       description: |-
-        Host firmware component type used in configurations and expected firmware
-        entries. `Drive` names one drive model through `driveModel`. `Cx8` is
+        Host firmware component type used in configurations, expected firmware,
+        and recorded action targets. `Drive` names one drive model through `driveModel`. `Cx8` is
         read-only; configuration requests reject it with HTTP 400.
       enum:
         - BMC
@@ -30710,6 +30710,926 @@ components:
         - StatusUnavailable
         - null
       example: Unsupported
+    FirmwareOperations:
+      title: FirmwareOperations
+      type: object
+      description: Recorded controller work and outstanding firmware tasks. These lists are independent; task status does
+        not establish hardware dispatch. Empty lists do not establish update completion.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - actionsError
+      - tasksError
+      required:
+      - actions
+      - actionsError
+      - tasks
+      - tasksError
+      properties:
+        actions:
+          type: array
+          description: Current work, requests, backend jobs, unresolved references, then a local stage. Service order is
+            preserved within each category. Usable rows remain visible beside independent read failures.
+          items:
+            $ref: '#/components/schemas/FirmwareAction'
+        actionsError:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareActionReadErrors'
+          - type: 'null'
+          description: Independent action read failures, or null when all action sections were available, including successful
+            empty reads.
+        tasks:
+          type: array
+          description: Outstanding firmware tasks in creation-time then ID order. Empty when tasksError is set. Tray views
+            search the current rack and include recorded membership only; firmware shelf work does not imply work on other rack members.
+          items:
+            $ref: '#/components/schemas/FirmwareTask'
+        tasksError:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means
+            the tray has no linked rack; `LimitExceeded` means the list exceeded a service bound. Other read failures retain
+            their reported category. This does not describe the result of executing a task.
+      example:
+        actions:
+        - current:
+            target:
+              host:
+                type: BMC
+                driveModel: null
+                version: 24.10.01
+              firmwareObject: null
+              nvos: null
+            jobId: firmware-job-7
+            started: '2026-12-03T18:00:01Z'
+            passwordRecoveryJobId: null
+          request: null
+          job: null
+          unresolved: null
+          localStage: null
+        actionsError: null
+        tasks:
+        - id: bbbbbbbb-2222-4222-8222-222222222222
+          rackId: rack-01
+          operation: Upgrade
+          targets:
+          - type: Compute
+            componentIds:
+            - compute-01
+          targetsError: null
+          status: Pending
+          created: '2026-12-03T17:59:00Z'
+          updated: '2026-12-03T18:00:00Z'
+          started: null
+          requestedTargets:
+            shared:
+              kind: Manifest
+              value: rack-release-24.10
+            byType: null
+          subTargets:
+          - BMC
+          overrideReadinessCheck: false
+          overrideVersionCheck: false
+          startTime: null
+          endTime: null
+          waitingContext:
+            activeConflicts:
+            - id: aaaaaaaa-1111-4111-8111-111111111111
+              type: PowerControl
+              status: Running
+            earlierWaiting: []
+            error: null
+        tasksError: null
+    FirmwareActionReadErrors:
+      title: FirmwareActionReadErrors
+      type: object
+      description: Independent read failures, not firmware update failures. Null means no separate error was reported for
+        that scope; an aggregate failure does not establish whether nested reads succeeded. The containing actionsError is
+        null when every field is null.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - read
+      - stored
+      - rackContext
+      - backend
+      required:
+      - read
+      - stored
+      - rackContext
+      - backend
+      properties:
+        read:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Aggregate action read failure. Other fields are null when this is set.
+        stored:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Managed-member read failure, including `Unsupported` when the service omitted this section. Independent backend evidence remains available.
+        rackContext:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Owning-rack read failure. Independent per-device records remain available.
+        backend:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Backend evidence read failure, including disabled or unavailable access. `Unsupported` means the section
+            was omitted or the backend reader does not support this component. A completed tracking reply can retain a local stage after a tracking failure.
+      example:
+        read: null
+        stored: null
+        rackContext: NotFound
+        backend: null
+    FirmwareAction:
+      title: FirmwareAction
+      type: object
+      description: One independent firmware work record. Exactly one payload is populated. Records have no synthetic action
+        ID and are not correlated into a whole-update history.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - current
+      - request
+      - job
+      - unresolved
+      - localStage
+      required:
+      - current
+      - request
+      - job
+      - unresolved
+      - localStage
+      # A conditional enforces one populated payload without changing SDK field types.
+      if:
+        oneOf:
+        - properties:
+            current:
+              type: object
+        - properties:
+            request:
+              type: object
+        - properties:
+            job:
+              type: object
+        - properties:
+            unresolved:
+              type: object
+        - properties:
+            localStage:
+              type: object
+      else:
+        not: {}
+      properties:
+        current:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareCurrentWork'
+          - type: 'null'
+          description: Recorded controller work, including work awaiting controller cleanup; null for other record kinds.
+        request:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareRequest'
+          - type: 'null'
+          description: Saved request without a promise of approval or admission; null for other record kinds.
+        job:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareJob'
+          - type: 'null'
+          description: An entry from the backend active-job list; its state describes the observation. Null for other record kinds.
+        unresolved:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareUnresolvedReference'
+          - type: 'null'
+          description: Retained job reference with unknown state; null for other record kinds.
+        localStage:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareLocalStage'
+          - type: 'null'
+          description: Process-local submission stage; null for other record kinds.
+      example:
+        current:
+          target:
+            host:
+              type: BMC
+              driveModel: null
+              version: 24.10.01
+            firmwareObject: null
+            nvos: null
+          jobId: firmware-job-7
+          started: '2026-12-03T18:00:01Z'
+          passwordRecoveryJobId: null
+        request: null
+        job: null
+        unresolved: null
+        localStage: null
+    FirmwareCurrentWork:
+      title: FirmwareCurrentWork
+      type: object
+      description: Recorded controller target and job handles. A saved handle does not prove that the backend is executing
+        it.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - target
+      - jobId
+      - started
+      - passwordRecoveryJobId
+      required:
+      - target
+      - jobId
+      - started
+      - passwordRecoveryJobId
+      properties:
+        target:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareActionTarget'
+          - type: 'null'
+          description: Recorded target, or null when its kind is unavailable.
+        jobId:
+          type:
+          - string
+          - 'null'
+          description: Recorded firmware or image job handle, or null when unknown.
+        started:
+          type:
+          - string
+          - 'null'
+          description: Recorded start time, or null without a usable timestamp. Poll times do not substitute for the start.
+          format: date-time
+        passwordRecoveryJobId:
+          type:
+          - string
+          - 'null'
+          description: Separate recorded password-recovery job handle, or null when unknown.
+      example:
+        target:
+          host:
+            type: BMC
+            driveModel: null
+            version: 24.10.01
+          firmwareObject: null
+          nvos: null
+        jobId: firmware-job-7
+        started: '2026-12-03T18:00:01Z'
+        passwordRecoveryJobId: null
+    FirmwareRequest:
+      title: FirmwareRequest
+      type: object
+      description: Outstanding saved intent, which can replace work already executing. Its presence does not prove approval,
+        admission, or execution.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - target
+      - requested
+      - initiator
+      required:
+      - source
+      - target
+      - requested
+      - initiator
+      properties:
+        source:
+          $ref: '#/components/schemas/FirmwareRequestSource'
+          description: Record supplying the request evidence.
+        target:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareActionTarget'
+          - type: 'null'
+          description: Saved target, or null when its kind is unavailable.
+        requested:
+          type:
+          - string
+          - 'null'
+          description: Saved request time, or null for unavailable metadata.
+          format: date-time
+        initiator:
+          type:
+          - string
+          - 'null'
+          description: Saved initiator, including a supplied empty string; null when not recorded.
+      example:
+        source: HostReprovision
+        target:
+          host:
+            type: null
+            driveModel: null
+            version: null
+          firmwareObject: null
+          nvos: null
+        requested: '2026-12-03T18:00:02Z'
+        initiator: admin@example.com
+    FirmwareActionTarget:
+      title: FirmwareActionTarget
+      type: object
+      description: Recorded target metadata. Exactly one target kind is populated. Missing leaf fields mean unknown metadata;
+        installed firmware and effective defaults never fill those gaps.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - host
+      - firmwareObject
+      - nvos
+      required:
+      - host
+      - firmwareObject
+      - nvos
+      # A conditional enforces one populated payload without changing SDK field types.
+      if:
+        oneOf:
+        - properties:
+            host:
+              type: object
+        - properties:
+            firmwareObject:
+              type: object
+        - properties:
+            nvos:
+              type: object
+      else:
+        not: {}
+      properties:
+        host:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareHostTarget'
+          - type: 'null'
+          description: Recorded host target, or null for other kinds.
+        firmwareObject:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareObjectTarget'
+          - type: 'null'
+          description: Recorded firmware-object identity, or null for other kinds.
+        nvos:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareNVOSTarget'
+          - type: 'null'
+          description: Recorded NVOS system-image target, or null for other kinds.
+      example:
+        host:
+          type: BMC
+          driveModel: null
+          version: 24.10.01
+        firmwareObject: null
+        nvos: null
+    FirmwareHostTarget:
+      title: FirmwareHostTarget
+      type: object
+      description: Recorded host component and version, using the same component type and drive model as host firmware configuration.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - type
+      - driveModel
+      - version
+      required:
+      - type
+      - driveModel
+      - version
+      properties:
+        type:
+          oneOf:
+          - $ref: '#/components/schemas/HostFirmwareComponentType'
+          - type: 'null'
+          description: Typed component identity, or null when unavailable or unrecognized.
+        driveModel:
+          type:
+          - string
+          - 'null'
+          description: Exact recorded drive model, or null when absent.
+        version:
+          type:
+          - string
+          - 'null'
+          description: Recorded target version, or null when unknown. A version remains available even when typed component
+            metadata is missing.
+      example:
+        type: BMC
+        driveModel: null
+        version: 24.10.01
+    FirmwareObjectTarget:
+      title: FirmwareObjectTarget
+      type: object
+      description: Firmware-object identity without its body or artifact location.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - objectId
+      required:
+      - objectId
+      properties:
+        objectId:
+          type:
+          - string
+          - 'null'
+          description: Recorded object identity, or null when unknown or withheld for
+            safe display.
+      example:
+        objectId: rack-release-24.10
+    FirmwareNVOSTarget:
+      title: FirmwareNVOSTarget
+      type: object
+      description: Recorded NVOS system-image target, independent of password recovery.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - objectId
+      - version
+      required:
+      - objectId
+      - version
+      properties:
+        objectId:
+          type:
+          - string
+          - 'null'
+          description: Recorded firmware-object identity, or null when unknown or withheld
+            for safe display.
+        version:
+          type:
+          - string
+          - 'null'
+          description: Recorded NVOS version, or null when unknown.
+      example:
+        objectId: switch-image-24.10
+        version: 24.10.01
+    FirmwareJob:
+      title: FirmwareJob
+      type: object
+      description: Passive observation of a retained backend job. This is not an exhaustive list of remote jobs or a statement
+        about a replacement request.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - source
+      - observed
+      required:
+      - kind
+      - jobId
+      - state
+      - source
+      - observed
+      properties:
+        kind:
+          $ref: '#/components/schemas/FirmwareJobKind'
+          description: Protocol owning the retained job handle.
+        jobId:
+          type: string
+          description: Exact retained job handle; a remote echoed ID does not replace it.
+        state:
+          $ref: '#/components/schemas/FirmwareJobState'
+          description: Reported nonterminal state. `Unknown` means the service value is unrecognized.
+        source:
+          $ref: '#/components/schemas/FirmwareSource'
+          description: Selected reader, or null when absent or unrecognized.
+        observed:
+          type:
+          - string
+          - 'null'
+          description: Time NICo received the backend reply, not a remote job timestamp; null without a usable receipt.
+          format: date-time
+      example:
+        kind: FirmwareObject
+        jobId: firmware-job-7
+        state: InProgress
+        source: RMS
+        observed: '2026-12-03T18:00:05Z'
+    FirmwareUnresolvedReference:
+      title: FirmwareUnresolvedReference
+      type: object
+      description: Retained job reference whose existence or state could not be established. This uncertainty does not classify
+        the firmware update as failed.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - source
+      - observed
+      required:
+      - kind
+      - jobId
+      - error
+      - source
+      - observed
+      properties:
+        kind:
+          $ref: '#/components/schemas/FirmwareJobKind'
+          description: Protocol associated with the retained handle.
+        jobId:
+          type: string
+          description: Exact retained handle, including when the backend no longer knows the job.
+        error:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Reason the job state could not be established; always non-null for this record.
+          not:
+            type: 'null'
+        source:
+          $ref: '#/components/schemas/FirmwareSource'
+          description: Selected reader, or null when absent or unrecognized.
+        observed:
+          type:
+          - string
+          - 'null'
+          description: Time NICo received the backend reply, or null without a usable receipt.
+          format: date-time
+      example:
+        kind: SwitchSystemImage
+        jobId: image-job-4
+        error: JobNotFound
+        source: RMS
+        observed: '2026-12-03T18:00:05Z'
+    FirmwareLocalStage:
+      title: FirmwareLocalStage
+      type: object
+      description: A firmware-object phase sampled in one updater process. It can change before the reply, differ between
+        replicas, or disappear on restart. No durable admission is implied.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - source
+      - observed
+      required:
+      - state
+      - systemImageJobId
+      - source
+      - observed
+      properties:
+        state:
+          $ref: '#/components/schemas/FirmwareLocalStageState'
+          description: "`Queued` or `Submitting`; neither proves backend acceptance. `Unknown` means an unrecognized service value."
+        systemImageJobId:
+          type: string
+          description: Preceding system-image handle, not a whole-update identity.
+        source:
+          $ref: '#/components/schemas/FirmwareSource'
+          description: Selected reader, or null when absent or unrecognized.
+        observed:
+          type:
+          - string
+          - 'null'
+          description: NICo backend reply receipt time, not the time of the local-stage sample; null without a usable receipt.
+          format: date-time
+      example:
+        state: Queued
+        systemImageJobId: image-job-4
+        source: RMS
+        observed: '2026-12-03T18:00:05Z'
+    FirmwareTask:
+      title: FirmwareTask
+      type: object
+      description: Outstanding firmware task intent. Requested firmware is independent of installed firmware and effective
+        defaults. An unavailable complete target selection leaves other task metadata usable.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - rackId
+      - targets
+      - targetsError
+      - created
+      - updated
+      - started
+      - requestedTargets
+      - startTime
+      - endTime
+      - waitingContext
+      required:
+      - id
+      - rackId
+      - operation
+      - targets
+      - targetsError
+      - status
+      - created
+      - updated
+      - started
+      - requestedTargets
+      - subTargets
+      - overrideReadinessCheck
+      - overrideVersionCheck
+      - startTime
+      - endTime
+      - waitingContext
+      properties:
+        id:
+          type: string
+          description: Flow task UUID, usable with the existing task management APIs.
+          format: uuid
+        rackId:
+          type:
+          - string
+          - 'null'
+          description: External inventory rack ID, or null when targetsError is set.
+        operation:
+          $ref: '#/components/schemas/FirmwareTaskOperation'
+          description: Recorded requested firmware operation.
+        targets:
+          type:
+          - array
+          - 'null'
+          description: Complete recorded selection, grouped in component-type order. Null on targetsError; an available empty
+            selection is an empty array.
+          items:
+            $ref: '#/components/schemas/FirmwareTaskTargetGroup'
+          x-go-required-nullable: true
+        targetsError:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Identity read failure, or null when the complete selection is available. `Unsupported` means metadata was
+            omitted; `InvalidResponse` means identities were missing or did not match the recorded selection. `NotLinked` means
+            retained inventory could not resolve the selection. Other read failures retain their reported category.
+            No internal UUID substitutes for missing inventory identity.
+        status:
+          type: string
+          description: Public task status. `Waiting` and admitted `Pending` both report `Pending`; `Running` does not prove hardware
+            dispatch.
+          enum:
+          - Pending
+          - Running
+          - Unknown
+          - Succeeded
+          - Failed
+          - Terminated
+        created:
+          type:
+          - string
+          - 'null'
+          description: Task creation time, or null without a usable timestamp.
+          format: date-time
+        updated:
+          type:
+          - string
+          - 'null'
+          description: Last recorded task update time, or null without a usable timestamp.
+          format: date-time
+        started:
+          type:
+          - string
+          - 'null'
+          description: Recorded execution start, or null until recorded. This is distinct from the requested execution window.
+          format: date-time
+        requestedTargets:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareRequestedTargets'
+          - type: 'null'
+          description: Shared input or explicitly supplied type sections. Null when the service supplies no recognized selection.
+        subTargets:
+          type: array
+          description: Recorded component selectors in request order. Empty retains backend defaults and does not opt into the `dpu` update path.
+          items:
+            type: string
+        overrideReadinessCheck:
+          type: boolean
+          description: Whether the request asked to bypass the updater readiness check.
+        overrideVersionCheck:
+          type: boolean
+          description: Whether the request asked to bypass the updater version check. The effect depends on backend support.
+        startTime:
+          type:
+          - integer
+          - 'null'
+          description: Recorded requested execution-window start in Unix seconds. Omitted or stored-zero bounds are null;
+            the requested window does not establish whether the selected backend enforces it.
+          format: int64
+        endTime:
+          type:
+          - integer
+          - 'null'
+          description: Recorded requested execution-window end in Unix seconds. Omitted or stored-zero bounds are null;
+            the requested window does not establish whether the selected backend enforces it.
+          format: int64
+        waitingContext:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareTaskWaitingContext'
+          - type: 'null'
+          description: Context for a Flow `Waiting` task, or null for other statuses. A waiting task without supplied context
+            has empty lists and `Unsupported`.
+      example:
+        id: bbbbbbbb-2222-4222-8222-222222222222
+        rackId: rack-01
+        operation: Upgrade
+        targets:
+        - type: Compute
+          componentIds:
+          - compute-01
+        targetsError: null
+        status: Pending
+        created: '2026-12-03T17:59:00Z'
+        updated: '2026-12-03T18:00:00Z'
+        started: null
+        requestedTargets:
+          shared:
+            kind: Manifest
+            value: rack-release-24.10
+          byType: null
+        subTargets:
+        - BMC
+        overrideReadinessCheck: false
+        overrideVersionCheck: false
+        startTime: null
+        endTime: null
+        waitingContext:
+          activeConflicts:
+          - id: aaaaaaaa-1111-4111-8111-111111111111
+            type: PowerControl
+            status: Running
+          earlierWaiting: []
+          error: null
+    FirmwareTaskTargetGroup:
+      title: FirmwareTaskTargetGroup
+      type: object
+      description: Recorded target selection using retained external inventory, including soft-deleted members. Current rack
+        membership is not required.
+      required:
+      - type
+      - componentIds
+      properties:
+        type:
+          type: string
+          description: Recorded component type.
+          enum:
+          - Compute
+          - NVSwitch
+          - PowerShelf
+          - TORSwitch
+          - UMS
+          - CDU
+        componentIds:
+          type: array
+          description: External inventory component IDs in recorded selection order.
+          items:
+            type: string
+      example:
+        type: Compute
+        componentIds:
+        - compute-01
+    FirmwareRequestedTargets:
+      title: FirmwareRequestedTargets
+      type: object
+      description: Shared request metadata or explicit type-specific sections. Exactly one of shared and byType is populated.
+        Neither determines task membership.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - shared
+      - byType
+      required:
+      - shared
+      - byType
+      # A conditional enforces one populated payload without changing SDK field types.
+      if:
+        oneOf:
+        - properties:
+            shared:
+              type: object
+        - properties:
+            byType:
+              type: array
+      else:
+        not: {}
+      properties:
+        shared:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareTargetMetadata'
+          - type: 'null'
+          description: Common requested target, or null for type-specific input.
+        byType:
+          type:
+          - array
+          - 'null'
+          description: Only explicitly supplied sections, in component-type order. Null for shared input; an explicit empty
+            collection is an empty array.
+          items:
+            $ref: '#/components/schemas/FirmwareTargetForType'
+          x-go-required-nullable: true
+      example:
+        shared:
+          kind: Manifest
+          value: rack-release-24.10
+        byType: null
+    FirmwareTargetForType:
+      title: FirmwareTargetForType
+      type: object
+      description: One explicitly supplied request section, independent of the selected inventory members.
+      required:
+      - type
+      - target
+      properties:
+        type:
+          type: string
+          description: Recorded component type; `Unknown` means an unrecognized service value.
+          enum:
+          - Compute
+          - NVSwitch
+          - PowerShelf
+          - TORSwitch
+          - UMS
+          - CDU
+          - Unknown
+        target:
+          $ref: '#/components/schemas/FirmwareTargetMetadata'
+          description: Sanitized requested firmware metadata.
+      example:
+        type: NVSwitch
+        target:
+          kind: Manifest
+          value: rack-release-24.10
+    FirmwareTargetMetadata:
+      title: FirmwareTargetMetadata
+      type: object
+      description: Safe display metadata from the saved request. No manifest body, artifact URL, or authentication is exposed.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - value
+      required:
+      - kind
+      - value
+      properties:
+        kind:
+          $ref: '#/components/schemas/FirmwareTargetKind'
+          description: Retained metadata category. Missing or unrecognized kinds use `Unavailable`, never `ConfiguredDefault`.
+        value:
+          type:
+          - string
+          - 'null'
+          description: Exact recorded scalar input for `Version`, including whitespace, or the recorded manifest ID for `Manifest`.
+            This is request metadata, not the firmware the updater will select. Null for `Unavailable` and `ConfiguredDefault`.
+      example:
+        kind: Manifest
+        value: rack-release-24.10
+    FirmwareTaskWaitingContext:
+      title: FirmwareTaskWaitingContext
+      type: object
+      description: Informational scheduling context, not a saved waiting reason, readiness result, or queue position. Both
+        lists are empty when error is set.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - error
+      required:
+      - activeConflicts
+      - earlierWaiting
+      - error
+      properties:
+        activeConflicts:
+          type: array
+          description: "`Pending` or `Running` tasks that conflict under the scheduler rule, ordered by creation time then ID."
+          items:
+            $ref: '#/components/schemas/TaskSummary'
+        earlierWaiting:
+          type: array
+          description: Strictly earlier `Waiting` tasks in the rack, ordered by creation time then ID. Equal-time waiters are
+            excluded.
+          items:
+            $ref: '#/components/schemas/TaskSummary'
+        error:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Context read failure, or null on success. `Unsupported` means the service did not supply context; `LimitExceeded`
+            means context exceeded a service bound.
+      example:
+        activeConflicts:
+        - id: aaaaaaaa-1111-4111-8111-111111111111
+          type: PowerControl
+          status: Running
+        earlierWaiting: []
+        error: null
+    FirmwareRequestSource:
+      title: FirmwareRequestSource
+      type: string
+      description: Saved record supplying request evidence. It is not a stable operation identity.
+      enum:
+      - HostReprovision
+      - SwitchReprovision
+      - ShelfReprovision
+      - RackMaintenance
+      - Unknown
+      example: HostReprovision
+    FirmwareJobKind:
+      title: FirmwareJobKind
+      type: string
+      description: Protocol owning a retained backend job handle.
+      enum:
+      - FirmwareObject
+      - SwitchSystemImage
+      - Unknown
+      example: FirmwareObject
+    FirmwareJobState:
+      title: FirmwareJobState
+      type: string
+      description: Recognized nonterminal backend state. `Unknown` does not establish activity or completion.
+      enum:
+      - Queued
+      - InProgress
+      - Verifying
+      - Unknown
+      example: Queued
+    FirmwareLocalStageState:
+      title: FirmwareLocalStageState
+      type: string
+      description: Process-local submission phase. `Queued` can persist after the preceding image completes; `Submitting` does
+        not prove acceptance.
+      enum:
+      - Queued
+      - Submitting
+      - Unknown
+      example: Queued
+    FirmwareTaskOperation:
+      title: FirmwareTaskOperation
+      type: string
+      description: Recorded firmware control operation; `Unknown` preserves unrecognized service values.
+      enum:
+      - Upgrade
+      - Downgrade
+      - Rollback
+      - Unknown
+      example: Upgrade
+    FirmwareTargetKind:
+      title: FirmwareTargetKind
+      type: string
+      description: Safe requested metadata. `ConfiguredDefault` asks the updater to resolve its default; `Unavailable` means
+        safe display metadata was not retained.
+      enum:
+      - Unavailable
+      - ConfiguredDefault
+      - Version
+      - Manifest
+      example: Unavailable
     PowerObservation:
       title: PowerObservation
       type: object
@@ -31133,7 +32053,7 @@ components:
     TaskSummary:
       title: TaskSummary
       type: object
-      description: Brief metadata for an active conflicting task or an earlier waiting task, including non-power tasks;
+      description: Brief metadata for an active conflicting task or an earlier waiting task, regardless of task type;
         no reports or targets are exposed here.
       required:
         - id
