@@ -91,7 +91,7 @@ spec:
             - /bin/sh
             - -ec
             - |
-              chgrp -R {{ $artifactFsGroup }} /forge-boot-artifacts/blobs/internal
+              chgrp -R {{ $artifactFsGroup | int64 }} /forge-boot-artifacts/blobs/internal
               chmod -R g+rX /forge-boot-artifacts/blobs/internal
           securityContext:
             runAsUser: 0

@@ -1,0 +1,6 @@
+bootArtifactContainers:
+  - name: artifacts
+    repository: example.invalid/artifacts
+    tag: "1"
+podSecurityContext:
+  fsGroup: 1000680000
