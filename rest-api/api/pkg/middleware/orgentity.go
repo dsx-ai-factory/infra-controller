@@ -54,8 +54,8 @@ func GetOrgEntity(ctx context.Context) *OrgEntity {
 	return oe
 }
 
-// orgEntityNeeds is what a request needs resolved for its org, derived from the user's roles.
-type orgEntityNeeds struct {
+// orgEntityOptions is what a request needs resolved for its org, derived from the user's roles.
+type orgEntityOptions struct {
 	provider       bool
 	tenant         bool
 	serviceAccount bool
@@ -102,7 +102,7 @@ func NewOrgEntityResolver(dbSession *cdb.Session, scp *sc.ClientPool) *OrgEntity
 // Infrastructure Provider, a Tenant Admin gets the Tenant, and either is created when missing. A service account,
 // which holds both roles, also gets a Ready TenantAccount between the two with TargetedInstanceCreation enabled.
 func (r *OrgEntityResolver) Resolve(ctx context.Context, logger zerolog.Logger, org string, user *cdbm.User, isServiceAccount bool) (*OrgEntity, error) {
-	needs := orgEntityNeeds{
+	needs := orgEntityOptions{
 		provider: authz.ValidateUserRoles(user, org, nil, authz.ProviderAdminRole, authz.ProviderViewerRole),
 		tenant:   authz.ValidateUserRoles(user, org, nil, authz.TenantAdminRole),
 	}
@@ -142,7 +142,7 @@ func (r *OrgEntityResolver) Resolve(ctx context.Context, logger zerolog.Logger, 
 	return entry.orgEntity(needs), nil
 }
 
-func (r *OrgEntityResolver) initialize(ctx context.Context, logger zerolog.Logger, org, name, displayName string, createdBy uuid.UUID, needs orgEntityNeeds) (*orgEntityCacheEntry, error) {
+func (r *OrgEntityResolver) initialize(ctx context.Context, logger zerolog.Logger, org, name, displayName string, createdBy uuid.UUID, needs orgEntityOptions) (*orgEntityCacheEntry, error) {
 	// An org that is already set up, such as on the first request after a pod starts, needs no lock.
 	state, err := r.load(ctx, nil, org, needs)
 	if err != nil {
@@ -173,13 +173,13 @@ func (r *OrgEntityResolver) initialize(ctx context.Context, logger zerolog.Logge
 	logger.Info().Bool("Service Account", needs.serviceAccount).Msg("created or updated org's Infrastructure Provider/Tenant")
 
 	if state.serviceAccountRepaired {
-		r.startServiceAccountTenantCreates(ctx, logger, state.tenant)
+		r.initiateServiceAccountTenantCreation(ctx, logger, state.tenant)
 	}
 
 	return r.store(org, state, needs), nil
 }
 
-func (r *OrgEntityResolver) load(ctx context.Context, tx *cdb.Tx, org string, needs orgEntityNeeds) (*orgEntityState, error) {
+func (r *OrgEntityResolver) load(ctx context.Context, tx *cdb.Tx, org string, needs orgEntityOptions) (*orgEntityState, error) {
 	state := &orgEntityState{}
 
 	if needs.provider {
@@ -218,7 +218,7 @@ func (r *OrgEntityResolver) load(ctx context.Context, tx *cdb.Tx, org string, ne
 	return state, nil
 }
 
-func (s *orgEntityState) needsWrite(needs orgEntityNeeds, displayName string) bool {
+func (s *orgEntityState) needsWrite(needs orgEntityOptions, displayName string) bool {
 	if needs.provider && (s.infrastructureProvider == nil || orgDisplayNameStale(s.infrastructureProvider.OrgDisplayName, displayName)) {
 		return true
 	}
@@ -228,7 +228,7 @@ func (s *orgEntityState) needsWrite(needs orgEntityNeeds, displayName string) bo
 	return needs.serviceAccount && !serviceAccountTenantAccountReady(s.serviceAccountTenantAccount, s.tenant)
 }
 
-func (r *OrgEntityResolver) write(ctx context.Context, tx *cdb.Tx, org, name, displayName string, createdBy uuid.UUID, needs orgEntityNeeds, s *orgEntityState) error {
+func (r *OrgEntityResolver) write(ctx context.Context, tx *cdb.Tx, org, name, displayName string, createdBy uuid.UUID, needs orgEntityOptions, s *orgEntityState) error {
 	orgDisplayName := displayName
 	if orgDisplayName == "" {
 		orgDisplayName = org
@@ -378,10 +378,10 @@ func (r *OrgEntityResolver) ensureServiceAccountTenantAccount(ctx context.Contex
 	return nil
 }
 
-// startServiceAccountTenantCreates triggers Tenant creation on the service account's Registered privileged Sites.
+// initiateServiceAccountTenantCreation triggers Tenant creation on the service account's Registered privileged Sites.
 // A Site with a TenantSite is skipped, since creating the TenantSite already triggered it. Failures are logged,
 // and inventory reconciliation retries them.
-func (r *OrgEntityResolver) startServiceAccountTenantCreates(ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant) {
+func (r *OrgEntityResolver) initiateServiceAccountTenantCreation(ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant) {
 	siteIDs, err := cdbm.GetPrivilegedAccessSiteIDsForTenant(ctx, nil, r.dbSession, tenant)
 	if err != nil {
 		logger.Warn().Err(err).Msg("failed to retrieve privileged Sites for service account Tenant creation")
@@ -431,7 +431,7 @@ func (r *OrgEntityResolver) startServiceAccountTenantCreates(ctx context.Context
 
 // store merges state into the org's cache entry and returns the merged entry. Entities a request didn't need are
 // kept from the previous entry, and a missing entity is never cached.
-func (r *OrgEntityResolver) store(org string, state *orgEntityState, needs orgEntityNeeds) *orgEntityCacheEntry {
+func (r *OrgEntityResolver) store(org string, state *orgEntityState, needs orgEntityOptions) *orgEntityCacheEntry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -453,7 +453,7 @@ func (r *OrgEntityResolver) store(org string, state *orgEntityState, needs orgEn
 	return next
 }
 
-func (e *orgEntityCacheEntry) satisfies(needs orgEntityNeeds, displayName string) bool {
+func (e *orgEntityCacheEntry) satisfies(needs orgEntityOptions, displayName string) bool {
 	if e == nil {
 		return false
 	}
@@ -467,7 +467,7 @@ func (e *orgEntityCacheEntry) satisfies(needs orgEntityNeeds, displayName string
 }
 
 // orgEntity returns copies of the cached entities, so a handler that changes one can't change the cache.
-func (e *orgEntityCacheEntry) orgEntity(needs orgEntityNeeds) *OrgEntity {
+func (e *orgEntityCacheEntry) orgEntity(needs orgEntityOptions) *OrgEntity {
 	oe := &OrgEntity{IsServiceAccount: needs.serviceAccount}
 	if needs.provider && e.infrastructureProvider != nil {
 		ip := *e.infrastructureProvider
