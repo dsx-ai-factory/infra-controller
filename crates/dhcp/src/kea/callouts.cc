@@ -1626,25 +1626,19 @@ int lease6_select(CalloutHandle &handle) try {
     return 1;
   }
   Lease6Ptr previous = leases.getLease6(lease6->type_, lease6->addr_);
-  const std::string previous_mac = previous ? lease6_mac(previous) : "";
-  char *selected_mac = nullptr;
-  boost::shared_ptr<Machine> machine;
-  handle.getContext("machine", machine);
-  selected_mac = machine_get_discovery_mac(machine.get());
   const bool previous_assigned = previous && previous->state_ == Lease::STATE_DEFAULT;
-  const bool same_owner = !previous || (selected_mac && previous_mac == canonical_mac(selected_mac) &&
-                          previous->subnet_id_ == lease6->subnet_id_ &&
-                          (previous_assigned || previous->state_ == Lease::STATE_EXPIRED_RECLAIMED ||
-                           previous->state_ == Lease::STATE_RELEASED) &&
-                          lease6->type_ == Lease::TYPE_NA);
-  if (selected_mac) {
-    machine_free_discovery_mac(selected_mac);
-  }
-  if (!same_owner) {
-    LOG_WARN(logger, "LOG_CARBIDE_LEASE6_OVERRIDE: %1")
-        .arg("lease6_select: refusing allocation over another or unknown MAC's lease");
-    handle.setStatus(CalloutHandle::NEXT_STEP_SKIP);
-    return 1;
+  if (previous) {
+    const auto previous_mac = lease6_mac(previous);
+    const bool same_nic_handoff =
+        (previous_assigned || previous->state_ == Lease::STATE_RELEASED) &&
+        previous_mac == lease6_mac(lease6);
+    // A retained reclaimed row no longer owns the address Core selected.
+    if (previous->subnet_id_ != lease6->subnet_id_ || previous_mac.empty() ||
+        !(previous->stateExpiredReclaimed() || same_nic_handoff)) {
+      LOG_WARN(logger, "LOG_CARBIDE_LEASE6_OVERRIDE: %1")
+          .arg("lease6_select: refusing replacement of ineligible lease at " + previous->addr_.toText());
+      return 1;
+    }
   }
   if (proposed_address == lease6->addr_ && !previous) {
     handle.setStatus(CalloutHandle::NEXT_STEP_CONTINUE);
