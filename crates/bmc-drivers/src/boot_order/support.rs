@@ -385,10 +385,69 @@ async fn update_system_boot<B: Bmc>(
 
 #[cfg(test)]
 mod tests {
+    use bmc_mock::test_support::TestBmc;
+    use bmc_platform::BootOrder;
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::{Fixture, body, path};
+    use crate::boot_order::dell::idrac::IdracBootOrder;
+    use crate::boot_order::hpe::ilo::IloBootOrder;
+    use crate::boot_order::lenovo::xcc3::Xcc3BootOrder;
+    use crate::test_support::{Fixture, assert_bios_writes_covered, body, path};
+
+    #[tokio::test]
+    async fn boot_order_writes_only_its_bios_attributes() {
+        enum Operation {
+            Override(BootUpdate),
+            Configure(BootInterfaceSelector),
+        }
+        let http_boot = || {
+            Operation::Override(BootUpdate {
+                http_boot_uri: Some("http://boot.test/boot.efi".to_string()),
+                ..BootUpdate::default()
+            })
+        };
+        let cases: [(&str, &dyn BootOrder<TestBmc>, Value, Operation); 3] = [
+            (
+                "Dell iDRAC",
+                &IdracBootOrder,
+                json!({"Unrelated": "x"}),
+                http_boot(),
+            ),
+            (
+                "HPE iLO",
+                &IloBootOrder,
+                json!({"Unrelated": "x"}),
+                http_boot(),
+            ),
+            (
+                "Lenovo XCC 3",
+                &Xcc3BootOrder,
+                json!({
+                    "BootOrder_NetworkPriority_1": "Slot1Port1PXEv4IntelNetworkAdapter_00_00_00_00_00_01",
+                    "BootOrder_NetworkPriority_2": "Slot5Port1HTTPv4NvidiaNetworkAdapter_B8_E9_24_18_42_52",
+                    "Unrelated": "x",
+                }),
+                Operation::Configure(BootInterfaceSelector::Mac(
+                    "b8:e9:24:18:42:52".parse().expect("MAC"),
+                )),
+            ),
+        ];
+        for (scenario, driver, current, operation) in cases {
+            let bmc = Fixture::new("Vendor", "", "1", "1")
+                .bios("1", current, json!({}))
+                .build()
+                .await;
+            let cx = bmc.cx().await;
+
+            match operation {
+                Operation::Override(setting) => driver.set_override(&cx, &setting).await,
+                Operation::Configure(selector) => driver.configure(&cx, &selector).await,
+            }
+            .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            assert_bios_writes_covered(&bmc, &driver.bios_attributes(), scenario);
+        }
+    }
 
     /// A `BootOrder` entry whose boot option the BMC does not list yet, as
     /// after a restart, is not ready rather than an invalid response.
