@@ -1679,8 +1679,11 @@ impl PreingestionManagerStatic {
         previous_reset_time: &Option<i64>,
     ) -> PreingestionManagerResult<()> {
         if let Some(fw_info) = self.find_fw_info_for_host(endpoint).await? {
-            if let Some(current_version) = endpoint.find_version(&fw_info, *upgrade_type) {
-                if current_version != final_version {
+            if let Some(inventory) = endpoint.find_inventory(&fw_info, *upgrade_type) {
+                let current_version = inventory.reported_version();
+                // Some BMCs report a blank version for a while after an upgrade, so a
+                // blank keeps the endpoint waiting and resetting like an old version.
+                if current_version.is_none_or(|version| version != final_version) {
                     // Still not reporting the new version.
                     if !self.config.no_reset_retries
                         && let Some(previous_reset_time) = previous_reset_time
@@ -1711,7 +1714,7 @@ impl PreingestionManagerStatic {
                     tracing::info!(
                         bmc_ip_address = %endpoint.address,
                         %upgrade_type,
-                        current_version,
+                        current_version = ?inventory.version,
                         final_version,
                         "Firmware upgrade task complete but reported version has not updated"
                     );
