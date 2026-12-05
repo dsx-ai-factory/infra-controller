@@ -134,7 +134,7 @@ func (req APIMachineValidationTestCreateRequest) Validate() error {
 		validation.Field(&req.Name,
 			validation.Required.Error(validationErrorStringLength64),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 64).Error(validationErrorStringLength64)),
+			validation.RuneLength(2, 64).Error(validationErrorStringLength64)),
 		validation.Field(&req.Command,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
@@ -446,7 +446,7 @@ func (req APIMachineValidationExternalConfigCreateRequest) Validate() error {
 		validation.Field(&req.Name,
 			validation.Required.Error(validationErrorStringLength64),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 64).Error(validationErrorStringLength64)),
+			validation.RuneLength(2, 64).Error(validationErrorStringLength64)),
 		validation.Field(&req.Config,
 			validation.Required.Error(validationErrorValueRequired)),
 	)

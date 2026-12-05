@@ -419,7 +419,7 @@ func (mc *MachineCapability) Validate() error {
 			validation.In(mctypes...).Error(fmt.Sprintf("invalid MachineCapability Type: %q", mc.Type))),
 		validation.Field(&mc.Name,
 			validation.Required.Error("MachineCapability Name must be specified"),
-			validation.Length(2, 256).Error("MachineCapability Name must be at least 2 characters and maximum 256 characters"),
+			validation.RuneLength(2, 256).Error("MachineCapability Name must be at least 2 characters and maximum 256 characters"),
 			validation.By(mc.validateNameWhitespace)),
 		validation.Field(&mc.DeviceType, validation.By(mc.validateDeviceType)),
 		validation.Field(&mc.InactiveDevices, validation.By(mc.validateInactiveDevices)),

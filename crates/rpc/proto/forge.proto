@@ -12371,9 +12371,10 @@ message ListComponentFirmwareVersionsResponse {
 
 message SpxPartitionCreationRequest {
   // Required. Omitted or invalid metadata returns INVALID_ARGUMENT.
-  // Name: 2-256 ASCII characters. Description: at most 1024 UTF-8 bytes.
-  // Labels: at most 16, with unique ASCII keys of 1-255 characters and values
-  // of at most 255 UTF-8 bytes. Omitted descriptions and label values are empty
+  // Lengths count Unicode scalar values. NUL (U+0000) is invalid in all fields.
+  // Name: 2-256 characters. Description: at most 1024 characters.
+  // Labels: at most 16, with unique keys of 1-255 characters and values
+  // of at most 255 characters. Omitted descriptions and label values are empty
   // strings; omitted labels are an empty list.
   Metadata metadata = 1;
   optional common.SpxPartitionId id = 2;
@@ -13355,9 +13356,10 @@ message PatchExpectedMachineRequest {
   // Selected labels replace the collection; keys must be unique, and absent
   // label values become empty strings. Label order is not preserved.
   // Every nonempty patch validates the complete merged metadata. The name
-  // must contain 0-256 ASCII bytes; the description may contain up to 1024
-  // UTF-8 bytes. At most 16 labels are allowed. Label keys must contain
-  // 1-255 ASCII bytes, and label values may contain up to 255 UTF-8 bytes.
+  // may contain up to 256 characters and the description up to 1024.
+  // At most 16 labels are allowed, with keys of 1-255 characters and values
+  // of up to 255 characters. Lengths count Unicode scalar values.
+  // NUL (U+0000) is invalid in all metadata fields.
   //
   // BMC username and password can be selected independently; unselected values
   // stay unchanged. Selected credentials must be nonempty and cannot be cleared.

@@ -148,12 +148,12 @@ func (req *APINetworkSecurityGroupCreateRequest) Validate(siteConfig *cdbm.SiteC
 		validation.Field(&req.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&req.SiteID,
 			validation.Required.Error(validationErrorValueRequired),
 			validationis.UUID.Error(validationErrorInvalidUUID)),
 		validation.Field(&req.Description,
-			validation.When(req.Description != nil, validation.Length(0, 1024).Error(validationErrorDescriptionStringLength)),
+			validation.When(req.Description != nil, validation.RuneLength(0, 1024).Error(validationErrorDescriptionStringLength)),
 		),
 	)
 	if err != nil {
@@ -209,9 +209,9 @@ func (req *APINetworkSecurityGroupUpdateRequest) Validate(siteConfig *cdbm.SiteC
 		validation.Field(&req.Name,
 			validation.When(req.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(req.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(req.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(req.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 		validation.Field(&req.Description,
-			validation.When(req.Description != nil, validation.Length(0, 1024).Error(validationErrorDescriptionStringLength)),
+			validation.When(req.Description != nil, validation.RuneLength(0, 1024).Error(validationErrorDescriptionStringLength)),
 		),
 	)
 

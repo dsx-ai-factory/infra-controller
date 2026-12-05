@@ -73,7 +73,7 @@ func (ipbcr *APIIPBlockCreateRequest) Validate() error {
 		validation.Field(&ipbcr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&ipbcr.SiteID,
 			validation.Required.Error(validationErrorValueRequired),
 			validationis.UUID.Error(validationErrorInvalidUUID)),
@@ -168,7 +168,7 @@ func (ipbur APIIPBlockUpdateRequest) Validate() error {
 			// length validation rule accepts empty string as valid, hence, required is needed
 			validation.When(ipbur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(ipbur.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(ipbur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(ipbur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 	)
 }
 

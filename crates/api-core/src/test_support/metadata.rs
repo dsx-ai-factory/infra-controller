@@ -76,13 +76,13 @@ pub fn invalid_metadata_testcases(
             "invalid value: Description must be between 0 and 1024 characters long, got 1025 characters".to_string(),
         ),
         (
-            // Invalid Chars in Name
+            // NUL in name
             rpc::forge::Metadata {
-                name: "asdf😊".to_string(),
+                name: "as\0df".to_string(),
                 description: "a\u{211D}".to_string(),
                 labels: vec![],
             },
-            "invalid value: Name 'asdf😊' must contain ASCII characters only".to_string(),
+            "invalid value: Name must not contain NUL (U+0000)".to_string(),
         ),
         (
             // Overlong Key

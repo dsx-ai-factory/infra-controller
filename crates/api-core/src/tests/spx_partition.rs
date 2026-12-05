@@ -52,11 +52,11 @@ async fn create_partition(env: &TestEnv, name: &str) -> rpc::forge::SpxPartition
 async fn spx_partition_metadata_survives_creation_and_lookup(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let metadata = rpc::forge::Metadata {
-        name: "labeled partition".to_string(),
+        name: "qa7832-val-a-分区-691e".to_string(),
         description: "partition metadata round trip".to_string(),
         labels: vec![
             rpc::forge::Label {
-                key: "environment".to_string(),
+                key: "ключ".to_string(),
                 value: Some("test".to_string()),
             },
             rpc::forge::Label {
@@ -116,7 +116,7 @@ async fn spx_partition_validation_preserves_existing_partitions(pool: sqlx::PgPo
         .api
         .create_spx_partition(Request::new(SpxPartitionCreationRequest {
             metadata: Some(rpc::forge::Metadata {
-                name: legacy_name.to_string(),
+                name: "bad\0name".to_string(),
                 ..Default::default()
             }),
             tenant_organization_id: FIXTURE_TENANT_ORG_ID.to_string(),
@@ -125,7 +125,11 @@ async fn spx_partition_validation_preserves_existing_partitions(pool: sqlx::PgPo
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(error.message().contains("ASCII"));
+    assert!(
+        error
+            .message()
+            .contains("Name must not contain NUL (U+0000)")
+    );
     let partition_count: i64 = sqlx::query_scalar("SELECT count(*) FROM spx_partitions")
         .fetch_one(&env.pool)
         .await

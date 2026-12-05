@@ -101,7 +101,7 @@ func (mc APIMachineCapability) Validate() error {
 		validation.Field(&mc.Name,
 			validation.Required.Error("name must be specified for each Machine Capability"),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&mc.Count,
 			validation.Min(0).Error(fmt.Sprintf("Count for capability %q must be non-negative", mc.Name)),
 			validation.Max(math.MaxUint32).Error(fmt.Sprintf("Count for capability %q must fit in uint32 (0..%d)", mc.Name, uint32(math.MaxUint32)))),

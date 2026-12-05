@@ -49,10 +49,10 @@ func (scr *APISubnetCreateRequest) Validate() error {
 	err := validation.ValidateStruct(scr,
 		validation.Field(&scr.Name,
 			validation.Required.Error(validationErrorStringLength),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&scr.Description,
 			validation.When(scr.Description != nil,
-				validation.Length(0, 1024).Error(validationErrorDescriptionStringLength)),
+				validation.RuneLength(0, 1024).Error(validationErrorDescriptionStringLength)),
 		),
 		validation.Field(&scr.VpcID,
 			validation.Required.Error(validationErrorValueRequired),
@@ -125,10 +125,10 @@ func (sur *APISubnetUpdateRequest) Validate() error {
 		validation.Field(&sur.Name,
 			// length validation rule accepts empty string as valid, hence, required is needed
 			validation.When(sur.Name != nil, validation.Required.Error(validationErrorStringLength)),
-			validation.When(sur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(sur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 		validation.Field(&sur.Description,
 			validation.When(sur.Description != nil,
-				validation.Length(0, 1024).Error(validationErrorDescriptionStringLength)),
+				validation.RuneLength(0, 1024).Error(validationErrorDescriptionStringLength)),
 		),
 	)
 }

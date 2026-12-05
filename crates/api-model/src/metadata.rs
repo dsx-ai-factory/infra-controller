@@ -53,36 +53,41 @@ impl Metadata {
     pub fn validate(&self, require_min_length: bool) -> Result<(), ConfigValidationError> {
         let min_len = if require_min_length { 2 } else { 0 };
 
-        if self.name.len() < min_len || self.name.len() > 256 {
+        let name_len = self.name.chars().count();
+        if name_len < min_len || name_len > 256 {
             return Err(ConfigValidationError::InvalidValue(format!(
                 "Name must be between {} and 256 characters long, got {} characters",
-                min_len,
-                self.name.len()
+                min_len, name_len
             )));
         }
 
-        if !self.name.is_ascii() {
-            return Err(ConfigValidationError::InvalidValue(format!(
-                "Name '{}' must contain ASCII characters only",
-                self.name
-            )));
+        if self.name.contains('\0') {
+            return Err(ConfigValidationError::InvalidValue(
+                "Name must not contain NUL (U+0000)".to_string(),
+            ));
         }
 
-        if self.description.len() > 1024 {
+        if self.description.contains('\0') {
+            return Err(ConfigValidationError::InvalidValue(
+                "Description must not contain NUL (U+0000)".to_string(),
+            ));
+        }
+        let description_len = self.description.chars().count();
+        if description_len > 1024 {
             return Err(ConfigValidationError::InvalidValue(format!(
                 "Description must be between 0 and 1024 characters long, got {} characters",
-                self.description.len()
+                description_len
             )));
         }
 
         for (key, value) in &self.labels {
-            if !key.is_ascii() {
-                return Err(ConfigValidationError::InvalidValue(format!(
-                    "Label key '{key}' must contain ASCII characters only"
-                )));
+            if key.contains('\0') {
+                return Err(ConfigValidationError::InvalidValue(
+                    "Label key must not contain NUL (U+0000)".to_string(),
+                ));
             }
 
-            if key.len() > 255 {
+            if key.chars().count() > 255 {
                 return Err(ConfigValidationError::InvalidValue(format!(
                     "Label key '{key}' is too long (max 255 characters)"
                 )));
@@ -92,7 +97,12 @@ impl Metadata {
                     "Label key cannot be empty.".to_string(),
                 ));
             }
-            if value.len() > 255 {
+            if value.contains('\0') {
+                return Err(ConfigValidationError::InvalidValue(
+                    "Label value must not contain NUL (U+0000)".to_string(),
+                ));
+            }
+            if value.chars().count() > 255 {
                 return Err(ConfigValidationError::InvalidValue(format!(
                     "Label value '{value}' for key '{key}' is too long (max 255 characters)"
                 )));
@@ -138,9 +148,9 @@ mod tests {
         }
     }
 
-    /// A string of `n` repeated `'a'` characters.
+    /// Use multibyte characters to distinguish character limits from byte limits.
     fn long(n: usize) -> String {
-        "a".repeat(n)
+        "界".repeat(n)
     }
 
     #[test]
@@ -181,8 +191,8 @@ mod tests {
                 } => Fails,
             }
 
-            "non-ascii name rejected" {
-                meta("것봐", "", &[]) => Fails,
+            "non-ascii name accepted" {
+                meta("것봐", "", &[]) => Yields(()),
             }
 
             "description at max length (1024)" {
@@ -205,8 +215,8 @@ mod tests {
                 meta("nice name", "", &[("", "val1")]) => Fails,
             }
 
-            "non-ascii label key rejected" {
-                meta("nice name", "", &[("것봐", "val1")]) => Fails,
+            "non-ascii label key accepted" {
+                meta("nice name", "", &[("것봐", "val1")]) => Yields(()),
             }
 
             "label key at max length (255)" {
@@ -288,8 +298,8 @@ mod tests {
                 } => Fails,
             }
 
-            "non-ascii name still rejected" {
-                meta("것봐", "", &[]) => Fails,
+            "non-ascii name accepted without minimum length" {
+                meta("것봐", "", &[]) => Yields(()),
             }
 
             "label checks still apply (empty key rejected)" {
@@ -306,11 +316,23 @@ mod tests {
                 Ok::<_, ()>(tokens.iter().all(|t| message.contains(t)))
             };
             "short-name error mentions length bounds" {
-                (meta("x", "", &[]), &["between", "256"][..]) => Yields(true),
+                (meta("界", "", &[]), &["between", "256", "got 1 character"][..]) => Yields(true),
             }
 
-            "non-ascii name error mentions ASCII" {
-                (meta("것봐", "", &[]), &["ASCII"][..]) => Yields(true),
+            "NUL in name" {
+                (meta("a\0b", "", &[]), &["Name", "U+0000"][..]) => Yields(true),
+            }
+
+            "NUL in description" {
+                (meta("ab", "a\0b", &[]), &["Description", "U+0000"][..]) => Yields(true),
+            }
+
+            "NUL in label key" {
+                (meta("ab", "", &[("a\0b", "v")]), &["Label key", "U+0000"][..]) => Yields(true),
+            }
+
+            "NUL in label value" {
+                (meta("ab", "", &[("k", "a\0b")]), &["Label value", "U+0000"][..]) => Yields(true),
             }
 
             "long-description error mentions Description" {
@@ -320,7 +342,7 @@ mod tests {
                         description: long(1025),
                         ..Metadata::default()
                     },
-                    &["Description", "1024"][..],
+                    &["Description", "1024", "got 1025 characters"][..],
                 ) => Yields(true),
             }
 

@@ -715,9 +715,9 @@ mod tests {
                     ..Default::default()
                 }) => Err(Code::InvalidArgument),
             }
-            "non-ASCII names are rejected" {
+            "names containing NUL are rejected" {
                 Some(rpc::Metadata {
-                    name: "分区".to_string(),
+                    name: "bad\0name".to_string(),
                     ..Default::default()
                 }) => Err(Code::InvalidArgument),
             }

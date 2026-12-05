@@ -36,7 +36,7 @@ func (anlpcr *APINVLinkLogicalPartitionCreateRequest) Validate() error {
 		validation.Field(&anlpcr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&anlpcr.SiteID,
 			validation.Required.Error(validationErrorValueRequired),
 			validationis.UUID.Error(validationErrorInvalidUUID)),
@@ -77,7 +77,7 @@ func (anlpur *APINVLinkLogicalPartitionUpdateRequest) Validate() error {
 		validation.Field(&anlpur.Name,
 			validation.When(anlpur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(anlpur.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(anlpur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(anlpur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 	)
 }
 

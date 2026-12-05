@@ -4,6 +4,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -123,8 +124,8 @@ func TestSpectrumXPartition_Validate(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "valid",
-			sxp:  SpectrumXPartition{Name: "sxp-a", Status: SpectrumXPartitionStatusPending},
+			name: "valid name at character limit",
+			sxp:  SpectrumXPartition{Name: strings.Repeat("界", 256), Status: SpectrumXPartitionStatusPending},
 		},
 		{
 			name:    "missing name",

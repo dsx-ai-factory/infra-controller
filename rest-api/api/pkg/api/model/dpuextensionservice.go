@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
@@ -187,7 +188,7 @@ func (descr *APIDpuExtensionServiceCreateRequest) Validate() error {
 		validation.Field(&descr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&descr.ServiceType,
 			validation.Required.Error(validationErrorValueRequired),
 			validation.In(
@@ -294,7 +295,7 @@ func (desur *APIDpuExtensionServiceUpdateRequest) Validate() error {
 		validation.Field(&desur.Name,
 			validation.When(desur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(desur.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(desur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(desur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 		validation.Field(&desur.Data,
 			validation.When(desur.Data != nil, validation.Length(0, DpuExtensionServiceMaxDataBytes).Error(fmt.Sprintf("must not exceed %d bytes", DpuExtensionServiceMaxDataBytes)))),
 	)
@@ -608,7 +609,7 @@ func (desoc APIDpuExtensionServiceObservabilityConfig) Validate() error {
 		if strings.TrimSpace(*desoc.Name) == "" {
 			return fmt.Errorf("name must be non-empty")
 		}
-		if len(*desoc.Name) > DpuExtensionServiceMaxObservabilityConfigNameLength {
+		if utf8.RuneCountInString(*desoc.Name) > DpuExtensionServiceMaxObservabilityConfigNameLength {
 			return fmt.Errorf("name length must not exceed %d", DpuExtensionServiceMaxObservabilityConfigNameLength)
 		}
 	}
