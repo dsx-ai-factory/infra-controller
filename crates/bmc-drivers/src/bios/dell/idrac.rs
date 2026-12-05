@@ -5,15 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
-    Quirk,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError, Quirk,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::{Value, json};
 
 use crate::bios::attributes::{BiosAttribute, desired_settings};
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, settings, with_profile};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, settings, with_profile};
 use crate::dell;
 use crate::resources::RedfishResourcesExt as _;
 
@@ -72,6 +72,9 @@ pub(crate) const EXT_SERIAL_CONNECTOR: BiosAttribute =
     BiosAttribute::string("ExtSerialConnector", "Serial1");
 
 const BOOT_MODE: &str = "BootMode";
+const HTTP_DEVICE_INTERFACE: &str = "HttpDev1Interface";
+const SET_BOOT_ORDER_ENABLED: &str = "SetBootOrderEn";
+const SET_BOOT_ORDER_DISABLED: &str = "SetBootOrderDis";
 
 /// The hierarchy reads back `Enabled` once the clear has run.
 fn tpm_clear() -> BiosSettings {
@@ -110,13 +113,22 @@ fn expected_settings(
     let mut expected = desired_settings(&attributes, current);
     expected
         .attributes
-        .insert("HttpDev1Interface".to_string(), json!(nic_slot));
-    with_profile(expected, profile)
+        .insert(HTTP_DEVICE_INTERFACE.to_string(), json!(nic_slot));
+    if needs_uefi_boot_mode(current) {
+        expected
+            .attributes
+            .insert(BOOT_MODE.to_string(), json!("Uefi"));
+    }
+    let mut profile = profile.clone();
+    for key in [BOOT_MODE, SET_BOOT_ORDER_ENABLED, SET_BOOT_ORDER_DISABLED] {
+        profile.attributes.remove(key);
+    }
+    with_profile(expected, &profile)
 }
 
 /// Whether `BootMode` must be written: only when reported as something other
-/// than `Uefi`, since iDRAC 10 reports it read-only as `Uefi`. Status does not
-/// check it.
+/// than `Uefi`, since iDRAC 10 reports it read-only as `Uefi`. Status expects
+/// `Uefi` exactly then.
 fn needs_uefi_boot_mode(current: &BiosSettings) -> bool {
     current
         .attributes
@@ -140,8 +152,8 @@ fn staged_settings(
     nic_slot: &str,
 ) -> BiosSettings {
     let mut writes = settings([
-        ("SetBootOrderEn", json!(nic_slot)),
-        ("SetBootOrderDis", json!("")),
+        (SET_BOOT_ORDER_ENABLED, json!(nic_slot)),
+        (SET_BOOT_ORDER_DISABLED, json!("")),
     ]);
     if needs_uefi_boot_mode(current) {
         writes
@@ -174,6 +186,22 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
+    }
+
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            exact(ATTRIBUTES).chain(
+                [
+                    OLDER_SERIAL_COMM.name,
+                    OLDER_SERIAL_PORT_ADDRESS.name,
+                    HTTP_DEVICE_INTERFACE,
+                    SET_BOOT_ORDER_ENABLED,
+                    SET_BOOT_ORDER_DISABLED,
+                    BOOT_MODE,
+                ]
+                .map(BiosAttributePattern::Exact),
+            ),
+        )
     }
 
     /// Stages every setting as one configuration job, unless all are
@@ -371,6 +399,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn status_expects_uefi_whenever_apply_stages_it() {
+        let nic_slot = "NIC.Slot.7-1-1";
+        let legacy_profile: BiosSettings =
+            serde_json::from_value(json!({"attributes": {"BootMode": "Bios"}})).expect("profile");
+        let in_boot_mode = |mode: &str| {
+            let mut current =
+                expected_settings(&BiosSettings::default(), &BiosSettings::default(), nic_slot);
+            current
+                .attributes
+                .insert(BOOT_MODE.to_string(), json!(mode));
+            current
+        };
+
+        for profile in [BiosSettings::default(), legacy_profile.clone()] {
+            let legacy = in_boot_mode("Bios");
+            let expected = expected_settings(&legacy, &profile, nic_slot);
+            assert!(!compare(&legacy, &expected).is_applied, "{profile:?}");
+            assert!(!nothing_to_stage(&legacy, &expected), "{profile:?}");
+            assert_eq!(
+                staged_settings(&legacy, &expected, nic_slot).attributes[BOOT_MODE],
+                json!("Uefi"),
+                "{profile:?}"
+            );
+
+            let uefi = in_boot_mode("Uefi");
+            let expected = expected_settings(&uefi, &profile, nic_slot);
+            assert!(compare(&uefi, &expected).is_applied, "{profile:?}");
+            assert!(nothing_to_stage(&uefi, &expected), "{profile:?}");
+        }
+        assert!(
+            !expected_settings(&BiosSettings::default(), &legacy_profile, nic_slot)
+                .attributes
+                .contains_key(BOOT_MODE)
+        );
+    }
+
+    #[test]
+    fn a_profile_boot_order_cannot_override_the_boot_interface() {
+        let nic_slot = "NIC.Slot.7-1-1";
+        let profile: BiosSettings = serde_json::from_value(json!({"attributes": {
+            "SetBootOrderEn": "NIC.Slot.9-1-1",
+            "SetBootOrderDis": nic_slot,
+        }}))
+        .expect("profile");
+        let mut current =
+            expected_settings(&BiosSettings::default(), &BiosSettings::default(), nic_slot);
+        current.attributes.extend([
+            (SET_BOOT_ORDER_ENABLED.to_string(), json!(nic_slot)),
+            (SET_BOOT_ORDER_DISABLED.to_string(), json!("")),
+        ]);
+
+        let expected = expected_settings(&current, &profile, nic_slot);
+        assert!(compare(&current, &expected).is_applied);
+        assert!(nothing_to_stage(&current, &expected));
+        let staged = staged_settings(&current, &expected, nic_slot);
+        assert_eq!(staged.attributes[SET_BOOT_ORDER_ENABLED], json!(nic_slot));
+        assert_eq!(staged.attributes[SET_BOOT_ORDER_DISABLED], json!(""));
+    }
+
     /// Every write queues a job, so a BIOS already set up must not be written.
     #[test]
     fn only_a_bios_needing_changes_is_staged() {
@@ -426,5 +514,28 @@ mod tests {
                 "Com2" => [AttributeValue::String("OnConRedir"), AttributeValue::String("Com1")],
             }
         );
+    }
+
+    #[test]
+    fn fixed_settings_win_over_the_profile() {
+        let current = BiosSettings::default();
+        let profile: BiosSettings = serde_json::from_value(json!({"attributes": {
+            "SriovGlobalEnable": "Disabled",
+            "HttpDev1Interface": "NIC.Slot.9-1-1",
+            "SetBootOrderEn": "NIC.Slot.9-1-1",
+            "LogicalProc": "Disabled",
+        }}))
+        .expect("profile");
+        let expected = expected_settings(&current, &profile, "NIC.Slot.7-1-1");
+        let staged = staged_settings(&current, &expected, "NIC.Slot.7-1-1");
+
+        assert_eq!(expected.attributes["SriovGlobalEnable"], json!("Enabled"));
+        assert_eq!(
+            expected.attributes["HttpDev1Interface"],
+            json!("NIC.Slot.7-1-1")
+        );
+        assert_eq!(expected.attributes["LogicalProc"], json!("Disabled"));
+        assert_eq!(staged.attributes["SetBootOrderEn"], json!("NIC.Slot.7-1-1"));
+        assert_eq!(staged.attributes["LogicalProc"], json!("Disabled"));
     }
 }

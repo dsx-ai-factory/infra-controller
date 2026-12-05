@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc, EntityTypeRef};
 use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected, settings};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings, without_keys};
 use crate::resources::RedfishResourcesExt as _;
 
 /// NVIDIA DGX Viking: AMI firmware naming the password `AdminPassword`; BIOS
@@ -36,10 +37,13 @@ const ATTRIBUTES: &[BiosAttribute] = &[
 
 const INFINITE_BOOT: BiosAttribute = BiosAttribute::string("NvidiaInfiniteboot", "Enable");
 
+const TPM_OPERATION: &str = "TpmOperation";
+const TPM_SUPPORT: &str = "TpmSupport";
+
 fn tpm_clear() -> BiosSettings {
     settings([
-        ("TpmOperation", json!("TPM Clear")),
-        ("TpmSupport", json!("Enable")),
+        (TPM_OPERATION, json!("TPM Clear")),
+        (TPM_SUPPORT, json!("Enable")),
     ])
 }
 
@@ -87,6 +91,12 @@ where
         &StandardBios
     }
 
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            exact(ATTRIBUTES).chain([TPM_OPERATION, TPM_SUPPORT].map(BiosAttributePattern::Exact)),
+        )
+    }
+
     async fn apply(
         &self,
         cx: &OpCx<'_, B>,
@@ -94,8 +104,8 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        cx.stage_bios_attributes(&expected(ATTRIBUTES, &current, profile).attributes)
-            .await
+        let settings = without_keys(expected(ATTRIBUTES, &current, profile), &tpm_clear());
+        cx.stage_bios_attributes(&settings.attributes).await
     }
 
     async fn status(
@@ -105,7 +115,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        Ok(compare(&current, &expected(ATTRIBUTES, &current, profile)))
+        Ok(compare(
+            &current,
+            &without_keys(expected(ATTRIBUTES, &current, profile), &tpm_clear()),
+        ))
     }
 
     async fn reset(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
@@ -176,6 +189,59 @@ mod tests {
         assert_eq!(
             body(&writes[0]),
             json!({"Targets": ["/redfish/v1/UpdateService/FirmwareInventory/HostBIOS_0"]})
+        );
+    }
+
+    const BIOS_SETTINGS: &str = "/redfish/v1/Systems/1/Bios/Settings";
+
+    fn profile_with_tpm_values() -> BiosSettings {
+        settings([
+            (TPM_OPERATION, json!("TPM Clear")),
+            (TPM_SUPPORT, json!("Disable")),
+            ("PowerProfile", json!("Performance")),
+        ])
+    }
+
+    fn host(power_profile: &str) -> Fixture {
+        Fixture::new("Vendor", "", "1", "1").bios(
+            "1",
+            json!({TPM_OPERATION: "None", TPM_SUPPORT: "Enable", "PowerProfile": power_profile}),
+            json!({}),
+        )
+    }
+
+    #[tokio::test]
+    async fn apply_stages_no_profile_tpm_values() {
+        let bmc = host("Balanced").build().await;
+        let cx = bmc.cx().await;
+
+        VikingBios
+            .apply(&cx, &profile_with_tpm_values(), None)
+            .await
+            .expect("apply stages the settings");
+        let writes = bmc.writes();
+        assert_eq!(writes.iter().map(path).collect::<Vec<_>>(), [BIOS_SETTINGS]);
+        assert_eq!(
+            body(&writes[0]),
+            json!({"Attributes": {"PowerProfile": "Performance"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn status_compares_no_profile_tpm_values() {
+        let bmc = host("Performance").build().await;
+        let cx = bmc.cx().await;
+
+        let status = VikingBios
+            .status(&cx, &profile_with_tpm_values(), None)
+            .await
+            .expect("status reads");
+        assert_eq!(
+            status,
+            BiosStatus {
+                is_applied: true,
+                differences: vec![],
+            }
         );
     }
 }

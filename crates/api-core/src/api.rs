@@ -3972,6 +3972,48 @@ impl Forge for Api {
         crate::handlers::attestation_profile::coverage(self).await
     }
 
+    async fn create_uefi_settings_baseline(
+        &self,
+        request: tonic::Request<rpc::CreateUefiSettingsBaselineRequest>,
+    ) -> Result<Response<rpc::UefiSettingsBaseline>, Status> {
+        crate::handlers::uefi_settings_baseline::create(self, request).await
+    }
+
+    async fn update_uefi_settings_baseline(
+        &self,
+        request: tonic::Request<rpc::UpdateUefiSettingsBaselineRequest>,
+    ) -> Result<Response<rpc::UefiSettingsBaseline>, Status> {
+        crate::handlers::uefi_settings_baseline::update(self, request).await
+    }
+
+    async fn delete_uefi_settings_baseline(
+        &self,
+        request: tonic::Request<rpc::DeleteUefiSettingsBaselineRequest>,
+    ) -> Result<Response<rpc::DeleteUefiSettingsBaselineResponse>, Status> {
+        crate::handlers::uefi_settings_baseline::delete(self, request).await
+    }
+
+    async fn get_uefi_settings_baseline(
+        &self,
+        request: tonic::Request<rpc::GetUefiSettingsBaselineRequest>,
+    ) -> Result<Response<rpc::UefiSettingsBaseline>, Status> {
+        crate::handlers::uefi_settings_baseline::get(self, request).await
+    }
+
+    async fn list_uefi_settings_baselines(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<Response<rpc::ListUefiSettingsBaselinesResponse>, Status> {
+        crate::handlers::uefi_settings_baseline::list(self).await
+    }
+
+    async fn get_uefi_settings_fixed_settings(
+        &self,
+        request: tonic::Request<rpc::GetUefiSettingsFixedSettingsRequest>,
+    ) -> Result<Response<rpc::UefiSettingsFixedSettings>, Status> {
+        crate::handlers::uefi_settings_baseline::fixed_settings(self, request).await
+    }
+
     async fn sign_machine_identity(
         &self,
         request: tonic::Request<rpc::MachineIdentityRequest>,

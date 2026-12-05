@@ -5,15 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
-    Quirk,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError, Quirk,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
 
 use crate::bios::attributes::{BiosAttribute, desired_settings};
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{compare, with_profile};
+use crate::bios::support::{compare, exact, with_profile};
 use crate::resources::{RedfishResourcesExt as _, attribute_map};
 
 /// NVIDIA BlueField-3: the DPU BIOS exposes no `ResetBios` or `ChangePassword`
@@ -110,6 +110,12 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
+    }
+
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            exact(ATTRIBUTES).chain(RENAMED.map(|(_, spaced)| BiosAttributePattern::Exact(spaced))),
+        )
     }
 
     async fn apply(

@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected, settings};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings, without_keys};
 use crate::resources::RedfishResourcesExt as _;
 
 /// Lenovo GB300: AMI firmware whose Grace BIOS registry prefixes enum values
@@ -52,6 +53,12 @@ where
         &StandardBios
     }
 
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]),
+        )
+    }
+
     async fn apply(
         &self,
         cx: &OpCx<'_, B>,
@@ -59,10 +66,8 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        let mut settings = tpm_clear();
-        settings
-            .attributes
-            .extend(expected(ATTRIBUTES, &current, profile).attributes);
+        let mut settings = expected(ATTRIBUTES, &current, profile);
+        settings.attributes.extend(tpm_clear().attributes);
         cx.stage_bios_attributes(&settings.attributes).await
     }
 
@@ -73,7 +78,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        Ok(compare(&current, &expected(ATTRIBUTES, &current, profile)))
+        Ok(compare(
+            &current,
+            &without_keys(expected(ATTRIBUTES, &current, profile), &tpm_clear()),
+        ))
     }
 
     async fn change_uefi_password(

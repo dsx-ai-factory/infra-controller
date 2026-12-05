@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::Value;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected};
 use crate::resources::RedfishResourcesExt as _;
 
 /// NVIDIA Vera Rubin NVL compute trays: OpenBMC naming the UEFI administrator
@@ -40,14 +41,14 @@ const MELLANOX_VENDOR_ID: &str = "15B3";
 const BLUEFIELD_DEVICE_IDS: &[&str] = &["A2DF", "A2D9", "A2DC", "A2D2", "A2D6"];
 
 /// The expected settings, with BlueField DPUs dropped from the reported
-/// `OpRomDisabledDevices` unless the caller's profile sets that list.
+/// `OpRomDisabledDevices`.
 fn expected_settings(current: &BiosSettings, profile: &BiosSettings) -> BiosSettings {
     let mut settings = expected(ATTRIBUTES, current, profile);
     if let Some(Value::String(disabled)) = current.attributes.get(OP_ROM_DISABLED_DEVICES) {
-        settings
-            .attributes
-            .entry(OP_ROM_DISABLED_DEVICES.to_string())
-            .or_insert_with(|| Value::from(without_bluefield(disabled)));
+        settings.attributes.insert(
+            OP_ROM_DISABLED_DEVICES.to_string(),
+            Value::from(without_bluefield(disabled)),
+        );
     }
     settings
 }
@@ -76,6 +77,12 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
+    }
+
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(OP_ROM_DISABLED_DEVICES)]),
+        )
     }
 
     async fn apply(

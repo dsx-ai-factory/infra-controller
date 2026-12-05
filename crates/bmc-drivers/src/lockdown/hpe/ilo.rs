@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    DriverOutcome, Lockdown, LockdownDesiredState, LockdownScope, LockdownStatus, OpCx,
-    PlatformError,
+    BiosAttributePattern, DriverOutcome, FixedBiosSettings, Lockdown, LockdownDesiredState,
+    LockdownScope, LockdownStatus, OpCx, PlatformError,
 };
 use nv_redfish::core::Bmc;
 use nv_redfish::oem::hpe::manager::HpeManager;
@@ -22,6 +22,8 @@ use crate::resources::{RedfishResourcesExt as _, attribute_map};
 /// finds the virtual NIC control before writing the host controls, so an iLO
 /// without it is left as it was rather than half locked.
 pub(crate) struct IloLockdown;
+
+const USB_BOOT: &str = "UsbBoot";
 
 /// Whether the manager firmware, reported as `iLO <major> v<minor>`, accepts
 /// the KCS setting. The minor version is compared as a decimal number.
@@ -63,7 +65,7 @@ async fn set_host<B: Bmc>(cx: &OpCx<'_, B>, enabled: bool) -> Result<DriverOutco
     let kcs = set_kcs(cx, !enabled).await?;
     let usb_boot_value = if enabled { "Disabled" } else { "Enabled" };
     let usb_boot = cx
-        .stage_bios_attributes(&attribute_map([("UsbBoot", json!(usb_boot_value))]))
+        .stage_bios_attributes(&attribute_map([(USB_BOOT, json!(usb_boot_value))]))
         .await?;
     Ok(kcs.merge(usb_boot))
 }
@@ -91,11 +93,15 @@ async fn set_bmc<B: Bmc>(cx: &OpCx<'_, B>, enabled: bool) -> Result<DriverOutcom
 
 #[async_trait]
 impl<B: Bmc> Lockdown<B> for IloLockdown {
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new([BiosAttributePattern::Exact(USB_BOOT)])
+    }
+
     async fn status(&self, cx: &OpCx<'_, B>) -> Result<LockdownStatus, PlatformError> {
         let usb_boot = cx
             .bios()
             .await?
-            .attribute("UsbBoot")
+            .attribute(USB_BOOT)
             .and_then(|value| value.str_value().map(str::to_owned));
         let host = state_from_signals(&[signal(usb_boot.as_deref(), "Disabled", "Enabled")]);
 
