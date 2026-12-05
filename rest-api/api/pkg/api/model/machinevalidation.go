@@ -11,6 +11,11 @@ import (
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 )
 
+const (
+	validationErrorMachineValidationPluginLegacyField = "must not be set when plugin is specified"
+	validationErrorMachineValidationPluginEnablement  = "must not be set when plugin is specified; enable the test revision after it is verified"
+)
+
 // APIMachineValidationTest data structure to capture MachineValidation test
 type APIMachineValidationTest struct {
 	// TestID id of the test
@@ -59,6 +64,9 @@ type APIMachineValidationTest struct {
 	LastModifiedAt string `json:"lastModifiedAt"`
 	// IsEnabled indicates if test is enabled or not
 	IsEnabled bool `json:"isEnabled"`
+
+	Plugin           *APIMachineValidationPlugin `json:"plugin"`
+	FullHostApproved bool                        `json:"fullHostApproved"`
 }
 
 func NewAPIMachineValidationTest(proto *corev1.MachineValidationTest) *APIMachineValidationTest {
@@ -86,6 +94,8 @@ func NewAPIMachineValidationTest(proto *corev1.MachineValidationTest) *APIMachin
 		Components:         proto.GetComponents(),
 		LastModifiedAt:     proto.GetLastModifiedAt(),
 		IsEnabled:          proto.GetIsEnabled(),
+		Plugin:             NewAPIMachineValidationPlugin(proto.GetPlugin()),
+		FullHostApproved:   proto.GetFullHostApproved(),
 	}
 }
 
@@ -126,22 +136,38 @@ type APIMachineValidationTestCreateRequest struct {
 	Components []string `json:"components"`
 	// IsEnabled indicates if test is enabled or not
 	IsEnabled *bool `json:"isEnabled"`
+
+	Plugin *APIMachineValidationPlugin `json:"plugin"`
 }
 
 // Validate ensures that the values passed in request are acceptable
 func (req APIMachineValidationTestCreateRequest) Validate() error {
+	isPlugin := req.Plugin != nil
 	err := validation.ValidateStruct(&req,
 		validation.Field(&req.Name,
 			validation.Required.Error(validationErrorStringLength64),
 			validation.By(util.ValidateNameCharacters),
 			validation.Length(2, 64).Error(validationErrorStringLength64)),
 		validation.Field(&req.Command,
-			validation.Required.Error(validationErrorStringLength),
-			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.When(!isPlugin,
+				validation.Required.Error(validationErrorStringLength),
+				validation.By(util.ValidateNameCharacters),
+				validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.When(isPlugin, validation.Empty.Error(validationErrorMachineValidationPluginLegacyField))),
 		validation.Field(&req.Args,
-			validation.Required.Error(validationErrorValueRequired),
-			validation.By(util.ValidateNameCharacters)),
+			validation.When(!isPlugin,
+				validation.Required.Error(validationErrorValueRequired),
+				validation.By(util.ValidateNameCharacters)),
+			validation.When(isPlugin, validation.Empty.Error(validationErrorMachineValidationPluginLegacyField))),
+		validation.Field(&req.ContainerImgName,
+			validation.When(isPlugin, validation.Nil.Error(validationErrorMachineValidationPluginLegacyField))),
+		validation.Field(&req.IsExecuteInHost,
+			validation.When(isPlugin, validation.Nil.Error(validationErrorMachineValidationPluginLegacyField))),
+		validation.Field(&req.ContainerArgs,
+			validation.When(isPlugin, validation.Nil.Error(validationErrorMachineValidationPluginLegacyField))),
+		validation.Field(&req.IsEnabled,
+			validation.When(isPlugin, validation.Nil.Error(validationErrorMachineValidationPluginEnablement))),
+		validation.Field(&req.Plugin),
 	)
 	if err != nil {
 		return err
@@ -169,6 +195,7 @@ func (req APIMachineValidationTestCreateRequest) ToProto() *corev1.MachineValida
 		CustomTags:         req.CustomTags,
 		Components:         req.Components,
 		IsEnabled:          req.IsEnabled,
+		Plugin:             req.Plugin.ToProto(),
 	}
 }
 
