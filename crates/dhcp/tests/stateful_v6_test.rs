@@ -1051,50 +1051,73 @@ fn handoff_with_chart_allocation_settings_survives_restart_and_expires() -> Resu
 }
 
 #[test]
-fn boot_stage_handoff_reuses_a_retained_reclaimed_lease() -> Result<(), eyre::Report> {
-    let idx = 0xac;
-    let mut config = short_expiry_config();
-    config
-        .expired_leases_processing
-        .as_mut()
-        .unwrap()
-        .hold_reclaimed_time = 3600;
-    let h = Harness::new_with_config(config);
-    let (server_id, address) = h.establish_lease(idx)?;
-    let old_duid = DHCPv6Factory::duid_ll_hex(idx);
-    h.wait_for_scoped_expiry(address, &DHCPv6Factory::mac_string(idx));
-    h.wait_for_no_active_lease(address, &old_duid)?;
-    let leases = h.read_leases()?;
-    assert_eq!(leases.len(), 1);
-    assert_eq!(leases[0].state, KEA_LEASE_STATE_EXPIRED_RECLAIMED);
-    assert_eq!(normalize_hex(&leases[0].duid), normalize_hex(&old_duid));
-    assert_assigned_leases(&h.kea.statistics()?, 0, 0);
+fn retained_reclaimed_lease_can_be_assigned_before_flush() -> Result<(), eyre::Report> {
+    let original = 0xac;
+    let other = 0xad;
+    for (client, rapid_commit) in [(original, false), (other, false), (other, true)] {
+        let mut config = short_expiry_config();
+        config.rapid_commit_v6 = rapid_commit;
+        config
+            .expired_leases_processing
+            .as_mut()
+            .unwrap()
+            .hold_reclaimed_time = 3600;
+        let h = Harness::new_with_config(config);
+        let (server_id, address) = h.establish_lease(original)?;
+        let old_duid = DHCPv6Factory::duid_ll_hex(original);
+        h.wait_for_scoped_expiry(address, &DHCPv6Factory::mac_string(original));
+        h.wait_for_no_active_lease(address, &old_duid)?;
+        let reclaimed = h.read_leases()?;
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].state, KEA_LEASE_STATE_EXPIRED_RECLAIMED);
+        assert_eq!(normalize_hex(&reclaimed[0].duid), normalize_hex(&old_duid));
+        assert_assigned_leases(&h.kea.statistics()?, 0, 0);
 
-    let new_duid = DHCPv6Factory::duid_en(23);
-    let advertise = send_and_recv_v6(
-        &h.socket,
-        DHCPv6Factory::solicit_with_duid(idx, new_duid.clone(), true),
-    )?
-    .expect("boot-stage SOLICIT should receive an ADVERTISE after reclamation");
-    assert_eq!(DHCPv6Factory::ia_addr(&advertise), Some(address));
-    let leases = h.read_leases()?;
-    assert_eq!(leases.len(), 1);
-    assert_eq!(leases[0].state, KEA_LEASE_STATE_EXPIRED_RECLAIMED);
-    assert_eq!(normalize_hex(&leases[0].duid), normalize_hex(&old_duid));
-    assert_assigned_leases(&h.kea.statistics()?, 0, 0);
-
-    // Omit the hint so SELECT must redirect a fresh pool candidate onto the
-    // reclaimed row, exercising both replacement and assigned-lease counters.
-    let reply = send_and_recv_v6(
-        &h.socket,
-        DHCPv6Factory::request_without_address_hint(idx, server_id, new_duid.clone()),
-    )?
-    .expect("boot-stage REQUEST should replace the reclaimed lease");
-    assert_eq!(DHCPv6Factory::ia_addr(&reply), Some(address));
-    h.wait_for_active_lease(address, &DHCPv6Factory::duid_hex(&new_duid))?;
-    assert_eq!(h.read_leases()?.len(), 1);
-    assert_assigned_leases(&h.kea.statistics()?, 1, 1);
-    assert_eq!(h.api_server.expired_leases().len(), 1);
+        let mac = DHCPv6Factory::mac_string(client);
+        let duid = if client == original {
+            DHCPv6Factory::duid_en(23)
+        } else {
+            h.api_server
+                .set_address_override(&mac, &address.to_string());
+            DHCPv6Factory::duid_ll(client)
+        };
+        let packet = if rapid_commit {
+            DHCPv6Factory::solicit_with_rapid_commit_options(client, 1)
+        } else {
+            let advertise = send_and_recv_v6(
+                &h.socket,
+                DHCPv6Factory::solicit_with_duid(client, duid.clone(), true),
+            )?
+            .expect("offer after reclamation");
+            assert_eq!(DHCPv6Factory::ia_addr(&advertise), Some(address));
+            assert_eq!(
+                h.read_leases()?,
+                reclaimed,
+                "offer changed the reclaimed row"
+            );
+            assert_assigned_leases(&h.kea.statistics()?, 0, 0);
+            if client == original {
+                // Redirect a fresh candidate for the next boot stage.
+                DHCPv6Factory::request_without_address_hint(client, server_id, duid.clone())
+            } else {
+                // Let Kea select the reclaimed address itself for the new NIC.
+                DHCPv6Factory::request(client, server_id, address)
+            }
+        };
+        let reply = send_and_recv_v6(&h.socket, packet)?.expect("allocation after reclamation");
+        assert_eq!(reply.msg_type(), v6::MessageType::Reply);
+        assert_eq!(
+            reply.opts().get(OptionCode::RapidCommit).is_some(),
+            rapid_commit
+        );
+        assert_eq!(DHCPv6Factory::ia_addr(&reply), Some(address));
+        let owner = h.wait_for_active_lease(address, &DHCPv6Factory::duid_hex(&duid))?;
+        assert_eq!(owner.iaid, u32::from(client));
+        assert!(owner.hwaddr.eq_ignore_ascii_case(&mac));
+        assert_eq!(h.read_leases()?.len(), 1);
+        assert_assigned_leases(&h.kea.statistics()?, 1, 1);
+        assert_eq!(h.api_server.expired_leases().len(), 1);
+    }
     Ok(())
 }
 
@@ -1112,11 +1135,7 @@ fn hinted_targets_enforce_stored_ownership_before_native_reuse() -> Result<(), e
             "02:00:00:00:00:01",
             KEA_LEASE_STATE_RELEASED,
         ),
-        (
-            "foreign reclaimed",
-            "02:00:00:00:00:01",
-            KEA_LEASE_STATE_EXPIRED_RECLAIMED,
-        ),
+        ("unknown reclaimed", "", KEA_LEASE_STATE_EXPIRED_RECLAIMED),
         ("unknown expired", "", KEA_LEASE_STATE_DEFAULT),
         ("declined", "", KEA_LEASE_STATE_DECLINED),
     ] {
@@ -2134,7 +2153,11 @@ fn changed_iaid_handoff_rejects_old_renew_and_rebind() -> Result<(), eyre::Repor
 #[test]
 fn handoff_refuses_same_mac_in_another_subnet() -> Result<(), eyre::Report> {
     const HEADER: &str = "address,duid,valid_lifetime,expire,subnet_id,pref_lifetime,lease_type,iaid,prefix_len,fqdn_fwd,fqdn_rev,hostname,hwaddr,state,user_context,hwtype,hwaddr_source";
-    for expired in [false, true] {
+    for (expired, state) in [
+        (false, KEA_LEASE_STATE_DEFAULT),
+        (true, KEA_LEASE_STATE_DEFAULT),
+        (true, KEA_LEASE_STATE_EXPIRED_RECLAIMED),
+    ] {
         let idx = 0xb1;
         let address = DHCPv6Factory::mock_addr(idx);
         let h = Harness::new_with_generated_leases(
@@ -2155,7 +2178,7 @@ fn handoff_refuses_same_mac_in_another_subnet() -> Result<(), eyre::Report> {
                     .unwrap()
                     .as_secs();
                 format!(
-                    "{HEADER}\n{address},{},7200,{},2,3600,0,1,128,0,0,,{},0,,1,1\n",
+                    "{HEADER}\n{address},{},7200,{},2,3600,0,1,128,0,0,,{},{state},,1,1\n",
                     DHCPv6Factory::duid_ll_hex(idx),
                     if expired { now - 60 } else { now + 7200 },
                     DHCPv6Factory::mac_string(idx)
