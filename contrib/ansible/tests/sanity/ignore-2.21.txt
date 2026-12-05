@@ -93,6 +93,7 @@ plugins/modules/site.py validate-modules:missing-gplv3-license
 plugins/modules/site_explorer_endpoint_action.py validate-modules:missing-gplv3-license
 plugins/modules/site_explorer_endpoint_info.py validate-modules:missing-gplv3-license
 plugins/modules/site_info.py validate-modules:missing-gplv3-license
+plugins/modules/site_routing_profile_info.py validate-modules:missing-gplv3-license
 plugins/modules/site_tenant_identity_config.py validate-modules:missing-gplv3-license
 plugins/modules/site_tenant_identity_config.py validate-modules:no-log-needed
 plugins/modules/site_tenant_identity_config_info.py validate-modules:missing-gplv3-license

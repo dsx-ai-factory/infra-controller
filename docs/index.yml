@@ -574,6 +574,8 @@ navigation:
                   path: automation/ansible/modules/site_explorer_endpoint_info.md
                 - page: site_info
                   path: automation/ansible/modules/site_info.md
+                - page: site_routing_profile_info
+                  path: automation/ansible/modules/site_routing_profile_info.md
                 - page: site_tenant_identity_config
                   path: automation/ansible/modules/site_tenant_identity_config.md
                 - page: site_tenant_identity_config_info
