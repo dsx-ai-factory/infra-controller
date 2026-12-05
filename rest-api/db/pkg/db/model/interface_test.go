@@ -1009,9 +1009,14 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
+	deletedIfc, err := ifcd.Create(ctx, nil, InterfaceCreateInput{InstanceID: instances[0].ID, SubnetID: &subnet1.ID, Status: InterfaceStatusDeleting, CreatedBy: user.ID})
+	require.NoError(t, err)
+	require.NoError(t, ifcd.Delete(ctx, nil, deletedIfc.ID))
+
 	tests := []struct {
 		desc               string
 		InstanceID         *uuid.UUID
+		includeDeleted     bool
 		SubnetID           *uuid.UUID
 		VpcPrefixID        *uuid.UUID
 		Device             *string
@@ -1035,6 +1040,14 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 			expectedCount:      5, // 4 original + 1 IP address test interface
 			expectedError:      false,
 			verifyChildSpanner: true,
+		},
+		{
+			desc:           "GetAll with IncludeDeleted returns soft-deleted objects",
+			InstanceID:     &instances[0].ID,
+			SubnetID:       &subnet1.ID,
+			includeDeleted: true,
+			expectedCount:  3, // 2 active + 1 soft-deleted
+			expectedError:  false,
 		},
 		{
 			desc:          "GetAll with Subnet ID filter returns objects",
@@ -1162,6 +1175,7 @@ func TestInterfaceSQLDAO_GetAll(t *testing.T) {
 				DeviceInstance: tc.DeviceInstance,
 				IsPhysical:     tc.IsPhysical,
 				IPAddresses:    tc.IPAddresses,
+				IncludeDeleted: tc.includeDeleted,
 			}
 
 			if tc.status != nil {
@@ -1483,6 +1497,15 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 		SecondaryVpcPrefixID: &secondaryVpcPrefix.ID,
 	})
 	require.NoError(t, err)
+	deletedIfc, err := ifcd.Create(ctx, nil, InterfaceCreateInput{
+		InstanceID: instance.ID,
+		SubnetID:   &subnet.ID,
+		IsPhysical: true,
+		Status:     InterfaceStatusDeleting,
+		CreatedBy:  user.ID,
+	})
+	require.NoError(t, err)
+	require.NoError(t, ifcd.Delete(ctx, nil, deletedIfc.ID))
 
 	badSession, err := db.NewSession(context.Background(), "localhost", 1234, "postgres", "postgres", "postgres", "")
 	assert.Nil(t, err)
@@ -1540,6 +1563,11 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 			expectRouting:      nil,
 			verifyChildSpanner: true,
 		},
+		{
+			desc:  "can clear soft-delete timestamp",
+			dao:   ifcd,
+			input: InterfaceClearInput{InterfaceID: deletedIfc.ID, Deleted: true},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1551,6 +1579,7 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 				return
 			}
 
+			assert.Nil(t, got.Deleted)
 			assert.Equal(t, tc.expectRequestedIP, got.RequestedIpAddress)
 			assert.Equal(t, tc.expectRouting, got.InlineRoutingProfile)
 			assert.Equal(t, tc.expectSecondaryID, got.SecondaryVpcPrefixID)

@@ -243,6 +243,8 @@ type InterfaceFilterInput struct {
 	IsPhysical        *bool
 	Statuses          []string
 	IPAddresses       []string
+	// IncludeDeleted returns soft-deleted rows in addition to active rows.
+	IncludeDeleted bool
 }
 
 // InterfaceClearInput input parameters for Clear method
@@ -252,6 +254,8 @@ type InterfaceClearInput struct {
 	SecondaryVpcPrefixID bool
 	RequestedIpAddress   bool
 	InlineRoutingProfile bool
+	// Deleted clears the soft-delete timestamp.
+	Deleted bool
 }
 
 var _ bun.BeforeAppendModelHook = (*Interface)(nil)
@@ -453,6 +457,9 @@ func (ifcd InterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter Interf
 	iss := []Interface{}
 
 	query := db.GetIDB(tx, ifcd.dbSession).NewSelect().Model(&iss)
+	if filter.IncludeDeleted {
+		query = query.WhereAllWithDeleted()
+	}
 
 	query, err := ifcd.setQueryWithFilter(filter, query, interfaceDAOSpan)
 	if err != nil {
@@ -757,11 +764,19 @@ func (ifcd InterfaceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input Interfac
 		i.InlineRoutingProfile = nil
 		updatedFields = append(updatedFields, "inline_routing_profile")
 	}
+	if input.Deleted {
+		i.Deleted = nil
+		updatedFields = append(updatedFields, "deleted")
+	}
 
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, ifcd.dbSession).NewUpdate().Model(i).Column(updatedFields...).Where("id = ?", input.InterfaceID).Exec(ctx)
+		query := db.GetIDB(tx, ifcd.dbSession).NewUpdate().Model(i).Column(updatedFields...).Where("id = ?", input.InterfaceID)
+		if input.Deleted {
+			query = query.WhereAllWithDeleted()
+		}
+		_, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
 		}
