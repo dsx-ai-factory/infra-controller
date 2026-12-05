@@ -23,11 +23,26 @@ use model::metadata::{LabelFilter, Metadata};
 use model::vpc::{
     ChangeVpcRoutingProfile, NewVpc, PowerResourceGroupUpdate, PrefixFilterPolicyEntry,
     PrefixRouteTargetConfig, RouteTargetConfig, UpdateVpc, UpdateVpcVirtualization, Vpc,
-    VpcPeering, VpcRoutingProfileOverrides, VpcSearchFilter, VpcStatus,
+    VpcDefinition, VpcPeering, VpcRoutingProfileOverrides, VpcSearchFilter, VpcStatus,
 };
 
 use crate as rpc;
 use crate::errors::RpcDataConversionError;
+
+impl From<(String, VpcDefinition)> for rpc::forge::SiteConfigVpc {
+    fn from((name, vpc): (String, VpcDefinition)) -> Self {
+        Self {
+            name,
+            organization_id: vpc.organization_id,
+            network_virtualization_type: rpc::forge::VpcVirtualizationType::from(
+                vpc.network_virtualization_type,
+            ) as i32,
+            routing_profile_type: vpc.routing_profile_type,
+            routing_profile_overrides: vpc.routing_profile_overrides.map(Into::into),
+            vni: vpc.vni,
+        }
+    }
+}
 
 impl From<rpc::forge::VpcSearchFilter> for VpcSearchFilter {
     fn from(filter: rpc::forge::VpcSearchFilter) -> Self {

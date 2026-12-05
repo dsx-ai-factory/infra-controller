@@ -90,6 +90,7 @@ plugins/modules/rack_task_info.py validate-modules:missing-gplv3-license
 plugins/modules/rack_validation.py validate-modules:missing-gplv3-license
 plugins/modules/service_account_info.py validate-modules:missing-gplv3-license
 plugins/modules/site.py validate-modules:missing-gplv3-license
+plugins/modules/site_config_info.py validate-modules:missing-gplv3-license
 plugins/modules/site_explorer_endpoint_action.py validate-modules:missing-gplv3-license
 plugins/modules/site_explorer_endpoint_info.py validate-modules:missing-gplv3-license
 plugins/modules/site_info.py validate-modules:missing-gplv3-license

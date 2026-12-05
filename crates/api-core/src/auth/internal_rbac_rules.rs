@@ -63,6 +63,7 @@ impl InternalRBACRules {
 
         // Add additional permissions to the list below.
         x.perm("Version", vec![Anonymous]);
+        x.perm("GetSiteConfig", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("StreamConsoleLogs", vec![ForgeAdminCLI]);
         x.perm("CreateDomain", vec![SiteAgent]);
         x.perm("CreateDomainLegacy", vec![]);
@@ -1711,6 +1712,7 @@ mod rbac_rule_tests {
             "GetAttestationCoverage",
             "GetAttestationProfile",
             "GetCredentialRotationStatus",
+            "GetSiteConfig",
             "InsertPowerShelfHealthReport",
             "InsertRackHealthReport",
             "InsertSwitchHealthReport",
@@ -1866,6 +1868,21 @@ mod rbac_rule_tests {
             assert!(
                 InternalRBACRules::allowed_from_static(method, &[]),
                 "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn site_config_rejects_unauthorized_callers() {
+        // Version answers certless callers. The site configuration read must
+        // not.
+        for (scenario, principals) in [
+            ("certless caller", vec![]),
+            ("trusted certificate", vec![Principal::TrustedCertificate]),
+        ] {
+            assert!(
+                !InternalRBACRules::allowed_from_static("GetSiteConfig", &principals),
+                "{scenario}"
             );
         }
     }

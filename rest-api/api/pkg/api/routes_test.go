@@ -46,7 +46,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"infrastructure-provider":   4,
 		"tenant":                    5,
 		"tenant-account":            5,
-		"site":                      6,
+		"site":                      7,
 		"vpc":                       10,
 		"vpcpeering":                4,
 		"vpcprefix":                 5,
@@ -166,6 +166,7 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodPut, bmcCredentialPath)
 			reencryptPath := "/org/:orgName/" + cfg.GetAPIName() + "/site/:siteID/tenant-identity/re-encrypt"
 			assertRouteExists(t, got, http.MethodPost, reencryptPath)
+			assertRouteExists(t, got, http.MethodGet, "/org/:orgName/"+cfg.GetAPIName()+"/site/:id/config")
 			siteExplorerEndpointPath := "/org/:orgName/" + cfg.GetAPIName() + "/site-explorer/endpoint"
 			assertRouteExists(t, got, http.MethodGet, siteExplorerEndpointPath)
 			siteExplorerActionPath := "/org/:orgName/" + cfg.GetAPIName() + "/site-explorer/endpoint/action"
