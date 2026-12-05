@@ -76,7 +76,7 @@ impl Display for PairingBlockerReason {
 /// Each signal marks a step in the resulting flip-and-reset flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DpuMigrationSignal {
-    /// Found a DPU whose actual mode differs from the target; will reconfigure.
+    /// Found a DPU whose actual mode differs from the target.
     ModeMismatchFound,
     /// Issued a `set_nic_mode` flip to a DPU.
     SetNicModeIssued,
