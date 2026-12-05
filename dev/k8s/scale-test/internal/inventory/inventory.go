@@ -60,6 +60,7 @@ type RackGroup struct {
 }
 
 type Member struct {
+	Position     uint32 `json:"position"`
 	Type         string `json:"type"`
 	Manufacturer string `json:"manufacturer"`
 	ID           string `json:"id"`

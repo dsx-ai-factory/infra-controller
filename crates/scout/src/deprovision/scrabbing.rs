@@ -25,7 +25,6 @@ use carbide_uuid::machine::MachineId;
 use libmlx::firmware::operation::SupervisorConfig;
 use libmlx::runner::error::MlxRunnerError;
 use regex::Regex;
-use scout::CarbideClientError;
 use serde::Deserialize;
 use tracing::Instrument;
 
@@ -34,7 +33,7 @@ use crate::client::create_forge_client;
 use crate::deprovision::cmdrun;
 use crate::metrics::{ScoutStorageDeviceCleanup, StorageDeviceType};
 use crate::mlx_access::DirectMlxAccess;
-use crate::{CarbideClientResult, IN_QEMU_VM, platform};
+use crate::{CarbideClientError, CarbideClientResult, IN_QEMU_VM, platform};
 
 fn check_memory_overwrite_efi_var() -> Result<(), CarbideClientError> {
     let name = match efivar::efi::Variable::from_str(
@@ -101,6 +100,10 @@ struct NvmeParams {
     // Optional Admin Command Support (OACS)
     oacs: u64,
 
+    // Format NVM Attributes (FNA); bit 2 means cryptographic erase is supported
+    #[serde(default)]
+    fna: u64,
+
     // serial number
     sn: String,
 
@@ -141,6 +144,12 @@ async fn get_nvme_params(nvmename: &str) -> Result<NvmeParams, CarbideClientErro
         }
     };
     Ok(nvme_drive_params)
+}
+
+/// Secure Erase Settings flag for `nvme format`: cryptographic erase when the
+/// controller reports it in FNA bit 2, otherwise user data erase.
+fn nvme_format_secure_erase_flag(fna: u64) -> &'static str {
+    if fna & 0x4 == 0x4 { "-s2" } else { "-s1" }
 }
 
 /// Select the best LBA format with the given data size (ds).
@@ -247,6 +256,7 @@ async fn clean_this_nvme(nvmename: &String) -> Result<(), CarbideClientError> {
     let nvme_drive_params = get_nvme_params(nvmename).await?;
 
     let namespaces_supported = nvme_drive_params.oacs & 0x8 == 0x8;
+    let secure_erase_flag = nvme_format_secure_erase_flag(nvme_drive_params.fna);
 
     tracing::debug!(
         device = %nvmename,
@@ -254,6 +264,8 @@ async fn clean_this_nvme(nvmename: &String) -> Result<(), CarbideClientError> {
         controller_id = nvme_drive_params.cntlid,
         optional_admin_commands = nvme_drive_params.oacs,
         namespaces_supported,
+        format_attributes = nvme_drive_params.fna,
+        secure_erase_flag,
         serial_number = %nvme_drive_params.sn,
         model_number = %nvme_drive_params.mn,
         firmware_revision = %nvme_drive_params.fr,
@@ -332,24 +344,14 @@ async fn clean_this_nvme(nvmename: &String) -> Result<(), CarbideClientError> {
             let nsid = caps.get(1).map_or("", |m| m.as_str());
             tracing::debug!(namespace_id = nsid, "Found NVMe namespace");
 
-            // format with "-s2" is secure erase
-            match cmdrun::run_prog(NVME_CLI_PROG, ["format", nvmename, "-s2", "-f", "-n", nsid])
-                .await
-            {
-                Ok(_) => (),
-                Err(e) => {
-                    if namespaces_supported {
-                        // format can fail if there is a wrong params for namespace. We delete it anyway.
-                        tracing::debug!(error = %e, "NVMe format error");
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-            if namespaces_supported {
-                // delete namespace
-                cmdrun::run_prog(NVME_CLI_PROG, ["delete-ns", nvmename, "-n", nsid]).await?;
-            }
+            erase_nvme_namespace_with(
+                nvmename,
+                nsid,
+                secure_erase_flag,
+                namespaces_supported,
+                async |args: &[&str]| cmdrun::run_prog(NVME_CLI_PROG, args.iter().copied()).await,
+            )
+            .await?;
         }
 
         if namespaces_supported {
@@ -405,6 +407,45 @@ async fn clean_this_nvme(nvmename: &String) -> Result<(), CarbideClientError> {
     Ok(())
 }
 
+/// Secure erase one namespace: cryptographic when the controller supports it,
+/// else user data erase. With namespace management a failed format still
+/// deletes the namespace, so the failure is logged and kept for a delete error.
+async fn erase_nvme_namespace_with(
+    nvmename: &str,
+    nsid: &str,
+    secure_erase_flag: &str,
+    namespaces_supported: bool,
+    mut run_nvme: impl AsyncFnMut(&[&str]) -> Result<String, CarbideClientError>,
+) -> Result<(), CarbideClientError> {
+    let format_error =
+        match run_nvme(&["format", nvmename, secure_erase_flag, "-f", "-n", nsid]).await {
+            Ok(_) => None,
+            // format can fail if there is a wrong params for namespace. We delete it anyway.
+            Err(error) if namespaces_supported => {
+                tracing::warn!(
+                    device = %nvmename,
+                    namespace_id = nsid,
+                    %error,
+                    "NVMe format failed; deleting namespace anyway",
+                );
+                Some(error)
+            }
+            Err(error) => return Err(error),
+        };
+    if !namespaces_supported {
+        return Ok(());
+    }
+    run_nvme(&["delete-ns", nvmename, "-n", nsid])
+        .await
+        .map_err(|error| match format_error {
+            Some(format_error) => CarbideClientError::GenericError(format!(
+                "{error} (after NVMe format of namespace {nsid} failed: {format_error})"
+            )),
+            None => error,
+        })?;
+    Ok(())
+}
+
 /// Failed NVMe device cleanup with error context
 struct CleanupFailure {
     device: String,
@@ -424,7 +465,7 @@ async fn all_nvme_cleanup(instrumentation: &Instrumentation) -> Result<(), Carbi
                 continue;
             }
 
-            let nvmename = path.to_string_lossy().to_string();
+            let nvmename = path.to_string_lossy().into_owned();
             if NVME_DEV_RE.is_match(&nvmename) {
                 nvme_devicepaths.push(nvmename);
             }
@@ -588,7 +629,7 @@ fn sysfs_symlink_basename(path: &std::path::Path) -> Option<String> {
     fs::canonicalize(path).ok().and_then(|target| {
         target
             .file_name()
-            .map(|name| name.to_string_lossy().to_string())
+            .map(|name| name.to_string_lossy().into_owned())
     })
 }
 
@@ -709,7 +750,7 @@ async fn all_hdd_cleanup(instrumentation: &Instrumentation) -> Result<(), Carbid
                 Ok(o) => o,
                 Err(_) => continue,
             };
-            let devname = entry.file_name().to_string_lossy().to_string();
+            let devname = entry.file_name().to_string_lossy().into_owned();
             let devpath = format!("/dev/{devname}");
             if SD_DEV_RE.is_match(&devpath) {
                 if let Some(reason) = block_device_cleanup_skip_reason(&devname) {
@@ -1045,7 +1086,7 @@ async fn do_cleanup(
 
     // do nvme/hdd cleanup only if stdin is /dev/null. This is because we afraid to cleanup someone's drives.
     let stdin_link = match fs::read_link("/proc/self/fd/0") {
-        Ok(o) => o.to_string_lossy().to_string(),
+        Ok(o) => o.to_string_lossy().into_owned(),
         Err(_) => "None".to_string(),
     };
 
@@ -1194,6 +1235,7 @@ mod tests {
     use std::io;
     use std::os::unix::fs::PermissionsExt;
 
+    use carbide_test_support::{Check, check_values};
     use libmlx::firmware::operation::has_unresolved_firmware_claim;
 
     use super::*;
@@ -1382,6 +1424,76 @@ mod tests {
                     "{}",
                     case.scenario
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn nvme_format_secure_erase_flag_follows_crypto_erase_support() {
+        check_values(
+            [
+                Check {
+                    scenario: "crypto erase supported",
+                    input: r#""fna": 4,"#,
+                    expect: "-s2",
+                },
+                Check {
+                    scenario: "only other format attributes set",
+                    input: r#""fna": 3,"#,
+                    expect: "-s1",
+                },
+                Check {
+                    scenario: "fna missing from id-ctrl output",
+                    input: "",
+                    expect: "-s1",
+                },
+            ],
+            |fna_field| {
+                let json = format!(
+                    r#"{{{fna_field} "tnvmcap": 1024, "cntlid": 1, "oacs": 0, "sn": "S1", "mn": "M1", "fr": "F1"}}"#
+                );
+                let params: NvmeParams = serde_json::from_str(&json).unwrap();
+                nvme_format_secure_erase_flag(params.fna)
+            },
+        );
+    }
+
+    /// With namespace management a failed format still deletes the namespace,
+    /// and a failed delete reports both errors.
+    #[tokio::test]
+    async fn nvme_format_failure_still_deletes_and_is_reported() {
+        for (scenario, delete_fails) in [("delete succeeds", false), ("delete fails", true)] {
+            let mut commands = Vec::new();
+            let result = erase_nvme_namespace_with(
+                "/dev/nvme0",
+                "1",
+                "-s2",
+                true,
+                async |args: &[&str]| {
+                    commands.push(args.join(" "));
+                    match args[0] {
+                        "format" => Err(CarbideClientError::GenericError("format refused".into())),
+                        _ if delete_fails => {
+                            Err(CarbideClientError::GenericError("delete refused".into()))
+                        }
+                        _ => Ok(String::new()),
+                    }
+                },
+            )
+            .await;
+            assert_eq!(
+                commands,
+                ["format /dev/nvme0 -s2 -f -n 1", "delete-ns /dev/nvme0 -n 1"],
+                "{scenario}"
+            );
+            match result {
+                Ok(()) => assert!(!delete_fails, "{scenario}"),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(delete_fails, "{scenario}: {error}");
+                    assert!(error.contains("delete refused"), "{scenario}: {error}");
+                    assert!(error.contains("format refused"), "{scenario}: {error}");
+                }
             }
         }
     }

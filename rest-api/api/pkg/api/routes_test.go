@@ -56,6 +56,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"infiniband-interface":      2,
 		"infiniband-partition":      5,
 		"spectrumx-partition":       4,
+		"dhcp-option-set":           5,
 		"nvlink-interface":          2,
 		"nvlink-logical-partition":  4,
 		"expected-machine":          11,
@@ -82,7 +83,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"task":                      3,
 		"rule":                      5,
 		"run":                       8,
-		"domain":                    7,
+		"domain":                    12,
 		"rack":                      18,
 		"tray":                      15,
 		"stats":                     4,
@@ -251,6 +252,12 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodGet, spectrumXPartitionPath)
 			assertRouteExists(t, got, http.MethodGet, spectrumXPartitionPath+"/:id")
 			assertRouteExists(t, got, http.MethodDelete, spectrumXPartitionPath+"/:id")
+			dhcpOptionSetPath := "/org/:orgName/" + cfg.GetAPIName() + "/dhcp-option-set"
+			assertRouteExists(t, got, http.MethodPost, dhcpOptionSetPath)
+			assertRouteExists(t, got, http.MethodGet, dhcpOptionSetPath)
+			assertRouteExists(t, got, http.MethodGet, dhcpOptionSetPath+"/:id")
+			assertRouteExists(t, got, http.MethodPatch, dhcpOptionSetPath+"/:id")
+			assertRouteExists(t, got, http.MethodDelete, dhcpOptionSetPath+"/:id")
 			taskPath := "/org/:orgName/" + cfg.GetAPIName() + "/task"
 			assertRouteExists(t, got, http.MethodGet, taskPath)
 			assertRouteBefore(t, got, http.MethodGet, taskPath, http.MethodGet, taskPath+"/:id")
@@ -335,6 +342,13 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/firmware")
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/:id/power")
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/:id/firmware")
+
+			dnsDomainPath := "/org/:orgName/" + cfg.GetAPIName() + "/domain/dns"
+			assertRouteExists(t, got, http.MethodPost, dnsDomainPath)
+			assertRouteExists(t, got, http.MethodGet, dnsDomainPath)
+			assertRouteExists(t, got, http.MethodGet, dnsDomainPath+"/:id")
+			assertRouteExists(t, got, http.MethodPatch, dnsDomainPath+"/:id")
+			assertRouteExists(t, got, http.MethodDelete, dnsDomainPath+"/:id")
 
 			skuPath := "/org/:orgName/" + cfg.GetAPIName() + "/sku"
 			assertRouteExists(t, got, http.MethodPost, skuPath)

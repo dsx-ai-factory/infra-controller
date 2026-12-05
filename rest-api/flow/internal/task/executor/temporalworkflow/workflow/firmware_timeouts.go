@@ -8,6 +8,7 @@ import (
 
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/firmwareplan"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
@@ -93,6 +94,17 @@ func ExecutionTimeout(info *task.ExecutionInfo, operationInfo any, fallback time
 	targets := buildTargets(info)
 	if firmware, ok := operationInfo.(*operations.FirmwareControlTaskInfo); ok {
 		targets = selectFirmwareTargets(targets, firmware.TargetVersion)
+		if len(firmware.SubTargets) > 0 {
+			plan, err := firmwareplan.Build(*info, *firmware)
+			if err != nil {
+				return fallback
+			}
+			for typ := range targets {
+				if _, selected := plan[typ]; !selected {
+					delete(targets, typ)
+				}
+			}
+		}
 	}
 	hasFirmware := false
 	stages := make(map[int]time.Duration)
@@ -108,13 +120,21 @@ func ExecutionTimeout(info *task.ExecutionInfo, operationInfo any, fallback time
 		}
 		stages[step.Stage] = max(stages[step.Stage], budget)
 	}
-	if !hasFirmware {
+	if !hasFirmware && len(info.AdditionalSteps) == 0 {
 		return fallback
+	}
+	for _, step := range info.AdditionalSteps {
+		budget := childWorkflowExecutionTimeout(step.Definition, len(step.Components))
+		if stepReportsFirmwareProgress(step.Definition) {
+			budget = firmwareStepExecutionTimeout(step.Definition, len(step.Components))
+		}
+		stages[step.Definition.Stage] = max(stages[step.Definition.Stage], budget)
 	}
 	var total time.Duration
 	for _, budget := range stages {
 		total += budget
 	}
+
 	// Reserve the original task envelope for setup, report persistence and
 	// final status updates; those activities are outside the child budgets.
 	return total + fallback

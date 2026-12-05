@@ -20,6 +20,9 @@
  *  tables in the database, leveraging the report-specific record types.
  */
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use carbide_uuid::machine::MachineId;
@@ -27,14 +30,13 @@ use carbide_uuid::measured_boot::{
     MeasurementBundleId, MeasurementReportId, MeasurementSystemProfileId, TrustedMachineId,
 };
 use measured_boot::bundle::MeasurementBundle;
-use measured_boot::journal::MeasurementJournal;
 use measured_boot::pcr::{PcrRegisterValue, PcrSet, parse_pcr_index_input};
 use measured_boot::records::{
     MeasurementApprovedType, MeasurementBundleState, MeasurementMachineState,
     MeasurementReportRecord, MeasurementReportValueRecord,
 };
 use measured_boot::report::MeasurementReport;
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
 use crate::measured_boot::interface::common;
@@ -52,18 +54,21 @@ use crate::measured_boot::machine::bundle_state_to_machine_state;
 use crate::{DatabaseError, DatabaseResult};
 
 pub async fn new(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     machine_id: MachineId,
     values: &[PcrRegisterValue],
 ) -> DatabaseResult<MeasurementReport> {
     create_measurement_report(txn, machine_id, values).await
 }
 
-pub async fn from_id(
-    txn: &mut PgConnection,
+pub async fn from_id<DB>(
+    conn: &mut DB,
     report_id: MeasurementReportId,
-) -> DatabaseResult<MeasurementReport> {
-    get_measurement_report_by_id(txn, report_id).await
+) -> DatabaseResult<MeasurementReport>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    get_measurement_report_by_id(conn, report_id).await
 }
 
 /// delete_for_id deletes a MeasurementReport and associated
@@ -88,11 +93,14 @@ pub async fn delete_for_id(
     }
 }
 
-pub async fn get_all_for_machine_id(
-    txn: &mut PgConnection,
+pub async fn get_all_for_machine_id<DB>(
+    conn: &mut DB,
     machine_id: MachineId,
-) -> DatabaseResult<Vec<MeasurementReport>> {
-    get_measurement_reports_for_machine_id(txn, machine_id).await
+) -> DatabaseResult<Vec<MeasurementReport>>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    get_measurement_reports_for_machine_id(conn, machine_id).await
 }
 
 pub async fn get_all<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementReport>>
@@ -103,7 +111,7 @@ where
 }
 
 pub async fn create_active_bundle(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     report: &MeasurementReport,
     pcr_set: &Option<PcrSet>,
 ) -> DatabaseResult<MeasurementBundle> {
@@ -111,7 +119,7 @@ pub async fn create_active_bundle(
 }
 
 pub async fn create_revoked_bundle(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     report: &MeasurementReport,
     pcr_set: &Option<PcrSet>,
 ) -> DatabaseResult<MeasurementBundle> {
@@ -121,14 +129,19 @@ pub async fn create_revoked_bundle(
 /// create_measurement_report handles the work of creating a new
 /// measurement report as well as all associated value records.
 pub async fn create_measurement_report(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     machine_id: MachineId,
     values: &[PcrRegisterValue],
 ) -> DatabaseResult<MeasurementReport> {
+    let profile_id = profile_for_machine(txn, machine_id).await?;
+    crate::measured_boot::profile::BundleAccess::Evaluate
+        .lock(txn, profile_id)
+        .await?;
+
     // we check if a previous measurement report has the same values,
     // if true, we'll just update the timestamp on the previous report
     // otherwise, we'll create a new one
-    let (info, values, new_report_created) =
+    let (info, report_values, new_report_created) =
         match same_as_previous_one(txn, machine_id, values).await? {
             SameOrNot::Same(report_id) => {
                 // update the timestamps
@@ -150,21 +163,19 @@ pub async fn create_measurement_report(
         report_id: info.report_id,
         machine_id: info.machine_id,
         ts: info.ts,
-        values,
+        values: report_values,
     };
 
-    let journal_data =
-        JournalData::new_from_values(txn, report.machine_id, &report.pcr_values()).await?;
+    // A concurrent submission of the same report may have approved a bundle
+    // while we waited to update the report row.
+    let journal_data = JournalData::new_from_values(txn, machine_id, profile_id, values).await?;
 
-    // Now that the bundle_id and profile_id bits have been sorted, its
-    // time to make a new journal entry that captures the [possible]
-    // bundle_id, the profile_id, and the values to log to the journal.
     let journal = if new_report_created {
         crate::measured_boot::journal::new(
             txn,
             report.machine_id,
             report.report_id,
-            journal_data.profile_id,
+            Some(journal_data.profile_id),
             journal_data.bundle_id,
             journal_data.state,
         )
@@ -173,20 +184,16 @@ pub async fn create_measurement_report(
         crate::measured_boot::journal::update_measurement_journal(
             txn,
             report.report_id,
-            journal_data.profile_id,
+            Some(journal_data.profile_id),
             journal_data.bundle_id,
             journal_data.state,
         )
         .await?
     };
 
-    // TODO(chet): Now that profiles are auto-created if a matching one
-    // doesn't exist, maybe this can go, but i'm keeping it here as a
-    // placeholder, just incase we want to turn off auto-creation of
-    // profiles (or make it configurable).
-    if journal.profile_id.is_none() {
-        return Err(DatabaseError::MissingArgument("journal.profile_id"));
-    }
+    let profile_id = journal
+        .profile_id
+        .ok_or(DatabaseError::MissingArgument("journal.profile_id"))?;
 
     // And, finally, if there's no bundle_id associated with the journal entry,
     // see if any sort of auto-approve is configured for the current machine ID.
@@ -194,8 +201,8 @@ pub async fn create_measurement_report(
     // a second journal entry backed by the new active bundle.
     //
     // Machine auto-approvals take priority over profile auto-approvals.
-    if journal.bundle_id.is_none() && !maybe_auto_approve_machine(txn, &report).await? {
-        maybe_auto_approve_profile(txn, &journal, &report).await?;
+    if journal.bundle_id.is_none() && !maybe_auto_approve_machine(txn, &report, profile_id).await? {
+        maybe_auto_approve_profile(txn, &report, profile_id).await?;
     }
 
     Ok(report)
@@ -238,13 +245,16 @@ where
 
 /// get_measurement_report_by_id does the work of populating a full
 /// MeasurementReport instance, with values and all.
-pub async fn get_measurement_report_by_id(
-    txn: &mut PgConnection,
+pub async fn get_measurement_report_by_id<DB>(
+    conn: &mut DB,
     report_id: MeasurementReportId,
-) -> DatabaseResult<MeasurementReport> {
-    match get_measurement_report_record_by_id(txn, report_id).await? {
+) -> DatabaseResult<MeasurementReport>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    match get_measurement_report_record_by_id(&mut *conn, report_id).await? {
         Some(info) => {
-            let values = get_measurement_report_values_for_report_id(txn, info.report_id).await?;
+            let values = get_measurement_report_values_for_report_id(conn, info.report_id).await?;
             Ok(MeasurementReport {
                 report_id: info.report_id,
                 machine_id: info.machine_id,
@@ -262,16 +272,20 @@ pub async fn get_measurement_report_by_id(
 /// get_measurement_reports_for_machine_id returns all fully populated
 /// report instances for a given machine ID, which is used by the
 /// `report show` CLI option.
-pub async fn get_measurement_reports_for_machine_id(
-    txn: &mut PgConnection,
+pub async fn get_measurement_reports_for_machine_id<DB>(
+    conn: &mut DB,
     machine_id: MachineId,
-) -> DatabaseResult<Vec<MeasurementReport>> {
+) -> DatabaseResult<Vec<MeasurementReport>>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
     let report_records: Vec<MeasurementReportRecord> =
-        common::get_objects_where_id(&mut *txn, machine_id).await?;
+        common::get_objects_where_id(&mut *conn, machine_id).await?;
     let mut res = Vec::<MeasurementReport>::new();
     for report_record in report_records.iter() {
         let values =
-            get_measurement_report_values_for_report_id(txn, report_record.report_id).await?;
+            get_measurement_report_values_for_report_id(&mut *conn, report_record.report_id)
+                .await?;
         res.push(MeasurementReport {
             report_id: report_record.report_id,
             machine_id: report_record.machine_id,
@@ -282,46 +296,37 @@ pub async fn get_measurement_reports_for_machine_id(
     Ok(res)
 }
 
-/// JournalData is just a small struct used to store data collected as
-/// part of attestation work when forming a new journal entry.
+/// The bundle decision recorded in the journal for a report's hardware profile.
+#[derive(Debug)]
 struct JournalData {
-    state: MeasurementMachineState,
+    profile_id: MeasurementSystemProfileId,
     bundle_id: Option<MeasurementBundleId>,
-    profile_id: Option<MeasurementSystemProfileId>,
+    state: MeasurementMachineState,
 }
 
 impl JournalData {
     async fn new_from_values(
-        txn: &mut PgTransaction<'_>,
+        txn: &mut crate::Transaction<'_>,
         machine_id: MachineId,
+        profile_id: MeasurementSystemProfileId,
         values: &[PcrRegisterValue],
     ) -> DatabaseResult<Self> {
-        let state: MeasurementMachineState;
-        let bundle_id: Option<MeasurementBundleId>;
-
-        let machine = crate::measured_boot::machine::from_id(txn, machine_id).await?;
-        let discovery_attributes = crate::measured_boot::machine::discovery_attributes(&machine)?;
-        let profile =
-            crate::measured_boot::profile::match_from_attrs_or_new(txn, &discovery_attributes)
-                .await?;
-
-        match crate::measured_boot::bundle::match_from_values(txn, profile.profile_id, values)
-            .await?
-        {
-            Some(bundle) => {
-                state = bundle_state_to_machine_state(&bundle.state);
-                bundle_id = Some(bundle.bundle_id);
-            }
-            None => {
-                state = MeasurementMachineState::PendingBundle;
-                bundle_id = None;
-            }
-        }
+        // The report write can wait while discovery changes the machine's profile.
+        // Only the original profile is locked in this transaction.
+        check_report_profile(txn, machine_id, profile_id).await?;
+        let (bundle_id, state) =
+            match crate::measured_boot::bundle::match_from_values(txn, profile_id, values).await? {
+                Some(bundle) => (
+                    Some(bundle.bundle_id),
+                    bundle_state_to_machine_state(&bundle.state),
+                ),
+                None => (None, MeasurementMachineState::PendingBundle),
+            };
 
         Ok(Self {
-            state,
+            profile_id,
             bundle_id,
-            profile_id: Some(profile.profile_id),
+            state,
         })
     }
 }
@@ -334,47 +339,38 @@ impl JournalData {
 /// It's worth mentioning that this in and of itself will create an additional
 /// journal entry, should a new bundle be created.
 async fn maybe_auto_approve_machine(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     report: &MeasurementReport,
+    profile_id: MeasurementSystemProfileId,
 ) -> DatabaseResult<bool> {
-    match get_approval_for_machine_id(txn, TrustedMachineId::MachineId(report.machine_id)).await? {
-        Some(approval) => {
-            let pcr_set = match approval.pcr_registers {
-                Some(pcr_registers) => Some(parse_pcr_index_input(pcr_registers.as_str())?),
-                None => None,
-            };
-            let _ = create_active_bundle(txn, report, &pcr_set).await?;
+    let approval = match get_approval_for_machine_id(
+        &mut *txn,
+        TrustedMachineId::MachineId(report.machine_id),
+    )
+    .await?
+    {
+        Some(approval) => Some(approval),
+        None => get_approval_for_machine_id(&mut *txn, TrustedMachineId::Any).await?,
+    };
+    let Some(approval) = approval else {
+        return Ok(false);
+    };
 
-            // If this is a oneshot approval, then remove the approval
-            // entry after this automatic journal promotion.
-            if approval.approval_type == MeasurementApprovedType::Oneshot {
-                remove_from_approved_machines_by_approval_id(txn, approval.approval_id).await?;
-            }
-            Ok(true)
-        }
-        // If there's no matching approval for the specific machine ID,
-        // then check to see if there's a "permissive" approval for all
-        // machines (which is just a "*"). The permissive approval still
-        // has the same rules as a machine-specific approval (oneshot vs.
-        // persist, PCR subset limits, etc).
-        None => match get_approval_for_machine_id(txn, TrustedMachineId::Any).await? {
-            Some(approval) => {
-                let pcr_set = match approval.pcr_registers {
-                    Some(pcr_registers) => Some(parse_pcr_index_input(pcr_registers.as_str())?),
-                    None => None,
-                };
-                let _ = create_active_bundle(txn, report, &pcr_set).await?;
+    // Existing approvals can contain an empty selector for all PCRs.
+    let pcr_set = match approval
+        .pcr_registers
+        .filter(|selector| !selector.is_empty())
+    {
+        Some(pcr_registers) => Some(parse_pcr_index_input(pcr_registers.as_str())?),
+        None => None,
+    };
+    create_enrollment_bundle(txn, report, profile_id, &pcr_set).await?;
 
-                // If this is a oneshot approval, then remove the approval
-                // entry after this automatic journal promotion.
-                if approval.approval_type == MeasurementApprovedType::Oneshot {
-                    remove_from_approved_machines_by_approval_id(txn, approval.approval_id).await?;
-                }
-                Ok(true)
-            }
-            None => Ok(false),
-        },
+    // Consume a oneshot approval only after its report was promoted.
+    if approval.approval_type == MeasurementApprovedType::Oneshot {
+        remove_from_approved_machines_by_approval_id(txn, approval.approval_id).await?;
     }
+    Ok(true)
 }
 
 /// maybe_auto_approve_profile will check to see if an auto-approve config
@@ -385,17 +381,17 @@ async fn maybe_auto_approve_machine(
 /// It's worth mentioning that this in and of itself will create an additional
 /// journal entry, should a new bundle be created.
 async fn maybe_auto_approve_profile(
-    txn: &mut PgTransaction<'_>,
-    journal: &MeasurementJournal,
+    txn: &mut crate::Transaction<'_>,
     report: &MeasurementReport,
+    profile_id: MeasurementSystemProfileId,
 ) -> DatabaseResult<bool> {
-    match get_approval_for_profile_id(txn, journal.profile_id.unwrap()).await? {
+    match get_approval_for_profile_id(&mut *txn, profile_id).await? {
         Some(approval) => {
             let pcr_set = match approval.pcr_registers {
                 Some(pcr_registers) => Some(parse_pcr_index_input(pcr_registers.as_str())?),
                 None => None,
             };
-            let _ = create_active_bundle(txn, report, &pcr_set).await?;
+            create_enrollment_bundle(txn, report, profile_id, &pcr_set).await?;
 
             // If this is a oneshot approval, then remove the approval
             // entry after this automatic journal promotion.
@@ -417,18 +413,67 @@ async fn maybe_auto_approve_profile(
 /// create a new bundle with registers 0-6).
 ////////////////////////////////////////////////////////////
 pub async fn create_bundle_with_state(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     report: &MeasurementReport,
     state: MeasurementBundleState,
     pcr_set: &Option<PcrSet>,
 ) -> DatabaseResult<MeasurementBundle> {
-    // Get machine + profile information for the journal entry
-    // that needs to be associated with the bundle change.
-    let machine = crate::measured_boot::machine::from_id(txn, report.machine_id).await?;
+    let profile_id = profile_for_machine(txn, report.machine_id).await?;
+    create_bundle_for_profile(txn, report, profile_id, state, pcr_set).await
+}
+
+async fn profile_for_machine(
+    txn: &mut crate::Transaction<'_>,
+    machine_id: MachineId,
+) -> DatabaseResult<MeasurementSystemProfileId> {
+    let machine = crate::measured_boot::machine::from_id(txn, machine_id).await?;
     let discovery_attributes = crate::measured_boot::machine::discovery_attributes(&machine)?;
     let profile =
         crate::measured_boot::profile::match_from_attrs_or_new(txn, &discovery_attributes).await?;
+    Ok(profile.profile_id)
+}
 
+async fn check_report_profile(
+    txn: &mut crate::Transaction<'_>,
+    machine_id: MachineId,
+    evaluated_profile: MeasurementSystemProfileId,
+) -> DatabaseResult<()> {
+    let topology = super::interface::machine::try_lock_report_topology(txn, machine_id).await?;
+    let current = super::profile::match_topology(txn, topology).await?;
+    if current != Some(evaluated_profile) {
+        return Err(DatabaseError::UnconfirmedMeasurementProfile {
+            machine_id,
+            expected: evaluated_profile,
+            current,
+        });
+    }
+    Ok(())
+}
+
+async fn create_enrollment_bundle(
+    txn: &mut crate::Transaction<'_>,
+    report: &MeasurementReport,
+    evaluated_profile: MeasurementSystemProfileId,
+    pcr_set: &Option<PcrSet>,
+) -> DatabaseResult<MeasurementBundle> {
+    check_report_profile(txn, report.machine_id, evaluated_profile).await?;
+    create_bundle_for_profile(
+        txn,
+        report,
+        evaluated_profile,
+        MeasurementBundleState::Active,
+        pcr_set,
+    )
+    .await
+}
+
+async fn create_bundle_for_profile(
+    txn: &mut crate::Transaction<'_>,
+    report: &MeasurementReport,
+    profile_id: MeasurementSystemProfileId,
+    state: MeasurementBundleState,
+    pcr_set: &Option<PcrSet>,
+) -> DatabaseResult<MeasurementBundle> {
     // Convert the input MeasurementReportValueRecord entries
     // into a list of PcrRegisterValue entries for the purpose
     // of creating a new bundle.
@@ -456,7 +501,7 @@ pub async fn create_bundle_with_state(
         None => report.pcr_values(),
     };
 
-    crate::measured_boot::bundle::new(txn, profile.profile_id, None, &values, Some(state)).await
+    crate::measured_boot::bundle::new(txn, profile_id, None, &values, Some(state)).await
 }
 
 enum SameOrNot {

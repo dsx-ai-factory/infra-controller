@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -33,7 +33,7 @@ use opentelemetry::metrics::{Meter, MeterProvider};
 use opentelemetry_sdk::metrics;
 use prometheus::{Encoder, TextEncoder};
 use tokio::sync::{Mutex, watch};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tonic::async_trait;
 use tracing::info;
 
@@ -44,12 +44,16 @@ use crate::tests::common;
 // DPU machine ids for testing purposes
 const DPU_ID: &str = "fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg";
 const DEST_DPU_ID: &str = "fm100dsjd1vuk6gklgvh0ao8t7r7tk1pt101ub5ck0g3j7lqcm8h3rf1p8g";
+const LOSS_SUM_METRIC: &str = "forge_dpu_agent_network_loss_percentage_sum";
+const METRICS_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Debug)]
 struct State {
     num_get_dpu_ips: AtomicUsize,
 }
 
+/// One successful ping out of five records one latency sample and `0.8` loss.
 #[tokio::test]
 async fn test_network_monitor() -> eyre::Result<()> {
     let state: Arc<Mutex<State>> = Arc::new(Mutex::new(Default::default()));
@@ -67,16 +71,31 @@ async fn test_network_monitor() -> eyre::Result<()> {
         .with_state(state.clone());
     let (addr, join_handle) = common::run_grpc_server(app).await?;
 
+    let metrics_result = collect_network_monitor_metrics(&addr).await;
+    join_handle.abort();
+    if let Err(error) = join_handle.await
+        && !error.is_cancelled()
+    {
+        if let Err(metrics_error) = &metrics_result {
+            eprintln!("network monitor failed before mock API cleanup: {metrics_error:?}");
+        }
+        return Err(error).wrap_err("mock API task failed");
+    }
+
+    if let Some(test_meter) = metrics_result? {
+        verify_metrics(&test_meter);
+    }
+    Ok(())
+}
+
+/// Collects metrics and joins the monitor while its fixture is alive. The caller
+/// joins the mock API before returning setup, collection, or shutdown errors.
+/// Returns `None` when the shared fixture skips for a missing repository root.
+async fn collect_network_monitor_metrics(addr: &SocketAddr) -> Result<Option<TestMeter>> {
     let td = tempfile::tempdir()?;
     let agent_config_file = tempfile::NamedTempFile::new()?;
-    let opts = match common::setup_agent_run_env(&addr, &td, &agent_config_file, false) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => {
-            return Ok(());
-        }
-        Err(e) => {
-            return Err(e);
-        }
+    let Some(opts) = common::setup_agent_run_env(addr, &td, &agent_config_file, false)? else {
+        return Ok(None);
     };
 
     let (agent, _path) = match opts.config_path {
@@ -84,10 +103,12 @@ async fn test_network_monitor() -> eyre::Result<()> {
         None => (AgentConfig::default(), "default".to_string()),
         // development overrides
         Some(config_path) => (
-            AgentConfig::load_from(&config_path).wrap_err(format!(
-                "error loading agent configuration from {}",
-                config_path.display()
-            ))?,
+            AgentConfig::load_from(&config_path).wrap_err_with(|| {
+                format!(
+                    "error loading agent configuration from {}",
+                    config_path.display()
+                )
+            })?,
             config_path.display().to_string(),
         ),
     };
@@ -125,7 +146,7 @@ async fn test_network_monitor() -> eyre::Result<()> {
     );
 
     info!("Starting network monitor");
-    tokio::spawn(async move {
+    let mut monitor_handle = tokio::spawn(async move {
         network_monitor
             .run(
                 &forge_api_clone,
@@ -135,13 +156,61 @@ async fn test_network_monitor() -> eyre::Result<()> {
             .await
     });
 
-    sleep(Duration::from_secs(5)).await;
+    // For this one-peer cycle, loss is recorded after the latency sample, so
+    // seeing it means both values checked by `verify_metrics` are present.
+    let metrics_ready = timeout(METRICS_TIMEOUT, async {
+        while test_meter.formatted_metrics(LOSS_SUM_METRIC).is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .or_else(|error| {
+        // The last polling sleep can span the deadline after metrics arrive.
+        if test_meter.formatted_metrics(LOSS_SUM_METRIC).is_empty() {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    })
+    .wrap_err_with(|| {
+        format!(
+            "timed out waiting for network monitor metrics: {}",
+            test_meter.export_metrics()
+        )
+    })
+    .inspect_err(|error| eprintln!("{error:?}"));
+
+    // Finish the monitor before its API server, even when metrics never arrive.
     info!("Sending close signal");
-    let _ = close_sender.send(true);
+    let close_result = close_sender.send(true);
+    let monitor_result = timeout(SHUTDOWN_TIMEOUT, &mut monitor_handle).await;
+    if monitor_result.is_err() {
+        monitor_handle.abort();
+        if let Err(error) = monitor_handle.await
+            && !error.is_cancelled()
+        {
+            return Err(error).wrap_err("network monitor task failed");
+        }
+    }
+    monitor_result
+        .wrap_err("timed out stopping the network monitor")?
+        .wrap_err("network monitor task failed")?;
+    close_result.wrap_err("network monitor exited before shutdown was requested")?;
+    metrics_ready?;
 
-    join_handle.abort();
+    Ok(Some(test_meter))
+}
 
-    verify_metrics(&test_meter);
+#[test]
+fn test_network_monitor_loop_interval() -> Result<()> {
+    let monitor = NetworkMonitor::new(DPU_ID.parse()?, None, Arc::new(MockPinger));
+    carbide_test_support::value_scenarios!(run = |seconds| {
+        monitor.set_loop_interval(&Duration::from_secs(seconds))
+    };
+        "minimum interval" { 0 => Duration::from_secs(30), }
+        "exact boundary" { 30 => Duration::from_secs(30), }
+        "round up" { 31 => Duration::from_secs(60), }
+    );
     Ok(())
 }
 
@@ -202,14 +271,14 @@ fn verify_metrics(test_meter: &TestMeter) {
     }
 
     // Verify network_loss_percentage_sum
-    match test_meter.formatted_metric("forge_dpu_agent_network_loss_percentage_sum") {
+    match test_meter.formatted_metric(LOSS_SUM_METRIC) {
         Some(network_loss_percentage_sum) => {
             assert_eq!(
                 network_loss_percentage_sum, expected_network_loss_percentage_sum,
-                "forge_dpu_agent_network_loss_percentage_sum does not match"
+                "{LOSS_SUM_METRIC} does not match"
             );
         }
-        None => panic!("forge_dpu_agent_network_loss_percentage_sum metric not found"),
+        None => panic!("{LOSS_SUM_METRIC} metric not found"),
     }
 }
 

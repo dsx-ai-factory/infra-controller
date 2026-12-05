@@ -24,13 +24,14 @@ use std::path::PathBuf;
 use bmc_drivers::{Drivers, Rule, Rules};
 use bmc_vendor::BMCVendor;
 use carbide_authn::config::{AllowedCertCriteria, TrustConfig};
-use carbide_dpf::types::{DpfProxyDetails, DpuDeploymentType};
+use carbide_dpf::types::{DpfProxyDetails, DpfRegistryMirror, DpuDeploymentType};
 use carbide_firmware::FirmwareConfig;
 use carbide_firmware::defaults::{
     BF2_BMC_VERSION, BF2_CEC_VERSION, BF2_NIC_VERSION, BF2_UEFI_VERSION, BF3_BMC_VERSION,
     BF3_CEC_VERSION, BF3_NIC_VERSION, BF3_UEFI_VERSION,
 };
 use carbide_host_support::bootstrap_ca::BootstrapCaSource;
+pub use carbide_ib_fabric::config::UfmAuthMode;
 use carbide_ib_fabric::config::{IBFabricConfig, IbFabricDefinition};
 use carbide_machine_controller::config::power_manager::default_power_options;
 use carbide_machine_controller::config::{
@@ -296,8 +297,12 @@ pub struct CarbideConfig {
     /// FNN prefixes installed as floating blackhole routes in every VPC VRF.
     ///
     /// When omitted, this inherits `site_fabric_prefixes`, includes every retained tenant root,
-    /// and retains removed operator-managed roots until their VpcPrefixes and VPC-attached direct
-    /// NetworkPrefixes are hard-deleted. An explicit list is authoritative. Under mutual isolation,
+    /// and retains removed operator roots through exact VpcPrefix references, contained VpcPrefixes
+    /// without parentage, or contained VPC-attached direct NetworkPrefixes. A direct prefix retains
+    /// retiring roots while its segment exists and no Ready operator root fully covers it, including
+    /// during draining. Adding or restoring that coverage releases the retiring roots without deleting
+    /// the segment. VpcPrefix references remain until hard deletion.
+    /// An explicit list is authoritative. Under mutual isolation,
     /// each new tenant root requires an equal or broader explicit route. Startup and FNN DPU
     /// responses check the same coverage, including unused and Deleting tenant roots. Version
     /// output does not add tenant roots or check their coverage.
@@ -421,8 +426,9 @@ pub struct CarbideConfig {
     /// (e.g., "prod" or "fake").
     pub dpu_ipmi_tool_impl: Option<String>,
 
-    /// Number of retries when IPMI returns an error during
-    /// DPU reboot.
+    /// Total process attempts per command for the production IPMI tool; defaults to three.
+    /// Zero starts no process and returns an invalid-retry error. Queued instance
+    /// reboots use one bounded attempt independently of this legacy setting.
     pub dpu_ipmi_reboot_attempts: Option<u32>,
 
     /// Number of consecutive HTTP 401/403 responses from a BMC before the
@@ -487,6 +493,9 @@ pub struct CarbideConfig {
     /// handshake first.
     #[serde(default)]
     pub scout_boot_interface_correction_enabled: bool,
+
+    #[serde(default)]
+    pub maintenance_end_boot_config_recheck_enabled: bool,
 
     /// `ib_fabrics` defines the InfiniBand fabrics managed by the site.
     /// When `ib_config.enabled` is true, v2.4 accepts at most one fabric,
@@ -647,6 +656,10 @@ pub struct CarbideConfig {
     /// RackStateController related configuration parameter
     #[serde(default)]
     pub rack_state_controller: RackStateControllerConfig,
+
+    /// NVLink Domain controller scheduling, independent of the Rack controller.
+    #[serde(default)]
+    pub nvlink_domain_state_controller: NvLinkDomainStateControllerConfig,
 
     /// PowerShelfStateController related configuration parameter
     #[serde(default)]
@@ -909,9 +922,16 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub arm_pxe_boot_url_override: Option<String>,
 
-    /// Canonical PXE base URL
+    /// Scout firmware-download base, used when `nico_pxe_service_url` is absent or empty.
     #[serde(default = "default_pxe_public_base_url")]
     pub pxe_public_base_url: String,
+
+    /// Optional site-wide PXE service URL for Scout firmware downloads and DPU DHCP configuration.
+    /// A nonempty value takes precedence over `pxe_public_base_url` for firmware downloads.
+    /// Omitted by default; supplied strings, including empty values, are preserved.
+    /// Core reads this setting at startup, so changes require a restart.
+    #[serde(default)]
+    pub nico_pxe_service_url: Option<String>,
 
     /// Vendors for which the state controller should pin the UEFI HTTP boot
     /// URL on the BMC (via Redfish `HttpBootUri`) in addition to the existing
@@ -1313,8 +1333,9 @@ pub enum UfmCredentialSource {
     /// Local environment/file UFM entries are ignored.
     Backend,
     /// Read UFM credentials only from the local environment/file sources.
-    /// Every configured fabric must be present when IB management starts, and
-    /// persistent backend mutation is disabled.
+    /// Every configured fabric without explicit client-certificate authentication
+    /// must be present when IB management starts, and persistent backend mutation
+    /// is disabled.
     Local,
 }
 
@@ -1550,7 +1571,12 @@ impl CarbideConfig {
 
     pub fn machine_state_handler_site_config(&self) -> MachineStateHandlerSiteConfig {
         MachineStateHandlerSiteConfig {
-            pxe_public_base_url: self.pxe_public_base_url.clone(),
+            pxe_public_base_url: self
+                .nico_pxe_service_url
+                .as_ref()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(&self.pxe_public_base_url)
+                .clone(),
             firmware_global: self.firmware_global.clone(),
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
@@ -1646,10 +1672,12 @@ pub enum PerObjectStateMetricObjectType {
     VpcPrefix,
     SpdmAttestation,
     IbPartition,
+    NvlinkDomain,
+    ExtensionService,
 }
 
 impl PerObjectStateMetricObjectType {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Machine,
         Self::Switch,
         Self::Rack,
@@ -1658,6 +1686,8 @@ impl PerObjectStateMetricObjectType {
         Self::VpcPrefix,
         Self::SpdmAttestation,
         Self::IbPartition,
+        Self::NvlinkDomain,
+        Self::ExtensionService,
     ];
 
     /// The `object_type` label token; must match what the controllers record.
@@ -1671,6 +1701,8 @@ impl PerObjectStateMetricObjectType {
             Self::VpcPrefix => "vpc_prefix",
             Self::SpdmAttestation => "spdm_attestation",
             Self::IbPartition => "ib_partition",
+            Self::NvlinkDomain => "nvlink_domain",
+            Self::ExtensionService => "extension_service",
         }
     }
 }
@@ -2091,16 +2123,21 @@ fn default_dpf_pf_total_sf_reserved() -> u32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfConfig {
-    /// Enables DPF deployment.
-    #[serde(default)]
+    /// Enables DPF deployment. Defaults to true; set false to disable DPF explicitly.
+    #[serde(default = "default_to_true")]
     pub enabled: bool,
     /// Uses DPUService-based Service names and peer addresses in NICo's DHCP, FMDS,
     /// DPU-agent, and OTel charts. Defaults to false to preserve legacy naming.
+    /// Selects HBN and DTS `service.nameSource`: `dpuService` when true, otherwise `release`.
     /// Enable only with DPF 30.0 rc.4 or newer and HBN, DTS, and NICo chart versions
     /// that support this naming scheme.
     /// This site-wide value overrides per-service Helm values and is read at startup.
     #[serde(default, rename = "multiClusterSupport")]
     pub multi_cluster_support: bool,
+    /// Enables PCI switch emulation for DPU-emulated storage on all DPF deployments.
+    /// Changing this setting generates new flavors and can reprovision existing DPUs.
+    #[serde(default)]
+    pub enable_pci_switch_emulation: bool,
     /// Opts the DPF namespace into deployment-scoped DPUServiceInterfaces.
     /// BF3 sites (including BF3 GB200) and generic BF4 use the default
     /// unscoped mode; BF4 Astra requires this to be enabled. When enabled, initialization
@@ -2160,6 +2197,16 @@ pub struct DpfConfig {
     /// configured to route outbound HTTPS traffic through the specified proxy.
     #[serde(default)]
     pub proxy: Option<DpfProxyDetails>,
+    /// Containerd registry mirrors for the DPU. Each `[[dpf.registry_mirrors]]` entry adds
+    /// `/etc/containerd/certs.d/<upstream>/hosts.toml` to every deployment's DPUFlavor, so the
+    /// DPU pulls that registry's images from the mirror first and falls back to the upstream
+    /// registry. containerd on the DPU reads the files only when its registry `config_path`
+    /// includes `/etc/containerd/certs.d`, which is the default from containerd 2.2.
+    ///
+    /// WARNING: Changing this will generate a new DPUFlavor, reprovisioning every DPU at the
+    /// site.
+    #[serde(default)]
+    pub registry_mirrors: Vec<DpfRegistryMirror>,
     /// `bf.cfg` lines appended to every deployment's DPUFlavor `bfcfgParameters`.
     ///
     /// Each entry is passed through verbatim; NICo applies no quoting or interpretation. The
@@ -2186,8 +2233,9 @@ pub struct DpfConfig {
 impl Default for DpfConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             multi_cluster_support: false,
+            enable_pci_switch_emulation: false,
             deployment_scoped_service_interfaces: false,
             pf_total_sf_reserved: default_dpf_pf_total_sf_reserved(),
             dpu_service_sync_enabled: default_to_true(),
@@ -2196,6 +2244,7 @@ impl Default for DpfConfig {
             services: Box::default(),
             extra_services: Box::default(),
             proxy: None,
+            registry_mirrors: Vec::new(),
             extra_bfcfg_parameters: Vec::new(),
             deployments: DpfDeploymentsConfig::default(),
         }
@@ -2304,7 +2353,7 @@ impl DpfConfig {
 }
 
 fn default_dpf_bfb_url() -> String {
-    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.5.0-89_26.07_ubuntu-24.04_64k_prod.bfb".to_string()
+    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.0-86_26.10_ubuntu-24.04_64k_prod.bfb".to_string()
 }
 
 fn default_dpf_deployment_name() -> String {
@@ -2549,6 +2598,8 @@ pub struct DpfServiceConfig {
     pub docker_image_pull_secret: Option<String>,
     /// Chart-native values deep-merged over NICo's generated template values.
     /// Tables merge recursively. Scalars and arrays replace generated values.
+    /// For HBN and DTS, `multiClusterSupport` overrides `service.nameSource` after merging:
+    /// `dpuService` when enabled, or `release` when disabled or omitted.
     #[serde(default)]
     pub extra_helm_values: Option<serde_json::Map<String, serde_json::Value>>,
 }
@@ -2700,16 +2751,18 @@ pub struct DpfDeploymentConfig {
     /// Label key applied to DPUNode CRs for this deployment's node selector.
     pub node_label_key: String,
     /// Operator-declared SF ceiling per parent PF (default 126).
-    /// Must be positive and bounds the generated pool when BF3/generic BF4 service slots are enabled.
-    /// Ignored with zero slots; GB200 uses its fixed 128-SF profile and Astra ignores this field.
-    /// The platform's SF BAR size gives the allocation, not physical firmware qualification.
+    /// Must be positive and bounds the generated pool when BF3 or BF4 service slots are enabled.
+    /// Astra also applies it to nonzero independent SF headroom. Ignored with zero slots and
+    /// headroom on Astra, or zero slots on BF3/generic BF4; GB200 uses its fixed 128-SF profile.
+    /// BF4 uses 16 MiB per SF per PF; the ceiling declares an envelope, not physical qualification.
     #[serde(default = "default_dpf_max_sf_per_pf")]
     pub max_sf_per_pf: u32,
     /// Address families whose external DHCP CNI and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
-    /// BF3 GB200. Registration is enabled globally when any supported non-Astra
-    /// deployment enables a family; omission retains this deployment and any
-    /// derivative in the map with no enabled family.
+    /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
+    /// Registration is enabled globally when any supported deployment enables an
+    /// implemented family (IPv4 only). IPv6 registrations remain deferred.
+    /// Omission retains this deployment and any derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
     /// Optional per-deployment override of the mandatory Helm services. When set,
@@ -3775,6 +3828,29 @@ impl CarbideConfig {
     /// Returns a version of CarbideConfig where secrets are erased
     pub fn redacted(&self) -> Self {
         let mut config = self.clone();
+        // Figment retains the original values for provenance. Debug output of
+        // the diagnostic copy must not print them alongside the redacted fields.
+        config.config_ctx = None;
+        for model in config
+            .host_models
+            .values_mut()
+            .chain(config.dpu_config.dpu_models.values_mut())
+        {
+            for component in model.components.values_mut() {
+                for entry in &mut component.known_firmware {
+                    let script = entry.scout.as_mut().and_then(|scout| scout.script.as_mut());
+                    for url in entry.url.iter_mut().chain(
+                        entry
+                            .files
+                            .iter_mut()
+                            .chain(script)
+                            .filter_map(|artifact| artifact.url.as_mut()),
+                    ) {
+                        *url = model::firmware::loggable_url(url);
+                    }
+                }
+            }
+        }
         if let Some(host_index) = config.database_url.find('@') {
             let host = config.database_url.split_at(host_index).1;
             config.database_url = format!("postgres://redacted{host}");
@@ -3894,34 +3970,15 @@ impl CarbideConfig {
             self.dpu_config.service_vpc_slot_count == 0 || self.site_global_vpc_vni.is_none(),
             "dpu_config.service_vpc_slot_count requires site_global_vpc_vni to be unset because service VPCs require distinct HBN VRFs"
         );
-        let supported_family_enabled = !self
+        let supported_family_enabled = self
             .dpf
             .deployments
-            .bf3
-            .service_vpc_enabled_address_families
-            .is_empty()
-            || self
-                .dpf
-                .deployments
-                .bf4_generic
-                .as_ref()
-                .is_some_and(|deployment| {
-                    !deployment.service_vpc_enabled_address_families.is_empty()
-                });
+            .all()
+            .iter()
+            .any(|(_, deployment)| !deployment.service_vpc_enabled_address_families.is_empty());
         eyre::ensure!(
             !supported_family_enabled || self.dpu_config.service_vpc_slot_count > 0,
             "dpf deployment service_vpc_enabled_address_families requires service_vpc_slot_count > 0"
-        );
-        eyre::ensure!(
-            self.dpf
-                .deployments
-                .bf4_astra
-                .as_ref()
-                .is_none_or(|deployment| deployment
-                    .service_vpc_enabled_address_families
-                    .is_empty()),
-            // xtask:allow-error-case: BF4 Astra is a deployment name
-            "BF4 Astra does not support service_vpc_enabled_address_families"
         );
         Ok(())
     }
@@ -4269,6 +4326,15 @@ pub struct PowerShelfStateControllerConfig {
     /// ```
     #[serde(default)]
     pub rack_firmware_reprovisioning_enabled: bool,
+}
+
+/// NVLink Domain controller scheduling configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NvLinkDomainStateControllerConfig {
+    /// Common scheduling and concurrency settings; defaults match Rack.
+    #[serde(default)]
+    pub controller: StateControllerConfig,
 }
 
 /// RackStateController related config
@@ -5153,7 +5219,7 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
             metrics_endpoint: value
                 .metrics_endpoint
                 .map(|x| x.to_string())
-                .unwrap_or("NA".to_string()),
+                .unwrap_or_else(|| "NA".to_string()),
             database_url: value.database_url,
             max_database_connections: value.max_database_connections,
             enable_ip_fabric: value.ib_config.unwrap_or_default().enabled,
@@ -5188,7 +5254,9 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
                 .keys()
                 .cloned()
                 .collect_vec(),
-            dpu_ipmi_tool_impl: value.dpu_ipmi_tool_impl.unwrap_or("Not Set".to_string()),
+            dpu_ipmi_tool_impl: value
+                .dpu_ipmi_tool_impl
+                .unwrap_or_else(|| "Not Set".to_string()),
             dpu_ipmi_reboot_attempt: value.dpu_ipmi_reboot_attempts.unwrap_or_default(),
             initial_domain_name: value.initial_domain_name,
             sitename: value.sitename,
@@ -5627,6 +5695,36 @@ mod tests {
     use model::vpc::VpcRoutingProfileOverrides;
 
     use super::*;
+
+    #[test]
+    fn per_object_state_metrics_accepts_controller_types() {
+        for token in ["nvlink_domain", "extension_service"] {
+            let config: PerObjectStateMetricsConfig =
+                toml::from_str(&format!("enabled = true\nobject_types = [\"{token}\"]")).unwrap();
+            assert!(config.enabled);
+            assert_eq!(config.object_types.len(), 1);
+            let object_type = config.object_types[0];
+            assert_eq!(object_type.as_str(), token);
+            assert_eq!(serde_json::to_value(object_type).unwrap(), token);
+            assert!(
+                PerObjectStateMetricsConfig::default()
+                    .object_types
+                    .contains(&object_type)
+            );
+        }
+    }
+
+    #[test]
+    fn per_object_state_metrics_defaults_include_extension_services() {
+        let config: PerObjectStateMetricsConfig = toml::from_str("enabled = true").unwrap();
+        assert!(config.enabled);
+        assert!(
+            config
+                .object_types
+                .iter()
+                .any(|object_type| object_type.as_str() == "extension_service")
+        );
+    }
 
     /// Disabling both bearer tokens and machine mTLS would lock every node out
     /// of the API; validation must refuse the combination, and each mechanism
@@ -6744,6 +6842,7 @@ path = "credentials.yaml"
             polling_bios_setup_stuck_threshold: Duration::minutes(15),
             boot_interface_observation_interval: Duration::hours(2),
             full_lockdown_recovery_enabled: true,
+            instance_reboot_queue_enabled: true,
         };
 
         let config_str = serde_json::to_string(&input).unwrap();
@@ -6795,6 +6894,7 @@ path = "credentials.yaml"
                 polling_bios_setup_stuck_threshold: Duration::minutes(15),
                 boot_interface_observation_interval: Duration::hours(2),
                 full_lockdown_recovery_enabled: false,
+                instance_reboot_queue_enabled: false,
             }
         );
     }
@@ -6821,6 +6921,7 @@ path = "credentials.yaml"
                 polling_bios_setup_stuck_threshold: Duration::minutes(15),
                 boot_interface_observation_interval: Duration::minutes(10),
                 full_lockdown_recovery_enabled: false,
+                instance_reboot_queue_enabled: false,
             }
         );
     }
@@ -7048,7 +7149,7 @@ path = "credentials.yaml"
         );
     }
 
-    /// Verifies family enablement requires fixed capacity and excludes Astra deployments.
+    /// Verifies BF3 and Astra family enablement require fixed capacity and Astra does not enable BF3.
     /// These startup failures prevent a declaration from advertising infrastructure it cannot
     /// safely use.
     #[test]
@@ -7080,7 +7181,13 @@ path = "credentials.yaml"
         config.dpu_config.service_vpc_slot_count = 1;
         assert!(config.validate_service_vpc_slots().is_ok());
 
-        // Astra uses a separate networking model and must not opt into the slot-backed declaration.
+        // An Astra-only family declaration must satisfy the same fixed-slot requirement.
+        config
+            .dpf
+            .deployments
+            .bf3
+            .service_vpc_enabled_address_families = Default::default();
+        config.dpu_config.service_vpc_slot_count = 0;
         let astra = DpfDeploymentConfig {
             service_vpc_enabled_address_families: [ServiceVpcAddressFamily::Ipv4]
                 .into_iter()
@@ -7093,7 +7200,22 @@ path = "credentials.yaml"
                 .validate_service_vpc_slots()
                 .unwrap_err()
                 .to_string()
-                .contains("BF4 Astra")
+                .contains("requires service_vpc_slot_count > 0")
+        );
+
+        // One dormant slot enables Astra's declaration without authorizing either BF3 class.
+        config.dpu_config.service_vpc_slot_count = 1;
+        assert!(config.validate_service_vpc_slots().is_ok());
+        assert_eq!(
+            config.dpf.deployments.service_vpc_address_families(),
+            BTreeMap::from([
+                (DpuDeploymentType::Bf3, BTreeSet::new()),
+                (DpuDeploymentType::Bf3Gb200, BTreeSet::new()),
+                (
+                    DpuDeploymentType::Bf4Astra,
+                    BTreeSet::from([ServiceVpcAddressFamily::Ipv4])
+                ),
+            ])
         );
     }
 
@@ -7515,6 +7637,56 @@ path = "credentials.yaml"
         );
     }
 
+    /// Both startup diagnostics and the admin configuration view use this projection.
+    #[test]
+    fn redact_config_firmware_urls() {
+        let url = "https://user:private-password@example.com/image?private-token#private-fragment";
+        let source = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+            .merge(Toml::string(&format!(
+                r#"
+                [host_models.test]
+                vendor = "Dell"
+                model = "test"
+                [host_models.test.components.bmc]
+                current_version_reported_as = "BMC"
+                [[host_models.test.components.bmc.known_firmware]]
+                version = "1.2.3"
+                url = "{url}"
+                files = [{{url = "{url}", sha256 = "digest"}}]
+                [host_models.test.components.bmc.known_firmware.scout]
+                script = {{url = "{url}", sha256 = "{digest}"}}
+                execution_timeout_seconds = 30
+                artifact_download_timeout_seconds = 30
+            "#,
+                digest = "01".repeat(32)
+            )));
+        let mut config: CarbideConfig = source.extract().unwrap();
+        config.config_ctx = Some(source);
+        config.dpu_config.dpu_models = config.host_models.clone();
+
+        let diagnostic = config.redacted();
+        assert!(!format!("{diagnostic:?}").contains("private-"));
+        let json = serde_json::to_value(diagnostic).unwrap();
+        for models in [&json["host_models"], &json["dpu_config"]["dpu_models"]] {
+            let entry = &models["test"]["components"]["bmc"]["known_firmware"][0];
+            for value in [
+                &entry["url"],
+                &entry["files"][0]["url"],
+                &entry["scout"]["script"]["url"],
+            ] {
+                assert_eq!(value, "https://example.com/image");
+            }
+        }
+        // Downloaders still read the original configuration.
+        assert_eq!(
+            config.host_models["test"].components[&FirmwareComponentType::Bmc].known_firmware[0]
+                .url
+                .as_deref(),
+            Some(url)
+        );
+    }
+
     /// Verifies omitted configuration retains shipping defaults so service-VPC admission stays restrictive.
     #[test]
     fn deserialize_min_config() {
@@ -7530,6 +7702,8 @@ path = "credentials.yaml"
             0
         );
         assert!(!config.dpu_config.allow_service_vpc_tenant_overlap);
+        // Omitted headroom must not change Astra's SF commitment.
+        assert_eq!(config.dpu_config.additional_managed_sf, 0);
         assert_eq!(config.dpf.deployments.bf3.max_sf_per_pf, 126);
         assert_eq!(config.listen, "[::]:1081".parse().unwrap());
         assert_eq!(config.metrics_endpoint, None);
@@ -7577,6 +7751,7 @@ path = "credentials.yaml"
         assert_eq!(config.dhcpv6_server_preference, None);
         assert!(!config.allow_insecure_discovery);
         assert!(!config.scout_boot_interface_correction_enabled);
+        assert!(!config.maintenance_end_boot_config_recheck_enabled);
         assert!(config.route_servers.is_empty());
         assert!(config.tls.is_none());
         assert!(config.auth.is_none());
@@ -7673,6 +7848,59 @@ path = "credentials.yaml"
                     .extract()
                     .unwrap();
                 config.allow_insecure_discovery
+            },
+        );
+    }
+
+    #[test]
+    fn nico_pxe_service_url_preserves_value_and_selects_firmware_base() {
+        check_values(
+            [
+                Check {
+                    scenario: "omitted",
+                    input: "",
+                    expect: (None, default_pxe_public_base_url()),
+                },
+                Check {
+                    scenario: "legacy URL without discovery",
+                    input: r#"pxe_public_base_url = "http://legacy.example:8080""#,
+                    expect: (None, "http://legacy.example:8080".to_string()),
+                },
+                Check {
+                    scenario: "empty discovery retains legacy URL",
+                    input: "nico_pxe_service_url = \"\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some(String::new()),
+                        "http://legacy.example:8080".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "unchanged URL",
+                    input: r#"nico_pxe_service_url = "http://Boot.Example:8080/""#,
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "discovery URL overrides legacy URL",
+                    input: "nico_pxe_service_url = \"http://Boot.Example:8080/\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+            ],
+            |patch| {
+                let config: CarbideConfig = Figment::new()
+                    .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                    .merge(Toml::string(patch))
+                    .extract()
+                    .unwrap();
+                let firmware_base = config
+                    .machine_state_handler_site_config()
+                    .pxe_public_base_url;
+                (config.nico_pxe_service_url, firmware_base)
             },
         );
     }
@@ -8778,7 +9006,7 @@ mqtt_endpoint = "mqtt.forge"
                 dpa_config.astra.underlay_ip_rail_id_bit_len,
                 dpa_config.astra.underlay_ip_software_plane_id_bit_len,
             ),
-            (16, 13, 4, 8)
+            (16, 13, 3, 2)
         );
     }
 
@@ -8848,6 +9076,7 @@ additional_managed_sf = 2
 
     /// Verifies partial DPU blocks keep service-VPC defaults independent so setting slots,
     /// `additional_managed_sf`, or overlap cannot enable any omitted service-VPC setting.
+    /// Omitted headroom stays zero to avoid reserving Astra SFs without an explicit headroom setting.
     #[test]
     fn service_vpc_counts_default_independently() {
         value_scenarios!(
@@ -8858,19 +9087,20 @@ additional_managed_sf = 2
                     config.service_vpc_slot_count,
                     config.max_active_service_vpc_interfaces_per_dpu,
                     config.allow_service_vpc_tenant_overlap,
+                    config.additional_managed_sf,
                 )
             };
             "partial service configuration" {
-                // An explicitly empty block retains both disabled counts.
-                "" => (0, 0, false),
+                // An explicitly empty block retains both disabled counts and zero independent headroom.
+                "" => (0, 0, false, 0),
                 // Generic capacity remains independent of service-VPC provisioning and admission.
-                "additional_managed_sf = 5" => (0, 0, false),
+                "additional_managed_sf = 5" => (0, 0, false, 5),
                 // Slots may be provisioned before any endpoint admission is enabled.
-                "service_vpc_slot_count = 5" => (5, 0, false),
+                "service_vpc_slot_count = 5" => (5, 0, false, 0),
                 // Explicit false retains the same restrictive overlap policy as omission.
-                "allow_service_vpc_tenant_overlap = false" => (0, 0, false),
+                "allow_service_vpc_tenant_overlap = false" => (0, 0, false, 0),
                 // The overlap escape hatch is independent of physical service capacity.
-                "allow_service_vpc_tenant_overlap = true" => (0, 0, true),
+                "allow_service_vpc_tenant_overlap = true" => (0, 0, true, 0),
             }
         );
     }
@@ -9073,6 +9303,28 @@ firmware_url = "https://firmware.example.com/fw-b.bin"
             .unwrap();
 
         assert!(config.supernic_firmware_profiles.is_empty());
+    }
+
+    #[test]
+    fn dpf_enabled_defaults_to_true_and_accepts_false() {
+        assert!(DpfConfig::default().enabled);
+        value_scenarios!(
+            run = |overrides: &str| {
+                Figment::new()
+                    .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                    .merge(Toml::string(overrides))
+                    .extract::<CarbideConfig>()
+                    .expect("valid DPF configuration")
+                    .dpf.enabled
+            };
+            "DPF is enabled by default" {
+                "" => true,
+                "[dpf]" => true,
+            }
+            "DPF can be explicitly disabled" {
+                "[dpf]\nenabled = false" => false,
+            }
+        );
     }
 
     #[test]
@@ -9298,6 +9550,85 @@ sign_proxy_url = "http://dsx-imds.dpf-operator-system.svc.cluster.local:8080"
             "configured order is preserved" {
                 "extra_bfcfg_parameters = [\"FIRST=1\", \"SECOND=2\"]\n"
                     => vec!["FIRST=1".to_string(), "SECOND=2".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn dpf_registry_mirrors_parse_from_an_array_of_tables() {
+        // (upstream, mirror, override_path, server, ca_pem, dial_timeout) of every parsed entry.
+        type Entry = (
+            String,
+            String,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let parse = |body: &str| -> Result<Vec<Entry>, ()> {
+            let config = toml::from_str::<DpfConfig>(body).map_err(drop)?;
+            Ok(config
+                .registry_mirrors
+                .into_iter()
+                .map(|m| {
+                    (
+                        m.upstream,
+                        m.mirror,
+                        m.override_path,
+                        m.server,
+                        m.ca_pem,
+                        m.dial_timeout,
+                    )
+                })
+                .collect())
+        };
+
+        scenarios!(
+            run = |body: &str| parse(body);
+
+            "absent key defaults to no mirrors" {
+                "enabled = true\n" => Yields(vec![]),
+            }
+
+            "only upstream and mirror are required" {
+                "[[registry_mirrors]]\n\
+                 upstream = \"nvcr.io\"\n\
+                 mirror = \"https://registry.example.com\"\n" => Yields(vec![(
+                    "nvcr.io".to_string(),
+                    "https://registry.example.com".to_string(),
+                    false,
+                    None,
+                    None,
+                    None,
+                )]),
+            }
+
+            "every field is carried through" {
+                "[[registry_mirrors]]\n\
+                 upstream = \"nvcr.io\"\n\
+                 mirror = \"https://registry.example.com/v2/nvcr-cache\"\n\
+                 override_path = true\n\
+                 server = \"https://nvcr.io\"\n\
+                 ca_pem = \"-----BEGIN CERTIFICATE-----\"\n\
+                 dial_timeout = \"5s\"\n" => Yields(vec![(
+                    "nvcr.io".to_string(),
+                    "https://registry.example.com/v2/nvcr-cache".to_string(),
+                    true,
+                    Some("https://nvcr.io".to_string()),
+                    Some("-----BEGIN CERTIFICATE-----".to_string()),
+                    Some("5s".to_string()),
+                )]),
+            }
+
+            "missing mirror is rejected" {
+                "[[registry_mirrors]]\nupstream = \"nvcr.io\"\n" => Fails,
+            }
+
+            "unknown key is rejected" {
+                "[[registry_mirrors]]\n\
+                 upstream = \"nvcr.io\"\n\
+                 mirror = \"https://registry.example.com\"\n\
+                 skip_verify = true\n" => Fails,
             }
         );
     }
@@ -10115,6 +10446,19 @@ helm_repo_url = "oci://registry.example.test/doca"
             extra_bfcfg_parameters: Vec::new(),
             enable_delay_host_init: false,
         }
+    }
+
+    #[test]
+    fn dpf_pci_switch_emulation_is_opt_in() {
+        assert!(!DpfConfig::default().enable_pci_switch_emulation);
+        value_scenarios!(
+            run = |input: &str| toml::from_str::<DpfConfig>(input).unwrap().enable_pci_switch_emulation;
+            "PCI switch emulation" {
+                "" => false,
+                "enable_pci_switch_emulation = false" => false,
+                "enable_pci_switch_emulation = true" => true,
+            }
+        );
     }
 
     #[test]

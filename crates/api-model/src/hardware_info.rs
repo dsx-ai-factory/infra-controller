@@ -24,6 +24,7 @@ use std::str::FromStr;
 use base64::prelude::*;
 use carbide_utils::arch::CpuArchitecture;
 use carbide_uuid::nvlink::NvLinkDomainId;
+use itertools::Itertools;
 use mac_address::{MacAddress, MacParseError};
 use serde::{Deserialize, Serialize};
 
@@ -200,6 +201,8 @@ pub struct PciDeviceProperties {
     pub description: Option<String>,
     #[serde(default)]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +215,8 @@ pub struct Gpu {
     pub total_memory: String,
     pub frequency: String,
     pub pci_bus_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pci_device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_info: Option<GpuPlatformInfo>,
 }
@@ -376,7 +381,10 @@ impl Serialize for TpmEkCertificate {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(&BASE64_STANDARD.encode(self.as_bytes()))
+        serializer.collect_str(&base64::display::Base64Display::new(
+            self.as_bytes(),
+            &BASE64_STANDARD,
+        ))
     }
 }
 
@@ -385,13 +393,29 @@ impl<'de> Deserialize<'de> for TpmEkCertificate {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::Error;
+        struct StringVisitor;
 
-        let str_value = String::deserialize(deserializer)?;
-        let bytes = BASE64_STANDARD
-            .decode(str_value)
-            .map_err(|err| Error::custom(err.to_string()))?;
-        Ok(Self(bytes))
+        impl serde::de::Visitor<'_> for StringVisitor {
+            type Value = Result<TpmEkCertificate, base64::DecodeError>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(BASE64_STANDARD.decode(value).map(TpmEkCertificate))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(value), &self))?;
+                self.visit_str(value)
+            }
+        }
+
+        deserializer
+            .deserialize_string(StringVisitor)?
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -504,18 +528,16 @@ pub fn is_mnnvl_capable_gpu(gpu: &Gpu, dmi_product_name: Option<&str>) -> bool {
 pub fn mnnvl_gpu_name_sql_like_conditions() -> String {
     let gpu_name_conditions = MNNVL_KNOWN_GPU_NAMES
         .iter()
-        .map(|marker| format!("gpu->>'name' LIKE '%{marker}%'"))
-        .collect::<Vec<_>>()
-        .join("\n                      OR ");
+        .format_with("\n                      OR ", |marker, f| {
+            f(&format_args!("gpu->>'name' LIKE '%{marker}%'"))
+        });
     let dmi_product_name_conditions = MNNVL_KNOWN_GPU_NAMES
         .iter()
-        .map(|marker| {
-            format!(
+        .format_with("\n                      OR ", |marker, f| {
+            f(&format_args!(
                 "mt.topology->'discovery_data'->'Info'->'dmi_data'->>'product_name' LIKE '%{marker}%'"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n                      OR ");
+            ))
+        });
     format!("{gpu_name_conditions}\n                      OR {dmi_product_name_conditions}")
 }
 
@@ -755,6 +777,7 @@ mod tests {
                 numa_node: 0,
                 description: None,
                 slot: None,
+                device_id: None,
             }
         );
 
@@ -765,6 +788,7 @@ mod tests {
             numa_node: 3,
             description: Some("desc1".to_string()),
             slot: Some("0000:4b:00.0".to_string()),
+            device_id: None,
         };
 
         let serialized = serde_json::to_string(&props1).unwrap();
@@ -775,6 +799,57 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PciDeviceProperties>(&serialized).unwrap(),
             props1
+        );
+    }
+
+    // Stored hardware info written before device ids existed must decode to the
+    // field defaults and must not gain the keys when written back; populated ids
+    // must survive a JSON round-trip. Each row yields (decoded id, key present
+    // after re-serialization, re-decoded value equals the decoded one).
+    #[test]
+    fn device_id_json_round_trip() {
+        value_scenarios!(
+            run = |json: &str| {
+                let gpu: Gpu = serde_json::from_str(json).unwrap();
+                let written = serde_json::to_string(&gpu).unwrap();
+                (
+                    gpu.pci_device_id.clone(),
+                    written.contains("\"pci_device_id\""),
+                    serde_json::from_str::<Gpu>(&written).unwrap() == gpu,
+                )
+            };
+            "gpu stored before device ids defaults to empty and is not written back" {
+                r#"{"name":"NVIDIA H100","serial":"s","driver_version":"d","vbios_version":"v",
+                    "inforom_version":"i","total_memory":"m","frequency":"f",
+                    "pci_bus_id":"00000000:17:00.0"}"# => (String::new(), false, true),
+            }
+
+            "gpu with a device id round-trips it" {
+                r#"{"name":"NVIDIA H100","serial":"s","driver_version":"d","vbios_version":"v",
+                    "inforom_version":"i","total_memory":"m","frequency":"f",
+                    "pci_bus_id":"00000000:17:00.0","pci_device_id":"0x2330"}"# =>
+                    ("0x2330".to_string(), true, true),
+            }
+        );
+
+        value_scenarios!(
+            run = |json: &str| {
+                let props: PciDeviceProperties = serde_json::from_str(json).unwrap();
+                let written = serde_json::to_string(&props).unwrap();
+                (
+                    props.device_id.clone(),
+                    written.contains("\"device_id\""),
+                    serde_json::from_str::<PciDeviceProperties>(&written).unwrap() == props,
+                )
+            };
+            // Stored PCI properties without device_id are covered by
+            // serialize_pci_dev_properties (decode to None, not written back).
+            "pci properties with a device id round-trip it" {
+                r#"{"vendor":"Mellanox Technologies","device":"MT2910 Family [ConnectX-7]",
+                    "path":"/devices/pci0000:00/0000:00:01.0","numa_node":0,
+                    "slot":"0000:03:00.0","device_id":"0x1021"}"# =>
+                    (Some("0x1021".to_string()), true, true),
+            }
         );
     }
 
@@ -1062,6 +1137,7 @@ mod tests {
             frequency: String::new(),
             pci_bus_id: String::new(),
             platform_info: None,
+            pci_device_id: String::new(),
         }
     }
 
@@ -1083,6 +1159,7 @@ mod tests {
                 module_id: 1,
                 fabric_guid: "0x1".to_string(),
             }),
+            pci_device_id: String::new(),
         }
     }
 
@@ -1104,6 +1181,7 @@ mod tests {
                         frequency: String::new(),
                         pci_bus_id: String::new(),
                         platform_info: None,
+                        pci_device_id: String::new(),
                     });
                 }
                 info.is_mnnvl_capable()

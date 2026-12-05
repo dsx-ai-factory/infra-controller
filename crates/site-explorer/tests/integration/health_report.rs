@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,9 +24,10 @@ use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer
 use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
 use carbide_test_harness::prelude::*;
 use carbide_uuid::machine::MachineId;
+use db::TransactionVending as _;
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::machine::machine_search_config::MachineSearchConfig;
-use model::site_explorer::EndpointExplorationError;
+use model::site_explorer::{EndpointExplorationError, EndpointType};
 use rpc::forge::forge_server::Forge;
 use tonic::Request;
 
@@ -95,6 +97,45 @@ async fn find_machine(
     assert_eq!(machines.len(), 1);
 
     Ok(machines.remove(0))
+}
+
+/// Reads Site Explorer's persisted report before the public health projection can merge duplicate alerts.
+async fn stored_explorer_report(
+    pool: &PgPool,
+    machine_id: MachineId,
+) -> Result<Option<health_report::HealthReport>, Box<dyn std::error::Error>> {
+    Ok(
+        db::machine::find_one(pool, &machine_id, MachineSearchConfig::default())
+            .await?
+            .expect("the managed host remains saved")
+            .site_explorer_health_report()
+            .cloned(),
+    )
+}
+
+/// Uses the public allocation paths so both families belong to one managed
+/// underlay and the existing BMC interface keeps its machine association.
+async fn add_ipv6_bmc_address(
+    api: &Api,
+    pool: &PgPool,
+    ipv4: IpAddr,
+    ipv6: IpAddr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let interface = db::machine_interface_address::find_by_address(pool, ipv4)
+        .await?
+        .expect("the host has a BMC interface");
+    api.add_network_segment_prefix(Request::new(rpc::forge::AddNetworkSegmentPrefixRequest {
+        network_segment_id: Some(interface.segment_id),
+        prefix: "2001:db8::/64".to_string(),
+        ..Default::default()
+    }))
+    .await?;
+    api.assign_static_address(Request::new(rpc::forge::AssignStaticAddressRequest {
+        interface_id: Some(interface.id),
+        ip_address: ipv6.to_string(),
+    }))
+    .await?;
+    Ok(())
 }
 
 #[sqlx_test]
@@ -198,6 +239,187 @@ async fn test_site_explorer_health_report(pool: PgPool) -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// A transient IPv4 timeout must not inherit an IPv6 refusal's severity or start time.
+/// Repeated audits retain both diagnoses until the corresponding endpoints recover.
+#[sqlx_test]
+async fn test_dual_stack_bmc_health_preserves_active_alerts(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_resource_pools(ResourcePoolBuilder::default().build())
+        .build()
+        .await;
+    let domain = test_harness.test_domain().await;
+    let network_controller = test_harness.network_controller();
+    let underlay_segment = network_controller.create_underlay_segment(&domain).await;
+    network_controller.create_admin_segment(&domain).await;
+    let explorer = test_site_explorer(
+        &test_harness,
+        SiteExplorerConfig {
+            // All three IPv4 timeouts below remain transient, even as their count increases.
+            exploration_timeouts_before_prevent_allocations: 4,
+            ..health_site_explorer_config()
+        },
+    );
+    let (created_host, build_data) = test_harness
+        .managed_host_builder(&explorer, underlay_segment)
+        .with_dpu_network_status_reported()
+        .build()
+        .await;
+    let ipv4 = build_data.host_bmc_ip();
+    let ipv6 = "2001:db8::20".parse()?;
+    let successful_report = db::explored_endpoints::find_report_by_ip(&pool, ipv4)
+        .await?
+        .expect("the ingested host has a BMC report");
+    add_ipv6_bmc_address(test_harness.api(), &pool, ipv4, ipv6).await?;
+    explorer.insert_endpoints(vec![(ipv6, successful_report.clone())]);
+    explorer.run_single_iteration().await?;
+
+    let ipv4_timeout = EndpointExplorationError::ConnectionTimeout {
+        details: "IPv4 chassis query".to_string(),
+        consecutive_count: 1,
+    };
+    let ipv6_refusal = EndpointExplorationError::ConnectionRefused {
+        details: "Redfish listener refused the probe".to_string(),
+    };
+    // Give the real IPv6-only failure a known historical start so matching alerts by ID
+    // alone cannot pass merely because the two probes happened close together.
+    explorer.insert_endpoint_result(ipv6, Err(ipv6_refusal.clone()));
+    explorer.run_single_iteration().await?;
+    let machine_id = created_host.host.id.into();
+    let mut ipv6_only = stored_explorer_report(&pool, machine_id)
+        .await?
+        .expect("the IPv6 refusal was persisted even though IPv4 is healthy");
+    let [alert] = ipv6_only.alerts.as_mut_slice() else {
+        panic!("expected only the IPv6 refusal, got {ipv6_only:?}");
+    };
+    assert_eq!(alert.target, Some(ipv6.to_string()));
+    alert.in_alert_since = Some(chrono::DateTime::UNIX_EPOCH);
+    let mut txn = pool.txn_begin().await?;
+    db::machine::update_site_explorer_health_report(txn.as_pgconn(), &machine_id, &ipv6_only)
+        .await?;
+    txn.commit().await?;
+
+    let mut previous_report = Some(ipv6_only);
+    for (scenario, failing_addresses) in [
+        // A healthy IPv4 alias must not clear the persistent IPv6 failure on the next audit.
+        ("unchanged IPv6 failure", vec![ipv6]),
+        // The new IPv4 failure shares the alert ID, but not the target, severity, or start.
+        ("both addresses fail", vec![ipv4, ipv6]),
+        // A second timeout is still transient; the raw two-alert report should not change.
+        ("unchanged dual failure", vec![ipv4, ipv6]),
+        // Only the recovered target disappears.
+        ("IPv6 recovers", vec![ipv4]),
+        // Remove the stored Site Explorer report when its last alert clears.
+        ("IPv4 also recovers", vec![]),
+        // Healthy probes must not recreate an empty report.
+        ("both stay healthy", vec![]),
+    ] {
+        for (address, failure) in [(ipv4, &ipv4_timeout), (ipv6, &ipv6_refusal)] {
+            explorer.insert_endpoint_result(
+                address,
+                if failing_addresses.contains(&address) {
+                    Err(failure.clone())
+                } else {
+                    Ok(successful_report.clone())
+                },
+            );
+        }
+        let previous_call_count = explorer.endpoint_explorer().explore_endpoint_call_count();
+        explorer.run_single_iteration().await?;
+        {
+            let calls = explorer
+                .endpoint_explorer()
+                .explore_endpoint_calls
+                .lock()
+                .unwrap();
+            for address in [ipv4, ipv6] {
+                assert!(
+                    calls[previous_call_count..]
+                        .iter()
+                        .any(|call| call.ip_address == address),
+                    "{scenario}: {address} was not probed"
+                );
+            }
+        }
+
+        let report = stored_explorer_report(&pool, machine_id).await?;
+        if failing_addresses.is_empty() {
+            assert!(
+                report.is_none(),
+                "{scenario}: the recovered report was not removed"
+            );
+        }
+        let alerts = report
+            .as_ref()
+            .map_or(&[][..], |report| report.alerts.as_slice());
+        let expected_targets: Vec<_> = failing_addresses
+            .iter()
+            .map(|address| Some(address.to_string()))
+            .collect();
+        assert_eq!(
+            alerts
+                .iter()
+                .map(|alert| alert.target.clone())
+                .collect::<Vec<_>>(),
+            expected_targets,
+            "{scenario}"
+        );
+        for (alert, address) in alerts.iter().zip(&failing_addresses) {
+            assert_eq!(alert.id.as_str(), "BmcExplorationFailure", "{scenario}");
+            let failure = if *address == ipv4 {
+                assert!(alert.classifications.is_empty(), "{scenario}: {alert:?}");
+                assert!(
+                    alert.in_alert_since > Some(chrono::DateTime::UNIX_EPOCH),
+                    "{scenario}: {alert:?}"
+                );
+                &ipv4_timeout
+            } else {
+                assert_eq!(
+                    alert.classifications,
+                    vec![health_report::HealthAlertClassification::prevent_allocations()],
+                    "{scenario}"
+                );
+                assert_eq!(
+                    alert.in_alert_since,
+                    Some(chrono::DateTime::UNIX_EPOCH),
+                    "{scenario}"
+                );
+                &ipv6_refusal
+            };
+            assert_eq!(
+                alert.message,
+                format!("Endpoint exploration failed: {failure}"),
+                "{scenario}"
+            );
+            if let Some(previous) = previous_report.as_ref().and_then(|report| {
+                report
+                    .alerts
+                    .iter()
+                    .find(|previous| previous.id == alert.id && previous.target == alert.target)
+            }) {
+                assert_eq!(alert.in_alert_since, previous.in_alert_since, "{scenario}");
+            }
+        }
+        let previous_targets = previous_report.as_ref().map_or_else(Vec::new, |report| {
+            report
+                .alerts
+                .iter()
+                .map(|alert| alert.target.clone())
+                .collect()
+        });
+        if previous_targets == expected_targets {
+            assert_eq!(
+                report.as_ref(),
+                previous_report.as_ref(),
+                "{scenario}: unchanged health was rewritten"
+            );
+        }
+        previous_report = report;
+    }
+    Ok(())
+}
+
 /// A BMC that times out only prevents allocations once
 /// `exploration_timeouts_before_prevent_allocations` explorations in a row timed out.
 #[sqlx_test]
@@ -283,7 +505,7 @@ async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_pat
             classifications: vec![health_report::HealthAlertClassification::prevent_allocations()],
         });
 
-    let mut txn = db::Transaction::begin(&pool).await?;
+    let mut txn = pool.txn_begin().await?;
     db::machine::update_site_explorer_health_report(
         txn.as_pgconn(),
         &created_host.host.id,
@@ -294,14 +516,12 @@ async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_pat
 
     let bmc_ips = vec![host_bmc_ip, dpu_bmc_ip, unknown_bmc_ip];
     let mut existing_path_states = Vec::new();
-    let mut txn = db::Transaction::begin(&pool).await?;
     for bmc_ip in &bmc_ips {
-        let Some(machine_id) = db::machine::find_id_by_bmc_ip(txn.as_pgconn(), bmc_ip).await?
-        else {
+        let Some(machine_id) = db::machine::find_id_by_bmc_ip(&pool, bmc_ip).await? else {
             continue;
         };
         let machine = db::machine::find(
-            &mut txn,
+            &pool,
             db::ObjectFilter::One(machine_id),
             MachineSearchConfig {
                 include_dpus: true,
@@ -319,12 +539,9 @@ async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_pat
             site_explorer_health_report: machine.site_explorer_health_report().cloned(),
         });
     }
-    txn.commit().await?;
 
-    let mut txn = db::Transaction::begin(&pool).await?;
     let mut bulk_lookup_states =
-        db::machine::find_site_explorer_machine_audit_states_by_bmc_ips(&mut txn, &bmc_ips).await?;
-    txn.commit().await?;
+        db::machine::find_site_explorer_machine_audit_states_by_bmc_ips(&pool, &bmc_ips).await?;
 
     existing_path_states.sort_by_key(|state| state.bmc_ip);
     bulk_lookup_states.sort_by_key(|state| state.bmc_ip);
@@ -334,10 +551,8 @@ async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_pat
     Ok(())
 }
 
-/// A Managed Host whose `expected_machines` row is later removed becomes an
-/// orphan: `audit_exploration_results` emits an `OrphanManagedHost` health
-/// alert on the host's Machine. Re-adding the entry clears the alert on the
-/// next iteration.
+/// Removing and restoring Expected Machines membership raises and clears one machine-wide
+/// orphan warning, whether the host BMC is reached through one address or two aliases.
 #[sqlx_test]
 async fn test_orphan_managed_host_alert_emitted(
     pool: PgPool,
@@ -348,61 +563,116 @@ async fn test_orphan_managed_host_alert_emitted(
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     network_controller.create_admin_segment(&domain).await;
     let explorer = test_site_explorer(&test_harness, site_explorer_config());
-    let (created_host, _) = test_harness
+    let (created_host, build_data) = test_harness
         .managed_host_builder(&explorer, underlay_segment)
         .build()
         .await;
+    let ipv4 = build_data.host_bmc_ip();
+    let ipv6 = "2001:db8::20".parse()?;
+    let report = db::explored_endpoints::find_report_by_ip(&pool, ipv4)
+        .await?
+        .expect("the host has an exploration report");
     let host_bmc_mac = created_host.host.bmc_mac;
     let chassis_serial = created_host
         .host
         .serial()
         .expect("created host should have a serial number");
 
-    // Orphan the host by deleting its expected_machines entry.
-    let mut txn = pool.begin().await?;
-    db::expected_machine::delete_by_mac(&mut txn, host_bmc_mac).await?;
-    txn.commit().await?;
+    for alias in [
+        // Keep the single-address membership removal and restoration contract.
+        None,
+        // A second classified address must not duplicate the warning or keep it alive.
+        Some(ipv6),
+    ] {
+        if let Some(alias) = alias {
+            add_ipv6_bmc_address(test_harness.api(), &pool, ipv4, alias).await?;
+            explorer.insert_endpoints(vec![(alias, report.clone())]);
+        }
 
-    // Run an iteration: audit_exploration_results should emit the orphan alert.
-    explorer.run_single_iteration().await?;
-    let alerts = find_machine(test_harness.api(), created_host.host.id.into())
-        .await?
-        .status
-        .and_then(|status| status.health)
-        .unwrap()
-        .alerts;
-    assert!(
-        alerts.iter().any(|a| a.id == "OrphanManagedHost"),
-        "expected OrphanManagedHost alert, got: {alerts:#?}"
-    );
+        // Remove membership while leaving the same machine, addresses, and BMC reports in place.
+        let mut txn = pool.txn_begin().await?;
+        db::expected_machine::delete_by_mac(&mut txn, host_bmc_mac).await?;
+        txn.commit().await?;
+        let previous_call_count = explorer.endpoint_explorer().explore_endpoint_call_count();
+        explorer.run_single_iteration().await?;
 
-    // Re-add the expected_machines entry. The alert should clear next iteration.
-    let mut txn = pool.begin().await?;
-    db::expected_machine::create(
-        &mut txn,
-        ExpectedMachine {
-            id: None,
-            bmc_mac_address: host_bmc_mac,
-            data: ExpectedMachineData {
-                serial_number: chassis_serial,
-                ..Default::default()
+        if let Some(alias) = alias {
+            // A missing or Unknown alias is skipped by the audit, so it wouldn't exercise grouping.
+            assert!(
+                explorer
+                    .endpoint_explorer()
+                    .explore_endpoint_calls
+                    .lock()
+                    .unwrap()[previous_call_count..]
+                    .iter()
+                    .any(|call| call.ip_address == alias),
+                "the IPv6 alias was not probed"
+            );
+            let explored = db::explored_endpoints::find_report_by_ip(&pool, alias)
+                .await?
+                .expect("the IPv6 probe must have persisted a report");
+            assert_eq!(explored.endpoint_type, EndpointType::Bmc);
+            assert!(explored.last_exploration_error.is_none());
+        }
+
+        let stored = stored_explorer_report(&pool, created_host.host.id.into())
+            .await?
+            .expect("the orphan warning must be persisted");
+        let orphan_alerts: Vec<_> = stored
+            .alerts
+            .iter()
+            .filter(|alert| alert.id.as_str() == "OrphanManagedHost")
+            .collect();
+        let [orphan] = orphan_alerts.as_slice() else {
+            panic!("expected one raw orphan warning with alias {alias:?}: {stored:#?}");
+        };
+        assert_eq!(orphan.target, None);
+        assert!(orphan.classifications.is_empty());
+        assert_eq!(
+            orphan.message,
+            "This managed host is not listed in Expected Machines"
+        );
+
+        // Operators must see the warning in aggregate health, not just in the stored source report.
+        let alerts = find_machine(test_harness.api(), created_host.host.id.into())
+            .await?
+            .status
+            .and_then(|status| status.health)
+            .expect("the managed host has a health report")
+            .alerts;
+        assert!(
+            alerts.iter().any(|alert| alert.id == "OrphanManagedHost"),
+            "the public health report is missing the orphan warning with alias {alias:?}: {alerts:#?}"
+        );
+
+        // Re-enroll just once by MAC. Neither a sole address nor its unmatched alias can keep the host orphaned.
+        let mut txn = pool.txn_begin().await?;
+        db::expected_machine::create(
+            &mut txn,
+            ExpectedMachine {
+                id: None,
+                bmc_mac_address: host_bmc_mac,
+                data: ExpectedMachineData {
+                    serial_number: chassis_serial.clone(),
+                    ..Default::default()
+                },
             },
-        },
-    )
-    .await?;
-    txn.commit().await?;
+        )
+        .await?;
+        txn.commit().await?;
 
-    explorer.run_single_iteration().await?;
-    let alerts = find_machine(test_harness.api(), created_host.host.id.into())
-        .await?
-        .status
-        .and_then(|status| status.health)
-        .unwrap()
-        .alerts;
-    assert!(
-        !alerts.iter().any(|a| a.id == "OrphanManagedHost"),
-        "expected no OrphanManagedHost alert after re-adding expected_machines, got: {alerts:#?}"
-    );
+        explorer.run_single_iteration().await?;
+        let alerts = find_machine(test_harness.api(), created_host.host.id.into())
+            .await?
+            .status
+            .and_then(|status| status.health)
+            .expect("the managed host has a health report")
+            .alerts;
+        assert!(
+            !alerts.iter().any(|alert| alert.id == "OrphanManagedHost"),
+            "the restored host still reports an orphan with alias {alias:?}: {alerts:#?}"
+        );
+    }
 
     Ok(())
 }

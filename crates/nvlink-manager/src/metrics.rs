@@ -36,7 +36,7 @@ pub(super) struct NvlPartitionMonitorMetrics {
     pub(super) num_machines_scanned: usize,
     pub(super) num_instances_scanned: usize,
     pub(super) num_gpus_scanned: usize,
-    /// Number of machines where NVLink status observation got updated
+    /// Number of machines whose NVLink status observation was refreshed from NMX-C
     pub(super) num_machine_nvl_status_updates: usize,
     /// Number of logical partitions
     pub(super) num_logical_partitions: usize,
@@ -48,9 +48,7 @@ pub(super) struct NvlPartitionMonitorMetrics {
     pub(super) num_groups: usize,
     /// Number of those groups skipped by change detection
     pub(super) num_groups_skipped: usize,
-    /// Number of NVLink GPU partition ID mismatches between DB and NMX-C
-    pub(super) num_nvlink_info_mismatches: usize,
-    /// Number of stale partitions deleted from DB (not found in NMX-C)
+    /// Number of stale physical partition rows deleted from the DB
     pub(super) num_stale_partitions_deleted: usize,
     pub(super) applied_changes: HashMap<AppliedChange, usize>,
     /// Time from nvlink_config_version for instances currently in Pending (time spent in Pending), in milliseconds
@@ -234,7 +232,6 @@ impl NvlPartitionMonitorMetrics {
             num_completed_operations: 0,
             num_groups: 0,
             num_groups_skipped: 0,
-            num_nvlink_info_mismatches: 0,
             num_stale_partitions_deleted: 0,
             applied_changes: HashMap::new(),
             nvlink_config_apply_durations_ms: Vec::new(),
@@ -279,7 +276,6 @@ impl NvlPartitionMonitorMetrics {
             num_instances_scanned,
             num_gpus_scanned,
             num_machine_nvl_status_updates,
-            num_nvlink_info_mismatches,
             num_stale_partitions_deleted,
             applied_changes,
             nvlink_config_apply_durations_ms,
@@ -309,7 +305,6 @@ impl NvlPartitionMonitorMetrics {
         self.num_instances_scanned += num_instances_scanned;
         self.num_gpus_scanned += num_gpus_scanned;
         self.num_machine_nvl_status_updates += num_machine_nvl_status_updates;
-        self.num_nvlink_info_mismatches += num_nvlink_info_mismatches;
         self.num_stale_partitions_deleted += num_stale_partitions_deleted;
         for (k, v) in applied_changes {
             *self.applied_changes.entry(k).or_default() += v;
@@ -323,7 +318,7 @@ impl Display for NvlPartitionMonitorMetrics {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{{ groups: {}, groups_skipped: {}, machines_scanned: {}, instances_scanned: {}, nvl_status_updates: {}, num_logical_partitions: {}, num_physical_partitions:{}, num_gpus_scanned: {}, nvlink_info_mismatches: {}, stale_partitions_deleted: {}, nmx_c_unreachable_chassis: {:?}, applied_changes: {}, nmxc_connect_err: {}, nmxc_num_partitions: {}, nmxc_num_gpus: {}, completed_operations: {}, duration: {} }}",
+            "{{ groups: {}, groups_skipped: {}, machines_scanned: {}, instances_scanned: {}, nvl_status_updates: {}, num_logical_partitions: {}, num_physical_partitions:{}, num_gpus_scanned: {}, stale_partitions_deleted: {}, nmx_c_unreachable_chassis: {:?}, applied_changes: {}, nmxc_connect_err: {}, nmxc_num_partitions: {}, nmxc_num_gpus: {}, completed_operations: {}, duration: {} }}",
             self.num_groups,
             self.num_groups_skipped,
             self.num_machines_scanned,
@@ -332,7 +327,6 @@ impl Display for NvlPartitionMonitorMetrics {
             self.num_logical_partitions,
             self.num_physical_partitions,
             self.num_gpus_scanned,
-            self.num_nvlink_info_mismatches,
             self.num_stale_partitions_deleted,
             self.num_nmx_c_unreachable_chassis,
             self.applied_changes.len(),
@@ -510,6 +504,10 @@ impl NvlPartitionMonitorInstruments {
             .f64_histogram("carbide_nvlink_partition_monitor_nvlink_config_apply_latency")
             .with_description("Time since nvlink config was requested for this instance")
             .with_unit("ms")
+            .with_boundaries(vec![
+                0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0,
+                5000.0, 7500.0, 10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0,
+            ])
             .build();
 
         {
@@ -518,7 +516,9 @@ impl NvlPartitionMonitorInstruments {
                 .u64_observable_gauge(
                     "carbide_nvlink_partition_monitor_machine_status_updates_count",
                 )
-                .with_description("Number of machines whose NVLink status observation was updated")
+                .with_description(
+                    "Number of machines whose NVLink status observation was refreshed from NMX-C during the most recent partition monitor iteration",
+                )
                 .with_callback(move |o| {
                     metrics.if_available(|metrics, attrs| {
                         o.observe(metrics.num_machine_nvl_status_updates as u64, attrs);
@@ -669,21 +669,6 @@ impl NvlPartitionMonitorInstruments {
         {
             let metrics = shared_metrics.clone();
             meter
-                .u64_observable_gauge("carbide_nvlink_partition_monitor_nvlink_info_mismatches")
-                .with_description(
-                    "Number of NVLink GPU partition ID mismatches between DB and NMX-C",
-                )
-                .with_callback(move |o| {
-                    metrics.if_available(|metrics, attrs| {
-                        o.observe(metrics.num_nvlink_info_mismatches as u64, attrs);
-                    })
-                })
-                .build();
-        }
-
-        {
-            let metrics = shared_metrics.clone();
-            meter
                 .u64_observable_gauge(
                     "carbide_nvlink_partition_monitor_nmx_c_unreachable_chassis_count",
                 )
@@ -707,7 +692,9 @@ impl NvlPartitionMonitorInstruments {
             let metrics = shared_metrics;
             meter
                 .u64_observable_gauge("carbide_nvlink_partition_monitor_stale_partitions_deleted")
-                .with_description("Number of stale partitions deleted from DB (not found in NMX-C)")
+                .with_description(
+                    "Number of stale physical partitions deleted from the DB during the most recent partition monitor iteration",
+                )
                 .with_callback(move |o| {
                     metrics.if_available(|metrics, attrs| {
                         o.observe(metrics.num_stale_partitions_deleted as u64, attrs);
@@ -855,11 +842,72 @@ fn truncate_error_for_metric_label(mut error: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use carbide_instrument::emit;
+
     use carbide_instrument::testing::{ApproxHistogramSum, MetricsCapture, capture_logs};
     use carbide_test_support::{Check, check_values};
+    use carbide_utils::test_support::test_meter::TestMeter;
 
     use super::*;
+
+    #[test]
+    fn pending_config_ages_resolve_slow_observations_in_finite_buckets() {
+        const METRIC_NAME: &str =
+            "carbide_nvlink_partition_monitor_nvlink_config_apply_latency_milliseconds";
+
+        let meter = TestMeter::default();
+        let holder = MetricHolder::new(meter.meter(), Duration::from_secs(60));
+        let ages_ms = vec![28084.0, 45000.0, 300000.0, 300001.0];
+        let expected_sum: f64 = ages_ms.iter().sum();
+        let mut metrics = NvlPartitionMonitorMetrics::new();
+        metrics.nvlink_config_apply_durations_ms = ages_ms;
+        holder.update_metrics(metrics);
+
+        let buckets = meter.parsed_metrics(&format!("{METRIC_NAME}_bucket"));
+        check_values(
+            [
+                Check {
+                    scenario: "existing ten-second boundary is preserved",
+                    input: "10000",
+                    expect: Some("0"),
+                },
+                Check {
+                    scenario: "reported pending age has finite resolution",
+                    input: "30000",
+                    expect: Some("1"),
+                },
+                Check {
+                    scenario: "longer pending age has a distinct finite bucket",
+                    input: "60000",
+                    expect: Some("2"),
+                },
+                Check {
+                    scenario: "five-minute boundary includes an exact match",
+                    input: "300000",
+                    expect: Some("3"),
+                },
+                Check {
+                    scenario: "ages beyond five minutes remain in overflow",
+                    input: "+Inf",
+                    expect: Some("4"),
+                },
+            ],
+            |boundary| {
+                let label = format!("{{le=\"{boundary}\"}}");
+                buckets
+                    .iter()
+                    .find(|(labels, _)| labels == &label)
+                    .map(|(_, value)| value.as_str())
+            },
+        );
+        assert_eq!(
+            meter.formatted_metric(&format!("{METRIC_NAME}_count")),
+            Some("4".to_string())
+        );
+        assert_eq!(
+            meter.formatted_metric(&format!("{METRIC_NAME}_sum")),
+            Some(expected_sum.to_string())
+        );
+    }
 
     #[test]
     fn merge_from_sums_group_fields_and_preserves_caller_owned() {
@@ -884,7 +932,6 @@ mod tests {
         base.num_instances_scanned = 2;
         base.num_gpus_scanned = 3;
         base.num_machine_nvl_status_updates = 1;
-        base.num_nvlink_info_mismatches = 1;
         base.num_stale_partitions_deleted = 1;
         base.applied_changes.insert(applied_create.clone(), 2);
         base.nvlink_config_apply_durations_ms.push(10.0);
@@ -912,7 +959,6 @@ mod tests {
         other.num_instances_scanned = 20;
         other.num_gpus_scanned = 30;
         other.num_machine_nvl_status_updates = 4;
-        other.num_nvlink_info_mismatches = 5;
         other.num_stale_partitions_deleted = 6;
         other.applied_changes.insert(applied_create.clone(), 3);
         other.applied_changes.insert(applied_remove.clone(), 1);
@@ -939,7 +985,6 @@ mod tests {
         assert_eq!(base.num_instances_scanned, 22);
         assert_eq!(base.num_gpus_scanned, 33);
         assert_eq!(base.num_machine_nvl_status_updates, 5);
-        assert_eq!(base.num_nvlink_info_mismatches, 6);
         assert_eq!(base.num_stale_partitions_deleted, 7);
         assert_eq!(base.applied_changes[&applied_create], 5);
         assert_eq!(base.applied_changes[&applied_remove], 1);
@@ -1057,9 +1102,9 @@ mod tests {
                 },
             ],
             |IterationCase { latency, error }| {
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let logs = capture_logs(|| {
-                    emit(if error.is_empty() {
+                    metrics.instrumentation().emit(if error.is_empty() {
                         NvlPartitionMonitorIterationFinished::Succeeded { latency }
                     } else {
                         NvlPartitionMonitorIterationFinished::Failed {
@@ -1168,25 +1213,35 @@ mod tests {
         const STAGE_METRIC: &str = "carbide_nvlink_partition_monitor_stage_latency_milliseconds";
         const GROUP_METRIC: &str = "carbide_nvlink_partition_monitor_groups_total";
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(NvlPartitionMonitorStageFinished {
-                stage: MonitorStage::FleetLoad,
-                latency: Duration::from_millis(250),
-            });
-            emit(NvlPartitionMonitorStageFinished {
-                stage: MonitorStage::GroupInventory,
-                latency: Duration::from_millis(40),
-            });
-            emit(NvlPartitionMonitorGroupFinished {
-                outcome: GroupOutcome::Reconciled,
-            });
-            emit(NvlPartitionMonitorGroupFinished {
-                outcome: GroupOutcome::Reconciled,
-            });
-            emit(NvlPartitionMonitorGroupFinished {
-                outcome: GroupOutcome::Unreachable,
-            });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorStageFinished {
+                    stage: MonitorStage::FleetLoad,
+                    latency: Duration::from_millis(250),
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorStageFinished {
+                    stage: MonitorStage::GroupInventory,
+                    latency: Duration::from_millis(40),
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorGroupFinished {
+                    outcome: GroupOutcome::Reconciled,
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorGroupFinished {
+                    outcome: GroupOutcome::Reconciled,
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorGroupFinished {
+                    outcome: GroupOutcome::Unreachable,
+                });
         });
 
         assert!(logs.is_empty(), "stage and group events must not log");
@@ -1225,13 +1280,15 @@ mod tests {
     fn partition_monitor_overrun_counts_and_warns_with_its_context() {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_iteration_overruns_total";
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(NvlPartitionMonitorIterationOverran {
-                latency_ms: 65_000,
-                interval_ms: 60_000,
-                groups: 400,
-            });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorIterationOverran {
+                    latency_ms: 65_000,
+                    interval_ms: 60_000,
+                    groups: 400,
+                });
         });
 
         assert_eq!(metrics.counter_delta(METRIC_NAME, &[]), 1.0);
@@ -1423,9 +1480,9 @@ mod tests {
         });
 
         check_values(checks, |case| {
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
             let logs = capture_logs(|| {
-                emit(NmxcOperationFinished {
+                metrics.instrumentation().emit(NmxcOperationFinished {
                     operation: case.operation,
                     status: case.status,
                     latency: Duration::from_micros(1_250),
@@ -1477,8 +1534,8 @@ mod tests {
     fn nmxc_operation_histogram_exposition_stays_stable() {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_nmxc_op_latency_milliseconds";
 
-        let metrics = MetricsCapture::start();
-        emit(NmxcOperationFinished {
+        let metrics = MetricsCapture::owned();
+        metrics.instrumentation().emit(NmxcOperationFinished {
             operation: NmxcMetricOperation::Update,
             status: NmxcMetricOperationStatus::Completed,
             latency: Duration::from_millis(125),
@@ -1515,14 +1572,16 @@ mod tests {
         const METRIC_NAME: &str =
             "carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total";
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(NvlinkUnhealthyAlertWriteFailed {
-                write: NvlinkUnhealthyAlertWrite::Set,
-                machine_id: "machine-1".to_string(),
-                domain_uuid: "domain-1".to_string(),
-                error: "pool timed out".to_string(),
-            });
+            metrics
+                .instrumentation()
+                .emit(NvlinkUnhealthyAlertWriteFailed {
+                    write: NvlinkUnhealthyAlertWrite::Set,
+                    machine_id: "machine-1".to_string(),
+                    domain_uuid: "domain-1".to_string(),
+                    error: "pool timed out".to_string(),
+                });
         });
 
         let log = logs.first().expect("a write failure must log");
@@ -1554,10 +1613,12 @@ mod tests {
     fn partition_monitor_iteration_histogram_exposition_stays_stable() {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_iteration_latency_milliseconds";
 
-        let metrics = MetricsCapture::start();
-        emit(NvlPartitionMonitorIterationFinished::Succeeded {
-            latency: Duration::from_millis(125),
-        });
+        let metrics = MetricsCapture::owned();
+        metrics
+            .instrumentation()
+            .emit(NvlPartitionMonitorIterationFinished::Succeeded {
+                latency: Duration::from_millis(125),
+            });
 
         let encoded = metrics.render();
         assert!(

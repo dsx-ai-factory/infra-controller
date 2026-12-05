@@ -223,7 +223,10 @@ async fn firmware_inventory(cx: &CheckCx<'_>) -> Checked {
         summary: counted(inventory.len(), "entry", "entries"),
         fields: inventory
             .iter()
-            .map(|entry| (entry.id.clone(), reported(&entry.version.clone().flatten())))
+            .map(|entry| {
+                let version = entry.version.as_ref().and_then(Option::as_ref);
+                (entry.id.clone(), reported(&version))
+            })
             .collect(),
     })
 }
@@ -231,7 +234,12 @@ async fn firmware_inventory(cx: &CheckCx<'_>) -> Checked {
 async fn boot_controller(cx: &CheckCx<'_>) -> Step {
     let controller = cx.bmc().storage()?.boot_controller().await?;
     Ok(match controller {
-        Some(id) => format!("boot controller {id}"),
+        Some(controller) => match controller.drive_count {
+            Some(drive_count) => {
+                format!("boot controller {} ({drive_count} drives)", controller.id)
+            }
+            None => format!("boot controller {}", controller.id),
+        },
         None => "no boot controller".to_string(),
     })
 }
@@ -345,7 +353,7 @@ async fn console_status(cx: &CheckCx<'_>) -> Checked {
 }
 
 async fn console_spec(cx: &CheckCx<'_>) -> Step {
-    let spec = cx.bmc().console()?.spec().await?;
+    let spec = cx.bmc().console()?.spec()?;
     Ok(match spec {
         ConsoleSpec::SshShell(shell) => format!("SSH shell on port {}", shell.port),
         ConsoleSpec::SshDirect { port } => format!("direct SSH on port {port}"),

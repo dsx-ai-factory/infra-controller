@@ -22,13 +22,13 @@ use std::time::Duration;
 use ::rpc::carbide_tls_client::CarbideClientConfig;
 use ::rpc::{Instance, forge as rpc};
 use arc_swap::ArcSwapOption;
+use carbide_dpu_agent_utils::utils::create_forge_client;
 use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_uuid::infiniband::IBPartitionId;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::{DpuMachineId, MachineId, MachineInterfaceId};
 use config_version::ConfigVersion;
 use eyre::Context;
-use forge_dpu_agent_utils::utils::create_forge_client;
 use ipnetwork::IpNetwork;
 use tokio_util::sync::CancellationToken;
 use tracing::{trace, warn};
@@ -1533,6 +1533,8 @@ mod tests {
             "absent V4 SVI clears the legacy value" {
                 legacy_interface(vec![ipv4_without_svi]) => Yields(expected_ipv4_without_svi),
             }
+        );
+        scenarios!(run = normalized_interface;
             "absent V6 SVI clears the legacy sidecar value" {
                 legacy_interface(vec![ipv4_address(), ipv6_without_svi]) => Yields(dual_stack_without_ipv6_svi),
             }

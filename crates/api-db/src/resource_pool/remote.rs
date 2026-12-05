@@ -19,8 +19,8 @@ use model::resource_pool::remote::{
     AllocationAssignment, AllocationResult, CleanupConfirmation, CompletionAuthority,
     RemoteAllocationParameters, RemoteAllocationRequest,
 };
+use sqlx::PgConnection;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgTransaction};
 use uuid::Uuid;
 
 use crate::db_read::DbReader;
@@ -43,9 +43,18 @@ pub enum RemoteAllocationError {
     /// Another request already used this owner, slot, and generation.
     #[error("the owner slot already has an allocation for this generation")]
     GenerationExists(#[source] DatabaseError),
-    /// Another request is still pending or awaiting confirmed cancellation.
-    #[error("the owner slot has an unfinished allocation request")]
+    /// The owner slot already has an allocation or unfinished request.
+    #[error("{}", slot_conflict_message(.0))]
     SlotInUse(#[source] DatabaseError),
+}
+
+/// Keep owner/slot context from admission checks without exposing raw SQL errors
+/// from a competing insert that reaches the uniqueness constraint instead.
+fn slot_conflict_message(error: &DatabaseError) -> &str {
+    match error {
+        DatabaseError::FailedPrecondition(message) => message,
+        _ => "the owner slot already has an allocation or unfinished request",
+    }
 }
 
 /// `OperationNotCurrent` means the remote allocation is missing or the write's
@@ -77,7 +86,7 @@ pub struct OperationNotCurrent;
 /// This write does not include an entity or controller desire write. Persist any
 /// controller desire first; attachment must check that it is still current.
 pub async fn begin(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     request: &RemoteAllocationRequest,
     completion_authority: &CompletionAuthority,
 ) -> Result<ResourcePoolAllocation, RemoteAllocationError> {
@@ -344,6 +353,36 @@ pub async fn list(
         .map_err(|error| DatabaseError::query(query.sql(), error))
 }
 
+/// Returns whether recovery could free capacity in the exhausted pool for a
+/// caller whose reservation failed. An abandoned foreground request can hold
+/// capacity until its attachment deadline, even if its reply was lost.
+/// Ignore this attempt's reservations and definite rejections. Callers pass
+/// the pool that failed, since releasing a sibling pool cannot restore it.
+/// A false result is not proof of exhaustion: cleanup may already have finished.
+/// Startup can return its original shortage and retry on the next startup.
+pub async fn cleanup_may_free_capacity(
+    db: impl DbReader<'_>,
+    pool: &str,
+    current_owner_type: OwnerType,
+    current_owner: &str,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT EXISTS (
+        SELECT 1 FROM resource_pool_allocations
+        WHERE binding_id IS NOT NULL AND pool_name = $1
+          AND (owner_type, owner_id) <> ($2, $3)
+          AND result->>'status' IS DISTINCT FROM 'failed'
+          AND (state IN ('cancel_requested', 'release_requested')
+            OR (state = 'pending' AND remote_request #>> '{completion_authority,kind}' = 'foreground'))
+    )";
+    sqlx::query_scalar(query)
+        .bind(pool)
+        .bind(current_owner_type.to_string())
+        .bind(current_owner)
+        .fetch_one(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// `cleanup_backlog` counts remote allocations awaiting confirmed cancellation
 /// or release across every provider authority. Terminal rows remain stored but
 /// no longer contribute to the count.
@@ -414,7 +453,7 @@ pub async fn record_result(
 /// order in attachment, deletion, and recovery paths. This helper does not lock
 /// the entity.
 pub async fn attach(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     request_id: Uuid,
     completion_authority: &CompletionAuthority,
     assignment: &AllocationAssignment,
@@ -470,7 +509,7 @@ pub async fn request_cancel(
 /// database clock. An unexpired attempt, controller request, or non-pending row
 /// returns `NotApplied`. The caller keeps this write in its fenced transaction.
 pub async fn request_cancel_if_expired(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     request_id: Uuid,
 ) -> Result<ConditionalWrite<(), OperationNotCurrent>, DatabaseError> {
     // As in `attach`, take the row lock before checking the deadline. A request
@@ -505,7 +544,7 @@ pub async fn request_cancel_if_expired(
 /// Pass the original validated handle unchanged.
 /// Repeating release after the state changes returns `NotApplied`.
 pub async fn request_release(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     request_id: Uuid,
     provider_allocation_id: &str,
 ) -> Result<ConditionalWrite<(), OperationNotCurrent>, DatabaseError> {
@@ -533,7 +572,7 @@ pub async fn request_release(
 /// The caller must obtain confirmation before opening this transaction; no
 /// provider I/O belongs in it.
 pub async fn confirm_cleanup(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     request_id: Uuid,
     confirmation: CleanupConfirmation,
 ) -> Result<ConditionalWrite<(), OperationNotCurrent>, DatabaseError> {

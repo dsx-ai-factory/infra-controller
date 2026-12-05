@@ -51,6 +51,9 @@ use carbide_machine_controller::per_object::MachinePerObjectInfo;
 use carbide_network_segment_controller::context::NetworkSegmentStateHandlerServices;
 use carbide_network_segment_controller::handler::NetworkSegmentStateHandler;
 use carbide_network_segment_controller::io::NetworkSegmentStateControllerIO;
+use carbide_nvlink_domain_controller::{
+    NvLinkDomainStateControllerIO, NvLinkDomainStateHandler, NvLinkDomainStateHandlerServices,
+};
 use carbide_nvlink_manager::{NvLinkManager, NvLinkManagerArgs};
 use carbide_power_shelf_controller::context::PowerShelfStateHandlerServices;
 use carbide_power_shelf_controller::handler::PowerShelfStateHandler;
@@ -62,10 +65,11 @@ use carbide_rack_controller::context::RackStateHandlerServices;
 use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
 use carbide_rack_controller::handler::RackStateHandler;
 use carbide_rack_controller::io::RackStateControllerIO;
-use carbide_redfish::libredfish::{BmcCredentialOps, RedfishClientPool};
+use carbide_redfish::libredfish::{DirectRedfishPool, RedfishClientPool};
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
 use carbide_resource_pool::PoolDefinitionSource;
 use carbide_secrets::credentials::{CredentialManager, CredentialReader};
+use carbide_site_explorer::dpu_loopback::update_dpu_loopback_ips_v6;
 use carbide_site_explorer::{AuthenticatedBmcClient, EndpointExplorationService, SiteExplorer};
 use carbide_spdm_controller::context::SpdmStateHandlerServices;
 use carbide_spdm_controller::handler::SpdmAttestationStateHandler;
@@ -77,8 +81,8 @@ use carbide_utils::HostPortPair;
 use carbide_vpc_prefix_controller::context::VpcPrefixStateHandlerServices;
 use carbide_vpc_prefix_controller::handler::VpcPrefixStateHandler;
 use carbide_vpc_prefix_controller::io::VpcPrefixStateControllerIO;
-use db::Transaction;
-use db::machine::update_dpu_loopback_ips_v6;
+use db::TransactionVending as _;
+use db::db_read::PgPoolReader;
 use db::resource_pool::DefineResourcePoolError;
 use eyre::WrapErr;
 use futures_util::TryFutureExt;
@@ -87,7 +91,6 @@ use librms::RackManagerClientPool;
 use model::attestation::spdm::VerifierImpl;
 use model::expected_machine::ExpectedMachine;
 use model::ib::DEFAULT_IB_FABRIC_NAME;
-use model::machine::HostHealthConfig;
 use model::network_segment::NetworkDefinition;
 use model::resource_pool::binding::{
     INTEGRATED_AUTHORITY_ID, ResourcePoolBackendKind, ResourcePoolSelection,
@@ -115,6 +118,7 @@ use crate::cfg::file::{
 use crate::cfg::load::all_configuration_files;
 use crate::cfg::resource_pool::ResourcePoolBackendConfig;
 use crate::dpa::handler::start_svpc_handler;
+use crate::dpu_service_sync_metrics::DpuServiceSyncHoldMonitor;
 use crate::handlers::machine_validation::apply_config_on_startup;
 use crate::listener::ApiListenMode;
 use crate::logging::log_limiter::LogLimiter;
@@ -161,9 +165,9 @@ fn create_ipmi_tool(
 /// pool by a call-site mistake.
 struct BmcProxyPools {
     /// The pool for ordinary BMC traffic: nico-bmc-proxy when `[bmc_proxy]`
-    /// is enabled, otherwise the direct pool itself. Credential-lifecycle
-    /// work never uses this handle -- that is what the [`BmcCredentialOps`]
-    /// handle is for.
+    /// is enabled, otherwise the direct pool itself. Work with explicit
+    /// credentials never uses this handle -- that is what the
+    /// [`DirectRedfishPool`] is for.
     general: Arc<dyn RedfishClientPool>,
     /// The pools the driver connector uses: ordinary traffic routed like
     /// `general`, and the direct pool for explicit credentials.
@@ -225,6 +229,7 @@ fn create_driver_connector(
     pools: DriverPools,
     credential_manager: Arc<dyn CredentialManager>,
     ipmi_tool: Arc<dyn IPMITool>,
+    instrumentation: carbide_instrument::Instrumentation,
 ) -> eyre::Result<Option<Arc<DriverConnector>>> {
     Ok(match carbide_config.bmc_backend {
         BmcBackend::Libredfish => None,
@@ -234,6 +239,7 @@ fn create_driver_connector(
             "nico-api",
             carbide_config.driver_rules()?,
             ipmi_tool,
+            instrumentation,
         )?)),
     })
 }
@@ -250,7 +256,8 @@ fn enabled_bmc_proxy_config(
 fn create_redfish_pool(
     carbide_config: &CarbideConfig,
     credential_manager: Arc<dyn CredentialManager>,
-) -> eyre::Result<(Arc<dyn RedfishClientPool>, Arc<dyn BmcCredentialOps>)> {
+    instrumentation: carbide_instrument::Instrumentation,
+) -> eyre::Result<(Arc<dyn RedfishClientPool>, DirectRedfishPool)> {
     let pool = libredfish::RedfishClientPool::builder()
         .danger_accept_invalid_certs()
         .build()
@@ -294,10 +301,11 @@ fn create_redfish_pool(
         (None, None, _) => {} // leave bmc_proxy untouched
     }
 
-    Ok(carbide_redfish::libredfish::new_pool_with_credential_ops(
+    Ok(carbide_redfish::libredfish::new_pool_with_direct(
         credential_manager,
         pool,
         carbide_config.site_explorer.bmc_proxy.clone(),
+        instrumentation,
     ))
 }
 
@@ -348,8 +356,11 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         )?)
     };
 
-    let (shared_redfish_pool, bmc_credential_ops) =
-        create_redfish_pool(&carbide_config, credential_manager.clone())?;
+    let (shared_redfish_pool, direct_redfish_pool) = create_redfish_pool(
+        &carbide_config,
+        credential_manager.clone(),
+        instrumentation.clone(),
+    )?;
     // Ordinary BMC traffic goes through nico-bmc-proxy when configured,
     // including site-explorer's established-endpoint traffic.
     // Credential-lifecycle work (credential setup, session minting, rotation)
@@ -380,6 +391,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         driver_pools,
         credential_manager.clone(),
         ipmi_tool.clone(),
+        instrumentation.clone(),
     )?;
 
     let (rms_client, site_explorer_machine_info_provider, switch_system_image_rms_api) =
@@ -445,7 +457,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     // database that are no longer in the config. Listen-only replicas check
     // these bindings and record any missing ones for existing pools, but do
     // not create pools or add values from the config.
-    let mut txn = Transaction::begin(&db_pool).await?;
+    let mut txn = db_pool.txn_begin().await?;
     let pool_definition_source = if carbide_config.listen_only {
         PoolDefinitionSource::ListenOnly
     } else {
@@ -471,6 +483,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             &mut txn,
             &pool_config.selections,
             &work_lock_manager_handle,
+            &instrumentation,
         )
         .await?;
     // Ordinary seed definitions keep their stored values when TOML ranges or
@@ -546,8 +559,18 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     }
     txn.commit().await?;
 
+    let fabric_definitions = if ib_config.enabled {
+        crate::resource_pool::ib_fabric_pool_definitions(&carbide_config.ib_fabrics)
+    } else {
+        HashMap::new()
+    };
     resource_pool_monitor
-        .register_pools(&registry, pool_definition_source, &cancel_token)
+        .register_pools(
+            &registry,
+            pool_definition_source,
+            &fabric_definitions,
+            &cancel_token,
+        )
         .await?;
 
     if !carbide_config.listen_only {
@@ -594,9 +617,13 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         );
     }
 
-    let common_pools =
-        db::resource_pool::create_common_pools(db_pool.clone(), ib_fabric_ids).await?;
+    let common_pools = db::resource_pool::create_common_pools(
+        &mut PgPoolReader::from(db_pool.clone()),
+        ib_fabric_ids,
+    )
+    .await?;
 
+    // Pass only enabled fabrics and explicitly selected auth modes into the runtime manager.
     let ib_fabric_manager_impl = ib::create_ib_fabric_manager(
         credential_manager.clone(),
         ib::IBFabricManagerConfig {
@@ -606,6 +633,17 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
                     .iter()
                     .map(|(fabric_id, fabric_definition)| {
                         (fabric_id.clone(), fabric_definition.endpoints.clone())
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            },
+            auth_modes: if ib_config.enabled {
+                carbide_config
+                    .ib_fabrics
+                    .iter()
+                    .filter_map(|(fabric_id, fabric_definition)| {
+                        fabric_definition.auth.map(|auth| (fabric_id.clone(), auth))
                     })
                     .collect()
             } else {
@@ -665,7 +703,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
 
     let bmc_client = Arc::new(
         AuthenticatedBmcClient::new(
-            bmc_credential_ops.clone(),
+            direct_redfish_pool.clone(),
             shared_nv_redfish_pool,
             // Established-endpoint traffic goes through nico-bmc-proxy when
             // enabled; credential setup stays on the direct handle above.
@@ -677,11 +715,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     );
     let bmc_explorer = carbide_site_explorer::new_bmc_explorer(
         bmc_client.clone(),
-        carbide_config
-            .site_explorer
-            .rotate_switch_nvos_credentials
-            .clone(),
-        carbide_config.site_explorer.explore_drive_firmware,
+        &carbide_config.site_explorer,
         db_pool.clone(),
         instrumentation.clone(),
     );
@@ -757,6 +791,26 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             ),
         ) => result?,
     };
+
+    bmc_explorer.set_dpf_per_dpu_bmc_credentials(
+        dpf_sdk
+            .as_ref()
+            .is_some_and(|sdk| sdk.supports_per_dpu_bmc_credentials()),
+    );
+    if let Some(sdk) = &dpf_sdk {
+        let sdk = sdk.clone();
+        bmc_explorer.set_dpf_recovery(
+            work_lock_manager_handle.clone(),
+            Box::new(move |node_id, device_id| {
+                let sdk = sdk.clone();
+                Box::pin(async move {
+                    sdk.bmc_credential_resources_gone(&node_id, &device_id)
+                        .await
+                        .map_err(|_| "could not verify DPF resource drain".to_string())
+                })
+            }),
+        );
+    }
 
     let component_manager = if let Some(cd_config) = &carbide_config.component_manager {
         match component_manager::component_manager::build_component_manager(
@@ -857,7 +911,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         eth_data,
         ib_fabric_manager,
         redfish_pool: general_redfish_pool,
-        bmc_credential_ops: bmc_credential_ops.clone(),
+        direct_redfish_pool: direct_redfish_pool.clone(),
         driver_connector: driver_connector.clone(),
         bmc_proxy_passthrough,
         bmc_session_manager,
@@ -1093,28 +1147,22 @@ fn build_dpf_interfaces_and_services(
 /// Builds the startup deployment from its effective inventory so operator limits and mandatory
 /// service attachments are validated together. BF4 uses a single `BlueFieldSoftware` source whose
 /// CR carries the complete PSID-to-PLDM mapping.
+///
+/// # Arguments
+/// * `carbide_config` supplies shared topology, service settings, and SF reservations.
+/// * `deployment` supplies provisioning identity and the operator-declared per-PF SF ceiling.
+/// * `deployment_type` selects the platform-specific interface inventory and capacity rules.
+/// * `bluefield_software` supplies BF4 provisioning sources; `None` retains the BF3 BFB path.
+/// * `service_vpc_slots` supplies the same validated slots to services and SDK validation.
+/// * `intercept_bridging` replaces the static PF/VF inventory when configured.
 fn build_dpf_init_config(
     carbide_config: &CarbideConfig,
     deployment: &DpfDeploymentConfig,
     deployment_type: DpuDeploymentType,
     bluefield_software: Option<carbide_dpf::BlueFieldSoftwareParams>,
-    configured_service_vpc_slots: ServiceVpcSlots,
+    service_vpc_slots: ServiceVpcSlots,
     intercept_bridging: Option<&DpfInterceptBridging>,
 ) -> eyre::Result<carbide_dpf::InitDpfResourcesConfig> {
-    // Astra consumes topology-derived endpoints but not generic service-VPC reservations.
-    let (service_vpc_slots, additional_managed_sf, max_active_service_vpc_interfaces_per_dpu) =
-        match deployment_type {
-            DpuDeploymentType::Bf4Astra => (ServiceVpcSlots::default(), 0, 0),
-            DpuDeploymentType::Bf3
-            | DpuDeploymentType::Bf3Gb200
-            | DpuDeploymentType::Bf4Generic => (
-                configured_service_vpc_slots,
-                carbide_config.dpu_config.additional_managed_sf,
-                carbide_config
-                    .dpu_config
-                    .max_active_service_vpc_interfaces_per_dpu,
-            ),
-        };
     let (interfaces, services) = build_dpf_interfaces_and_services(
         carbide_config,
         deployment,
@@ -1132,13 +1180,19 @@ fn build_dpf_init_config(
         .services(services)
         .num_of_vfs(carbide_config.dpu_config.num_of_vfs)
         .pf_total_sf_reserved(carbide_config.dpf.pf_total_sf_reserved)
-        .additional_managed_sf(additional_managed_sf)
+        .additional_managed_sf(carbide_config.dpu_config.additional_managed_sf)
         .service_vpc_slots(service_vpc_slots)
-        .max_active_service_vpc_interfaces_per_dpu(max_active_service_vpc_interfaces_per_dpu)
+        .max_active_service_vpc_interfaces_per_dpu(
+            carbide_config
+                .dpu_config
+                .max_active_service_vpc_interfaces_per_dpu,
+        )
         .max_sf_per_pf(deployment.max_sf_per_pf)
         .interfaces(interfaces)
+        .registry_mirrors(carbide_config.dpf.registry_mirrors.clone())
         .extra_bfcfg_parameters(carbide_config.dpf.resolved_bfcfg_parameters_for(deployment))
         .enable_delay_host_init(deployment.enable_delay_host_init)
+        .enable_pci_switch_emulation(carbide_config.dpf.enable_pci_switch_emulation)
         .partial_multiplane_disabled(!carbide_config.is_partial_multiplane_enabled())
         .deployment_type(deployment_type);
     if let Some(bluefield_software) = bluefield_software {
@@ -1151,10 +1205,11 @@ fn build_dpf_init_config(
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|err| {
-        eyre::eyre!(
+        let context = format!(
             "invalid {} DPF initialization configuration: {err}",
             deployment.deployment_name
-        )
+        );
+        eyre::Report::new(err).wrap_err(context)
     })
 }
 
@@ -1347,7 +1402,7 @@ async fn initialize_dpf_resources(
 
     // Build every validated configuration before SDK construction writes the shared BMC Secret.
     let provider = CarbideBmcPasswordProvider::new(
-        credential_manager,
+        credential_manager.clone(),
         db_pool.clone(),
         carbide_config
             .credentials
@@ -1358,7 +1413,7 @@ async fn initialize_dpf_resources(
             CarbideDPFLabeler::new(carbide_config.dpf.deployments.bf3.node_label_key.clone())
                 .with_deployment_type_labels(deployment_type_labels),
         )
-        .with_bmc_password_refresh_interval(std::time::Duration::from_secs(60))
+        .with_bmc_secret_retry_interval(std::time::Duration::from_secs(60))
         .with_join_set(join_set)
         .build_without_resources()
         .await
@@ -1406,6 +1461,7 @@ async fn initialize_dpf_resources(
             software_plane_route_prefix_len: astra_config.underlay_software_plane_route_prefix_len,
         },
         db_pool,
+        credential_manager,
         join_set,
     )?);
 
@@ -1473,6 +1529,8 @@ pub fn validate_resource_pool_config(
     resolve_resource_pool_config(carbide_config, initial_objects).map(|_| ())
 }
 
+/// `ResourcePoolStartupConfig` keeps ordinary seed definitions separate from
+/// backend selections, which also include enabled fabrics' PKey pools.
 #[derive(Debug)]
 struct ResourcePoolStartupConfig {
     definitions: HashMap<String, ResourcePoolDef>,
@@ -1832,7 +1890,7 @@ async fn initialize_and_start_controllers<'a>(
         database_connection: db_pool,
         ib_fabric_manager,
         redfish_pool: shared_redfish_pool,
-        bmc_credential_ops,
+        direct_redfish_pool,
         driver_connector,
         work_lock_manager_handle,
         rms_client,
@@ -1844,20 +1902,23 @@ async fn initialize_and_start_controllers<'a>(
     } = api_service.as_ref();
 
     let nvos_update_manager = rms_client.clone().map(|client| {
-        Arc::new(component_manager::rms::rms_nvos_update_manager(client))
-            as Arc<dyn component_manager::NvosUpdateManager>
+        Arc::new(component_manager::rms::rms_nvos_update_manager(
+            client,
+            api_service.instrumentation.clone(),
+        )) as Arc<dyn component_manager::NvosUpdateManager>
     });
 
     let rack_firmware_update_manager = rms_client.clone().map(|client| {
         Arc::new(component_manager::rms::rms_rack_firmware_update_manager(
             client,
+            api_service.instrumentation.clone(),
         )) as Arc<dyn component_manager::RackFirmwareUpdateManager>
     });
 
     // As soon as we get the database up, observe this version of forge so that we know when it was
     // first deployed
     {
-        let mut txn = Transaction::begin(db_pool).await?;
+        let mut txn = db_pool.txn_begin().await?;
 
         db::carbide_version::observe_as_latest_version(
             &mut txn,
@@ -1899,7 +1960,7 @@ async fn initialize_and_start_controllers<'a>(
                     "expected_machines.json file exists, but unable to parse expected_machines file, nothing was written to db, bailing.",
                 );
             })?;
-        let mut txn = Transaction::begin(db_pool).await?;
+        let mut txn = db_pool.txn_begin().await?;
         crate::handlers::expected_machine::create_missing_from(
             &mut txn,
             common_pools,
@@ -1921,24 +1982,14 @@ async fn initialize_and_start_controllers<'a>(
     let ib_config = carbide_config.ib_config.clone().unwrap_or_default();
 
     if ib_config.enabled {
-        // Populate IB specific resource pools
-        let mut txn = Transaction::begin(db_pool).await?;
-
-        for (fabric_id, x) in carbide_config.ib_fabrics.iter() {
-            db::resource_pool::define(
-                &mut txn,
-                &model::resource_pool::common::ib_pkey_pool_name(fabric_id),
-                &resource_pool::ResourcePoolDef {
-                    pool_type: model::resource_pool::define::ResourcePoolType::Integer,
-                    ranges: x.pkeys.clone(),
-                    prefix: None,
-                    delegate_prefix_len: None,
-                },
+        api_service
+            .resource_pool_monitor
+            .initialize_ib_pkey_pools(
+                &api_service.resource_pool_registry,
+                &carbide_config.ib_fabrics,
+                &cancel_token,
             )
             .await?;
-        }
-
-        txn.commit().await?;
     }
 
     let resource_pool_stats = crate::resource_pool::metrics::start_pool_stats(
@@ -1962,14 +2013,17 @@ async fn initialize_and_start_controllers<'a>(
         cancel_token.clone(),
     )?;
 
-    if let Some(seed_data) = seed_data {
+    let mut seeded_networks = None;
+    if let Some(seed_data) = &seed_data {
         if !seed_data.initial_vpcs.is_empty() {
             db_init::create_initial_vpcs(&api_service, &seed_data.initial_vpcs).await?;
         }
 
-        if !seed_data.initial_networks.is_empty() {
-            db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
-                .await?;
+        if !seed_data.initial_networks.is_empty()
+            && db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
+                .await?
+        {
+            seeded_networks = Some(seed_data.initial_networks.as_ref());
         }
     }
 
@@ -1977,7 +2031,7 @@ async fn initialize_and_start_controllers<'a>(
         && let Some(admin) = fnn_config.admin_vpc.as_ref()
         && admin.enabled
     {
-        db_init::create_admin_vpc(&api_service, admin.vpc_vni).await?;
+        db_init::create_configured_admin_vpc(&api_service, admin.vpc_vni, seeded_networks).await?;
     } else {
         crate::handlers::tenant_prefix_overlap::validate_retained_state(&api_service).await?;
     }
@@ -1990,7 +2044,15 @@ async fn initialize_and_start_controllers<'a>(
     )
     .await?;
 
-    if let Err(error) = update_dpu_loopback_ips_v6(db_pool, common_pools).await {
+    if let Err(error) = update_dpu_loopback_ips_v6(
+        db_pool,
+        &api_service.resource_pool_registry,
+        common_pools,
+        &cancel_token,
+        &api_service.instrumentation,
+    )
+    .await
+    {
         tracing::error!(
             error = %error,
             "Failed to update IPv6 loopback IPs for DPUs",
@@ -2121,7 +2183,7 @@ async fn initialize_and_start_controllers<'a>(
     let state_controller_id = hostname::get()
         .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string().into())
         .to_string_lossy()
-        .to_string();
+        .into_owned();
 
     // Every controller that records per-object series, in one place so the
     // two hold-period computations below cannot drift apart. The first four
@@ -2136,6 +2198,7 @@ async fn initialize_and_start_controllers<'a>(
         &carbide_config.extension_service_state_controller.controller,
         &carbide_config.spdm_state_controller.controller,
         &carbide_config.ib_partition_state_controller.controller,
+        &carbide_config.nvlink_domain_state_controller.controller,
     ];
 
     // Cross-controller registry feeding the per-object health and state
@@ -2158,7 +2221,7 @@ async fn initialize_and_start_controllers<'a>(
     per_object_metrics_registry.register(&meter);
 
     // Hold period for the per-object state/info gauges, which are fed by all
-    // eight controllers. An object's series is only refreshed after its
+    // state controllers. An object's series is only refreshed after its
     // handler finishes, so the worst-case refresh gap is roughly an iteration
     // interval (with slack) PLUS the longest allowed handler runtime. Note:
     // under fleet backlog the wall-clock iteration can exceed iteration_time;
@@ -2216,24 +2279,36 @@ async fn initialize_and_start_controllers<'a>(
         })
         .transpose()?;
 
+    // The machine state controller and the DPU service sync hold monitor must
+    // judge whether a host is past its SLA the same way, so both get these.
+    let machine_host_health = carbide_config.host_health;
+    let machine_sla_config = model::machine::slas::MachineSlaConfig::new(
+        carbide_config.machine_state_controller.failure_retry_time,
+    );
+
     // handles need to be stored in a variable
     // If they are assigned to _ then the destructor will be immediately called
     StateController::<MachineStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_machines", meter.clone())
         .filter_metrics_by_existing_object_ids()
         .processor_id(state_controller_id.clone())
         .services(
             MachineStateHandlerServices {
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
                 instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 db_reader: db_pool.clone().into(),
                 redfish_client_pool: shared_redfish_pool.clone(),
-                bmc_connector: BmcConnector::new(
+                bmc_connector: BmcConnector::new_with_direct(
                     shared_redfish_pool.clone(),
+                    direct_redfish_pool.clone(),
                     driver_connector.clone(),
                 ),
-                bmc_credential_ops: bmc_credential_ops.clone(),
                 ipmi_tool: ipmi_tool.clone(),
                 site_config: carbide_config.machine_state_handler_site_config().into(),
                 component_manager: component_manager.clone().map(Arc::new),
@@ -2247,6 +2322,10 @@ async fn initialize_and_start_controllers<'a>(
                 dpu_uefi_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::DpuUefi,
                 ),
+                dpf_per_dpu_bmc_credentials: dpf_sdk
+                    .as_ref()
+                    .is_some_and(|sdk| sdk.supports_per_dpu_bmc_credentials()),
+                dpf_rotation_locks: Some(work_lock_manager_handle.clone()),
                 dpu_bmc_service_rotation_gate:
                     carbide_credential_rotation::RotationGate::new_for_family(
                         db::credential_rotation::CredentialRotationType::DpuBmcService,
@@ -2305,24 +2384,8 @@ async fn initialize_and_start_controllers<'a>(
                 .build(),
         ))
         .io(Arc::new(MachineStateControllerIO {
-            host_health: HostHealthConfig {
-                hardware_health_reports: carbide_config.host_health.hardware_health_reports,
-                dpu_agent_version_staleness_threshold: carbide_config
-                    .host_health
-                    .dpu_agent_version_staleness_threshold,
-                prevent_allocations_on_stale_dpu_agent_version: carbide_config
-                    .host_health
-                    .prevent_allocations_on_stale_dpu_agent_version,
-                prevent_allocations_on_scout_heartbeat_timeout: carbide_config
-                    .host_health
-                    .prevent_allocations_on_scout_heartbeat_timeout,
-                suppress_external_alerting_on_scout_heartbeat_timeout: carbide_config
-                    .host_health
-                    .suppress_external_alerting_on_scout_heartbeat_timeout,
-            },
-            sla_config: model::machine::slas::MachineSlaConfig::new(
-                carbide_config.machine_state_controller.failure_retry_time,
-            ),
+            host_health: machine_host_health,
+            sla_config: machine_sla_config.clone(),
         }))
         .state_change_emitter(state_change_emitter)
         .build_and_spawn(join_set, cancel_token.clone())
@@ -2332,12 +2395,18 @@ async fn initialize_and_start_controllers<'a>(
     let sc_pool_vni = common_pools.ethernet.pool_vni.clone();
 
     let ns_builder = StateController::<NetworkSegmentStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_network_segments", meter.clone())
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }
             .into(),
         );
@@ -2355,7 +2424,11 @@ async fn initialize_and_start_controllers<'a>(
         .expect("Unable to build NetworkSegmentController");
 
     StateController::<crate::site_prefix_controller::SitePrefixReadiness>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .processor_id(state_controller_id.clone())
         .services(Arc::new(db_pool.clone()))
         .state_handler(Arc::new(
@@ -2366,14 +2439,22 @@ async fn initialize_and_start_controllers<'a>(
         .build_and_spawn(join_set, cancel_token.clone())?;
 
     StateController::<crate::vpc_peering_controller::VpcPeeringDeletion>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .processor_id(state_controller_id.clone())
         .services(Arc::new(db_pool.clone()))
         .state_handler(Arc::new(crate::vpc_peering_controller::VpcPeeringDeletion))
         .build_and_spawn(join_set, cancel_token.clone())?;
 
     StateController::<VpcPrefixStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_vpc_prefixes", meter.clone())
         .processor_id(state_controller_id.clone())
         .services(
@@ -2393,7 +2474,11 @@ async fn initialize_and_start_controllers<'a>(
         .expect("Unable to build VpcPrefixStateController");
 
     StateController::<ExtensionServiceStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_extension_services", meter.clone())
         .processor_id(state_controller_id.clone())
         .services(
@@ -2417,17 +2502,20 @@ async fn initialize_and_start_controllers<'a>(
             ));
         };
 
-        let verifier = Arc::new(VerifierImpl::default());
+        let verifier = Arc::new(VerifierImpl::new(api_service.instrumentation.clone()));
 
         StateController::<SpdmStateControllerIO>::builder()
-            .database(db_pool.clone(), work_lock_manager_handle.clone())
+            .database(
+                db_pool.clone(),
+                work_lock_manager_handle.clone(),
+                &api_service.instrumentation,
+            )
             .meter("carbide_spdm_attestation", meter.clone())
             .processor_id(state_controller_id.clone())
             .services(
                 SpdmStateHandlerServices {
                     instrumentation: api_service.instrumentation.clone(),
                     db_pool: db_pool.clone(),
-                    redfish_client_pool: shared_redfish_pool.clone(),
                     bmc_connector: BmcConnector::new(
                         shared_redfish_pool.clone(),
                         driver_connector.clone(),
@@ -2447,7 +2535,14 @@ async fn initialize_and_start_controllers<'a>(
     }
 
     StateController::<IBPartitionStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .io(Arc::new(IBPartitionStateControllerIO::new(
+            api_service.instrumentation.clone(),
+        )))
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_ib_partitions", meter.clone())
         .processor_id(state_controller_id.clone())
         .services(
@@ -2456,6 +2551,7 @@ async fn initialize_and_start_controllers<'a>(
                 db_pool: db_pool.clone(),
                 ib_fabric_manager: ib_fabric_manager.clone(),
                 ib_pools: common_pools.infiniband.clone(),
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }
             .into(),
         )
@@ -2466,7 +2562,11 @@ async fn initialize_and_start_controllers<'a>(
         .expect("Unable to build IBPartitionStateController");
 
     StateController::<PowerShelfStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_power_shelves", meter.clone())
         .processor_id(state_controller_id.clone())
         .services(
@@ -2479,12 +2579,11 @@ async fn initialize_and_start_controllers<'a>(
                 rack_firmware_reprovisioning_enabled: carbide_config
                     .power_shelf_state_controller
                     .rack_firmware_reprovisioning_enabled,
-                redfish_client_pool: shared_redfish_pool.clone(),
-                bmc_connector: BmcConnector::new(
+                bmc_connector: BmcConnector::new_with_direct(
                     shared_redfish_pool.clone(),
+                    direct_redfish_pool.clone(),
                     driver_connector.clone(),
                 ),
-                bmc_credential_ops: bmc_credential_ops.clone(),
                 bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
@@ -2499,7 +2598,11 @@ async fn initialize_and_start_controllers<'a>(
         .expect("Unable to build PowerShelfStateController");
 
     StateController::<RackStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_racks", meter.clone())
         .processor_id(state_controller_id.clone())
         .services(
@@ -2531,8 +2634,29 @@ async fn initialize_and_start_controllers<'a>(
         .build_and_spawn(join_set, cancel_token.clone())
         .expect("Unable to build RackStateController");
 
+    StateController::<NvLinkDomainStateControllerIO>::builder()
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
+        .meter("carbide_nvlink_domains", meter.clone())
+        .processor_id(state_controller_id.clone())
+        .services(Arc::new(NvLinkDomainStateHandlerServices {
+            db_pool: db_pool.clone(),
+        }))
+        .per_object_state_metrics(per_object_state_recorder("nvlink_domain"))
+        .iteration_config((&carbide_config.nvlink_domain_state_controller.controller).into())
+        .state_handler(Arc::new(NvLinkDomainStateHandler))
+        .build_and_spawn(join_set, cancel_token.clone())
+        .expect("Unable to build NvLinkDomainStateController");
+
     StateController::<SwitchStateControllerIO>::builder()
-        .database(db_pool.clone(), work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
         .meter("carbide_switches", meter.clone())
         .processor_id(state_controller_id.clone())
         .services(
@@ -2545,12 +2669,11 @@ async fn initialize_and_start_controllers<'a>(
                     .switch_state_controller
                     .effective_switch_mtls_services_as_i32(),
                 per_object_metrics_registry: per_object_metrics_registry.clone(),
-                redfish_client_pool: shared_redfish_pool.clone(),
-                bmc_connector: BmcConnector::new(
+                bmc_connector: BmcConnector::new_with_direct(
                     shared_redfish_pool.clone(),
+                    direct_redfish_pool.clone(),
                     driver_connector.clone(),
                 ),
-                bmc_credential_ops: bmc_credential_ops.clone(),
                 bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
@@ -2705,6 +2828,12 @@ async fn initialize_and_start_controllers<'a>(
     .with_driver_connector(driver_connector.clone());
 
     let preingestion_manager = match component_manager.as_ref() {
+        Some(manager) => preingestion_manager
+            .with_component_manager(Arc::new(manager.clone()), credential_manager.clone()),
+        None => preingestion_manager,
+    };
+
+    let preingestion_manager = match component_manager.as_ref() {
         Some(manager)
             if manager.compute_tray.backend()
                 == component_manager::compute_tray_manager::Backend::Rms =>
@@ -2728,6 +2857,16 @@ async fn initialize_and_start_controllers<'a>(
     )
     .start(join_set, cancel_token.clone())?;
 
+    // Started with or without DPF: a site that has none never records a hold,
+    // and reports zero rather than no series.
+    DpuServiceSyncHoldMonitor::new(
+        db_pool.clone(),
+        &meter,
+        machine_host_health,
+        machine_sla_config,
+    )
+    .start(join_set, cancel_token.clone())?;
+
     // we need to create ek_cert_status entries for all existing machines
     attestation::backfill_ek_cert_status_for_existing_machines(db_pool).await?;
 
@@ -2739,11 +2878,7 @@ async fn initialize_and_start_controllers<'a>(
     )
     .start(join_set, cancel_token.clone())?;
 
-    apply_config_on_startup(
-        &api_service,
-        &carbide_config.machine_validation_config.clone(),
-    )
-    .await?;
+    apply_config_on_startup(&api_service, &carbide_config.machine_validation_config).await?;
 
     tracing::info!("initialize_and_start_controllers: all controllers initialized and started");
 
@@ -2774,7 +2909,12 @@ mod tests {
     use crate::cfg::load::parse_carbide_config;
 
     #[test]
-    fn dpf_multi_cluster_support_reaches_all_nico_helm_templates() {
+    fn dpf_multi_cluster_support_reaches_all_helm_templates() {
+        use carbide_dpf::types::{
+            DHCP_SERVER_SERVICE_NAME, DOCA_HBN_SERVICE_NAME, DPU_AGENT_SERVICE_NAME,
+            DTS_SERVICE_NAME, FMDS_SERVICE_NAME, OTEL_COLLECTOR_SERVICE_NAME,
+        };
+
         for (input, expected) in [
             ("", false),
             ("multiClusterSupport = false", false),
@@ -2796,6 +2936,16 @@ mod tests {
                 .as_object()
                 .cloned();
             }
+            for service in [&mut services.doca_hbn, &mut services.dts] {
+                service.extra_helm_values = serde_json::json!({
+                    "service": {
+                        "nameSource": if expected { "release" } else { "dpuService" },
+                        "type": "ClusterIP"
+                    }
+                })
+                .as_object()
+                .cloned();
+            }
             let (_, services) = build_dpf_interfaces_and_services(
                 &config,
                 &config.dpf.deployments.bf3,
@@ -2806,13 +2956,37 @@ mod tests {
             let templates: Vec<_> = services
                 .iter()
                 .map(|service| carbide_dpf::build_service_template(service, "test-ns", "bf3"))
-                .filter_map(|template| template.spec.helm_chart.values)
-                .filter(|values| values.get("multiClusterSupport").is_some())
                 .collect();
-            assert_eq!(templates.len(), 4, "{input}");
-            for values in templates {
-                assert_eq!(values["multiClusterSupport"], expected, "{input}");
-                assert_eq!(values["dpf"]["preserved"], "value", "{input}");
+            assert_eq!(templates.len(), 6, "{input}");
+            assert_eq!(
+                templates
+                    .iter()
+                    .map(|template| template.spec.deployment_service_name.as_str())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([
+                    DHCP_SERVER_SERVICE_NAME,
+                    DOCA_HBN_SERVICE_NAME,
+                    DPU_AGENT_SERVICE_NAME,
+                    DTS_SERVICE_NAME,
+                    FMDS_SERVICE_NAME,
+                    OTEL_COLLECTOR_SERVICE_NAME,
+                ]),
+                "{input}"
+            );
+            for template in templates {
+                let name = template.spec.deployment_service_name;
+                let values = template.spec.helm_chart.values.unwrap();
+                if matches!(name.as_str(), DOCA_HBN_SERVICE_NAME | DTS_SERVICE_NAME) {
+                    assert_eq!(
+                        values["service"]["nameSource"],
+                        if expected { "dpuService" } else { "release" },
+                        "{input}: {name}"
+                    );
+                    assert_eq!(values["service"]["type"], "ClusterIP", "{input}: {name}");
+                } else {
+                    assert_eq!(values["multiClusterSupport"], expected, "{input}: {name}");
+                    assert_eq!(values["dpf"]["preserved"], "value", "{input}: {name}");
+                }
             }
         }
     }
@@ -3319,15 +3493,16 @@ mod tests {
         );
     }
 
-    /// Verifies Astra startup wires one sparse topology into mandatory services and SDK validation,
-    /// because SDK-only tests bypass API-core forwarding.
+    /// Verifies Astra's configuration builder supplies topology and slots to mandatory services
+    /// and validates endpoint reservations and headroom through the SDK.
+    /// This checks API-core assembly that SDK-only tests cannot exercise.
     #[test]
     fn astra_init_config_wires_topology_into_services_and_sdk_validation() {
-        // Select one sparse VF, enable required interface scoping, and set non-default capacity
-        // knobs so Astra's three generic-reservation exclusions are observable.
+        // Select one sparse VF and distinct reservations so the exact Astra commitment is observable.
         let mut config = crate::test_support::default_config::with_dpf_intercept_topology(&[4]);
         config.dpf.deployment_scoped_service_interfaces = true;
         config.dpu_config.num_of_vfs = 16;
+        config.dpu_config.service_vpc_slot_count = 1;
         config.dpu_config.additional_managed_sf = 17;
         config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 23;
         let topology = normalize_dpf_intercept_bridging(
@@ -3340,6 +3515,7 @@ mod tests {
         // Astra uses software provisioning; the remaining defaults provide ordinary services.
         let deployment = DpfDeploymentConfig {
             bfb_url: None,
+            max_sf_per_pf: 61, // 19 base SFs + 2 slot SFs + 23 endpoints + 17 headroom.
             ..Default::default()
         };
         let bluefield_software = carbide_dpf::BlueFieldSoftwareParams {
@@ -3349,16 +3525,15 @@ mod tests {
                 "http://example.com/astra.pldm".to_string(),
             )])),
         };
-        let service_vpc_slots =
-            ServiceVpcSlots::new(1).expect("the test service-VPC slot count must be valid");
+        let service_vpc_slots = ServiceVpcSlots::new(config.dpu_config.service_vpc_slot_count)
+            .expect("the test service-VPC slot count must be valid");
 
-        // Inspect production's shared startup seam so every mandatory endpoint and its order are
-        // pinned.
+        // Inspect the configuration builder's mandatory endpoints and their order.
         let (_, services) = build_dpf_interfaces_and_services(
             &config,
             &deployment,
             DpuDeploymentType::Bf4Astra,
-            ServiceVpcSlots::default(),
+            service_vpc_slots,
             Some(&topology),
         );
         let service_endpoints: BTreeMap<_, _> = services
@@ -3381,6 +3556,7 @@ mod tests {
                 ("p1_if", "mybrhbn"),
                 ("pf0hpf_if", "mybrhbn"),
                 ("pf0vf4_if", "mybrhbn"),
+                ("iface_svc_0", "mybrhbn"),
             ]
         );
         assert_eq!(
@@ -3388,6 +3564,7 @@ mod tests {
             vec![
                 ("d_pf0hpf_if", "mybrsfc-dhcp"),
                 ("d_pf0vf4_if", "mybrsfc-dhcp"),
+                ("d_iface_svc_0", "service-vpc-dhcp-slot0"),
             ]
         );
         assert_eq!(
@@ -3395,7 +3572,7 @@ mod tests {
             vec![("f_pf0hpf_if", "mybrsfc-fmds")]
         );
 
-        // The full builder must accept those endpoints while excluding every generic reservation.
+        // Accept the exact operator ceiling with every configured reservation counted once.
         let init_config = build_dpf_init_config(
             &config,
             &deployment,
@@ -3407,6 +3584,23 @@ mod tests {
         .expect("Astra startup must assemble one validated topology-backed configuration");
 
         assert_eq!(init_config.deployment_type(), DpuDeploymentType::Bf4Astra);
+
+        // Reducing only the ceiling verifies the builder counts endpoint reservations and headroom.
+        let mut insufficient_capacity = deployment.clone();
+        insufficient_capacity.max_sf_per_pf = 60;
+        let error = build_dpf_init_config(
+            &config,
+            &insufficient_capacity,
+            DpuDeploymentType::Bf4Astra,
+            Some(bluefield_software.clone()),
+            service_vpc_slots,
+            Some(&topology),
+        )
+        .expect_err("Astra startup must reject a one-SF shortfall");
+        assert!(
+            error.to_string().contains("requires PF_TOTAL_SF=61"),
+            "{error}"
+        );
 
         // Use a bridge accepted by shared topology validation but reserved by this deployment's
         // fixed OVS topology, so only forwarding into SDK validation can expose the conflict.
@@ -3571,7 +3765,7 @@ mod tests {
 
     /// Verifies startup forwards the operator ceiling rather than accepting the SDK default.
     /// The complete pool fits managed demand in the ceiling cases, so only the declared ceiling distinguishes them.
-    /// Endpoint overcommit and Astra assembly also verify startup preserves platform-specific reservations.
+    /// Endpoint overcommit also verifies startup forwards service-interface reservations.
     #[test]
     fn dpf_init_config_preserves_the_deployment_sf_ceiling() {
         // The ceiling cases use one slot and one endpoint (30 SFs); the 31-SF pool isolates ceiling forwarding.
@@ -3621,34 +3815,6 @@ mod tests {
                 result.expect("pool equal to the declared ceiling must be accepted");
             }
         }
-
-        // Global service reservations are reachable alongside Astra, which must clear them before SDK validation.
-        config.dpf.deployment_scoped_service_interfaces = true;
-        config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 1;
-        config.dpu_config.additional_managed_sf = 1;
-
-        // Astra uses software provisioning; defaults provide the remaining deployment settings and ordinary services.
-        let deployment = crate::cfg::file::DpfDeploymentConfig {
-            bfb_url: None,
-            ..Default::default()
-        };
-
-        // Each leaked reservation is independently rejected by SDK validation, so success proves all three are cleared.
-        build_dpf_init_config(
-            &config,
-            &deployment,
-            DpuDeploymentType::Bf4Astra,
-            Some(carbide_dpf::BlueFieldSoftwareParams {
-                os_iso: "http://example.com/astra.iso".to_string(),
-                pldm_fw_bundle: Some(BTreeMap::from([(
-                    "psid".to_string(),
-                    "http://example.com/astra.pldm".to_string(),
-                )])),
-            }),
-            slots,
-            None,
-        )
-        .expect("Astra startup must omit global service-VPC and managed-SF reservations");
     }
 
     #[test]
@@ -4219,6 +4385,29 @@ mod tests {
             },
         );
 
+        // A separately configured pool supplies both the seed and the backend.
+        let mut ordinary = config.clone();
+        ordinary.ib_config = Some(carbide_ib_fabric::config::IBFabricConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let pool = resource_pool::common::ib_pkey_pool_name(DEFAULT_IB_FABRIC_NAME);
+        let seed: ResourcePoolDef = toml::from_str(
+            r#"type = "integer"
+ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
+        )
+        .unwrap();
+        ordinary.pools = Some(HashMap::from([(pool.clone(), seed.clone().into())]));
+        let resolved = resolve_resource_pool_config(&ordinary, None).unwrap();
+        assert_eq!(resolved.definitions.get(&pool), Some(&seed));
+        assert_eq!(resolved.selections[&pool].backend_name, None);
+
+        ordinary.pools = Some(HashMap::from([(pool, ipv4_pool("192.0.2.0/30").into())]));
+        let error = resolve_resource_pool_config(&ordinary, None)
+            .expect_err("a configured address pool cannot supply fabric PKeys")
+            .to_string();
+        assert!(error.contains("conflicts with the PKey pool"), "{error}");
+
         // A disabled fabric still validates its explicitly configured selectors.
         config
             .ib_fabrics
@@ -4478,8 +4667,12 @@ mod tests {
         let config = crate::test_support::default_config::get();
         let credential_manager: Arc<dyn CredentialManager> =
             Arc::new(carbide_secrets::test_support::credentials::TestCredentialManager::default());
-        let (direct, _ops) = create_redfish_pool(&config, credential_manager.clone())
-            .expect("direct pool builds from the default test config");
+        let (direct, _ops) = create_redfish_pool(
+            &config,
+            credential_manager.clone(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("direct pool builds from the default test config");
         let direct_nv =
             carbide_redfish::nv_redfish::new_pool(config.site_explorer.bmc_proxy.clone());
         (config, credential_manager, direct, direct_nv)
@@ -4595,6 +4788,7 @@ mod tests {
             pools.drivers,
             Arc::new(carbide_secrets::test_support::credentials::TestCredentialManager::default()),
             carbide_ipmi::test_support(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .expect("the proxied pools build a driver connector");
         assert!(connector.is_some(), "drivers mode builds a connector");

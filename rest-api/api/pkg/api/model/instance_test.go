@@ -150,6 +150,7 @@ func TestNewAPIInstance(t *testing.T) {
 		ControllerInstanceID:     cutil.GetPtr(uuid.New()),
 		OperatingSystemID:        nil,
 		IpxeScript:               cutil.GetPtr("test"),
+		DhcpOptionSetID:          cutil.GetPtr(uuid.New()),
 		AlwaysBootWithCustomIpxe: true,
 		UserData:                 cutil.GetPtr("test"),
 		Labels: map[string]string{
@@ -392,6 +393,7 @@ func TestNewAPIInstance(t *testing.T) {
 			if got.IpxeScript != nil {
 				assert.Equal(t, *tt.args.dbic.IpxeScript, *got.IpxeScript)
 			}
+			assert.Equal(t, util.GetUUIDPtrToStrPtr(tt.args.dbic.DhcpOptionSetID), got.DhcpOptionSetID)
 			assert.Equal(t, got.AlwaysBootWithCustomIpxe, true)
 			if got.UserData != nil {
 				assert.Equal(t, *tt.args.dbic.UserData, *got.UserData)
@@ -676,6 +678,8 @@ func TestAPIInstanceCreateRequest_Validate(t *testing.T) {
 		SecondaryVpcIDs                []string
 		OperatingSystemID              *string
 		IpxeScript                     *string
+		DhcpOptionSetID                *string
+		AlwaysBootWithCustomIpxe       *bool
 		UserData                       *string
 		Interfaces                     []APIInterfaceCreateOrUpdateRequest
 		InfiniBandInterfaces           []APIInfiniBandInterfaceCreateOrUpdateRequest
@@ -1365,6 +1369,58 @@ func TestAPIInstanceCreateRequest_Validate(t *testing.T) {
 			wantErr:          true,
 			wantErrorMessage: "userData: " + validationErrorUserDataLength,
 		},
+		{
+			name: "test valid Instance create request booting from a DHCP Option Set",
+			fields: fields{
+				Name:            "test-name",
+				TenantID:        uuid.NewString(),
+				InstanceTypeID:  uuid.NewString(),
+				VpcID:           uuid.NewString(),
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+				Interfaces:      []APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(uuid.NewString())}},
+			},
+		},
+		{
+			name: "test invalid Instance create request with DHCP Option Set and iPXE script",
+			fields: fields{
+				Name:            "test-name",
+				TenantID:        uuid.NewString(),
+				InstanceTypeID:  uuid.NewString(),
+				VpcID:           uuid.NewString(),
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+				IpxeScript:      cutil.GetPtr("#!ipxe"),
+				Interfaces:      []APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(uuid.NewString())}},
+			},
+			wantErr:          true,
+			wantErrorMessage: "dhcpOptionSetId: cannot be specified with `operatingSystemId` or `ipxeScript`",
+		},
+		{
+			name: "test invalid Instance create request with DHCP Option Set and alwaysBootWithCustomIpxe false",
+			fields: fields{
+				Name:                     "test-name",
+				TenantID:                 uuid.NewString(),
+				InstanceTypeID:           uuid.NewString(),
+				VpcID:                    uuid.NewString(),
+				DhcpOptionSetID:          cutil.GetPtr(uuid.NewString()),
+				AlwaysBootWithCustomIpxe: cutil.GetPtr(false),
+				Interfaces:               []APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(uuid.NewString())}},
+			},
+			wantErr:          true,
+			wantErrorMessage: "alwaysBootWithCustomIpxe: cannot be false when `dhcpOptionSetId` is specified",
+		},
+		{
+			name: "test invalid Instance create request with empty DHCP Option Set ID",
+			fields: fields{
+				Name:            "test-name",
+				TenantID:        uuid.NewString(),
+				InstanceTypeID:  uuid.NewString(),
+				VpcID:           uuid.NewString(),
+				DhcpOptionSetID: cutil.GetPtr(""),
+				Interfaces:      []APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(uuid.NewString())}},
+			},
+			wantErr:          true,
+			wantErrorMessage: "dhcpOptionSetId: " + validationErrorValueRequired,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1377,6 +1433,8 @@ func TestAPIInstanceCreateRequest_Validate(t *testing.T) {
 				SecondaryVpcIDs:                tt.fields.SecondaryVpcIDs,
 				OperatingSystemID:              tt.fields.OperatingSystemID,
 				IpxeScript:                     tt.fields.IpxeScript,
+				DhcpOptionSetID:                tt.fields.DhcpOptionSetID,
+				AlwaysBootWithCustomIpxe:       tt.fields.AlwaysBootWithCustomIpxe,
 				UserData:                       tt.fields.UserData,
 				Interfaces:                     tt.fields.Interfaces,
 				InfiniBandInterfaces:           tt.fields.InfiniBandInterfaces,
@@ -1390,7 +1448,7 @@ func TestAPIInstanceCreateRequest_Validate(t *testing.T) {
 			err := icr.Validate()
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("APIInstanceCreateRequest.Validate() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("APIInstanceCreateRequest.Validate() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
 
 			if tt.wantErrorMessage != "" && err != nil {
@@ -1431,6 +1489,33 @@ func TestAPIBatchInstanceCreateRequest_Validate(t *testing.T) {
 				},
 			},
 			wantErr: false,
+		},
+		{
+			name: "succeeds booting from a DHCP Option Set",
+			req: APIBatchInstanceCreateRequest{
+				NamePrefix:      "test-batch",
+				Count:           2,
+				TenantID:        uuid.NewString(),
+				InstanceTypeID:  uuid.NewString(),
+				VpcID:           uuid.NewString(),
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+				Interfaces:      []APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(uuid.NewString())}},
+			},
+		},
+		{
+			name: "fails with DHCP Option Set and iPXE script",
+			req: APIBatchInstanceCreateRequest{
+				NamePrefix:      "test-batch",
+				Count:           2,
+				TenantID:        uuid.NewString(),
+				InstanceTypeID:  uuid.NewString(),
+				VpcID:           uuid.NewString(),
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+				IpxeScript:      cutil.GetPtr("test ipxe"),
+				Interfaces:      []APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(uuid.NewString())}},
+			},
+			wantErr:          true,
+			wantErrorMessage: "dhcpOptionSetId: cannot be specified with `operatingSystemId` or `ipxeScript`",
 		},
 		{
 			name: "succeeds with Machine label selector",
@@ -1562,7 +1647,7 @@ func TestAPIBatchInstanceCreateRequest_Validate(t *testing.T) {
 			err := tt.req.Validate()
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("APIBatchInstanceCreateRequest.Validate() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("APIBatchInstanceCreateRequest.Validate() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
 
 			if tt.wantErrorMessage != "" && err != nil {
@@ -1775,6 +1860,7 @@ func TestAPIInstanceCreateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 		VpcID                    string
 		OperatingSystemID        *string
 		IpxeScript               *string
+		DhcpOptionSetID          *string
 		UserData                 *string
 		PhoneHomeEnabled         *bool
 		AlwaysBootWithCustomIpxe *bool
@@ -1846,14 +1932,15 @@ phone_home:
 	}
 
 	tests := []struct {
-		name                     string
-		fields                   fields
-		cfg                      *config.Config
-		os                       *cdbm.OperatingSystem
-		wantUserData             *string
-		userDataSearches         []string
-		userDataNegativeSearches []string
-		wantErr                  bool
+		name                         string
+		fields                       fields
+		cfg                          *config.Config
+		os                           *cdbm.OperatingSystem
+		wantUserData                 *string
+		userDataSearches             []string
+		userDataNegativeSearches     []string
+		wantAlwaysBootWithCustomIpxe *bool
+		wantErr                      bool
 	}{
 		{
 			name: "ipxe os selected, os has user-data, no override allowed, user-data specified, should fail",
@@ -1869,6 +1956,19 @@ phone_home:
 			os:      osNoOverride,
 			cfg:     cfg1,
 			wantErr: true,
+		},
+		{
+			name: "no os selected, DHCP Option Set specified without iPXE script, should succeed and boot on every boot",
+			fields: fields{
+				Name:            "test-name",
+				TenantID:        uuid.NewString(),
+				InstanceTypeID:  uuid.NewString(),
+				VpcID:           uuid.NewString(),
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+				UserData:        cutil.GetPtr(util.TestCommonCloudInit),
+			},
+			cfg:                          cfg1,
+			wantAlwaysBootWithCustomIpxe: cutil.GetPtr(true),
 		},
 		{
 			name: "ipxe os selected, os has user-data, no override allowed, user-data not specified, should succeed",
@@ -1990,6 +2090,18 @@ phone_home:
 				IpxeScript:        nil,
 				UserData:          nil,
 				PhoneHomeEnabled:  cutil.GetPtr(true),
+			},
+			wantErr: true,
+			cfg:     cfg1,
+		},
+		{
+			name: "os is nil, empty iPXE specified, should fail",
+			fields: fields{
+				Name:           "test-name",
+				TenantID:       uuid.NewString(),
+				InstanceTypeID: uuid.NewString(),
+				VpcID:          uuid.NewString(),
+				IpxeScript:     cutil.GetPtr(""),
 			},
 			wantErr: true,
 			cfg:     cfg1,
@@ -2221,6 +2333,7 @@ phone_home:
 				VpcID:                    tt.fields.VpcID,
 				OperatingSystemID:        tt.fields.OperatingSystemID,
 				IpxeScript:               tt.fields.IpxeScript,
+				DhcpOptionSetID:          tt.fields.DhcpOptionSetID,
 				UserData:                 tt.fields.UserData,
 				PhoneHomeEnabled:         tt.fields.PhoneHomeEnabled,
 				AlwaysBootWithCustomIpxe: tt.fields.AlwaysBootWithCustomIpxe,
@@ -2229,11 +2342,16 @@ phone_home:
 			err := icr.ValidateAndSetOperatingSystemData(cfg1, tt.os)
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("APIInstanceCreateRequest.ValidateAndSetOperatingSystemData() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("APIInstanceCreateRequest.ValidateAndSetOperatingSystemData() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
 
 			if err != nil {
 				return
+			}
+
+			if tt.wantAlwaysBootWithCustomIpxe != nil {
+				require.NotNil(t, icr.AlwaysBootWithCustomIpxe)
+				assert.Equal(t, *tt.wantAlwaysBootWithCustomIpxe, *icr.AlwaysBootWithCustomIpxe)
 			}
 
 			if tt.wantUserData != nil {
@@ -2305,12 +2423,13 @@ phone_home:
 	}
 
 	tests := []struct {
-		name                     string
-		request                  *APIBatchInstanceCreateRequest
-		os                       *cdbm.OperatingSystem
-		userDataSearches         []string
-		userDataNegativeSearches []string
-		wantErr                  bool
+		name                         string
+		request                      *APIBatchInstanceCreateRequest
+		os                           *cdbm.OperatingSystem
+		userDataSearches             []string
+		userDataNegativeSearches     []string
+		wantAlwaysBootWithCustomIpxe *bool
+		wantErr                      bool
 	}{
 		{
 			name: "inherited phone-home adds retries to a legacy OS block when the request omits the flag",
@@ -2408,6 +2527,30 @@ phone_home:
 			},
 			wantErr: true,
 		},
+		{
+			name: "no OS and an empty iPXE script fails",
+			request: &APIBatchInstanceCreateRequest{
+				NamePrefix:     "worker",
+				Count:          2,
+				TenantID:       uuid.NewString(),
+				InstanceTypeID: uuid.NewString(),
+				VpcID:          uuid.NewString(),
+				IpxeScript:     cutil.GetPtr(""),
+			},
+			wantErr: true,
+		},
+		{
+			name: "no OS and a DHCP Option Set boots from the set on every boot",
+			request: &APIBatchInstanceCreateRequest{
+				NamePrefix:      "worker",
+				Count:           2,
+				TenantID:        uuid.NewString(),
+				InstanceTypeID:  uuid.NewString(),
+				VpcID:           uuid.NewString(),
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+			},
+			wantAlwaysBootWithCustomIpxe: cutil.GetPtr(true),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2419,6 +2562,11 @@ phone_home:
 				return
 			}
 			require.NoError(t, err)
+
+			if tt.wantAlwaysBootWithCustomIpxe != nil {
+				require.NotNil(t, bicr.AlwaysBootWithCustomIpxe)
+				assert.Equal(t, *tt.wantAlwaysBootWithCustomIpxe, *bicr.AlwaysBootWithCustomIpxe)
+			}
 
 			if len(tt.userDataSearches) > 0 {
 				require.NotNil(t, bicr.UserData)
@@ -2446,6 +2594,7 @@ func TestAPIInstanceUpdateRequest_Validate(t *testing.T) {
 		ApplyUpdatesOnReboot     *bool
 		OperatingSystemID        *string
 		IpxeScript               *string
+		DhcpOptionSetID          *string
 		UserData                 *string
 		PhoneHomeEnabled         *bool
 		AlwaysBootWithCustomIpxe *bool
@@ -2463,6 +2612,29 @@ func TestAPIInstanceUpdateRequest_Validate(t *testing.T) {
 		wantErr           bool
 		wantUpdateRequest *bool
 	}{
+		{
+			name: "test valid Instance update request booting from a DHCP Option Set",
+			fields: fields{
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+			},
+		},
+		{
+			name: "test invalid Instance update request with DHCP Option Set and Operating System",
+			fields: fields{
+				DhcpOptionSetID:   cutil.GetPtr(uuid.NewString()),
+				OperatingSystemID: cutil.GetPtr(uuid.NewString()),
+			},
+			wantErr: true,
+		},
+		{
+			name: "test invalid Instance update request with DHCP Option Set and reboot",
+			fields: fields{
+				DhcpOptionSetID: cutil.GetPtr(uuid.NewString()),
+				TriggerReboot:   cutil.GetPtr(true),
+			},
+			wantErr:           true,
+			wantUpdateRequest: cutil.GetPtr(true),
+		},
 		{
 			name: "test valid Instance config update request",
 			fields: fields{
@@ -2689,6 +2861,7 @@ func TestAPIInstanceUpdateRequest_Validate(t *testing.T) {
 				ApplyUpdatesOnReboot:     tt.fields.ApplyUpdatesOnReboot,
 				OperatingSystemID:        tt.fields.OperatingSystemID,
 				IpxeScript:               tt.fields.IpxeScript,
+				DhcpOptionSetID:          tt.fields.DhcpOptionSetID,
 				UserData:                 tt.fields.UserData,
 				PhoneHomeEnabled:         tt.fields.PhoneHomeEnabled,
 				AlwaysBootWithCustomIpxe: tt.fields.AlwaysBootWithCustomIpxe,
@@ -2781,14 +2954,56 @@ func TestAPIInstanceUpdateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 		UserData:                 cutil.GetPtr("{'hostname': '815f5bd8-29b2-11ef-b3b1-ab4be50a4e4d'}"),
 	}
 
+	// Instance that boots from a DHCP Option Set.
+	instanceExternal := &cdbm.Instance{
+		ID:                       uuid.New(),
+		DhcpOptionSetID:          cutil.GetPtr(uuid.New()),
+		AlwaysBootWithCustomIpxe: true,
+	}
+
 	tests := []struct {
-		name     string
-		request  *APIInstanceUpdateRequest
-		cfg      *config.Config
-		os       *cdbm.OperatingSystem
-		instance *cdbm.Instance
-		wantErr  bool
+		name                         string
+		request                      *APIInstanceUpdateRequest
+		cfg                          *config.Config
+		os                           *cdbm.OperatingSystem
+		instance                     *cdbm.Instance
+		wantAlwaysBootWithCustomIpxe *bool
+		wantErr                      bool
 	}{
+		{
+			name:     "dhcp option set instance, no boot change, expect success",
+			request:  &APIInstanceUpdateRequest{Name: cutil.GetPtr("test-name")},
+			cfg:      cfg1,
+			instance: instanceExternal,
+		},
+		{
+			name:     "dhcp option set instance, alwaysBootWithCustomIpxe false, expect error",
+			request:  &APIInstanceUpdateRequest{AlwaysBootWithCustomIpxe: cutil.GetPtr(false)},
+			cfg:      cfg1,
+			instance: instanceExternal,
+			wantErr:  true,
+		},
+		{
+			name:                         "switch to dhcp option set, expect alwaysBootWithCustomIpxe set",
+			request:                      &APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(uuid.NewString())},
+			cfg:                          cfg1,
+			instance:                     instanceNoVals,
+			wantAlwaysBootWithCustomIpxe: cutil.GetPtr(true),
+		},
+		{
+			name:                         "switch from dhcp option set to ipxe, expect alwaysBootWithCustomIpxe reset",
+			request:                      &APIInstanceUpdateRequest{IpxeScript: cutil.GetPtr("#!ipxe")},
+			cfg:                          cfg1,
+			instance:                     instanceExternal,
+			wantAlwaysBootWithCustomIpxe: cutil.GetPtr(false),
+		},
+		{
+			name:     "switch from dhcp option set to an empty ipxe, expect error",
+			request:  &APIInstanceUpdateRequest{IpxeScript: cutil.GetPtr("")},
+			cfg:      cfg1,
+			instance: instanceExternal,
+			wantErr:  true,
+		},
 		{
 			name: "os nil, ipxe not set, expect error",
 			request: &APIInstanceUpdateRequest{
@@ -3073,8 +3288,37 @@ func TestAPIInstanceUpdateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 			err := iur.ValidateAndSetOperatingSystemData(tt.cfg, tt.instance, tt.os)
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("APIInstanceUpdateRequest.ValidateAndSetOperatingSystemData() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("APIInstanceUpdateRequest.ValidateAndSetOperatingSystemData() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
+
+			if err == nil && tt.wantAlwaysBootWithCustomIpxe != nil {
+				require.NotNil(t, iur.AlwaysBootWithCustomIpxe)
+				assert.Equal(t, *tt.wantAlwaysBootWithCustomIpxe, *iur.AlwaysBootWithCustomIpxe)
+			}
+		})
+	}
+}
+
+func TestAPIInstanceUpdateRequest_BootDhcpOptionSetID(t *testing.T) {
+	instanceSetID := uuid.New()
+	requestSetID := uuid.NewString()
+	instanceExternal := &cdbm.Instance{DhcpOptionSetID: &instanceSetID}
+
+	tests := []struct {
+		name     string
+		request  APIInstanceUpdateRequest
+		instance *cdbm.Instance
+		want     *string
+	}{
+		{name: "request set takes precedence", request: APIInstanceUpdateRequest{DhcpOptionSetID: &requestSetID}, instance: instanceExternal, want: &requestSetID},
+		{name: "instance keeps its set", request: APIInstanceUpdateRequest{Name: cutil.GetPtr("test-name")}, instance: instanceExternal, want: cutil.GetPtr(instanceSetID.String())},
+		{name: "operating system leaves the set", request: APIInstanceUpdateRequest{OperatingSystemID: cutil.GetPtr(uuid.NewString())}, instance: instanceExternal},
+		{name: "ipxe script leaves the set", request: APIInstanceUpdateRequest{IpxeScript: cutil.GetPtr("#!ipxe")}, instance: instanceExternal},
+		{name: "instance without a set", request: APIInstanceUpdateRequest{Name: cutil.GetPtr("test-name")}, instance: &cdbm.Instance{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.request.BootDhcpOptionSetID(tt.instance))
 		})
 	}
 }
@@ -3566,7 +3810,7 @@ func TestAPIInstanceDeleteRequest_Validate(t *testing.T) {
 			err := idr.Validate()
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("APIInstanceDeleteRequest.Validate() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("APIInstanceDeleteRequest.Validate() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
 		})
 	}
@@ -3644,7 +3888,7 @@ func TestAPIInstanceCreateRequest_Validate_Auto(t *testing.T) {
 			err := tt.req.Validate()
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("Validate() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("Validate() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
 			if tt.wantErrorMessage != "" && err != nil {
 				assert.Contains(t, err.Error(), tt.wantErrorMessage)
@@ -3698,7 +3942,7 @@ func TestAPIBatchInstanceCreateRequest_Validate_Auto(t *testing.T) {
 			err := tt.req.Validate()
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("Validate() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("Validate() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
 			if tt.wantErrorMessage != "" && err != nil {
 				assert.Contains(t, err.Error(), tt.wantErrorMessage)
@@ -3764,7 +4008,7 @@ func TestAPIInstanceUpdateRequest_Validate_Auto(t *testing.T) {
 			err := tt.req.Validate()
 			if (err != nil) != tt.wantErr {
 				marshalledErr, _ := json.Marshal(err)
-				t.Errorf("Validate() error = %v, wantErr %v", string(marshalledErr), tt.wantErr)
+				t.Errorf("Validate() error = %s, wantErr %v", marshalledErr, tt.wantErr)
 			}
 			if tt.wantErrorMessage != "" && err != nil {
 				assert.Contains(t, err.Error(), tt.wantErrorMessage)

@@ -21,7 +21,8 @@ use std::sync::Arc;
 use bmc_drivers::{
     DriverMap, Drivers, ResolvedSelection, Rules, SelectError, SelectedDrivers, SelectionHash,
 };
-use bmc_platform::{ClassifyBmcError, IpmiOps, OpCx, PlatformIdentity};
+use bmc_platform::{ClassifyBmcError, ConsoleSpec, IpmiOps, OpCx, PlatformIdentity};
+use carbide_redfish::nv_redfish::RedfishBmc;
 use carbide_secrets::credentials::{BmcCredentialType, CredentialKey};
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
 use mac_address::MacAddress;
@@ -30,7 +31,7 @@ use nv_redfish::{Bmc, ServiceRoot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::platform_identity;
+use crate::{ExploredConsoleSpecError, platform_identity};
 
 /// Secret-free, serializable identity of a BMC access endpoint.
 ///
@@ -90,20 +91,15 @@ impl BmcRef {
         })
     }
 
-    /// Builds a runtime reference from canonical access metadata, selecting
-    /// drivers by `rules` for the identity `report` recorded.
-    pub fn from_exploration(
+    /// Builds a runtime reference from canonical access metadata and an
+    /// already-projected [`PlatformIdentity`], selecting drivers by `rules`.
+    pub fn from_identity(
         access: &BmcAccessInfo,
-        report: &EndpointExplorationReport,
+        identity: PlatformIdentity,
         rules: &Rules,
     ) -> Result<Self, ExploredBmcRefError> {
-        // A report without the service root cannot tell vendors apart.
-        if report.service_root.is_none() {
-            return Err(ExploredBmcRefError::NoServiceRoot);
-        }
         let ip = parse_uri_host_ip(&access.host)
             .ok_or_else(|| BmcRefError::InvalidIpAddress(access.host.clone()))?;
-        let identity = platform_identity(report);
         let selection = Drivers::select(rules, &identity)?;
         let credential_key = CredentialKey::BmcCredentials {
             credential_type: BmcCredentialType::BmcRoot {
@@ -116,6 +112,20 @@ impl BmcRef {
             identity,
             selection,
         )?)
+    }
+
+    /// Builds a runtime reference from canonical access metadata, selecting
+    /// drivers by `rules` for the identity `report` recorded.
+    pub fn from_exploration(
+        access: &BmcAccessInfo,
+        report: &EndpointExplorationReport,
+        rules: &Rules,
+    ) -> Result<Self, ExploredBmcRefError> {
+        // A report without the service root cannot tell vendors apart.
+        if report.service_root.is_none() {
+            return Err(ExploredBmcRefError::NoServiceRoot);
+        }
+        Self::from_identity(access, platform_identity(report), rules)
     }
 
     /// Returns the concrete BMC socket address required by the client pool.
@@ -171,6 +181,20 @@ const fn root_mac_address(key: &CredentialKey) -> Option<MacAddress> {
     }
 }
 
+/// Resolves the serial-console transport for an explored BMC from its
+/// exploration report and `rules`, without opening a Redfish connection.
+pub fn console_spec(
+    report: &EndpointExplorationReport,
+    rules: &Rules,
+) -> Result<ConsoleSpec, ExploredConsoleSpecError> {
+    if report.service_root.is_none() {
+        return Err(ExploredConsoleSpecError::NoServiceRoot);
+    }
+    let selection = Drivers::select(rules, &platform_identity(report))?;
+    let drivers = SelectedDrivers::<RedfishBmc>::resolve(&selection.drivers);
+    Ok(drivers.console()?.spec()?)
+}
+
 /// Failure to convert generic Redfish access data into a pool endpoint.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum BmcRefError {
@@ -200,6 +224,7 @@ pub enum ExploredBmcRefError {
 /// connect, so a controller writes `bmc.power()?.set(reset_type)` and never
 /// sees driver ids or operation contexts.
 pub struct ConnectedBmc<B: Bmc + 'static> {
+    pub(crate) instrumentation: carbide_instrument::Instrumentation,
     endpoint: BmcRef,
     bmc: Arc<B>,
     service_root: Arc<ServiceRoot<B>>,
@@ -212,14 +237,17 @@ where
     B::Error: ClassifyBmcError,
 {
     /// Creates a connected endpoint without repeating exploration or selection.
+    /// RED metrics use `instrumentation`; retain its provider while operations run.
     pub fn new(
         endpoint: BmcRef,
         bmc: Arc<B>,
         service_root: Arc<ServiceRoot<B>>,
         ipmi: Option<Arc<dyn IpmiOps>>,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> Self {
         let drivers = SelectedDrivers::resolve(endpoint.driver_map());
         Self {
+            instrumentation,
             endpoint,
             bmc,
             service_root,
@@ -398,6 +426,44 @@ mod tests {
                 selection(unsupported_driver_map(), BTreeSet::new()),
             ),
             Err(BmcRefError::UnsupportedCredentialKey)
+        ));
+    }
+
+    #[test]
+    fn console_spec_resolves_offline_from_exploration_report() {
+        let rules = bmc_drivers::built_in_rules();
+        let report_with = |vendor: Option<&str>, product: Option<&str>| EndpointExplorationReport {
+            service_root: Some(model::site_explorer::ServiceRoot {
+                vendor: vendor.map(str::to_string),
+                product: product.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            console_spec(&EndpointExplorationReport::default(), &rules),
+            Err(ExploredConsoleSpecError::NoServiceRoot)
+        );
+        assert!(matches!(
+            console_spec(&report_with(Some("Dell"), None), &rules),
+            Ok(ConsoleSpec::SshShell(shell)) if shell.activate.as_slice() == b"connect com2"
+        ));
+        assert!(matches!(
+            console_spec(&report_with(Some("Nvidia"), Some("BlueField-3 DPU")), &rules),
+            Ok(ConsoleSpec::SshDirect { port }) if port.get() == 2200
+        ));
+        assert!(matches!(
+            console_spec(&report_with(Some("Supermicro"), None), &rules),
+            Ok(ConsoleSpec::IpmiSol { port, .. }) if port.get() == 623
+        ));
+        assert!(matches!(
+            console_spec(&report_with(Some("UnknownVendor"), None), &rules),
+            Err(ExploredConsoleSpecError::Catalog(
+                bmc_drivers::CatalogError::Unsupported {
+                    capability: bmc_platform::Capability::Console,
+                }
+            ))
         ));
     }
 }

@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 )
 
@@ -46,11 +47,13 @@ CreateIpblock Create IP Block
 
 Create an IP block for the org.
 
-Only Infrastructure Providers can create a root IP Block. User must have authorization role with `PROVIDER_ADMIN` suffix.
+A `PROVIDER_ADMIN` creates a managed provider root. A conflicting provider name or address range returns 409. A range conflicts when it overlaps another root IP Block of the Site, whatever its routing type. Provider creation also returns 409 while another Site fabric IP Block update holds the shared Site lock; retry the request.
 
-Tenant IP Blocks are created via Allocation.
+A `TENANT_ADMIN` can create a private root (`managed: false`) at a Registered Site where the tenant has an Allocation or effective targeted instance creation access. An unknown Site ID returns 400. A tenant without access to an existing Site receives 403. The Site provider must enable `tenantSitePrefix` (default false). If the caller also administers an Infrastructure Provider in the same organization, creation uses the provider path. Supply a network-aligned IPv4 prefix of /8 through /31 wholly within RFC1918 space, `protocolVersion: IPv4` and `routingType: DatacenterOnly`. Unknown properties in the JSON object, including ownership and managed values, are rejected. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes.
 
-A conflicting name or address range returns 409. A range conflicts when it overlaps any root IP Block of the Site, whatever its routing type. Creation also returns 409 when another Site fabric IP Block update holds the shared Site lock, including another create or Site Config import. Retry the request.
+A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. Concurrent creation can return 503 until setup completes. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
+
+Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -159,6 +162,72 @@ func (a *IPBlockAPIService) CreateIpblockExecute(r ApiCreateIpblockRequest) (*Ip
 			}
 			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
 			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 429 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 501 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
 	}
@@ -191,11 +260,15 @@ DeleteIpblock Delete IP Block
 
 # Delete an IP block
 
-Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix. Only root IP Blocks can be deleted if there are no allocations associated with them.
+For provider deletion, the org must have an Infrastructure Provider entity and the user must have `PROVIDER_ADMIN`. Only provider roots with no associated allocations can be deleted.
 
-If the IP Block's prefix is still in the Site's `site_fabric_prefixes`, NICo creates a new IP Block for it the next time the Site reports its configuration.
+For an automatically managed Site fabric IP Block, remove its address range from the Site configuration. The IP Block is removed once it is no longer in use. If an IP Block stays `Deleting` after its Allocations are deleted, you can request deletion through this endpoint. Blocks still managed by the Site configuration return 409. A Site-managed IP Block in `Deleting` is removed automatically once it is no longer in use. Removal can be delayed while the Site is unavailable.
 
-Tenant IP Blocks are managed via Allocation. Unknown IDs, IP Blocks belonging to another Infrastructure Provider, and Tenant-created IP Blocks (`managed: false`) return 404. A Site fabric root linked to an `OperatorManaged` SitePrefix cannot be deleted through this endpoint and returns 409.
+Allocated tenant blocks remain managed through Allocations.
+
+A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. The block remains Deleting until a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
+
+Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot delete tenant-created blocks unless they also have the owning tenant's admin role.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -316,6 +389,61 @@ func (a *IPBlockAPIService) DeleteIpblockExecute(r ApiDeleteIpblockRequest) (*Me
 			}
 			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
 			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 501 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
 	}
@@ -339,7 +467,7 @@ type ApiGetAllDerivedIpblockRequest struct {
 	ipBlockId       string
 	status          *string
 	query           *string
-	includeRelation *string
+	includeRelation *[]string
 	pageNumber      *int32
 	pageSize        *int32
 	orderBy         *string
@@ -357,8 +485,8 @@ func (r ApiGetAllDerivedIpblockRequest) Query(query string) ApiGetAllDerivedIpbl
 	return r
 }
 
-// Related entity to expand
-func (r ApiGetAllDerivedIpblockRequest) IncludeRelation(includeRelation string) ApiGetAllDerivedIpblockRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetAllDerivedIpblockRequest) IncludeRelation(includeRelation []string) ApiGetAllDerivedIpblockRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -375,7 +503,7 @@ func (r ApiGetAllDerivedIpblockRequest) PageSize(pageSize int32) ApiGetAllDerive
 	return r
 }
 
-// Ordering for pagination query
+// Sort by name, prefix, status, creation time, or update time in the indicated direction before pagination. Defaults to CREATED_ASC. Ties use IP Block ID ascending.
 func (r ApiGetAllDerivedIpblockRequest) OrderBy(orderBy string) ApiGetAllDerivedIpblockRequest {
 	r.orderBy = &orderBy
 	return r
@@ -439,7 +567,15 @@ func (a *IPBlockAPIService) GetAllDerivedIpblockExecute(r ApiGetAllDerivedIpbloc
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
 	}
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	if r.pageNumber != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "pageNumber", r.pageNumber, "form", "")
@@ -539,7 +675,7 @@ type ApiGetAllIpblockRequest struct {
 	status                   *string
 	includeUsageStats        *bool
 	query                    *string
-	includeRelation          *string
+	includeRelation          *[]string
 	pageNumber               *int32
 	pageSize                 *int32
 	orderBy                  *string
@@ -571,7 +707,7 @@ func (r ApiGetAllIpblockRequest) Status(status string) ApiGetAllIpblockRequest {
 	return r
 }
 
-// Include IP Block usage stats in response
+// Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
 func (r ApiGetAllIpblockRequest) IncludeUsageStats(includeUsageStats bool) ApiGetAllIpblockRequest {
 	r.includeUsageStats = &includeUsageStats
 	return r
@@ -583,8 +719,8 @@ func (r ApiGetAllIpblockRequest) Query(query string) ApiGetAllIpblockRequest {
 	return r
 }
 
-// Related entity to expand
-func (r ApiGetAllIpblockRequest) IncludeRelation(includeRelation string) ApiGetAllIpblockRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetAllIpblockRequest) IncludeRelation(includeRelation []string) ApiGetAllIpblockRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -601,7 +737,7 @@ func (r ApiGetAllIpblockRequest) PageSize(pageSize int32) ApiGetAllIpblockReques
 	return r
 }
 
-// Ordering for pagination query
+// Sort by name, prefix, status, creation time, or update time in the indicated direction before pagination. Defaults to CREATED_ASC. Ties use IP Block ID ascending.
 func (r ApiGetAllIpblockRequest) OrderBy(orderBy string) ApiGetAllIpblockRequest {
 	r.orderBy = &orderBy
 	return r
@@ -614,7 +750,7 @@ func (r ApiGetAllIpblockRequest) Execute() ([]IpBlock, *http.Response, error) {
 /*
 GetAllIpblock Retrieve all IP Blocks
 
-Retrieve the IP Blocks visible to the requesting organization. Tenant-created IP Blocks (`managed: false`) are not exposed through this API. Blocks allocated to Tenants by the Infrastructure Provider remain managed and visible within the requesting organization's scope.
+Retrieve the IP Blocks visible to the requesting organization. Tenants see their allocated blocks (`managed: true`) and their own tenant-created blocks (`managed: false`). Providers see their managed roots; use `/ipblock/{ipBlockId}/derived` to list blocks allocated from a root. Tenant-created blocks are private to the owning tenant. Filtering by an unknown Site ID returns 400. An existing Site with no visible blocks returns an empty page.
 
 User must have authorization role with `PROVIDER_ADMIN` or `TENANT_ADMIN` suffix. `infrastructureProviderId` or `tenantId` query parameter may be required for older API versions.
 
@@ -672,7 +808,15 @@ func (a *IPBlockAPIService) GetAllIpblockExecute(r ApiGetAllIpblockRequest) ([]I
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
 	}
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	if r.pageNumber != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "pageNumber", r.pageNumber, "form", "")
@@ -726,6 +870,17 @@ func (a *IPBlockAPIService) GetAllIpblockExecute(r ApiGetAllIpblockRequest) ([]I
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
 		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
@@ -759,7 +914,7 @@ type ApiGetIpblockRequest struct {
 	infrastructureProviderId *string
 	tenantId                 *string
 	includeUsageStats        *bool
-	includeRelation          *string
+	includeRelation          *[]string
 }
 
 // Filter IP Blocks by Infrastructure Provider ID. Deprecated: Infrastructure Provider is now inferred from the org&#39;s membership.
@@ -776,14 +931,14 @@ func (r ApiGetIpblockRequest) TenantId(tenantId string) ApiGetIpblockRequest {
 	return r
 }
 
-// Include IP Block usage stats in response
+// Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
 func (r ApiGetIpblockRequest) IncludeUsageStats(includeUsageStats bool) ApiGetIpblockRequest {
 	r.includeUsageStats = &includeUsageStats
 	return r
 }
 
-// Related entity to expand
-func (r ApiGetIpblockRequest) IncludeRelation(includeRelation string) ApiGetIpblockRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetIpblockRequest) IncludeRelation(includeRelation []string) ApiGetIpblockRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -795,7 +950,7 @@ func (r ApiGetIpblockRequest) Execute() (*IpBlock, *http.Response, error) {
 /*
 GetIpblock Retrieve IP Block
 
-Retrieve an IP Block by ID. Records outside the requesting organization's scope, including Tenant-created IP Blocks (`managed: false`), return the same 404 response as an unknown ID.
+Retrieve an IP Block by ID. Tenants can retrieve both their allocated and tenant-created blocks. Tenant-created blocks are hidden from other tenants and from providers. Records outside the requesting organization's scope return the same 404 response as an unknown ID.
 
 User must have authorization role with `PROVIDER_ADMIN` or `TENANT_ADMIN` suffix.
 
@@ -847,7 +1002,15 @@ func (a *IPBlockAPIService) GetIpblockExecute(r ApiGetIpblockRequest) (*IpBlock,
 		parameterAddToHeaderOrQuery(localVarQueryParams, "includeUsageStats", r.includeUsageStats, "form", "")
 	}
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}
@@ -946,11 +1109,13 @@ UpdateIpblock Update IP Block
 
 # Update an existing IP Block
 
-Org must have an Infrastructure Provider. Specified IP Block must belong to the Provider and requesting user must have `PROVIDER_ADMIN` role. Only root IP Blocks can be patched.
+For provider updates, the org must have an Infrastructure Provider and the user must have `PROVIDER_ADMIN`. The IP Block must be a root belonging to that Provider. A caller with an admin role whose organization has neither corresponding entity receives 400.
 
-Renaming an IP Block that NICo created from a Site fabric prefix keeps NICo from removing it.
+The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-Tenant IP Blocks are managed via Allocation. Unknown IDs, IP Blocks belonging to another Infrastructure Provider, and Tenant-created IP Blocks (`managed: false`) return 404.
+A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
+
+Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -1054,6 +1219,83 @@ func (a *IPBlockAPIService) UpdateIpblockExecute(r ApiUpdateIpblockRequest) (*Ip
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 404 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 409 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 501 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 502 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

@@ -111,7 +111,7 @@ func AllCommands() []Command {
 		{Name: "rack get", Description: "Get rack details", Run: cmdRackGet},
 		{Name: "rack bringup", Description: "Bring up a rack", Run: cmdRackBringup},
 		{Name: "rack power", Description: "Power control a rack", Run: cmdRackPower},
-		{Name: "rack firmware", Description: "Firmware update a rack", Run: cmdRackFirmware},
+		{Name: "rack firmware", Description: "Firmware update a rack", Sensitive: true, Run: cmdRackFirmware},
 		{Name: "rack validate", Description: "Validate a rack against expected inventory", Run: cmdRackValidate},
 		{Name: "rack task get", Description: "Get rack/tray task status", Run: cmdRackTaskGet},
 		{Name: "rack task cancel", Description: "Cancel a rack/tray task", Run: cmdRackTaskCancel},
@@ -119,7 +119,7 @@ func AllCommands() []Command {
 		{Name: "tray list", Description: "List trays", Run: cmdTrayList},
 		{Name: "tray get", Description: "Get tray details", Run: cmdTrayGet},
 		{Name: "tray power", Description: "Power control a tray", Run: cmdTrayPower},
-		{Name: "tray firmware", Description: "Firmware update a tray", Run: cmdTrayFirmware},
+		{Name: "tray firmware", Description: "Firmware update a tray", Sensitive: true, Run: cmdTrayFirmware},
 		{Name: "tray validate", Description: "Validate a tray against expected inventory", Run: cmdTrayValidate},
 
 		{Name: "vpc-prefix list", Description: "List VPC prefixes", Run: cmdVPCPrefixList},
@@ -852,6 +852,11 @@ func buildSubnetIPBlockSelectItems(ipBlocks []NamedItem, siteID, tenantID string
 	tenantID = strings.TrimSpace(tenantID)
 	items := make([]SelectItem, 0, len(ipBlocks))
 	for _, block := range ipBlocks {
+		// Older REST servers omit managed; only explicit false identifies a private root.
+		raw, _ := block.Raw.(map[string]interface{})
+		if raw[ipBlockManagedField] == false {
+			continue
+		}
 		if !strings.EqualFold(strings.TrimSpace(block.Status), "Ready") {
 			continue
 		}
@@ -2589,7 +2594,22 @@ func promptSingleAllocationConstraint(s *Session, ctx context.Context) (map[stri
 	if !ok {
 		return nil, fmt.Errorf("unsupported resource type %q", rt.ID)
 	}
-	item, err := s.Resolver.Resolve(ctx, resolverKey, resolverLabel)
+	items, err := s.Resolver.Fetch(ctx, resolverKey)
+	if err != nil {
+		return nil, err
+	}
+	if rt.ID == "IPBlock" {
+		// Keep private roots in the shared resolver cache for get/update/delete.
+		managedBlocks := make([]NamedItem, 0, len(items))
+		for _, item := range items {
+			raw, _ := item.Raw.(map[string]interface{})
+			if raw[ipBlockManagedField] != false {
+				managedBlocks = append(managedBlocks, item)
+			}
+		}
+		items = managedBlocks
+	}
+	item, err := s.Resolver.SelectFromItems(resolverLabel, items)
 	if err != nil {
 		return nil, err
 	}
@@ -3235,6 +3255,8 @@ func cmdVPCPrefixCreate(s *Session, _ []string) error {
 // manually" option in the IP block picker, mirroring tenantManualEntrySentinel.
 const ipBlockManualEntrySentinel = "__manual__"
 
+const ipBlockManagedField = "managed"
+
 // validateVPCPrefixLength checks the shared minimum and the maximum resolved
 // from the selected IP Block family and VPC address mode.
 func validateVPCPrefixLength(maximumLength, prefixLength int) error {
@@ -3311,6 +3333,11 @@ func buildIPBlockSelectItems(blocks []NamedItem, tenantID string) []SelectItem {
 	tenantID = strings.TrimSpace(tenantID)
 	items := make([]SelectItem, 0, len(blocks)+1)
 	for _, b := range blocks {
+		// Private roots become usable by VPC Prefixes in issue #3900.
+		raw, _ := b.Raw.(map[string]interface{})
+		if raw[ipBlockManagedField] == false {
+			continue
+		}
 		if strings.TrimSpace(b.Extra["tenantId"]) != tenantID || !strings.EqualFold(strings.TrimSpace(b.Status), "Ready") {
 			continue
 		}
@@ -5676,15 +5703,15 @@ func getAndPrint(s *Session, path, id string) error {
 func printDetailJSON(w io.Writer, data []byte) error {
 	var v interface{}
 	if err := json.Unmarshal(data, &v); err != nil {
-		fmt.Fprintln(w, string(data))
+		fmt.Fprintf(w, "%s\n", data)
 		return nil
 	}
 	pretty, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		fmt.Fprintln(w, string(data))
+		fmt.Fprintf(w, "%s\n", data)
 		return nil
 	}
-	fmt.Fprintln(w, string(pretty))
+	fmt.Fprintf(w, "%s\n", pretty)
 	return nil
 }
 

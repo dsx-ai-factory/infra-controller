@@ -191,6 +191,52 @@ func TestInvokeProxyJSONConn(t *testing.T) {
 		})
 	}
 
+	t.Run("firmware details preserve Core evidence and task target presence", func(t *testing.T) {
+		// A legacy entry proves omission while Cx8 and a drive exercise both new
+		// references through the proxy's compiled descriptors and JSON encoding.
+		hostDefaults := &corev1.ComponentHostFirmwareExpectations{Vendor: "vendor", Entries: []*corev1.ComponentHostFirmwareExpectation{
+			{Component: "BIOS", Version: "expected"},
+			{Component: "cx8", Version: "cx8-default", ComponentRef: &corev1.HostFirmwareComponentRef{Type: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX8}},
+		}}
+		stored := &corev1.ComponentStoredFirmwareActions{Current: []*corev1.ComponentCurrentFirmwareWork{{
+			Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_Host{Host: &corev1.ComponentHostFirmwareTarget{
+				Component: proto.String("drive-ACME Disk"), Version: proto.String("drive-target"),
+				ComponentRef: &corev1.HostFirmwareComponentRef{Type: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_DRIVE, DriveModel: proto.String("ACME Disk")},
+			}}},
+		}}}
+		reply := &flowv1.GetTrayFirmwareDetailsResponse{Details: &flowv1.TrayFirmwareDetails{
+			ComponentId: proto.String("inventory-compute"), RackExternalId: proto.String("inventory-rack"),
+			Actual:  &flowv1.FirmwareActualDetails{Result: &flowv1.FirmwareActualDetails_Value{Value: &corev1.ComponentFirmwareInstalled{Result: &corev1.ComponentFirmwareInstalled_Inventory{Inventory: &corev1.ComponentFirmwareInventory{}}}}},
+			Desired: &flowv1.FirmwareDesiredDetails{Result: &flowv1.FirmwareDesiredDetails_Value{Value: &corev1.ComponentFirmwareExpected{Result: &corev1.ComponentFirmwareExpected_Host{Host: hostDefaults}}}},
+			Operations: &flowv1.FirmwareOperations{Actions: &flowv1.FirmwareActionDetails{Result: &flowv1.FirmwareActionDetails_Value{Value: &corev1.ComponentFirmwareActions{Stored: stored, Backend: &corev1.ComponentFirmwareBackendWork{}}}}, Tasks: &flowv1.FirmwareTaskDetailsList{Entries: []*flowv1.FirmwareTaskDetails{{
+				RequestedTargets: &flowv1.FirmwareRequestedTargets{Selection: &flowv1.FirmwareRequestedTargets_Shared{Shared: &flowv1.FirmwareTargetMetadata{Kind: flowv1.FirmwareTargetKind_FIRMWARE_TARGET_KIND_CONFIGURED_DEFAULT}}},
+				WaitingContext:   &flowv1.FirmwareTaskWaitingContext{Error: flowv1.FirmwareDetailsReadError_FIRMWARE_DETAILS_READ_ERROR_LIMIT_EXCEEDED.Enum()},
+				ExternalTargets:  &flowv1.FirmwareTaskExternalTargets{RackId: "inventory-rack"},
+			}}}},
+		}}
+		binaryReply, err := proto.Marshal(reply)
+		require.NoError(t, err)
+		conn := &fakeProxyConn{replyBytes: binaryReply}
+
+		response, err := invokeProxyJSONConn(t.Context(), conn, grpcproxy.Flow, "GetTrayFirmwareDetails", []byte(`{"id":"inventory-compute"}`))
+
+		require.NoError(t, err)
+		require.Equal(t, "/v1.Flow/GetTrayFirmwareDetails", conn.lastMethod)
+		descriptor := conn.lastRequest.ProtoReflect()
+		require.Equal(t, "inventory-compute", descriptor.Get(descriptor.Descriptor().Fields().ByName("id")).String())
+		require.Contains(t, string(response), `"componentId"`)
+		require.Contains(t, string(response), `"rackExternalId"`)
+		// Literal names protect the JSON contract even if both generated ends drift.
+		require.Contains(t, string(response), `"componentRef"`)
+		require.Contains(t, string(response), `"HOST_FIRMWARE_COMPONENT_TYPE_CX8"`)
+		require.Contains(t, string(response), `"driveModel"`)
+		require.Contains(t, string(response), `"ACME Disk"`)
+		var decoded flowv1.GetTrayFirmwareDetailsResponse
+		err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(response, &decoded)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(reply, &decoded), "firmware fields disappeared across generated proxy descriptors")
+	})
+
 	for _, tc := range proxyBackendCases {
 		t.Run(tc.name+" round trips request and response", func(t *testing.T) {
 			conn := &fakeProxyConn{setValue: "proxy-test-value"}

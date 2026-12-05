@@ -19,12 +19,16 @@
 
 use std::sync::Arc;
 
+use carbide_resource_pool::{
+    AllocationOwnerIds, IntegratedAllocationOwner, ResourcePoolBackendError,
+    ResourcePoolRegistryError,
+};
 use carbide_uuid::network::NetworkSegmentId;
-use db::ConditionalWrite;
-use db::resource_pool::ResourcePoolAllocationNotOwned;
+use db::TransactionVending as _;
 use model::network_prefix::NetworkPrefix;
 use model::network_segment::{
     NetworkSegment, NetworkSegmentControllerState, NetworkSegmentDeletionState, NetworkSegmentType,
+    VLAN_ALLOCATION_SLOT, VNI_ALLOCATION_SLOT,
 };
 use model::resource_pool::{OwnerType, ResourcePool};
 use state_controller::state_handler::{
@@ -32,6 +36,17 @@ use state_controller::state_handler::{
 };
 
 use crate::context::NetworkSegmentStateHandlerContextObjects;
+
+/// Preserve the controller's database error category for binding and release SQL.
+fn pool_release_error(error: ResourcePoolBackendError) -> StateHandlerError {
+    match error {
+        ResourcePoolBackendError::Database(error)
+        | ResourcePoolBackendError::Registry(ResourcePoolRegistryError::Database(error)) => {
+            error.into()
+        }
+        error => StateHandlerError::GenericError(error.into()),
+    }
+}
 
 /// The actual Network Segment State handler
 #[derive(Debug, Clone)]
@@ -145,7 +160,12 @@ impl StateHandler for NetworkSegmentStateHandler {
                         // Check here whether the IPs are actually freed.
                         // If ones are still allocated, we can not delete and have to
                         // update the `delete_at` timestamp.
-                        let mut txn = ctx.services.db_pool.begin().await?;
+                        let mut txn = ctx
+                            .services
+                            .db_pool
+                            .txn_begin()
+                            .await
+                            .map_err(StateHandlerError::from_transaction)?;
                         if db::instance_address::segment_has_allocations(&mut txn, &state.id)
                             .await?
                         {
@@ -179,34 +199,72 @@ impl StateHandler for NetworkSegmentStateHandler {
                         }
                     }
                     NetworkSegmentDeletionState::DBDelete => {
-                        let mut txn = ctx.services.db_pool.begin().await?;
-                        // Free or reassigned values leave this segment nothing to release.
-                        if let Some(vni) = state.status.vni.take() {
-                            match db::resource_pool::release(
-                                &self.pool_vni,
-                                &mut txn,
-                                vni,
-                                OwnerType::NetworkSegment,
-                                &state.config.name,
+                        let mut txn = ctx
+                            .services
+                            .db_pool
+                            .txn_begin()
+                            .await
+                            .map_err(StateHandlerError::from_transaction)?;
+                        // Deleting the segment also removes its saved declaration. Let startup
+                        // finish selecting and saving the Admin VPC before releasing either pool.
+                        if !db::tenant_prefix_overlap::try_lock_checks(&mut txn).await? {
+                            return Ok(StateHandlerOutcome::wait(
+                                "Routing configuration is in progress".to_string(),
                             )
-                            .await?
-                            {
-                                ConditionalWrite::Applied(())
-                                | ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {}
-                            }
+                            .with_txn(txn));
                         }
-                        if let Some(vlan_id) = state.status.vlan_id.take() {
-                            match db::resource_pool::release(
-                                &self.pool_vlan_id,
-                                &mut txn,
-                                vlan_id,
-                                OwnerType::NetworkSegment,
-                                &state.config.name,
-                            )
-                            .await?
-                            {
-                                ConditionalWrite::Applied(())
-                                | ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {}
+                        // Address allocation can hold the table exclusively. Retry next iteration so
+                        // unrelated DPU configuration reads can acquire the routing lock in the meantime.
+                        if let Err(error) =
+                            db::instance_address::lock_for_segment_deletion(&mut txn).await
+                        {
+                            if !error.is_lock_not_available() {
+                                return Err(error.into());
+                            }
+                            txn.rollback()
+                                .await
+                                .map_err(StateHandlerError::from_transaction)?;
+                            return Ok(StateHandlerOutcome::wait(
+                                "Address allocation is in progress".to_string(),
+                            ));
+                        }
+                        // Underlay creation never reserves VLANs or VNIs from these pools.
+                        if state.config.segment_type != NetworkSegmentType::Underlay {
+                            let entity_id = segment_id.to_string();
+                            let owner = AllocationOwnerIds {
+                                owner_type: OwnerType::NetworkSegment,
+                                entity_id: &entity_id,
+                                integrated_owner: IntegratedAllocationOwner::Known(
+                                    &state.config.name,
+                                ),
+                            };
+                            if let Some(vni) = state.status.vni {
+                                ctx.services
+                                    .resource_pool_registry
+                                    .release_value(
+                                        &ctx.services.instrumentation,
+                                        &self.pool_vni,
+                                        &mut txn,
+                                        vni,
+                                        owner,
+                                        VNI_ALLOCATION_SLOT,
+                                    )
+                                    .await
+                                    .map_err(pool_release_error)?;
+                            }
+                            if let Some(vlan_id) = state.status.vlan_id {
+                                ctx.services
+                                    .resource_pool_registry
+                                    .release_value(
+                                        &ctx.services.instrumentation,
+                                        &self.pool_vlan_id,
+                                        &mut txn,
+                                        vlan_id,
+                                        owner,
+                                        VLAN_ALLOCATION_SLOT,
+                                    )
+                                    .await
+                                    .map_err(pool_release_error)?;
                             }
                         }
                         tracing::info!(
@@ -228,7 +286,26 @@ mod tests {
     use carbide_uuid::network::{NetworkPrefixId, NetworkSegmentId};
     use model::network_prefix::NetworkPrefix;
 
-    use super::{available_ip_metric_value, compatibility_metric_prefix};
+    use super::{available_ip_metric_value, compatibility_metric_prefix, pool_release_error};
+
+    #[test]
+    fn pool_release_errors_preserve_database_classification() {
+        use carbide_resource_pool::remote::RemoteResourcePoolError;
+        use carbide_resource_pool::{ResourcePoolBackendError, ResourcePoolRegistryError};
+        use db::DatabaseError;
+
+        let database_error =
+            || DatabaseError::FailedPrecondition("injected database error".to_owned());
+        value_scenarios!(run = |error| pool_release_error(error).metric_label();
+            "database failures preserve their controller category" {
+                ResourcePoolBackendError::Database(database_error()) => "db_error",
+                ResourcePoolBackendError::Registry(ResourcePoolRegistryError::Database(database_error())) => "db_error",
+            }
+            "an obsolete provider request stays a generic controller error" {
+                ResourcePoolBackendError::Remote(RemoteResourcePoolError::NotCurrent) => "generic_error",
+            }
+        );
+    }
 
     fn network_prefix(prefix: &str) -> NetworkPrefix {
         NetworkPrefix {

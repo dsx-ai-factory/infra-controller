@@ -22,6 +22,7 @@ use mac_address::MacAddress;
 use serde_json::json;
 
 use crate::json::JsonExt;
+use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct NvidiaDgxH100<'a> {
@@ -156,14 +157,14 @@ impl NvidiaDgxH100<'_> {
             let id = format!("{:04X}", n + 10); // Starting with 000A
             // TODO should be taken from NIC:
             let pci_path = "PciRoot(0x0)/Pci(0x10,0x0)/Pci(0x0,0x0)";
+            let [a, b, c, d, e, f] = nic.mac_address.bytes();
             redfish::boot_option::builder(&redfish::boot_option::resource(system_id, &id))
                 .boot_option_reference(format!("Boot{id}"))
                 // Real DisplayName: "UEFI P0: HTTP IPv4 Nvidia Network Adapter - 94:6D:AE:00:00:00"
                 .display_name(format!("UEFI Pn: HTTP IPv4 - {}", nic.mac_address))
                 .alias(redfish::schema::computer_system::BootSource::UefiHttp)
                 .uefi_device_path(format!(
-                    "{pci_path}/MAC({},0x1)/IPv4(0.0.0.0,0x0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)/Uri()",
-                    nic.mac_address.to_string().replace(":", "")
+                    "{pci_path}/MAC({a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X},0x1)/IPv4(0.0.0.0,0x0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)/Uri()"
                 ))
                 // libredfish model requires @odata.etag field.
                 .odata_etag("MakeLibRedfishHappy")
@@ -266,27 +267,31 @@ impl NvidiaDgxH100<'_> {
             ("0", net_adapter_builder("DevType7_NIC0").build()),
             (
                 "1",
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(dgx_chassis_id, "DevType7_NIC1"),
-                    &self.dpu.host_nic_h100_variant(),
-                )
-                .build(),
+                self.dpu
+                    .host_nic_h100_variant()
+                    .network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        "DevType7_NIC1",
+                    ))
+                    .build(),
             ),
             (
                 "3",
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(dgx_chassis_id, "DevType7_NIC3"),
-                    &self.storage_nic0.ethernet_nics()[0],
-                )
-                .build(),
+                self.storage_nic0.ethernet_nics()[0]
+                    .network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        "DevType7_NIC3",
+                    ))
+                    .build(),
             ),
             (
                 "8",
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(dgx_chassis_id, "DevType7_NIC8"),
-                    &self.storage_nic1.ethernet_nics()[0],
-                )
-                .build(),
+                self.storage_nic1.ethernet_nics()[0]
+                    .network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        "DevType7_NIC8",
+                    ))
+                    .build(),
             ),
         ]
         .into_iter()
@@ -295,13 +300,10 @@ impl NvidiaDgxH100<'_> {
                 let index = ib_mapping[n1][n2];
                 (
                     index,
-                    redfish::network_adapter::builder_from_nic(
-                        &redfish::network_adapter::chassis_resource(
-                            dgx_chassis_id,
-                            &format!("DevType7_NIC{index}"),
-                        ),
-                        &nic,
-                    )
+                    nic.network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        &format!("DevType7_NIC{index}"),
+                    ))
                     .build(),
                 )
             })
@@ -396,8 +398,10 @@ impl NvidiaDgxH100<'_> {
                 .build()
             })
             .collect(),
-            host_bmc_inventory_id: Some("HostBMC_0".to_string()),
-            host_uefi_inventory_id: Some("HostBIOS_0".to_string()),
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "HostBMC_0".into(),
+                uefi_inventory_id: Some("HostBIOS_0".into()),
+            }),
             ..Default::default()
         }
     }

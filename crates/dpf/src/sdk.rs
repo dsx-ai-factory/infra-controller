@@ -18,6 +18,8 @@
 //! DPF SDK - High-level interface for DPF operations.
 
 mod bmc_credentials;
+mod node_identity;
+mod service_vpc;
 mod version;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -49,9 +51,9 @@ use crate::crds::dpudeployments_generated::{
     DpuDeploymentServiceChainsUpgradePolicy, DpuDeploymentServices, DpuDeploymentServicesDependsOn,
     DpuDeploymentSpec,
 };
-#[cfg(test)]
-use crate::crds::dpudevices_generated::DpuDeviceCluster;
-use crate::crds::dpudevices_generated::{DPUDevice, DpuDeviceBmcFactoryResetPolicy, DpuDeviceSpec};
+use crate::crds::dpudevices_generated::{
+    DPUDevice, DpuDeviceBmcFactoryResetPolicy, DpuDeviceCluster, DpuDeviceSpec,
+};
 use crate::crds::dpunodes_generated::{
     DPUNode, DpuNodeDpus, DpuNodeNodeRebootMethod, DpuNodeNodeRebootMethodExternal, DpuNodeSpec,
 };
@@ -65,6 +67,7 @@ use crate::crds::dpuserviceconfigurations_generated::{
     DpuServiceConfigurationServiceConfigurationConfigPortsPortsProtocol,
     DpuServiceConfigurationServiceConfigurationConfigPortsServiceType,
     DpuServiceConfigurationServiceConfigurationHelmChart,
+    DpuServiceConfigurationServiceConfigurationMetadata,
     DpuServiceConfigurationServiceConfigurationServiceDaemonSet,
     DpuServiceConfigurationServiceConfigurationServiceDaemonSetUpdateStrategy,
     DpuServiceConfigurationServiceConfigurationServiceDaemonSetUpdateStrategyRollingUpdate,
@@ -112,18 +115,19 @@ use crate::service_vpc_slot::MAX_HBN_SERVICE_INTERFACES;
 use crate::types::{
     AstraRoutePrefixes, BlueFieldSoftwareParams, BmcPasswordProvider, ConfigPortsServiceType,
     DHCP_SERVER_SERVICE_NAME, DOCA_HBN_SERVICE_NAME, DOCA_WEAVE_DHCP_AGENT_PF_TOTAL_SF,
-    DPU_AGENT_SERVICE_NAME, DPU_ENABLED_NODE_LABEL, DTS_SERVICE_NAME,
+    DPU_AGENT_SERVICE_NAME, DPU_ENABLED_NODE_LABEL, DPU_MACHINE_ID_LABEL, DTS_SERVICE_NAME,
     DetachedDpfResourceObservation, DetachedDpuServiceChainDefinition,
     DetachedDpuServiceDefinition, DetachedDpuServiceInterface,
     DetachedDpuServiceInterfaceDefinition, DpfDeletePreconditions, DpfInterceptBridging,
-    DpuDeploymentType, DpuDeviceInfo, DpuDeviceSummary, DpuFailureObservation, DpuMismatch,
-    DpuNodeInfo, DpuNodeSummary, DpuPhase, DpuPhaseObservation, DpuServiceDaemonSetObservation,
-    DpuServiceHelmChartObservation, DpuServiceInterfacePatch,
+    DpfResourcePreconditions, DpuDeploymentType, DpuDeviceInfo, DpuDeviceSummary,
+    DpuFailureObservation, DpuMismatch, DpuNodeInfo, DpuNodeSummary, DpuPhase, DpuPhaseObservation,
+    DpuServiceDaemonSetObservation, DpuServiceHelmChartObservation, DpuServiceInterfacePatch,
     DpuServiceInterfaceTemplateDefinition, DpuServiceInterfaceTemplateType, DpuServiceObservation,
     DpuServiceSecurityObservation, DpuServiceVersion, DpuSummary, FMDS_SERVICE_NAME,
     HostDpfSnapshot, InitDpfResourcesConfig, MAX_BLUEFIELD_VFS_PER_PF, OTEL_COLLECTOR_SERVICE_NAME,
-    PF_TOTAL_SF_BF4_ASTRA_FUDGE, ServiceConfigPortProtocol, ServiceDefinition, ServiceNAD,
-    ServiceNADResourceType, ServiceTemplateVersion,
+    PF_TOTAL_SF_BF4_ASTRA_FUDGE, SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL,
+    SERVICE_VPC_CHAIN_SELECTOR_VERSION_ANNOTATION, ServiceConfigPortProtocol, ServiceDefinition,
+    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion,
 };
 #[cfg(test)]
 use crate::types::{DEFAULT_PF_TOTAL_SF_RESERVED, InitDpfResourcesConfigBuilder};
@@ -224,7 +228,7 @@ pub struct DpfSdk<R, L = NoLabels> {
     labeler: L,
     operator_version: semver::Version,
     shared_bmc_password_ready: Arc<AtomicBool>,
-    _bmc_refresh_guard: Option<tokio_util::sync::DropGuard>,
+    _bmc_bootstrap_guard: Option<tokio_util::sync::DropGuard>,
 }
 
 impl<R, L> DpfSdk<R, L> {
@@ -245,7 +249,7 @@ pub struct DpfSdkBuilder<'a, R, P, L = NoLabels> {
     namespace: String,
     labeler: L,
     bmc_password_provider: P,
-    bmc_password_refresh_interval: Option<Duration>,
+    bmc_secret_retry_interval: Option<Duration>,
     join_set: Option<&'a mut tokio::task::JoinSet<()>>,
 }
 
@@ -256,7 +260,7 @@ impl<R, P> DpfSdkBuilder<'_, R, P> {
             namespace: namespace.into(),
             labeler: NoLabels,
             bmc_password_provider,
-            bmc_password_refresh_interval: None,
+            bmc_secret_retry_interval: None,
             join_set: None,
         }
     }
@@ -270,14 +274,14 @@ impl<'a, R, P, L> DpfSdkBuilder<'a, R, P, L> {
             namespace: self.namespace,
             labeler,
             bmc_password_provider: self.bmc_password_provider,
-            bmc_password_refresh_interval: self.bmc_password_refresh_interval,
+            bmc_secret_retry_interval: self.bmc_secret_retry_interval,
             join_set: self.join_set,
         }
     }
 
-    // enables background refresh of the BMC password.
-    pub fn with_bmc_password_refresh_interval(mut self, interval: Duration) -> Self {
-        self.bmc_password_refresh_interval = Some(interval);
+    /// Enables background retries while the shared BMC Secret is missing.
+    pub fn with_bmc_secret_retry_interval(mut self, interval: Duration) -> Self {
+        self.bmc_secret_retry_interval = Some(interval);
         self
     }
 
@@ -295,24 +299,11 @@ where
     R: K8sConfigRepository + DpfOperatorConfigRepository + 'static,
     P: BmcPasswordProvider + 'static,
 {
-    /// Fetch password, write the K8s BMC secret, spawn refresh task,
-    /// and return the constructed SDK.
+    /// Publish the shared BMC Secret once. A fresh site can start before an
+    /// operator sets the site-wide BMC credential through the API. In that case
+    /// the bootstrap task retries until the Secret exists.
     ///
-    /// The BMC password is not necessarily available the first time this runs.
-    /// It comes from the site-wide BMC root credential, which operators set
-    /// *through the API this SDK is initializing*, so on a fresh site the
-    /// credential does not exist yet. When a refresh interval is configured the
-    /// initial read is therefore best-effort: initialization continues without
-    /// the Secret, and the refresh task writes it as soon as the credential
-    /// appears — no restart needed. New DPUDevice registration remains blocked
-    /// until the shared credential has been accepted and published.
-    ///
-    /// Authoritative local ownership is the exception: local version 0 must be
-    /// present before startup. This value-based activation criterion is safe
-    /// across rolling deployments, where an older replica may still register a
-    /// DPUDevice while the replacement replica starts.
-    /// Without a refresh interval nothing would ever retry, so there a failed
-    /// read stays fatal.
+    /// Authoritative local ownership still requires local version 0 at startup.
     ///
     /// Reads the installed operator version once. A missing operator config or version,
     /// invalid version, read failure, or expired read deadline fails SDK construction.
@@ -322,48 +313,38 @@ where
         let provider = self.bmc_password_provider;
         let shared_bmc_password_ready = Arc::new(AtomicBool::new(false));
         let operator_version = version::read_operator_version(repo.as_ref(), &namespace).await?;
+        version::version_requirement()?.check_operator_version(&operator_version)?;
 
-        let password = match provider.get_bmc_password().await {
+        let ready = match provider.get_bmc_password().await {
             Ok(password) => {
-                write_bmc_secret::<R>(&repo, &namespace, &password).await?;
-                shared_bmc_password_ready.store(true, Ordering::Release);
-                Some(password)
+                write_bmc_secret(&*repo, &namespace, &password).await?;
+                true
             }
-            Err(error) if self.bmc_password_refresh_interval.is_some() => {
+            Err(error) if self.bmc_secret_retry_interval.is_some() => {
                 if error.is_local_bmc_password_source_unavailable() {
                     return Err(error);
                 }
-                if error.is_bmc_password_source_unavailable() {
-                    tracing::warn!(
-                        %error,
-                        secret = SECRET_NAME,
-                        tracking_issue = "https://github.com/NVIDIA/infra-controller/issues/6147",
-                        "BMC password source is unavailable; retaining any existing DPF BMC Secret because NICo's DPF integration uses one shared credential"
-                    );
-                } else {
-                    tracing::warn!(
-                        %error,
-                        secret = SECRET_NAME,
-                        "BMC password unavailable; DPF secret will be written once the credential is set"
-                    );
-                }
-                None
+                tracing::warn!(
+                    %error,
+                    secret = SECRET_NAME,
+                    "BMC password unavailable; waiting to create the shared DPF Secret"
+                );
+                false
             }
             Err(error) => return Err(error),
         };
+        shared_bmc_password_ready.store(ready, Ordering::Release);
 
-        let guard = if let Some(interval) = self.bmc_password_refresh_interval {
-            Some(spawn_bmc_refresh(
+        let guard = match self.bmc_secret_retry_interval.filter(|_| !ready) {
+            Some(interval) => Some(spawn_bmc_secret_bootstrap(
                 repo.clone(),
                 namespace.clone(),
                 provider,
-                password,
                 interval,
                 shared_bmc_password_ready.clone(),
                 self.join_set,
-            )?)
-        } else {
-            None
+            )?),
+            None => None,
         };
 
         Ok(DpfSdk {
@@ -372,12 +353,12 @@ where
             labeler: self.labeler,
             operator_version,
             shared_bmc_password_ready,
-            _bmc_refresh_guard: guard,
+            _bmc_bootstrap_guard: guard,
         })
     }
 
     /// Consume the builder, create the K8s BMC secret, cache the installed operator version,
-    /// and optionally spawn a background credential refresh task. Does not create DPF CRDs.
+    /// and optionally retry publication in the background. Does not create DPF CRDs.
     pub async fn build_without_resources(self) -> Result<DpfSdk<R, L>, DpfError> {
         self.init_secret_and_task().await
     }
@@ -400,7 +381,7 @@ where
     P: BmcPasswordProvider + 'static,
     L: ResourceLabeler,
 {
-    /// Consume the builder, validate initialization, create the Kubernetes BMC Secret and optional refresh task, then run the resource and migration workflow documented by [`DpfSdk::create_initialization_objects`].
+    /// Consume the builder, validate initialization, create the Kubernetes BMC Secret and optional bootstrap task, then run the resource and migration workflow documented by [`DpfSdk::create_initialization_objects`].
     pub async fn initialize(
         self,
         config: &InitDpfResourcesConfig,
@@ -421,56 +402,14 @@ async fn write_bmc_secret<R: K8sConfigRepository>(
 ) -> Result<(), DpfError> {
     let mut data = BTreeMap::new();
     data.insert("password".to_string(), password.as_bytes().to_vec());
-    K8sConfigRepository::apply_secret(repo, SECRET_NAME, namespace, data).await
-}
-
-/// Fetch the current BMC password from the provider and update the K8s
-/// secret when it differs from `last_password`. Returns the password
-/// value that should be remembered for the next comparison.
-///
-/// `last_password` is `None` when no password has been written yet — either
-/// because the credential was unset at startup or because every write since has
-/// failed. That case writes on the next successful read, which is how a site
-/// that boots without the site-wide BMC root recovers on its own.
-async fn refresh_bmc_secret_if_changed<R: K8sConfigRepository>(
-    repo: &R,
-    namespace: &str,
-    provider: &impl BmcPasswordProvider,
-    last_password: Option<String>,
-) -> Option<String> {
-    match provider.get_bmc_password().await {
-        Ok(new_pw) if Some(&new_pw) != last_password.as_ref() => {
-            if let Err(e) = write_bmc_secret::<R>(repo, namespace, &new_pw).await {
-                tracing::error!(error = %e, "Failed to refresh BMC secret");
-                last_password
-            } else {
-                Some(new_pw)
-            }
-        }
-        Err(e) if e.is_bmc_password_source_unavailable() => {
-            if last_password.is_some() {
-                tracing::error!(
-                    error = %e,
-                    tracking_issue = "https://github.com/NVIDIA/infra-controller/issues/6147",
-                    "Retaining the last accepted DPF BMC Secret because NICo's DPF integration uses one shared credential"
-                );
-            }
-            last_password
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to read BMC password");
-            last_password
-        }
-        _ => last_password,
-    }
+    K8sConfigRepository::create_secret_if_absent(repo, SECRET_NAME, namespace, data).await
 }
 
 // separate function to drop the 'a lifetime from the builder
-fn spawn_bmc_refresh<R, P>(
+fn spawn_bmc_secret_bootstrap<R, P>(
     repo: Arc<R>,
     namespace: String,
     provider: P,
-    password: Option<String>,
     interval: Duration,
     shared_bmc_password_ready: Arc<AtomicBool>,
     join_set: Option<&mut tokio::task::JoinSet<()>>,
@@ -482,7 +421,6 @@ where
     let cancel_token = tokio_util::sync::CancellationToken::new();
     let guard = cancel_token.clone().drop_guard();
     let task = async move {
-        let mut last_password = password;
         let mut ticker = tokio::time::interval(interval);
         ticker.tick().await;
         while cancel_token
@@ -490,28 +428,40 @@ where
             .await
             .is_some()
         {
-            last_password =
-                refresh_bmc_secret_if_changed(repo.as_ref(), &namespace, &provider, last_password)
-                    .await;
-            if last_password.is_some() {
-                shared_bmc_password_ready.store(true, Ordering::Release);
+            let result = match provider.get_bmc_password().await {
+                Ok(password) => write_bmc_secret(&*repo, &namespace, &password).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {
+                    shared_bmc_password_ready.store(true, Ordering::Release);
+                    break;
+                }
+                Err(error) => tracing::warn!(%error, "Waiting to create the shared DPF BMC Secret"),
             }
         }
+        // The API supervises background tasks until shutdown. Once the Secret
+        // exists, wait for cancellation without polling the credential source.
+        cancel_token.cancelled().await;
     };
 
     if let Some(js) = join_set {
         js.build_task()
-            .name("dpf_bmc_password_refresh")
+            .name("dpf_bmc_secret_bootstrap")
             .spawn(task)
             .map_err(|e| {
-                DpfError::InvalidState(format!("Failed to spawn BMC refresh task: {e}"))
+                DpfError::InvalidState(format!(
+                    "Failed to spawn DPF BMC Secret bootstrap task: {e}"
+                ))
             })?;
     } else {
         tokio::task::Builder::new()
-            .name("dpf_bmc_password_refresh")
+            .name("dpf_bmc_secret_bootstrap")
             .spawn(task)
             .map_err(|e| {
-                DpfError::InvalidState(format!("Failed to spawn BMC refresh task: {e}"))
+                DpfError::InvalidState(format!(
+                    "Failed to spawn DPF BMC Secret bootstrap task: {e}"
+                ))
             })?;
     }
 
@@ -771,6 +721,7 @@ async fn create_dpu_flavor<R: DpuFlavorRepository>(
     let mut flavor = crate::flavor::default_flavor_for_with_topology(
         namespace,
         &config.proxy,
+        &config.registry_mirrors,
         config.deployment_type,
         config.num_of_vfs,
         resolved.pf_total_sf,
@@ -782,6 +733,7 @@ async fn create_dpu_flavor<R: DpuFlavorRepository>(
         config.service_vpc_slots,
         &config.extra_bfcfg_parameters,
         config.enable_delay_host_init,
+        config.enable_pci_switch_emulation,
     )?;
     let name = flavor.unique_name(&config.flavor_name)?;
     flavor.metadata.name = Some(name.clone());
@@ -832,12 +784,15 @@ async fn create_dpu_flavor_template<R: DpuFlavorTemplateRepository>(
     let mut template = crate::flavor::flavor_bf4_astra_with_topology(
         namespace,
         &config.proxy,
+        &config.registry_mirrors,
         resolved.pf_total_sf,
         config.intercept_bridging.as_ref(),
         dhcp_acl_interfaces,
+        config.service_vpc_slots,
         &config.extra_bfcfg_parameters,
         config.enable_delay_host_init,
         !config.partial_multiplane_disabled,
+        config.enable_pci_switch_emulation,
     )?;
     let name = template.unique_name(&config.flavor_name)?;
     template.metadata.name = Some(name.clone());
@@ -957,6 +912,7 @@ pub fn build_service_template(
                 },
                 values: helm_values,
             },
+            metadata: None,
             resource_requirements: None,
             security: None,
         },
@@ -1052,6 +1008,15 @@ pub fn build_service_configuration(
         config_ports: config_ports_crd,
         deploy_in_cluster: None,
         helm_chart: helm_chart_config,
+        metadata: svc
+            .critical
+            .then(|| DpuServiceConfigurationServiceConfigurationMetadata {
+                annotations: None,
+                labels: Some(BTreeMap::from([(
+                    "svc.dpu.nvidia.com/critical".to_string(),
+                    String::new(),
+                )])),
+            }),
         service_daemon_set: Some(service_daemon_set),
     });
 
@@ -1780,8 +1745,8 @@ fn calculate_pf_sf_capacity(
 pub(crate) fn calculate_astra_pf_total_sf(
     interfaces: &[DpuServiceInterfaceTemplateDefinition],
 ) -> Result<u32, DpfError> {
-    // Astra has a fixed Weave DHCP Agent allocation and capacity headroom, but no
-    // site-configurable reserve. Its capacity follows the actual NICo-managed endpoints.
+    // Astra has a fixed Weave DHCP Agent allocation and capacity headroom, but does not use
+    // pf_total_sf_reserved. Its base capacity follows the actual NICo-managed endpoints.
     let managed_endpoints = interfaces.iter().try_fold(0u32, |total, interface| {
         let interface_endpoints =
             u32::try_from(interface.chained_svc_if.as_ref().map_or(0, Vec::len)).map_err(|_| {
@@ -1818,6 +1783,8 @@ pub(crate) fn validate_initialization_config(
     config: &InitDpfResourcesConfig,
 ) -> Result<(), DpfError> {
     resolve_initialization_inventory(config, None)?;
+    // Reject malformed registry mirrors here, before initialization writes anything.
+    crate::flavor::registry_mirror_config_files(&config.registry_mirrors)?;
     Ok(())
 }
 
@@ -1864,20 +1831,6 @@ fn resolve_initialization_inventory<'a>(
     {
         return Err(DpfError::ConfigError(
             "BF4 Astra requires deployment_scoped_service_interfaces=true".to_string(),
-        ));
-    }
-    if matches!(config.deployment_type, DpuDeploymentType::Bf4Astra)
-        && config.additional_managed_sf != 0
-    {
-        return Err(DpfError::ConfigError(
-            "BF4 Astra does not support additional managed SFs".to_string(),
-        ));
-    }
-    if matches!(config.deployment_type, DpuDeploymentType::Bf4Astra)
-        && !config.service_vpc_slots.is_empty()
-    {
-        return Err(DpfError::ConfigError(
-            "BF4 Astra does not support service-VPC slots or endpoint reservations".to_string(),
         ));
     }
 
@@ -2038,30 +1991,25 @@ fn resolve_initialization_inventory<'a>(
         ),
         DpuDeploymentType::Bf3 => (config.max_sf_per_pf, 10),
         DpuDeploymentType::Bf4Generic => (config.max_sf_per_pf, 14),
-        // The fixed-xplane deployment derives capacity from its effective interface inventory
-        // rather than this generic ceiling.
-        DpuDeploymentType::Bf4Astra => {
-            // Astra's supported profile covers chained endpoints and the fixed Weave allocation;
-            // unchained SF consumers must not spend its fixed headroom.
-            if direct_sf_endpoints != 0 {
-                return Err(DpfError::ConfigError(
-                    "BF4 Astra does not support direct SF-NAD consumers outside service chains"
-                        .to_string(),
-                ));
-            }
-            let pf_total_sf = calculate_astra_pf_total_sf(interfaces.as_ref())?;
-            return Ok(ResolvedInitialization {
-                interfaces,
-                pf_total_sf,
-            });
-        }
+        DpuDeploymentType::Bf4Astra => (config.max_sf_per_pf, 14),
     };
-    let (managed_sf_count, pf_total_sf) = calculate_pf_sf_capacity(
-        interfaces.as_ref(),
-        config.intercept_bridging.as_ref(),
-        config.pf_total_sf_reserved,
-        additional_managed_sf,
-    )?;
+    let (managed_sf_count, pf_total_sf) = if config.deployment_type == DpuDeploymentType::Bf4Astra {
+        // HBN slot SFs are already chained; add direct SF consumers (including DHCP slot SFs),
+        // endpoint reservations, and independent headroom to the topology-derived Astra commitment.
+        let total = calculate_astra_pf_total_sf(interfaces.as_ref())?
+            .checked_add(additional_managed_sf)
+            .ok_or_else(|| {
+                DpfError::ConfigError("calculated Astra SF commitment exceeds u32".to_string())
+            })?;
+        (total, total)
+    } else {
+        calculate_pf_sf_capacity(
+            interfaces.as_ref(),
+            config.intercept_bridging.as_ref(),
+            config.pf_total_sf_reserved,
+            additional_managed_sf,
+        )?
+    };
 
     // GB200 must always fit managed SF commitment. Its historical fixed profile need not honor the
     // entire shared intercept reserve when slots, endpoint reservations, and extra headroom are zero.
@@ -2075,10 +2023,13 @@ fn resolve_initialization_inventory<'a>(
     } else {
         pf_total_sf
     };
-    // Preserve legacy BF3/BF4 pool overrides when service slots are disabled; GB200 is always fixed.
+    // Preserve Astra's legacy ceiling behavior without slots, headroom, or direct SF demand.
+    // BF3/BF4 legacy pool overrides remain valid without slots; GB200 is always fixed.
+    // Astra direct SF consumers and headroom change its pool without slots, so both must fit the ceiling.
     // The BAR calculations and GB200 profile context below only add detail to the error message.
     if (config.deployment_type == DpuDeploymentType::Bf3Gb200
-        || !config.service_vpc_slots.is_empty())
+        || !config.service_vpc_slots.is_empty()
+        || (config.deployment_type == DpuDeploymentType::Bf4Astra && additional_managed_sf != 0))
         && sf_requirement > sf_limit
     {
         // These platform-sized allocations fit in u64; the ceiling does not qualify physical BAR support.
@@ -2823,6 +2774,24 @@ fn detached_dpu_service_interface_to_resource(
 fn detached_dpu_service_chain_to_resource(
     chain: &DetachedDpuServiceChainDefinition,
 ) -> Result<DPUServiceChain, DpfError> {
+    // Require identity independently of NotIn, which also matches Nodes without this label.
+    let mut expressions = vec![json!({"key": DPU_MACHINE_ID_LABEL, "operator": "Exists"})];
+    let excluded_dpu_ids = chain
+        .excluded_dpu_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>();
+    if !excluded_dpu_ids.is_empty() {
+        expressions.push(
+            json!({"key": DPU_MACHINE_ID_LABEL, "operator": "NotIn", "values": excluded_dpu_ids}),
+        );
+    }
+    let annotations = chain.selector_version.map(|version| {
+        BTreeMap::from([(
+            SERVICE_VPC_CHAIN_SELECTOR_VERSION_ANNOTATION,
+            version.to_string(),
+        )])
+    });
     let ports = chain
         .interface_selectors
         .iter()
@@ -2838,11 +2807,11 @@ fn detached_dpu_service_chain_to_resource(
         },
         "spec": {
             "template": {
-                "metadata": {"labels": chain.template_labels},
+                "metadata": {"labels": chain.template_labels, "annotations": annotations},
                 "spec": {
-                    "nodeSelector": {"matchLabels": chain.node_selector_labels},
+                    "nodeSelector": {"matchLabels": chain.node_selector_labels, "matchExpressions": expressions},
                     "template": {
-                        "metadata": {"labels": chain.template_labels},
+                        "metadata": {"labels": chain.template_labels, "annotations": annotations},
                         "spec": {
                             "switches": [{
                                 "ports": ports,
@@ -2869,12 +2838,32 @@ pub fn detached_dpu_service_interface_spec(
 
 /// Returns the canonical DPUServiceChain spec used to detect selector, port, and MTU drift.
 /// Builds through the creation converter so repair matches the CR sent to Kubernetes.
-pub fn detached_dpu_service_chain_spec(
+fn detached_dpu_service_chain_spec(
     chain: &DetachedDpuServiceChainDefinition,
 ) -> Result<serde_json::Value, DpfError> {
     Ok(serde_json::to_value(
         detached_dpu_service_chain_to_resource(chain)?.spec,
     )?)
+}
+
+/// Builds a chain spec with the supplied registration UID in both templates so remote sets and
+/// chains can be correlated with their management DPUServiceChain.
+/// Callers must supply the UID from their DPUServiceChain observation. Empty UIDs are rejected.
+pub fn registered_dpu_service_chain_spec(
+    chain: &DetachedDpuServiceChainDefinition,
+    registration_uid: &str,
+) -> Result<serde_json::Value, DpfError> {
+    if registration_uid.is_empty() {
+        return Err(DpfError::InvalidState(
+            "DPUServiceChain registration UID is empty".to_owned(),
+        ));
+    }
+    let mut registered = chain.clone();
+    registered.template_labels.insert(
+        SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL.to_owned(),
+        registration_uid.to_owned(),
+    );
+    detached_dpu_service_chain_spec(&registered)
 }
 
 /// Converts a checked DPUServiceInterface into a DetachedDpfResourceObservation while
@@ -2973,6 +2962,20 @@ impl<R: DpuServiceInterfaceRepository, L> DpfSdk<R, L> {
     }
 }
 
+// Match the ten-second management request budget used for operator-version and identity reads.
+// Each call includes client capacity waits; retries belong to later controller iterations.
+const DPF_MANAGEMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounds one DPF management request so partial registration work can resume on a later iteration.
+async fn bounded_management_request<T>(
+    operation: &'static str,
+    request: impl std::future::Future<Output = Result<T, DpfError>>,
+) -> Result<T, DpfError> {
+    tokio::time::timeout(DPF_MANAGEMENT_REQUEST_TIMEOUT, request)
+        .await
+        .map_err(|_| DpfError::timeout(operation, "ten-second attempt deadline exceeded"))?
+}
+
 impl<R: DpuServiceChainRepository, L> DpfSdk<R, L> {
     /// Lists dynamic service chains, optionally restricted by a Kubernetes label selector.
     pub async fn list_detached_dpu_service_chains(
@@ -2997,26 +3000,98 @@ impl<R: DpuServiceChainRepository, L> DpfSdk<R, L> {
             .transpose()
     }
 
-    /// Creates one detached service chain without force-applying an existing deterministic name.
+    /// Creates a detached chain and stamps its assigned UID into both templates before returning.
+    /// Existing names are never force-applied. Each POST or PATCH has a ten-second attempt deadline.
+    /// An HTTP 400 or 422 PATCH rejection can add one bounded GET. Partial creation remains repairable.
     pub async fn create_detached_dpu_service_chain(
         &self,
         definition: &DetachedDpuServiceChainDefinition,
     ) -> Result<DetachedDpfResourceObservation, DpfError> {
         let mut resource = detached_dpu_service_chain_to_resource(definition)?;
         resource.metadata.namespace = Some(self.namespace.clone());
-        let created = DpuServiceChainRepository::create(&*self.repo, &resource).await?;
-        detached_dpu_service_chain_from_resource(created)
+        // Publish the chain first because Kubernetes assigns the UID used by both templates.
+        let created = bounded_management_request(
+            "create DPUServiceChain",
+            DpuServiceChainRepository::create(&*self.repo, &resource),
+        )
+        .await?;
+        let observed = detached_dpu_service_chain_from_resource(created)?;
+
+        // Check the create response before mutating its templates so an unexpected identity is not adopted.
+        if observed.name.as_deref() != Some(definition.name.as_str())
+            || observed.namespace.as_deref() != Some(self.namespace.as_str())
+            || observed.is_deleting
+            || !definition
+                .labels
+                .iter()
+                .all(|(key, value)| observed.labels.get(key) == Some(value))
+        {
+            return Err(DpfError::InvalidState(
+                "created DPUServiceChain identity does not match its definition".to_owned(),
+            ));
+        }
+        let preconditions = observed.delete_preconditions()?;
+
+        // Return only after the current UID has been published through the fenced spec update.
+        self.patch_detached_dpu_service_chain(definition, &preconditions)
+            .await
     }
 
-    /// Applies a revision-fenced JSON Patch and returns the resulting service-chain observation.
+    /// Replaces a DPUServiceChain spec in the SDK namespace using both observed write preconditions.
+    ///
+    /// Callers must verify the observed name, namespace, and registration labels and reject deleting
+    /// chains before supplying the UID and resource version. Empty preconditions are rejected.
+    /// Stamps the observed UID into both templates. Each PATCH or verification GET has a ten-second
+    /// deadline without automatic retries. After an HTTP 400 or 422 PATCH rejection, returns
+    /// PatchConflict if a verification GET finds absence or changed UID or resource version.
+    /// A matching observation preserves the original validation error. Other errors, including failed
+    /// verification reads, propagate.
     pub async fn patch_detached_dpu_service_chain(
         &self,
-        name: &str,
-        patch: serde_json::Value,
+        definition: &DetachedDpuServiceChainDefinition,
+        preconditions: &DpfResourcePreconditions,
     ) -> Result<DetachedDpfResourceObservation, DpfError> {
-        let patched =
-            DpuServiceChainRepository::patch(&*self.repo, name, &self.namespace, patch).await?;
-        detached_dpu_service_chain_from_resource(patched)
+        if preconditions.resource_version.is_empty() {
+            return Err(DpfError::InvalidState(
+                "DPUServiceChain resource version is empty".to_owned(),
+            ));
+        }
+        let name = &definition.name;
+        let spec = registered_dpu_service_chain_spec(definition, &preconditions.uid)?;
+        let patch = json!([
+            {"op": "test", "path": "/metadata/uid", "value": preconditions.uid},
+            {"op": "replace", "path": "/metadata/resourceVersion", "value": preconditions.resource_version},
+            {"op": "replace", "path": "/spec", "value": spec},
+        ]);
+        let result = bounded_management_request(
+            "patch DPUServiceChain",
+            DpuServiceChainRepository::patch(&*self.repo, name, &self.namespace, patch),
+        )
+        .await;
+        match result {
+            Ok(patched) => detached_dpu_service_chain_from_resource(patched),
+            // Recheck identity before treating a validation rejection as terminal for this registration.
+            Err(error) if matches!(&error, DpfError::KubeError(kube::Error::Api(status)) if matches!(status.code, 400 | 422)) =>
+            {
+                let current = bounded_management_request(
+                    "verify DPUServiceChain patch identity",
+                    DpuServiceChainRepository::get(&*self.repo, name, &self.namespace),
+                )
+                .await?;
+                if current.as_ref().is_none_or(|chain| {
+                    chain.metadata.uid.as_deref() != Some(preconditions.uid.as_str())
+                        || chain.metadata.resource_version.as_deref()
+                            != Some(preconditions.resource_version.as_str())
+                }) {
+                    return Err(DpfError::PatchConflict {
+                        kind: "DPUServiceChain",
+                        name: name.clone(),
+                    });
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Deletes the exact detached service chain previously observed.
@@ -3234,12 +3309,19 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
     /// `dpu_device_name` is the raw device ID (without the `device-` CR
     /// prefix); the SDK applies the prefix internally. `Some(value)` adds or
     /// replaces a label, while `None` removes it. Existing node labels and
-    /// cluster fields not named by `changes` are preserved.
+    /// cluster fields not named by `changes` are preserved. The DPU machine identity label is
+    /// reserved. Attempts to set or remove it fail.
     pub async fn merge_dpu_device_node_labels(
         &self,
         dpu_device_name: &str,
         changes: BTreeMap<String, Option<String>>,
     ) -> Result<(), DpfError> {
+        // Keep placement updates from reassigning the identity used by chain exclusions.
+        if changes.contains_key(DPU_MACHINE_ID_LABEL) {
+            return Err(DpfError::InvalidState(
+                "DPU identity cannot be changed through placement label updates".to_owned(),
+            ));
+        }
         let cr_name = dpu_device_cr_name(dpu_device_name);
         let patch = json!({
             "spec": {
@@ -3275,6 +3357,11 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
     ///
     /// This operation is idempotent - if the device already exists, it will be
     /// skipped. This handles state machine retries gracefully.
+    ///
+    /// New devices declare their DPU machine ID in `spec.cluster.nodeLabels` for chain selectors.
+    /// Existing-device retries do not backfill this identity. Callers must use
+    /// [`Self::ensure_dpu_device_node_identity`] when backfill is needed and separately verify the
+    /// remote Node.
     pub async fn register_dpu_device(
         &self,
         info: DpuDeviceInfo,
@@ -3288,6 +3375,7 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
     ///
     /// The Secret must have been created in this SDK's namespace first. Existing devices are
     /// never switched to a different credential by registration; a mismatched reference is an error.
+    /// New-device Node identity and existing-device backfill follow [`Self::register_dpu_device`].
     pub async fn register_dpu_device_with_credential(
         &self,
         info: DpuDeviceInfo,
@@ -3406,7 +3494,15 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
                 psid: None,
                 serial_number: info.serial_number,
                 bmc_credential_secret_name: credential_secret_name.clone(),
-                cluster: None,
+                // DPF propagates spec.cluster.nodeLabels to the remote Node; metadata labels alone
+                // cannot satisfy the chain selector's DPU identity requirement.
+                cluster: Some(DpuDeviceCluster {
+                    node_annotations: None,
+                    node_labels: Some(BTreeMap::from([(
+                        DPU_MACHINE_ID_LABEL.to_owned(),
+                        info.dpu_machine_id.clone(),
+                    )])),
+                }),
                 nic_device_count: None,
                 values,
                 // NICo owns BMC initialization and decommissioning. Resetting
@@ -4000,8 +4096,8 @@ impl<R: DpuRepository + DpuDeploymentRepository, L: ResourceLabeler> DpfSdk<R, L
                     DpuComparison::Match => {}
                     DpuComparison::Mismatch(mismatch) => {
                         return Err(DpfError::InvalidState(format!(
-                            "Ready DPU {} does not match DPUDeployment {deployment_name}; expected provisioning source {}",
-                            mismatch.dpu_cr_name, mismatch.target_source,
+                            "Ready DPU {} does not match DPUDeployment {deployment_name}; {mismatch}",
+                            mismatch.dpu_cr_name,
                         )));
                     }
                     DpuComparison::Inconclusive => {
@@ -4317,7 +4413,7 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
     // instead: the DPUSet strategy is OnDelete, so an existing DPU keeps the
     // spec it was created with, and a spec mismatch means it predates the
     // current deployment.
-    let (source_matches, target_source) = match (
+    let (target_source, current_source) = match (
         deployment.spec.dpus.bfb.as_deref(),
         deployment.spec.dpus.blue_field_software.as_deref(),
     ) {
@@ -4328,13 +4424,12 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
                 .as_ref()
                 .and_then(|s| s.bfb_file.as_deref())
                 .map(bfb_file_basename);
-            let matches = current_basename == Some(expected_filename.as_str());
-            (matches, expected_filename)
+            (expected_filename, current_basename)
         }
-        (None, Some(expected_software)) => {
-            let matches = dpu.spec.blue_field_software.as_deref() == Some(expected_software);
-            (matches, expected_software.to_string())
-        }
+        (None, Some(expected_software)) => (
+            expected_software.to_string(),
+            dpu.spec.blue_field_software.as_deref(),
+        ),
         // Neither or both set violates the DPU CRD's
         // `has(self.bfb) != has(self.blueFieldSoftware)` rule. Skip rather than
         // reprovision every DPU off a malformed deployment.
@@ -4347,13 +4442,16 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
         }
     };
 
-    if source_matches && flavor_matches {
+    if current_source == Some(target_source.as_str()) && flavor_matches {
         return DpuComparison::Match;
     }
     DpuComparison::Mismatch(DpuMismatch {
         dpu_cr_name: cr_name,
         dpu_labels: dpu.metadata.labels.clone().unwrap_or_default(),
         target_source,
+        current_source: current_source.map(str::to_owned),
+        target_flavor: deployment.spec.dpus.flavor.clone(),
+        current_flavor: dpu.spec.dpu_flavor.clone(),
     })
 }
 
@@ -4763,6 +4861,7 @@ impl<R: DpuRepository + DpuDeploymentRepository + DpuServiceTemplateRepository, 
                     dpu_name,
                     deployment = %deployment_name,
                     target_source = %mismatch.target_source,
+                    mismatch = %mismatch,
                     "DPU does not match its owning DPUDeployment"
                 );
                 Ok(true)
@@ -4895,6 +4994,9 @@ impl<R: DpuRepository, L: ResourceLabeler> DpfSdk<R, L> {
 
 #[cfg(test)]
 mod tests {
+    mod chain_deadlines;
+    pub(in crate::sdk) mod service_vpc;
+
     use std::collections::BTreeMap;
     use std::future::Future;
     use std::sync::{Arc, RwLock};
@@ -4902,7 +5004,9 @@ mod tests {
     use async_trait::async_trait;
     use carbide_test_support::Outcome::{Fails, FailsWith, Yields};
     use carbide_test_support::{scenarios, value_scenarios};
+    use config_version::ConfigVersion;
     use kube::Resource;
+    use kube::core::SelectorExt as _;
 
     use super::*;
     use crate::crds::dpuflavors_generated::DPUFlavor;
@@ -4916,7 +5020,7 @@ mod tests {
     };
     use crate::types::{
         DetachedDpuServiceSecurity, DetachedHelmChart, DpfInterceptBridge, DpfInterceptBridging,
-        DpfInterfaceIdentity, DpfProxyDetails, DpuDeviceInfo, DpuNodeInfo,
+        DpfInterfaceIdentity, DpfProxyDetails, DpfRegistryMirror, DpuDeviceInfo, DpuNodeInfo,
     };
 
     #[test]
@@ -5360,8 +5464,8 @@ mod tests {
     /// Verifies complete slots and endpoint reservations obey independent HBN, SF and platform limits.
     /// Sharing a slot cannot hide endpoint SF demand. GB200 must reject excessive managed
     /// commitment while preserving disabled-service reserve compatibility.
-    /// Astra accepts chained SF consumers but rejects direct consumers to preserve its profile.
-    /// Namespace qualification cannot bypass local SF rejection or misclassify external attachments.
+    /// Astra counts chained SFs, fixed slot DHCP SFs, and additional direct local SF consumers once.
+    /// Namespace qualification must preserve local SF demand without misclassifying other NAD references.
     #[test]
     fn service_vpc_capacity_validates_complete_inventory() {
         // Keep one complete builder fixture for capacity rows and custom direct-SF consumers.
@@ -5441,13 +5545,14 @@ mod tests {
             };
             // Yields is the final PF_TOTAL_SF, after validation.
             // Managed demand is base SFs + 2 * slot_count + active_limit + extra.
-            // The base is 27 for BF3, 28 for generic BF4, or 7 for this intercept topology.
+            // BF3 and generic BF4 use bases of 27 and 28 SFs, or 7 with this intercept topology.
             // Each slot adds one HBN SF and one DHCP SF; active_limit reserves endpoint SFs.
-            // Without intercept bridging, demand must fit in pool, and Yields is pool.
-            // With intercept bridging, pool is spare capacity, so Yields is demand + pool.
+            // BF3 and generic BF4 return pool without intercept bridging (demand must fit inside it),
+            // or demand + pool with intercept bridging (pool is additional spare capacity).
             // Example: BF3 with intercept, five slots, five endpoint reservations, two extra
             // SFs, and pool 30 yields 7 + (2 * 5) + 5 + 2 + 30 = 54.
             // GB200 always yields 128 after its fixed-profile capacity checks pass.
+            // Astra ignores pool and uses a 40-SF topology-free base or 19-SF intercept base.
             "service capacity" {
                 // Disabled counts preserve the 30-SF flavor without recounting ordinary DHCP/FMDS SFs.
                 (DpuDeploymentType::Bf3, 0, 0, 0, 30, 126, false) => Yields(30),
@@ -5503,8 +5608,33 @@ mod tests {
                 (DpuDeploymentType::Bf3Gb200, 0, 0, 0, 122, 126, true) => Yields(128),
                 // Positive independent headroom disables that exception even with no service slots.
                 (DpuDeploymentType::Bf3Gb200, 0, 0, 1, 121, 126, true) => Fails,
-                // Astra remains excluded even with scoped selectors and ample reserve.
-                (DpuDeploymentType::Bf4Astra, 1, 1, 0, 126, 126, false) => Fails,
+            }
+
+            "Astra capacity" {
+                // Zero settings retain the 40-SF profile and ignore both generic reserve and ceiling.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 0, u32::MAX, 0, false) => Yields(40),
+                // A dormant slot commits exactly one HBN and one DHCP SF.
+                (DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 42, false) => Yields(42),
+                // Multiple slots, endpoints, and independent headroom each contribute once.
+                (DpuDeploymentType::Bf4Astra, 5, 5, 2, 0, 57, false) => Yields(57),
+                // The same reservations extend the sparse topology's 19-SF Astra commitment.
+                (DpuDeploymentType::Bf4Astra, 5, 5, 2, u32::MAX, 36, true) => Yields(36),
+                // Fixed slot capacity must fit the declared per-PF SF and BAR envelope.
+                (DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 41, false) => FailsWith(
+                    "configuration error: Bf4Astra requires PF_TOTAL_SF=42 (688128 KiB SF BAR per PF), exceeding the SF ceiling 41 (671744 KiB per PF)".to_string()
+                ),
+                // Independent headroom is usable without slots when the enlarged pool fits.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 1, 0, 41, false) => Yields(41),
+                // Headroom alone cannot bypass Astra's ceiling with slots disabled.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 1, 0, 40, false) => Fails,
+                // Endpoint admission remains unusable without a provisioned VPC slot.
+                (DpuDeploymentType::Bf4Astra, 0, 1, 0, 0, 126, false) => Fails,
+                // Reservation overflow rejects before adding any topology commitment.
+                (DpuDeploymentType::Bf4Astra, 1, 1, u32::MAX, 0, 126, false) => FailsWith(
+                    "configuration error: DPF managed SF reservation exceeds u32".to_string()
+                ),
+                // A representable reservation must still reject overflow when Astra's base is added.
+                (DpuDeploymentType::Bf4Astra, 0, 0, u32::MAX, 0, 126, false) => Fails,
             }
         );
 
@@ -5554,32 +5684,74 @@ mod tests {
             }
         }
 
+        // Additional direct SF consumers remain supported beside fixed slot DHCP listeners.
+        for (deployment_type, expected_sf_total) in [
+            // Generic BF4 fits its 28 base SFs, two slot SFs, and one direct SF in the legacy pool.
+            (DpuDeploymentType::Bf4Generic, 31),
+            // Astra adds both slot SFs and the direct consumer to its 40-SF base instead of using the generic pool.
+            (DpuDeploymentType::Bf4Astra, 43),
+        ] {
+            let mut slot_config = capacity_config((deployment_type, 1, 0, 0, 31, 126, false))
+                .build()
+                .expect("one complete dormant slot");
+            slot_config
+                .services
+                .iter_mut()
+                .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
+                .expect("slot configuration contains DHCP")
+                .interfaces
+                .push(crate::ServiceInterface {
+                    name: "direct_dhcp_if".to_string(), // Distinct from the fixed slot listener.
+                    network: "mybrsfc-dhcp".to_string(), // Known local SF NAD without a service chain.
+                });
+
+            // Check each profile's accepted total after adding the direct consumer.
+            let resolved = resolve_initialization_inventory(&slot_config, None)
+                .expect("an additional direct listener must fit its declared SF capacity");
+            assert_eq!(
+                resolved.pf_total_sf, expected_sf_total,
+                "{deployment_type:?}"
+            );
+        }
+
         // Ordinary Astra DHCP/FMDS SF consumers are already committed by their service chains.
         let astra_input = (DpuDeploymentType::Bf4Astra, 0, 0, 0, 30, 126, false);
         let astra_config = capacity_config(astra_input)
             .build()
             .expect("Astra must accept already-chained DHCP and FMDS SF consumers");
 
-        for (network, veth_shadow, expected_network) in [
-            // Logical SF references must reject an endpoint absent from the service chains.
-            ("mybrsfc-dhcp", false, None),
-            // Literal rendered SF references must enforce the same direct SF-consumer boundary.
-            ("mybrsfc-dhcp-bf4astra", false, None),
+        for (network, veth_shadow, expected_network, expected_sf_total) in [
+            // A logical local SF reference adds one consumer outside the service chains.
+            ("mybrsfc-dhcp", false, "mybrsfc-dhcp-bf4astra", 41),
+            // A rendered local SF reference must reserve the same single SF.
+            ("mybrsfc-dhcp-bf4astra", false, "mybrsfc-dhcp-bf4astra", 41),
             // A local Veth logical name takes precedence over another NAD's rendered SF name.
             (
                 "mybrsfc-dhcp-bf4astra",
                 true,
-                Some("mybrsfc-dhcp-bf4astra-bf4astra"),
+                "mybrsfc-dhcp-bf4astra-bf4astra",
+                40,
             ),
-            // An explicit local namespace cannot bypass rejection of the rendered SF attachment.
-            ("test-namespace/mybrsfc-dhcp-bf4astra", false, None),
+            // A qualified local SF reference must reserve capacity in the target namespace.
+            (
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                false,
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                41,
+            ),
             // Qualified references stay literal even when a bare logical Veth name shadows the SF name.
-            ("test-namespace/mybrsfc-dhcp-bf4astra", true, None),
+            (
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                true,
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                41,
+            ),
             // Another namespace's attachment has no local NAD type and must retain its literal reference.
             (
                 "other-namespace/mybrsfc-dhcp-bf4astra",
                 false,
-                Some("other-namespace/mybrsfc-dhcp-bf4astra"),
+                "other-namespace/mybrsfc-dhcp-bf4astra",
+                40,
             ),
         ] {
             // Clone the complete inventory; the added listener's network is the variable under test.
@@ -5604,46 +5776,33 @@ mod tests {
                 });
             }
             // The builder lacks a namespace; use the same namespace-aware resolver as SDK initialization.
-            let result = capacity_config(astra_input)
+            let config = capacity_config(astra_input)
                 .services(services)
                 .build()
-                .and_then(|config| {
-                    resolve_initialization_inventory(&config, Some(TEST_NAMESPACE))?;
-                    Ok(config)
-                });
+                .expect("direct SF, Veth, and external references are supported");
+            let resolved = resolve_initialization_inventory(&config, Some(TEST_NAMESPACE))
+                .expect("the declared local SF demand must fit");
 
-            // Known local SF attachments reject; accepted Veth or external references keep their rendered network.
-            if let Some(expected_network) = expected_network {
-                let config = result.expect(
-                    "a Veth or external attachment must not consume declared local SF capacity",
-                );
+            // Local SF references add one SF; Veth and unclassified external references add none.
+            assert_eq!(resolved.pf_total_sf, expected_sf_total, "{network}");
 
-                // Accepted capacity must agree with the network actually rendered for this listener.
-                let suffix = deployment_cr_suffix(config.deployment_type);
-                let nad_rename = service_nad_renames(&config.services, suffix);
-                let dhcp = config
-                    .services
-                    .iter()
-                    .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
-                    .expect("complete fixture includes DHCP");
-                let rendered =
-                    build_service_configuration(dhcp, TEST_NAMESPACE, suffix, &nad_rename);
-                let listener = rendered
-                    .spec
-                    .interfaces
-                    .expect("DHCP interfaces exist")
-                    .into_iter()
-                    .find(|interface| interface.name == "direct_dhcp_if")
-                    .expect("direct listener is rendered");
-                assert_eq!(listener.network, expected_network);
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(DpfError::ConfigError(message))
-                        if message
-                            == "BF4 Astra does not support direct SF-NAD consumers outside service chains"
-                ));
-            }
+            // Capacity must agree with the network actually rendered for this listener.
+            let suffix = deployment_cr_suffix(config.deployment_type);
+            let nad_rename = service_nad_renames(&config.services, suffix);
+            let dhcp = config
+                .services
+                .iter()
+                .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
+                .expect("complete fixture includes DHCP");
+            let rendered = build_service_configuration(dhcp, TEST_NAMESPACE, suffix, &nad_rename);
+            let listener = rendered
+                .spec
+                .interfaces
+                .expect("DHCP interfaces exist")
+                .into_iter()
+                .find(|interface| interface.name == "direct_dhcp_if")
+                .expect("direct listener is rendered");
+            assert_eq!(listener.network, expected_network, "{network}");
         }
     }
 
@@ -6129,21 +6288,21 @@ mod tests {
             .services
             .get(OTEL_COLLECTOR_SERVICE_NAME)
             .expect("otelcol service present");
-        let deps: Vec<String> = otel
+        let deps: Vec<&str> = otel
             .depends_on
             .as_ref()
             .expect("otelcol should declare dependencies")
             .iter()
-            .map(|d| d.name.clone())
+            .map(|d| d.name.as_str())
             .collect();
 
         assert!(
-            deps.contains(&DTS_SERVICE_NAME.to_string()),
+            deps.contains(&DTS_SERVICE_NAME),
             "otelcol must depend on dts so its scrape target resolves; got {deps:?}"
         );
         // The previously-working dependencies must remain.
-        assert!(deps.contains(&DPU_AGENT_SERVICE_NAME.to_string()));
-        assert!(deps.contains(&FMDS_SERVICE_NAME.to_string()));
+        assert!(deps.contains(&DPU_AGENT_SERVICE_NAME));
+        assert!(deps.contains(&FMDS_SERVICE_NAME));
     }
 
     /// Service/NAD CR names are suffixed per deployment so BF3 and BF4 don't
@@ -6271,6 +6430,9 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct SdkMock {
+        clusters: Arc<RwLock<BTreeMap<String, crate::crds::dpuclusters_generated::DPUCluster>>>,
+        observer_clients: Arc<RwLock<BTreeMap<String, kube::Client>>>,
+        observer_requests: Arc<RwLock<Vec<crate::types::DpuClusterIdentity>>>,
         devices: Arc<RwLock<BTreeMap<String, DPUDevice>>>,
         nodes: Arc<RwLock<BTreeMap<String, DPUNode>>>,
         dpus: Arc<RwLock<BTreeMap<String, DPU>>>,
@@ -6279,6 +6441,9 @@ mod tests {
         services: Arc<RwLock<BTreeMap<String, DPUService>>>,
         service_interfaces: Arc<RwLock<BTreeMap<String, DPUServiceInterface>>>,
         service_chains: Arc<RwLock<BTreeMap<String, DPUServiceChain>>>,
+        chain_list_client: Arc<RwLock<Option<kube::Client>>>,
+        chain_patch_requests: Arc<RwLock<Vec<serde_json::Value>>>,
+        chain_patch_error: Arc<RwLock<Option<DpfError>>>,
         service_patch: Arc<RwLock<Option<(String, String, serde_json::Value)>>>,
         service_delete_preconditions: Arc<RwLock<Option<(String, String, DpfDeletePreconditions)>>>,
         service_interface_delete_preconditions:
@@ -6525,6 +6690,20 @@ mod tests {
             ns: &str,
             label_selector: Option<&str>,
         ) -> Result<Vec<DPUServiceChain>, DpfError> {
+            // Use the real management reader when a test must hold an HTTP response pending.
+            let client = self
+                .chain_list_client
+                .read()
+                .expect("chain list client")
+                .clone();
+            if let Some(client) = client {
+                return DpuServiceChainRepository::list(
+                    &crate::KubeRepository::with_client(client),
+                    ns,
+                    label_selector,
+                )
+                .await;
+            }
             Ok(self
                 .service_chains
                 .read()
@@ -6538,6 +6717,7 @@ mod tests {
                 .collect())
         }
 
+        /// Assigns and stores a chain UID and resource version so stamp tests use a POST observation.
         async fn create(&self, chain: &DPUServiceChain) -> Result<DPUServiceChain, DpfError> {
             let key = Self::key(chain);
             let mut chains = self.service_chains.write().unwrap();
@@ -6546,16 +6726,34 @@ mod tests {
                     chain.meta().name.as_deref().unwrap_or(""),
                 ));
             }
-            chains.insert(key, chain.clone());
-            Ok(chain.clone())
+            // Assign creation metadata before retaining the chain for later stamp and repair requests.
+            let mut created = chain.clone();
+            created.metadata.uid = Some(format!(
+                "uid-{}",
+                chain.metadata.name.as_deref().expect("chain name")
+            ));
+            created.metadata.resource_version = Some("1".to_owned());
+            chains.insert(key, created.clone());
+            Ok(created)
         }
 
+        /// Records chain PATCHes and consumes one injected error so later calls can exercise stamp repair.
         async fn patch(
             &self,
             name: &str,
             ns: &str,
             patch: serde_json::Value,
         ) -> Result<DPUServiceChain, DpfError> {
+            // Record failed attempts as well as accepted writes so recovery tests can count every PATCH.
+            self.chain_patch_requests
+                .write()
+                .unwrap()
+                .push(patch.clone());
+            // Consume the injected failure once so a later repair can reach the retained chain.
+            if let Some(error) = self.chain_patch_error.write().unwrap().take() {
+                return Err(error);
+            }
+            // Apply successful writes to retained state so a fresh GET can verify the repaired chain.
             Self::patch_resource(
                 &self.service_chains,
                 Self::ns_key(ns, name),
@@ -6837,7 +7035,7 @@ mod tests {
         ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
             Ok(None)
         }
-        async fn apply_secret(
+        async fn create_secret_if_absent(
             &self,
             _name: &str,
             _ns: &str,
@@ -6850,7 +7048,7 @@ mod tests {
     #[async_trait]
     impl crate::repository::DpfOperatorConfigRepository for SdkMock {
         async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
-            Ok("26.8.0".to_string())
+            Ok(crate::sdk::version::test_operator_version())
         }
 
         async fn get(
@@ -6914,12 +7112,292 @@ mod tests {
         }
     }
 
+    /// Rejects unidentified or excluded Nodes while retaining placement requirements, preventing
+    /// cached Node labels from reconnecting a retired service chain.
+    #[test]
+    fn detached_chain_selector_fences_unidentified_and_excluded_nodes() {
+        // Vary identity, exclusion and placement; other fields provide a complete chain definition.
+        let retiring_dpu: carbide_uuid::machine::DpuMachineId =
+            "fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg"
+                .parse()
+                .expect("valid retiring DPU ID");
+        let sibling_dpu: carbide_uuid::machine::DpuMachineId =
+            "fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng"
+                .parse()
+                .expect("valid sibling DPU ID");
+        let cases = [
+            // NotIn alone accepts missing identity, so Exists must reject the cached Node.
+            ("missing identity", vec![retiring_dpu], None, true, false),
+            // Fresh active placement remains selectable before any retirement.
+            ("active DPU", vec![], Some(retiring_dpu), true, true),
+            // An old placement label cannot override this DPU's committed exclusion.
+            (
+                "excluded DPU",
+                vec![retiring_dpu],
+                Some(retiring_dpu),
+                true,
+                false,
+            ),
+            // Retirement on one DPU must leave the same service eligible on another.
+            (
+                "unexcluded sibling",
+                vec![retiring_dpu],
+                Some(sibling_dpu),
+                true,
+                true,
+            ),
+            // Identity does not replace the existing slot placement requirement.
+            (
+                "missing placement",
+                vec![retiring_dpu],
+                Some(sibling_dpu),
+                false,
+                false,
+            ),
+        ];
+        carbide_test_support::check_values(
+            cases.into_iter().map(
+                |(scenario, excluded_dpu_ids, node_identity, placed, expected)| {
+                    carbide_test_support::Check {
+                        scenario,
+                        input: (excluded_dpu_ids, node_identity, placed),
+                        expect: expected,
+                    }
+                },
+            ),
+            |(excluded_dpu_ids, node_identity, placed)| {
+                // Selector inputs drive matching; other fields provide a complete checked chain.
+                let chain = DetachedDpuServiceChainDefinition {
+                    name: "chain".to_owned(),
+                    namespace: TEST_NAMESPACE.to_owned(),
+                    labels: BTreeMap::new(),
+                    node_selector_labels: BTreeMap::from([(
+                        "slot-placement".to_owned(),
+                        "enabled".to_owned(),
+                    )]), // Retain slot placement alongside identity.
+                    excluded_dpu_ids, // Fence only these physical DPUs.
+                    selector_version: None,
+                    template_labels: BTreeMap::new(),
+                    interface_selectors: vec![BTreeMap::from([(
+                        "interface".to_owned(),
+                        "service".to_owned(),
+                    )])],
+                    service_mtu: 9_000,
+                };
+                let mut labels = BTreeMap::new();
+                if placed {
+                    labels.insert("slot-placement".to_owned(), "enabled".to_owned());
+                }
+                if let Some(identity) = node_identity {
+                    labels.insert(DPU_MACHINE_ID_LABEL.to_owned(), identity.to_string());
+                }
+
+                // Evaluate the checked CR's selector using Kubernetes label-matching semantics.
+                let spec = detached_dpu_service_chain_spec(&chain)
+                    .expect("convert checked chain specification");
+                let selector: k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector =
+                    serde_json::from_value(spec["template"]["spec"]["nodeSelector"].clone())
+                        .expect("decode Node selector");
+                let selector =
+                    kube::core::Selector::try_from(selector).expect("valid Node selector");
+
+                // Every placement and identity requirement must hold before a Node receives a chain.
+                selector.matches(&labels)
+            },
+        );
+    }
+
+    /// Provides an owned chain definition so identity tests vary observed metadata and patch failures.
+    fn registration_chain_definition() -> DetachedDpuServiceChainDefinition {
+        DetachedDpuServiceChainDefinition {
+            name: "registration-chain".to_owned(),
+            namespace: TEST_NAMESPACE.to_owned(),
+            labels: BTreeMap::from([("owner".to_owned(), "service".to_owned())]),
+            node_selector_labels: BTreeMap::from([("slot".to_owned(), "enabled".to_owned())]),
+            excluded_dpu_ids: Vec::new(),
+            selector_version: None,
+            template_labels: BTreeMap::from([("owner".to_owned(), "service".to_owned())]),
+            interface_selectors: vec![
+                BTreeMap::from([("interface".to_owned(), "service".to_owned())]),
+                BTreeMap::from([("interface".to_owned(), "patch".to_owned())]),
+            ],
+            service_mtu: 9_000,
+        }
+    }
+
+    /// Repairs a partially created chain after a transient stamp failure while retaining exclusions,
+    /// so callers can recover without reopening the chain on a retiring DPU.
+    #[tokio::test]
+    async fn partial_chain_creation_retains_exclusions_until_uid_stamp_repair() {
+        // Build independent SDK and repository state for the failed creation and subsequent repair.
+        let mock = SdkMock::new();
+        let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
+            .build_without_resources()
+            .await
+            .expect("SDK");
+        // Only the excluded DPU and selector version drive recovery; other fields supply a valid chain.
+        let mut definition = registration_chain_definition();
+        definition.excluded_dpu_ids = vec![
+            "fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg"
+                .parse()
+                .expect("DPU ID"),
+        ];
+        definition.selector_version = Some(ConfigVersion::initial());
+        // Fail the first stamp PATCH with a transient ServiceUnavailable response.
+        *mock.chain_patch_error.write().unwrap() = Some(DpfError::KubeError(kube::Error::Api(
+            kube::core::Status::failure("temporary unavailable", "ServiceUnavailable")
+                .with_code(503)
+                .boxed(),
+        )));
+
+        // Create through the SDK before checking the failed stamp result.
+        let created = sdk.create_detached_dpu_service_chain(&definition).await;
+        assert!(
+            matches!(created, Err(DpfError::KubeError(kube::Error::Api(status))) if status.code == 503)
+        );
+        let partial = sdk
+            .get_detached_dpu_service_chain(&definition.name)
+            .await
+            .expect("read partial creation")
+            .expect("created chain persists");
+
+        // Failed stamping must retain the exclusion while leaving the missing UID stamp observable.
+        let selector = partial
+            .spec
+            .pointer("/template/spec/nodeSelector")
+            .expect("selector")
+            .clone();
+        assert!(
+            selector["matchExpressions"]
+                .as_array()
+                .expect("expressions")
+                .iter()
+                .any(|expression| expression["operator"] == "NotIn"
+                    && expression["values"] == json!([definition.excluded_dpu_ids[0].to_string()]))
+        );
+        assert!(
+            partial
+                .spec
+                .pointer("/template/metadata/labels")
+                .expect("template labels")
+                .get(SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL)
+                .is_none()
+        );
+
+        // Repair the observed object instead of replaying a create or discarding persisted desire.
+        let preconditions = partial
+            .delete_preconditions()
+            .expect("observed write identity");
+        let repaired = sdk
+            .patch_detached_dpu_service_chain(&definition, &preconditions)
+            .await
+            .expect("repair current UID stamp");
+        assert_eq!(repaired.uid, partial.uid);
+        let persisted = sdk
+            .get_detached_dpu_service_chain(&definition.name)
+            .await
+            .expect("read repaired chain")
+            .expect("chain remains");
+
+        // A fresh read must contain both UID stamps and retain the original excluded-DPU selector.
+        assert_eq!(persisted.spec, repaired.spec);
+        assert_eq!(
+            persisted.spec.pointer("/template/spec/nodeSelector"),
+            Some(&selector)
+        );
+        for metadata in ["/template/metadata", "/template/spec/template/metadata"] {
+            assert_eq!(
+                persisted.spec.pointer(metadata).expect("metadata")["labels"]
+                    .get(SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL),
+                Some(&json!(preconditions.uid))
+            );
+        }
+    }
+
+    /// Preserves genuine validation failures while making replaced or disappeared registrations
+    /// retryable, so an old UID test cannot permanently fail a newly recreated registration.
+    /// An advanced resourceVersion also requires a fresh observation before validation is terminal.
+    #[tokio::test]
+    async fn chain_validation_errors_are_conflicts_only_after_identity_changes() {
+        let cases = [
+            // Validation failure on the same observation remains terminal for unchanged desire.
+            ("same observed object", Some(("original", "1")), false),
+            // An intervening write invalidates the observation even while the UID remains current.
+            ("same object advanced", Some(("original", "2")), true),
+            // A failed old-UID test requires a new registration observation.
+            ("same-name replacement", Some(("replacement", "2")), true),
+            // Disappearance before the verification read cannot establish a validation failure.
+            ("object disappeared", None, true),
+        ];
+        carbide_test_support::check_cases_async(
+            cases
+                .into_iter()
+                .map(|(scenario, current, conflict)| carbide_test_support::Case {
+                    scenario,
+                    input: current,
+                    expect: Yields(conflict),
+                }),
+            |current| async move {
+                // Vary the current UID or resource version; the definition supplies a complete owned chain.
+                let mock = SdkMock::new();
+                let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
+                    .build_without_resources()
+                    .await
+                    .expect("SDK");
+                let definition = registration_chain_definition();
+
+                // Store the current UID and resource version, or leave the disappeared object absent.
+                if let Some((uid, version)) = current {
+                    let mut resource =
+                        detached_dpu_service_chain_to_resource(&definition).expect("chain");
+                    resource.metadata.uid = Some(uid.to_owned());
+                    resource.metadata.resource_version = Some(version.to_owned());
+                    mock.service_chains
+                        .write()
+                        .unwrap()
+                        .insert(SdkMock::key(&resource), resource);
+                }
+
+                // Inject a 422 from PATCH, then let the SDK read the actual current metadata.
+                *mock.chain_patch_error.write().unwrap() =
+                    Some(DpfError::KubeError(kube::Error::Api(
+                        kube::core::Status::failure("validation rejected", "Invalid")
+                            .with_code(422)
+                            .boxed(),
+                    )));
+                let result = sdk
+                    .patch_detached_dpu_service_chain(
+                        &definition,
+                        &DpfResourcePreconditions {
+                            uid: "original".to_owned(),
+                            resource_version: "1".to_owned(),
+                        },
+                    )
+                    .await;
+
+                // Distinguish changed identity from validation failure without retrying the write.
+                assert_eq!(mock.chain_patch_requests.read().unwrap().len(), 1);
+                match result {
+                    Err(DpfError::PatchConflict { .. }) => Ok(true),
+                    Err(DpfError::KubeError(kube::Error::Api(status))) if status.code == 422 => {
+                        Ok(false)
+                    }
+                    other => Err(format!("unexpected patch result: {other:?}")),
+                }
+            },
+        )
+        .await;
+    }
+
     /// Verifies detached parents preserve specs, scoped observations, patch results, and delete
     /// preconditions.
     /// Scoped lists prevent cross-owner reconciliation, while delete preconditions preserve
     /// same-name replacements.
+    /// Both chain template annotations retain the durable selector version for remote observations.
+    /// Chain templates also carry their assigned management UID, and spec updates send both write preconditions.
     #[tokio::test]
     async fn detached_parent_lifecycle_preserves_specs_scoping_and_delete_preconditions() {
+        // Share one repository across both resource groups so scoped operations can prove isolation.
         let mock = SdkMock::new();
         let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
             .build_without_resources()
@@ -6955,11 +7433,14 @@ mod tests {
 
         // The owner-A chain carries two distinct ports and a nondefault MTU through checked
         // conversion.
-        let chain_a = DetachedDpuServiceChainDefinition {
+        let selector_version = ConfigVersion::initial();
+        let chain_definition = DetachedDpuServiceChainDefinition {
             name: "chain-a".to_string(),
             namespace: TEST_NAMESPACE.to_string(),
             labels: labels("a"),
             node_selector_labels: BTreeMap::from([("node".to_string(), "a".to_string())]),
+            excluded_dpu_ids: Vec::new(),
+            selector_version: Some(selector_version), // Carry the durable version through both templates.
             template_labels: BTreeMap::from([("template".to_string(), "a".to_string())]),
             interface_selectors: vec![labels("a"), labels("b")],
             service_mtu: 9_000,
@@ -6972,6 +7453,8 @@ mod tests {
             namespace: TEST_NAMESPACE.to_string(),
             labels: labels("b"),
             node_selector_labels: BTreeMap::from([("node".to_string(), "b".to_string())]),
+            excluded_dpu_ids: Vec::new(),
+            selector_version: None,
             template_labels: BTreeMap::from([("template".to_string(), "b".to_string())]),
             interface_selectors: vec![labels("b")],
             service_mtu: 1_500,
@@ -7039,8 +7522,9 @@ mod tests {
                 .pointer("/template/spec/template/spec/patch/peerBridge"),
             Some(&json!("br-svc-1"))
         );
+        // Create both chains before checking their assigned UID stamps and preserved specs.
         let observed_chain = sdk
-            .create_detached_dpu_service_chain(&chain_a)
+            .create_detached_dpu_service_chain(&chain_definition)
             .await
             .expect("create owner-a chain");
         sdk.create_detached_dpu_service_chain(&chain_b)
@@ -7048,7 +7532,9 @@ mod tests {
             .expect("create owner-b chain");
         assert_eq!(
             observed_chain.spec.pointer("/template/metadata/labels"),
-            Some(&json!({"template": "a"}))
+            Some(
+                &json!({"template": "a", SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL: "uid-chain-a"})
+            )
         );
         assert_eq!(
             observed_chain
@@ -7060,7 +7546,9 @@ mod tests {
             observed_chain
                 .spec
                 .pointer("/template/spec/template/metadata/labels"),
-            Some(&json!({"template": "a"}))
+            Some(
+                &json!({"template": "a", SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL: "uid-chain-a"})
+            )
         );
         assert_eq!(
             observed_chain
@@ -7075,7 +7563,37 @@ mod tests {
             }))
         );
 
-        // Seed API-assigned identities and finalizers so SDK observations drive safe deletion.
+        // Both template metadata blocks must carry the same durable selector version.
+        for metadata in ["/template/metadata", "/template/spec/template/metadata"] {
+            let annotations = observed_chain
+                .spec
+                .pointer(metadata)
+                .expect("template metadata")
+                .get("annotations")
+                .expect("selector version annotation");
+            assert_eq!(
+                annotations.get(SERVICE_VPC_CHAIN_SELECTOR_VERSION_ANNOTATION),
+                Some(&json!(selector_version.to_string()))
+            );
+        }
+
+        // Both creation stamps must use the assigned UID and the exact POST resource version.
+        {
+            let requests = mock.chain_patch_requests.read().unwrap();
+            assert_eq!(requests.len(), 2);
+            for (patch, uid) in requests.iter().zip(["uid-chain-a", "uid-chain-b"]) {
+                assert_eq!(
+                    patch[0],
+                    json!({"op": "test", "path": "/metadata/uid", "value": uid})
+                );
+                assert_eq!(
+                    patch[1],
+                    json!({"op": "replace", "path": "/metadata/resourceVersion", "value": "1"})
+                );
+            }
+        }
+
+        // Seed API-assigned identities and deletion timestamps so SDK observations drive safe deletion.
         {
             let mut interfaces = mock.service_interfaces.write().unwrap();
             let interface_a = interfaces
@@ -7094,7 +7612,7 @@ mod tests {
             let chain_a = chains
                 .get_mut(&SdkMock::ns_key(TEST_NAMESPACE, "chain-a"))
                 .expect("owner-a chain is retained by the mock");
-            chain_a.metadata.uid = Some("chain-uid".to_string());
+            chain_a.metadata.uid = Some("uid-chain-a".to_string());
             chain_a.metadata.resource_version = Some("9".to_string());
             chains
                 .get_mut(&SdkMock::ns_key(TEST_NAMESPACE, "chain-b"))
@@ -7133,7 +7651,7 @@ mod tests {
             .delete_preconditions()
             .expect("observed interface has complete deletion identity");
         let chain_a = chains.first().expect("owner-a chain is listed");
-        assert_eq!(chain_a.uid.as_deref(), Some("chain-uid"));
+        assert_eq!(chain_a.uid.as_deref(), Some("uid-chain-a"));
         assert_eq!(chain_a.resource_version.as_deref(), Some("9"));
         let chain_preconditions = chain_a
             .delete_preconditions()
@@ -7164,21 +7682,14 @@ mod tests {
             Some(&json!("dpf-operator/repaired"))
         );
 
-        let mut chain_spec = chain_a.spec.clone();
-        *chain_spec
-            .pointer_mut("/template/spec/template/spec/switches/0/serviceMTU")
-            .expect("chain carries its service MTU") = json!(1_500);
+        // Change the chain MTU to exercise spec replacement using the observed UID and resource version.
+        let mut repair_definition = chain_definition.clone();
+        repair_definition.service_mtu = 1_500;
         let patched_chain = sdk
-            .patch_detached_dpu_service_chain(
-                "chain-a",
-                json!([
-                    {"op": "test", "path": "/metadata/resourceVersion", "value": "9"},
-                    {"op": "replace", "path": "/spec", "value": chain_spec},
-                ]),
-            )
+            .patch_detached_dpu_service_chain(&repair_definition, &chain_preconditions)
             .await
             .expect("patch owner-a chain");
-        assert_eq!(patched_chain.uid.as_deref(), Some("chain-uid"));
+        assert_eq!(patched_chain.uid.as_deref(), Some("uid-chain-a"));
         assert_eq!(patched_chain.resource_version.as_deref(), Some("9"));
         assert_eq!(
             patched_chain
@@ -7254,13 +7765,19 @@ mod tests {
         );
     }
 
+    /// Declares DPU identity in cluster.nodeLabels for generic and Astra registration so DPF can
+    /// propagate the identity required by service-chain selectors.
     #[tokio::test]
     async fn test_register_dpu_device() {
         for (scenario, astra, server_name) in [
+            // Generic provisioning must declare Node identity without Astra values.
             ("generic", false, None),
+            // Astra must retain Node identity alongside an explicitly supplied server name.
             ("Astra with server name", true, Some("server-01")),
+            // An omitted server name must not suppress identity or Astra's empty-name fallback.
             ("Astra without server name", true, None),
         ] {
+            // Build the SDK and provisioning inputs, including credential-leak sentinels.
             let mock = SdkMock::new();
             let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
                 .build_without_resources()
@@ -7270,10 +7787,10 @@ mod tests {
                 id: None,
                 bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
                 data: model::expected_machine::ExpectedMachineData {
-                    server_name: server_name.map(str::to_owned),
+                    server_name: server_name.map(str::to_owned), // Exercise Astra name and empty-name output.
                     interfaces: astra_declared_interfaces(),
-                    bmc_username: "fixture-user".to_string(),
-                    bmc_password: "fixture-password-must-not-leak".to_string(),
+                    bmc_username: "fixture-user".to_string(), // Detect username leakage into the DPUDevice.
+                    bmc_password: "fixture-password-must-not-leak".to_string(), // Detect password leakage.
                     ..Default::default()
                 },
             };
@@ -7284,14 +7801,31 @@ mod tests {
                     software_plane_route_prefix_len: 13,
                 },
             ));
-            sdk.register_dpu_device(test_dpu_device_info(), astra_provisioning_inputs)
-                .await
-                .unwrap();
+            // The DPU ID drives the Node label; remaining fields supply normal provisioning data.
+            let registration = test_dpu_device_info();
+            let expected_node_identity = registration.dpu_machine_id.clone();
 
+            // Register through the SDK to exercise the checked DPUDevice sent to Kubernetes.
+            sdk.register_dpu_device(registration, astra_provisioning_inputs)
+                .await
+                .expect("register DPU device");
+
+            // Read the stored resource to verify the declared Node identity and provisioning fields.
             let devices = DpuDeviceRepository::list(&mock, TEST_NAMESPACE)
                 .await
                 .unwrap();
             assert_eq!(devices.len(), 1, "{scenario}");
+            let declared_node_identity = devices[0]
+                .spec
+                .cluster
+                .as_ref()
+                .and_then(|cluster| cluster.node_labels.as_ref())
+                .and_then(|labels| labels.get(DPU_MACHINE_ID_LABEL));
+            assert_eq!(
+                declared_node_identity,
+                Some(&expected_node_identity),
+                "{scenario}"
+            );
             assert_eq!(devices[0].spec.serial_number, "SN123456", "{scenario}");
             assert!(matches!(
                 devices[0].spec.bmc_factory_reset_policy.as_ref(),
@@ -7308,6 +7842,7 @@ mod tests {
             } else {
                 assert!(devices[0].spec.values.is_none());
             }
+            // Node label propagation must not expose the ExpectedMachine's BMC credentials.
             let serialized = serde_json::to_string(&devices[0]).unwrap();
             assert!(!serialized.contains("fixture-user"));
             assert!(!serialized.contains("fixture-password-must-not-leak"));
@@ -7858,14 +8393,14 @@ mod tests {
         let device = &devices[0];
         let labels = device.metadata.labels.as_ref().unwrap();
 
-        assert_eq!(labels.get("test/device"), Some(&"true".to_string()));
+        assert_eq!(labels.get("test/device").map(String::as_str), Some("true"));
         assert_eq!(
-            labels.get("test/host-bmc-ip"),
-            Some(&"10.0.0.1".to_string())
+            labels.get("test/host-bmc-ip").map(String::as_str),
+            Some("10.0.0.1")
         );
         assert_eq!(
-            labels.get("test/dpu-machine-id"),
-            Some(&"dpu-bbb".to_string())
+            labels.get("test/dpu-machine-id").map(String::as_str),
+            Some("dpu-bbb")
         );
     }
 
@@ -7919,7 +8454,7 @@ mod tests {
         let node = &nodes[0];
         let labels = node.metadata.labels.as_ref().unwrap();
 
-        assert_eq!(labels.get("test/node"), Some(&"true".to_string()));
+        assert_eq!(labels.get("test/node").map(String::as_str), Some("true"));
     }
 
     #[tokio::test]
@@ -8039,6 +8574,7 @@ mod tests {
             },
             status: Some(DpuStatus {
                 phase: Some(DpuStatusPhase::Ready),
+                bmc_last_reset_time_before_restart: None,
                 dpu_reconfig: None,
                 post_provisioning_dpu_config: None,
                 addresses: None,
@@ -8186,6 +8722,7 @@ mod tests {
             },
             status: Some(DpuStatus {
                 phase: Some(DpuStatusPhase::Error),
+                bmc_last_reset_time_before_restart: None,
                 dpu_reconfig: None,
                 post_provisioning_dpu_config: None,
                 addresses: None,
@@ -8397,7 +8934,6 @@ mod tests {
     struct SecretTrackingMock {
         secrets_written: Arc<std::sync::Mutex<Vec<String>>>,
         dpu_devices: Arc<RwLock<Vec<DPUDevice>>>,
-        fail_writes: bool,
     }
 
     #[async_trait]
@@ -8472,18 +9008,17 @@ mod tests {
         ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
             Ok(None)
         }
-        async fn apply_secret(
+        async fn create_secret_if_absent(
             &self,
             _name: &str,
             _ns: &str,
             data: BTreeMap<String, Vec<u8>>,
         ) -> Result<(), DpfError> {
-            if self.fail_writes {
-                return Err(DpfError::ConfigError("simulated write failure".into()));
-            }
-            if let Some(pw_bytes) = data.get("password") {
-                let pw = String::from_utf8(pw_bytes.clone()).unwrap();
-                self.secrets_written.lock().unwrap().push(pw);
+            let mut secrets = self.secrets_written.lock().unwrap();
+            if secrets.is_empty()
+                && let Some(pw_bytes) = data.get("password")
+            {
+                secrets.push(String::from_utf8(pw_bytes.clone()).unwrap());
             }
             Ok(())
         }
@@ -8492,7 +9027,7 @@ mod tests {
     #[async_trait]
     impl crate::repository::DpfOperatorConfigRepository for SecretTrackingMock {
         async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
-            Ok("26.8.0".to_string())
+            Ok(crate::sdk::version::test_operator_version())
         }
 
         async fn get(
@@ -8564,110 +9099,9 @@ mod tests {
         }
     }
 
+    /// The bootstrap task retries transient source failures after initialization.
     #[tokio::test]
-    async fn test_refresh_writes_secret_when_password_changes() {
-        let mock = SecretTrackingMock::default();
-        let provider = "new-password".to_string();
-
-        let result = refresh_bmc_secret_if_changed(
-            &mock,
-            TEST_NAMESPACE,
-            &provider,
-            Some("old-password".into()),
-        )
-        .await;
-
-        assert_eq!(result.as_deref(), Some("new-password"));
-        assert_eq!(
-            mock.secrets_written.lock().unwrap().as_slice(),
-            &["new-password"]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_refresh_skips_write_when_password_unchanged() {
-        let mock = SecretTrackingMock::default();
-        let provider = "same".to_string();
-
-        let result =
-            refresh_bmc_secret_if_changed(&mock, TEST_NAMESPACE, &provider, Some("same".into()))
-                .await;
-
-        assert_eq!(result.as_deref(), Some("same"));
-        assert!(mock.secrets_written.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_refresh_retains_last_password_on_write_failure() {
-        let mock = SecretTrackingMock {
-            fail_writes: true,
-            ..Default::default()
-        };
-        let provider = "new-password".to_string();
-
-        let result = refresh_bmc_secret_if_changed(
-            &mock,
-            TEST_NAMESPACE,
-            &provider,
-            Some("old-password".into()),
-        )
-        .await;
-
-        assert_eq!(result.as_deref(), Some("old-password"));
-    }
-
-    /// The recovery path for a site that booted before the site-wide BMC root
-    /// credential was set: nothing has been written yet, so the first
-    /// successful read must write the Secret.
-    #[tokio::test]
-    async fn test_refresh_writes_secret_when_no_password_written_yet() {
-        let mock = SecretTrackingMock::default();
-        let provider = "first-password".to_string();
-
-        let result = refresh_bmc_secret_if_changed(&mock, TEST_NAMESPACE, &provider, None).await;
-
-        assert_eq!(result.as_deref(), Some("first-password"));
-        assert_eq!(
-            mock.secrets_written.lock().unwrap().as_slice(),
-            &["first-password"]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_refresh_retains_state_during_transient_read_failure() {
-        let mock = SecretTrackingMock::default();
-
-        let result = refresh_bmc_secret_if_changed(
-            &mock,
-            TEST_NAMESPACE,
-            &TransientBmcPasswordFailureProvider,
-            None,
-        )
-        .await;
-
-        assert_eq!(result, None);
-        assert!(mock.secrets_written.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_refresh_retains_secret_when_source_is_unavailable() {
-        let mock = SecretTrackingMock::default();
-
-        let result = refresh_bmc_secret_if_changed(
-            &mock,
-            TEST_NAMESPACE,
-            &InvalidatedBmcPasswordProvider,
-            Some("stale-password".into()),
-        )
-        .await;
-
-        assert_eq!(result.as_deref(), Some("stale-password"));
-        assert!(mock.secrets_written.lock().unwrap().is_empty());
-    }
-
-    /// A refresh task retries transient source failures after initialization.
-    #[tokio::test]
-    async fn test_build_succeeds_on_transient_read_failure_with_refresh_configured() {
+    async fn test_build_succeeds_on_transient_read_failure_with_bootstrap_configured() {
         let mock = SecretTrackingMock::default();
 
         let sdk = DpfSdkBuilder::new(
@@ -8675,7 +9109,7 @@ mod tests {
             TEST_NAMESPACE,
             TransientBmcPasswordFailureProvider,
         )
-        .with_bmc_password_refresh_interval(Duration::from_secs(3600))
+        .with_bmc_secret_retry_interval(Duration::from_secs(3600))
         .build_without_resources()
         .await
         .expect("initialization tolerates a transient credential read failure");
@@ -8685,11 +9119,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_tolerates_unavailable_source_with_refresh_configured() {
+    async fn test_build_tolerates_unavailable_source_with_bootstrap_configured() {
         let mock = SecretTrackingMock::default();
 
         let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, InvalidatedBmcPasswordProvider)
-            .with_bmc_password_refresh_interval(Duration::from_secs(3600))
+            .with_bmc_secret_retry_interval(Duration::from_secs(3600))
             .build_without_resources()
             .await
             .expect("initialization defers an unavailable credential source");
@@ -8703,7 +9137,7 @@ mod tests {
         let mock = SecretTrackingMock::default();
         let Err(error) =
             DpfSdkBuilder::new(mock, TEST_NAMESPACE, MissingLocalV0BmcPasswordProvider)
-                .with_bmc_password_refresh_interval(Duration::from_secs(3600))
+                .with_bmc_secret_retry_interval(Duration::from_secs(3600))
                 .build_without_resources()
                 .await
         else {
@@ -8721,7 +9155,7 @@ mod tests {
         let mock = SecretTrackingMock::default();
 
         let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, InvalidatedBmcPasswordProvider)
-            .with_bmc_password_refresh_interval(Duration::from_secs(3600))
+            .with_bmc_secret_retry_interval(Duration::from_secs(3600))
             .build_without_resources()
             .await
             .expect("a fresh DPF site may wait for a non-authoritative credential source");
@@ -8740,9 +9174,11 @@ mod tests {
     async fn dpu_registration_unblocks_after_credential_is_published() {
         let mock = SecretTrackingMock::default();
         let provider = MutableBmcPasswordProvider::default();
+        let mut tasks = tokio::task::JoinSet::new();
 
         let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, provider.clone())
-            .with_bmc_password_refresh_interval(Duration::from_secs(60))
+            .with_bmc_secret_retry_interval(Duration::from_secs(60))
+            .with_join_set(&mut tasks)
             .build_without_resources()
             .await
             .expect("a fresh DPF site may wait for a non-authoritative credential source");
@@ -8764,12 +9200,13 @@ mod tests {
             mock.secrets_written.lock().unwrap().as_slice(),
             &["local-password"]
         );
+        assert!(tasks.try_join_next().is_none());
     }
 
-    /// Without a refresh task nothing would ever retry the read, so a transient
+    /// Without a bootstrap task nothing would retry the read, so a transient
     /// source failure stays fatal rather than leaving the Secret absent.
     #[tokio::test]
-    async fn test_build_fails_on_transient_read_failure_without_refresh_configured() {
+    async fn test_build_fails_on_transient_read_failure_without_bootstrap_configured() {
         let mock = SecretTrackingMock::default();
 
         let Err(error) =
@@ -8777,7 +9214,7 @@ mod tests {
                 .build_without_resources()
                 .await
         else {
-            panic!("a transient BMC password failure with no refresh task is fatal");
+            panic!("a transient BMC password failure with no bootstrap task is fatal");
         };
 
         assert!(
@@ -9369,6 +9806,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_dpu_flavor_fresh_with_registry_mirrors() {
+        let mock = SdkMock::new();
+        let config = InitDpfResourcesConfigBuilder::default()
+            .registry_mirrors(vec![DpfRegistryMirror {
+                upstream: "nvcr.io".to_string(),
+                mirror: "https://registry.example.com".to_string(),
+                override_path: false,
+                server: None,
+                ca_pem: None,
+                dial_timeout: None,
+            }])
+            .build()
+            .expect("registry mirror flavor test configuration must be valid");
+        let resolved = resolve_initialization_inventory(&config, None).unwrap();
+        let name = create_dpu_flavor(&mock, TEST_NAMESPACE, &config, &resolved)
+            .await
+            .unwrap();
+
+        let stored = DpuFlavorRepository::get(&mock, &name, TEST_NAMESPACE)
+            .await
+            .unwrap()
+            .expect("created flavor should be retrievable");
+        assert!(
+            stored
+                .spec
+                .config_files
+                .unwrap_or_default()
+                .iter()
+                .any(|file| file.path == "/etc/containerd/certs.d/nvcr.io/hosts.toml"),
+            "the configured mirror must reach the created flavor"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_dpu_flavor_template_with_registry_mirrors() {
+        let mock = SdkMock::new();
+        let config = InitDpfResourcesConfigBuilder::default()
+            .deployment_scoped_service_interfaces(true)
+            .deployment_type(DpuDeploymentType::Bf4Astra)
+            .registry_mirrors(vec![DpfRegistryMirror {
+                upstream: "nvcr.io".to_string(),
+                mirror: "https://registry.example.com".to_string(),
+                override_path: false,
+                server: None,
+                ca_pem: None,
+                dial_timeout: None,
+            }])
+            .build()
+            .expect("Astra registry mirror test configuration must be valid");
+        let resolved = resolve_initialization_inventory(&config, None).unwrap();
+        let name = create_dpu_flavor_template(&mock, TEST_NAMESPACE, &config, &resolved)
+            .await
+            .unwrap();
+
+        let stored = DpuFlavorTemplateRepository::get(&mock, &name, TEST_NAMESPACE)
+            .await
+            .unwrap()
+            .expect("created flavor template should be retrievable");
+        assert!(
+            serde_json::to_string(&stored)
+                .unwrap()
+                .contains("/etc/containerd/certs.d/nvcr.io/hosts.toml"),
+            "the configured mirror must reach the created flavor template"
+        );
+    }
+
+    /// Verifies a malformed registry mirror fails `build()`, before initialization writes anything.
+    #[test]
+    fn initialization_rejects_malformed_registry_mirrors() {
+        let config =
+            InitDpfResourcesConfigBuilder::default().registry_mirrors(vec![DpfRegistryMirror {
+                upstream: "nvcr.io/nvidia".to_string(),
+                mirror: "https://registry.example.com".to_string(),
+                override_path: false,
+                server: None,
+                ca_pem: None,
+                dial_timeout: None,
+            }]);
+
+        assert!(matches!(
+            config.build(),
+            Err(DpfError::ConfigError(message)) if message.contains("nvcr.io/nvidia")
+        ));
+    }
+
+    #[tokio::test]
     async fn test_create_dpu_flavor_disappeared_after_conflict() {
         // Simulate a race: create() returns AlreadyExists but the flavor is gone by the time we
         // call get() — the function should return InvalidState rather than panic.
@@ -9829,6 +10352,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-new");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected provisioning source bf-software-new, found bf-software-old"
+        );
     }
 
     #[test]
@@ -9841,6 +10368,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-abc");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected dpuFlavor new-flavor, found test-flavor"
+        );
     }
 
     /// The DPU CRD requires exactly one provisioning source. A deployment that
@@ -9941,7 +10472,7 @@ mod configmap_seed_tests {
         ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
             Ok(None)
         }
-        async fn apply_secret(
+        async fn create_secret_if_absent(
             &self,
             _name: &str,
             _ns: &str,

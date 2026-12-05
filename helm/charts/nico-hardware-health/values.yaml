@@ -32,6 +32,21 @@ replicas: 1
 ## exceed CARBIDE_HEALTH__SHUTDOWN_TIMEOUT (whole seconds only) or the 20s default.
 terminationGracePeriodSeconds: 30
 
+## Container-level security context, rendered after the always-applied
+## `allowPrivilegeEscalation: false` baseline (chart-managed; an
+## allowPrivilegeEscalation key set here is ignored). The chart default adds SYS_PTRACE.
+## OpenShift's restricted Security Context Constraints (SCC) do not permit it.
+## Drop it with a non-null empty list — list replacement is stable under
+## Helm's value coalescing, unlike a top-level null:
+##   containerSecurityContext:
+##     capabilities:
+##       add: []
+## See helm-prereqs/values/nico-core-openshift.yaml for a full working example.
+containerSecurityContext:
+  capabilities:
+    add:
+      - SYS_PTRACE
+
 ## Container resource requests and limits. Empty by default.
 resources: {}
 
@@ -97,9 +112,11 @@ env:
   ## Keep direct Prometheus collection independent of optional OTLP analyzer targets.
   CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED: "true"
 
-## /livez answers from the collector's main loop, which is busy on large fleets
-## (about 6 cores at 20,000 hosts); the 1 s kubelet default killed a healthy
-## collector there.
+## /livez is answered on its own thread and runtime, so collector tasks cannot
+## delay it. It reports only that the process and its HTTP listener are up. The
+## process exits non-zero if the listener cannot start, its thread stops, or
+## accept keeps failing for about 30 s. The 10 s timeout leaves margin for node
+## CPU contention.
 livenessProbe:
   httpGet:
     path: /livez

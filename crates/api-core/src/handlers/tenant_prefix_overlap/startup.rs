@@ -34,9 +34,23 @@ use crate::api::Api;
 /// Its shared lock excludes routing writers without blocking unrelated DPU reads.
 pub(crate) async fn validate_retained_state(api: &Api) -> CarbideResult<()> {
     let mut txn = api.txn_begin().await?;
-    db::tenant_prefix_overlap::lock_config(txn.as_mut()).await?;
+    db::tenant_prefix_overlap::lock_config(&mut txn).await?;
     validate_retained_state_in_transaction(api, &mut txn).await?;
     txn.commit().await?;
+    Ok(())
+}
+
+/// A new direct segment prefix can change which VPCs share address space. If
+/// it intersects another VPC, apply the startup routing rules before commit.
+/// A prefix inside a parent in the same VPC needs no additional routing check.
+pub(crate) async fn validate_configured_segment_routing(
+    api: &Api,
+    txn: &mut PgConnection,
+    vpc_id: VpcId,
+) -> CarbideResult<()> {
+    if db::tenant_prefix_overlap::has_direct_prefix_overlap(&mut *txn, &[vpc_id]).await? {
+        validate_retained_state_in_transaction(api, txn).await?;
+    }
     Ok(())
 }
 
@@ -67,7 +81,7 @@ pub(crate) async fn validate_retained_state_in_transaction(
     // Peers do not re-export imports, so one direct-neighbor lookup is enough.
     let mut receivers = duplicate_vpc_ids.iter().copied().collect::<HashSet<_>>();
     for vpc_id in duplicate_vpc_ids {
-        receivers.extend(db::vpc_peering::get_vpc_peer_ids(txn, vpc_id).await?);
+        receivers.extend(db::vpc_peering::get_vpc_peer_ids(&mut *txn, vpc_id).await?);
     }
     let receiver_ids = receivers.into_iter().collect::<Vec<_>>();
     for receiver in db::vpc::find_by(
@@ -86,9 +100,12 @@ pub(crate) async fn validate_retained_state_in_transaction(
     }
 
     let instance_ids = db::instance::find_ids(&mut *txn, Default::default()).await?;
-    for host in
-        db::managed_host::load_by_instance_ids(txn, &instance_ids, LoadSnapshotOptions::default())
-            .await?
+    for host in db::managed_host::load_by_instance_ids(
+        &mut *txn,
+        &instance_ids,
+        LoadSnapshotOptions::default(),
+    )
+    .await?
     {
         validate_retained_host(api, txn, &host)
             .await
@@ -128,7 +145,7 @@ pub(super) async fn validate_retained_prefixes(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let prefixes = db::vpc_prefix::get_for_allocation_by_ids(txn, &prefix_ids)
+    let prefixes = db::vpc_prefix::get_for_allocation_by_ids(&mut *txn, &prefix_ids)
         .await?
         .into_iter()
         .map(|prefix| (prefix.id, prefix))

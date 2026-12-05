@@ -7,6 +7,8 @@ The process is broken into two steps:
 1. Bootstrap Kubernetes prerequisites. (This only needs to be done once per cluster.)
 2. Run `devspace deploy -n nico-system --profile full` to deploy code from this repo
 
+Deployment hooks require Python 3 as well as Bash, jq, Helm, and kubectl. The DHCP service-address rewrite uses Python's JSON serialization to preserve floating-point values required by Kea.
+
 The intent is that the app deploy path stays the same whether the prerequisites are:
 
 - installed by the provided bootstrap script, or
@@ -331,6 +333,21 @@ limit restarts that container without deleting its data; do not prepare the host
 during tests. Both Kea AppArmor profiles retain permissions for other checkouts
 and allow the selected checkout's quoted `target/{debug,ci-tests}` hook paths,
 including the canonical path when accessed through a symlink.
+
+The script cryptographically validates the HashiCorp APT repository signing key
+against the full fingerprint `D55C0D1AC78A8D8126CB631CFC9CA96ACA026560` and
+rejects a keyring that holds any other primary key, because APT trusts every key
+in the keyring. The pinned
+fingerprint is `D55C0D1AC78A8D8126CB631CFC9CA96ACA026560` and must be reviewed and
+updated at future signing-key rotations. Early preparation removes stale or
+unverified HashiCorp APT sources offline so base package installation
+(`apt-get update`) succeeds before network and GnuPG prerequisites are
+installed. Vault installation atomically refreshes stale keyrings to a temporary
+file in `/usr/share/keyrings/`, sets world-readable permissions, and re-verifies
+the fingerprint before replacing the keyring and activating the canonical deb822
+source. It replaces a stale local keyring even when Vault is already installed,
+but recovers from an upstream signing-key rotation only after the pinned
+fingerprint is updated to the new key.
 
 On ARM64, native preparation selects the same `clang -fuse-ld=mold` linker driver
 used by CI through `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` in fresh login

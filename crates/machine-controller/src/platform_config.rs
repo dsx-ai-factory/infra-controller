@@ -16,31 +16,32 @@
  */
 
 //! The platform settings a host needs before it boots for provisioning: the
-//! BMC's manager settings, the serial console, the BIOS settings, and secure
-//! boot off. Each platform's drivers decide what those mean on it.
+//! BMC's manager settings, the serial console, the BIOS settings, secure
+//! boot off, and its boot interface first in the boot order, and the ones its
+//! DPUs need. Each platform's drivers decide what those mean on it.
 
+use bmc_backend::BackendBmc;
 use bmc_platform::{
-    BiosSettings, BootInterfaceSelector, ConsoleState, DriverOutcome, ManagerSettings,
-    OperationReference, PlatformError, SecureBootStatus, VendorJobId,
+    BiosSettings, BiosStatus, BootInterfaceSelector, ConsoleState, DriverOutcome, ManagerSettings,
+    OperationReference, PlatformError, RshimState, SecureBootStatus, VendorJobId,
 };
 use bmc_runtime::ConnectedBmc;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::nv_redfish::RedfishBmc;
+use nv_redfish::schema::computer_system::{BootSource, BootSourceOverrideEnabled, BootUpdate};
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 
 use crate::config::MachineStateHandlerSiteConfig;
 
 mod legacy;
 
-pub(crate) use legacy::PlatformBmc;
-
-/// The iDRAC configuration job known by `job_id`.
-pub(crate) fn idrac_job(job_id: VendorJobId) -> OperationReference {
-    OperationReference::VendorJob {
-        uri: format!("/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/{job_id}").into(),
-        job_id,
-        retry_after_seconds: None,
-    }
+/// The vendor job `outcome` started, which the host must wait for before
+/// restarting; other work is not waited on.
+pub fn vendor_job_id(outcome: &DriverOutcome) -> Option<VendorJobId> {
+    outcome.references().find_map(|reference| match reference {
+        OperationReference::VendorJob { job_id, .. } => Some(job_id.clone()),
+        OperationReference::RedfishTask { .. } => None,
+    })
 }
 
 /// The platform settings for one host.
@@ -76,18 +77,35 @@ impl PlatformConfig {
 /// configuration work the BMC has queued. A BMC may refuse the secure boot
 /// write while that BIOS work is pending; the BIOS work is still returned, and
 /// secure boot is written once a later apply finds the BIOS settings in effect.
-pub(crate) async fn apply(
-    bmc: &PlatformBmc<'_>,
+///
+/// libredfish reports a host without a boot interface as an error, which
+/// stands only when the host has some of its `expected_dpu_count` DPUs.
+pub async fn apply(
+    bmc: &BackendBmc,
+    site_config: &MachineStateHandlerSiteConfig,
+    boot_interface: Option<&BootInterfaceTarget>,
+    expected_dpu_count: usize,
+) -> Result<DriverOutcome, PlatformError> {
+    match bmc {
+        BackendBmc::Libredfish(client) => {
+            legacy::apply(
+                client.as_ref(),
+                site_config,
+                boot_interface,
+                expected_dpu_count,
+            )
+            .await
+        }
+        BackendBmc::Drivers(bmc) => apply_through_drivers(bmc, site_config, boot_interface).await,
+    }
+}
+
+/// [`apply`] through the drivers.
+pub async fn apply_through_drivers(
+    bmc: &ConnectedBmc<RedfishBmc>,
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
 ) -> Result<DriverOutcome, PlatformError> {
-    let bmc = match bmc {
-        PlatformBmc::Libredfish {
-            client,
-            expected_dpu_count,
-        } => return legacy::apply(*client, site_config, boot_interface, *expected_dpu_count).await,
-        PlatformBmc::Drivers(bmc) => bmc,
-    };
     let config = PlatformConfig::new(site_config, bmc, boot_interface);
     let apply_settings = async {
         bmc.bmc_control()?
@@ -142,15 +160,15 @@ fn after_pending_bios(
 
 /// Whether every platform setting the platform reports is in effect.
 pub(crate) async fn in_effect(
-    bmc: &PlatformBmc<'_>,
+    bmc: &BackendBmc,
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
 ) -> Result<bool, PlatformError> {
     let bmc = match bmc {
-        PlatformBmc::Libredfish { client, .. } => {
-            return legacy::in_effect(*client, boot_interface).await;
+        BackendBmc::Libredfish(client) => {
+            return legacy::in_effect(client.as_ref(), boot_interface).await;
         }
-        PlatformBmc::Drivers(bmc) => bmc,
+        BackendBmc::Drivers(bmc) => bmc,
     };
     let config = PlatformConfig::new(site_config, bmc, boot_interface);
     let secure_boot_disabled =
@@ -171,6 +189,133 @@ pub(crate) async fn in_effect(
         && unless_unsupported(bios_applied.await, true)?)
 }
 
+/// Puts `boot_interface`'s HTTP boot option first in the host's persistent
+/// boot order. The order takes effect on the next host restart, which must
+/// wait for the returned work. See [`apply`] for `expected_dpu_count`.
+pub async fn configure_boot_order(
+    bmc: &BackendBmc,
+    boot_interface: &BootInterfaceTarget,
+    expected_dpu_count: usize,
+) -> Result<DriverOutcome, PlatformError> {
+    match bmc {
+        BackendBmc::Libredfish(client) => {
+            legacy::configure_boot_order(client.as_ref(), boot_interface, expected_dpu_count).await
+        }
+        BackendBmc::Drivers(bmc) => configure_boot_order_through_drivers(bmc, boot_interface).await,
+    }
+}
+
+/// [`configure_boot_order`] through the drivers.
+pub async fn configure_boot_order_through_drivers(
+    bmc: &ConnectedBmc<RedfishBmc>,
+    boot_interface: &BootInterfaceTarget,
+) -> Result<DriverOutcome, PlatformError> {
+    bmc.boot_order()?
+        .configure(&BootInterfaceSelector::from(boot_interface))
+        .await
+}
+
+/// Whether `boot_interface`'s HTTP boot option is first in the host's boot
+/// order. Unlike the other settings, a platform without boot order support is
+/// an error: the host could not boot for provisioning.
+pub(crate) async fn boot_order_in_effect(
+    bmc: &BackendBmc,
+    boot_interface: &BootInterfaceTarget,
+) -> Result<bool, PlatformError> {
+    match bmc {
+        BackendBmc::Libredfish(client) => {
+            legacy::boot_order_in_effect(client.as_ref(), boot_interface).await
+        }
+        BackendBmc::Drivers(bmc) => Ok(bmc
+            .boot_order()?
+            .status(&BootInterfaceSelector::from(boot_interface))
+            .await?
+            .is_configured()),
+    }
+}
+
+/// What a DPU's BIOS reports of the DPU's platform settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DpuSettings {
+    InEffect,
+    Pending,
+    /// The BIOS reports none of them, as before the DPU's UEFI finishes POST.
+    Unreported,
+}
+
+impl From<&BiosStatus> for DpuSettings {
+    fn from(status: &BiosStatus) -> Self {
+        if status.is_applied {
+            Self::InEffect
+        } else if !status.differences.is_empty()
+            && status.differences.iter().all(|diff| diff.actual.is_none())
+        {
+            Self::Unreported
+        } else {
+            Self::Pending
+        }
+    }
+}
+
+/// Writes a DPU's platform settings: its BIOS settings, the host's rshim
+/// access off, and one UEFI HTTP boot. The BIOS settings take effect on the
+/// next DPU restart.
+pub(crate) async fn apply_dpu(
+    bmc: &BackendBmc,
+    site_config: &MachineStateHandlerSiteConfig,
+) -> Result<(), PlatformError> {
+    let bmc = match bmc {
+        BackendBmc::Libredfish(client) => {
+            return legacy::apply(client.as_ref(), site_config, None, 1)
+                .await
+                .map(drop);
+        }
+        BackendBmc::Drivers(bmc) => bmc,
+    };
+    let apply_bios = async { bmc.bios()?.apply(&BiosSettings::default(), None).await };
+    let disable_host_rshim = async { bmc.dpu()?.set_host_rshim(RshimState::Disabled).await };
+    unless_unsupported(apply_bios.await, DriverOutcome::complete())?;
+    unless_unsupported(disable_host_rshim.await, DriverOutcome::complete())?;
+    unless_unsupported(set_http_boot_once(bmc).await, DriverOutcome::complete())?;
+    Ok(())
+}
+
+/// Boots the DPU behind `bmc` from UEFI HTTP once, on its next restart.
+pub(crate) async fn boot_http_once(bmc: &BackendBmc) -> Result<(), PlatformError> {
+    match bmc {
+        BackendBmc::Libredfish(client) => legacy::boot_http_once(client.as_ref()).await,
+        BackendBmc::Drivers(bmc) => set_http_boot_once(bmc).await.map(drop),
+    }
+}
+
+async fn set_http_boot_once(
+    bmc: &ConnectedBmc<RedfishBmc>,
+) -> Result<DriverOutcome, PlatformError> {
+    bmc.boot_order()?
+        .set_override(
+            &BootUpdate::builder()
+                .with_boot_source_override_target(BootSource::UefiHttp)
+                .with_boot_source_override_enabled(BootSourceOverrideEnabled::Once)
+                .build(),
+        )
+        .await
+}
+
+/// What the DPU behind `bmc` reports of its platform settings.
+pub(crate) async fn dpu_settings(bmc: &BackendBmc) -> Result<DpuSettings, PlatformError> {
+    let bmc = match bmc {
+        BackendBmc::Libredfish(client) => return legacy::dpu_settings(client.as_ref()).await,
+        BackendBmc::Drivers(bmc) => bmc,
+    };
+    let status = async {
+        bmc.bios()?
+            .status(&BiosSettings::default(), None)
+            .await
+            .map(|status| DpuSettings::from(&status))
+    };
+    unless_unsupported(status.await, DpuSettings::InEffect)
+}
+
 /// A setting the platform does not support has nothing to write and nothing
 /// to check, so it yields `fallback`.
 fn unless_unsupported<T>(
@@ -185,7 +330,10 @@ fn unless_unsupported<T>(
 
 #[cfg(test)]
 mod tests {
+    use bmc_backend::idrac_job;
+    use bmc_platform::BiosDiff;
     use carbide_test_support::value_scenarios;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -208,6 +356,58 @@ mod tests {
             "the secure boot write fails" {
                 (job(), Err(refused())) => Ok(job()),
                 (DriverOutcome::complete(), Err(refused())) => Err(refused()),
+            }
+        );
+    }
+
+    #[test]
+    fn only_vendor_jobs_are_waited_on() {
+        let job = || VendorJobId::new("JID_42".to_string()).expect("nonempty");
+        let task = || OperationReference::RedfishTask {
+            uri: "/redfish/v1/TaskService/Tasks/1".to_string().into(),
+            retry_after_seconds: None,
+            task: None,
+        };
+        value_scenarios!(run = |outcome: DriverOutcome| vendor_job_id(&outcome);
+            "no vendor job" {
+                DriverOutcome::complete() => None,
+                DriverOutcome::accepted(task()) => None,
+            }
+            "a vendor job among other work" {
+                DriverOutcome::accepted(task()).merge(DriverOutcome::accepted(idrac_job(job())))
+                    => Some(job()),
+            }
+        );
+    }
+
+    /// A DPU's settings from a BIOS whose differing attributes report `actual`.
+    fn reporting(actual: Vec<Option<Value>>) -> DpuSettings {
+        let differences: Vec<_> = actual
+            .into_iter()
+            .map(|actual| BiosDiff {
+                key: "HostPrivilegeLevel".to_string(),
+                expected: json!("Restricted"),
+                actual,
+            })
+            .collect();
+        DpuSettings::from(&BiosStatus {
+            is_applied: differences.is_empty(),
+            differences,
+        })
+    }
+
+    #[test]
+    fn dpu_settings_follow_what_the_bios_reports() {
+        value_scenarios!(reporting:
+            "every setting in effect" {
+                vec![] => DpuSettings::InEffect,
+            }
+            "a reported setting differs" {
+                vec![Some(json!("Privileged"))] => DpuSettings::Pending,
+                vec![Some(json!("Privileged")), None] => DpuSettings::Pending,
+            }
+            "no setting reported" {
+                vec![None, None] => DpuSettings::Unreported,
             }
         );
     }

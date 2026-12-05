@@ -19,7 +19,9 @@
 
 use std::sync::Arc;
 
-use bmc_platform::{ClassifyBmcError, OperationReference, OperationStatus, PlatformError};
+use bmc_platform::{
+    Cancellation, ClassifyBmcError, OperationReference, OperationStatus, PlatformError,
+};
 use nv_redfish::Bmc;
 use nv_redfish::core::{EntityTypeRef, ModificationResponse, ODataId};
 use nv_redfish::oem::dell::schema::dell_job::{DellJob, JobState as DellJobState};
@@ -49,10 +51,63 @@ where
         &self,
         reference: &OperationReference,
     ) -> Result<OperationStatus, PlatformError> {
-        observe(self.endpoint(), None, "operation_status", async {
-            self.read_operation_status(reference).await
-        })
+        observe(
+            &self.instrumentation,
+            self.endpoint(),
+            None,
+            "operation_status",
+            async { self.read_operation_status(reference).await },
+        )
         .await
+    }
+
+    /// Asks the BMC to stop the work behind `reference`, without waiting.
+    ///
+    /// A Task is cancelled by deleting its URI (DSP0266 12.2), its task
+    /// monitor's or else the Task's; a BMC that cannot cancel it answers 405
+    /// or 501, reported as `Unsupported`, as is a vendor job.
+    pub async fn cancel_operation(
+        &self,
+        reference: &OperationReference,
+    ) -> Result<Cancellation, PlatformError> {
+        observe(
+            &self.instrumentation,
+            self.endpoint(),
+            None,
+            "cancel_operation",
+            async {
+                let OperationReference::RedfishTask { uri, task, .. } = reference else {
+                    return Err(PlatformError::Unsupported);
+                };
+                let mut deleted = self.delete_task(uri).await;
+                // A service can remove a task monitor or reject DELETE on a
+                // GET-only monitor while the Task its 202 named still supports
+                // DELETE (DSP0266 12.2).
+                if matches!(
+                    deleted,
+                    Err(PlatformError::Bmc {
+                        status: 404 | 405 | 410 | 501,
+                        ..
+                    })
+                ) && let Some(task) = task
+                    && task != uri
+                {
+                    deleted = self.delete_task(task).await;
+                }
+                cancellation(deleted)
+            },
+        )
+        .await
+    }
+
+    async fn delete_task(
+        &self,
+        uri: &ODataId,
+    ) -> Result<ModificationResponse<Task>, PlatformError> {
+        self.bmc()
+            .delete::<Task>(uri)
+            .await
+            .map_err(ClassifyBmcError::classify)
     }
 
     async fn read_operation_status(
@@ -107,6 +162,38 @@ where
     }
 }
 
+/// What deleting a task says of its cancellation. A task the BMC no longer
+/// has has stopped. A 202 that names no Location or Task still means the BMC
+/// is stopping the work, as does a 200 Task entity whose state is not yet
+/// terminal.
+fn cancellation(
+    deleted: Result<ModificationResponse<Task>, PlatformError>,
+) -> Result<Cancellation, PlatformError> {
+    match deleted {
+        Ok(ModificationResponse::Task(_)) | Err(PlatformError::Bmc { status: 202, .. }) => {
+            Ok(Cancellation::Requested)
+        }
+        Ok(ModificationResponse::Entity(task)) => match task.task_state {
+            Some(
+                TaskState::Completed
+                | TaskState::Killed
+                | TaskState::Exception
+                | TaskState::Cancelled,
+            ) => Ok(Cancellation::Stopped),
+            Some(TaskState::UnsupportedValue) => Err(unrecognized("task", &task.odata_id)),
+            None | Some(_) => Ok(Cancellation::Requested),
+        },
+        Ok(ModificationResponse::Message(_) | ModificationResponse::Empty)
+        | Err(PlatformError::Bmc {
+            status: 404 | 410, ..
+        }) => Ok(Cancellation::Stopped),
+        Err(PlatformError::Bmc {
+            status: 405 | 501, ..
+        }) => Err(PlatformError::Unsupported),
+        Err(error) => Err(error),
+    }
+}
+
 /// What one poll of a task URI says.
 #[derive(Debug)]
 enum TaskPoll {
@@ -125,7 +212,9 @@ fn task_poll(
     polled: Result<ModificationResponse<Value>, PlatformError>,
 ) -> Result<TaskPoll, PlatformError> {
     match polled {
-        Ok(ModificationResponse::Task(_)) => Ok(TaskPoll::Status(OperationStatus::Running)),
+        Ok(ModificationResponse::Task(_)) => Ok(TaskPoll::Status(OperationStatus::Running {
+            percent_complete: None,
+        })),
         Ok(ModificationResponse::Empty | ModificationResponse::Message(_)) => {
             Ok(TaskPoll::Status(OperationStatus::Completed))
         }
@@ -203,7 +292,12 @@ fn task_status(task: &Task) -> Result<OperationStatus, PlatformError> {
             | TaskState::Stopping
             | TaskState::Service
             | TaskState::Cancelling,
-        ) => OperationStatus::Running,
+        ) => OperationStatus::Running {
+            percent_complete: task
+                .percent_complete
+                .flatten()
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         Some(TaskState::Completed) => OperationStatus::Completed,
         Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => failed(
             format!("{state:?}"),
@@ -228,7 +322,12 @@ fn job_status(job: &Job) -> Result<OperationStatus, PlatformError> {
             | JobState::Service
             | JobState::Continue
             | JobState::Validating,
-        ) => OperationStatus::Running,
+        ) => OperationStatus::Running {
+            percent_complete: job
+                .percent_complete
+                .flatten()
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         Some(JobState::Completed) => OperationStatus::Completed,
         Some(state @ (JobState::Exception | JobState::Cancelled | JobState::Invalid)) => {
             failed(format!("{state:?}"), joined_messages(job.messages.as_ref()))
@@ -264,7 +363,11 @@ fn dell_job_status(job: &DellJob) -> Result<OperationStatus, PlatformError> {
         | DellJobState::ReadyForExecution
         | DellJobState::Waiting
         | DellJobState::Running
-        | DellJobState::RebootPending => OperationStatus::Running,
+        | DellJobState::RebootPending => OperationStatus::Running {
+            percent_complete: job
+                .percent_complete
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         DellJobState::Completed | DellJobState::RebootCompleted => OperationStatus::Completed,
         DellJobState::Failed | DellJobState::CompletedWithErrors | DellJobState::RebootFailed => {
             failed(format!("{state:?}"), message)

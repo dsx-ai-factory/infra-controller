@@ -67,7 +67,7 @@ pub async fn create_or_update(
     hardware_info: &HardwareInfo,
 ) -> DatabaseResult<MachineTopology> {
     let machine_id = machine_id.to_machine_id();
-    let topology_data = find_latest_by_machine_ids(txn, &[machine_id]).await?;
+    let topology_data = find_latest_by_machine_ids(&mut *txn, &[machine_id]).await?;
     let topology_data = topology_data.get(&machine_id);
 
     if let Some(topology) = topology_data {
@@ -133,7 +133,7 @@ pub async fn create_or_update_with_bom_validation(
     hardware_info: &HardwareInfo,
     bom_validation_enabled: bool,
 ) -> DatabaseResult<MachineTopology> {
-    let topology_data = find_latest_by_machine_ids(txn, &[*machine_id]).await?;
+    let topology_data = find_latest_by_machine_ids(&mut *txn, &[*machine_id]).await?;
     let topology_data = topology_data.get(machine_id);
 
     if let Some(topology) = topology_data {
@@ -202,20 +202,19 @@ pub async fn lock_by_machine_id(
 
 // TODO: should this be HostMachineId-only instead of an arbitrary machine type?
 pub async fn find_by_machine_ids<ID: MachineIdSubtypeTrait>(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_ids: &[ID],
 ) -> Result<HashMap<ID, Vec<MachineTopology>>, DatabaseError> {
     // TODO: Actually this shouldn't be able to return multiple entries,
     // since there is a check in create that for existing interfaces
     // But due to race conditions we can likely still have multiple of those interfaces
-    let str_ids: Vec<String> = machine_ids.iter().map(|id| id.to_string()).collect();
     let query = format!(
         "SELECT {} FROM machine_topologies WHERE machine_id=ANY($1)",
         MachineTopology::db_table_columns(),
     );
     let topologies = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(str_ids)
-        .fetch_all(txn)
+        .bind(machine_ids)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))?
         .into_iter()
@@ -225,7 +224,7 @@ pub async fn find_by_machine_ids<ID: MachineIdSubtypeTrait>(
 }
 
 pub async fn find_latest_by_machine_ids<ID: MachineIdSubtypeTrait>(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_ids: &[ID],
 ) -> Result<HashMap<ID, MachineTopology>, DatabaseError> {
     // TODO: So far this just moved code around
@@ -233,7 +232,7 @@ pub async fn find_latest_by_machine_ids<ID: MachineIdSubtypeTrait>(
     // information. We can change the query - however if we store information
     // later on directly as part of the Machine or instance this might
     // be unnecessary.
-    let all = find_by_machine_ids(txn, machine_ids).await?;
+    let all = find_by_machine_ids(conn, machine_ids).await?;
 
     let mut result = HashMap::new();
     for (id, mut topos) in all {
@@ -250,7 +249,7 @@ pub async fn find_latest_by_machine_ids<ID: MachineIdSubtypeTrait>(
 
 pub async fn find_machine_id_by_bmc_ip(
     txn: impl DbReader<'_>,
-    address: &str,
+    address: IpAddr,
 ) -> Result<Option<MachineId>, DatabaseError> {
     let query = r#"
         SELECT mi.machine_id
@@ -258,7 +257,7 @@ pub async fn find_machine_id_by_bmc_ip(
         JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
         WHERE mi.interface_type = 'Bmc'
             AND mi.machine_id IS NOT NULL
-            AND mia.address = $1::inet
+            AND mia.address = $1
     "#;
     sqlx::query_as(query)
         .bind(address)
@@ -294,7 +293,7 @@ pub async fn find_all_ingested_bmc_ips(
 }
 
 pub async fn find_machine_id_by_bmc_mac<ID>(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     mac_address: mac_address::MacAddress,
 ) -> Result<Option<ID>, DatabaseError>
 where
@@ -310,7 +309,7 @@ where
     "#;
     let machine_id: Option<MachineId> = sqlx::query_as(query)
         .bind(mac_address)
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
 
@@ -354,7 +353,7 @@ pub async fn find_machine_bmc_pairs(
 /// A returned address is `Some(ip)` when the selected interface has an address,
 /// or `None` when the selected interface exists without one.
 pub async fn find_machine_bmc_pairs_by_machine_id<ID>(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_ids: Vec<ID>,
 ) -> Result<Vec<(ID, Option<String>)>, DatabaseError>
 where
@@ -376,13 +375,8 @@ where
         ORDER BY mi.machine_id, family(mia.address), mia.address
     "#;
     let results: Vec<(MachineId, Option<String>)> = sqlx::query_as(query)
-        .bind(
-            machine_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .fetch_all(txn)
+        .bind(machine_ids)
+        .fetch_all(conn)
         .await
         .map_err(|e| {
             DatabaseError::new("machine_topologies find_machine_bmc_pairs_by_machine_id", e)
@@ -491,6 +485,7 @@ mod tests {
     use model::machine::ManagedHostState;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     /// The batch read has to select exactly the addresses for which the
     /// single-address lookup returns `Some`, because callers substitute set
@@ -500,7 +495,7 @@ mod tests {
     async fn ingested_bmc_ips_match_the_single_address_lookup(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let segment_id: NetworkSegmentId = sqlx::query_scalar(
             "INSERT INTO network_segments (name, version) VALUES ('ingested-bmc', 'V1-T0')
@@ -512,7 +507,7 @@ mod tests {
         // (interface_type, owned by a machine, address)
         let rows = [
             ("Bmc", true, "192.0.2.1"),
-            ("Bmc", true, "192.0.2.2"),
+            ("Bmc", true, "2001:db8::2"),
             // Discovered but not yet ingested.
             ("Bmc", false, "192.0.2.3"),
             // An ingested machine's data interface is not a BMC endpoint.
@@ -566,8 +561,8 @@ mod tests {
         let batch = find_all_ingested_bmc_ips(txn.as_mut()).await?;
 
         for (_, _, address) in rows {
-            let single = find_machine_id_by_bmc_ip(txn.as_mut(), address).await?;
             let ip: IpAddr = address.parse()?;
+            let single = find_machine_id_by_bmc_ip(txn.as_mut(), ip).await?;
             assert_eq!(
                 batch.contains(&ip),
                 single.is_some(),

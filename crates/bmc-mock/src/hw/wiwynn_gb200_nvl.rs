@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct WiwynnGB200Nvl<'a> {
@@ -109,11 +110,11 @@ impl WiwynnGB200Nvl<'_> {
                 .uefi_device_path("HD(1,GPT,C07AA982-7D30-4663-9538-776771BBED85,0x800,0x219800)/\\EFI\\ubuntu\\shimaa64.efi")
                 .build(BootOptionKind::Disk)
         ].into_iter().chain([&self.dpu1, &self.dpu2].into_iter().enumerate().map(|(index, dpu)| {
-            let mac = dpu.host_mac_address.to_string().replace(":", "").to_uppercase();
-            let display_name = format!("UEFI HTTPv4 (MAC:{mac})");
+            let [a, b, c, d, e, f] = dpu.host_mac_address.bytes();
+            let display_name = format!("UEFI HTTPv4 (MAC:{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X})");
             boot_opt_builder(&format!("Boot{index:04X}"))
                 .display_name(&display_name)
-                .uefi_device_path(format!("MAC({mac},0x1)/IPv4(0.0.0.0,0x0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)/Uri()"))
+                .uefi_device_path(format!("MAC({a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X},0x1)/IPv4(0.0.0.0,0x0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)/Uri()"))
                 .build(BootOptionKind::Network)
         })).collect::<Vec<_>>();
 
@@ -186,10 +187,9 @@ impl WiwynnGB200Nvl<'_> {
         let dpu_chassis = |chassis_id: &'static str, bf3: &hw::bluefield3::Bluefield3<'_>| {
             let nic = bf3.host_nic();
             let network_adapters = Some(vec![
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(chassis_id, chassis_id),
-                    &nic,
-                )
+                nic.network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                    chassis_id, chassis_id,
+                ))
                 .status(redfish::resource::Status::Ok.into())
                 .build(),
             ]);
@@ -299,8 +299,10 @@ impl WiwynnGB200Nvl<'_> {
             .iter()
             .map(|(id, version)| fw_inv_builder(id).version(*version).build())
             .collect(),
-            host_bmc_inventory_id: Some("FW_BMC_0".to_string()),
-            host_uefi_inventory_id: Some("HGX_FW_CPU_0".to_string()),
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "FW_BMC_0".into(),
+                uefi_inventory_id: Some("HGX_FW_CPU_0".into()),
+            }),
             ..Default::default()
         }
     }

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use bmc_drivers::{CatalogError, SelectError};
 use bmc_platform::PlatformError;
 use thiserror::Error;
 
@@ -49,4 +50,31 @@ pub enum ExploredConnectError {
     Reference(#[from] ExploredBmcRefError),
     #[error(transparent)]
     Connect(#[from] ConnectError),
+}
+
+impl ExploredConnectError {
+    /// Classifies this connection failure as a [`PlatformError`] so callers can
+    /// branch on authentication or transport failures uniformly.
+    pub fn into_platform_error(self) -> PlatformError {
+        match self {
+            Self::Connect(ConnectError::Transport(err) | ConnectError::Credentials(err)) => err,
+            Self::Reference(err) => PlatformError::InvalidResponse {
+                message: err.to_string(),
+            },
+        }
+    }
+}
+
+/// Failure to resolve a BMC's console transport from its exploration report.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum ExploredConsoleSpecError {
+    /// Exploration has not recorded the service root drivers select by.
+    #[error("BMC has no drivers selected until site exploration records its service root")]
+    NoServiceRoot,
+    #[error(transparent)]
+    Select(#[from] SelectError),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
 }

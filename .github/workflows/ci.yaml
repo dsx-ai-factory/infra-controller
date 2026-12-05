@@ -35,6 +35,9 @@ on:
       - "v[0-9]*.[0-9]*.[0-9]*"
       - "v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]*"
       - "v[0-9].[0-9].[0-9]-rc[0-9]*"
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
 
 permissions:
   contents: read
@@ -114,6 +117,10 @@ jobs:
         timeout-minutes: 5
         run: node --test .github/ci/test_pr_push.cjs
 
+      - name: Test commit verification
+        timeout-minutes: 5
+        run: node --test .github/ci/test_commit_verification.cjs
+
       - name: Check Core CI concurrency policy
         run: bash scripts/check-ci-concurrency.sh core
 
@@ -129,6 +136,9 @@ jobs:
       - name: Test DevSpace REST integration addresses
         run: bash dev/deployment/devspace/setup-rest-integration_test.sh
 
+      - name: Test DevSpace host runtime
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest dev/deployment/devspace/tests/test_host_runtime.py
+
       - name: Test development bootstrap addresses
         run: python3 -B dev/bin/test_bootstrap_addresses.py
 
@@ -140,6 +150,9 @@ jobs:
 
       - name: Test Scout interface readiness
         run: python3 -B pxe/tests/test_scout_network.py
+
+      - name: Test Scout update checks
+        run: python3 -B pxe/tests/test_scout_updates.py
 
       - name: Check Core CI final-gate inventory
         run: python3 -B .github/ci/check_ci_gate.py inventory --policy core .github/workflows/ci.yaml
@@ -277,15 +290,25 @@ jobs:
             build_container:
               - 'dev/docker/Dockerfile.build-container-x86_64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             runtime_container:
               - 'dev/docker/Dockerfile.runtime-container-x86_64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/configure-kea-runtime.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             runtime_container_aarch64:
               - 'dev/docker/Dockerfile.runtime-container-aarch64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/configure-kea-runtime.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             build_container_aarch64:
               - 'dev/docker/Dockerfile.build-container-aarch64'
               - 'dev/docker/kea.version'
+              - 'dev/docker/setup-kea-repository.sh'
+              - 'dev/docker/isc-kea-3-0.asc'
             build_artifacts_x86_64:
               - 'dev/docker/Dockerfile.build-artifacts-container-x86_64'
             build_artifacts_aarch64:
@@ -1107,6 +1130,90 @@ jobs:
       timeout_minutes: 60
     secrets: inherit
 
+  # arm64 Machine-A-Tron, built natively: the runtime stage runs apt-get for
+  # the target platform. The Dockerfile cross-compiles from $BUILDPLATFORM, so
+  # the same file builds both architectures.
+  build-machine-a-tron-aarch64:
+    if: >-
+      ${{
+        !cancelled()
+        && github.event_name != 'schedule'
+        && needs.prepare.result == 'success'
+        && needs.prepare.outputs.source_files_changed == 'true'
+      }}
+    needs:
+      - prepare
+    uses: ./.github/workflows/docker-build.yml
+    with:
+      dockerfile_path: crates/machine-a-tron/Dockerfile
+      context_path: .
+      # No layer cache, same reasoning as build-machine-a-tron.
+      cache: false
+      build_args: >-
+        ${{ format('{{"VERSION":"{0}","CI_COMMIT_SHORT_SHA":"{1}"}}',
+          needs.prepare.outputs.version,
+          needs.prepare.outputs.short_sha) }}
+      image_name: ${{ needs.prepare.outputs.image_registry }}/machine-a-tron-aarch64
+      image_tag: ${{ needs.prepare.outputs.version }}
+      additional_tags: ${{ needs.prepare.outputs.image_registry }}/machine-a-tron-aarch64:${{ needs.prepare.outputs.major_minor_version }}-latest
+      platforms: linux/arm64
+      runner: linux-arm64-cpu32
+      push: ${{ needs.prepare.outputs.publish_images == 'true' }}
+      load: false
+      tag_latest: false
+      timeout_minutes: 60
+    secrets: inherit
+
+  # One multi-arch machine-a-tron tag, as merge-manifests-nvmetal-carbide does,
+  # so the chart's default image runs on amd64 and arm64 nodes. Sources by
+  # digest, so re-runs are idempotent.
+  merge-manifests-machine-a-tron:
+    needs:
+      - prepare
+      - build-machine-a-tron
+      - build-machine-a-tron-aarch64
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.prepare.outputs.publish_images == 'true' && needs.build-machine-a-tron.result == 'success' && needs.build-machine-a-tron-aarch64.result == 'success' }}
+    runs-on: linux-amd64-cpu4
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to NVCR
+        uses: ./.github/actions/docker-auth
+        with:
+          registry: ${{ needs.prepare.outputs.registry_host }}
+          username: ${{ secrets.NICO_TARGET_REGISTRY_USERNAME || secrets.NVCR_USERNAME }}
+          token: ${{ secrets.NICO_TARGET_REGISTRY_TOKEN || secrets.NVCR_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08
+        env:
+          IMAGE_REGISTRY: ${{ needs.prepare.outputs.image_registry }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MAJOR_MINOR_VERSION: ${{ needs.prepare.outputs.major_minor_version }}
+          PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
+          X86_DIGEST: ${{ needs.build-machine-a-tron.outputs.image_digest }}
+          ARM_DIGEST: ${{ needs.build-machine-a-tron-aarch64.outputs.image_digest }}
+        with:
+          max_attempts: 3
+          timeout_minutes: 10
+          retry_wait_seconds: 20
+          command: |
+            set -euo pipefail
+            tags=("${VERSION}")
+            # Shared alias on release builds only, so PR images cannot replace it.
+            if [[ "${PUBLISH_RELEASE}" == "true" ]]; then tags+=("${MAJOR_MINOR_VERSION}-latest"); fi
+            for tag in "${tags[@]}"; do
+              docker buildx imagetools create -t "${IMAGE_REGISTRY}/machine-a-tron:${tag}" \
+                "${IMAGE_REGISTRY}/machine-a-tron@${X86_DIGEST}" \
+                "${IMAGE_REGISTRY}/machine-a-tron-aarch64@${ARM_DIGEST}"
+            done
+
   build-mat-k8s-controller:
     if: >-
       ${{
@@ -1418,7 +1525,7 @@ jobs:
     if: >-
       ${{
         !cancelled()
-        && startsWith(github.ref, 'refs/heads/pull-request/')
+        && (startsWith(github.ref, 'refs/heads/pull-request/') || github.event_name == 'merge_group')
         && needs.prepare.result == 'success'
         && contains('success,skipped', needs.build-container-x86_64.result)
         && contains('success,skipped', needs.build-container-aarch64.result)
@@ -1879,7 +1986,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF" == refs/heads/pull-request/* || "$GITHUB_REF" == refs/tags/* ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/pull-request/* || "$GITHUB_REF" == refs/tags/* || "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
             bash .github/ci/resolve-secret-scan-range.sh >> "$GITHUB_OUTPUT"
           else
             BEFORE="${{ github.event.before }}"
@@ -1888,7 +1995,7 @@ jobs:
           fi
 
       - name: Run TruffleHog Scan
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@db3780bff4b2cbf90ba9117a63e41ddea066791b
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@7288c4d29726d296c97b50dab5ab1871cb4299b0
         with:
           base: ${{ steps.scan-range.outputs.base }}
           head: ${{ steps.scan-range.outputs.head }}
@@ -2170,7 +2277,7 @@ jobs:
   proto-police:
     needs:
       - prepare
-    if: ${{ needs.prepare.outputs.proto_files_changed == 'true' && contains(github.ref, 'pull-request/') }}
+    if: ${{ needs.prepare.outputs.proto_files_changed == 'true' && (contains(github.ref, 'pull-request/') || github.event_name == 'merge_group') }}
     runs-on: linux-amd64-cpu4
     container:
       image: yoheimuta/protolint
@@ -2186,7 +2293,7 @@ jobs:
   migration-police:
     needs:
       - changes
-    if: ${{ contains(github.ref, 'pull-request/') }}
+    if: ${{ contains(github.ref, 'pull-request/') || github.event_name == 'merge_group' }}
     runs-on: linux-amd64-cpu4
     steps:
       - name: Checkout code
@@ -2282,7 +2389,7 @@ jobs:
     needs:
       - prepare
       - build-container-x86_64
-    if: ${{ !failure() && !cancelled() && needs.prepare.outputs.source_files_changed == 'true' && contains(github.ref, 'pull-request/') }}
+    if: ${{ !failure() && !cancelled() && needs.prepare.outputs.source_files_changed == 'true' && (contains(github.ref, 'pull-request/') || github.event_name == 'merge_group') }}
     runs-on: linux-amd64-cpu32
     container:
       image: ${{ needs.prepare.outputs.lint_container_ref }}
@@ -2381,7 +2488,7 @@ jobs:
       # Same uv release the runtime image pins, so the lockfile resolves the
       # same way in both places.
       - name: Set up uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.6"
           enable-cache: false
@@ -2541,8 +2648,8 @@ jobs:
       - name: Validate IPv6 Prometheus scrape configuration
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
+          sudo apt-get install -y --no-install-recommends python3-yaml python3-tomli
           # Use upstream promtool with Kubernetes discovery, matching kube-prometheus-stack 59.1.0.
           prometheus_version=2.52.0
           prometheus_archive="prometheus-${prometheus_version}.linux-amd64.tar.gz"
@@ -2577,9 +2684,18 @@ jobs:
       - name: Test local native development image builds
         run: /usr/bin/python3 -B -m unittest discover -s dev/docker/tests
 
+      - name: Build standalone Core chart dependencies
+        run: |
+          for component in nico-api nico-hardware-health nico-pxe nico-ssh-console-rs; do
+            helm dependency build "helm/charts/$component" --skip-refresh
+          done
+
+      - name: Test skip-DPF Core values
+        run: /usr/bin/python3 -m unittest discover -s helm-prereqs/tests -p 'test_skip_dpf_values.py'
+
       # Charts with tests must be listed explicitly.
       - name: Run Helm unit tests
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@db3780bff4b2cbf90ba9117a63e41ddea066791b
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@7288c4d29726d296c97b50dab5ab1871cb4299b0
         with:
           plugin-oci-ref: oci://nvcr.io/0837451325059433/carbide-dev/unittest:1.1.2
           registry-password: ${{ secrets.NVCR_TOKEN }}
@@ -2629,7 +2745,7 @@ jobs:
 
       - name: Package and push Helm chart to NGC
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@db3780bff4b2cbf90ba9117a63e41ddea066791b # v1.29.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           chart-path: helm
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -2659,7 +2775,7 @@ jobs:
           template: 'true'
 
       - name: Run Helm unit tests
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@db3780bff4b2cbf90ba9117a63e41ddea066791b
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@7288c4d29726d296c97b50dab5ab1871cb4299b0
         with:
           plugin-oci-ref: oci://nvcr.io/0837451325059433/carbide-dev/unittest:1.1.2
           registry-password: ${{ secrets.NVCR_TOKEN }}
@@ -2707,6 +2823,9 @@ jobs:
       - name: Test health check external VIPs
         run: bash helm-prereqs/tests/health-check-external-vips_test.sh
 
+      - name: Test health check HTTP
+        run: bash helm-prereqs/tests/health-check-http_test.sh
+
       - name: Test observability installer DPU output
         run: bash helm-prereqs/tests/install-observability-dpu-output_test.sh
 
@@ -2718,6 +2837,15 @@ jobs:
 
       - name: Test DPF single Core deployment
         run: bash helm-prereqs/tests/setup-dpf-single-core-deploy_test.sh
+
+      - name: Test DPF version defaults
+        run: bash helm-prereqs/tests/dpf-versions_test.sh
+
+      - name: Test Core legacy alias namespaces
+        run: |
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
+          sudo apt-get install -y --no-install-recommends python3-yaml python3-tomli
+          PATH="/usr/bin:${PATH}" bash helm-prereqs/tests/setup-legacy-alias-namespaces_test.sh
 
       - name: Test pinned submodule sync
         run: bash helm-prereqs/tests/setup-pinned-submodule-sync_test.sh
@@ -2759,7 +2887,7 @@ jobs:
 
       - name: Package and push Helm prereqs chart to NGC
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@db3780bff4b2cbf90ba9117a63e41ddea066791b # v1.29.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           chart-path: helm-prereqs
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3011,7 +3139,7 @@ jobs:
 
       - name: Test nico-dhcp-server listener command
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-dhcp-server/tests/test_listener_command.py
 
@@ -3024,7 +3152,7 @@ jobs:
 
       - name: Test nico-fmds listener command
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-fmds/tests/test_listener_command.py
 
@@ -3040,13 +3168,13 @@ jobs:
       # proven rather than read.
       - name: Test nico-unbound-local nic-init command
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-unbound-local/tests/test_nic_init_command.py
 
       - name: Test site-controller OTEL configuration
         run: |
-          sudo apt-get update
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml jq
           /usr/bin/python3 -B bluefield/otel/site-controller/otel-agent/test_render_pod.py
           /usr/bin/python3 -B bluefield/otel/site-controller/otel-agent/test_resolve_host.py
@@ -3070,7 +3198,7 @@ jobs:
 
       - name: Package and push nico-otelcol chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@db3780bff4b2cbf90ba9117a63e41ddea066791b # v1.29.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           chart-path: bluefield/charts/nico-otelcol
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3083,7 +3211,7 @@ jobs:
 
       - name: Package and push nico-dpu-agent chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@db3780bff4b2cbf90ba9117a63e41ddea066791b # v1.29.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           chart-path: bluefield/charts/nico-dpu-agent
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3096,7 +3224,7 @@ jobs:
 
       - name: Package and push nico-dhcp-server chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@db3780bff4b2cbf90ba9117a63e41ddea066791b # v1.29.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           chart-path: bluefield/charts/nico-dhcp-server
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3109,7 +3237,7 @@ jobs:
 
       - name: Package and push nico-fmds chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@db3780bff4b2cbf90ba9117a63e41ddea066791b # v1.29.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           chart-path: bluefield/charts/nico-fmds
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3122,7 +3250,7 @@ jobs:
 
       - name: Package and push nico-unbound-local chart
         if: ${{ needs.prepare.outputs.target_ngc_path != '' }}
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@ac4a97cf516428e1aa81681bbb4734d268e27b95 # v1.28.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-package-push@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           chart-path: bluefield/charts/nico-unbound-local
           chart-version: ${{ needs.prepare.outputs.helm_version }}
@@ -3309,7 +3437,7 @@ jobs:
     needs:
       - prepare
       - build-release-container-x86_64
-    uses: dsx-ai-factory/dsx-github-actions/.github/workflows/promote-image.yml@db3780bff4b2cbf90ba9117a63e41ddea066791b # v1.29.0
+    uses: dsx-ai-factory/dsx-github-actions/.github/workflows/promote-image.yml@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
     with:
       source: ${{ needs.prepare.outputs.image_registry }}/nvmetal-carbide
       source_tag: ${{ needs.prepare.outputs.version }}
@@ -3424,6 +3552,8 @@ jobs:
       - build-release-container-aarch64
       - merge-manifests-nvmetal-carbide
       - build-machine-a-tron
+      - build-machine-a-tron-aarch64
+      - merge-manifests-machine-a-tron
       - build-mat-k8s-controller
       - build-site-health-probe
       - build-scale-test-acceptance

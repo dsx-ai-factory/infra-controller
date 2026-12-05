@@ -344,7 +344,7 @@ pub async fn find_by_uuid_for_delete(
 /// Reports whether a live network segment or machine interface references the
 /// domain. The caller must first hold the delete lock for this domain.
 pub async fn has_live_references(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     uuid: DomainId,
 ) -> Result<bool, DatabaseError> {
     let query = "SELECT EXISTS (
@@ -358,7 +358,7 @@ pub async fn has_live_references(
                  )";
     sqlx::query_scalar(query)
         .bind(uuid)
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|error| DatabaseError::query(query, error))
 }
@@ -450,104 +450,16 @@ pub async fn update(value: &Domain, txn: &mut PgConnection) -> Result<Domain, Da
         })
 }
 
-// Records are derived from inventory, so no single write path owns a zone's
-// content. Each inventory writer that changes what a zone publishes calls one
-// of these helpers in its own transaction. `bump_serial` holds the rule; the
-// other helpers only resolve which zones an inventory row publishes into.
-
-/// Advances the serial of every live zone in `domain_ids`.
-///
-/// `updated` advances as well, so `update` and `delete`, which compare it as
-/// an optimistic-lock token, fail with `ConcurrentModificationError` instead
-/// of writing a serial computed from the value they read before this bump.
-pub async fn bump_serial(txn: &mut PgConnection, domain_ids: &[DomainId]) -> DatabaseResult<()> {
-    if domain_ids.is_empty() {
-        return Ok(());
-    }
-    let query = "UPDATE domains
-                 SET soa = jsonb_set(soa, '{serial}', to_jsonb(GREATEST(
-                         (soa->>'serial')::bigint + 1,
-                         floor(extract(epoch FROM statement_timestamp()))::bigint))),
-                     updated = GREATEST(statement_timestamp(), updated + interval '1 microsecond')
-                 WHERE id = ANY($1) AND deleted IS NULL AND soa ? 'serial'";
-    sqlx::query(query)
-        .bind(domain_ids)
-        .execute(txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    Ok(())
-}
-
-/// Advances the serial of the zone each of the given machine interfaces
-/// publishes into.
-pub async fn bump_serial_for_interfaces(
-    txn: &mut PgConnection,
-    interface_ids: &[carbide_uuid::machine::MachineInterfaceId],
-) -> DatabaseResult<()> {
-    if interface_ids.is_empty() {
-        return Ok(());
-    }
-    let query = "SELECT DISTINCT domain_id FROM machine_interfaces
-                 WHERE id = ANY($1) AND domain_id IS NOT NULL";
-    let zones: Vec<DomainId> = sqlx::query_scalar(query)
-        .bind(interface_ids)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    bump_serial(txn, &zones).await
-}
-
-/// Advances the serial of the zone a machine interface publishes into.
-pub async fn bump_serial_for_interface(
-    txn: &mut PgConnection,
-    interface_id: carbide_uuid::machine::MachineInterfaceId,
-) -> DatabaseResult<()> {
-    bump_serial_for_interfaces(txn, &[interface_id]).await
-}
-
-/// Advances the serial of the zone each interface of a machine publishes into.
-pub async fn bump_serial_for_machine_interfaces(
-    txn: &mut PgConnection,
-    machine_id: &carbide_uuid::machine::MachineId,
-) -> DatabaseResult<()> {
-    let query = "SELECT DISTINCT domain_id FROM machine_interfaces
-                 WHERE machine_id = $1 AND domain_id IS NOT NULL";
-    let zones: Vec<DomainId> = sqlx::query_scalar(query)
-        .bind(machine_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    bump_serial(txn, &zones).await
-}
-
-/// Advances the serial of each segment's subdomain, the zone that publishes
-/// instance addresses allocated on that segment.
-pub async fn bump_serial_for_segments(
-    txn: &mut PgConnection,
-    segment_ids: &[carbide_uuid::network::NetworkSegmentId],
-) -> DatabaseResult<()> {
-    if segment_ids.is_empty() {
-        return Ok(());
-    }
-    let query = "SELECT DISTINCT subdomain_id FROM network_segments
-                 WHERE id = ANY($1) AND subdomain_id IS NOT NULL";
-    let zones: Vec<DomainId> = sqlx::query_scalar(query)
-        .bind(segment_ids)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    bump_serial(txn, &zones).await
-}
-
 #[cfg(test)]
 mod test_find_longest_live_zone {
     use model::dns::NewDomain;
 
     use crate as db;
+    use crate::TransactionVending as _;
 
     #[crate::sqlx_test]
     async fn finds_the_longest_live_site_zone(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.expect("begin");
+        let mut txn = pool.txn_begin().await.expect("begin");
         for name in ["example.com", "mysite.example.com."] {
             db::dns::domain::persist(NewDomain::new(name), &mut txn)
                 .await
@@ -592,13 +504,14 @@ mod test_find_by_uuids {
     use model::dns::NewDomain;
 
     use crate as db;
+    use crate::TransactionVending as _;
 
     #[crate::sqlx_test]
     async fn find_by_uuids_collapses_n_plus_one(pool: sqlx::PgPool) {
         const N: usize = 8;
 
         // Seed N distinct domains.
-        let mut txn = pool.begin().await.expect("begin");
+        let mut txn = pool.txn_begin().await.expect("begin");
         let mut ids = Vec::with_capacity(N);
         for i in 0..N {
             let domain =

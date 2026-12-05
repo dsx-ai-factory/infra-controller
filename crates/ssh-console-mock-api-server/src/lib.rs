@@ -21,6 +21,7 @@ mod generated;
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 use api_test_helper::utils::LOCALHOST_CERTS;
 use tokio::net::TcpListener;
@@ -29,8 +30,8 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use uuid::Uuid;
 
+pub use crate::generated::forge;
 use crate::generated::forge::forge_server::ForgeServer;
-use crate::generated::forge::{self};
 use crate::generated::{common, machine_discovery};
 
 #[derive(Debug, Clone)]
@@ -41,9 +42,11 @@ pub struct MockHost {
     pub sys_vendor: &'static str,
     pub bmc_ip: IpAddr,
     pub serial_console_ssh_port: Option<u16>,
+    pub serial_console_ipmi_port: Option<u16>,
     pub ipmi_port: Option<u16>,
     pub bmc_user: String,
     pub bmc_password: String,
+    pub console_spec: Option<forge::ConsoleSpec>,
 }
 
 impl From<MockHost> for forge::Machine {
@@ -83,6 +86,8 @@ impl TryFrom<MockHost> for forge::Instance {
 #[derive(Debug)]
 pub struct MockApiServer {
     pub mock_hosts: Arc<Vec<MockHost>>,
+    /// How long every RPC waits before it replies. `None` replies at once.
+    pub reply_delay: Option<Duration>,
 }
 
 pub struct MockApiServerHandle {

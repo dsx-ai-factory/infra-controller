@@ -16,16 +16,23 @@
  */
 
 use std::borrow::Cow;
+use std::num::NonZeroU16;
 
 use bmc_vendor::BMCVendor;
 use carbide_uuid::machine::MachineId;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::bmc::console_spec::{
+    ConsoleFallback, ConsoleSpec, EscapeSeq, SshShellSpec, filter_pair_escape, filter_single_escape,
+};
+
 /// The escape sequence for IPMI is vendor-independent since it's specific to ipmitool.
 pub static IPMITOOL_ESCAPE_SEQUENCE: EscapeSequence =
     EscapeSequence::Pair((b'~', &[b'.', b'B', b'?', 0x1a, 0x18]));
-const LENOVO_SOL_PRIMARY_FAILURE: &[u8] = b"The command line contains extraneous arguments";
-const LENOVO_SOL_FALLBACK_ACTIVATE_COMMANDS: &[&[u8]] = &[b"console kill", b"console start"];
+
+const SSH_PORT: NonZeroU16 = NonZeroU16::new(22).expect("22 is nonzero");
+const DPU_SSH_PORT: NonZeroU16 = NonZeroU16::new(2200).expect("2200 is nonzero");
+const IPMI_PORT: NonZeroU16 = NonZeroU16::new(623).expect("623 is nonzero");
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum BmcVendor {
@@ -123,10 +130,21 @@ impl BmcVendor {
             BmcVendor::Ipmi(i) => i.config_string(),
         }
     }
+
+    pub(in crate::bmc) fn console_spec(self) -> ConsoleSpec {
+        match self {
+            BmcVendor::Ssh(v) => v.console_spec(),
+            BmcVendor::Ipmi(_) => ConsoleSpec::IpmiSol {
+                port: IPMI_PORT,
+                escape_filter: EscapeSeq::pair(b'~', vec![b'.', b'B', b'?', 0x1a, 0x18])
+                    .expect("static ipmitool escape sequence is valid"),
+            },
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
-pub(in crate::bmc) enum BmcVendorDetectionError {
+pub(crate) enum BmcVendorDetectionError {
     #[error("unknown or unsupported sys_vendor string: {sys_vendor}")]
     UnknownSysVendor { sys_vendor: String },
 }
@@ -145,84 +163,81 @@ impl<'de> Deserialize<'de> for BmcVendor {
     where
         D: Deserializer<'de>,
     {
-        use serde::de::Error;
+        struct BmcVendorVisitor;
 
-        let str_value = String::deserialize(deserializer)?;
-        let Some(bmc_vendor) = Self::from_config_string(&str_value) else {
-            return Err(Error::custom(format!("Invalid BMC vendor: {str_value}")));
-        };
-        Ok(bmc_vendor)
+        impl<'de> serde::de::Visitor<'de> for BmcVendorVisitor {
+            type Value = Result<BmcVendor, String>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(BmcVendor::from_config_string(value)
+                    .ok_or_else(|| format!("Invalid BMC vendor: {value}")))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(value), &self))?;
+                self.visit_str(value)
+            }
+        }
+
+        deserializer
+            .deserialize_string(BmcVendorVisitor)?
+            .map_err(serde::de::Error::custom)
     }
 }
 
 impl SshBmcVendor {
-    pub(in crate::bmc) fn serial_activate_command(&self) -> Option<&'static [u8]> {
-        match self {
-            SshBmcVendor::Dell => Some(b"connect com2"),
-            SshBmcVendor::Lenovo => Some(b"console kill 1\nconsole 1"),
-            SshBmcVendor::LenovoAmi => None,
-            SshBmcVendor::Hpe => Some(b"vsp"),
-            SshBmcVendor::Dpu => None,
+    pub(in crate::bmc) fn console_spec(self) -> ConsoleSpec {
+        match self.ssh_shell_spec() {
+            Some(shell) => ConsoleSpec::SshShell(shell),
+            None => ConsoleSpec::SshDirect {
+                port: match self {
+                    SshBmcVendor::Dpu => DPU_SSH_PORT,
+                    _ => SSH_PORT,
+                },
+            },
         }
     }
 
-    pub(in crate::bmc) fn bmc_prompt(&self) -> Option<&'static [u8]> {
-        match self {
-            SshBmcVendor::Dell => Some(b"\nracadm>>"),
-            SshBmcVendor::Lenovo => Some(b"\nsystem>"),
-            SshBmcVendor::LenovoAmi => None,
-            SshBmcVendor::Hpe => Some(b"\n</>hpiLO->"),
-            SshBmcVendor::Dpu => None,
-        }
-    }
-
-    pub(in crate::bmc) fn fallback_serial_activate_commands_if_needed(
-        &self,
-        prompt_buf: &[u8],
-        fallback_sent: bool,
-    ) -> Option<&'static [&'static [u8]]> {
-        match self {
-            SshBmcVendor::Lenovo
-                if !fallback_sent
-                    && bytes_contains(prompt_buf, LENOVO_SOL_PRIMARY_FAILURE)
-                    && self
-                        .bmc_prompt()
-                        .is_some_and(|prompt| bytes_contains(prompt_buf, prompt)) =>
-            {
-                Some(LENOVO_SOL_FALLBACK_ACTIVATE_COMMANDS)
+    pub(in crate::bmc) fn ssh_shell_spec(self) -> Option<SshShellSpec> {
+        let shell = match self {
+            SshBmcVendor::Dell => SshShellSpec::new(
+                SSH_PORT,
+                b"connect com2".to_vec(),
+                None,
+                b"\nracadm>>".to_vec(),
+                EscapeSeq::Single(0x1c),
+            ),
+            SshBmcVendor::Lenovo => {
+                let fallback = ConsoleFallback::new(
+                    b"The command line contains extraneous arguments".to_vec(),
+                    vec![b"console kill".to_vec(), b"console start".to_vec()],
+                )
+                .expect("static Lenovo fallback is valid");
+                SshShellSpec::new(
+                    SSH_PORT,
+                    b"console kill 1\nconsole 1".to_vec(),
+                    Some(fallback),
+                    b"\nsystem>".to_vec(),
+                    EscapeSeq::pair(0x1b, vec![0x28]).expect("static ESC ( is valid"),
+                )
             }
-            _ => None,
+            SshBmcVendor::Hpe => SshShellSpec::new(
+                SSH_PORT,
+                b"vsp".to_vec(),
+                None,
+                b"\n</>hpiLO->".to_vec(),
+                EscapeSeq::pair(0x1b, vec![0x28]).expect("static ESC ( is valid"),
+            ),
+            SshBmcVendor::LenovoAmi | SshBmcVendor::Dpu => return None,
         }
-    }
+        .expect("static SSH shell spec is valid");
 
-    pub(in crate::bmc) fn should_accept_sol_activation_output(
-        &self,
-        prompt_buf: &[u8],
-        skip_data_read_len: usize,
-    ) -> bool {
-        let lenovo_failure_pending = matches!(self, SshBmcVendor::Lenovo)
-            && bytes_contains(prompt_buf, LENOVO_SOL_PRIMARY_FAILURE);
-        !lenovo_failure_pending && prompt_buf.len() > skip_data_read_len
-    }
-
-    pub fn filter_escape_sequences<'a>(
-        &self,
-        input: &'a [u8],
-        prev_pending: bool,
-    ) -> (Cow<'a, [u8]>, bool) {
-        self.escape_sequence()
-            .map(|seq| seq.filter_escape_sequences(input, prev_pending))
-            .unwrap_or((Cow::Borrowed(input), false))
-    }
-
-    fn escape_sequence(&self) -> Option<EscapeSequence> {
-        match self {
-            SshBmcVendor::Dell => Some(EscapeSequence::Single(0x1c)), // ctrl+\
-            SshBmcVendor::Lenovo => Some(EscapeSequence::Pair((0x1b, &[0x28]))), // ESC (
-            SshBmcVendor::LenovoAmi => None,
-            SshBmcVendor::Hpe => Some(EscapeSequence::Pair((0x1b, &[0x28]))), // ESC (
-            SshBmcVendor::Dpu => None,
-        }
+        Some(shell)
     }
 
     pub fn config_string(&self) -> &'static str {
@@ -234,10 +249,6 @@ impl SshBmcVendor {
             SshBmcVendor::Dpu => "dpu",
         }
     }
-}
-
-fn bytes_contains(buf: &[u8], pat: &[u8]) -> bool {
-    !pat.is_empty() && buf.windows(pat.len()).any(|window| window == pat)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -258,98 +269,12 @@ impl EscapeSequence {
     pub fn filter_escape_sequences<'a>(
         &self,
         input: &'a [u8],
-        mut prev_pending: bool,
+        prev_pending: bool,
     ) -> (Cow<'a, [u8]>, bool) {
-        // Helper to lazily get &mut Vec<u8>
-        fn get_buf<'b>(out: &'b mut Option<Vec<u8>>, input: &[u8], idx: usize) -> &'b mut Vec<u8> {
-            out.get_or_insert_with(|| {
-                let mut v = Vec::with_capacity(input.len());
-                v.extend_from_slice(&input[..idx]);
-                v
-            })
-        }
-
         match self {
-            EscapeSequence::Single(esc) => {
-                // fast path: don't allocate if the whole string is clean.
-                if !input.contains(esc) {
-                    return (Cow::Borrowed(input), false);
-                }
-                // allocate once and filter
-                let mut buf = Vec::with_capacity(input.len());
-                for b in input {
-                    if b != esc {
-                        buf.push(*b);
-                    }
-                }
-                (Cow::Owned(buf), false)
-            }
+            EscapeSequence::Single(esc) => filter_single_escape(*esc, input),
             EscapeSequence::Pair((lead, trail)) => {
-                let mut out: Option<Vec<u8>> = None;
-                let mut i = 0;
-
-                // handle pending from previous slice
-                if prev_pending {
-                    if let Some(b0) = input.first() {
-                        if trail.contains(b0) {
-                            // drop sequence
-                            get_buf(&mut out, input, 0);
-                            i = 1;
-                        } else {
-                            // false alarm: emit the lead
-                            let buf = get_buf(&mut out, input, 0);
-                            buf.push(*lead);
-                        }
-                    } else {
-                        return (Cow::Borrowed(input), true);
-                    }
-                    prev_pending = false;
-                }
-
-                while i < input.len() {
-                    // catch new adjacent escape windows in output
-                    if let Some(buf) = &mut out {
-                        // if this byte would create a lead+trail pair in the filtered output, drop it
-                        if trail.contains(&input[i]) && buf.last() == Some(lead) {
-                            prev_pending = true;
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    let b = input[i];
-                    if b == *lead {
-                        if i + 1 < input.len() {
-                            if trail.contains(&input[i + 1]) {
-                                // matched: drop both
-                                get_buf(&mut out, input, i);
-                                i += 2;
-                                continue;
-                            } else {
-                                // not an escape: emit lead
-                                let buf = get_buf(&mut out, input, i);
-                                buf.push(b);
-                                i += 1;
-                                continue;
-                            }
-                        } else {
-                            // lead at end: defer
-                            get_buf(&mut out, input, i);
-                            prev_pending = true;
-                            break;
-                        }
-                    }
-                    // normal byte
-                    if let Some(buf) = &mut out {
-                        buf.push(b);
-                    }
-                    i += 1;
-                }
-
-                if let Some(buf) = out {
-                    (Cow::Owned(buf), prev_pending)
-                } else {
-                    (Cow::Borrowed(input), false)
-                }
+                filter_pair_escape(*lead, trail, input, prev_pending)
             }
         }
     }
@@ -363,24 +288,50 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn bmc_vendor_accepts_string_and_byte_inputs() {
+        use serde::de::value::{
+            BorrowedStrDeserializer, BytesDeserializer, Error, StrDeserializer, StringDeserializer,
+        };
+
+        let input = "dell";
+        let cases = [
+            (
+                "borrowed string",
+                BmcVendor::deserialize(BorrowedStrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "transient string",
+                BmcVendor::deserialize(StrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "owned string",
+                BmcVendor::deserialize(StringDeserializer::<Error>::new(input.to_string())),
+            ),
+            (
+                "bytes",
+                BmcVendor::deserialize(BytesDeserializer::<Error>::new(input.as_bytes())),
+            ),
+        ];
+        for (scenario, result) in cases {
+            let value = result.expect(scenario);
+            assert_eq!(value, BmcVendor::Ssh(SshBmcVendor::Dell), "{scenario}");
+        }
+
+        let error = BmcVendor::deserialize(BytesDeserializer::<Error>::new(&[0xff]))
+            .expect_err("invalid UTF-8 is rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid value: byte array, expected a string",
+        );
+    }
+
     /// One row of the escape-sequence filtering table: which vendor escape to
     /// apply, the input bytes, and whether the previous slice ended mid-escape.
     struct FilterCase {
         escape: EscapeSequence,
         input: &'static [u8],
         prev_pending: bool,
-    }
-
-    struct FallbackCase {
-        vendor: SshBmcVendor,
-        output: &'static [u8],
-        fallback_sent: bool,
-    }
-
-    struct AcceptActivationCase {
-        vendor: SshBmcVendor,
-        output: &'static [u8],
-        skip_data_read_len: usize,
     }
 
     /// The Lenovo/HPE two-byte escape (`ESC (`), used by most filtering rows.
@@ -604,75 +555,6 @@ mod tests {
                     FailsWith("unknown or unsupported sys_vendor string: delta".to_string()),
                 VendorDetectionInput { vendor_string: "Acme BMC", machine_id: host_id } =>
                     FailsWith("unknown or unsupported sys_vendor string: Acme BMC".to_string()),
-            }
-        );
-    }
-
-    #[test]
-    fn fallback_serial_activate_commands_if_needed_detects_lenovo_failure() {
-        let lenovo_primary_failure =
-            b"console kill 1\r\nThe command line contains extraneous arguments\r\nsystem>";
-
-        value_scenarios!(
-            run = |case: FallbackCase| case.vendor
-                .fallback_serial_activate_commands_if_needed(case.output, case.fallback_sent)
-                .is_some();
-
-            "Lenovo SR650 v4 fallback" {
-                FallbackCase { vendor: SshBmcVendor::Lenovo, output: lenovo_primary_failure, fallback_sent: false } => true,
-                FallbackCase { vendor: SshBmcVendor::Lenovo, output: b"console kill 1\r\nThe command line contains extraneous arguments\r\n", fallback_sent: false } => false,
-                FallbackCase { vendor: SshBmcVendor::Lenovo, output: lenovo_primary_failure, fallback_sent: true } => false,
-                FallbackCase { vendor: SshBmcVendor::Dell, output: lenovo_primary_failure, fallback_sent: false } => false,
-            }
-        );
-
-        let commands = SshBmcVendor::Lenovo
-            .fallback_serial_activate_commands_if_needed(lenovo_primary_failure, false)
-            .expect("Lenovo failure should provide fallback commands");
-        assert_eq!(
-            commands,
-            &[b"console kill".as_slice(), b"console start".as_slice()]
-        );
-    }
-
-    #[test]
-    fn should_accept_sol_activation_output_handles_fallback_cases() {
-        let bmc_prompt = SshBmcVendor::Lenovo.bmc_prompt().unwrap();
-        let lenovo_primary_skip_len = bmc_prompt.len()
-            + SshBmcVendor::Lenovo
-                .serial_activate_command()
-                .unwrap()
-                .len();
-        let lenovo_start_skip_len = bmc_prompt.len() + b"console start".len();
-
-        value_scenarios!(
-            run = |case: AcceptActivationCase| case.vendor.should_accept_sol_activation_output(
-                case.output,
-                case.skip_data_read_len,
-            );
-
-            "Lenovo primary failure waits for fallback" {
-                AcceptActivationCase {
-                    vendor: SshBmcVendor::Lenovo,
-                    output: b"console kill 1\r\nThe command line contains extraneous arguments\r\n",
-                    skip_data_read_len: lenovo_primary_skip_len,
-                } => false,
-            }
-
-            "Lenovo fallback start succeeds by byte count" {
-                AcceptActivationCase {
-                    vendor: SshBmcVendor::Lenovo,
-                    output: b"console start\r\nroot@host # ",
-                    skip_data_read_len: lenovo_start_skip_len,
-                } => true,
-            }
-
-            "non-Lenovo activation still succeeds by byte count" {
-                AcceptActivationCase {
-                    vendor: SshBmcVendor::Dell,
-                    output: b"connect com2\r\nready",
-                    skip_data_read_len: b"connect com2".len(),
-                } => true,
             }
         );
     }

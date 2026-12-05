@@ -16,16 +16,25 @@
  */
 
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use prometheus::core::{Collector, Desc};
+use prometheus::proto;
 
-use super::{CollectorEvent, DataSink, EventContext, MetricSample};
+use super::{
+    Classification, CollectorEvent, DataSink, EventContext, HealthReport, HealthReportTarget,
+    MetricSample, ReportSource,
+};
 use crate::HealthError;
+use crate::endpoint::EndpointMetadata;
 use crate::metrics::{CollectorRegistry, GaugeMetrics, GaugeReading, MetricsManager};
 
 /// Publishes metric samples to the Prometheus telemetry registry.
+///
+/// When enabled, structured component health reports also produce two gauges on `/metrics`.
 ///
 /// Individual gNMI event records are excluded. Other sinks, including OTLP,
 /// still receive those samples.
@@ -37,6 +46,8 @@ use crate::metrics::{CollectorRegistry, GaugeMetrics, GaugeReading, MetricsManag
 pub struct PrometheusSink {
     collector_registry: Arc<CollectorRegistry>,
     stream_metrics: DashMap<String, DashMap<&'static str, Arc<GaugeMetrics>>>,
+    component_health: Option<ComponentHealthMetrics>,
+
     #[cfg(test)]
     // Called with the endpoint entry guard held; must not access `stream_metrics`.
     before_endpoint_remove: Option<Box<dyn Fn() + Send + Sync>>,
@@ -45,18 +56,247 @@ pub struct PrometheusSink {
     on_registration_blocked: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+const COMPONENT_HEALTH_LABELS: [&str; 4] = [
+    "rack_id",
+    "component_type",
+    "component_uid",
+    "report_source",
+];
+
+#[derive(Eq, Hash, PartialEq)]
+struct ComponentHealthSeries {
+    rack_id: String,
+    component_type: &'static str,
+    component_uid: String,
+    source: ReportSource,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct ComponentHealthSample {
+    observed_at: DateTime<Utc>,
+    severity: u8,
+}
+
+type ComponentHealthStreams =
+    HashMap<(String, &'static str), HashMap<ComponentHealthSeries, ComponentHealthSample>>;
+
+#[derive(Clone)]
+struct ComponentHealthMetrics {
+    streams: Arc<Mutex<ComponentHealthStreams>>,
+    descriptors: [Desc; 2],
+}
+
+impl ComponentHealthMetrics {
+    fn new(prefix: &str) -> Result<Self, prometheus::Error> {
+        let labels = COMPONENT_HEALTH_LABELS.map(str::to_string).to_vec();
+
+        let state = Desc::new(
+            format!("{prefix}_component_health_state"),
+            "Severity of the latest structured component health report for this source."
+                .to_string(),
+            labels.clone(),
+            HashMap::new(),
+        )?;
+
+        let time = Desc::new(
+            format!("{prefix}_component_health_observed_time_seconds"),
+            "Observation time of the latest structured component health report in Unix seconds."
+                .to_string(),
+            labels,
+            HashMap::new(),
+        )?;
+
+        Ok(Self {
+            streams: Arc::default(),
+            descriptors: [state, time],
+        })
+    }
+
+    fn record(&self, context: &EventContext, report: &HealthReport) {
+        let (Some(observed_at), Some(rack_id), Some(component_type)) = (
+            report.observed_at,
+            context.rack_id(),
+            context.component_type(),
+        ) else {
+            return;
+        };
+
+        if rack_id.as_str().trim().is_empty()
+            || report.is_empty()
+            || report.target != context.health_report_target()
+        {
+            return;
+        }
+
+        let id = match report.target {
+            Some(HealthReportTarget::Machine) => context.machine_id().map(|id| id.to_string()),
+            Some(HealthReportTarget::Switch) => context.switch_id().map(|id| id.to_string()),
+            Some(HealthReportTarget::PowerShelf) => {
+                context.power_shelf_id().map(|id| id.to_string())
+            }
+            _ => return,
+        };
+
+        let component_uid = id.or_else(|| {
+            let serial = match &context.metadata {
+                Some(EndpointMetadata::Switch(switch)) => switch.hardware_serial(),
+                _ => context.serial_number(),
+            };
+
+            serial
+                .map(str::trim)
+                .filter(|serial| !serial.is_empty() && *serial != "NA")
+                .map(str::to_owned)
+        });
+
+        let Some(component_uid) = component_uid else {
+            return;
+        };
+
+        let severity = report
+            .alerts
+            .iter()
+            .map(|alert| {
+                alert
+                    .classifications
+                    .iter()
+                    .map(|classification| match classification {
+                        Classification::SensorOk => 1,
+                        Classification::SensorWarning => 2,
+                        Classification::SensorFailure
+                        | Classification::LeakDetector
+                        | Classification::RackLeak => 3,
+                        Classification::SensorCritical
+                        | Classification::SensorFatal
+                        | Classification::PreventAllocations
+                        | Classification::Leak
+                        | Classification::TrayLeak => 4,
+                    })
+                    .max()
+                    .unwrap_or(3)
+            })
+            .max()
+            .unwrap_or(1);
+
+        let series = ComponentHealthSeries {
+            rack_id: rack_id.to_string(),
+            component_type,
+            component_uid,
+            source: report.source,
+        };
+
+        let sample = ComponentHealthSample {
+            observed_at,
+            severity,
+        };
+
+        self.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((context.endpoint_key().to_string(), context.collector_type))
+            .or_default()
+            .entry(series)
+            .and_modify(|previous| *previous = (*previous).max(sample))
+            .or_insert(sample);
+    }
+}
+
+impl Collector for ComponentHealthMetrics {
+    fn desc(&self) -> Vec<&Desc> {
+        self.descriptors.iter().collect()
+    }
+
+    fn collect(&self) -> Vec<proto::MetricFamily> {
+        let mut families = self.descriptors.each_ref().map(|desc| {
+            let mut family = proto::MetricFamily::new();
+            family.set_name(desc.fq_name.clone());
+            family.set_help(desc.help.clone());
+            family.set_field_type(proto::MetricType::GAUGE);
+            family
+        });
+
+        // Select one observation per series for both gauges in this scrape.
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut latest = HashMap::new();
+
+        for (series, sample) in streams.values().flatten() {
+            latest
+                .entry(series)
+                .and_modify(|previous: &mut ComponentHealthSample| {
+                    *previous = (*previous).max(*sample)
+                })
+                .or_insert(*sample);
+        }
+
+        for (series, sample) in latest {
+            let values = [
+                series.rack_id.as_str(),
+                series.component_type,
+                series.component_uid.as_str(),
+                series.source.as_str(),
+            ];
+
+            let labels: Vec<_> = COMPONENT_HEALTH_LABELS
+                .into_iter()
+                .zip(values)
+                .map(|(name, value)| {
+                    let mut label = proto::LabelPair::new();
+                    label.set_name(name.to_string());
+                    label.set_value(value.to_string());
+                    label
+                })
+                .collect();
+
+            let time = sample.observed_at.timestamp() as f64
+                + f64::from(sample.observed_at.timestamp_subsec_nanos()) / 1_000_000_000.0;
+
+            for (family, value) in families.iter_mut().zip([f64::from(sample.severity), time]) {
+                let mut gauge = proto::Gauge::new();
+                gauge.set_value(value);
+
+                let mut metric = proto::Metric::new();
+                metric.set_label(labels.clone());
+                metric.set_gauge(gauge);
+                family.mut_metric().push(metric);
+            }
+        }
+
+        families.into()
+    }
+}
+
 impl PrometheusSink {
     pub fn new(
         metrics_manager: Arc<MetricsManager>,
         metrics_prefix: &str,
     ) -> Result<Self, HealthError> {
+        Self::new_with_component_health_state(metrics_manager, metrics_prefix, false)
+    }
+
+    pub(crate) fn new_with_component_health_state(
+        metrics_manager: Arc<MetricsManager>,
+        metrics_prefix: &str,
+        export_component_health_state: bool,
+    ) -> Result<Self, HealthError> {
         let collector_registry = Arc::new(metrics_manager.create_telemetry_collector_registry(
             "sink_prometheus_collector".to_string(),
             metrics_prefix,
         )?);
+
+        let component_health = export_component_health_state
+            .then(|| ComponentHealthMetrics::new(metrics_prefix))
+            .transpose()?;
+
+        if let Some(health) = &component_health {
+            metrics_manager
+                .global_registry()
+                .register(Box::new(health.clone()))?;
+        }
+
         Ok(Self {
             collector_registry,
             stream_metrics: DashMap::new(),
+            component_health,
             #[cfg(test)]
             before_endpoint_remove: None,
             #[cfg(test)]
@@ -425,12 +665,26 @@ impl DataSink for PrometheusSink {
                     metrics.sweep_stale();
                 }
             }
-            CollectorEvent::CollectorRemoved => return self.remove_collector_metrics(context),
+            CollectorEvent::CollectorRemoved => {
+                if let Some(health) = &self.component_health {
+                    health
+                        .streams
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&(context.endpoint_key().to_string(), context.collector_type));
+                }
+
+                return self.remove_collector_metrics(context);
+            }
+            CollectorEvent::HealthReport(report) => {
+                if let Some(health) = &self.component_health {
+                    health.record(context, report);
+                }
+            }
             CollectorEvent::Log(_)
             | CollectorEvent::Firmware(_)
             | CollectorEvent::ResourceStatusObservation(_)
-            | CollectorEvent::ResourceStatus(_)
-            | CollectorEvent::HealthReport(_) => {}
+            | CollectorEvent::ResourceStatus(_) => {}
         }
 
         Ok(())
@@ -451,13 +705,155 @@ mod tests {
     use crate::endpoint::{
         BmcAddr, EndpointMetadata, MachineData, PowerShelfData, SwitchData, SwitchEndpointRole,
     };
-    use crate::sink::CompositeDataSink;
+    use crate::sink::{CompositeDataSink, HealthReportAlert, Probe};
 
     fn test_switch_id(label: &str) -> SwitchId {
         let mut hash = [0u8; 32];
         let bytes = label.as_bytes();
         hash[..bytes.len().min(32)].copy_from_slice(&bytes[..bytes.len().min(32)]);
         SwitchId::new(SwitchIdSource::Tpm, hash, SwitchType::NvLink)
+    }
+
+    #[test]
+    fn component_health_export_is_opt_in_and_follows_stream_ownership() {
+        let context = EventContext {
+            endpoint_key: "192.0.2.1".to_string(),
+            addr: BmcAddr {
+                ip: "192.0.2.1".parse().unwrap(),
+                port: None,
+                mac: None,
+            },
+            collector_type: "sensors",
+            metadata: Some(EndpointMetadata::Machine(MachineData {
+                machine_id: None,
+                machine_serial: Some("tray-1".to_string()),
+                system_uuid: Default::default(),
+                slot_number: None,
+                tray_index: None,
+                nvlink_domain_uuid: None,
+                driver_version: None,
+            })),
+            rack_id: Some(RackId::new("rack-1")),
+            labels: Default::default(),
+        };
+
+        let other = EventContext {
+            collector_type: "other_sensors",
+            ..context.clone()
+        };
+
+        let alert_at = |time, classification| HealthReport {
+            source: ReportSource::BmcSensors,
+            target: Some(HealthReportTarget::Machine),
+            observed_at: DateTime::from_timestamp_secs(time),
+            successes: Vec::new(),
+            alerts: vec![HealthReportAlert {
+                probe_id: Probe::Sensor,
+                target: None,
+                message: "sensor alert".to_string(),
+                classifications: vec![classification],
+                attribution: None,
+            }],
+        };
+
+        let send = |sink: &PrometheusSink, context, report| {
+            sink.try_handle_event(context, &CollectorEvent::HealthReport(Arc::new(report)))
+                .unwrap();
+        };
+
+        let disabled_manager = Arc::new(MetricsManager::new("test").unwrap());
+        let disabled = PrometheusSink::new(disabled_manager.clone(), "test").unwrap();
+
+        send(
+            &disabled,
+            &context,
+            alert_at(100, Classification::SensorWarning),
+        );
+
+        assert!(
+            !disabled_manager
+                .export_metrics()
+                .unwrap()
+                .contains("component_health_")
+        );
+
+        let manager = Arc::new(MetricsManager::new("test").unwrap());
+
+        let sink =
+            PrometheusSink::new_with_component_health_state(manager.clone(), "test", true).unwrap();
+
+        let assert_pair = |state, time| {
+            let labels = r#"rack_id="rack-1",component_type="compute_node",component_uid="tray-1",report_source="bmc-sensors""#;
+            let actual = manager.export_metrics().unwrap();
+
+            assert!(
+                actual.lines().any(|line| {
+                    line == format!("test_component_health_state{{{labels}}} {state}")
+                }),
+                "{actual}"
+            );
+
+            assert!(
+                actual.lines().any(|line| {
+                    line == format!(
+                        "test_component_health_observed_time_seconds{{{labels}}} {time}"
+                    )
+                }),
+                "{actual}"
+            );
+        };
+
+        send(
+            &sink,
+            &context,
+            alert_at(100, Classification::SensorWarning),
+        );
+
+        send(&sink, &other, alert_at(200, Classification::SensorCritical));
+        send(&sink, &other, alert_at(199, Classification::SensorOk));
+        assert_pair(4, 200);
+
+        assert!(
+            !manager
+                .export_telemetry()
+                .unwrap()
+                .contains("component_health_")
+        );
+
+        sink.try_handle_event(&other, &CollectorEvent::CollectorRemoved)
+            .unwrap();
+
+        assert_pair(2, 100);
+
+        let report = alert_at(300, Classification::SensorCritical);
+        for ignored in [
+            HealthReport {
+                observed_at: None,
+                ..report.clone()
+            },
+            HealthReport {
+                alerts: Vec::new(),
+                ..report.clone()
+            },
+            HealthReport {
+                target: Some(HealthReportTarget::Rack),
+                ..report
+            },
+        ] {
+            send(&sink, &context, ignored);
+        }
+
+        assert_pair(2, 100);
+
+        sink.try_handle_event(&context, &CollectorEvent::CollectorRemoved)
+            .unwrap();
+
+        assert!(
+            !manager
+                .export_metrics()
+                .unwrap()
+                .contains("component_health_")
+        );
     }
 
     #[test]

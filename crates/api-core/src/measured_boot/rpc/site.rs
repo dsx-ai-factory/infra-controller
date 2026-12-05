@@ -31,6 +31,7 @@ use db::measured_boot::interface::site::{
     remove_from_approved_machines_by_approval_id, remove_from_approved_machines_by_machine_id,
     remove_from_approved_profiles_by_approval_id, remove_from_approved_profiles_by_profile_id,
 };
+use measured_boot::pcr::validate_pcr_index_input;
 use measured_boot::records::{
     MeasurementApprovedMachineRecord, MeasurementApprovedProfileRecord, MeasurementApprovedType,
 };
@@ -125,15 +126,26 @@ pub(crate) async fn handle_add_measurement_trusted_machine(
     api: &Api,
     req: AddMeasurementTrustedMachineRequest,
 ) -> Result<AddMeasurementTrustedMachineResponse, Status> {
-    let mut txn = api.txn_begin().await?;
     let approval_type = req.approval_type();
+    let machine_id = TrustedMachineId::from_str(&req.machine_id).map_err(|_| {
+        CarbideError::from(RpcDataConversionError::InvalidMachineId(req.machine_id))
+    })?;
+    // An omitted protobuf string arrives empty. NULL selects all reported PCRs.
+    let pcr_registers = if req.pcr_registers.is_empty() {
+        None
+    } else {
+        validate_pcr_index_input(&req.pcr_registers).map_err(|e| {
+            CarbideError::InvalidArgument(format!("invalid PCR register selector: {e}"))
+        })?;
+        Some(req.pcr_registers)
+    };
+
+    let mut txn = api.txn_begin().await?;
     let approval_record = insert_into_approved_machines(
         &mut txn,
-        TrustedMachineId::from_str(&req.machine_id).map_err(|_| {
-            CarbideError::from(RpcDataConversionError::InvalidMachineId(req.machine_id))
-        })?,
+        machine_id,
         MeasurementApprovedType::from(approval_type),
-        Some(req.pcr_registers),
+        pcr_registers,
         Some(req.comments),
     )
     .await
@@ -236,7 +248,7 @@ pub(crate) async fn handle_add_measurement_trusted_profile(
         .map_err(|e| CarbideError::Internal {
             message: format!("failed to fetch measurement system profile: {e}"),
         })?
-        .ok_or(CarbideError::NotFoundError {
+        .ok_or_else(|| CarbideError::NotFoundError {
             kind: "MeasurementSystemProfile",
             id: profile_id.to_string(),
         })?;

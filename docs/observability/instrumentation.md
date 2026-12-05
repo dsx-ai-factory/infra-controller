@@ -40,9 +40,9 @@ Part of the instrumentation-coherency initiative
 | You want | Use | Why |
 |---|---|---|
 | A plain log line | `tracing::info!(%machine_id, "...")` | No metric required. Most log sites stay exactly like this. |
-| A failure you'd alert on | `emit(...)` with `log = warn, metric = counter` | The counter is the alert; the log line (same labels + context) provides the details. |
-| A hot-path rate (per packet / per request) | `emit(...)` with `log = off, metric = counter` | The rate is the signal; no log line is built at all -- zero logging cost, and the noise is gone. |
-| A duration or size distribution | `emit(...)` with `metric = histogram` | `#[observation]` supplies the value; the unit comes from the metric name. |
+| A failure you'd alert on | `instrumentation.emit(...)` with `log = warn, metric = counter` | The counter is the alert; the log line (same labels + context) provides the details. |
+| A hot-path rate (per packet / per request) | `instrumentation.emit(...)` with `log = off, metric = counter` | The rate is the signal; no log line is built at all -- zero logging cost, and the noise is gone. |
+| A duration or size distribution | `instrumentation.emit(...)` with `metric = histogram` | `#[observation]` supplies the value; the unit comes from the metric name. |
 | "How many are in state X right now" | An observable gauge (existing pattern) | State is not an occurrence. Keep `SharedMetricsHolder` + `u64_observable_gauge`. |
 
 **Adoption is opt-in** and call-site-by-call-site. Existing `tracing::` sites and existing
@@ -63,7 +63,7 @@ representation before migrating it.
 Declare the event next to the code that emits it:
 
 ```rust
-use carbide_instrument::{emit, Event, LabelValue, Outcome};
+use carbide_instrument::{Event, LabelValue, Outcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 enum Backend {
@@ -94,7 +94,7 @@ struct PowerControlFailed {
 }
 
 if let Err(e) = backend.power_control(&target, action).await {
-    emit(PowerControlFailed {
+    self.instrumentation.emit(PowerControlFailed {
         backend: Backend::Rms,
         outcome: Outcome::Error,
         bmc_ip_address,
@@ -121,13 +121,16 @@ declaration value is not written as a log field; runtime logfmt `component` stil
 subscriber configuration and surrounding spans, which is why the example log line above uses
 `component=nico-api`.
 
-Install the meter provider once at startup **before the first metric-backed `emit()` or
-`initialize_counter_series()` call** (every NICo binary already does this for its existing
-metrics). The first metric recording through `Instrumentation::global()` selects one global
-meter for all Event types; free recording functions use this same instance. Its instruments
-are cached, so a first use against the default no-op provider leaves global Event metrics on
-that provider for the rest of the process. Production NICo binaries follow an install-once
-provider contract; cached Event instruments do not rebind after a later provider replacement.
+Pass the service's `Instrumentation` to metric writers and clone it when starting a worker.
+Retain the service's meter provider while its workers and metrics endpoint are running.
+Clippy rejects calls to the free Event recording functions and
+`Instrumentation::global()` unless a call site has an explicit exemption.
+Record new events with the service handle, for example `instrumentation.emit(event)`.
+
+For callers that use the global compatibility API, install the global meter
+provider before the first metric recording or counter-series initialization.
+The free functions share the `Instrumentation::global()` cache and retain the
+provider selected on first use.
 
 ## Log and metric options
 
@@ -185,13 +188,17 @@ with the error as log-only context -- on failure. For other outbound boundaries
 (Redfish, HTTP, IPMI), wrap the call directly:
 
 ```rust
-let response = carbide_instrument::red::instrumented("redfish", "power_control",
+let response = carbide_instrument::red::instrumented(&instrumentation, "redfish", "power_control",
     client.power_control(&target, action)).await?;
 ```
 
 The `backend`/`operation` labels are `&'static str` on purpose: compile-time literals
 only, never values from the wire -- the type is the cardinality guard. Streaming calls
-record time to the stream handle, not the stream's lifetime.
+record time to the stream handle, not the stream's lifetime. RED helpers and generated
+client constructors take an explicit `Instrumentation` handle. Its clones share a lazily
+created histogram; retain the owning meter provider until all recording tasks and metric
+scrapes have finished. Independent providers and registries keep separate clients' RED
+metrics isolated.
 
 ## Rules for labels and context
 
@@ -360,10 +367,10 @@ Precisely matching unchecked declarations to exported families remains tracked i
 
 Most Event series appear after their first occurrence. When an existing metric contract
 requires a counter's bounded label set to be exposed at zero during startup, call
-`initialize_counter_series(&event)` after installing the meter provider:
+`instrumentation.initialize_counter_series(&event)` on the owning handle:
 
 ```rust
-let initialized = carbide_instrument::initialize_counter_series(&event);
+let initialized = instrumentation.initialize_counter_series(&event);
 debug_assert!(initialized, "zero-series initialization requires a counter Event");
 ```
 
@@ -403,8 +410,8 @@ counter" is a plain unit test:
 ```rust
 use carbide_instrument::testing::{capture_logs, MetricsCapture};
 
-let metrics = MetricsCapture::start();
-let logs = capture_logs(|| emit(PowerControlFailed { ... }));
+let metrics = MetricsCapture::owned();
+let logs = capture_logs(|| metrics.instrumentation().emit(PowerControlFailed { ... }));
 
 assert_eq!(logs[0].level, tracing::Level::WARN);
 assert_eq!(logs[0].metadata_name, "power_control_failed");
@@ -416,9 +423,11 @@ assert_eq!(
 );
 ```
 
-`MetricsCapture` serializes metric-asserting tests behind a process-global registry;
-`capture_logs` is per-thread. `render()` prints the raw exposition text when a test needs
-inspection.
+Pass the capture's instrumentation to the service or worker under test. Each owned capture
+retains its provider and reads its own registry. For an existing service fixture, use
+`MetricsCapture::for_registry` with the registry its provider exports. Join background work
+before asserting exact counts. `capture_logs` captures this thread's logs, and `render()` shows
+the registry in Prometheus text format.
 
 ## New metric-serving binaries
 
@@ -433,12 +442,16 @@ installing the meter provider. The Event derive does not install this baseline a
   before any event fires, so the true rate is invisible to everything -- including the
   framework. After migration onto an `Event`, the metric ticks on every occurrence and the
   limiter gates only the log line.
-- **Test provider replacement**: some integration-test processes replace the global provider.
-  Because Event instruments keep the first binding described above, a later setup's registry
-  scrape can omit that Event. The current catalogue path retains existing rows and checks
-  checked-name declarations from source, so it does not assume one scrape is complete. Use
-  `MetricsCapture` for unit-level Event assertions; when regenerating a row that depends on a
-  scrape, run the provider-owning integration test by itself in a fresh test process. Late
+- **Test provider replacement**: the global compatibility API (`Instrumentation::global()`
+  and the free recording functions) retains the provider selected by its first metric recording.
+  If an integration-test process replaces the global provider afterward, a later setup's registry
+  scrape can omit those compatibility metrics. Owned handles record through their supplied meter.
+  The catalogue path retains existing rows and checks checked-name declarations from source,
+  so it does not assume one scrape is complete. Use `MetricsCapture::owned()` for isolated
+  unit-level Event assertions. For service-fixture tests, use `MetricsCapture::for_registry`
+  with the registry exported by the fixture's provider and pass the fixture's instrumentation
+  to the code under test. When regenerating a row that depends on a scrape of global compatibility
+  metrics, run the provider-owning integration test by itself in a fresh test process. Late
   provider-setup hardening is tracked in
   [#4174](https://github.com/dsx-ai-factory/infra-controller/issues/4174); it does not cover test-side
   provider replacement.

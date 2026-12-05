@@ -20,6 +20,7 @@ mod model;
 mod sources;
 
 pub use cluster::ClusterEndpointSource;
+pub(crate) use model::SwitchLogCheckpointIdentity;
 pub use model::{
     BmcAddr, BmcCredentials, BmcEndpoint, ComponentInventory, EndpointMetadata, EndpointSnapshot,
     EndpointSource, InventorySnapshot, MachineData, PowerShelfData, RackInventory,
@@ -63,7 +64,7 @@ pub(crate) mod test_support {
                 10,
                 std::num::NonZeroUsize::MIN,
                 crate::bmc::BmcInstrumentation::new(
-                    carbide_instrument::Instrumentation::global(),
+                    carbide_instrument::Instrumentation::noop(),
                     None,
                 ),
             )
