@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, IpAddressFamily, OpCx,
+    PlatformError,
 };
 use nv_redfish::computer_system::ComputerSystemUpdate;
 use nv_redfish::core::Bmc;
@@ -14,7 +17,7 @@ use nv_redfish::schema::computer_system::{BootSource, BootUpdate};
 use serde_json::json;
 
 use crate::boot_order::standard::StandardBootOrder;
-use crate::boot_order::support::{RedfishBootOrderExt as _, boot_order, display_name, reference};
+use crate::boot_order::support::{RedfishBootOrderExt as _, boot_order, reference};
 use crate::resources::{RedfishResourcesExt as _, attribute_map};
 
 /// HPE iLO boot behavior.
@@ -26,6 +29,10 @@ pub(crate) struct IloBootOrder;
 
 #[async_trait]
 impl<B: Bmc> BootOrder<B> for IloBootOrder {
+    fn supports_ipv6_http_boot_order(&self) -> bool {
+        true
+    }
+
     fn standard(&self) -> &dyn BootOrder<B> {
         &StandardBootOrder
     }
@@ -56,31 +63,58 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
         cx: &OpCx<'_, B>,
         selector: &BootInterfaceSelector,
     ) -> Result<BootOrderStatus, PlatformError> {
-        let http_option = http_option(cx, selector).await?;
+        self.status_for_family(cx, selector, IpAddressFamily::Ipv4)
+            .await
+    }
+
+    async fn status_for_family(
+        &self,
+        cx: &OpCx<'_, B>,
+        selector: &BootInterfaceSelector,
+        family: IpAddressFamily,
+    ) -> Result<BootOrderStatus, PlatformError> {
+        let eligible = http_references(cx, selector, family).await?;
+        if eligible.is_empty() && family == IpAddressFamily::Ipv4 {
+            return Err(missing_http_option(selector, family));
+        }
         let order = boot_order(cx.system().await?);
         Ok(BootOrderStatus {
-            boot_interface_first: order.first() == Some(&http_option),
+            // A successful read with no eligible IPv6 option is a setup
+            // mismatch, not a failed read. Never equate two empty options.
+            boot_interface_first: order.first().is_some_and(|first| eligible.contains(first)),
             disk_enabled: None,
             other_network_options_disabled: None,
         })
     }
 
-    /// Swaps the HTTP option into the first slot of the live boot order. iLO
-    /// refuses boot-order changes while the host is in POST; that refusal is
-    /// not an error, and the next status read shows whether the order holds.
     async fn configure(
         &self,
         cx: &OpCx<'_, B>,
         selector: &BootInterfaceSelector,
     ) -> Result<DriverOutcome, PlatformError> {
-        let http_option = http_option(cx, selector).await?;
+        self.configure_for_family(cx, selector, IpAddressFamily::Ipv4)
+            .await
+    }
+
+    /// Swap the HTTP option into the first slot. A refusal during POST is
+    /// verified by the controller's next read, not treated as proof of a write.
+    async fn configure_for_family(
+        &self,
+        cx: &OpCx<'_, B>,
+        selector: &BootInterfaceSelector,
+        family: IpAddressFamily,
+    ) -> Result<DriverOutcome, PlatformError> {
+        let eligible = http_references(cx, selector, family).await?;
         let mut order = boot_order(cx.system().await?);
+        // BootOptions can contain multiple HTTP entries for a NIC, including
+        // entries iLO does not allow in BootOrder. Prefer the earliest listed match.
         let position = order
             .iter()
-            .position(|entry| *entry == http_option)
-            .ok_or_else(|| PlatformError::MissingBootOption {
-                description: format!("BootOrder entry {http_option}"),
-            })?;
+            .position(|entry| eligible.contains(entry))
+            .ok_or_else(|| missing_http_option(selector, family))?;
+        if position == 0 {
+            return Ok(DriverOutcome::complete());
+        }
         order.swap(0, position);
         let update = ComputerSystemUpdate::builder()
             .with_boot(BootUpdate::builder().with_boot_order(order).build())
@@ -111,24 +145,32 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
 
 const UNABLE_TO_MODIFY_DURING_POST: &str = "UnableToModifyDuringSystemPOST";
 
-/// The reference of the selected interface's HTTP IPv4 boot option: the
-/// first whose display name holds `HTTP`, `IPV4` and the MAC.
-async fn http_option<B: Bmc>(
+/// Enabled HTTP boot references for the requested interface and family.
+/// Collection order describes inventory, not which option should boot first.
+async fn http_references<B: Bmc>(
     cx: &OpCx<'_, B>,
     selector: &BootInterfaceSelector,
-) -> Result<String, PlatformError> {
-    let mac = cx.boot_interface_mac(selector).await?.to_uppercase();
-    cx.boot_options()
+    family: IpAddressFamily,
+) -> Result<HashSet<String>, PlatformError> {
+    let mac = cx.boot_interface_mac(selector).await?;
+    let address =
+        mac.parse::<mac_address::MacAddress>()
+            .map_err(|_| PlatformError::InvalidResponse {
+                message: format!("invalid boot interface MAC {mac}"),
+            })?;
+    Ok(cx
+        .boot_options()
         .await?
         .iter()
-        .find(|option| {
-            let name = display_name(option).to_uppercase();
-            name.contains("HTTP") && name.contains("IPV4") && name.contains(&mac)
-        })
+        .filter(|option| bmc_platform::hpe_http_boot_option_matches(option, address, family))
         .map(|option| reference(option).to_string())
-        .ok_or_else(|| PlatformError::MissingBootOption {
-            description: format!("HTTP IPv4 {mac}"),
-        })
+        .collect())
+}
+
+fn missing_http_option(selector: &BootInterfaceSelector, family: IpAddressFamily) -> PlatformError {
+    PlatformError::MissingBootOption {
+        description: format!("HTTP {family:?} for {selector:?}"),
+    }
 }
 
 /// Moves every persistent boot entry naming `category` to the front.
@@ -197,12 +239,13 @@ mod tests {
             json!({"@odata.id": format!("{BOOT_OPTIONS}/{id}"), "Id": id, "Name": id,
                    "BootOptionReference": format!("Boot{id}"), "DisplayName": name})
         };
-        let bmc = Fixture::new("HPE", "", "1", "1")
+        let inventory = |order: &[&str]| {
+            Fixture::new("HPE", "", "1", "1")
             .document(
                 SYSTEM,
                 json!({"@odata.id": SYSTEM, "@odata.etag": "W/\"B01D9781\"", "Id": "1",
                        "Name": "Computer System",
-                       "Boot": {"BootOrder": ["Boot0001", "Boot0002"],
+                       "Boot": {"BootOrder": order,
                                 "BootOptions": {"@odata.id": BOOT_OPTIONS}}}),
             )
             .document(
@@ -210,26 +253,73 @@ mod tests {
                 json!({"@odata.id": BOOT_OPTIONS, "Name": "Boot Options",
                        "@odata.type": "#BootOptionCollection.BootOptionCollection",
                        "Members": [{"@odata.id": format!("{BOOT_OPTIONS}/0001")},
-                                   {"@odata.id": format!("{BOOT_OPTIONS}/0002")}]}),
+                                   {"@odata.id": format!("{BOOT_OPTIONS}/0002")},
+                                   {"@odata.id": format!("{BOOT_OPTIONS}/0004")},
+                                   {"@odata.id": format!("{BOOT_OPTIONS}/0005")},
+                                   {"@odata.id": format!("{BOOT_OPTIONS}/0003")}]}),
             )
-            .document(
-                &format!("{BOOT_OPTIONS}/0001"),
-                option("0001", "Embedded RAID"),
-            )
+            // Both are valid HTTPv6 entries: 0004 is absent from persistent
+            // order, while 0005 ranks below 0003 despite appearing before it here.
+            .document(&format!("{BOOT_OPTIONS}/0004"),
+                option("0004", "HTTP IPv6 Network Adapter - B8:3F:D2:D7:F7:4A"))
+            .document(&format!("{BOOT_OPTIONS}/0005"),
+                option("0005", "HTTP IPv6 Network Adapter - B8:3F:D2:D7:F7:4A"))
+            .document(&format!("{BOOT_OPTIONS}/0001"), {
+                // A misleading label must not turn a same-port PXE path into HTTP.
+                let mut pxe = option("0001", "HTTP IPv6 Network Adapter - B8:3F:D2:D7:F7:4A");
+                pxe["UefiDevicePath"] = json!("MAC(B83FD2D7F74A,0x1)/IPv6(0:0:0:0:0:0:0:0)");
+                pxe
+            })
             .document(
                 &format!("{BOOT_OPTIONS}/0002"),
                 option("0002", "HTTP IPv4 Network Adapter - B8:3F:D2:D7:F7:4A"),
             )
+            .document(&format!("{BOOT_OPTIONS}/0003"), {
+                // The OCP label omits its port MAC. Exercise the UEFI short
+                // spelling here; real captured paths also use the typed form.
+                let mut http = option("0003", "OCP Slot 10 Port 1 (HTTP(S) IPv6)");
+                http["UefiDevicePath"] = json!("MAC(B83FD2D7F74A)/IPv6(0:0:0:0:0:0:0:0)/Dns(2001:db8::53)/Uri(http://boot.example.test/ipxe.efi)");
+                http
+            })
+        };
+        let bmc = inventory(&["Boot0001", "Boot0002", "Boot0003", "Boot0005"])
             .build()
             .await;
         let cx = bmc.cx().await;
+        let nic = BootInterfaceSelector::Mac("B8:3F:D2:D7:F7:4A".parse().expect("MAC"));
+        // A different NIC has no matching entry. Status must report drift
+        // without swallowing transport errors or allowing a write to this port.
+        let absent = BootInterfaceSelector::Mac("B8:3F:D2:D7:F7:4B".parse().expect("MAC"));
+        assert!(
+            !IloBootOrder
+                .status_for_family(&cx, &absent, IpAddressFamily::Ipv6)
+                .await
+                .expect("boot options were readable")
+                .boot_interface_first
+        );
+        assert!(matches!(
+            IloBootOrder
+                .configure_for_family(&cx, &absent, IpAddressFamily::Ipv6)
+                .await,
+            Err(PlatformError::MissingBootOption { .. })
+        ));
         IloBootOrder
-            .configure(
-                &cx,
-                &BootInterfaceSelector::Mac("B8:3F:D2:D7:F7:4A".parse().expect("MAC")),
-            )
+            .configure(&cx, &nic)
             .await
             .expect("configure succeeds");
+        // An IPv6 PXE entry is already first in the fixture, but it cannot
+        // fetch the HTTP bootstrap; select the IPv6 HTTP entry on this NIC.
+        assert!(
+            !IloBootOrder
+                .status_for_family(&cx, &nic, IpAddressFamily::Ipv6)
+                .await
+                .expect("read boot order")
+                .boot_interface_first
+        );
+        IloBootOrder
+            .configure_for_family(&cx, &nic, IpAddressFamily::Ipv6)
+            .await
+            .expect("configure IPv6 HTTP");
         let writes: Vec<_> = bmc
             .writes()
             .iter()
@@ -246,12 +336,72 @@ mod tests {
             .collect();
         assert_eq!(
             writes,
-            [(
-                SYSTEM.to_string(),
-                "W/\"B01D9781\"".to_string(),
-                json!({"Boot": {"BootOrder": ["Boot0002", "Boot0001"]}}),
-            )]
+            [
+                (
+                    SYSTEM.to_string(),
+                    "W/\"B01D9781\"".to_string(),
+                    json!({"Boot": {"BootOrder": ["Boot0002", "Boot0001", "Boot0003", "Boot0005"]}}),
+                ),
+                (
+                    SYSTEM.to_string(),
+                    "W/\"B01D9781\"".to_string(),
+                    json!({"Boot": {"BootOrder": ["Boot0003", "Boot0002", "Boot0001", "Boot0005"]}}),
+                )
+            ]
         );
+
+        // Read the independently supplied post-reboot order with a fresh context;
+        // do not treat the fixture's accepted PATCH as proof of observed readiness.
+        let applied = ["Boot0003", "Boot0002", "Boot0001", "Boot0005"];
+        let restarted = inventory(&applied).build().await;
+        let cx = restarted.cx().await;
+        assert!(
+            IloBootOrder
+                .status_for_family(&cx, &nic, IpAddressFamily::Ipv6)
+                .await
+                .expect("post-reboot status")
+                .boot_interface_first
+        );
+        IloBootOrder
+            .configure_for_family(&cx, &nic, IpAddressFamily::Ipv6)
+            .await
+            .expect("the first option is already eligible");
+        assert!(restarted.writes().is_empty(), "no redundant firmware PATCH");
+
+        // Even with an eligible HTTP entry in inventory, an empty persistent
+        // order cannot boot it. A writer must not insert an unlisted reference.
+        let empty = inventory(&[]).build().await;
+        let cx = empty.cx().await;
+        assert!(
+            !IloBootOrder
+                .status_for_family(&cx, &absent, IpAddressFamily::Ipv6)
+                .await
+                .expect("read empty order")
+                .boot_interface_first
+        );
+        assert!(matches!(
+            IloBootOrder
+                .configure_for_family(&cx, &nic, IpAddressFamily::Ipv6)
+                .await,
+            Err(PlatformError::MissingBootOption { .. })
+        ));
+        assert!(empty.writes().is_empty());
+
+        // Only a successfully read, nonmatching inventory is ordinary drift.
+        let failed = inventory(&applied)
+            .respond(
+                axum::http::Method::GET,
+                BOOT_OPTIONS,
+                axum::http::StatusCode::BAD_REQUEST,
+                None,
+            )
+            .build()
+            .await;
+        let cx = failed.cx().await;
+        IloBootOrder
+            .status_for_family(&cx, &nic, IpAddressFamily::Ipv6)
+            .await
+            .expect_err("inventory errors must remain visible");
     }
 
     #[test]

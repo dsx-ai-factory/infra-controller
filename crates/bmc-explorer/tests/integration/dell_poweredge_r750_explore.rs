@@ -271,7 +271,10 @@ async fn dell_boot_order_uses_nic_description_when_related_item_is_absent() {
             });
         }
         let config = bmc_explorer::Config {
-            boot_interface_mac: Some(MAC.parse().expect("boot interface MAC")),
+            boot_interface: Some((
+                MAC.parse().expect("boot interface MAC"),
+                bmc_platform::IpAddressFamily::Ipv4,
+            )),
             ..common::explorer_config()
         };
         let report = nv_generate_exploration_report(h.service_root, &config)

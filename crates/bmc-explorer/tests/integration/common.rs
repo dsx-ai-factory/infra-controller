@@ -38,7 +38,7 @@ pub(crate) fn error_classifier(err: &<TestBmc as nv_redfish::Bmc>::Error) -> Opt
 
 pub(crate) fn explorer_config() -> bmc_explorer::Config<'static, TestBmc> {
     bmc_explorer::Config {
-        boot_interface_mac: None,
+        boot_interface: None,
         error_classifier: &error_classifier,
         retry_timeout: Duration::from_millis(0),
         collect_chassis_assembly: &|chassis| {

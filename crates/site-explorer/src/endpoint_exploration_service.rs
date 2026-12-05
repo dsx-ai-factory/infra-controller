@@ -149,7 +149,7 @@ impl EndpointExplorationService {
         concurrency_limiter: &tokio::sync::Semaphore,
         fw_config_snapshot: &FirmwareConfigSnapshot,
         sitewide_bmc_password: &SiteWideBmcPassword,
-    ) -> Option<EndpointExplorationTaskResult<'a>> {
+    ) -> Result<Option<EndpointExplorationTaskResult<'a>>, db::DatabaseError> {
         let start = Instant::now();
 
         // Acquire a permit which will block more than `concurrent_explorations`
@@ -162,6 +162,16 @@ impl EndpointExplorationService {
             .await
             .expect("Semaphore can't be closed");
 
+        let boot_interface = match endpoint.last_explored {
+            Some(saved) => db::explored_endpoints::boot_target_for_probe(
+                &self.database_connection,
+                saved,
+                endpoint.iface,
+            )
+            .await?
+            .map(Into::into),
+            None => None,
+        };
         let Some(probe) = self
             .try_explore_endpoint(
                 endpoint.target,
@@ -170,10 +180,7 @@ impl EndpointExplorationService {
                 endpoint
                     .last_explored
                     .and_then(|e| e.report.last_exploration_error.as_ref()),
-                endpoint
-                    .last_explored
-                    .and_then(ExploredEndpoint::boot_interface_target)
-                    .map(Into::into),
+                boot_interface,
                 Box::new(|| Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))),
             )
             .await
@@ -182,7 +189,7 @@ impl EndpointExplorationService {
                 bmc_ip_address = %endpoint.target.ip(),
                 "Skipping periodic endpoint exploration; endpoint already in progress"
             );
-            return None;
+            return Ok(None);
         };
         let mut failure_context_load = None;
         let result = match probe.result {
@@ -230,12 +237,12 @@ impl EndpointExplorationService {
             }
         };
 
-        Some(EndpointExplorationTaskResult {
+        Ok(Some(EndpointExplorationTaskResult {
             endpoint,
             result,
             redfish_explore: probe.redfish_explore_duration,
             failure_context_load,
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -362,6 +369,13 @@ impl EndpointExplorationService {
             .map(ExpectedEntity::PowerShelf)
         };
 
+        let boot_interface = db::explored_endpoints::boot_target_for_probe(
+            txn.as_pgconn(),
+            &existing_endpoint,
+            &bmc_interface,
+        )
+        .await?
+        .map(Into::into);
         txn.commit().await?;
 
         let service = self.clone();
@@ -369,7 +383,6 @@ impl EndpointExplorationService {
         // The generated report is based on this row. Use its version for the eventual CAS so a
         // concurrent report update during the probe cannot be overwritten.
         let baseline_version = existing_endpoint.report_version;
-        let boot_interface = existing_endpoint.boot_interface_target().map(Into::into);
         let existing_report = existing_endpoint.report;
 
         let instrumentation = instrumentation.clone();

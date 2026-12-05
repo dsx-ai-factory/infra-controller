@@ -2300,9 +2300,11 @@ impl SiteExplorer {
                     .in_current_span()
             })
             .collect::<FuturesUnordered<_>>()
-            .filter_map(std::future::ready)
             .collect::<Vec<_>>()
-            .await;
+            .await
+            .into_iter()
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>, _>>()?;
         // Any transaction touching multiple explored_endpoints needs to sort them the same way to
         // avoid deadlocks: sort by IP.
         exploration_results.sort_by_key(|result| result.endpoint.target.ip());

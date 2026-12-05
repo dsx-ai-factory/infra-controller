@@ -480,6 +480,7 @@ impl RedfishClient {
         bmc_ip_address: SocketAddr,
         access: BmcAccess,
         boot_interface: Option<&BootInterfaceTarget>,
+        family: bmc_platform::IpAddressFamily,
         explore_drive_firmware: bool,
         collect_chassis_assembly: bmc_explorer::ChassisAssemblyFilter<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
@@ -506,6 +507,7 @@ impl RedfishClient {
             service_root,
             &nv_bmc_explore_config(
                 boot_interface,
+                family,
                 explore_drive_firmware,
                 collect_chassis_assembly,
             ),
@@ -513,6 +515,30 @@ impl RedfishClient {
         .await
         .map_err(map_nv_redfish_explore_error)?;
 
+        // Firmware can look ready even when site rules prevent the controller
+        // from applying the required BIOS settings or ordering the boot entry.
+        if family == bmc_platform::IpAddressFamily::Ipv6
+            && let Some(connector) = &self.driver_connector
+        {
+            let unavailable = match connector.missing_ipv6_http_boot_driver(&report) {
+                Ok(None) => None,
+                Ok(Some(capability)) => Some((
+                    format!("{capability}_driver"),
+                    format!("selected {capability} driver does not support IPv6 HTTP boot"),
+                )),
+                Err(error) => Some(("driver_selection".into(), error.to_string())),
+            };
+            if let (Some((key, actual)), Some(status)) =
+                (unavailable, &mut report.machine_setup_status)
+            {
+                status.is_done = false;
+                status.diffs.push(model::site_explorer::MachineSetupDiff {
+                    key,
+                    expected: "IPv6 HTTP boot support".into(),
+                    actual,
+                });
+            }
+        }
         record_evaluated_boot_interface(report.machine_setup_status.as_mut(), boot_interface);
 
         Ok(report)
@@ -1303,11 +1329,12 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
 
 fn nv_bmc_explore_config<'a>(
     boot_interface: Option<&BootInterfaceTarget>,
+    family: bmc_platform::IpAddressFamily,
     explore_drive_firmware: bool,
     collect_chassis_assembly: bmc_explorer::ChassisAssemblyFilter<'a>,
 ) -> bmc_explorer::Config<'a, carbide_redfish::nv_redfish::RedfishBmc> {
     bmc_explorer::Config {
-        boot_interface_mac: boot_interface.map(BootInterfaceTarget::mac_address),
+        boot_interface: boot_interface.map(|target| (target.mac_address(), family)),
         error_classifier: &bmc_explorer::nv_redfish_error_class,
         collect_chassis_assembly,
         // Chosen arbitrarily: we want to wait a bit between tries,
@@ -1566,31 +1593,32 @@ mod tests {
             interface_id: "NIC.Slot.7-1-1".to_string(),
         };
 
-        value_scenarios!(run = |target: Option<BootInterfaceTarget>| {
-            let config = nv_bmc_explore_config(target.as_ref(), false, &|_| false);
+        use bmc_platform::IpAddressFamily::{Ipv4, Ipv6};
+        value_scenarios!(run = |(target, family): (Option<BootInterfaceTarget>, _)| {
+            let config = nv_bmc_explore_config(target.as_ref(), family, false, &|_| false);
             let mut status = MachineSetupStatus::default();
             record_evaluated_boot_interface(Some(&mut status), target.as_ref());
             (
-                config.boot_interface_mac,
+                config.boot_interface,
                 status.evaluated_boot_interface,
             )
         };
             "complete pair" {
-                Some(BootInterfaceTarget::Pair(boot_interface.clone())) => (
-                    Some(mac_address),
+                (Some(BootInterfaceTarget::Pair(boot_interface.clone())), Ipv6) => (
+                    Some((mac_address, bmc_platform::IpAddressFamily::Ipv6)),
                     Some(MachineBootInterfaceTarget::Pair(boot_interface)),
                 ),
             }
 
             "legacy MAC only" {
-                Some(BootInterfaceTarget::MacOnly(mac_address)) => (
-                    Some(mac_address),
+                (Some(BootInterfaceTarget::MacOnly(mac_address)), Ipv4) => (
+                    Some((mac_address, Ipv4)),
                     Some(MachineBootInterfaceTarget::MacOnly(mac_address)),
                 ),
             }
 
             "no boot interface" {
-                None => (None, None),
+                (None, Ipv4) => (None, None),
             }
         );
     }
@@ -1921,6 +1949,7 @@ mod tests {
             router,
             carbide_ipmi::test_support(),
             TestCredentialManager::new(Credentials::new("root", "password")),
+            bmc_drivers::built_in_rules(),
         )
     }
 
@@ -1928,6 +1957,7 @@ mod tests {
         router: Router,
         ipmi: Arc<dyn carbide_ipmi::IPMITool>,
         store: TestCredentialManager,
+        rules: bmc_drivers::Rules,
     ) -> DriversBmc {
         let actions: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let recorded = actions.clone();
@@ -1968,7 +1998,7 @@ mod tests {
             },
             Arc::new(store),
             "site-explorer-test",
-            bmc_drivers::built_in_rules(),
+            rules,
             ipmi,
             carbide_instrument::Instrumentation::noop(),
         )
@@ -1982,6 +2012,76 @@ mod tests {
             credentials,
             actions,
         }
+    }
+
+    /// Even a correctly configured HPE BMC cannot prove the selected site
+    /// driver can maintain IPv6 boot. Report that difference for the exact
+    /// NIC probed so it survives report publication alongside the observation.
+    #[tokio::test]
+    async fn site_override_is_reported_against_the_evaluated_ipv6_target() {
+        let (router, state) = host_router_with_auth(HardwareType::HpeProliantDl380aGen11);
+        state
+            .account_service_state
+            .change_factory_default_password("password");
+        for (path, value) in [
+            (
+                "Systems/1",
+                serde_json::json!({"Boot":{"BootOrder":["Boot0000"]}}),
+            ),
+            (
+                "Systems/1/BootOptions/Boot0000",
+                serde_json::json!({"BootOptionEnabled":true,
+                "UefiDevicePath":"MAC(020000007173)/IPv6(::)/Uri()"}),
+            ),
+            (
+                "Systems/1/Bios",
+                serde_json::json!({"Attributes":{
+                "PrebootNetworkEnvPolicy":"Auto", "Ipv6ConfigPolicy":"Automatic", "HttpSupport":"Auto"}}),
+            ),
+        ] {
+            state.injection.upsert(Rule {
+                id: path.to_string().into(),
+                selector: Selector::OdataId(format!("/redfish/v1/{path}")),
+                action: Action::JsonMerge(value),
+                remaining: None,
+            });
+        }
+        let site = bmc_drivers::Rule::new(
+            "site-hpe-no-bios",
+            [bmc_platform::IdentityMatcher::vendor("HPE")],
+        )
+        .unsupported([bmc_platform::Capability::Bios]);
+        let bmc = drivers_bmc_with_ipmi(
+            router,
+            carbide_ipmi::test_support(),
+            TestCredentialManager::default(),
+            bmc_drivers::rules_with_overrides([site]).expect("site rule"),
+        );
+        let target =
+            BootInterfaceTarget::MacOnly("02:00:00:00:71:73".parse().expect("fixture MAC"));
+        let report = bmc
+            .client
+            .nv_generate_exploration_report(
+                bmc.address,
+                BmcAccess::Direct(bmc.credentials),
+                Some(&target),
+                bmc_platform::IpAddressFamily::Ipv6,
+                false,
+                &|_| false,
+            )
+            .await
+            .expect("real HPE probe");
+        let status = report.machine_setup_status.expect("setup report");
+        assert_eq!(status.evaluated_boot_interface, Some((&target).into()));
+        assert!(!status.is_done);
+        assert_eq!(
+            status
+                .diffs
+                .iter()
+                .map(|diff| diff.key.as_str())
+                .collect::<Vec<_>>(),
+            ["bios_driver"]
+        );
     }
 
     /// Under the drivers backend, remediation recognizes a DGX Viking over
@@ -2241,6 +2341,7 @@ mod tests {
             dell_router(),
             ipmi.clone(),
             TestCredentialManager::default(),
+            bmc_drivers::built_in_rules(),
         );
         let report = EndpointExplorationReport {
             service_root: Some(ServiceRoot {

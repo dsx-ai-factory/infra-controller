@@ -131,11 +131,14 @@ pub(super) async fn observe_verified_boot_interface(
         }
     };
     let redfish_target: BootInterfaceTarget = desired_boot_interface.value.clone().into();
-    let boot_config_inspection =
+    let boot_config_decision =
         match inspect_host_boot_config(ctx.services, &bmc, managed_host_snapshot, &redfish_target)
             .await
         {
-            Ok(boot_config_inspection) => boot_config_inspection,
+            Ok(inspection) => Ok(decide_host_boot_config(inspection)),
+            // A driver explicitly disabled by site policy is a confirmed
+            // inability to maintain this generation, not an inconclusive read.
+            Err(StateHandlerError::ManualInterventionRequired(reason)) => Err(reason),
             Err(error) => {
                 tracing::warn!(
                     machine_id = %host.id,
@@ -148,7 +151,6 @@ pub(super) async fn observe_verified_boot_interface(
             }
         };
 
-    let boot_config_decision = decide_host_boot_config(boot_config_inspection);
     let mut observation_txn = ctx
         .services
         .db_pool
@@ -156,7 +158,7 @@ pub(super) async fn observe_verified_boot_interface(
         .await
         .map_err(StateHandlerError::from_transaction)?;
     match boot_config_decision {
-        HostBootConfigDecision::Complete => {
+        Ok(HostBootConfigDecision::Complete) => {
             let observation_write = db::machine_desired_boot_interface::mark_verified(
                 observation_txn.as_mut(),
                 &host.id,
@@ -180,8 +182,10 @@ pub(super) async fn observe_verified_boot_interface(
                 }
             }
         }
-        required_action @ (HostBootConfigDecision::ConfigureBios
-        | HostBootConfigDecision::SetBootOrder) => {
+        required_action @ (Ok(
+            HostBootConfigDecision::ConfigureBios | HostBootConfigDecision::SetBootOrder,
+        )
+        | Err(_)) => {
             // BIOS inspection covers NICo's whole managed boot profile, not just
             // the boot-order entry. Reopening this target sends either kind of
             // drift through the existing whole-profile flow.

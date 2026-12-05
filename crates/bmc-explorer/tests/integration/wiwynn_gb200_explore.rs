@@ -20,6 +20,66 @@ use tokio::test;
 
 use crate::common;
 
+/// GB200 may list two IPv4 HTTP options for one NIC. Readiness follows the
+/// first entry in persistent boot order, not the first entry in the collection.
+#[test]
+async fn either_matching_http_reference_can_be_first() {
+    use bmc_mock::injection::{Action, Rule, Selector};
+    use serde_json::json;
+
+    const SYSTEM: &str = "/redfish/v1/Systems/System_0";
+    let h = test_support::wiwynn_gb200_bmc().await;
+    let patch = |path: String, value| {
+        h.state.injection.upsert(Rule {
+            id: path.clone().into(),
+            selector: Selector::OdataId(path),
+            action: Action::JsonMerge(value),
+            remaining: None,
+        })
+    };
+    let path = "MAC(020000007173,0x1)/IPv4(0.0.0.0)/Uri()";
+    patch(
+        format!("{SYSTEM}/BootOptions/Boot0000"),
+        json!({"UefiDevicePath":path}),
+    );
+    let config = bmc_explorer::Config {
+        boot_interface: Some((
+            "02:00:00:00:71:73".parse().expect("fixture MAC"),
+            bmc_platform::IpAddressFamily::Ipv4,
+        )),
+        ..common::explorer_config()
+    };
+    for (first, second_enabled, drift) in [
+        // Omitted enabledness remains usable on older firmware.
+        ("Boot0000", true, false),
+        // Either eligible network reference can be first.
+        ("Boot0001", true, false),
+        // An eligible alternative cannot make a non-network first entry ready.
+        ("Boot0020", true, true),
+        // Identical paths don't make an explicitly disabled reference bootable.
+        ("Boot0001", false, true),
+    ] {
+        patch(
+            format!("{SYSTEM}/BootOptions/Boot0001"),
+            json!({
+                "BootOptionEnabled": second_enabled, "UefiDevicePath": path
+            }),
+        );
+        patch(SYSTEM.into(), json!({"Boot":{"BootOrder":[first]}}));
+        let root = h.service_root.as_ref().clone().restrict_expand().into();
+        let report = nv_generate_exploration_report(root, &config)
+            .await
+            .expect("GB200 inventory");
+        let status = report.machine_setup_status.expect("GB200 setup status");
+        assert_eq!(
+            status.diffs.iter().any(|diff| diff.key == "boot_first"),
+            drift,
+            "{first}: {:?}",
+            status.diffs
+        );
+    }
+}
+
 #[test]
 async fn chassis_assemblies_preserve_board_and_tray_serials_on_new_firmware() {
     let h = test_support::wiwynn_gb200_bmc().await;
