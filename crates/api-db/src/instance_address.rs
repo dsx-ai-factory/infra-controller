@@ -948,15 +948,29 @@ impl AssignIpsFrom<OverlayAddressAllocation> for InstanceInterfaceConfig {
     }
 }
 
+/// Select a gateway without overlapping the segment's stored instance prefixes.
+/// A HostInband gateway must also skip parked physical addresses.
 pub async fn allocate_svi_ip(
     // Note: This is a crate::Transaction, not a PgConnection, because we will be doing table locking,
     // which must happen in a transaction.
     txn: &mut crate::Transaction<'_>,
     segment: &NetworkSegment,
 ) -> DatabaseResult<(NetworkPrefixId, IpAddr)> {
+    let mut busy_ips = Vec::new();
+    if segment.config.segment_type == NetworkSegmentType::HostInband {
+        for prefix in &segment.prefixes {
+            busy_ips.extend(
+                crate::machine_interface_address::parked_addresses_in_prefix(
+                    txn.as_mut(),
+                    prefix.prefix,
+                )
+                .await?,
+            );
+        }
+    }
     let dhcp_handler = UsedOverlayNetworkIpResolver {
         segment_id: segment.id,
-        busy_ips: vec![],
+        busy_ips,
     };
 
     // If either requested addresses are auto-generated, we lock the entire table.

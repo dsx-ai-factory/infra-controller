@@ -983,12 +983,43 @@ async fn test_ipv6_allocation_skips_parked_reservation(
     let interface_id = interface.id;
     txn.commit().await?;
 
-    let mut conn = pool.acquire().await?;
-    let persisted = db::machine_interface::find_one(conn.as_mut(), interface_id).await?;
+    let mut txn = pool.txn_begin().await?;
+    let persisted = db::machine_interface::find_one(txn.as_mut(), interface_id).await?;
     assert_eq!(persisted.addresses, vec!["::4".parse::<IpAddr>()?]);
     assert_eq!(
-        db::machine_interface_address::find_reserved(&mut *conn, None, None).await?,
+        db::machine_interface_address::find_reserved(txn.as_mut(), None, None).await?,
         reservations
+    );
+
+    // A subsequent transaction can allocate just the released address to another MAC.
+    let released_address = "::2".parse::<IpAddr>()?;
+    let released =
+        db::machine_interface_address::release_reserved(txn.as_mut(), None, Some(released_address))
+            .await?;
+    assert_eq!(released, [released_address]);
+    txn.commit().await?;
+    let mut txn = pool.txn_begin().await?;
+    let next = db::machine_interface::create(
+        &mut txn,
+        &[segment],
+        &"aa:bb:cc:dd:49:08".parse()?,
+        true,
+        AddressSelectionStrategy::NextAvailableIp,
+        None,
+    )
+    .await?;
+    assert_eq!(next.addresses, [released_address]);
+    txn.commit().await?;
+    let mut txn = pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface::find_one(txn.as_mut(), next.id)
+            .await?
+            .addresses,
+        [released_address]
+    );
+    assert_eq!(
+        db::machine_interface_address::find_reserved(txn.as_mut(), None, None).await?,
+        [reservations[0].clone(), reservations[2].clone()]
     );
     Ok(())
 }
