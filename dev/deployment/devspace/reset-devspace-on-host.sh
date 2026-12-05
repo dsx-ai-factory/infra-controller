@@ -201,6 +201,7 @@ run_as_user() {
   local user_env=(
     HOME="${USER_HOME}"
     USER="${DEV_USER}"
+    KUBECONFIG="${USER_HOME}/.kube/config"
     PATH="${USER_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     GODEBUG="tlsmlkem=0"
   )
@@ -367,8 +368,9 @@ print_plan() {
       printf 'remove setup-owned overrides and docker membership'
     fi
   )
-  user tools/state: ~/.local DevSpace tools, kube/Helm/DevSpace/Docker caches,
-                    REST integration temp files, and shell environment block
+  user tools/state: selected kind entries in ~/.kube/config, ~/.local DevSpace
+                    tools, Helm/DevSpace/Docker caches, REST integration temp
+                    files, and shell environment block
   Docker packages:  preserved
   Docker data path: preserved after all Docker data is deleted
 EOF
@@ -376,11 +378,19 @@ EOF
 
 delete_kind_cluster() {
   if [[ -x "${USER_HOME}/.local/bin/kind" ]] && \
-    run_as_user kind get clusters 2>/dev/null | grep -Fxq "${CLUSTER_NAME}"; then
+    run_as_user kind get clusters >/dev/null 2>&1; then
     log "Deleting kind cluster ${CLUSTER_NAME}"
     run_as_user kind delete cluster --name "${CLUSTER_NAME}"
+    # k3s setup needs the default path to be absent. Remove only an empty
+    # regular file or the exact empty config kind writes after its last entry.
+    local config="${USER_HOME}/.kube/config"
+    if [[ -f "${config}" && ! -L "${config}" ]] && {
+      [[ ! -s "${config}" ]] || cmp -s -- "${config}" <(printf 'apiVersion: v1\nkind: Config\n')
+    }; then
+      run_as_user rm -f -- "${config}"
+    fi
   else
-    log "kind cluster ${CLUSTER_NAME} is already absent"
+    log "Skipping kind cleanup because clusters cannot be listed; preserving kubeconfig"
   fi
 }
 
@@ -523,21 +533,6 @@ wait_for_docker() {
 
 remove_user_state() {
   log "Removing setup-owned tools and user state"
-
-  if [[ -d "${USER_HOME}/.kube" ]]; then
-    local remaining_contexts
-    if remaining_contexts="$(
-      run_as_user kubectl config get-contexts -o name 2>/dev/null
-    )"; then
-      if [[ -z "${remaining_contexts}" ]]; then
-        rm -rf -- "${USER_HOME}/.kube"
-      else
-        log "Preserving ~/.kube because unrelated contexts remain"
-      fi
-    else
-      log "Preserving ~/.kube because Kubernetes contexts could not be enumerated"
-    fi
-  fi
 
   rm -f -- \
     "${USER_HOME}/.local/bin/devspace" \
