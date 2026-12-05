@@ -12851,9 +12851,9 @@ type SiteConfig struct {
 	// Domain that nico-api creates when none exists. Unset when the site
 	// configuration does not set it.
 	InitialDomainName *string `protobuf:"bytes,10,opt,name=initial_domain_name,json=initialDomainName,proto3,oneof" json:"initial_domain_name,omitempty"`
-	// DPU agent upgrade policy that nico-api stores at startup when none is
-	// stored. Unset when the site configuration does not set it, in which case
-	// nico-api stores UP_DOWN.
+	// DPU agent upgrade policy that nico-api stores at startup. It stores one
+	// only when none is stored. Unset when the site configuration does not set
+	// it, in which case the policy to store is UP_DOWN.
 	InitialDpuAgentUpgradePolicy *AgentUpgradePolicy `protobuf:"varint,11,opt,name=initial_dpu_agent_upgrade_policy,json=initialDpuAgentUpgradePolicy,proto3,enum=forge.AgentUpgradePolicy,oneof" json:"initial_dpu_agent_upgrade_policy,omitempty"`
 	// Whether TPM-based machine attestation is enabled.
 	AttestationEnabled bool `protobuf:"varint,12,opt,name=attestation_enabled,json=attestationEnabled,proto3" json:"attestation_enabled,omitempty"`
@@ -14217,7 +14217,8 @@ type SiteConfigNetwork struct {
 	AllocationStrategy NetworkAllocationStrategy `protobuf:"varint,9,opt,name=allocation_strategy,json=allocationStrategy,proto3,enum=forge.NetworkAllocationStrategy" json:"allocation_strategy,omitempty"`
 	// Whether the entry enables inferring modified EUI-64 SLAAC addresses for
 	// clients that make stateless DHCPv6 requests. nico-api infers one only on a
-	// segment with dynamic allocation and a single IPv6 /64 prefix.
+	// segment with dynamic allocation and a single IPv6 /64 prefix, for an
+	// interface without an IPv6 address.
 	InferSlaacEui64Addresses bool `protobuf:"varint,10,opt,name=infer_slaac_eui64_addresses,json=inferSlaacEui64Addresses,proto3" json:"infer_slaac_eui64_addresses,omitempty"`
 	// Name of the declared VPC the segment is attached to on creation. Unset
 	// when the entry does not set it.

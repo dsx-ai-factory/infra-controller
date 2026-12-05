@@ -2273,9 +2273,9 @@ message SiteConfig {
   // Domain that nico-api creates when none exists. Unset when the site
   // configuration does not set it.
   optional string initial_domain_name = 10;
-  // DPU agent upgrade policy that nico-api stores at startup when none is
-  // stored. Unset when the site configuration does not set it, in which case
-  // nico-api stores UP_DOWN.
+  // DPU agent upgrade policy that nico-api stores at startup. It stores one
+  // only when none is stored. Unset when the site configuration does not set
+  // it, in which case the policy to store is UP_DOWN.
   optional AgentUpgradePolicy initial_dpu_agent_upgrade_policy = 11;
   // Whether TPM-based machine attestation is enabled.
   bool attestation_enabled = 12;
@@ -2633,7 +2633,8 @@ message SiteConfigNetwork {
   NetworkAllocationStrategy allocation_strategy = 9;
   // Whether the entry enables inferring modified EUI-64 SLAAC addresses for
   // clients that make stateless DHCPv6 requests. nico-api infers one only on a
-  // segment with dynamic allocation and a single IPv6 /64 prefix.
+  // segment with dynamic allocation and a single IPv6 /64 prefix, for an
+  // interface without an IPv6 address.
   bool infer_slaac_eui64_addresses = 10;
   // Name of the declared VPC the segment is attached to on creation. Unset
   // when the entry does not set it.

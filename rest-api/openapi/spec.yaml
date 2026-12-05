@@ -24084,7 +24084,7 @@ components:
             - UpDown
             - null
           readOnly: true
-          description: DPU agent upgrade policy that Core stores when it starts and none is stored. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, in which case Core stores `UpDown`.
+          description: DPU agent upgrade policy that Core stores when it starts. Core stores one only when none is stored. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, in which case the policy to store is `UpDown`.
         attestationEnabled:
           type: boolean
           readOnly: true
@@ -24798,7 +24798,7 @@ components:
         inferSlaacEui64Addresses:
           type: boolean
           readOnly: true
-          description: Whether the entry enables inferring modified EUI-64 SLAAC addresses for clients that make stateless DHCPv6 requests. Core infers one only on a segment with dynamic allocation and a single IPv6 `/64` prefix.
+          description: Whether the entry enables inferring modified EUI-64 SLAAC addresses for clients that make stateless DHCPv6 requests. Core infers one only on a segment with dynamic allocation and a single IPv6 `/64` prefix, for an interface without an IPv6 address.
         vpcName:
           type:
             - string

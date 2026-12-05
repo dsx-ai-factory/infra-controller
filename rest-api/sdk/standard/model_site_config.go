@@ -42,7 +42,7 @@ type SiteConfig struct {
 	VpcIsolationBehavior *string `json:"vpcIsolationBehavior,omitempty"`
 	// Domain that Core creates when none exists. Null when the config does not set it.
 	InitialDomainName NullableString `json:"initialDomainName,omitempty"`
-	// DPU agent upgrade policy that Core stores when it starts and none is stored. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, in which case Core stores `UpDown`.
+	// DPU agent upgrade policy that Core stores when it starts. Core stores one only when none is stored. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, in which case the policy to store is `UpDown`.
 	InitialDpuAgentUpgradePolicy NullableString `json:"initialDpuAgentUpgradePolicy,omitempty"`
 	// Whether TPM-based Machine attestation is enabled
 	AttestationEnabled *bool `json:"attestationEnabled,omitempty"`
