@@ -189,8 +189,9 @@ Verify the following before expanding the rollout:
 Firmware and the installed OS can use different DUIDs or IAIDs for the same NIC.
 The hook redirects allocation to Core's IA_NA address. An assigned or released
 lease can move to a new DUID or IAID only on the same MAC and Kea subnet.
-Once Kea marks the lease `expired-reclaimed`, the hook can offer that address
-to a different NIC selected by Core in the same subnet, even before the row is flushed.
+For a dynamic Kea lease, once Kea marks the row `expired-reclaimed`, the hook
+can offer the address to a different NIC selected by Core in the same subnet
+before Kea flushes the row.
 Both MACs must be identifiable. The hook refuses declined leases and leases
 from another subnet. A replacement NIC must start a new allocation even if
 the OS retained its DUID and IAID. RENEW and REBIND cannot transfer the reclaimed row.
