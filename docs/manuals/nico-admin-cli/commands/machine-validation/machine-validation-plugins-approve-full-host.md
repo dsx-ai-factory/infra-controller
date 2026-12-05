@@ -5,7 +5,7 @@
 ## NAME
 
 nico-admin-cli-machine-validation-plugins-approve-full-host - Approve
-full host access for a verified plugin revision
+full host access for a plugin revision before qualification
 
 ## SYNOPSIS
 
@@ -17,7 +17,7 @@ nico-admin-cli machine-validation plugins approve-full-host
 
 ## DESCRIPTION
 
-Approve full host access for a verified plugin revision
+Approve full host access for a plugin revision before qualification
 
 ## OPTIONS
 
@@ -50,10 +50,13 @@ Print help (see a summary with '-h')
 ## Examples
 
 ```sh
-nico-admin-cli machine-validation plugins verify --test-id gpu-health --version V1-T1720000000000000
-nico-admin-cli machine-validation plugins approve-full-host --test-id gpu-health --version V1-T1720000000000000
-nico-admin-cli machine-validation plugins enable --test-id gpu-health --version V1-T1720000000000000
-nico-admin-cli machine-validation plugins disable --test-id gpu-health --version V1-T1720000000000000
+nico-admin-cli machine-validation plugins approve-full-host --test-id forge_host-gpu-health --version V1-T1720000000000000
+# The host forcibly restarts before validation and after success.
+nico-admin-cli machine-validation on-demand start --machine 12345678-1234-5678-90ab-cdef01234567 --allowed-tests forge_host-gpu-health --run-unverified-tests
+# Wait for completion and inspect results and logs. Use the Core run-item RPCs to confirm test_version and plugin.container_plugin_adapter before verifying.
+nico-admin-cli machine-validation plugins verify --test-id forge_host-gpu-health --version V1-T1720000000000000
+nico-admin-cli machine-validation plugins enable --test-id forge_host-gpu-health --version V1-T1720000000000000
+nico-admin-cli machine-validation plugins disable --test-id forge_host-gpu-health --version V1-T1720000000000000
 ```
 
 ---
