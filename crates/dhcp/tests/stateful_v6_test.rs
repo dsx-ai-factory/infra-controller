@@ -1079,6 +1079,20 @@ fn retained_reclaimed_lease_can_be_assigned_before_flush() -> Result<(), eyre::R
         } else {
             h.api_server
                 .set_address_override(&mac, &address.to_string());
+            if !rapid_commit {
+                // A client can keep its DUID and IAID after replacing its NIC.
+                // Its old binding cannot be renewed on the replacement NIC.
+                let renew = DHCPv6Factory::renew_with_duid(
+                    client,
+                    server_id.clone(),
+                    address,
+                    DHCPv6Factory::duid_ll(original),
+                    true,
+                );
+                let renew = DHCPv6Factory::with_iaid(&renew, u32::from(original));
+                assert!(send_and_recv_v6(&h.socket, renew)?.is_none());
+                assert_eq!(h.read_leases()?, reclaimed);
+            }
             DHCPv6Factory::duid_ll(client)
         };
         let packet = if rapid_commit {

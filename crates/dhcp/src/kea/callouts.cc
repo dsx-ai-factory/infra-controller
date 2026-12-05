@@ -1510,7 +1510,10 @@ int pkt6_receive(CalloutHandle &handle) {
         const auto current = isc::dhcp::LeaseMgrFactory::instance().getLease6(Lease::TYPE_NA, address);
         const auto client_id = query6_ptr->getOption(D6O_CLIENTID);
         const auto ia = boost::dynamic_pointer_cast<Option6IA>(query6_ptr->getOption(D6O_IA_NA));
-        if (current && (!current->duid_ || !client_id || current->duid_->getDuid() != client_id->getData() || !ia || current->iaid_ != ia->getIAID())) {
+        if (current && (!current->duid_ || !client_id ||
+                        current->duid_->getDuid() != client_id->getData() ||
+                        !ia || current->iaid_ != ia->getIAID() ||
+                        (current->stateExpiredReclaimed() && lease6_mac(current) != mac))) {
           record_dropped_v6_request("stale_lease_identity");
           return 0;
         }
