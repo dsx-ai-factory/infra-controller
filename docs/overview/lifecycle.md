@@ -129,12 +129,12 @@ host re-enters the available pool. Host and platform sanitization covers:
 Network cleanup runs in the same transition and returns the host to a
 tenant-free state before any reuse:
 
-- **Tenant configuration removed.** NICo removes the prior tenant's
-  configuration from the DPU data path and detaches every host interface from
-  the tenant VPC/overlay. NICo returns the DPU and any DPA/Spectrum-X interfaces
-  to the admin overlay. This fail-closed default prevents the host from carrying
-  tenant traffic.
-- **Routes withdrawn and addresses reclaimed.** When NICo tears down the tenant
+- **Tenant configuration removed.** Managed DPUs remove the host's tenant
+  attachments. Only the primary DPU configures a host-facing admin port.
+  For DPA/Spectrum-X interfaces, the [Astra configuration][astra-admin]
+  requests VNI `0` with no tenant attachment.
+  On Flat networks, the operator controls isolation on the fabric.
+- **Routes withdrawn and addresses reclaimed.** When NICo tears down a routed FNN tenant
   VRF, the DPU stops advertising its BGP EVPN routes. The fabric withdraws the
   routes, and NICo returns tenant IP, VNI, and DPU-loopback allocations to their
   pools.
@@ -148,6 +148,8 @@ tenant-free state before any reuse:
 
 For the step-by-step operator view, refer to
 [Tenant Lifecycle Cleanup](../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
+
+[astra-admin]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/api-core/src/handlers/astra.rs#L234-L246
 
 ### Hardware Decommissioning
 

@@ -66,7 +66,7 @@ NICo uses LLDP-MED data from each DPU to associate its physical uplinks with
 top-of-rack switch ports. The collection path depends on how `dpu-agent` is
 deployed:
 
-**A systemd-managed agent invokes `lldpcli` directly.** Provisioning renames   `/etc/lldpd.d/lldp-interfaces.conf` to `/etc/lldpd.d/lldp-interfaces.conf.disabled`, configures `DAEMON_ARGS="-M 1"`, and restarts `lldpd` so LLDP-MED inventory is available on all interfaces.
+**A systemd-managed agent invokes `lldpcli` directly.** Provisioning renames `/etc/lldpd.d/lldp-interfaces.conf` to `/etc/lldpd.d/lldp-interfaces.conf.disabled`, configures `DAEMON_ARGS="-M 1"`, and restarts `lldpd` so LLDP-MED inventory is available on all interfaces.
 
 **A DPF deployment runs `nico-lldp-sidecar`** from the same image as `dpu-agent`. The sidecar invokes the host's `lldpcli`, writes an atomic snapshot to the shared `/data/lldp` path, and the containerized agent reads that snapshot.
 
@@ -256,9 +256,9 @@ The DPU configuration that is applied can be understood as coming from two diffe
   change the desired overlay network configuration. For example, the tenant can
   select the VPC prefix and configure the virtual function (VF) interfaces.
 - **Site controller and host lifecycle**: The site controller updates parts of
-  the network configuration during the host lifecycle. Provisioning moves host
-  networking from the admin overlay to the tenant overlay. Release moves it
-  back to the admin overlay.
+  the network configuration during the host lifecycle. On release, managed DPUs
+  remove the host's tenant attachments. Only the primary DPU configures a
+  host-facing admin port. See [Network Cleanup](../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
 
 In order to separate these concerns, NICo internally uses two different configuration data structs and associated version numbers (`instance_network_config` versus `managedhost_network_config`). It can thereby distinguish whether a setting that is required by the tenant has not been applied, compared to whether a setting that is required by the control plane has not been applied.
 

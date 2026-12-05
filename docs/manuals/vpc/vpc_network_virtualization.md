@@ -22,8 +22,8 @@ explaining the system to a network team.
 
 ## The Full Picture
 
-The following diagram shows how the principal components relate. Each DPU maintains a separate VRF
-for every VPC hosted on its managed host. Routes flow between VRFs and the fabric via BGP EVPN.
+The following diagram shows the routed FNN data plane. Each DPU maintains a separate VRF
+for each FNN VPC used by its host or service interfaces. Routes flow between VRFs and the fabric via BGP EVPN.
 
 ```text maxLines={0}
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -162,9 +162,10 @@ When the API server assembles `ManagedHostNetworkConfig` for a DPU, it sets
 - The host is in a transient lifecycle state (provisioning, repair, termination) in which tenant
   traffic must not flow.
 
-With `use_admin_network = true` the DPU agent places every host interface into the admin VRF
-instead of any tenant VPC's VRF. From the wire's perspective, the host is on the admin overlay
-and cannot exchange traffic with any tenant instance.
+With `use_admin_network = true`, only the primary DPU configures a host-facing admin port.
+Secondary DPUs omit that port. A secondary DPU can still have service interfaces in their own
+VRFs. See [Network Cleanup](../../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants)
+for the release behavior of each network mode and interface role.
 
 ### Isolated mode (fail-closed)
 
