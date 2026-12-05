@@ -167,7 +167,9 @@ impl BmcEndpoint {
                 }
             }
             Some(EndpointMetadata::Switch(switch)) => {
-                if let Some(identity) = switch.log_checkpoint_identity.as_deref() {
+                if let Some(SwitchLogCheckpointIdentity::ApiName(identity)) =
+                    &switch.log_checkpoint_identity
+                {
                     Cow::Borrowed(identity)
                 } else if let Some(serial) = switch.serial.as_deref() {
                     Cow::Borrowed(serial)
@@ -305,15 +307,23 @@ pub enum SwitchEndpointRole {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SwitchLogCheckpointIdentity {
+    ApiName(String),
+
+    /// Static endpoints without a hardware serial reuse the configured ID or
+    /// MAC for checkpoints and legacy telemetry labels.
+    StaticSerialFallback,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct SwitchData {
     pub id: Option<SwitchId>,
 
     /// Hardware serial discovered by NICo, or the static endpoint identity.
     pub serial: Option<String>,
 
-    /// Configured switch name used to preserve API-discovered log checkpoint paths.
-    /// Static endpoints use the serial, NICo ID, or endpoint key when absent.
-    pub(crate) log_checkpoint_identity: Option<String>,
+    /// Checkpoint identity when the hardware serial alone does not determine it.
+    pub(crate) log_checkpoint_identity: Option<SwitchLogCheckpointIdentity>,
 
     pub slot_number: Option<i32>,
     pub tray_index: Option<i32>,
@@ -328,6 +338,16 @@ pub struct SwitchData {
     pub is_primary: bool,
     pub nmxc_enabled: bool,
     pub nmxt_enabled: bool,
+}
+
+impl SwitchData {
+    /// Returns a hardware serial suitable for identifying the switch itself.
+    pub(crate) fn hardware_serial(&self) -> Option<&str> {
+        match self.log_checkpoint_identity {
+            Some(SwitchLogCheckpointIdentity::StaticSerialFallback) => None,
+            _ => self.serial.as_deref(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

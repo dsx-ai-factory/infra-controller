@@ -149,6 +149,7 @@ use carbide_instrument::{Event, Instrumentation, LabelValue};
 #[cfg(test)]
 pub(crate) use carbide_macros::sqlx_test;
 use carbide_uuid::machine::{InvalidMachineType, MachineId};
+use carbide_uuid::measured_boot::MeasurementSystemProfileId;
 use mac_address::MacAddress;
 use model::ConfigValidationError;
 use model::hardware_info::HardwareInfoError;
@@ -431,6 +432,17 @@ pub enum DatabaseError {
     ConcurrentModificationError(&'static str, String),
     #[error("{0}")]
     FailedPrecondition(String),
+    /// The report cannot commit against its selected profile and needs a fresh assessment.
+    #[error(
+        "could not confirm measured-boot profile {expected} for machine {machine_id} during report processing ({observed})",
+        observed = current.map_or_else(|| "current profile unavailable".to_owned(), |id| format!("current profile {id}"))
+    )]
+    UnconfirmedMeasurementProfile {
+        machine_id: MachineId,
+        expected: MeasurementSystemProfileId,
+        /// Absent if discovery is writing the topology or it has no matching profile.
+        current: Option<MeasurementSystemProfileId>,
+    },
     #[error("all network segments are not allocated yet")]
     NetworkSegmentNotAllocated,
     #[error("find one returned no results but should return one for uuid - {0}")]
@@ -718,7 +730,8 @@ impl From<DatabaseError> for tonic::Status {
             error @ DatabaseError::ExpectedSwitchDuplicateNvosMacAddress(_) => {
                 Status::failed_precondition(error.to_string())
             }
-            error @ DatabaseError::FailedPrecondition(_) => {
+            error @ (DatabaseError::FailedPrecondition(_)
+            | DatabaseError::UnconfirmedMeasurementProfile { .. }) => {
                 Status::failed_precondition(error.to_string())
             }
             DatabaseError::ResourcePoolError(
@@ -1028,10 +1041,18 @@ impl<DB: TransactionVending + ?Sized> WithTransaction for DB {
     }
 }
 
-/// Makes the current transaction one repeatable-read, read-only snapshot, so
-/// every later statement reads the same committed data. It must be the first
-/// statement of the transaction.
-pub async fn set_read_only_snapshot(txn: &mut sqlx::PgConnection) -> Result<(), DatabaseError> {
+/// Makes a fresh top-level transaction one repeatable-read, read-only snapshot,
+/// so every later statement reads the same committed data. It must be the first
+/// statement of the transaction; a nested savepoint is not supported.
+///
+/// A project transaction is required; a bare connection is rejected:
+///
+/// ```compile_fail
+/// async fn configure_snapshot(connection: &mut sqlx::PgConnection) {
+///     db::set_read_only_snapshot(connection).await.unwrap();
+/// }
+/// ```
+pub async fn set_read_only_snapshot(txn: &mut Transaction<'_>) -> Result<(), DatabaseError> {
     let query = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
     sqlx::query(query)
         .execute(txn)

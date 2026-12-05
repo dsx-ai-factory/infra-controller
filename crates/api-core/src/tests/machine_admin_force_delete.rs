@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ::rpc::forge::forge_server::Forge;
 use ::rpc::forge::{
@@ -28,6 +29,9 @@ use carbide_dpf::DpuDeploymentType;
 use carbide_ib_fabric::config::IBFabricConfig;
 use carbide_ib_fabric::ib::{self, GetPartitionOptions, IBFabricManager};
 use carbide_machine_controller::dpf::{DpfOperations, MockDpfOperations};
+use carbide_resource_pool::PoolDefinitionSource;
+use carbide_resource_pool::grpc::GrpcResourcePoolError;
+use carbide_resource_pool::remote::RemoteResourcePoolError;
 use carbide_test_support::Outcome::Yields;
 use carbide_test_support::{Case, check_cases_async};
 use carbide_uuid::infiniband::IBPartitionId;
@@ -65,6 +69,7 @@ use model::machine_interface::InterfaceType;
 use model::machine_interface_address::MachineInterfaceAssociation;
 use model::metadata::Metadata;
 use model::os::{InlineIpxe, OperatingSystem, OperatingSystemVariant};
+use model::resource_pool::allocation::AllocationState;
 use model::resource_pool::common::{FNN_ASN, LOOPBACK_IP, VPC_DPU_LOOPBACK};
 use model::resource_pool::{OwnerType, ResourcePoolDef, ResourcePoolEntryState, ResourcePoolType};
 use model::site_explorer::{EndpointExplorationReport, ExploredManagedHost};
@@ -75,6 +80,7 @@ use tonic::Request;
 use crate::api::Api;
 use crate::attestation as attest;
 use crate::tests::common;
+use crate::tests::common::resource_pool::RemotePoolFixture;
 use crate::tests::dpf::phase_observation;
 
 async fn get_partition_status(api: &Api, ib_partition_id: IBPartitionId) -> IbPartitionStatus {
@@ -90,6 +96,132 @@ async fn get_partition_status(api: &Api, ib_partition_id: IBPartitionId) -> IbPa
         .remove(0);
 
     segment.status.unwrap()
+}
+
+/// Force deletion must return each VPC's own grant, including when the provider is down at deletion.
+#[crate::sqlx_test]
+async fn force_delete_releases_vpc_dpu_loopbacks_through_their_provider(
+    database: sqlx::PgPool,
+) -> eyre::Result<()> {
+    let mut fixture = RemotePoolFixture::start_ipv4_pool(database, VPC_DPU_LOOPBACK).await?;
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    let env = &fixture.env;
+    let dpu_id = create_dpu_machine(env, &env.managed_host_config()).await;
+    // Force deletion also releases the Admin grant that regular host cleanup keeps.
+    crate::db_init::create_admin_vpc(&env.api, Some(65_000)).await?;
+    let admin = db::network_segment::admin(&env.pool).await?[0]
+        .config
+        .vpc_id
+        .expect("Admin VPC");
+    let (tenant, _) = create_vpc(env, "tenant-loopback".into(), None, None).await;
+    let associations = [
+        fixture.attach_vpc_loopback(dpu_id, admin).await?,
+        fixture.attach_vpc_loopback(dpu_id, tenant).await?,
+    ];
+
+    // Reject the second intent in either deletion order. The first intent and both
+    // deleted associations must roll back together.
+    sqlx::query(
+        "CREATE UNIQUE INDEX reject_loopback_release ON resource_pool_allocations (state)
+         WHERE state = 'release_requested'",
+    )
+    .execute(&env.pool)
+    .await?;
+    let error = env
+        .api
+        .admin_force_delete_machine(Request::new(force_delete_request(&dpu_id)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    let source = std::error::Error::source(&error).expect("in-process database diagnostic");
+    assert!(
+        source.to_string().contains("reject_loopback_release"),
+        "{source}"
+    );
+    for (association, saved) in &associations {
+        assert_eq!(
+            db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &association.vpc_id)
+                .await?
+                .as_ref(),
+            Some(association)
+        );
+        assert_eq!(
+            db::resource_pool::remote::load(&env.pool, saved.allocation_id)
+                .await?
+                .as_ref(),
+            Some(saved)
+        );
+    }
+    sqlx::query("DROP INDEX reject_loopback_release")
+        .execute(&env.pool)
+        .await?;
+
+    // Deletion commits its release requests before recovery contacts the provider.
+    fixture
+        .provider
+        .release_unavailable
+        .store(true, Ordering::SeqCst);
+    let recoveries = fixture.provider.recoveries.load(Ordering::SeqCst);
+    assert!(force_delete(env, dpu_id.as_machine_id()).await.all_done);
+    assert_eq!(
+        fixture.provider.recoveries.load(Ordering::SeqCst),
+        recoveries
+    );
+    assert_eq!(fixture.provider.releases.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.provider.local.provisioned_count(), 2);
+    for (association, original) in &associations {
+        assert!(
+            db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &association.vpc_id)
+                .await?
+                .is_none()
+        );
+        let queued = db::resource_pool::remote::load(&env.pool, original.allocation_id)
+            .await?
+            .expect("queued release");
+        assert_eq!(queued.allocation_id, original.allocation_id);
+        assert_eq!(queued.source, original.source);
+        assert_eq!(queued.state, AllocationState::ReleaseRequested);
+    }
+    let remote = fixture.remote(VPC_DPU_LOOPBACK);
+    let id = associations[0].1.allocation_id;
+    let before = db::resource_pool::remote::load(&env.pool, id)
+        .await?
+        .expect("queued grant");
+    let error = remote
+        .reconcile(id, &fixture.cancel)
+        .await
+        .expect_err("provider release is unavailable");
+    let RemoteResourcePoolError::Provider(GrpcResourcePoolError::Rpc(status)) = error else {
+        panic!("expected the injected provider failure: {error:?}");
+    };
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(fixture.provider.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db::resource_pool::remote::load(&env.pool, id).await?,
+        Some(before)
+    );
+    assert_eq!(fixture.provider.local.provisioned_count(), 2);
+
+    // A later pass retries the saved handles and releases both reservations.
+    fixture
+        .provider
+        .release_unavailable
+        .store(false, Ordering::SeqCst);
+    for (_, original) in &associations {
+        remote
+            .reconcile(original.allocation_id, &fixture.cancel)
+            .await?;
+        let released = db::resource_pool::remote::load(&env.pool, original.allocation_id)
+            .await?
+            .expect("completed release");
+        assert_eq!(released.state, AllocationState::Released);
+        assert_eq!(released.allocation_id, original.allocation_id);
+    }
+    assert_eq!(fixture.provider.local.provisioned_count(), 0);
+    assert_eq!(fixture.provider.releases.load(Ordering::SeqCst), 3);
+    fixture.stop().await
 }
 
 #[crate::sqlx_test]
@@ -120,6 +252,7 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
     let host_config = env.managed_host_config();
     let dpu_machine_id = create_dpu_machine(&env, &host_config).await;
     let (vpc_id, _) = create_vpc(&env, "force-delete loopback".to_string(), None, None).await;
+    let (old_vpc, _) = create_vpc(&env, "stale loopback".into(), None, None).await;
 
     let mut txn = env.pool.txn_begin().await.unwrap();
     let dpu_machine = db::machine::find_one(
@@ -140,6 +273,18 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
     )
     .await
     .expect("allocate VPC loopback");
+    // An old association can refer to an address since allocated to another DPU.
+    let pool = &env.common_pools.ethernet.pool_vpc_dpu_loopback_ip;
+    let other_address =
+        db::resource_pool::allocate(pool, &mut txn, OwnerType::Machine, "other-dpu", None)
+            .await
+            .unwrap();
+    db::vpc_dpu_loopback::persist(
+        model::vpc::VpcDpuLoopback::new(dpu_machine_id, old_vpc, other_address),
+        &mut txn,
+    )
+    .await
+    .unwrap();
     let allocations = [
         (
             LOOPBACK_IP,
@@ -238,6 +383,17 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
     );
 
     assert!(response.all_done, "DPU must be deleted");
+    let other = db::resource_pool::find_value_in_pool(pool, &env.pool, &other_address)
+        .await
+        .unwrap()
+        .expect("the other DPU's reservation");
+    assert_eq!(
+        other.state,
+        ResourcePoolEntryState::Allocated {
+            owner: "other-dpu".into(),
+            owner_type: OwnerType::Machine.to_string()
+        }
+    );
 
     // Validate that the DPU is gone
     validate_machine_deletion(&env, &dpu_machine_id, None).await;

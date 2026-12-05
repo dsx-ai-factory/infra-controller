@@ -25,8 +25,8 @@ use model::attestation::profile::{ProfileResolution, SelectionOutcome};
 use model::attestation_scheduling::AttestationScheduling;
 use sqlx::PgConnection;
 
-use crate::DatabaseError;
 use crate::attestation::spdm;
+use crate::{DatabaseError, Transaction};
 
 /// Builds the complete alert list for one machine's `attestation` source.
 ///
@@ -40,8 +40,18 @@ use crate::attestation::spdm;
 /// The list is built in full every time, so it does not matter which caller
 /// built the stored one or when. Locks the machine row until the caller's
 /// transaction ends, so the caller must store the result in that transaction.
+///
+/// A project transaction is required; a bare connection is rejected:
+///
+/// ```compile_fail
+/// use carbide_uuid::machine::MachineId;
+///
+/// async fn rebuild(connection: &mut sqlx::PgConnection, machine_id: &MachineId) {
+///     db::attestation::health::build_health_report(connection, machine_id).await.unwrap();
+/// }
+/// ```
 pub async fn build_health_report(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     machine_id: &MachineId,
 ) -> Result<HealthReport, DatabaseError> {
     let mut report = HealthReport::empty(HealthReport::ATTESTATION_SOURCE.to_string());
@@ -52,9 +62,9 @@ pub async fn build_health_report(
     // would drop the first one's alert. Holding the parent row makes the second
     // rebuild wait and then read the first one's committed result.
     //
-    // The mode has to be `FOR NO KEY UPDATE`. A caller arrives here having
-    // written one of the machine's device rows, which leaves it holding a key
-    // share of this row. `FOR UPDATE` conflicts with that share, so two
+    // The mode has to be `FOR NO KEY UPDATE`. A caller that inserted a device
+    // row can already hold a key share of the machine row through its foreign
+    // key. `FOR UPDATE` conflicts with that share, so two
     // devices of one machine finishing together each waited for the other's
     // share to be released, and deadlocked. This mode does not conflict with
     // it, and still conflicts with itself and with `FOR UPDATE`, which is what
@@ -268,7 +278,7 @@ mod tests {
         )
         .await?;
 
-        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
 
         let alerts: Vec<(&str, Option<&str>)> = report
             .alerts
@@ -347,7 +357,7 @@ mod tests {
         )
         .await?;
 
-        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
 
         assert_eq!(
             report
@@ -370,7 +380,7 @@ mod tests {
     /// rebuild has to wait for another rebuild of the same machine, or both
     /// build their list from the same snapshot and the later write drops the
     /// other's alert. It has to do that while another transaction is writing
-    /// the same machine's device rows, which is how every caller arrives here.
+    /// the same machine's device rows.
     #[crate::sqlx_test]
     async fn a_rebuild_waits_for_another_rebuild_of_the_same_machine(
         pool: sqlx::PgPool,
@@ -414,10 +424,8 @@ mod tests {
 
         // Hold each transaction's own device row, the way a caller does by
         // writing the result it just settled, before either asks for the
-        // machine row. That write leaves a caller holding a key share of the
-        // machine row, but this update changes no key column and so takes
-        // none; the share is taken explicitly, since it is what a rebuild
-        // locking with `FOR UPDATE` would wait on.
+        // machine row. This update changes no foreign key, so explicitly take
+        // the key share a device insert can already hold.
         for (txn, device_id) in [(&mut first, "GPU_0"), (&mut second, "GPU_1")] {
             sqlx::query(
                 "UPDATE spdm_machine_devices_attestation SET nonce = gen_random_uuid() \
@@ -433,9 +441,9 @@ mod tests {
                 .await?;
         }
 
-        build_health_report(first.as_mut(), &machine_id).await?;
+        build_health_report(&mut first, &machine_id).await?;
 
-        let error = build_health_report(second.as_mut(), &machine_id)
+        let error = build_health_report(&mut second, &machine_id)
             .await
             .expect_err("a second rebuild must wait for the first");
         let DatabaseError::Sqlx(annotated) = &error else {
@@ -470,7 +478,7 @@ mod tests {
         )
         .await?;
 
-        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
 
         assert!(
             report.alerts.is_empty(),

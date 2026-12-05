@@ -350,6 +350,12 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for GpuInventoryCollector<B> {
     fn collector_type(&self) -> &'static str {
         "gpu_inventory_collector"
     }
+
+    async fn stop(&mut self) {
+        if let Some(sink) = &self.data_sink {
+            sink.handle_event(&self.event_context, &CollectorEvent::CollectorRemoved);
+        }
+    }
 }
 
 /// Integration tests for GPU counting. They build `DiscoveredEntity` values from

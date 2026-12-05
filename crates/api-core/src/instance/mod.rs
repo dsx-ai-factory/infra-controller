@@ -25,6 +25,7 @@ use carbide_dpf::types::DpuServiceInterfaceTemplateType;
 use carbide_machine_controller::handler::is_bf4_dmi_product;
 use carbide_network::ip::IpAddressFamily;
 use carbide_network::virtualization::VpcVirtualizationType;
+use carbide_uuid::dhcp_option_set::DhcpOptionSetId;
 use carbide_uuid::extension_service::ExtensionServiceId;
 use carbide_uuid::infiniband::IBPartitionId;
 use carbide_uuid::instance::InstanceId;
@@ -468,6 +469,33 @@ pub(crate) async fn validate_os_definition_usable(
             "operating system `{os_id}` is not ready (status: {})",
             row.status
         )));
+    }
+    Ok(())
+}
+
+/// Validates that the DHCP option sets External OS choices boot from belong to the instance's
+/// tenant. The instance's foreign key keeps a set from being deleted while it boots from it.
+pub(crate) async fn validate_external_boot_option_sets<'a>(
+    txn: &mut PgConnection,
+    uses: impl IntoIterator<Item = (DhcpOptionSetId, &'a TenantOrganizationId)>,
+) -> Result<(), CarbideError> {
+    let mut uses: Vec<_> = uses.into_iter().collect();
+    uses.sort_by_key(|(id, _)| *id);
+    uses.dedup();
+    for (id, tenant_org) in uses {
+        if db::dhcp_option_set::find_by_ids(
+            &mut *txn,
+            std::slice::from_ref(&id),
+            Some(tenant_org),
+            false,
+        )
+        .await?
+        .is_empty()
+        {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "DhcpOptionSet `{id}` does not exist or is not owned by tenant `{tenant_org}`"
+            )));
+        }
     }
     Ok(())
 }
@@ -2298,6 +2326,17 @@ pub(crate) async fn batch_allocate_instances(
             )));
         }
     }
+
+    validate_external_boot_option_sets(
+        &mut txn,
+        requests.iter().filter_map(|r| match &r.config.os.variant {
+            OperatingSystemVariant::External(id) => {
+                Some((*id, &r.config.tenant.tenant_organization_id))
+            }
+            _ => None,
+        }),
+    )
+    .await?;
 
     // Collect every requested service ID before resolving them while their
     // service and version rows are locked.

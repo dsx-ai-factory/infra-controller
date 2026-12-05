@@ -38,8 +38,9 @@ use libredfish::model::update_service::{ComponentType, TransferProtocolType, Upd
 use libredfish::model::{ODataId, ODataLinks};
 use libredfish::standard::RedfishStandard;
 use libredfish::{
-    Assembly, Chassis, Collection, EnabledDisabled, JobState, ManagerResetType, NetworkAdapter,
-    PowerState, Redfish, RedfishError, Resource, SpxNicModelAndName, SystemPowerControl,
+    Assembly, BossController, Chassis, Collection, EnabledDisabled, JobState, ManagerResetType,
+    NetworkAdapter, PowerState, Redfish, RedfishError, Resource, SpxNicModelAndName,
+    SystemPowerControl,
 };
 use mac_address::MacAddress;
 
@@ -61,6 +62,7 @@ struct RedfishSimState {
     ipmi_accounts: HashSet<String>,
     fw_version: Arc<String>,
     firmware_upload_delay: Option<Duration>,
+    reject_next_simple_update: bool,
     secure_boot: AtomicBool,
     no_component_integrities: bool,
     firmware_for_component_error: bool,
@@ -72,11 +74,13 @@ struct RedfishSimState {
     task_cancellation_requests: Vec<String>,
     cancelling_evidence_tasks: HashSet<String>,
     next_task_cancel_error: Option<RedfishError>,
+    next_task_lookup_error: Option<RedfishError>,
     task_http_errors: HashMap<String, http::StatusCode>,
     machine_setup_bios_job_id: Option<String>,
     is_bios_setup: Option<bool>,
     default_lockdown: Option<EnabledDisabled>,
-    boss_controller_id: Option<String>,
+    boss_controller: Option<BossController>,
+    next_boss_controller_error: Option<RedfishError>,
     /// Override whether `lockdown_bmc` changes the observed state. `None`
     /// preserves the normal successful behavior; `Some(false)` models a BMC
     /// accepting the write without applying the requested policy.
@@ -398,6 +402,11 @@ impl RedfishSim {
         self.state.lock().unwrap().firmware_upload_delay = Some(delay);
     }
 
+    /// Reject the next SimpleUpdate with HTTP 400 and echo its ImageURI in the response body.
+    pub fn reject_next_simple_update(&self) {
+        self.state.lock().unwrap().reject_next_simple_update = true;
+    }
+
     /// Fail the firmware-inventory lookup an attestation makes while fetching
     /// component metadata.
     pub fn set_firmware_for_component_error(&self, error: bool) {
@@ -442,6 +451,11 @@ impl RedfishSim {
         self.state.lock().unwrap().next_task_cancel_error = Some(error);
     }
 
+    /// Fail one task lookup and resume normal polling on the next call.
+    pub fn fail_next_task_lookup(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_task_lookup_error = Some(error);
+    }
+
     /// Return the specified HTTP error on every lookup of this task.
     pub fn set_task_http_error(&self, task_id: &str, status_code: http::StatusCode) {
         self.state
@@ -468,8 +482,14 @@ impl RedfishSim {
         self.state.lock().unwrap().job_state_sequence = VecDeque::from(states);
     }
 
-    pub fn set_boss_controller_id(&self, boss_controller_id: Option<String>) {
-        self.state.lock().unwrap().boss_controller_id = boss_controller_id;
+    /// Sets the BOSS controller and drive data returned to cleanup tests.
+    pub fn set_boss_controller(&self, boss_controller: Option<BossController>) {
+        self.state.lock().unwrap().boss_controller = boss_controller;
+    }
+
+    /// Fails the next BOSS controller read so callers can test rediscovery fallback.
+    pub fn fail_next_boss_controller_read(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_boss_controller_error = Some(error);
     }
 
     pub fn set_is_bios_setup(&self, ready: bool) {
@@ -928,6 +948,8 @@ impl From<libredfish::BootInterfaceRef<'_>> for RedfishSimBootInterfaceRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedfishSimAction {
+    /// Records the image URI passed to Redfish SimpleUpdate.
+    FirmwareSimpleUpdate(String),
     /// Records a successfully applied onboard NIC setting.
     SetEnableOnboardNics(EnabledDisabled),
     /// Records an onboard NIC write rejected before it was applied.
@@ -935,6 +957,10 @@ pub enum RedfishSimAction {
     Power(libredfish::SystemPowerControl),
     /// A power request rejected before its effect was applied.
     PowerFailed(libredfish::SystemPowerControl),
+    /// Records a request to decommission the named storage controller.
+    DecommissionStorageController {
+        controller_id: String,
+    },
     BmcReset(Option<ManagerResetType>),
     /// Records a successfully accepted BMC factory reset.
     BmcResetToDefaults,
@@ -1582,11 +1608,22 @@ impl Redfish for RedfishSimClient {
 
     fn update_firmware_simple_update<'a>(
         &'a self,
-        _image_uri: &'a str,
+        image_uri: &'a str,
         _targets: Vec<String>,
         _transfer_protocol: TransferProtocolType,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::task::Task, RedfishError>> {
         Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            state.hosts.get_mut(&self._host).unwrap().actions.push(
+                RedfishSimAction::FirmwareSimpleUpdate(image_uri.to_string()),
+            );
+            if std::mem::take(&mut state.reject_next_simple_update) {
+                return Err(sim_http_error(
+                    http::StatusCode::BAD_REQUEST,
+                    "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate",
+                    image_uri,
+                ));
+            }
             Ok(serde_json::from_str(
                 "{
             \"@odata.id\": \"/redfish/v1/TaskService/Tasks/0\",
@@ -1603,6 +1640,9 @@ impl Redfish for RedfishSimClient {
         id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::task::Task, RedfishError>> {
         Box::pin(async move {
+            if let Some(error) = self.state.lock().unwrap().next_task_lookup_error.take() {
+                return Err(error);
+            }
             if let Some(status_code) = self.state.lock().unwrap().task_http_errors.get(id).copied()
             {
                 return Err(sim_http_error(
@@ -2706,15 +2746,33 @@ impl Redfish for RedfishSimClient {
 
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(self.state.lock().unwrap().boss_controller_id.clone()) })
+    ) -> libredfish::RedfishFuture<'a, Result<Option<BossController>, RedfishError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.next_boss_controller_error.take() {
+                return Err(error);
+            }
+            Ok(state.boss_controller.clone())
+        })
     }
 
     fn decommission_storage_controller<'a>(
         &'a self,
-        _controller_id: &'a str,
+        controller_id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(None) })
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .hosts
+                .get_mut(&self._host)
+                .unwrap()
+                .actions
+                .push(RedfishSimAction::DecommissionStorageController {
+                    controller_id: controller_id.to_string(),
+                });
+            Ok(None)
+        })
     }
 
     fn create_storage_volume<'a>(

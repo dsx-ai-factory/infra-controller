@@ -147,18 +147,22 @@ receivers:
             #   - interface flapping
             #   - interface errors
             #   - interface drops
+            #   - named Weave and xplane flow packet/byte counters
             #
             # 'regex: >-' syntax converts newlines into single space, which the
             # Prometheus regular expression parser can't handle. The multiline
             # regex needs to be concatenated into a single-line string with no
             # delimiting whitespace at all.
-            - source_labels: [__name__]
-              regex: "^(?:hw_port_state|\
+            - source_labels: [__name__, name]
+              regex: "^(?:(?:hw_port_state|\
                 ib_port_state|\
                 link_downed|\
                 link_error_recovery|\
                 .*_eth_(?:rx|tx)(?:_.*)?_errors|\
-                .*_eth_(?:rx|tx)_dropped)$"
+                .*_eth_(?:rx|tx)_dropped);.*|\
+                ovs_vswitchd_flow_(?:packets|bytes)_total;\
+                (?:weave_(?:host_(?:tx|rx)|tx_(?:sent|dropped)|rx_(?:dropped|decap|vni_mismatch))|\
+                xplane_(?:dropped|non_diverted|diverted)))$"
               action: keep
             # Apply the prefix to a new label called "device"
             - source_labels: [__name__]

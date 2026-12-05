@@ -598,6 +598,14 @@ const (
 // ForgeClient is the client API for Forge service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 type ForgeClient interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(ctx context.Context, in *VersionRequest, opts ...grpc.CallOption) (*BuildInfo, error)
@@ -1211,7 +1219,6 @@ type ForgeClient interface {
 	CreateNvLinkDomain(ctx context.Context, in *CreateNvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error)
 	// Declarations without controller state are removed immediately. In Created or Discovering,
 	// the controller removes the domain and releases its positions on reconciliation.
-	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
 	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
 	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
@@ -1238,6 +1245,8 @@ type ForgeClient interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(ctx context.Context, in *AttestQuoteRequest, opts ...grpc.CallOption) (*AttestQuoteResponse, error)
 	//
 	// InstanceType
@@ -7600,6 +7609,14 @@ func (c *forgeClient) RemoveExternalValidationHold(ctx context.Context, in *Remo
 // ForgeServer is the server API for Forge service.
 // All implementations should embed UnimplementedForgeServer
 // for forward compatibility.
+//
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 type ForgeServer interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(context.Context, *VersionRequest) (*BuildInfo, error)
@@ -8213,7 +8230,6 @@ type ForgeServer interface {
 	CreateNvLinkDomain(context.Context, *CreateNvLinkDomainRequest) (*NvLinkDomain, error)
 	// Declarations without controller state are removed immediately. In Created or Discovering,
 	// the controller removes the domain and releases its positions on reconciliation.
-	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
 	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
 	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
@@ -8240,6 +8256,8 @@ type ForgeServer interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(context.Context, *AttestQuoteRequest) (*AttestQuoteResponse, error)
 	//
 	// InstanceType

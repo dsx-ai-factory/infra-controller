@@ -28,7 +28,7 @@ use attestation::{
 };
 use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task, redfish_task_id};
 use bmc_platform::{
-    HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
+    BootController, HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
     LockdownState as PlatformLockdownState, OperationStatus, PlatformError, PowerState, ResetType,
     RshimState, SecureBootStatus, VendorJobId,
 };
@@ -41,6 +41,9 @@ use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::conv::IntoLibredfish;
 use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
+use carbide_resource_pool::{
+    AllocationOwnerIds, IntegratedAllocationOwner, ResourcePoolBackendError, ResourcePoolRegistry,
+};
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialReader, Credentials,
 };
@@ -105,6 +108,7 @@ use model::power_manager::PowerHandlingOutcome;
 use model::predicted_machine_interface::PredictedMachineInterface;
 use model::resource_pool::common::CommonPools;
 use model::site_explorer::ExploredEndpoint;
+use model::vpc::VpcDpuLoopback;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 use sku::{
     handle_bom_validation_requested, handle_bom_validation_state, is_sku_verification_requested,
@@ -1944,14 +1948,33 @@ impl MachineStateHandler {
 
                 match cleanup_state {
                     CleanupState::Init => {
-                        if mh_snapshot.host_snapshot.bmc_vendor().is_dell()
-                            && let Some(boss_controller_id) = bmc
-                                .storage()
-                                .map_err(|e| platform_error("storage", e.into()))?
-                                .boot_controller()
-                                .await
-                                .map_err(|e| platform_error("boot_controller", e))?
-                        {
+                        let boss_controller_id =
+                            if mh_snapshot.host_snapshot.bmc_vendor().is_dell() {
+                                match bmc
+                                    .storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))?
+                                {
+                                    Some(controller)
+                                        if boss_controller_reports_no_drives(&controller) =>
+                                    {
+                                        tracing::info!(
+                                            machine_id = %host_machine_id,
+                                            boss_controller_id = %controller.id,
+                                            "Skipping BOSS cleanup because the controller reports no drives",
+                                        );
+                                        None
+                                    }
+                                    Some(controller) => Some(controller.id),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+
+                        if let Some(boss_controller_id) = boss_controller_id {
                             let secure_erase_boss_state = match cleanup_context {
                                 CleanupContext::Deprovision | CleanupContext::Reset => {
                                     SecureEraseBossState::UnlockHost
@@ -1989,6 +2012,60 @@ impl MachineStateHandler {
                     } => {
                         let boss_controller_id =
                             secure_erase_boss_context.boss_controller_id.clone();
+
+                        let before_job = matches!(
+                            &secure_erase_boss_context.secure_erase_boss_state,
+                            SecureEraseBossState::UnlockHost
+                                | SecureEraseBossState::SecureEraseBoss
+                        ) && secure_erase_boss_context.secure_erase_jid.is_none();
+                        if before_job {
+                            let controller = async {
+                                bmc.storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))
+                            }
+                            .await;
+                            if let Err(error) = &controller {
+                                tracing::warn!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %boss_controller_id,
+                                    error = %error,
+                                    "Could not rediscover BOSS controller; continuing cleanup with saved controller ID",
+                                );
+                            }
+                            if let Ok(Some(controller)) = controller
+                                && controller.id == boss_controller_id
+                                && boss_controller_reports_no_drives(&controller)
+                            {
+                                if should_reenable_boss_lockdown(
+                                    *cleanup_context,
+                                    mh_snapshot.host_snapshot.host_profile.disable_lockdown,
+                                ) {
+                                    bmc.set_lockdown(
+                                        LockdownScope::BmcSystemLockdown,
+                                        LockdownDesiredState::Enabled,
+                                    )
+                                    .await
+                                    .map_err(|e| platform_error("set_idrac_lockdown", e))?;
+                                }
+
+                                tracing::info!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %controller.id,
+                                    "Skipping BOSS cleanup because the controller reports no drives",
+                                );
+
+                                let next_state = waiting_for_cleanup_state(
+                                    CleanupState::HostCleanup {
+                                        boss_controller_id: None,
+                                    },
+                                    *cleanup_context,
+                                );
+                                return Ok(StateHandlerOutcome::transition(next_state));
+                            }
+                        }
 
                         match secure_erase_boss_context.secure_erase_boss_state {
                             SecureEraseBossState::UnlockHost => {
@@ -3734,10 +3811,12 @@ impl StateHandler for MachineStateHandler {
         let service_vpc_reload_required =
             !matches!(mh_snapshot.managed_state, ManagedHostState::ForceDeletion)
                 && Box::pin(extension_services::service_vpc::reconcile(
+                    &ctx.services.instrumentation,
                     mh_snapshot,
                     &ctx.services.db_pool,
                     self.instance_handler.dpf_sdk.as_deref(),
                     self.instance_handler.common_pools.as_deref(),
+                    &ctx.services.resource_pool_registry,
                     ctx.deadline,
                 ))
                 .await?;
@@ -6289,7 +6368,13 @@ impl DpuMachineStateHandler {
                     .await
                     .map_err(|e| platform_error("certificate_upload_status", e))?
                 {
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { percent_complete } => {
+                        return Ok(StateHandlerOutcome::wait(format!(
+                            "Waiting for certificate upload task {task_id} to complete{}",
+                            task_progress(percent_complete),
+                        )));
+                    }
+                    OperationStatus::AwaitingReset => {
                         return Ok(StateHandlerOutcome::wait(format!(
                             "Waiting for certificate upload task {task_id} to complete"
                         )));
@@ -7209,6 +7294,71 @@ fn dpu_network_not_ready_error(
         }
         other => other,
     }
+}
+
+/// Leading text of the wait reason for a host whose DPUs have not all applied the
+/// current host network config version.
+const MANAGED_HOST_NETWORK_CONFIG_WAIT_REASON: &str =
+    "Waiting for DPU agent(s) to apply network config and report healthy network";
+
+/// Returns what the DPU last reported when it has not applied `host_version`, or
+/// `None` when it has.
+fn dpu_network_config_not_synced_reason(
+    dpu_snapshot: &DpuMachine,
+    host_version: ConfigVersion,
+) -> Option<String> {
+    if dpu_snapshot.managed_host_network_config_version_synced(host_version) {
+        return None;
+    }
+
+    let observed_version = dpu_snapshot
+        .network_status_observation
+        .as_ref()
+        .map(|observation| observation.network_config_version);
+    Some(match observed_version {
+        None => "DPU agent has not reported network status".to_string(),
+        // The agent stamps a version only on a report that follows a successful apply.
+        Some(None) => format!(
+            "latest DPU agent report did not acknowledge any network config version, expected {host_version}"
+        ),
+        Some(Some(observed_version)) => {
+            format!("observed network config version {observed_version}, expected {host_version}")
+        }
+    })
+}
+
+/// Wait reason for a host whose DPUs have not all applied the current host network
+/// config version, with what each of those DPUs last reported.
+///
+/// Lists exactly the DPUs that make
+/// `ManagedHostStateSnapshot::managed_host_network_config_version_synced` false: topology
+/// DPUs are matched by machine ID, so one without a loaded snapshot is listed too.
+fn managed_host_network_config_wait_reason(mh_snapshot: &ManagedHostStateSnapshot) -> String {
+    let host_version = mh_snapshot.host_snapshot.network_config.version;
+    let unsynced_dpus = mh_snapshot
+        .host_snapshot
+        .associated_dpu_machine_ids()
+        .into_iter()
+        // Host interfaces load in no fixed order and one DPU can back several of them.
+        // Sort and de-duplicate so an unchanged state keeps the same text.
+        .sorted()
+        .dedup()
+        .filter_map(|dpu_id| {
+            let reason = match mh_snapshot
+                .dpu_snapshots
+                .iter()
+                .find(|dpu_snapshot| dpu_snapshot.id == dpu_id)
+            {
+                Some(dpu_snapshot) => {
+                    dpu_network_config_not_synced_reason(dpu_snapshot, host_version)?
+                }
+                None => "no machine record loaded".to_string(),
+            };
+            Some(format!("DPU {dpu_id}: {reason}"))
+        })
+        .join("; ");
+
+    format!("{MANAGED_HOST_NETWORK_CONFIG_WAIT_REASON}: {unsynced_dpus}")
 }
 
 fn check_host_health_for_alerts(state: &ManagedHostStateSnapshot) -> Result<(), StateHandlerError> {
@@ -9872,9 +10022,8 @@ impl StateHandler for InstanceStateHandler {
                     // Check DPU network config has been applied
                     if !mh_snapshot.managed_host_network_config_version_synced() {
                         return Ok(StateHandlerOutcome::wait(
-                                    "Waiting for DPU agent(s) to apply network config and report healthy network"
-                                        .to_string()
-                                ));
+                            managed_host_network_config_wait_reason(mh_snapshot),
+                        ));
                     }
 
                     // Check each DPA interface to see if it has acted on updating the network config.
@@ -10694,9 +10843,8 @@ impl StateHandler for InstanceStateHandler {
                     // we are back on the admin network?
                     if !mh_snapshot.managed_host_network_config_version_synced() {
                         return Ok(StateHandlerOutcome::wait(
-                                    "Waiting for DPU agent(s) to apply network config and report healthy network"
-                                        .to_string()
-                                ));
+                            managed_host_network_config_wait_reason(mh_snapshot),
+                        ));
                     }
 
                     // Persisted endpoints are the release authority. Placement
@@ -10865,9 +11013,16 @@ impl StateHandler for InstanceStateHandler {
                     )
                     .await?;
 
-                    // Free up all loopback IPs allocated for this instance.
-                    release_vpc_dpu_loopback(mh_snapshot, self.common_pools.as_deref(), &mut txn)
-                        .await?;
+                    // Keep Admin loopbacks when returning the host to inventory.
+                    release_vpc_dpu_loopback(
+                        &ctx.services.instrumentation,
+                        mh_snapshot,
+                        self.common_pools.as_deref(),
+                        &ctx.services.resource_pool_registry,
+                        &mut txn,
+                    )
+                    .await
+                    .map_err(loopback_cleanup_error)?;
 
                     let next_state = ManagedHostState::PostAssignedMeasuring {
                         attestation_mode: AttestationMode::MeasuredBoot {
@@ -11101,8 +11256,7 @@ async fn handle_instance_network_config_update_request(
         // can arrive between the persisted transition and the next iteration.
         if !mh_snapshot.managed_host_network_config_version_synced() {
             return Ok(StateHandlerOutcome::wait(
-                "Waiting for DPU agent(s) to apply network config and report healthy network"
-                    .to_string(),
+                managed_host_network_config_wait_reason(mh_snapshot),
             ));
         }
         match check_instance_network_synced_and_dpu_healthy(instance, mh_snapshot)? {
@@ -11306,8 +11460,10 @@ async fn handle_instance_network_config_update_request(
                 release_network_segments_with_vpc_prefix(&resources_to_be_released, &mut txn)
                     .await?;
                 release_vpc_dpu_loopback_for_memberships(
+                    &ctx.services.instrumentation,
                     instance.id,
                     common_pools.as_deref(),
+                    &ctx.services.resource_pool_registry,
                     &mut txn,
                     &old_memberships,
                     &new_memberships,
@@ -11487,23 +11643,23 @@ fn check_instance_network_synced_and_dpu_healthy(
     Ok(InstanceNetworkSyncStatus::InstanceNetworkSynced)
 }
 
+/// Release each DPU's tenant loopbacks in the caller's transaction. Keep Admin
+/// loopbacks for the next tenant. Callers without pools skip loopback cleanup.
 pub async fn release_vpc_dpu_loopback(
+    instrumentation: &carbide_instrument::Instrumentation,
     mh_snapshot: &ManagedHostStateSnapshot,
     common_pools: Option<&CommonPools>,
-    txn: &mut PgConnection,
-) -> Result<(), StateHandlerError> {
-    for dpu_snapshot in &mh_snapshot.dpu_snapshots {
-        if let Some(common_pools) = common_pools {
-            let dpu_id = dpu_snapshot.id;
-            db::vpc_dpu_loopback::delete_and_deallocate(common_pools, &dpu_id, txn, false)
-                .await
-                .map_err(|e| StateHandlerError::ResourceCleanupError {
-                    resource: "VpcLoopbackIp",
-                    error: e.to_string(),
-                })?;
-        }
+    registry: &ResourcePoolRegistry,
+    txn: &mut db::Transaction<'_>,
+) -> Result<(), ResourcePoolBackendError> {
+    let Some(common_pools) = common_pools else {
+        return Ok(());
+    };
+    for dpu in &mh_snapshot.dpu_snapshots {
+        let removed = db::vpc_dpu_loopback::delete_for_dpu(&dpu.id, txn, false).await?;
+        release_removed_vpc_dpu_loopbacks(instrumentation, registry, common_pools, txn, removed)
+            .await?;
     }
-
     Ok(())
 }
 
@@ -11518,9 +11674,11 @@ pub async fn release_vpc_dpu_loopback(
 /// mutation, preserving address → Instance → segment ordering and preventing
 /// endpoint publication between the membership read and loopback deletion.
 async fn release_vpc_dpu_loopback_for_memberships(
+    instrumentation: &carbide_instrument::Instrumentation,
     instance_id: InstanceId,
     common_pools: Option<&CommonPools>,
-    txn: &mut PgConnection,
+    registry: &ResourcePoolRegistry,
+    txn: &mut db::Transaction<'_>,
     candidate_memberships: &HashSet<(DpuMachineId, VpcId)>,
     retained_host_memberships: &HashSet<(DpuMachineId, VpcId)>,
 ) -> Result<(), StateHandlerError> {
@@ -11528,22 +11686,55 @@ async fn release_vpc_dpu_loopback_for_memberships(
         return Ok(());
     };
 
-    if candidate_memberships.is_empty() {
-        return Ok(());
-    }
-
-    db::vpc_dpu_loopback::release_unretained_instance_loopbacks(
-        common_pools,
+    let removed = db::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
         txn,
         instance_id,
         candidate_memberships,
         retained_host_memberships,
     )
     .await
-    .map_err(|e| StateHandlerError::ResourceCleanupError {
+    .map_err(loopback_cleanup_error)?;
+    release_removed_vpc_dpu_loopbacks(instrumentation, registry, common_pools, txn, removed)
+        .await
+        .map_err(loopback_cleanup_error)
+}
+
+/// Keep loopback cleanup failures identifiable in the host's state history.
+fn loopback_cleanup_error(error: impl std::fmt::Display) -> StateHandlerError {
+    StateHandlerError::ResourceCleanupError {
         resource: "VpcLoopbackIp",
-        error: e.to_string(),
-    })
+        error: error.to_string(),
+    }
+}
+
+/// Release the addresses returned by association deletion before committing its transaction.
+/// Integrated frees the value here. For a provider, recovery returns the grant
+/// after commit. Roll back the deletion if recording a release fails.
+pub async fn release_removed_vpc_dpu_loopbacks(
+    instrumentation: &carbide_instrument::Instrumentation,
+    registry: &ResourcePoolRegistry,
+    common_pools: &CommonPools,
+    txn: &mut db::Transaction<'_>,
+    removed: Vec<VpcDpuLoopback>,
+) -> Result<(), ResourcePoolBackendError> {
+    for association in removed {
+        let dpu_id = association.dpu_id.to_string();
+        registry
+            .release_value(
+                instrumentation,
+                &common_pools.ethernet.pool_vpc_dpu_loopback_ip,
+                txn,
+                association.loopback_ip,
+                AllocationOwnerIds {
+                    owner_type: model::resource_pool::OwnerType::Machine,
+                    entity_id: &dpu_id,
+                    integrated_owner: IntegratedAllocationOwner::Known(&dpu_id),
+                },
+                &VpcDpuLoopback::allocation_slot(&association.vpc_id),
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 /// Maps each VPC interface to its exact host DPU when possible and to every current host DPU when
@@ -12472,7 +12663,8 @@ impl HostUpgradeState {
 
                 tracing::info!(
                     %machine_id,
-                    firmware = ?to_install,
+                    %firmware_type,
+                    final_version = %to_install.version,
                     firmware_number,
                     bmc_ip_address = %explored_endpoint.address,
                     "Installing firmware"
@@ -12965,8 +13157,11 @@ impl HostUpgradeState {
 
         let Ok(upload_permit) = self.upload_limiter.clone().try_acquire_owned() else {
             tracing::debug!(
-                firmware = ?to_install,
                 machine_id = %snapshot.id,
+                firmware_type = %component_type,
+                final_version = %to_install.version,
+                firmware_number = fw_info.firmware_number,
+                bmc_ip_address = %address,
                 "Deferring installation, too many uploads already active",
             );
             return Ok(StateHandlerOutcome::do_nothing());
@@ -13257,7 +13452,8 @@ impl HostUpgradeState {
                                 if has_more_artifacts {
                                     tracing::debug!(
                                         %machine_id,
-                                        firmware = ?selected_firmware,
+                                        %firmware_type,
+                                        final_version = %selected_firmware.version,
                                         firmware_number,
                                         bmc_ip_address = %endpoint.address,
                                         "Moving firmware chain step to CheckingFirmware"
@@ -14221,6 +14417,11 @@ fn should_reenable_boss_lockdown(cleanup_context: CleanupContext, disable_lockdo
     ) && !disable_lockdown
 }
 
+/// Returns whether the boot controller explicitly reports no drives.
+fn boss_controller_reports_no_drives(controller: &BootController) -> bool {
+    controller.drive_count == Some(0)
+}
+
 fn handle_boss_controller_job_error(
     boss_controller_id: String,
     iterations: u32,
@@ -14353,7 +14554,7 @@ async fn wait_for_boss_controller_job_to_scheduled(
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
             );
         }
-        OperationStatus::Running => {
+        OperationStatus::Running { .. } => {
             return Ok(StateHandlerOutcome::wait(format!(
                 "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
             )));
@@ -14492,9 +14693,11 @@ async fn wait_for_boss_controller_job_to_complete(
             )
         }
         // The job is still running (hopefully...); wait for the job to complete
-        OperationStatus::Running | OperationStatus::AwaitingReset => Ok(StateHandlerOutcome::wait(
-            format!("waiting for job {job_id} to complete; current state: {job_status:#?}"),
-        )),
+        OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
+            Ok(StateHandlerOutcome::wait(format!(
+                "waiting for job {job_id} to complete; current state: {job_status:#?}"
+            )))
+        }
     }
 }
 
@@ -15765,7 +15968,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running => {
+                    OperationStatus::Running { .. } => {
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
                         )));
@@ -15851,7 +16054,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
                         // Job is still running, wait for completion
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to complete; current state: {job_status:#?}"
@@ -16421,6 +16624,102 @@ mod tests {
                     }
                 }
                 dpu_network_not_ready_reason(&dpu, host_version)
+            },
+        );
+    }
+
+    #[test]
+    fn managed_host_network_config_wait_reason_names_each_unsynced_dpu() {
+        use model::test_support::machine_snapshot::{
+            config_version, dpu_machine_id, managed_host_state_snapshot,
+        };
+
+        /// What the snapshot holds for one of the fixture host's two topology DPUs.
+        #[derive(Clone, Copy)]
+        enum Dpu {
+            Current,
+            Stale,
+            NoVersion,
+            NoObservation,
+            NoSnapshot,
+        }
+        use Dpu::*;
+
+        // The fixture host expects network config V3, which both fixture DPUs observed.
+        let [dpu0, dpu1] = [dpu_machine_id(0), dpu_machine_id(1)];
+        let [stale, expected] = [config_version(2), config_version(3)];
+
+        check_values(
+            [
+                Check {
+                    scenario: "latest report followed a failed apply; the current DPU is not named",
+                    input: [Current, NoVersion],
+                    expect: format!(
+                        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+                         DPU {dpu1}: latest DPU agent report did not acknowledge any network config version, expected {expected}"
+                    ),
+                },
+                Check {
+                    scenario: "every unsynced DPU is named with its own reason",
+                    input: [Stale, NoObservation],
+                    expect: format!(
+                        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+                         DPU {dpu0}: observed network config version {stale}, expected {expected}; \
+                         DPU {dpu1}: DPU agent has not reported network status"
+                    ),
+                },
+                Check {
+                    scenario: "topology DPU without a loaded snapshot",
+                    input: [Current, NoSnapshot],
+                    expect: format!(
+                        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+                         DPU {dpu1}: no machine record loaded"
+                    ),
+                },
+            ],
+            |dpus| {
+                let mut mh_snapshot = managed_host_state_snapshot();
+                // Host interfaces load in no fixed order and one DPU can back two of
+                // them. The reason must name each unsynced DPU once, in a fixed order.
+                let interfaces = &mut mh_snapshot.host_snapshot.status.interfaces;
+                let second_dpu1_interface = interfaces
+                    .iter()
+                    .find(|interface| interface.attached_dpu_machine_id == Some(dpu1))
+                    .cloned()
+                    .expect("fixture host has an interface attached to DPU 1");
+                interfaces.push(second_dpu1_interface);
+                interfaces.reverse();
+                for (dpu_id, dpu) in [dpu0, dpu1].into_iter().zip(dpus) {
+                    let index = mh_snapshot
+                        .dpu_snapshots
+                        .iter()
+                        .position(|dpu_snapshot| dpu_snapshot.id == dpu_id)
+                        .expect("fixture snapshot has both DPUs");
+                    let observation =
+                        &mut mh_snapshot.dpu_snapshots[index].network_status_observation;
+                    match dpu {
+                        Current => {}
+                        Stale => {
+                            observation
+                                .as_mut()
+                                .expect("fixture DPU has an observation")
+                                .network_config_version = Some(stale);
+                        }
+                        NoVersion => {
+                            observation
+                                .as_mut()
+                                .expect("fixture DPU has an observation")
+                                .network_config_version = None;
+                        }
+                        NoObservation => *observation = None,
+                        NoSnapshot => {
+                            mh_snapshot.dpu_snapshots.remove(index);
+                        }
+                    }
+                }
+                // Every row must be a state in which the handler's gate waits.
+                assert!(!mh_snapshot.managed_host_network_config_version_synced());
+                managed_host_network_config_wait_reason(&mh_snapshot)
             },
         );
     }

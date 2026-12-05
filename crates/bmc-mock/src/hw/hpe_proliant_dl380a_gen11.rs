@@ -64,7 +64,9 @@ impl HpeProliantDl380aGen11<'_> {
                 host_interfaces: None,
                 serial_interfaces: None,
                 firmware_version: Some("iLO 6 v1.58"),
-                oem: Some(redfish::manager::Oem::Hpe),
+                oem: Some(redfish::manager::Oem::Hpe {
+                    integrated_event_log_id: Some("IEL"),
+                }),
             }],
         }
     }
@@ -125,12 +127,12 @@ impl HpeProliantDl380aGen11<'_> {
                 bios_version: None,
                 eth_interfaces: Some(eth_interfaces),
                 serial_number: Some(self.product_serial_number.to_string().into()),
-                boot_order_mode: redfish::computer_system::BootOrderMode::Generic,
+                boot_order_mode: redfish::computer_system::BootOrderMode::WithIloSettings,
                 callbacks: Some(callbacks),
                 chassis: vec![system_id.into()],
                 boot_options: Some(boot_options),
                 bios_mode: redfish::computer_system::BiosMode::Generic,
-                oem: redfish::computer_system::Oem::Generic,
+                oem: redfish::computer_system::Oem::Hpe,
                 log_services: None,
                 storage: None,
                 processors: None,
@@ -169,13 +171,10 @@ impl HpeProliantDl380aGen11<'_> {
             .nics
             .iter()
             .map(|(slot, nic)| {
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(
-                        chassis_id,
-                        &format!("DA00000{slot}"),
-                    ),
-                    nic,
-                )
+                nic.network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                    chassis_id,
+                    &format!("DA00000{slot}"),
+                ))
                 .status(redfish::resource::Status::Ok.into())
                 .build()
             })
@@ -186,10 +185,10 @@ impl HpeProliantDl380aGen11<'_> {
             .iter()
             .map(|(slot, nic)| {
                 let pcie_device_id = format!("mat_{}", slot);
-                redfish::pcie_device::builder_from_nic(
-                    &redfish::pcie_device::chassis_resource(chassis_id, &pcie_device_id),
-                    nic,
-                )
+                nic.pcie_device_builder(&redfish::pcie_device::chassis_resource(
+                    chassis_id,
+                    &pcie_device_id,
+                ))
                 .status(redfish::resource::Status::Ok.into())
                 .build()
             })

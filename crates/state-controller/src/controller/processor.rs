@@ -940,10 +940,16 @@ async fn process_object<IO: StateControllerIO>(
 
     // Record the object's state as per-object gauges: the committed
     // post-transition state when this iteration transitioned, the observed
-    // state otherwise. Objects that no longer exist (deleted, or their state
-    // vanished from the database) have their series removed instead of
-    // lingering until hold-period eviction.
+    // state otherwise. Objects that are physically or logically deleted, or
+    // whose state vanished from the database, have their series removed
+    // instead of lingering until hold-period eviction.
+    let final_state = metrics
+        .common
+        .next_state
+        .as_ref()
+        .or(metrics.common.initial_state.as_ref());
     let object_gone = deleted
+        || final_state.is_some_and(IO::is_terminal_deleted)
         || matches!(
             &metrics.common.error,
             Some(StateHandlerError::MissingData {
@@ -955,14 +961,8 @@ async fn process_object<IO: StateControllerIO>(
         if object_gone {
             recorder.clear(&object_id.to_string());
         } else if !metrics.common.iteration_invalidated
-            && let (Some(final_state), Some(entered)) = (
-                metrics
-                    .common
-                    .next_state
-                    .as_ref()
-                    .or(metrics.common.initial_state.as_ref()),
-                metrics.common.state_entered_at,
-            )
+            && let (Some(final_state), Some(entered)) =
+                (final_state, metrics.common.state_entered_at)
         {
             let (state, substate) = IO::metric_state_names(final_state);
             let manual_intervention = match (
