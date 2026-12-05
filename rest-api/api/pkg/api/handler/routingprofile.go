@@ -232,10 +232,10 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		if apiErr.Code == http.StatusNotFound {
 			apiErr.Code = http.StatusBadRequest
 		}
-		return tenantRoutingMutationError(c, logger, apiErr)
+		return routingMutationError(c, logger, apiErr, tenantRoutingUpdateFailed, tenantRoutingUpdateRetryAdvice)
 	}
 	if updated.GetTenant().GetOrganizationId() != tenant.Org || updated.GetTenant().GetRoutingProfileType() != requestedName {
-		return tenantRoutingMutationError(c, logger, cutil.NewAPIError(http.StatusInternalServerError, "Site returned incomplete or mismatched Tenant routing profile", nil))
+		return routingMutationError(c, logger, cutil.NewAPIError(http.StatusInternalServerError, "Site returned incomplete or mismatched Tenant routing profile", nil), tenantRoutingUpdateFailed, tenantRoutingUpdateRetryAdvice)
 	}
 
 	// An unprivileged Tenant's response lists only its default, which the update already confirmed.
@@ -325,17 +325,6 @@ func findRoutingProfileTenant(ctx context.Context, stc tclient.Client, org strin
 		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Site returned incomplete or mismatched Tenant data", nil)
 	}
 	return response, nil
-}
-
-// tenantRoutingMutationError logs a failed update and returns its HTTP error,
-// warning the caller to retrieve the Tenant routing profile when the update may have committed.
-func tenantRoutingMutationError(c echo.Context, logger zerolog.Logger, apiErr *cutil.APIError) error {
-	logAPIError(logger, apiErr, "Tenant routing profile update failed")
-	message := apiErr.Message
-	if apiErr.Code >= http.StatusInternalServerError && apiErr.Code != http.StatusNotImplemented {
-		message += "; the update may have committed, retrieve the Tenant routing profile before submitting another request"
-	}
-	return cutil.NewAPIErrorResponse(c, apiErr.Code, message, nil)
 }
 
 // vpcRoutingProfileHandler provides shared dependencies and provider authorization
@@ -461,13 +450,13 @@ func (h UpdateVPCRoutingProfileHandler) Handle(c echo.Context) error {
 	var raw corev1.VpcRoutingState
 	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ChangeVpcRoutingProfile_FullMethodName, req.ToProto(), &raw, "")
 	if apiErr != nil {
-		return vpcRoutingMutationError(c, logger, apiErr)
+		return routingMutationError(c, logger, apiErr, vpcRoutingMutationFailed, vpcRoutingMutationRetryAdvice)
 	}
 
 	// Check that Core acknowledged the requested change before reporting success.
 	err = req.ValidateResponse(&raw, observed)
 	if err != nil {
-		return vpcRoutingMutationError(c, logger, cutil.NewAPIError(http.StatusInternalServerError, "Invalid VPC routing profile update response", err))
+		return routingMutationError(c, logger, cutil.NewAPIError(http.StatusInternalServerError, "Invalid VPC routing profile update response", err), vpcRoutingMutationFailed, vpcRoutingMutationRetryAdvice)
 	}
 
 	// Finally, return the committed state using the caller's REST VPC ID.
@@ -536,13 +525,13 @@ func (h ReleaseVPCInactiveVniHandler) Handle(c echo.Context) error {
 	var raw corev1.VpcReleaseInactiveVniResult
 	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ReleaseVpcInactiveVni_FullMethodName, req.ToProto(), &raw, "")
 	if apiErr != nil {
-		return vpcRoutingMutationError(c, logger, apiErr)
+		return routingMutationError(c, logger, apiErr, vpcRoutingMutationFailed, vpcRoutingMutationRetryAdvice)
 	}
 
 	// Check that Core released the requested VNI and advanced the VPC version.
 	err = req.ValidateResponse(&raw)
 	if err != nil {
-		return vpcRoutingMutationError(c, logger, cutil.NewAPIError(http.StatusInternalServerError, "Invalid inactive VNI release response", err))
+		return routingMutationError(c, logger, cutil.NewAPIError(http.StatusInternalServerError, "Invalid inactive VNI release response", err), vpcRoutingMutationFailed, vpcRoutingMutationRetryAdvice)
 	}
 
 	// Finally, return the release acknowledgement using the caller's REST VPC ID.
@@ -614,13 +603,20 @@ func getVPCRoutingState(ctx context.Context, stc tclient.Client, controllerID st
 	return &state, nil
 }
 
-// vpcRoutingMutationError logs a failed mutation and returns its HTTP error,
-// warning the caller to inspect routing state when the change may have committed.
-func vpcRoutingMutationError(c echo.Context, logger zerolog.Logger, apiErr *cutil.APIError) error {
-	logAPIError(logger, apiErr, "VPC routing mutation failed")
+const (
+	tenantRoutingUpdateFailed      = "Tenant routing profile update failed"
+	tenantRoutingUpdateRetryAdvice = "the update may have committed, retrieve the Tenant routing profile before submitting another request"
+	vpcRoutingMutationFailed       = "VPC routing mutation failed"
+	vpcRoutingMutationRetryAdvice  = "the operation may have committed, inspect VPC routing state before submitting another request"
+)
+
+// routingMutationError logs a failed routing write and returns its HTTP error.
+// A server failure other than 501 may have committed, so its message ends with retryAdvice.
+func routingMutationError(c echo.Context, logger zerolog.Logger, apiErr *cutil.APIError, logMessage, retryAdvice string) error {
+	logAPIError(logger, apiErr, logMessage)
 	message := apiErr.Message
 	if apiErr.Code >= http.StatusInternalServerError && apiErr.Code != http.StatusNotImplemented {
-		message += "; the operation may have committed, inspect VPC routing state before submitting another request"
+		message += "; " + retryAdvice
 	}
 	return cutil.NewAPIErrorResponse(c, apiErr.Code, message, nil)
 }
@@ -649,7 +645,17 @@ func NewGetSiteRoutingProfileDefinitionHandler(dbSession *cdb.Session, scp *sc.C
 	}
 }
 
-// Handle returns a named definition visible to a Provider or privileged Tenant.
+// Handle godoc
+// @Summary Retrieve a named VPC routing profile
+// @Description Retrieve a full configured routing profile by name.
+// @Tags site
+// @Produce json
+// @Security ApiKeyAuth
+// @Param org path string true "Name of caller organization"
+// @Param profileName path string true "Lowercase REST name of a built-in profile or exact configured name of a custom profile"
+// @Param siteId query string true "ID of Site"
+// @Success 200 {object} model.APISiteRoutingProfileDefinition
+// @Router /v2/org/{org}/nico/site/routing-profile/{profileName} [get]
 func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 	org, user, ctx, logger, span := common.SetupHandler("SiteRoutingProfileDefinition", "Get", c)
 	if span != nil {
@@ -668,7 +674,7 @@ func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 
-	req := model.APIVpcRoutingProfileGetAllRequest{
+	req := model.APISiteRoutingProfileDefinitionGetAllRequest{
 		SiteID: c.QueryParam("siteId"),
 	}
 	err := common.ValidateKnownQueryParams(c.QueryParams(), struct {
@@ -709,7 +715,7 @@ func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Cannot view a routing profile with an access tier lower than the Tenant's default routing profile", nil)
 	}
 
-	var result model.APIVpcRoutingProfileDefinition
+	var result model.APISiteRoutingProfileDefinition
 	result.FromProto(profile)
 	return c.JSON(http.StatusOK, result)
 }
@@ -726,7 +732,21 @@ func NewGetAllSiteRoutingProfileDefinitionHandler(dbSession *cdb.Session, scp *s
 	}
 }
 
-// Handle returns a page of definitions visible to a Provider or privileged Tenant.
+// Handle godoc
+// @Summary List named VPC routing profiles
+// @Description Retrieve all configured routing profiles at the Site specified by `siteId` that the caller is eligible to view.
+// @Tags site
+// @Produce json
+// @Security ApiKeyAuth
+// @Param org path string true "Name of caller organization"
+// @Param siteId query string true "ID of Site"
+// @Param internal query boolean false "Select internal (true) or external (false) profiles"
+// @Param minimumAccessTier query integer false "Inclusive minimum access tier"
+// @Param pageNumber query integer false "Page number of results returned"
+// @Param pageSize query integer false "Number of results per page"
+// @Param orderBy query string false "Profile name ordering" Enums(NAME_ASC, NAME_DESC) default(NAME_ASC)
+// @Success 200 {array} model.APISiteRoutingProfileDefinition
+// @Router /v2/org/{org}/nico/site/routing-profile [get]
 func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 	org, user, ctx, logger, span := common.SetupHandler("SiteRoutingProfileDefinition", "GetAll", c)
 	if span != nil {
@@ -745,7 +765,7 @@ func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error 
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 
-	var req model.APIVpcRoutingProfileGetAllRequest
+	var req model.APISiteRoutingProfileDefinitionGetAllRequest
 	var page pagination.PageRequest
 	err := common.ValidateKnownQueryParams(c.QueryParams(), req, page)
 	if err != nil {
@@ -826,7 +846,7 @@ func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error 
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 
-	result := make([]model.APIVpcRoutingProfileDefinition, 0, len(selected))
+	result := make([]model.APISiteRoutingProfileDefinition, 0, len(selected))
 	for _, name := range selected {
 		profile := profiles[name]
 
@@ -836,7 +856,7 @@ func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error 
 			return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Routing profiles changed during the query; retry the request", nil)
 		}
 
-		var item model.APIVpcRoutingProfileDefinition
+		var item model.APISiteRoutingProfileDefinition
 		item.FromProto(profile)
 		result = append(result, item)
 	}

@@ -19,11 +19,11 @@ import (
 	"fmt"
 )
 
-// checks if the VpcRoutingProfileDefinitionConfig type satisfies the MappedNullable interface at compile time
-var _ MappedNullable = &VpcRoutingProfileDefinitionConfig{}
+// checks if the SiteRoutingProfileDefinitionConfig type satisfies the MappedNullable interface at compile time
+var _ MappedNullable = &SiteRoutingProfileDefinitionConfig{}
 
-// VpcRoutingProfileDefinitionConfig Configured properties of a named profile. Null means unset; explicit false, zero, and empty arrays are preserved.
-type VpcRoutingProfileDefinitionConfig struct {
+// SiteRoutingProfileDefinitionConfig Configured properties of a named profile. Null means unset; explicit false, zero, and empty arrays are preserved.
+type SiteRoutingProfileDefinitionConfig struct {
 	// Route targets imported into the VPC. An empty array overrides the named profile with no imports.
 	RouteTargetImports []VpcRouteTarget `json:"routeTargetImports,omitempty"`
 	// Route targets attached to VPC exports. An empty array overrides the named profile with no export targets.
@@ -46,30 +46,30 @@ type VpcRoutingProfileDefinitionConfig struct {
 	TenantPrefixOverlapEligible bool `json:"tenantPrefixOverlapEligible"`
 }
 
-type _VpcRoutingProfileDefinitionConfig VpcRoutingProfileDefinitionConfig
+type _SiteRoutingProfileDefinitionConfig SiteRoutingProfileDefinitionConfig
 
-// NewVpcRoutingProfileDefinitionConfig instantiates a new VpcRoutingProfileDefinitionConfig object
+// NewSiteRoutingProfileDefinitionConfig instantiates a new SiteRoutingProfileDefinitionConfig object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewVpcRoutingProfileDefinitionConfig(internal NullableBool, accessTier NullableInt64, tenantPrefixOverlapEligible bool) *VpcRoutingProfileDefinitionConfig {
-	this := VpcRoutingProfileDefinitionConfig{}
+func NewSiteRoutingProfileDefinitionConfig(internal NullableBool, accessTier NullableInt64, tenantPrefixOverlapEligible bool) *SiteRoutingProfileDefinitionConfig {
+	this := SiteRoutingProfileDefinitionConfig{}
 	this.Internal = internal
 	this.AccessTier = accessTier
 	this.TenantPrefixOverlapEligible = tenantPrefixOverlapEligible
 	return &this
 }
 
-// NewVpcRoutingProfileDefinitionConfigWithDefaults instantiates a new VpcRoutingProfileDefinitionConfig object
+// NewSiteRoutingProfileDefinitionConfigWithDefaults instantiates a new SiteRoutingProfileDefinitionConfig object
 // This constructor will only assign default values to properties that have it defined,
 // but it doesn't guarantee that properties required by API are set
-func NewVpcRoutingProfileDefinitionConfigWithDefaults() *VpcRoutingProfileDefinitionConfig {
-	this := VpcRoutingProfileDefinitionConfig{}
+func NewSiteRoutingProfileDefinitionConfigWithDefaults() *SiteRoutingProfileDefinitionConfig {
+	this := SiteRoutingProfileDefinitionConfig{}
 	return &this
 }
 
 // GetRouteTargetImports returns the RouteTargetImports field value if set, zero value otherwise.
-func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetImports() []VpcRouteTarget {
+func (o *SiteRoutingProfileDefinitionConfig) GetRouteTargetImports() []VpcRouteTarget {
 	if o == nil || IsNil(o.RouteTargetImports) {
 		var ret []VpcRouteTarget
 		return ret
@@ -79,7 +79,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetImports() []VpcRouteTa
 
 // GetRouteTargetImportsOk returns a tuple with the RouteTargetImports field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetImportsOk() ([]VpcRouteTarget, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetRouteTargetImportsOk() ([]VpcRouteTarget, bool) {
 	if o == nil || IsNil(o.RouteTargetImports) {
 		return nil, false
 	}
@@ -87,7 +87,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetImportsOk() ([]VpcRout
 }
 
 // HasRouteTargetImports returns a boolean if a field has been set.
-func (o *VpcRoutingProfileDefinitionConfig) HasRouteTargetImports() bool {
+func (o *SiteRoutingProfileDefinitionConfig) HasRouteTargetImports() bool {
 	if o != nil && !IsNil(o.RouteTargetImports) {
 		return true
 	}
@@ -96,12 +96,12 @@ func (o *VpcRoutingProfileDefinitionConfig) HasRouteTargetImports() bool {
 }
 
 // SetRouteTargetImports gets a reference to the given []VpcRouteTarget and assigns it to the RouteTargetImports field.
-func (o *VpcRoutingProfileDefinitionConfig) SetRouteTargetImports(v []VpcRouteTarget) {
+func (o *SiteRoutingProfileDefinitionConfig) SetRouteTargetImports(v []VpcRouteTarget) {
 	o.RouteTargetImports = v
 }
 
 // GetRouteTargetsOnExports returns the RouteTargetsOnExports field value if set, zero value otherwise.
-func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetsOnExports() []VpcRouteTarget {
+func (o *SiteRoutingProfileDefinitionConfig) GetRouteTargetsOnExports() []VpcRouteTarget {
 	if o == nil || IsNil(o.RouteTargetsOnExports) {
 		var ret []VpcRouteTarget
 		return ret
@@ -111,7 +111,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetsOnExports() []VpcRout
 
 // GetRouteTargetsOnExportsOk returns a tuple with the RouteTargetsOnExports field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetsOnExportsOk() ([]VpcRouteTarget, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetRouteTargetsOnExportsOk() ([]VpcRouteTarget, bool) {
 	if o == nil || IsNil(o.RouteTargetsOnExports) {
 		return nil, false
 	}
@@ -119,7 +119,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetRouteTargetsOnExportsOk() ([]VpcR
 }
 
 // HasRouteTargetsOnExports returns a boolean if a field has been set.
-func (o *VpcRoutingProfileDefinitionConfig) HasRouteTargetsOnExports() bool {
+func (o *SiteRoutingProfileDefinitionConfig) HasRouteTargetsOnExports() bool {
 	if o != nil && !IsNil(o.RouteTargetsOnExports) {
 		return true
 	}
@@ -128,12 +128,12 @@ func (o *VpcRoutingProfileDefinitionConfig) HasRouteTargetsOnExports() bool {
 }
 
 // SetRouteTargetsOnExports gets a reference to the given []VpcRouteTarget and assigns it to the RouteTargetsOnExports field.
-func (o *VpcRoutingProfileDefinitionConfig) SetRouteTargetsOnExports(v []VpcRouteTarget) {
+func (o *SiteRoutingProfileDefinitionConfig) SetRouteTargetsOnExports(v []VpcRouteTarget) {
 	o.RouteTargetsOnExports = v
 }
 
 // GetLeakDefaultRouteFromUnderlay returns the LeakDefaultRouteFromUnderlay field value if set, zero value otherwise.
-func (o *VpcRoutingProfileDefinitionConfig) GetLeakDefaultRouteFromUnderlay() bool {
+func (o *SiteRoutingProfileDefinitionConfig) GetLeakDefaultRouteFromUnderlay() bool {
 	if o == nil || IsNil(o.LeakDefaultRouteFromUnderlay) {
 		var ret bool
 		return ret
@@ -143,7 +143,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetLeakDefaultRouteFromUnderlay() bo
 
 // GetLeakDefaultRouteFromUnderlayOk returns a tuple with the LeakDefaultRouteFromUnderlay field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetLeakDefaultRouteFromUnderlayOk() (*bool, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetLeakDefaultRouteFromUnderlayOk() (*bool, bool) {
 	if o == nil || IsNil(o.LeakDefaultRouteFromUnderlay) {
 		return nil, false
 	}
@@ -151,7 +151,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetLeakDefaultRouteFromUnderlayOk() 
 }
 
 // HasLeakDefaultRouteFromUnderlay returns a boolean if a field has been set.
-func (o *VpcRoutingProfileDefinitionConfig) HasLeakDefaultRouteFromUnderlay() bool {
+func (o *SiteRoutingProfileDefinitionConfig) HasLeakDefaultRouteFromUnderlay() bool {
 	if o != nil && !IsNil(o.LeakDefaultRouteFromUnderlay) {
 		return true
 	}
@@ -160,12 +160,12 @@ func (o *VpcRoutingProfileDefinitionConfig) HasLeakDefaultRouteFromUnderlay() bo
 }
 
 // SetLeakDefaultRouteFromUnderlay gets a reference to the given bool and assigns it to the LeakDefaultRouteFromUnderlay field.
-func (o *VpcRoutingProfileDefinitionConfig) SetLeakDefaultRouteFromUnderlay(v bool) {
+func (o *SiteRoutingProfileDefinitionConfig) SetLeakDefaultRouteFromUnderlay(v bool) {
 	o.LeakDefaultRouteFromUnderlay = &v
 }
 
 // GetLeakTenantHostRoutesToUnderlay returns the LeakTenantHostRoutesToUnderlay field value if set, zero value otherwise.
-func (o *VpcRoutingProfileDefinitionConfig) GetLeakTenantHostRoutesToUnderlay() bool {
+func (o *SiteRoutingProfileDefinitionConfig) GetLeakTenantHostRoutesToUnderlay() bool {
 	if o == nil || IsNil(o.LeakTenantHostRoutesToUnderlay) {
 		var ret bool
 		return ret
@@ -175,7 +175,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetLeakTenantHostRoutesToUnderlay() 
 
 // GetLeakTenantHostRoutesToUnderlayOk returns a tuple with the LeakTenantHostRoutesToUnderlay field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetLeakTenantHostRoutesToUnderlayOk() (*bool, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetLeakTenantHostRoutesToUnderlayOk() (*bool, bool) {
 	if o == nil || IsNil(o.LeakTenantHostRoutesToUnderlay) {
 		return nil, false
 	}
@@ -183,7 +183,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetLeakTenantHostRoutesToUnderlayOk(
 }
 
 // HasLeakTenantHostRoutesToUnderlay returns a boolean if a field has been set.
-func (o *VpcRoutingProfileDefinitionConfig) HasLeakTenantHostRoutesToUnderlay() bool {
+func (o *SiteRoutingProfileDefinitionConfig) HasLeakTenantHostRoutesToUnderlay() bool {
 	if o != nil && !IsNil(o.LeakTenantHostRoutesToUnderlay) {
 		return true
 	}
@@ -192,12 +192,12 @@ func (o *VpcRoutingProfileDefinitionConfig) HasLeakTenantHostRoutesToUnderlay() 
 }
 
 // SetLeakTenantHostRoutesToUnderlay gets a reference to the given bool and assigns it to the LeakTenantHostRoutesToUnderlay field.
-func (o *VpcRoutingProfileDefinitionConfig) SetLeakTenantHostRoutesToUnderlay(v bool) {
+func (o *SiteRoutingProfileDefinitionConfig) SetLeakTenantHostRoutesToUnderlay(v bool) {
 	o.LeakTenantHostRoutesToUnderlay = &v
 }
 
 // GetTenantLeakCommunitiesAccepted returns the TenantLeakCommunitiesAccepted field value if set, zero value otherwise.
-func (o *VpcRoutingProfileDefinitionConfig) GetTenantLeakCommunitiesAccepted() bool {
+func (o *SiteRoutingProfileDefinitionConfig) GetTenantLeakCommunitiesAccepted() bool {
 	if o == nil || IsNil(o.TenantLeakCommunitiesAccepted) {
 		var ret bool
 		return ret
@@ -207,7 +207,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetTenantLeakCommunitiesAccepted() b
 
 // GetTenantLeakCommunitiesAcceptedOk returns a tuple with the TenantLeakCommunitiesAccepted field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetTenantLeakCommunitiesAcceptedOk() (*bool, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetTenantLeakCommunitiesAcceptedOk() (*bool, bool) {
 	if o == nil || IsNil(o.TenantLeakCommunitiesAccepted) {
 		return nil, false
 	}
@@ -215,7 +215,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetTenantLeakCommunitiesAcceptedOk()
 }
 
 // HasTenantLeakCommunitiesAccepted returns a boolean if a field has been set.
-func (o *VpcRoutingProfileDefinitionConfig) HasTenantLeakCommunitiesAccepted() bool {
+func (o *SiteRoutingProfileDefinitionConfig) HasTenantLeakCommunitiesAccepted() bool {
 	if o != nil && !IsNil(o.TenantLeakCommunitiesAccepted) {
 		return true
 	}
@@ -224,12 +224,12 @@ func (o *VpcRoutingProfileDefinitionConfig) HasTenantLeakCommunitiesAccepted() b
 }
 
 // SetTenantLeakCommunitiesAccepted gets a reference to the given bool and assigns it to the TenantLeakCommunitiesAccepted field.
-func (o *VpcRoutingProfileDefinitionConfig) SetTenantLeakCommunitiesAccepted(v bool) {
+func (o *SiteRoutingProfileDefinitionConfig) SetTenantLeakCommunitiesAccepted(v bool) {
 	o.TenantLeakCommunitiesAccepted = &v
 }
 
 // GetAcceptedLeaksFromUnderlay returns the AcceptedLeaksFromUnderlay field value if set, zero value otherwise.
-func (o *VpcRoutingProfileDefinitionConfig) GetAcceptedLeaksFromUnderlay() []string {
+func (o *SiteRoutingProfileDefinitionConfig) GetAcceptedLeaksFromUnderlay() []string {
 	if o == nil || IsNil(o.AcceptedLeaksFromUnderlay) {
 		var ret []string
 		return ret
@@ -239,7 +239,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetAcceptedLeaksFromUnderlay() []str
 
 // GetAcceptedLeaksFromUnderlayOk returns a tuple with the AcceptedLeaksFromUnderlay field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetAcceptedLeaksFromUnderlayOk() ([]string, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetAcceptedLeaksFromUnderlayOk() ([]string, bool) {
 	if o == nil || IsNil(o.AcceptedLeaksFromUnderlay) {
 		return nil, false
 	}
@@ -247,7 +247,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetAcceptedLeaksFromUnderlayOk() ([]
 }
 
 // HasAcceptedLeaksFromUnderlay returns a boolean if a field has been set.
-func (o *VpcRoutingProfileDefinitionConfig) HasAcceptedLeaksFromUnderlay() bool {
+func (o *SiteRoutingProfileDefinitionConfig) HasAcceptedLeaksFromUnderlay() bool {
 	if o != nil && !IsNil(o.AcceptedLeaksFromUnderlay) {
 		return true
 	}
@@ -256,12 +256,12 @@ func (o *VpcRoutingProfileDefinitionConfig) HasAcceptedLeaksFromUnderlay() bool 
 }
 
 // SetAcceptedLeaksFromUnderlay gets a reference to the given []string and assigns it to the AcceptedLeaksFromUnderlay field.
-func (o *VpcRoutingProfileDefinitionConfig) SetAcceptedLeaksFromUnderlay(v []string) {
+func (o *SiteRoutingProfileDefinitionConfig) SetAcceptedLeaksFromUnderlay(v []string) {
 	o.AcceptedLeaksFromUnderlay = v
 }
 
 // GetAllowedAnycastPrefixes returns the AllowedAnycastPrefixes field value if set, zero value otherwise.
-func (o *VpcRoutingProfileDefinitionConfig) GetAllowedAnycastPrefixes() []string {
+func (o *SiteRoutingProfileDefinitionConfig) GetAllowedAnycastPrefixes() []string {
 	if o == nil || IsNil(o.AllowedAnycastPrefixes) {
 		var ret []string
 		return ret
@@ -271,7 +271,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetAllowedAnycastPrefixes() []string
 
 // GetAllowedAnycastPrefixesOk returns a tuple with the AllowedAnycastPrefixes field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetAllowedAnycastPrefixesOk() ([]string, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetAllowedAnycastPrefixesOk() ([]string, bool) {
 	if o == nil || IsNil(o.AllowedAnycastPrefixes) {
 		return nil, false
 	}
@@ -279,7 +279,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetAllowedAnycastPrefixesOk() ([]str
 }
 
 // HasAllowedAnycastPrefixes returns a boolean if a field has been set.
-func (o *VpcRoutingProfileDefinitionConfig) HasAllowedAnycastPrefixes() bool {
+func (o *SiteRoutingProfileDefinitionConfig) HasAllowedAnycastPrefixes() bool {
 	if o != nil && !IsNil(o.AllowedAnycastPrefixes) {
 		return true
 	}
@@ -288,13 +288,13 @@ func (o *VpcRoutingProfileDefinitionConfig) HasAllowedAnycastPrefixes() bool {
 }
 
 // SetAllowedAnycastPrefixes gets a reference to the given []string and assigns it to the AllowedAnycastPrefixes field.
-func (o *VpcRoutingProfileDefinitionConfig) SetAllowedAnycastPrefixes(v []string) {
+func (o *SiteRoutingProfileDefinitionConfig) SetAllowedAnycastPrefixes(v []string) {
 	o.AllowedAnycastPrefixes = v
 }
 
 // GetInternal returns the Internal field value
 // If the value is explicit nil, the zero value for bool will be returned
-func (o *VpcRoutingProfileDefinitionConfig) GetInternal() bool {
+func (o *SiteRoutingProfileDefinitionConfig) GetInternal() bool {
 	if o == nil || o.Internal.Get() == nil {
 		var ret bool
 		return ret
@@ -306,7 +306,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetInternal() bool {
 // GetInternalOk returns a tuple with the Internal field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *VpcRoutingProfileDefinitionConfig) GetInternalOk() (*bool, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetInternalOk() (*bool, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -314,13 +314,13 @@ func (o *VpcRoutingProfileDefinitionConfig) GetInternalOk() (*bool, bool) {
 }
 
 // SetInternal sets field value
-func (o *VpcRoutingProfileDefinitionConfig) SetInternal(v bool) {
+func (o *SiteRoutingProfileDefinitionConfig) SetInternal(v bool) {
 	o.Internal.Set(&v)
 }
 
 // GetAccessTier returns the AccessTier field value
 // If the value is explicit nil, the zero value for int64 will be returned
-func (o *VpcRoutingProfileDefinitionConfig) GetAccessTier() int64 {
+func (o *SiteRoutingProfileDefinitionConfig) GetAccessTier() int64 {
 	if o == nil || o.AccessTier.Get() == nil {
 		var ret int64
 		return ret
@@ -332,7 +332,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetAccessTier() int64 {
 // GetAccessTierOk returns a tuple with the AccessTier field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *VpcRoutingProfileDefinitionConfig) GetAccessTierOk() (*int64, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetAccessTierOk() (*int64, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -340,12 +340,12 @@ func (o *VpcRoutingProfileDefinitionConfig) GetAccessTierOk() (*int64, bool) {
 }
 
 // SetAccessTier sets field value
-func (o *VpcRoutingProfileDefinitionConfig) SetAccessTier(v int64) {
+func (o *SiteRoutingProfileDefinitionConfig) SetAccessTier(v int64) {
 	o.AccessTier.Set(&v)
 }
 
 // GetTenantPrefixOverlapEligible returns the TenantPrefixOverlapEligible field value
-func (o *VpcRoutingProfileDefinitionConfig) GetTenantPrefixOverlapEligible() bool {
+func (o *SiteRoutingProfileDefinitionConfig) GetTenantPrefixOverlapEligible() bool {
 	if o == nil {
 		var ret bool
 		return ret
@@ -356,7 +356,7 @@ func (o *VpcRoutingProfileDefinitionConfig) GetTenantPrefixOverlapEligible() boo
 
 // GetTenantPrefixOverlapEligibleOk returns a tuple with the TenantPrefixOverlapEligible field value
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinitionConfig) GetTenantPrefixOverlapEligibleOk() (*bool, bool) {
+func (o *SiteRoutingProfileDefinitionConfig) GetTenantPrefixOverlapEligibleOk() (*bool, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -364,11 +364,11 @@ func (o *VpcRoutingProfileDefinitionConfig) GetTenantPrefixOverlapEligibleOk() (
 }
 
 // SetTenantPrefixOverlapEligible sets field value
-func (o *VpcRoutingProfileDefinitionConfig) SetTenantPrefixOverlapEligible(v bool) {
+func (o *SiteRoutingProfileDefinitionConfig) SetTenantPrefixOverlapEligible(v bool) {
 	o.TenantPrefixOverlapEligible = v
 }
 
-func (o VpcRoutingProfileDefinitionConfig) MarshalJSON() ([]byte, error) {
+func (o SiteRoutingProfileDefinitionConfig) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
 		return []byte{}, err
@@ -376,7 +376,7 @@ func (o VpcRoutingProfileDefinitionConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(toSerialize)
 }
 
-func (o VpcRoutingProfileDefinitionConfig) ToMap() (map[string]interface{}, error) {
+func (o SiteRoutingProfileDefinitionConfig) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	if !IsNil(o.RouteTargetImports) {
 		toSerialize["routeTargetImports"] = o.RouteTargetImports
@@ -405,7 +405,7 @@ func (o VpcRoutingProfileDefinitionConfig) ToMap() (map[string]interface{}, erro
 	return toSerialize, nil
 }
 
-func (o *VpcRoutingProfileDefinitionConfig) UnmarshalJSON(data []byte) (err error) {
+func (o *SiteRoutingProfileDefinitionConfig) UnmarshalJSON(data []byte) (err error) {
 	// This validates that all required properties are included in the JSON object
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
@@ -434,52 +434,52 @@ func (o *VpcRoutingProfileDefinitionConfig) UnmarshalJSON(data []byte) (err erro
 		}
 	}
 
-	varVpcRoutingProfileDefinitionConfig := _VpcRoutingProfileDefinitionConfig{}
+	varSiteRoutingProfileDefinitionConfig := _SiteRoutingProfileDefinitionConfig{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varVpcRoutingProfileDefinitionConfig)
+	err = decoder.Decode(&varSiteRoutingProfileDefinitionConfig)
 
 	if err != nil {
 		return err
 	}
 
-	*o = VpcRoutingProfileDefinitionConfig(varVpcRoutingProfileDefinitionConfig)
+	*o = SiteRoutingProfileDefinitionConfig(varSiteRoutingProfileDefinitionConfig)
 
 	return err
 }
 
-type NullableVpcRoutingProfileDefinitionConfig struct {
-	value *VpcRoutingProfileDefinitionConfig
+type NullableSiteRoutingProfileDefinitionConfig struct {
+	value *SiteRoutingProfileDefinitionConfig
 	isSet bool
 }
 
-func (v NullableVpcRoutingProfileDefinitionConfig) Get() *VpcRoutingProfileDefinitionConfig {
+func (v NullableSiteRoutingProfileDefinitionConfig) Get() *SiteRoutingProfileDefinitionConfig {
 	return v.value
 }
 
-func (v *NullableVpcRoutingProfileDefinitionConfig) Set(val *VpcRoutingProfileDefinitionConfig) {
+func (v *NullableSiteRoutingProfileDefinitionConfig) Set(val *SiteRoutingProfileDefinitionConfig) {
 	v.value = val
 	v.isSet = true
 }
 
-func (v NullableVpcRoutingProfileDefinitionConfig) IsSet() bool {
+func (v NullableSiteRoutingProfileDefinitionConfig) IsSet() bool {
 	return v.isSet
 }
 
-func (v *NullableVpcRoutingProfileDefinitionConfig) Unset() {
+func (v *NullableSiteRoutingProfileDefinitionConfig) Unset() {
 	v.value = nil
 	v.isSet = false
 }
 
-func NewNullableVpcRoutingProfileDefinitionConfig(val *VpcRoutingProfileDefinitionConfig) *NullableVpcRoutingProfileDefinitionConfig {
-	return &NullableVpcRoutingProfileDefinitionConfig{value: val, isSet: true}
+func NewNullableSiteRoutingProfileDefinitionConfig(val *SiteRoutingProfileDefinitionConfig) *NullableSiteRoutingProfileDefinitionConfig {
+	return &NullableSiteRoutingProfileDefinitionConfig{value: val, isSet: true}
 }
 
-func (v NullableVpcRoutingProfileDefinitionConfig) MarshalJSON() ([]byte, error) {
+func (v NullableSiteRoutingProfileDefinitionConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(v.value)
 }
 
-func (v *NullableVpcRoutingProfileDefinitionConfig) UnmarshalJSON(src []byte) error {
+func (v *NullableSiteRoutingProfileDefinitionConfig) UnmarshalJSON(src []byte) error {
 	v.isSet = true
 	return json.Unmarshal(src, &v.value)
 }

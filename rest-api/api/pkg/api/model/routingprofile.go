@@ -249,36 +249,36 @@ func checkVpcRoutingVersionAdvanced(before, after string) error {
 	return nil
 }
 
-// APIVpcRoutingProfileGetAllRequest selects a Site's configured profile definitions.
-type APIVpcRoutingProfileGetAllRequest struct {
+// APISiteRoutingProfileDefinitionGetAllRequest selects a Site's configured profile definitions.
+type APISiteRoutingProfileDefinitionGetAllRequest struct {
 	SiteID            string  `query:"siteId"`
 	Internal          *bool   `query:"internal"`
 	MinimumAccessTier *uint32 `query:"minimumAccessTier"`
 }
 
 // Validate requires an explicit Site for these site-local definitions.
-func (r *APIVpcRoutingProfileGetAllRequest) Validate() error {
+func (r *APISiteRoutingProfileDefinitionGetAllRequest) Validate() error {
 	return validation.ValidateStruct(r,
 		validation.Field(&r.SiteID, validation.Required, validationis.UUID),
 	)
 }
 
 // ToProto preserves omitted filters and explicit false or zero values.
-func (r *APIVpcRoutingProfileGetAllRequest) ToProto() *corev1.RoutingProfileSearchFilter {
+func (r *APISiteRoutingProfileDefinitionGetAllRequest) ToProto() *corev1.RoutingProfileSearchFilter {
 	return &corev1.RoutingProfileSearchFilter{
 		Internal:          r.Internal,
 		MinimumAccessTier: r.MinimumAccessTier,
 	}
 }
 
-// APIVpcRoutingProfileDefinition is a named base definition, before VPC overrides.
-type APIVpcRoutingProfileDefinition struct {
-	Name   string                               `json:"name"`
-	Config APIVpcRoutingProfileDefinitionConfig `json:"config"`
+// APISiteRoutingProfileDefinition is a named base definition, before VPC overrides.
+type APISiteRoutingProfileDefinition struct {
+	Name   string                                `json:"name"`
+	Config APISiteRoutingProfileDefinitionConfig `json:"config"`
 }
 
-// APIVpcRoutingProfileDefinitionConfig preserves unset versus explicit values.
-type APIVpcRoutingProfileDefinitionConfig struct {
+// APISiteRoutingProfileDefinitionConfig preserves unset versus explicit values.
+type APISiteRoutingProfileDefinitionConfig struct {
 	APIVpcRoutingProfileOverrides
 	Internal                    *bool   `json:"internal"`
 	AccessTier                  *uint32 `json:"accessTier"`
@@ -286,8 +286,8 @@ type APIVpcRoutingProfileDefinitionConfig struct {
 }
 
 // FromProto maps every configured property without applying effective defaults.
-func (p *APIVpcRoutingProfileDefinition) FromProto(raw *corev1.NamedRoutingProfile) {
-	*p = APIVpcRoutingProfileDefinition{}
+func (p *APISiteRoutingProfileDefinition) FromProto(raw *corev1.NamedRoutingProfile) {
+	*p = APISiteRoutingProfileDefinition{}
 	if raw == nil {
 		return
 	}
@@ -338,4 +338,60 @@ func (p *APIVpcRoutingProfileDefinition) FromProto(raw *corev1.NamedRoutingProfi
 	p.Config.Internal = config.Internal
 	p.Config.AccessTier = config.AccessTier
 	p.Config.TenantPrefixOverlapEligible = config.TenantPrefixOverlapEligible
+}
+
+// APITenantRoutingProfile describes the routing profiles a Tenant may select
+// for VPC creation at one Site.
+type APITenantRoutingProfile struct {
+	// DefaultRoutingProfile is the profile Core applies when a VPC omits routingProfile.
+	DefaultRoutingProfile string `json:"defaultRoutingProfile"`
+	// PermittedRoutingProfiles contains the profiles this Tenant may choose during VPC creation.
+	// Choosing DefaultRoutingProfile inherits it without sending an explicit override.
+	PermittedRoutingProfiles []string `json:"permittedRoutingProfiles"`
+}
+
+// FromProto populates the REST response from Core's Tenant lookup. When the
+// Tenant lacks the site-scoped write privilege, only its inheritable default is
+// exposed as selectable.
+func (atrp *APITenantRoutingProfile) FromProto(response *corev1.FindTenantResponse, allowAlternatives bool) {
+	*atrp = APITenantRoutingProfile{PermittedRoutingProfiles: []string{}}
+	if response == nil || response.GetTenant() == nil {
+		return
+	}
+
+	atrp.DefaultRoutingProfile = NormalizeAPIVpcRoutingProfileFromSite(response.GetTenant().GetRoutingProfileType())
+	if !allowAlternatives {
+		if atrp.DefaultRoutingProfile != "" {
+			atrp.PermittedRoutingProfiles = append(atrp.PermittedRoutingProfiles, atrp.DefaultRoutingProfile)
+		}
+		return
+	}
+
+	for _, profile := range response.GetPermittedRoutingProfileTypes() {
+		atrp.PermittedRoutingProfiles = append(atrp.PermittedRoutingProfiles, NormalizeAPIVpcRoutingProfileFromSite(profile))
+	}
+}
+
+// APITenantRoutingProfileUpdateRequest changes a Tenant's default at one Site.
+type APITenantRoutingProfileUpdateRequest struct {
+	SiteID                string `json:"siteId"`
+	DefaultRoutingProfile string `json:"defaultRoutingProfile"`
+}
+
+// Validate requires a Site and a nonempty configured profile name.
+func (r *APITenantRoutingProfileUpdateRequest) Validate() error {
+	return validation.ValidateStruct(r,
+		validation.Field(&r.SiteID, validation.Required, validationis.UUID),
+		validation.Field(&r.DefaultRoutingProfile, validation.Required),
+	)
+}
+
+// ToProto preserves the observed metadata and guards it with the shared Tenant version.
+func (r *APITenantRoutingProfileUpdateRequest) ToProto(tenant *corev1.Tenant) *corev1.UpdateTenantRequest {
+	return &corev1.UpdateTenantRequest{
+		OrganizationId:     tenant.GetOrganizationId(),
+		Metadata:           tenant.GetMetadata(),
+		IfVersionMatch:     cutil.GetPtr(tenant.GetVersion()),
+		RoutingProfileType: cutil.GetPtr(NormalizeAPIVpcRoutingProfileForSite(r.DefaultRoutingProfile)),
+	}
 }

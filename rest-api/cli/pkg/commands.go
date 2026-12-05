@@ -237,16 +237,19 @@ var commandPathAliases = map[string][]string{
 // commandPathReplacements moves operations to reviewed resource paths without
 // retaining the generated path. Use this when an operation changes tag so its
 // old top-level resource and the synthetic path under the new tag both need to
-// disappear.
+// disappear, or when related operations need one reviewed group.
 var commandPathReplacements = map[string][]string{
-	"factory-reset-tray":                 {"tray", "factory-reset"},
-	"factory-reset-nvlink-domain":        {"domain", "nvlink", "factory-reset"},
-	"get-tenant-routing-profile":         {"tenant", "routing-profile", "get"},
-	"get-all-machine-validation-results": {"machine", "validation", "results", "list"},
-	"get-all-machine-validation-runs":    {"machine", "validation", "runs", "list"},
-	"reprovision-machine-dpu":            {"machine", "dpu", "reprovision"},
-	"reset-machine-bmc":                  {"machine", "bmc", "reset"},
-	"start-machine-validation":           {"machine", "validation", "start"},
+	"factory-reset-tray":                    {"tray", "factory-reset"},
+	"factory-reset-nvlink-domain":           {"domain", "nvlink", "factory-reset"},
+	"get-tenant-routing-profile":            {"tenant", "routing-profile", "get"},
+	"get-current-tenant-routing-profile":    {"tenant", "routing-profile", "current"},
+	"update-tenant-routing-profile":         {"tenant", "routing-profile", "update"},
+	"update-current-tenant-routing-profile": {"tenant", "routing-profile", "update-current"},
+	"get-all-machine-validation-results":    {"machine", "validation", "results", "list"},
+	"get-all-machine-validation-runs":       {"machine", "validation", "runs", "list"},
+	"reprovision-machine-dpu":               {"machine", "dpu", "reprovision"},
+	"reset-machine-bmc":                     {"machine", "bmc", "reset"},
+	"start-machine-validation":              {"machine", "validation", "start"},
 }
 
 // additionalCommandPathAliases preserves established command paths when an

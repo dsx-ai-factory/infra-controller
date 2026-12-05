@@ -606,7 +606,7 @@ func (r ApiGetAllSiteRoutingProfileDefinitionRequest) OrderBy(orderBy string) Ap
 	return r
 }
 
-func (r ApiGetAllSiteRoutingProfileDefinitionRequest) Execute() ([]VpcRoutingProfileDefinition, *http.Response, error) {
+func (r ApiGetAllSiteRoutingProfileDefinitionRequest) Execute() ([]SiteRoutingProfileDefinition, *http.Response, error) {
 	return r.ApiService.GetAllSiteRoutingProfileDefinitionExecute(r)
 }
 
@@ -634,13 +634,13 @@ func (a *SiteAPIService) GetAllSiteRoutingProfileDefinition(ctx context.Context,
 
 // Execute executes the request
 //
-//	@return []VpcRoutingProfileDefinition
-func (a *SiteAPIService) GetAllSiteRoutingProfileDefinitionExecute(r ApiGetAllSiteRoutingProfileDefinitionRequest) ([]VpcRoutingProfileDefinition, *http.Response, error) {
+//	@return []SiteRoutingProfileDefinition
+func (a *SiteAPIService) GetAllSiteRoutingProfileDefinitionExecute(r ApiGetAllSiteRoutingProfileDefinitionRequest) ([]SiteRoutingProfileDefinition, *http.Response, error) {
 	var (
 		localVarHTTPMethod  = http.MethodGet
 		localVarPostBody    interface{}
 		formFiles           []formFile
-		localVarReturnValue []VpcRoutingProfileDefinition
+		localVarReturnValue []SiteRoutingProfileDefinition
 	)
 
 	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "SiteAPIService.GetAllSiteRoutingProfileDefinition")
@@ -955,7 +955,7 @@ func (r ApiGetSiteRoutingProfileDefinitionRequest) SiteId(siteId string) ApiGetS
 	return r
 }
 
-func (r ApiGetSiteRoutingProfileDefinitionRequest) Execute() (*VpcRoutingProfileDefinition, *http.Response, error) {
+func (r ApiGetSiteRoutingProfileDefinitionRequest) Execute() (*SiteRoutingProfileDefinition, *http.Response, error) {
 	return r.ApiService.GetSiteRoutingProfileDefinitionExecute(r)
 }
 
@@ -985,13 +985,13 @@ func (a *SiteAPIService) GetSiteRoutingProfileDefinition(ctx context.Context, or
 
 // Execute executes the request
 //
-//	@return VpcRoutingProfileDefinition
-func (a *SiteAPIService) GetSiteRoutingProfileDefinitionExecute(r ApiGetSiteRoutingProfileDefinitionRequest) (*VpcRoutingProfileDefinition, *http.Response, error) {
+//	@return SiteRoutingProfileDefinition
+func (a *SiteAPIService) GetSiteRoutingProfileDefinitionExecute(r ApiGetSiteRoutingProfileDefinitionRequest) (*SiteRoutingProfileDefinition, *http.Response, error) {
 	var (
 		localVarHTTPMethod  = http.MethodGet
 		localVarPostBody    interface{}
 		formFiles           []formFile
-		localVarReturnValue *VpcRoutingProfileDefinition
+		localVarReturnValue *SiteRoutingProfileDefinition
 	)
 
 	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "SiteAPIService.GetSiteRoutingProfileDefinition")

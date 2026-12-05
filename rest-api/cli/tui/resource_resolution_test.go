@@ -497,7 +497,7 @@ func testResolveGeneratedPathParameters_ExplicitDiscoveryValues(t *testing.T) {
 	}
 }
 
-func TestGeneratedRoutingProfileDefinitionGet(t *testing.T) {
+func TestSession_ResolveGeneratedResource(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		scope     string

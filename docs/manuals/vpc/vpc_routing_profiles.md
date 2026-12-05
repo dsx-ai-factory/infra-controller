@@ -230,6 +230,8 @@ nico-admin-cli routing-profile show
 
 Use one of the returned names as the `-p` value.
 
+Through REST, a `PROVIDER_ADMIN` or `PROVIDER_VIEWER` whose Provider owns the Site can list the same definitions with `GET /v2/org/{org}/nico/site/routing-profile?siteId=<site-id>` or retrieve one with `GET /v2/org/{org}/nico/site/routing-profile/{profileName}?siteId=<site-id>`. The optional `internal` and `minimumAccessTier` query parameters filter the list. A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site can also use these endpoints for profiles whose access tier is numerically greater than or equal to that of the Tenant's default profile. The list omits other profiles. Retrieving one by name, or setting `minimumAccessTier` below the default's tier, fails with HTTP 403. Use a returned `name` as `defaultRoutingProfile` in the [REST update](#using-the-rest-api).
+
 This is the recommended workflow for changing a tenant's routing profile using the admin-cli:
 
 1. Review the current tenant record:
@@ -253,6 +255,30 @@ nico-admin-cli tenant update <tenant-org> -p INTERNAL -v <current-version>
 This flag is optional. It is not a verbosity setting, but is used for optimistic concurrency checking and causes the update to be rejected if the tenant record has changed since it was last reviewed.
 
 If the tenant still has active FNN VPCs, the command will fail. In this case, the existing FNN VPCs must be removed before the tenant routing profile can be changed.
+
+### Using the REST API
+
+The REST API changes a Tenant's default routing profile at one Site, which must be Registered with native networking enabled. If the Tenant has active FNN VPCs, or the Tenant changes concurrently, the request fails with HTTP 412; REST does not retry it.
+
+A `PROVIDER_ADMIN` updates a Tenant by its REST Tenant ID. The Provider must own the Site, and the Tenant must have a Ready Tenant Account with that Provider. Replace the example host, organization, IDs, and bearer token with your deployment's values:
+
+```http
+PATCH /v2/org/example-provider/nico/tenant/12345678-1234-5678-90ab-cdef01234567/routing-profile HTTP/1.1
+Host: api.example.com
+Authorization: Bearer <access-token>
+Content-Type: application/json
+
+{
+  "siteId": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+  "defaultRoutingProfile": "internal"
+}
+```
+
+A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site can change its own default by sending the same body to `PATCH /v2/org/{org}/nico/tenant/current/routing-profile`, or to the Tenant ID path with its own ID. The Tenant can select only a profile whose access tier is numerically greater than or equal to that of its current default; otherwise, the request fails with HTTP 403. An unset access tier counts as zero. After a Tenant moves to a numerically higher tier, which grants narrower access, it cannot select a broader profile again; only the Provider can restore one. When a user with both `TENANT_ADMIN` and `PROVIDER_ADMIN` updates the org's own Tenant by ID, the Provider rules apply if the Provider owns the Site and has a Ready account with that Tenant; otherwise, the Tenant rules apply.
+
+REST translates `external`, `internal`, and `privileged-internal` to `EXTERNAL`, `INTERNAL`, and `PRIVILEGED_INTERNAL`; other configured names pass through unchanged. A Provider request for a profile that the Site does not define fails with HTTP 400. A Tenant request for such a profile fails with HTTP 403, because the profile is not among those the Tenant may select.
+
+HTTP 200 returns the new `defaultRoutingProfile` and the `permittedRoutingProfiles` the Tenant may select when creating a VPC. The list contains only the default unless the Tenant has effective TargetedInstanceCreation at the Site. If the update commits but the permitted profiles cannot be retrieved afterward, the request fails with the retrieval error, and its message states that the default was updated. If a submitted update fails with HTTP 500, 503, or 504, it may have committed. Before submitting another request, retrieve the Tenant's profiles by sending `GET` to the same path with the `siteId` query parameter.
 
 ### Operational implication
 

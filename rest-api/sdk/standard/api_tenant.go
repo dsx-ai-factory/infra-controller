@@ -951,7 +951,7 @@ func (a *TenantAPIService) UpdateCurrentTenantRoutingProfileExecute(r ApiUpdateC
 	return localVarReturnValue, localVarHTTPResponse, nil
 }
 
-type ApiUpdateTenantDefaultRoutingProfileRequest struct {
+type ApiUpdateTenantRoutingProfileRequest struct {
 	ctx                               context.Context
 	ApiService                        *TenantAPIService
 	org                               string
@@ -959,17 +959,17 @@ type ApiUpdateTenantDefaultRoutingProfileRequest struct {
 	tenantRoutingProfileUpdateRequest *TenantRoutingProfileUpdateRequest
 }
 
-func (r ApiUpdateTenantDefaultRoutingProfileRequest) TenantRoutingProfileUpdateRequest(tenantRoutingProfileUpdateRequest TenantRoutingProfileUpdateRequest) ApiUpdateTenantDefaultRoutingProfileRequest {
+func (r ApiUpdateTenantRoutingProfileRequest) TenantRoutingProfileUpdateRequest(tenantRoutingProfileUpdateRequest TenantRoutingProfileUpdateRequest) ApiUpdateTenantRoutingProfileRequest {
 	r.tenantRoutingProfileUpdateRequest = &tenantRoutingProfileUpdateRequest
 	return r
 }
 
-func (r ApiUpdateTenantDefaultRoutingProfileRequest) Execute() (*TenantRoutingProfile, *http.Response, error) {
-	return r.ApiService.UpdateTenantDefaultRoutingProfileExecute(r)
+func (r ApiUpdateTenantRoutingProfileRequest) Execute() (*TenantRoutingProfile, *http.Response, error) {
+	return r.ApiService.UpdateTenantRoutingProfileExecute(r)
 }
 
 /*
-UpdateTenantDefaultRoutingProfile Update Tenant default routing profile
+UpdateTenantRoutingProfile Update Tenant default routing profile
 
 Change the Tenant's default VPC routing profile at one Site.
 
@@ -983,10 +983,10 @@ A `PROVIDER_ADMIN` can update a Tenant with a Ready account linked to the Provid
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the caller's Org
 	@param tenantId ID of the Tenant
-	@return ApiUpdateTenantDefaultRoutingProfileRequest
+	@return ApiUpdateTenantRoutingProfileRequest
 */
-func (a *TenantAPIService) UpdateTenantDefaultRoutingProfile(ctx context.Context, org string, tenantId string) ApiUpdateTenantDefaultRoutingProfileRequest {
-	return ApiUpdateTenantDefaultRoutingProfileRequest{
+func (a *TenantAPIService) UpdateTenantRoutingProfile(ctx context.Context, org string, tenantId string) ApiUpdateTenantRoutingProfileRequest {
+	return ApiUpdateTenantRoutingProfileRequest{
 		ApiService: a,
 		ctx:        ctx,
 		org:        org,
@@ -997,7 +997,7 @@ func (a *TenantAPIService) UpdateTenantDefaultRoutingProfile(ctx context.Context
 // Execute executes the request
 //
 //	@return TenantRoutingProfile
-func (a *TenantAPIService) UpdateTenantDefaultRoutingProfileExecute(r ApiUpdateTenantDefaultRoutingProfileRequest) (*TenantRoutingProfile, *http.Response, error) {
+func (a *TenantAPIService) UpdateTenantRoutingProfileExecute(r ApiUpdateTenantRoutingProfileRequest) (*TenantRoutingProfile, *http.Response, error) {
 	var (
 		localVarHTTPMethod  = http.MethodPatch
 		localVarPostBody    interface{}
@@ -1005,7 +1005,7 @@ func (a *TenantAPIService) UpdateTenantDefaultRoutingProfileExecute(r ApiUpdateT
 		localVarReturnValue *TenantRoutingProfile
 	)
 
-	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "TenantAPIService.UpdateTenantDefaultRoutingProfile")
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "TenantAPIService.UpdateTenantRoutingProfile")
 	if err != nil {
 		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
 	}

@@ -19,39 +19,39 @@ import (
 	"fmt"
 )
 
-// checks if the VpcRoutingProfileDefinition type satisfies the MappedNullable interface at compile time
-var _ MappedNullable = &VpcRoutingProfileDefinition{}
+// checks if the SiteRoutingProfileDefinition type satisfies the MappedNullable interface at compile time
+var _ MappedNullable = &SiteRoutingProfileDefinition{}
 
-// VpcRoutingProfileDefinition Full named base definition from the selected Site, before VPC overrides or effective defaults.
-type VpcRoutingProfileDefinition struct {
+// SiteRoutingProfileDefinition Full named base definition from the selected Site, before VPC overrides or effective defaults.
+type SiteRoutingProfileDefinition struct {
 	// Built-in profile names use the lowercase REST spelling. Custom names retain their configured case.
-	Name   string                            `json:"name"`
-	Config VpcRoutingProfileDefinitionConfig `json:"config"`
+	Name   string                             `json:"name"`
+	Config SiteRoutingProfileDefinitionConfig `json:"config"`
 }
 
-type _VpcRoutingProfileDefinition VpcRoutingProfileDefinition
+type _SiteRoutingProfileDefinition SiteRoutingProfileDefinition
 
-// NewVpcRoutingProfileDefinition instantiates a new VpcRoutingProfileDefinition object
+// NewSiteRoutingProfileDefinition instantiates a new SiteRoutingProfileDefinition object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewVpcRoutingProfileDefinition(name string, config VpcRoutingProfileDefinitionConfig) *VpcRoutingProfileDefinition {
-	this := VpcRoutingProfileDefinition{}
+func NewSiteRoutingProfileDefinition(name string, config SiteRoutingProfileDefinitionConfig) *SiteRoutingProfileDefinition {
+	this := SiteRoutingProfileDefinition{}
 	this.Name = name
 	this.Config = config
 	return &this
 }
 
-// NewVpcRoutingProfileDefinitionWithDefaults instantiates a new VpcRoutingProfileDefinition object
+// NewSiteRoutingProfileDefinitionWithDefaults instantiates a new SiteRoutingProfileDefinition object
 // This constructor will only assign default values to properties that have it defined,
 // but it doesn't guarantee that properties required by API are set
-func NewVpcRoutingProfileDefinitionWithDefaults() *VpcRoutingProfileDefinition {
-	this := VpcRoutingProfileDefinition{}
+func NewSiteRoutingProfileDefinitionWithDefaults() *SiteRoutingProfileDefinition {
+	this := SiteRoutingProfileDefinition{}
 	return &this
 }
 
 // GetName returns the Name field value
-func (o *VpcRoutingProfileDefinition) GetName() string {
+func (o *SiteRoutingProfileDefinition) GetName() string {
 	if o == nil {
 		var ret string
 		return ret
@@ -62,7 +62,7 @@ func (o *VpcRoutingProfileDefinition) GetName() string {
 
 // GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinition) GetNameOk() (*string, bool) {
+func (o *SiteRoutingProfileDefinition) GetNameOk() (*string, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -70,14 +70,14 @@ func (o *VpcRoutingProfileDefinition) GetNameOk() (*string, bool) {
 }
 
 // SetName sets field value
-func (o *VpcRoutingProfileDefinition) SetName(v string) {
+func (o *SiteRoutingProfileDefinition) SetName(v string) {
 	o.Name = v
 }
 
 // GetConfig returns the Config field value
-func (o *VpcRoutingProfileDefinition) GetConfig() VpcRoutingProfileDefinitionConfig {
+func (o *SiteRoutingProfileDefinition) GetConfig() SiteRoutingProfileDefinitionConfig {
 	if o == nil {
-		var ret VpcRoutingProfileDefinitionConfig
+		var ret SiteRoutingProfileDefinitionConfig
 		return ret
 	}
 
@@ -86,7 +86,7 @@ func (o *VpcRoutingProfileDefinition) GetConfig() VpcRoutingProfileDefinitionCon
 
 // GetConfigOk returns a tuple with the Config field value
 // and a boolean to check if the value has been set.
-func (o *VpcRoutingProfileDefinition) GetConfigOk() (*VpcRoutingProfileDefinitionConfig, bool) {
+func (o *SiteRoutingProfileDefinition) GetConfigOk() (*SiteRoutingProfileDefinitionConfig, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -94,11 +94,11 @@ func (o *VpcRoutingProfileDefinition) GetConfigOk() (*VpcRoutingProfileDefinitio
 }
 
 // SetConfig sets field value
-func (o *VpcRoutingProfileDefinition) SetConfig(v VpcRoutingProfileDefinitionConfig) {
+func (o *SiteRoutingProfileDefinition) SetConfig(v SiteRoutingProfileDefinitionConfig) {
 	o.Config = v
 }
 
-func (o VpcRoutingProfileDefinition) MarshalJSON() ([]byte, error) {
+func (o SiteRoutingProfileDefinition) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
 		return []byte{}, err
@@ -106,14 +106,14 @@ func (o VpcRoutingProfileDefinition) MarshalJSON() ([]byte, error) {
 	return json.Marshal(toSerialize)
 }
 
-func (o VpcRoutingProfileDefinition) ToMap() (map[string]interface{}, error) {
+func (o SiteRoutingProfileDefinition) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["name"] = o.Name
 	toSerialize["config"] = o.Config
 	return toSerialize, nil
 }
 
-func (o *VpcRoutingProfileDefinition) UnmarshalJSON(data []byte) (err error) {
+func (o *SiteRoutingProfileDefinition) UnmarshalJSON(data []byte) (err error) {
 	// This validates that all required properties are included in the JSON object
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
@@ -136,52 +136,52 @@ func (o *VpcRoutingProfileDefinition) UnmarshalJSON(data []byte) (err error) {
 		}
 	}
 
-	varVpcRoutingProfileDefinition := _VpcRoutingProfileDefinition{}
+	varSiteRoutingProfileDefinition := _SiteRoutingProfileDefinition{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varVpcRoutingProfileDefinition)
+	err = decoder.Decode(&varSiteRoutingProfileDefinition)
 
 	if err != nil {
 		return err
 	}
 
-	*o = VpcRoutingProfileDefinition(varVpcRoutingProfileDefinition)
+	*o = SiteRoutingProfileDefinition(varSiteRoutingProfileDefinition)
 
 	return err
 }
 
-type NullableVpcRoutingProfileDefinition struct {
-	value *VpcRoutingProfileDefinition
+type NullableSiteRoutingProfileDefinition struct {
+	value *SiteRoutingProfileDefinition
 	isSet bool
 }
 
-func (v NullableVpcRoutingProfileDefinition) Get() *VpcRoutingProfileDefinition {
+func (v NullableSiteRoutingProfileDefinition) Get() *SiteRoutingProfileDefinition {
 	return v.value
 }
 
-func (v *NullableVpcRoutingProfileDefinition) Set(val *VpcRoutingProfileDefinition) {
+func (v *NullableSiteRoutingProfileDefinition) Set(val *SiteRoutingProfileDefinition) {
 	v.value = val
 	v.isSet = true
 }
 
-func (v NullableVpcRoutingProfileDefinition) IsSet() bool {
+func (v NullableSiteRoutingProfileDefinition) IsSet() bool {
 	return v.isSet
 }
 
-func (v *NullableVpcRoutingProfileDefinition) Unset() {
+func (v *NullableSiteRoutingProfileDefinition) Unset() {
 	v.value = nil
 	v.isSet = false
 }
 
-func NewNullableVpcRoutingProfileDefinition(val *VpcRoutingProfileDefinition) *NullableVpcRoutingProfileDefinition {
-	return &NullableVpcRoutingProfileDefinition{value: val, isSet: true}
+func NewNullableSiteRoutingProfileDefinition(val *SiteRoutingProfileDefinition) *NullableSiteRoutingProfileDefinition {
+	return &NullableSiteRoutingProfileDefinition{value: val, isSet: true}
 }
 
-func (v NullableVpcRoutingProfileDefinition) MarshalJSON() ([]byte, error) {
+func (v NullableSiteRoutingProfileDefinition) MarshalJSON() ([]byte, error) {
 	return json.Marshal(v.value)
 }
 
-func (v *NullableVpcRoutingProfileDefinition) UnmarshalJSON(src []byte) error {
+func (v *NullableSiteRoutingProfileDefinition) UnmarshalJSON(src []byte) error {
 	v.isSet = true
 	return json.Unmarshal(src, &v.value)
 }

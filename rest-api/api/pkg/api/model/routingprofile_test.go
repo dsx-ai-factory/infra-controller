@@ -300,7 +300,7 @@ func routingReleaseProto() *corev1.VpcReleaseInactiveVniResult {
 	}
 }
 
-func TestAPIVpcRoutingProfileDefinition_FromProto(t *testing.T) {
+func TestAPISiteRoutingProfileDefinition_FromProto(t *testing.T) {
 	cases := []struct {
 		name   string
 		config *corev1.NamedRoutingProfileConfig
@@ -345,7 +345,7 @@ func TestAPIVpcRoutingProfileDefinition_FromProto(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var profile APIVpcRoutingProfileDefinition
+			var profile APISiteRoutingProfileDefinition
 			profile.FromProto(&corev1.NamedRoutingProfile{
 				Name:   "exact-name",
 				Config: tc.config,
@@ -394,7 +394,7 @@ func TestAPIVpcRoutingProfileDefinition_FromProto(t *testing.T) {
 	}
 }
 
-func TestVpcRoutingProfileDefinitionConfig_UnmarshalJSON(t *testing.T) {
+func TestSiteRoutingProfileDefinitionConfig_UnmarshalJSON(t *testing.T) {
 	cases := []struct {
 		name    string
 		payload string
@@ -418,13 +418,13 @@ func TestVpcRoutingProfileDefinitionConfig_UnmarshalJSON(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var config standard.VpcRoutingProfileDefinitionConfig
+			var config standard.SiteRoutingProfileDefinitionConfig
 			assert.EqualError(t, json.Unmarshal([]byte(tc.payload), &config), "no value given for required property "+tc.field)
 		})
 	}
 }
 
-func TestAPIVpcRoutingProfileGetAllRequest_Validate(t *testing.T) {
+func TestAPISiteRoutingProfileDefinitionGetAllRequest_Validate(t *testing.T) {
 	cases := []struct {
 		name   string
 		siteID string
@@ -445,16 +445,16 @@ func TestAPIVpcRoutingProfileGetAllRequest_Validate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := APIVpcRoutingProfileGetAllRequest{SiteID: tc.siteID}
+			req := APISiteRoutingProfileDefinitionGetAllRequest{SiteID: tc.siteID}
 			assert.Equal(t, tc.valid, req.Validate() == nil)
 		})
 	}
 }
 
-func TestAPIVpcRoutingProfileGetAllRequest_ToProto(t *testing.T) {
+func TestAPISiteRoutingProfileDefinitionGetAllRequest_ToProto(t *testing.T) {
 	cases := []struct {
 		name    string
-		request APIVpcRoutingProfileGetAllRequest
+		request APISiteRoutingProfileDefinitionGetAllRequest
 		want    *corev1.RoutingProfileSearchFilter
 	}{
 		{
@@ -463,7 +463,7 @@ func TestAPIVpcRoutingProfileGetAllRequest_ToProto(t *testing.T) {
 		},
 		{
 			name: "false and zero",
-			request: APIVpcRoutingProfileGetAllRequest{
+			request: APISiteRoutingProfileDefinitionGetAllRequest{
 				Internal:          cutil.GetPtr(false),
 				MinimumAccessTier: cutil.GetPtr(uint32(0)),
 			},
@@ -474,7 +474,7 @@ func TestAPIVpcRoutingProfileGetAllRequest_ToProto(t *testing.T) {
 		},
 		{
 			name: "true and maximum tier",
-			request: APIVpcRoutingProfileGetAllRequest{
+			request: APISiteRoutingProfileDefinitionGetAllRequest{
 				Internal:          cutil.GetPtr(true),
 				MinimumAccessTier: cutil.GetPtr(uint32(4294967295)),
 			},
@@ -487,6 +487,115 @@ func TestAPIVpcRoutingProfileGetAllRequest_ToProto(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.True(t, proto.Equal(tc.want, tc.request.ToProto()))
+		})
+	}
+}
+
+func TestAPITenantRoutingProfile_FromProto(t *testing.T) {
+	coreResponse := &corev1.FindTenantResponse{
+		Tenant:                       &corev1.Tenant{RoutingProfileType: cutil.GetPtr("INTERNAL")},
+		PermittedRoutingProfileTypes: []string{"EXTERNAL", "INTERNAL", "MAINTENANCE"},
+	}
+
+	t.Run("allows site-scoped alternatives", func(t *testing.T) {
+		response := &APITenantRoutingProfile{}
+		response.FromProto(coreResponse, true)
+
+		assert.Equal(t, "internal", response.DefaultRoutingProfile)
+		assert.Equal(t, []string{"external", "internal", "MAINTENANCE"}, response.PermittedRoutingProfiles)
+	})
+
+	t.Run("limits selection to tenant default without privilege", func(t *testing.T) {
+		response := &APITenantRoutingProfile{}
+		response.FromProto(coreResponse, false)
+
+		assert.Equal(t, "internal", response.DefaultRoutingProfile)
+		assert.Equal(t, []string{"internal"}, response.PermittedRoutingProfiles)
+	})
+
+	t.Run("keeps response keys stable for missing tenant", func(t *testing.T) {
+		response := &APITenantRoutingProfile{}
+		response.FromProto(&corev1.FindTenantResponse{}, true)
+
+		body, err := json.Marshal(response)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"defaultRoutingProfile":"","permittedRoutingProfiles":[]}`, string(body))
+	})
+}
+
+func TestAPITenantRoutingProfileUpdateRequest_Validate(t *testing.T) {
+	cases := []struct {
+		name  string
+		body  string
+		valid bool
+	}{
+		{
+			name:  "configured name",
+			body:  `{"siteId":"497f6eca-6276-4993-bfeb-53cbbbba6f08","defaultRoutingProfile":"TENANT_EDGE"}`,
+			valid: true,
+		},
+		{
+			name: "missing site",
+			body: `{"defaultRoutingProfile":"internal"}`,
+		},
+		{
+			name: "invalid site",
+			body: `{"siteId":"invalid","defaultRoutingProfile":"internal"}`,
+		},
+		{
+			name: "omitted profile",
+			body: `{"siteId":"497f6eca-6276-4993-bfeb-53cbbbba6f08"}`,
+		},
+		{
+			name: "null profile cannot clear default",
+			body: `{"siteId":"497f6eca-6276-4993-bfeb-53cbbbba6f08","defaultRoutingProfile":null}`,
+		},
+		{
+			name: "empty profile cannot clear default",
+			body: `{"siteId":"497f6eca-6276-4993-bfeb-53cbbbba6f08","defaultRoutingProfile":""}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var req APITenantRoutingProfileUpdateRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &req))
+			assert.Equal(t, tc.valid, req.Validate() == nil)
+		})
+	}
+}
+
+func TestAPITenantRoutingProfileUpdateRequest_ToProto(t *testing.T) {
+	cases := []struct {
+		profile string
+		want    string
+	}{
+		{
+			profile: "internal",
+			want:    "INTERNAL",
+		},
+		{
+			profile: "TENANT_EDGE",
+			want:    "TENANT_EDGE",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.profile, func(t *testing.T) {
+			current := &corev1.Tenant{
+				OrganizationId: "tenant-org",
+				Metadata: &corev1.Metadata{
+					Name: "Tenant's existing name",
+				},
+				Version: "V7-T1761856992374052",
+			}
+			req := APITenantRoutingProfileUpdateRequest{
+				DefaultRoutingProfile: tc.profile,
+			}
+			got := req.ToProto(current)
+			assert.Equal(t, current.OrganizationId, got.OrganizationId)
+			assert.Equal(t, current.Metadata, got.Metadata)
+			assert.Equal(t, &current.Version, got.IfVersionMatch)
+			assert.Equal(t, tc.want, got.GetRoutingProfileType())
+			assert.Nil(t, current.RoutingProfileType)
 		})
 	}
 }
