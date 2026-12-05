@@ -86,3 +86,6 @@ docs/automation/ansible/modules/*
 
 # Python test coverage database (coverage.py default output)
 .coverage
+
+# Generated public Vault CA values for the local Tilt cluster.
+/dev/deployment/tilt/.local/

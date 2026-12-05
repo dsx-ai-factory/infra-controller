@@ -4,22 +4,15 @@
 """Exercise the Tilt DPF Vault hook without starting a cluster."""
 
 import os
-from pathlib import Path
 import subprocess
 import unittest
 
-import yaml
-
-
-ROOT = Path(__file__).resolve().parents[3]
+from tilt_test_support import TiltResult
 
 
 class TiltVaultTest(unittest.TestCase):
     def test_dpf_post_start_configures_kubernetes_url(self):
-        tilt_values = yaml.safe_load((ROOT / "dev/deployment/tilt/values.yaml").read_text())["tilt"]
-        # Compose the two values as the Tiltfile does when DPF is enabled.
-        command = tilt_values["vault"]["server"]["postStart"]
-        command[-1] += tilt_values["vaultDpfPostStart"]
+        command = TiltResult({"dpf": True}).env["vault_values"]["server"]["postStart"]
         stubs = r'''
 # The hook redirects Vault output. Keep the call trace separate from its diagnostics.
 exec 3>&1 >/dev/null
