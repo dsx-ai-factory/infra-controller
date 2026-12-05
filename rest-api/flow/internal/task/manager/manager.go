@@ -17,6 +17,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/common/logcorrelation"
 	inventorystore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/store"
@@ -49,6 +51,9 @@ var (
 	// ErrRackConflict marks a rejected task submission caused by an active
 	// conflicting task on the target rack.
 	ErrRackConflict = errors.New("rack conflict")
+
+	// ErrQueueFull marks a submission rejected by the per-rack waiting limit.
+	ErrQueueFull = errors.New("rack waiting queue is full")
 
 	// ErrTaskNotCancellable marks a cancellation rejected because the task has
 	// already reached a terminal state other than Terminated.
@@ -294,6 +299,7 @@ func (m *ManagerImpl) SubmitTask(
 
 	// Create and execute task for each rack.
 	var taskIDs []uuid.UUID
+	var submissionErrors []error
 	for _, targetRack := range targets.racks {
 		var taskID uuid.UUID
 		var err error
@@ -318,11 +324,15 @@ func (m *ManagerImpl) SubmitTask(
 					targetRack.Info.ID, err,
 				)
 			}
+			submissionErrors = append(submissionErrors, fmt.Errorf("rack %s: %w", targetRack.Info.ID, err))
 			continue
 		}
 		taskIDs = append(taskIDs, taskID)
 	}
 
+	if len(taskIDs) == 0 && len(submissionErrors) > 0 {
+		return nil, errors.Join(submissionErrors...)
+	}
 	return taskIDs, nil
 }
 
@@ -482,8 +492,7 @@ func (m *ManagerImpl) validateSubmissionRackTargets(
 			if err != nil {
 				var unlinked *unlinkedTargetsError
 				if errors.As(err, &unlinked) {
-					return nil, fmt.Errorf("%w: %w", flowerrors.GRPCErrorPreconditionFailed(
-						fmt.Sprintf("rack %s firmware preflight failed", rackID)), err)
+					return nil, &firmwarePreflightError{rackID: rackID, cause: err}
 				}
 				return nil, fmt.Errorf("rack %s firmware preflight: %w", rackID, err)
 			}
@@ -642,6 +651,23 @@ func validateResolvedRackTargets(
 
 func targetAddressable(c *component.Component, expectationOnly, macSupported bool) bool {
 	return expectationOnly || c.ComponentID != "" || (macSupported && c.ManagementMAC() != "")
+}
+
+// firmwarePreflightError keeps one classified admission failure distinct from
+// a batch of independent failures while retaining its diagnostic cause.
+type firmwarePreflightError struct {
+	rackID uuid.UUID
+	cause  error
+}
+
+func (e *firmwarePreflightError) Error() string {
+	return fmt.Sprintf("rack %s firmware preflight failed: %v", e.rackID, e.cause)
+}
+
+func (e *firmwarePreflightError) Unwrap() error { return e.cause }
+
+func (e *firmwarePreflightError) GRPCStatus() *status.Status {
+	return status.New(codes.FailedPrecondition, e.Error())
 }
 
 type unlinkedTargetsError struct {
@@ -977,8 +1003,8 @@ func (m *ManagerImpl) lockRackAndResolveConflict(
 		// Preserve a bounded per-rack queue; otherwise a stuck rack could
 		// accumulate unbounded waiting work.
 		return fmt.Errorf(
-			"rack %s waiting queue is full (%d/%d tasks)",
-			targetRack.Info.ID, count, m.maxWaitingPerRack,
+			"rack %s waiting queue is full (%d/%d tasks): %w",
+			targetRack.Info.ID, count, m.maxWaitingPerRack, ErrQueueFull,
 		)
 	}
 

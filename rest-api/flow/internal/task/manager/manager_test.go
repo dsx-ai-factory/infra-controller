@@ -41,6 +41,7 @@ import (
 
 type submitTaskInventory struct {
 	inventorystore.Store
+	racks        map[uuid.UUID]*rack.Rack
 	rack         *rack.Rack
 	components   map[uuid.UUID]*component.Component
 	getRackCalls int
@@ -50,12 +51,15 @@ type submitTaskInventory struct {
 
 func (s *submitTaskInventory) GetRackByIdentifier(
 	_ context.Context,
-	_ identifier.Identifier,
+	ident identifier.Identifier,
 	_ bool,
 ) (*rack.Rack, error) {
 	s.getRackCalls++
 	if s.onGetRack != nil {
 		s.onGetRack()
+	}
+	if s.racks != nil {
+		return s.racks[ident.ID], s.getRackErr
 	}
 	return s.rack, s.getRackErr
 }
@@ -68,6 +72,7 @@ func (s *submitTaskInventory) GetComponentByID(
 }
 
 func TestManagerImpl_SubmitTask(t *testing.T) {
+	t.Run("per-rack rejection propagation", testSubmitTaskRejections)
 	t.Run("missing recorded member commits Failed on idempotent recovery", func(t *testing.T) {
 		if os.Getenv("DB_PORT") == "" {
 			t.Skip("requires runner-managed PostgreSQL")
@@ -1682,6 +1687,7 @@ func testIngestOperation(t *testing.T, ruleID *uuid.UUID) operation.Wrapper {
 }
 
 type managerTaskStore struct {
+	waitingByRack   map[uuid.UUID]int
 	statusUpdateErr error
 
 	createdTasks                   []*taskdef.Task
@@ -1860,8 +1866,11 @@ func (s *managerTaskStore) ListWaitingTasksForRack(
 	panic("managerTaskStore.ListWaitingTasksForRack: not implemented")
 }
 
-func (s *managerTaskStore) CountWaitingTasksForRack(_ context.Context, _ uuid.UUID) (int, error) {
+func (s *managerTaskStore) CountWaitingTasksForRack(_ context.Context, id uuid.UUID) (int, error) {
 	s.countWaitingCalls++
+	if s.waitingByRack != nil {
+		return s.waitingByRack[id], nil
+	}
 	return s.waitingCount, nil
 }
 
@@ -2261,5 +2270,53 @@ func TestManagerImpl_Stop(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop did not finish after recovery exited")
+	}
+}
+
+func testSubmitTaskRejections(t *testing.T) {
+	tests := []struct {
+		name      string
+		strategy  operation.ConflictStrategy
+		cause     error
+		wantTasks int
+	}{
+		{name: "rack conflict", cause: ErrRackConflict},
+		{name: "queue full", strategy: operation.ConflictStrategyQueue, cause: ErrQueueFull},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			op := testPowerControlOperation(t)
+			inventory := &submitTaskInventory{racks: map[uuid.UUID]*rack.Rack{}}
+			store := &managerTaskStore{activeTasksByRack: map[uuid.UUID][]*taskdef.Task{}, waitingByRack: map[uuid.UUID]int{}, operationRule: &operationrules.OperationRule{ID: uuid.New(), RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{ComponentType: devicetypes.ComponentTypeCompute, Stage: 1}}}}}
+			targets := []operation.RackTarget{}
+			for i := range 1 {
+				id := uuid.New()
+				componentID := uuid.New()
+				r := newTestRack(id, fmt.Sprintf("rack-%d", i))
+				r.AddComponent(newTestComponent(componentID, id, devicetypes.ComponentTypeCompute, "compute"))
+				inventory.racks[id] = r
+				targets = append(targets, operation.RackTarget{Identifier: identifier.Identifier{ID: id}})
+				store.activeTasksByRack[id] = []*taskdef.Task{{ID: uuid.New(), RackID: id, Operation: op, Status: taskcommon.TaskStatusRunning, Attributes: taskcommon.TaskAttributes{ComponentsByType: map[devicetypes.ComponentType][]uuid.UUID{devicetypes.ComponentTypeCompute: {componentID}}}}}
+				store.waitingByRack[id] = 1
+			}
+			executor := &managerExecutor{}
+			manager := &ManagerImpl{inventoryStore: inventory, taskStore: store, executor: executor, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store), maxWaitingPerRack: 1, defaultQueueTimeout: time.Hour}
+			ids, err := manager.SubmitTask(context.Background(), &operation.Request{Operation: op, TargetSpec: operation.TargetSpec{Racks: targets}, ConflictStrategy: tt.strategy})
+			if tt.cause != nil {
+				require.ErrorIs(t, err, tt.cause)
+				for _, target := range targets {
+					require.ErrorContains(t, err, target.Identifier.ID.String())
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			require.Len(t, ids, tt.wantTasks)
+			require.Equal(t, tt.wantTasks, store.createTaskCalls)
+			require.Zero(t, executor.executeCalls)
+			for _, task := range store.createdTasks {
+				require.Equal(t, taskcommon.TaskStatusWaiting, task.Status)
+				require.Contains(t, ids, task.ID)
+			}
+		})
 	}
 }
