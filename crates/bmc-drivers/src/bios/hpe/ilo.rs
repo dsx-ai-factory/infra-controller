@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{compare, expected, settings};
+use crate::bios::support::{compare, exact, expected, settings, without_keys};
 use crate::resources::RedfishResourcesExt as _;
 
 /// HPE iLO BIOS behavior: staged settings are left in place rather than
@@ -29,10 +30,13 @@ const ATTRIBUTES: &[BiosAttribute] = &[
     BiosAttribute::string("HttpSupport", "Auto"),
 ];
 
+const TPM_OPERATION: &str = "Tpm2Operation";
+const TPM_VISIBILITY: &str = "TpmVisibility";
+
 fn tpm_clear() -> BiosSettings {
     settings([
-        ("Tpm2Operation", json!("Clear")),
-        ("TpmVisibility", json!("Visible")),
+        (TPM_OPERATION, json!("Clear")),
+        (TPM_VISIBILITY, json!("Visible")),
     ])
 }
 
@@ -45,6 +49,13 @@ where
         &StandardBios
     }
 
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            exact(ATTRIBUTES)
+                .chain([TPM_OPERATION, TPM_VISIBILITY].map(BiosAttributePattern::Exact)),
+        )
+    }
+
     async fn apply(
         &self,
         cx: &OpCx<'_, B>,
@@ -52,10 +63,8 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        let mut settings = tpm_clear();
-        settings
-            .attributes
-            .extend(expected(ATTRIBUTES, &current, profile).attributes);
+        let mut settings = expected(ATTRIBUTES, &current, profile);
+        settings.attributes.extend(tpm_clear().attributes);
         cx.stage_bios_attributes(&settings.attributes).await
     }
 
@@ -66,7 +75,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        Ok(compare(&current, &expected(ATTRIBUTES, &current, profile)))
+        Ok(compare(
+            &current,
+            &without_keys(expected(ATTRIBUTES, &current, profile), &tpm_clear()),
+        ))
     }
 
     async fn clear_pending(&self, _cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
@@ -83,8 +95,8 @@ mod tests {
     use super::*;
     use crate::bios::support::assert_apply_requests_tpm_clear;
 
-    /// Setup clears the TPM on this platform, and a profile's TPM value wins
-    /// over the clear request's.
+    /// Setup clears the TPM on this platform, and the clear request's TPM
+    /// values win over a profile's.
     #[tokio::test]
     async fn apply_requests_a_tpm_clear_status_does_not_compare() {
         assert_apply_requests_tpm_clear(
@@ -92,7 +104,7 @@ mod tests {
             ATTRIBUTES,
             json!({"TpmVisibility": "Hidden"}),
             json!({"Tpm2Operation": "NoAction"}),
-            json!({"Tpm2Operation": "Clear"}),
+            json!({"Tpm2Operation": "Clear", "TpmVisibility": "Visible"}),
         )
         .await;
     }

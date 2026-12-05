@@ -143,11 +143,101 @@ impl<B: Bmc> RedfishLockdownExt<B> for OpCx<'_, B> {
 
 #[cfg(test)]
 mod tests {
+    use bmc_mock::test_support::TestBmc;
+    use bmc_platform::{Lockdown, LockdownDesiredState, LockdownScope};
     use carbide_test_support::value_scenarios;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
-    use crate::test_support::Fixture;
+    use crate::dell::idrac_with_job_service;
+    use crate::lockdown::ami::megarac::MegaRacLockdown;
+    use crate::lockdown::dell::idrac::IdracLockdown;
+    use crate::lockdown::hpe::ilo::IloLockdown;
+    use crate::lockdown::lenovo::gb300::Gb300Lockdown;
+    use crate::lockdown::nvidia::viking::VikingLockdown;
+    use crate::test_support::{Fixture, assert_bios_writes_covered};
+
+    fn host(current: Value) -> Fixture {
+        Fixture::new("Vendor", "", "1", "1").bios("1", current, json!({}))
+    }
+
+    #[tokio::test]
+    async fn set_writes_only_the_lockdowns_bios_attributes() {
+        use LockdownDesiredState::{Disabled, Enabled};
+        use LockdownScope::{All, Host};
+        let cases: [(
+            &str,
+            &dyn Lockdown<TestBmc>,
+            Fixture,
+            LockdownScope,
+            LockdownDesiredState,
+        ); 6] = [
+            (
+                "AMI MegaRAC",
+                &MegaRacLockdown,
+                host(json!({"KCSACP": "Allow All", "USB000": "Enabled", "Unrelated": "x"})),
+                Host,
+                Enabled,
+            ),
+            (
+                "Dell iDRAC",
+                &IdracLockdown,
+                idrac_with_job_service("Disabled").bios(
+                    "System.Embedded.1",
+                    json!({
+                        "InBandManageabilityInterface": "Enabled",
+                        "UefiVariableAccess": "Standard",
+                        "Unrelated": "x",
+                    }),
+                    json!({}),
+                ),
+                Host,
+                Enabled,
+            ),
+            (
+                "HPE iLO",
+                &IloLockdown,
+                host(json!({"UsbBoot": "Enabled", "Unrelated": "x"})),
+                Host,
+                Enabled,
+            ),
+            (
+                "Lenovo GB300",
+                &Gb300Lockdown,
+                host(json!({"USB000": "USB000Enabled", "Unrelated": "x"})),
+                Host,
+                Enabled,
+            ),
+            (
+                "NVIDIA Viking",
+                &VikingLockdown,
+                host(
+                    json!({"KcsInterfaceDisable": "Deny All", "RedfishEnable": "Disabled", "Unrelated": "x"}),
+                ),
+                All,
+                Disabled,
+            ),
+            (
+                "NVIDIA Viking with the IPMI KCS name",
+                &VikingLockdown,
+                host(
+                    json!({"IPMIKCSInterfaceDisable": "Disabled", "RedfishEnable": "Disabled", "Unrelated": "x"}),
+                ),
+                All,
+                Disabled,
+            ),
+        ];
+        for (scenario, driver, fixture, scope, desired) in cases {
+            let bmc = fixture.build().await;
+            let cx = bmc.cx().await;
+
+            driver
+                .set(&cx, scope, desired)
+                .await
+                .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            assert_bios_writes_covered(&bmc, &driver.bios_attributes(), scenario);
+        }
+    }
 
     #[tokio::test]
     async fn a_host_interface_that_omits_interface_enabled_counts_as_enabled() {

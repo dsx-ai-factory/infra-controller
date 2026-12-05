@@ -116,6 +116,8 @@ mod tenant_prefix_startup;
 mod tenants;
 mod tpm_ca;
 mod transaction;
+mod uefi_settings_apply;
+mod uefi_settings_baseline;
 mod vpc;
 mod vpc_peering;
 mod vpc_prefix;

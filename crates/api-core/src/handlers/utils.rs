@@ -18,14 +18,35 @@
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 
+use carbide_authn::middleware::Principal;
 use carbide_utils::HostPortPair;
 use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSubtypeTrait};
 use tokio::net::lookup_host;
 
 use crate::CarbideError;
 use crate::api::{Api, log_machine_id};
+use crate::auth::AuthContext;
 
 const DEFAULT_BMC_HTTPS_PORT: u16 = 443;
+
+/// The identity recorded against a profile edit.
+///
+/// Authentication appends `TrustedCertificate` alongside whichever principal
+/// the credential minted, so the first principal that is not that marker is the
+/// caller. A chain that minted nothing but was itself trusted leaves the marker
+/// as the only honest answer.
+pub(crate) fn updated_by(auth_context: Option<&AuthContext>) -> String {
+    auth_context
+        .and_then(|context| {
+            context
+                .principals
+                .iter()
+                .find(|principal| !matches!(principal, Principal::TrustedCertificate))
+                .or_else(|| context.principals.first())
+        })
+        .unwrap_or(&Principal::Anonymous)
+        .audit_identity()
+}
 
 /// `resolve_bmc_address` selects the first address from [`resolve_bmc_addresses`].
 pub(super) async fn resolve_bmc_address(address: &str) -> Result<SocketAddr, tonic::Status> {
