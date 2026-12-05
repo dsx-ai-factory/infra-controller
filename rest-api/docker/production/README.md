@@ -11,8 +11,8 @@ This directory contains multi-stage Dockerfiles optimized for production deploym
 
 ### Multi-Stage Builds
 
-- **Build Stage**: `golang:1.27.3` - Full Go toolchain for compilation
-- **Runtime Stage**: `nvcr.io/nvidia/distroless/go:v4.1.8` - Minimal distroless runtime environment
+- **Build Stage**: `golang:1.27.4` - Full Go toolchain for compilation
+- **Runtime Stage**: `nvcr.io/nvidia/distroless/go:v4.2.3` - Minimal distroless runtime environment
 
 ### Optimizations
 
