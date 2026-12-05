@@ -1,0 +1,14 @@
+---
+tags: ["unreleased", "rest-api", "networking"]
+---
+
+## Upcoming: Interface `roceConfig` for RoCE runtime QoS
+
+Instance Interfaces now accept an optional [`roceConfig`](api:components/schemas/InterfaceRoceConfig)
+object on create and update (`trustMode`, `pfcPriorities`, `tos`). Values are
+validated, stored, and returned on read. The DPU agent applies trust mode and
+PFC on host PF/VF netdevs with `mlnx_qos` during network reconcile.
+
+`roceConfig` is allowed on Subnet, VPC Prefix, and VPC selection Interfaces.
+It is distinct from persistent DPU firmware nvconfig controlled by site
+`dpu_config.roce_optimized_firmware`.
