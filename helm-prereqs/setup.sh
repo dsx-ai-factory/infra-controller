@@ -1846,8 +1846,9 @@ _create_dpf_existing_cluster_secret() {
     local _verb="create"
     local _err_file=""
     local _reason=""
+    local _kubeconfig=""
 
-    if ! kubectl config view --kubeconfig "${_file}" --minify --flatten --raw >/dev/null; then
+    if ! _kubeconfig="$(kubectl config view --kubeconfig "${_file}" --minify --flatten --raw)"; then
         echo "Error: NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not a kubeconfig with a current context." >&2
         return 1
     fi
@@ -1875,7 +1876,7 @@ _create_dpf_existing_cluster_secret() {
     fi
     echo "Storing the existing DPU cluster kubeconfig in Secret dpf-operator-system/${_name}..."
     _err_file="$(mktemp -t nico-dpf-kubeconfig.XXXXXX)"
-    if ! kubectl config view --kubeconfig "${_file}" --minify --flatten --raw | \
+    if ! printf '%s\n' "${_kubeconfig}" | \
         kubectl create secret generic "${_name}" -n dpf-operator-system \
             --from-file=super-admin.conf=/dev/stdin --dry-run=client -o json | \
         jq --arg rv "${_resource_version}" \

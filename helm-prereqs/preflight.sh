@@ -648,10 +648,17 @@ _check_dpf_existing_cluster() {
 }
 
 _check_dpf_cluster_mode() {
-    local _installed _secret="carbide-dpf-cluster-existing-kubeconfig"
-    _installed="$(kubectl get dpuclusters.provisioning.dpu.nvidia.com carbide-dpf-cluster \
+    local _installed _crd _secret="carbide-dpf-cluster-existing-kubeconfig"
+    if ! _installed="$(kubectl get dpuclusters.provisioning.dpu.nvidia.com carbide-dpf-cluster \
         -n dpf-operator-system --ignore-not-found \
-        -o jsonpath='{.spec.type}{"|"}{.spec.kubeconfig}' 2>/dev/null || true)"
+        -o jsonpath='{.spec.type}{"|"}{.spec.kubeconfig}' 2>/dev/null)"; then
+        if _crd="$(kubectl get crd dpuclusters.provisioning.dpu.nvidia.com \
+            --ignore-not-found -o name 2>/dev/null)" && [[ -z "${_crd}" ]]; then
+            return 0
+        fi
+        ERRORS+=("Could not read DPUCluster dpf-operator-system/carbide-dpf-cluster to check which DPU cluster it uses - check access to this cluster and rerun preflight")
+        return 0
+    fi
     [[ -n "${_installed}" ]] || return 0
     if [[ -n "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
         [[ "${_installed}" == "static|${_secret}" ]] && return 0
