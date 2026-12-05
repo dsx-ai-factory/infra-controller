@@ -117,23 +117,739 @@ async fn firmware_test_card(
     )
     .await
     .unwrap();
-    let version = card.controller_state.version.increment();
+    set_svpc_state(
+        &mut txn,
+        &mut card,
+        DpaInterfaceControllerState::ApplyFirmware,
+    )
+    .await;
+    txn.commit().await.unwrap();
+    card
+}
+
+/// Advance the saved DPA revision and keep the fixture's next transition on that revision.
+async fn set_svpc_state(
+    txn: &mut sqlx::PgConnection,
+    card: &mut DpaInterface,
+    state: DpaInterfaceControllerState,
+) {
+    let next = card.controller_state.version.increment();
     assert_eq!(
         db::dpa_interface::try_update_controller_state(
-            &mut txn,
+            txn,
             card.id,
             card.controller_state.version,
-            version,
-            &DpaInterfaceControllerState::ApplyFirmware,
+            next,
+            &state,
+        )
+        .await
+        .unwrap(),
+        db::ConditionalWrite::Applied(())
+    );
+    card.controller_state.value = state;
+    card.controller_state.version = next;
+}
+
+/// Exercise the same host-state lookup and authenticated caller checks as a Scout poll.
+async fn svpc_poll(
+    env: &crate::tests::common::api_fixtures::TestEnv,
+    host: HostMachineId,
+    caller: MachineId,
+) -> Result<fac::Action, tonic::Status> {
+    env.api
+        .forge_agent_control(machine_request(
+            rpc::forge::ForgeAgentControlRequest {
+                machine_id: Some(host.into()),
+                ..Default::default()
+            },
+            caller,
+        ))
+        .await
+        .map(|reply| reply.into_inner().action.unwrap())
+}
+
+/// Exercise key-only handouts on a card with no staged version, before the
+/// same fixture moves to firmware and mixed batches.
+async fn first_svpc_lock(
+    env: &crate::tests::common::api_fixtures::TestEnv,
+    host: HostMachineId,
+    card: &mut DpaInterface,
+    other: MachineId,
+) {
+    use db::credential_rotation::CredentialRotationType::LockdownIkm;
+    use db::credential_rotation::device_rotation_operation_state;
+    let expected = crate::dpa::lockdown::build_resolved_lockdown_key(
+        host,
+        card.mac_address,
+        &*env.test_credential_manager,
+        0,
+    )
+    .await
+    .unwrap();
+    for state in [
+        DpaInterfaceControllerState::Unlocking,
+        DpaInterfaceControllerState::Locking,
+    ] {
+        let mut txn = env.db_txn().await;
+        set_svpc_state(&mut txn, card, state.clone()).await;
+        txn.commit().await.unwrap();
+        // A different principal cannot receive either direction of key handout.
+        let Err(denied) = svpc_poll(env, host, other).await else {
+            panic!("handout should require the target principal");
+        };
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        // The target host can fetch the current key while the card is unlocking.
+        if state == DpaInterfaceControllerState::Unlocking {
+            let fac::Action::MlxAction(reply) = svpc_poll(env, host, host.into()).await.unwrap()
+            else {
+                panic!("expected an unlock for the target host");
+            };
+            assert!(
+                matches!(reply.device_actions.as_slice(), [action] if action.pci_name == card.pci_name &&
+                matches!(&action.command, Some(fac::mlx_device_action::Command::Unlock(unlock)) if unlock.key == expected))
+            );
+        }
+    }
+
+    // Preserve the DPA revision, but hold its row through the entire poll.
+    // A blocking lock or a first stage on a busy card would fail this check.
+    let mut writer = env.db_txn().await;
+    sqlx::query("SELECT id FROM dpa_interfaces WHERE id = $1 FOR UPDATE")
+        .bind(card.id)
+        .fetch_one(writer.as_mut())
+        .await
+        .unwrap();
+    let waiting = tokio::time::timeout(Duration::from_secs(5), svpc_poll(env, host, host.into()))
+        .await
+        .expect("a busy DPA must allow the next poll to retry")
+        .unwrap();
+    assert!(matches!(waiting, fac::Action::Noop(_)));
+    assert!(
+        device_rotation_operation_state(&env.pool, LockdownIkm, card.mac_address)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    writer.rollback().await.unwrap();
+
+    // A competing first insert is invisible to the NOWAIT row lookup. The poll
+    // must yield the host while that writer still holds the unique key.
+    let mut writer = env.db_txn().await;
+    db::credential_rotation::mark_device_rotating_to_version(
+        writer.as_pgconn(),
+        card.mac_address,
+        LockdownIkm,
+        7,
+    )
+    .await
+    .unwrap();
+    let action = tokio::time::timeout(Duration::from_secs(5), svpc_poll(env, host, host.into()))
+        .await
+        .expect("an uncommitted first key must not hold the host")
+        .unwrap();
+    assert!(matches!(action, fac::Action::Noop(_)));
+    writer.rollback().await.unwrap();
+
+    // Clear an operator's force request after Core derives v7 without changing
+    // the host or DPA revision. The next ordinary poll must still stage v0.
+    let mut setup = env.db_txn().await;
+    sqlx::query("UPDATE sitewide_credential_rotation SET target_version = 7 WHERE credential_type = 'lockdown_ikm'")
+        .execute(setup.as_mut()).await.unwrap();
+    db::machine::set_lockdown_ikm_credential_rotation_requested(setup.as_pgconn(), host)
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
+    let mut writer = env.db_txn().await;
+    db::machine::lock_machine_state_history(writer.as_pgconn(), &host.into())
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.as_mut())
+        .await
+        .unwrap();
+    let clear = async {
+        crate::tests::wait_for_blocked_query(&env.pool, pid, "SELECT pg_advisory_xact_lock").await;
+        db::machine::clear_lockdown_ikm_credential_rotation_requested(writer.as_pgconn(), host)
+            .await
+            .unwrap();
+        writer.commit().await.unwrap();
+    };
+    let (action, ()) = tokio::join!(svpc_poll(env, host, host.into()), clear);
+    assert!(matches!(action.unwrap(), fac::Action::Noop(_)));
+    assert!(
+        device_rotation_operation_state(&env.pool, LockdownIkm, card.mac_address)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The second MAC changes its staged key after both lock commands are prepared.
+    // Rolling the batch back must undo the first MAC's already-successful insert.
+    let mut second = firmware_test_card(&env.pool, host, "02:00:00:00:00:03", "0000:07:00.0").await;
+    let mut setup = env.db_txn().await;
+    set_svpc_state(
+        &mut setup,
+        &mut second,
+        DpaInterfaceControllerState::Locking,
+    )
+    .await;
+    setup.commit().await.unwrap();
+    let mut winner = env.db_txn().await;
+    db::machine::lock_machine_state_history(winner.as_pgconn(), &host.into())
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(winner.as_mut())
+        .await
+        .unwrap();
+    let stage = async {
+        crate::tests::wait_for_blocked_query(&env.pool, pid, "SELECT pg_advisory_xact_lock").await;
+        db::credential_rotation::mark_device_rotating_to_version(
+            winner.as_pgconn(),
+            second.mac_address,
+            LockdownIkm,
+            7,
+        )
+        .await
+        .unwrap();
+        winner.commit().await.unwrap();
+    };
+    let (action, ()) = tokio::join!(svpc_poll(env, host, host.into()), stage);
+    assert!(matches!(action.unwrap(), fac::Action::Noop(_)));
+    assert!(
+        device_rotation_operation_state(&env.pool, LockdownIkm, card.mac_address)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        device_rotation_operation_state(&env.pool, LockdownIkm, second.mac_address)
+            .await
+            .unwrap()
+            .unwrap()
+            .rotating_to_version,
+        Some(7)
+    );
+
+    // The first accepted lock inserts its own row and sends precisely that key.
+    let fac::Action::MlxAction(reply) = svpc_poll(env, host, host.into()).await.unwrap() else {
+        panic!("expected an initial lock");
+    };
+    let second_key = crate::dpa::lockdown::build_resolved_lockdown_key(
+        host,
+        second.mac_address,
+        &*env.test_credential_manager,
+        7,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.device_actions.len(), 2);
+    for (pci, key) in [(&card.pci_name, expected), (&second.pci_name, second_key)] {
+        assert!(reply.device_actions.iter().any(|action| &action.pci_name == pci &&
+            matches!(&action.command, Some(fac::mlx_device_action::Command::Lock(lock)) if lock.key == key)));
+    }
+    let mut txn = env.db_txn().await;
+    set_svpc_state(&mut txn, &mut second, DpaInterfaceControllerState::Ready).await;
+    txn.commit().await.unwrap();
+    let saved = device_rotation_operation_state(&env.pool, LockdownIkm, card.mac_address)
+        .await
+        .unwrap()
+        .expect("first lock staged");
+    assert_eq!(
+        (saved.current_version, saved.rotating_to_version),
+        (None, Some(0))
+    );
+
+    let mut txn = env.db_txn().await;
+    set_svpc_state(&mut txn, card, DpaInterfaceControllerState::ApplyFirmware).await;
+    txn.commit().await.unwrap();
+}
+
+/// Advance the lock through the same credential promotion and DPA CAS that the
+/// monitor commits. A poll which derived an older key must discard the entire batch.
+async fn svpc_lock_races(
+    env: &crate::tests::common::api_fixtures::TestEnv,
+    host: HostMachineId,
+    locking: &DpaInterface,
+    baseline: &model::machine::nic_firmware::baseline::NicFirmwareBaseline,
+) {
+    use db::credential_rotation::CredentialRotationType::LockdownIkm;
+    use db::credential_rotation::{self};
+    let mut setup = env.db_txn().await;
+    credential_rotation::record_device_enrolled(
+        setup.as_pgconn(),
+        locking.mac_address,
+        LockdownIkm,
+        None,
+    )
+    .await
+    .unwrap();
+    setup.commit().await.unwrap();
+
+    // The host controller can hold the credential while finishing a rekey timeout.
+    // Scout must release the host and leave both the key and firmware approvals alone.
+    let mut timeout = env.db_txn().await;
+    credential_rotation::increment_rotate_attempt(
+        timeout.as_pgconn(),
+        locking.mac_address,
+        LockdownIkm,
+        "test rekey timeout",
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let action = tokio::time::timeout(Duration::from_secs(5), svpc_poll(env, host, host.into()))
+        .await
+        .expect("a busy credential must not block the host controller")
+        .unwrap();
+    assert!(matches!(action, fac::Action::Noop(_)));
+    timeout.rollback().await.unwrap();
+    assert_eq!(
+        db::nic_firmware::baseline::find(&env.pool, host)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(baseline)
+    );
+    assert_eq!(
+        credential_rotation::device_rotation_operation_state(
+            &env.pool,
+            LockdownIkm,
+            locking.mac_address
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .rotating_to_version,
+        None
+    );
+
+    let promoted_version = locking.controller_state.version.increment();
+    // First, another interface confirms v7 for the shared MAC without changing
+    // this card's revision. Then this card changes state with the credential stable.
+    for change_credential in [true, false] {
+        let mut winner = env.db_txn().await;
+        db::machine::lock_machine_state_history(winner.as_pgconn(), &host.into())
+            .await
+            .unwrap();
+        let winner_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(winner.as_mut())
+            .await
+            .unwrap();
+        let advance = async {
+            crate::tests::wait_for_blocked_query(
+                &env.pool,
+                winner_pid,
+                "SELECT pg_advisory_xact_lock",
+            )
+            .await;
+            if change_credential {
+                credential_rotation::mark_device_rotating_to_version(
+                    winner.as_pgconn(),
+                    locking.mac_address,
+                    LockdownIkm,
+                    7,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    credential_rotation::promote_rotating_to_current(
+                        winner.as_pgconn(),
+                        locking.mac_address,
+                        LockdownIkm,
+                    )
+                    .await
+                    .unwrap(),
+                    db::ConditionalWrite::Applied(())
+                );
+            } else {
+                assert_eq!(
+                    db::dpa_interface::try_update_controller_state(
+                        winner.as_pgconn(),
+                        locking.id,
+                        locking.controller_state.version,
+                        promoted_version,
+                        &DpaInterfaceControllerState::Assigned,
+                    )
+                    .await
+                    .unwrap(),
+                    db::ConditionalWrite::Applied(())
+                );
+            }
+            winner.commit().await.unwrap();
+        };
+        let (action, ()) = tokio::join!(svpc_poll(env, host, host.into()), advance);
+        assert!(matches!(action.unwrap(), fac::Action::Noop(_)));
+        let saved = credential_rotation::device_rotation_operation_state(
+            &env.pool,
+            LockdownIkm,
+            locking.mac_address,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (saved.current_version, saved.rotating_to_version),
+            (Some(7), None)
+        );
+        assert_eq!(
+            db::nic_firmware::baseline::find(&env.pool, host)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(baseline)
+        );
+    }
+
+    // A later genuine lock uses the promoted key and its new DPA revision.
+    let mut txn = env.db_txn().await;
+    assert_eq!(
+        db::dpa_interface::try_update_controller_state(
+            txn.as_pgconn(),
+            locking.id,
+            promoted_version,
+            promoted_version.increment(),
+            &DpaInterfaceControllerState::Locking
         )
         .await
         .unwrap(),
         db::ConditionalWrite::Applied(())
     );
     txn.commit().await.unwrap();
-    card.controller_state.value = DpaInterfaceControllerState::ApplyFirmware;
-    card.controller_state.version = version;
-    card
+}
+
+/// The legacy SVPC burn can distinguish PN/PSID but not two compatible cards
+/// that traded PCI slots. A profile-less check must leave all approvals alone.
+#[crate::sqlx_test]
+async fn svpc_firmware_handoff_invalidates_only_compatible_cards(pool: sqlx::PgPool) {
+    use carbide_secrets::credentials::{
+        CredentialKey, CredentialWriter, Credentials, NicLockdownIkm,
+    };
+    use db::credential_rotation::{CredentialRotationType, device_rotation_operation_state};
+    use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
+    use model::machine::{InstanceState, ManagedHostState};
+    use model::test_support::nic_firmware::verified_card;
+
+    let mut config = get_config();
+    let profile = toml::from_str(
+        r#"
+        part_number = "test-card"
+        psid = "test-psid"
+        version = "2.0"
+        firmware_url = "https://firmware.example.test/firmware.bin"
+    "#,
+    )
+    .unwrap();
+    config
+        .supernic_firmware_profiles
+        .entry("test-card".into())
+        .or_default()
+        .insert("test-psid".into(), profile);
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides {
+            config: Some(Box::new(config)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let mut dpa = firmware_test_card(&env.pool, host_id, "02:00:00:00:00:01", "0000:05:00.0").await;
+    let card = verified_card("card", "BlueField-3");
+    let sibling = verified_card("sibling", "BlueField-3");
+    let mut other = verified_card("other", "ConnectX7");
+    other.firmware.psid = "another-psid".into();
+    let mut other_part = verified_card("other-part", "BlueField-3");
+    other_part.firmware.part_number = "another-part".into();
+    let before = NicFirmwareBaseline {
+        cards: vec![card.clone(), sibling.clone(), other, other_part],
+        ..Default::default()
+    };
+    sqlx::query("UPDATE machines SET nic_firmware_baseline = $2 WHERE id = $1")
+        .bind(host_id)
+        .bind(sqlx::types::Json(&before))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let svpc_state = ManagedHostState::Assigned {
+        instance_state: InstanceState::WaitingForDpaToBeReady,
+    };
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(&mut txn, &host_id, &svpc_state)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    for (version, password) in [(0, "test-ikm-v0"), (7, "test-ikm-v7")] {
+        env.test_credential_manager
+            .set_credentials(
+                &CredentialKey::NicLockdownIkm {
+                    credential_type: NicLockdownIkm::SiteWide { version },
+                },
+                &Credentials::UsernamePassword {
+                    username: String::new(),
+                    password: password.into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let wrong_caller = "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530"
+        .parse()
+        .unwrap();
+    assert_ne!(MachineId::from(host_id), wrong_caller);
+    Box::pin(first_svpc_lock(&env, host_id, &mut dpa, wrong_caller)).await;
+    let poll = || async { svpc_poll(&env, host_id, host_id.into()).await.unwrap() };
+    let locking_mac = "02:00:00:00:00:02";
+    for (reported, expect_burn) in [("2.0", false), ("1.0", true)] {
+        let device = MlxDeviceInfo {
+            pci_name: dpa.pci_name.clone(),
+            base_mac: dpa.mac_address.to_string(),
+            base_guid: Some("card".into()),
+            device_type: "BlueField-3".into(),
+            part_number: "test-card".into(),
+            psid: "test-psid".into(),
+            fw_version_current: reported.into(),
+            ..Default::default()
+        }
+        .try_into()
+        .unwrap();
+        let mut txn = env.db_txn().await;
+        db::dpa_interface::update_device_info(&mut txn, host_id, &dpa.pci_name, &device)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        if expect_burn {
+            // With only a firmware command, the handout still requires the target
+            // principal and a denied poll must leave every write marker unchanged.
+            let Err(denied) = svpc_poll(&env, host_id, wrong_caller).await else {
+                panic!("firmware handout should require the target principal");
+            };
+            assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+            assert_eq!(
+                db::nic_firmware::baseline::find(&env.pool, host_id)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&before)
+            );
+
+            // Gate after the firmware command was prepared, then report the
+            // requested version without changing the DPA revision or PCI route.
+            let mut reporter = env.db_txn().await;
+            db::machine::lock_machine_state_history(reporter.as_pgconn(), &host_id.into())
+                .await
+                .unwrap();
+            let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(reporter.as_mut())
+                .await
+                .unwrap();
+            let refresh = async {
+                crate::tests::wait_for_blocked_query(
+                    &env.pool,
+                    pid,
+                    "SELECT pg_advisory_xact_lock",
+                )
+                .await;
+                let mut current = device.clone();
+                current.fw_version_current = Some("2.0".into());
+                db::dpa_interface::update_device_info(
+                    &mut reporter,
+                    host_id,
+                    &dpa.pci_name,
+                    &current,
+                )
+                .await
+                .unwrap();
+                reporter.commit().await.unwrap();
+            };
+            let (stale, ()) = tokio::join!(poll(), refresh);
+            assert!(matches!(stale, fac::Action::Noop(_)));
+            assert_eq!(
+                db::nic_firmware::baseline::find(&env.pool, host_id)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&before)
+            );
+            let fac::Action::MlxAction(fresh) = poll().await else {
+                panic!("expected fresh firmware check")
+            };
+            assert!(
+                matches!(fresh.device_actions.as_slice(), [action] if matches!(&action.command,
+                Some(fac::mlx_device_action::Command::ApplyFirmwareOperation(op)) if op.profile.is_none()))
+            );
+            let mut txn = env.db_txn().await;
+            db::dpa_interface::update_device_info(&mut txn, host_id, &dpa.pci_name, &device)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+
+            // A firmware-only poll needs the same write accounting as a mixed
+            // batch, even when there is no key to stage in the transaction.
+            let fac::Action::MlxAction(burn) = poll().await else {
+                panic!("expected a firmware handout");
+            };
+            assert!(
+                matches!(burn.device_actions.as_slice(), [action] if matches!(&action.command,
+                Some(fac::mlx_device_action::Command::ApplyFirmwareOperation(op)) if op.profile.is_some()))
+            );
+            let saved = db::nic_firmware::baseline::find(&env.pool, host_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved.writes.iter().map(|w| &w.identity).collect::<Vec<_>>(),
+                [&card.identity, &sibling.identity]
+            );
+            let mut reset = env.db_txn().await;
+            db::nic_firmware::baseline::update(&mut reset, host_id, |saved| {
+                *saved = before.clone()
+            })
+            .await
+            .unwrap();
+            reset.commit().await.unwrap();
+
+            // A mixed Scout batch prepares both a lock and a burn before
+            // checking whether the host is still accepting SVPC commands.
+            let mut locking =
+                firmware_test_card(&env.pool, host_id, locking_mac, "0000:06:00.0").await;
+            let mut txn = env.db_txn().await;
+            set_svpc_state(&mut txn, &mut locking, DpaInterfaceControllerState::Locking).await;
+            txn.commit().await.unwrap();
+
+            let Err(denied) = svpc_poll(&env, host_id, wrong_caller).await else {
+                panic!("handout should require the target principal");
+            };
+            assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+            assert!(
+                device_rotation_operation_state(
+                    &env.pool,
+                    CredentialRotationType::LockdownIkm,
+                    locking.mac_address
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(
+                db::nic_firmware::baseline::find(&env.pool, host_id)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&before)
+            );
+
+            let mut writer = env.db_txn().await;
+            let prior = db::machine::find_one(&mut writer, &host_id, Default::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                db::machine::lock_controller_state(&mut writer, &host_id, prior.current_version())
+                    .await
+                    .unwrap(),
+                db::ConditionalWrite::Applied(())
+            );
+            let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(writer.as_mut())
+                .await
+                .unwrap();
+            let change_workflow = async {
+                // The contact write follows FAC's host snapshot. The batch must use
+                // that revision even when a new workflow commits before key derivation.
+                crate::tests::wait_for_blocked_query(
+                    &env.pool,
+                    writer_pid,
+                    "SET last_scout_contact_time",
+                )
+                .await;
+                db::machine::update_state(
+                    &mut writer,
+                    &host_id,
+                    &ManagedHostState::NicFirmwareUpdating {
+                        operation: model::test_support::nic_firmware::operation(),
+                    },
+                )
+                .await
+                .unwrap();
+                writer.commit().await.unwrap();
+            };
+            let (stale, ()) = tokio::join!(poll(), change_workflow);
+            assert!(matches!(stale, fac::Action::Noop(_)));
+            assert!(
+                device_rotation_operation_state(
+                    &env.pool,
+                    CredentialRotationType::LockdownIkm,
+                    locking.mac_address,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+                "a rejected batch cannot stage a key for the next Locked observation",
+            );
+            assert_eq!(
+                db::nic_firmware::baseline::find(&env.pool, host_id)
+                    .await
+                    .unwrap(),
+                Some(before.clone())
+            );
+
+            // A later authorized poll may still hand out the same genuine burn.
+            let mut txn = env.db_txn().await;
+            db::machine::update_state(&mut txn, &host_id, &svpc_state)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            Box::pin(svpc_lock_races(&env, host_id, &locking, &before)).await;
+        }
+        let fac::Action::MlxAction(action) = poll().await else {
+            panic!("expected an SVPC action")
+        };
+        assert_eq!(action.device_actions.len(), if expect_burn { 2 } else { 1 });
+        assert!(action.device_actions.iter().any(|action| matches!(
+            &action.command,
+            Some(fac::mlx_device_action::Command::ApplyFirmwareOperation(op))
+                if action.pci_name == dpa.pci_name && op.operation_id == dpa.firmware_operation_id()
+                    && op.profile.is_some() == expect_burn
+        )));
+        let sqlx::types::Json(after): sqlx::types::Json<NicFirmwareBaseline> =
+            sqlx::query_scalar("SELECT nic_firmware_baseline FROM machines WHERE id = $1")
+                .bind(host_id)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(after.cards, before.cards);
+        let affected: Vec<_> = after.writes.iter().map(|w| &w.identity).collect();
+        if expect_burn {
+            let expected_key = crate::dpa::lockdown::build_resolved_lockdown_key(
+                host_id,
+                locking_mac.parse().unwrap(),
+                &*env.test_credential_manager,
+                7,
+            )
+            .await
+            .unwrap();
+            assert!(action.device_actions.iter().any(|action| matches!(
+                &action.command, Some(fac::mlx_device_action::Command::Lock(lock))
+                    if action.pci_name == "0000:06:00.0" && lock.key == expected_key
+            )));
+            let saved = device_rotation_operation_state(
+                &env.pool,
+                CredentialRotationType::LockdownIkm,
+                locking_mac.parse().unwrap(),
+            )
+            .await
+            .unwrap()
+            .expect("the accepted lock stages the key it sends");
+            assert_eq!(saved.rotating_to_version, Some(7));
+            assert_eq!(saved.current_version, Some(7));
+            assert_eq!(affected, [&card.identity, &sibling.identity]);
+        } else {
+            assert!(affected.is_empty());
+        }
+    }
 }
 
 /// A valid late result has no operation to advance and cannot create DPA work,

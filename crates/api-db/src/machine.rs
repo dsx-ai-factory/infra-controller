@@ -1879,20 +1879,31 @@ pub async fn update_mlx_device_observation(
     machine_id: &HostMachineId,
     observation: &MlxDeviceObservation,
 ) -> Result<ConditionalWrite<(), MachineObservationNotCurrent>, DatabaseError> {
+    // Keep the latest inventory and any firmware contradiction it reports
+    // together. Ordinary hosts need only the observation update.
+    let mut txn = Transaction::begin_inner(txn).await?;
     let query = "UPDATE machines SET mlx_device_observation =
                     jsonb_set($1::jsonb, '{received_at}', to_jsonb(clock_timestamp()))
                 WHERE id = $2 AND
                 (mlx_device_observation IS NULL
                     OR (mlx_device_observation->>'observed_at')::timestamptz
-                        <= ($1::json->>'observed_at')::timestamptz) RETURNING id";
-    let updated: Option<(MachineId,)> = sqlx::query_as(query)
+                        <= ($1::json->>'observed_at')::timestamptz)
+                RETURNING CASE WHEN nic_firmware_baseline #>> '{restoring,operation_id}' IS NOT NULL
+                    THEN (mlx_device_observation->>'received_at')::timestamptz END, controller_state_version";
+    let restoring: Option<(Option<DateTime<Utc>>, ConfigVersion)> = sqlx::query_as(query)
         .bind(sqlx::types::Json(observation))
         .bind(machine_id)
-        .fetch_optional(txn)
+        .fetch_optional(txn.as_pgconn())
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-
-    Ok(match updated {
+    if let Some((Some(received_at), revision)) = restoring {
+        crate::nic_firmware::baseline::update(&mut txn, *machine_id, |baseline| {
+            baseline.observe_inventory(&observation.devices, received_at, revision);
+        })
+        .await?;
+    }
+    txn.commit().await?;
+    Ok(match restoring {
         Some(_) => ConditionalWrite::Applied(()),
         None => ConditionalWrite::NotApplied(MachineObservationNotCurrent),
     })
@@ -3494,8 +3505,8 @@ pub async fn try_update_controller_state(
 /// `lock_controller_state` locks history retention before the host row and
 /// checks the snapshot used by controller reconciliation. A missing host or stale
 /// version returns `NotApplied(ControllerStateNotCurrent)` without any writes.
-/// Locks remain in the caller's transaction, which must perform its state CAS
-/// before committing related writes. Any instance lock must be acquired first.
+/// Locks remain in the caller's transaction while it records a command handout
+/// or commits a state change. Take any instance lock first.
 pub async fn lock_controller_state(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
@@ -3558,9 +3569,10 @@ pub async fn has_recorded_managed_host_failure(
 /// defer completion. Rejection rolls back the helper's savepoint and releases
 /// locks acquired inside it.
 /// Success retains the owner, host, every host-interface row, and each attached
-/// non-BMC DPU's history and row locks in the caller's transaction. The caller
-/// must perform its guarded state transition before committing. This helper checks
-/// neither firmware evidence nor other readiness and changes no state or history.
+/// non-BMC DPU's history and row locks in the caller's transaction. Record
+/// firmware delivery or commit the completion transition in that transaction.
+/// This helper checks neither firmware evidence nor pending hardware commands
+/// and changes no state or history.
 pub async fn prepare_nic_firmware_completion(
     txn: &mut PgConnection,
     host_id: &HostMachineId,

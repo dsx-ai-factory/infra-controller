@@ -831,6 +831,20 @@ pub struct Transaction<'a> {
     instrumentation: Option<Instrumentation>,
 }
 
+/// Cap each lock wait in a Scout handout transaction at 100 ms, preserving a
+/// shorter site limit. Return the previous setting for callers that keep working
+/// in the same transaction after the handout.
+pub async fn limit_scout_lock_wait(conn: &mut sqlx::PgConnection) -> Result<String, DatabaseError> {
+    let query = "SELECT setting, set_config('lock_timeout',
+                 LEAST(NULLIF(setting::bigint, 0), 100)::text, true)
+                 FROM pg_settings WHERE name = 'lock_timeout'";
+    let (previous, _): (String, String) = sqlx::query_as(query)
+        .fetch_one(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(previous)
+}
+
 impl AsMut<sqlx::PgConnection> for Transaction<'_> {
     #[inline]
     fn as_mut(&mut self) -> &mut sqlx::PgConnection {
