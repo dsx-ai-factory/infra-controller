@@ -96,6 +96,7 @@ action_groups:
       - site_explorer_endpoint_action
       - site_explorer_endpoint_info
       - site_info
+      - site_routing_profile_info
       - site_tenant_identity_config
       - site_tenant_identity_config_info
       - site_tenant_identity_re_encrypt

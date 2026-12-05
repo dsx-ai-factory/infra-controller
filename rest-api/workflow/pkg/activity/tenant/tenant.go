@@ -196,6 +196,9 @@ func (mt ManageTenant) CreateOrUpdateTenantOnSite(ctx context.Context, siteID uu
 		} else {
 			logger.Info().Str("Workflow ID", we.GetID()).Msg("triggered workflow to create Tenant")
 		}
+	} else if controllerTenant.Version == "" {
+		// Core rejects an empty version, and omitting it would let a stale snapshot overwrite newer metadata.
+		logger.Warn().Msg("skipping Tenant update because Site did not report a Tenant version")
 	} else {
 		workflowOptions := client.StartWorkflowOptions{
 			ID:        "site-tenant-update-" + tenant.Org,
@@ -208,6 +211,7 @@ func (mt ManageTenant) CreateOrUpdateTenantOnSite(ctx context.Context, siteID uu
 		// Populate the RoutingProfileType directly from what was sent from the controller
 		// until/unless we start storing this detail in the REST DB.
 		updateTenantRequest.RoutingProfileType = controllerTenant.RoutingProfileType
+		updateTenantRequest.IfVersionMatch = cwutil.GetPtr(controllerTenant.Version)
 
 		we, err := tc.ExecuteWorkflow(ctx, workflowOptions, "UpdateTenant", updateTenantRequest)
 		if err != nil {
