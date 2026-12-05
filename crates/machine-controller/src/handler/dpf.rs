@@ -881,12 +881,22 @@ async fn handle_dpf_waiting_for_ready(
 
     // wait for dpf to report that the dpu is ready
     if current_phase != DpuPhase::Ready {
+        // The reason is what an operator sees for the host, so it names the DPU and says what DPF
+        // last reported about it.
+        let waiting = format!("Waiting for DPU {dpu_machine_id} to reach Ready phase");
+        let wait_reason = match &observation.latest_condition {
+            Some(condition) => format!(
+                "{waiting}; latest DPF condition {}={}, reason {}, message {:?}",
+                condition.type_, condition.status, condition.reason, condition.message
+            ),
+            None => waiting,
+        };
         return update_phase_detail_or_wait(
             state,
             &dpu_machine_id,
             waiting_phase_detail,
             &current_phase,
-            "Waiting for DPU to reach Ready phase",
+            &wait_reason,
         );
     }
 
