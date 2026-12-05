@@ -596,6 +596,28 @@ pub async fn hardware_class_recorded(
         .map_err(|e| DatabaseError::new("explored_endpoints hardware_class_recorded", e))
 }
 
+/// The explored endpoints of `hardware_class`, by address.
+pub async fn find_by_hardware_class(
+    db: impl DbReader<'_>,
+    hardware_class: &str,
+) -> Result<Vec<ExploredEndpoint>, DatabaseError> {
+    let query = "SELECT
+            address, exploration_report, version, preingestion_state,
+            waiting_for_explorer_refresh, exploration_requested, last_redfish_bmc_reset,
+            last_ipmitool_bmc_reset, last_redfish_reboot, last_redfish_powercycle,
+            pause_ingestion_and_poweron, pause_remediation, boot_interface_mac, boot_interface_id
+        FROM explored_endpoints
+        WHERE hardware_class = $1
+        ORDER BY address";
+
+    sqlx::query_as::<_, DbExploredEndpoint>(query)
+        .bind(hardware_class)
+        .fetch_all(db)
+        .await
+        .map(|endpoints| endpoints.into_iter().map(Into::into).collect())
+        .map_err(|e| DatabaseError::new("explored_endpoints::find_by_hardware_class", e))
+}
+
 /// The digest of the attester set a report carries, which is what the
 /// endpoint's own column holds.
 ///
@@ -2171,6 +2193,40 @@ mod tests {
             !hardware_class_recorded(&mut *txn, OTHER_HARDWARE_CLASS)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[crate::sqlx_test]
+    async fn find_by_hardware_class_returns_only_that_class(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        for (address, class) in [
+            ("10.0.4.2", Some(HARDWARE_CLASS)),
+            ("10.0.4.1", Some(HARDWARE_CLASS)),
+            ("10.0.4.3", Some(OTHER_HARDWARE_CLASS)),
+            ("10.0.4.4", None),
+        ] {
+            insert(
+                address.parse().unwrap(),
+                &report_with_class(class),
+                false,
+                &mut txn,
+            )
+            .await
+            .unwrap();
+        }
+
+        let addresses: Vec<IpAddr> = find_by_hardware_class(&mut *txn, HARDWARE_CLASS)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|endpoint| endpoint.address)
+            .collect();
+        assert_eq!(
+            addresses,
+            [
+                "10.0.4.1".parse::<IpAddr>().unwrap(),
+                "10.0.4.2".parse().unwrap()
+            ]
         );
     }
 

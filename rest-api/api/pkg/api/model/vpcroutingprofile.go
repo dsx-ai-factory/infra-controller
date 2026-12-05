@@ -16,7 +16,7 @@ import (
 
 const maxVpcRoutingVni = 16777215
 
-var vpcRoutingVersionRegexp = regexp.MustCompile(`^V([0-9]+)-T([0-9]+)$`)
+var coreConfigVersionRegexp = regexp.MustCompile(`^V([0-9]+)-T([0-9]+)$`)
 
 // APIVpcRoutingProfileUpdateRequest changes the configured profile and active VNI.
 type APIVpcRoutingProfileUpdateRequest struct {
@@ -65,7 +65,7 @@ func (r *APIVpcInactiveVniReleaseRequest) Validate() error {
 }
 
 func (r *APIVpcInactiveVniReleaseRequest) validateVersion(_ interface{}) error {
-	_, err := parseVpcRoutingVersion(r.IfVersionMatch)
+	_, err := parseCoreConfigVersion(r.IfVersionMatch)
 	return err
 }
 
@@ -120,7 +120,7 @@ func (s *APIVpcRoutingState) ValidateResponse(expectedID string) error {
 	if s == nil || s.VpcID == "" || s.VpcID != expectedID {
 		return errors.New("site returned a missing or different VPC identity")
 	}
-	_, err := parseVpcRoutingVersion(s.Version)
+	_, err := parseCoreConfigVersion(s.Version)
 	if err != nil {
 		return fmt.Errorf("invalid routing-state version: %w", err)
 	}
@@ -209,8 +209,8 @@ func (r *APIVpcInactiveVniReleaseRequest) ValidateResponse(raw *corev1.VpcReleas
 	return nil
 }
 
-func parseVpcRoutingVersion(version string) (uint64, error) {
-	parts := vpcRoutingVersionRegexp.FindStringSubmatch(version)
+func parseCoreConfigVersion(version string) (uint64, error) {
+	parts := coreConfigVersionRegexp.FindStringSubmatch(version)
 	if parts == nil {
 		return 0, errors.New("version must use V<counter>-T<microseconds> format")
 	}
@@ -229,11 +229,11 @@ func parseVpcRoutingVersion(version string) (uint64, error) {
 }
 
 func checkVpcRoutingVersionAdvanced(before, after string) error {
-	previousCounter, err := parseVpcRoutingVersion(before)
+	previousCounter, err := parseCoreConfigVersion(before)
 	if err != nil {
 		return err
 	}
-	nextCounter, err := parseVpcRoutingVersion(after)
+	nextCounter, err := parseCoreConfigVersion(after)
 	if err != nil {
 		return err
 	}

@@ -854,6 +854,15 @@ impl InternalRBACRules {
         x.perm("GetAttestationProfile", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ListAttestationProfiles", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GetAttestationCoverage", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("CreateUefiSettingsBaseline", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("UpdateUefiSettingsBaseline", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("DeleteUefiSettingsBaseline", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("GetUefiSettingsBaseline", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("ListUefiSettingsBaselines", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm(
+            "GetUefiSettingsFixedSettings",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
         x.perm("FindPowerShelves", vec![ForgeAdminCLI, Machineatron, Flow]);
         x.perm(
             "FindPowerShelfIds",
@@ -1699,18 +1708,22 @@ mod rbac_rule_tests {
             "CreateCredential",
             "CreateDomain",
             "CreateSku",
+            "CreateUefiSettingsBaseline",
             "DecommissionManagedHost",
             "DecommissionPowerShelf",
             "DecommissionSwitch",
             "DeleteAttestationProfile",
             "DeleteDomain",
             "DeleteSku",
+            "DeleteUefiSettingsBaseline",
             "FailAttestation",
             "FindDomain",
             "GetAttestation",
             "GetAttestationCoverage",
             "GetAttestationProfile",
             "GetCredentialRotationStatus",
+            "GetUefiSettingsBaseline",
+            "GetUefiSettingsFixedSettings",
             "InsertPowerShelfHealthReport",
             "InsertRackHealthReport",
             "InsertSwitchHealthReport",
@@ -1721,6 +1734,7 @@ mod rbac_rule_tests {
             "ListPowerShelfHealthReports",
             "ListRackHealthReports",
             "ListSwitchHealthReports",
+            "ListUefiSettingsBaselines",
             "RemovePowerShelfHealthReport",
             "RemoveRackHealthReport",
             "RemoveSwitchHealthReport",
@@ -1730,6 +1744,7 @@ mod rbac_rule_tests {
             "UpdateAttestationProfile",
             "UpdateDomain",
             "UpdateSkuMetadata",
+            "UpdateUefiSettingsBaseline",
             "WaiveAttestation",
         ] {
             assert!(

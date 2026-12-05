@@ -110,6 +110,7 @@ pub mod tenant;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod trim_table;
+pub mod uefi_settings;
 pub mod vpc;
 pub mod vpc_prefix;
 

@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosDiff, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx,
-    PlatformError,
+    Bios, BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus, BootInterfaceSelector,
+    DriverOutcome, FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::lenovo::ensure_bios_settings_unlocked;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected, settings};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings, without_keys};
 use crate::boot_order::lenovo::{NETWORK, first_group, network_group_first};
 use crate::resources::RedfishResourcesExt as _;
 
@@ -46,8 +46,10 @@ const ATTRIBUTES: &[BiosAttribute] = &[
 const INFINITE_BOOT: BiosAttribute =
     BiosAttribute::string("BootModes_InfiniteBootRetry", "Enabled").required();
 
+const TPM_OPERATION: &str = "TrustedComputingGroup_DeviceOperation";
+
 fn tpm_clear() -> BiosSettings {
-    settings([("TrustedComputingGroup_DeviceOperation", json!("Clear"))])
+    settings([(TPM_OPERATION, json!("Clear"))])
 }
 
 /// XCC names CPU virtualization after the CPU vendor.
@@ -93,6 +95,12 @@ where
         &StandardBios
     }
 
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]),
+        )
+    }
+
     /// Also puts the network device group first so boot order setup, after
     /// the reset, finds the adapters it orders.
     async fn apply(
@@ -103,10 +111,8 @@ where
     ) -> Result<DriverOutcome, PlatformError> {
         ensure_bios_settings_unlocked(cx).await?;
         let current = cx.current_bios_settings().await?;
-        let mut settings = tpm_clear();
-        settings
-            .attributes
-            .extend(expected_settings(&current, profile)?.attributes);
+        let mut settings = expected_settings(&current, profile)?;
+        settings.attributes.extend(tpm_clear().attributes);
         let staged = cx.stage_bios_attributes(&settings.attributes).await?;
         Ok(staged.merge(network_group_first(cx).await?))
     }
@@ -118,7 +124,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        let mut status = compare(&current, &expected_settings(&current, profile)?);
+        let mut status = compare(
+            &current,
+            &without_keys(expected_settings(&current, profile)?, &tpm_clear()),
+        );
         let group = first_group(cx).await?;
         if group.as_deref() != Some(NETWORK) {
             status.differences.push(BiosDiff {

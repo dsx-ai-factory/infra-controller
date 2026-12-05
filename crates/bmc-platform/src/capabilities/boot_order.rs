@@ -21,7 +21,7 @@ use nv_redfish::core::Bmc;
 use nv_redfish::schema::computer_system::BootUpdate;
 use serde::{Deserialize, Serialize};
 
-use crate::{DriverOutcome, OpCx, PlatformError};
+use crate::{DriverOutcome, FixedBiosSettings, OpCx, PlatformError};
 
 /// Identifies the host interface whose boot option should be first.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,11 @@ pub trait BootOrder<B: Bmc>: Send + Sync {
     /// implement only their deviations. The standard driver implements every
     /// operation and returns `self`.
     fn standard(&self) -> &dyn BootOrder<B>;
+
+    /// The BIOS attributes this driver writes itself; the default is empty.
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::default()
+    }
 
     /// Whether the selected host interface boots first.
     ///

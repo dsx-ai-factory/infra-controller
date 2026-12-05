@@ -149,6 +149,12 @@ tags:
   - name: Measured Boot Trusted Profile
     description: |-
       Measured Boot Trusted Profile endpoints manage automatic measurement promotion approvals for system profiles at a Site
+  - name: UEFI Settings Baseline
+    x-displayName: UEFI Settings Baseline
+    description: |-
+      UEFI Settings Baseline endpoints manage the UEFI settings baseline of each hardware class at a Site. A hardware class is `<manufacturer>_<model>`, as NICo derives it from the BMC of each explored Machine.
+
+      Each baseline holds the vendor's own setting names and values. NICo refuses settings its BMC drivers own, which the fixed endpoint lists, and the Site must manage BMCs through NICo's BMC drivers.
   - name: Credential Rotation
     description: |-
       Credential Rotation endpoints stage a site-wide credential rotation and report per-Site or per-device convergence
@@ -1756,6 +1762,268 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '500':
+          $ref: '#/components/responses/GenericHttpError'
+  '/v2/org/{org}/nico/uefi-settings-baseline':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+    post:
+      summary: Create UEFI Settings Baseline
+      tags:
+        - UEFI Settings Baseline
+      operationId: create-uefi-settings-baseline
+      description: |-
+        Create the UEFI settings baseline of a hardware class at a Site. The hardware class must be one that exploration has recorded at the Site.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UefiSettingsBaselineCreateRequest'
+      responses:
+        '201':
+          description: UEFI settings baseline was created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UefiSettingsBaseline'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: A UEFI settings baseline already exists for the hardware class.
+          $ref: '#/components/responses/ConflictError'
+        '412':
+          description: NICo cannot resolve a BMC driver for an explored Machine of the hardware class. The message names the driver capability and the `bmc_driver_rules` entry to add.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: UEFI settings baselines are not supported on this Site, because it does not manage BMCs through NICo's BMC drivers or its Core version predates them.
+          $ref: '#/components/responses/GenericHttpError'
+    get:
+      summary: Retrieve All UEFI Settings Baselines
+      tags:
+        - UEFI Settings Baseline
+      operationId: get-all-uefi-settings-baseline
+      description: |-
+        Retrieve all UEFI settings baselines at a Site.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+      responses:
+        '200':
+          description: UEFI settings baselines
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UefiSettingsBaseline'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+  '/v2/org/{org}/nico/uefi-settings-baseline/{hardwareClass}':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          pattern: '^[a-z0-9-]+_[a-z0-9-]+$'
+          example: lenovo_thinksystem-sr675-v3
+        name: hardwareClass
+        in: path
+        required: true
+        description: Hardware class of the baseline
+    get:
+      summary: Retrieve UEFI Settings Baseline
+      tags:
+        - UEFI Settings Baseline
+      operationId: get-uefi-settings-baseline
+      description: |-
+        Retrieve the UEFI settings baseline of a hardware class at a Site.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+      responses:
+        '200':
+          description: UEFI settings baseline
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UefiSettingsBaseline'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+    patch:
+      summary: Update UEFI Settings Baseline
+      tags:
+        - UEFI Settings Baseline
+      operationId: update-uefi-settings-baseline
+      description: |-
+        Replace the settings of a UEFI settings baseline. The new settings replace every setting of the baseline, and the version advances.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UefiSettingsBaselineUpdateRequest'
+      responses:
+        '200':
+          description: UEFI settings baseline was updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UefiSettingsBaseline'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The baseline no longer has the version in `ifVersionMatch`, or NICo cannot resolve a BMC driver for an explored Machine of the hardware class. The message names the driver capability and the `bmc_driver_rules` entry to add.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: UEFI settings baselines are not supported on this Site, because it does not manage BMCs through NICo's BMC drivers or its Core version predates them.
+          $ref: '#/components/responses/GenericHttpError'
+    delete:
+      summary: Delete UEFI Settings Baseline
+      tags:
+        - UEFI Settings Baseline
+      operationId: delete-uefi-settings-baseline
+      description: |-
+        Delete the UEFI settings baseline of a hardware class at a Site. NICo refuses the deletion while an Instance is allocated on a Machine of that hardware class, since its release restores the baseline. Update the baseline instead.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+        - schema:
+            type: string
+            pattern: '^V[0-9]+-T[0-9]+$'
+            example: V2-T1789147200000000
+          name: ifVersionMatch
+          in: query
+          required: false
+          description: Version the baseline must still have. When omitted, the current version is deleted.
+      responses:
+        '204':
+          description: UEFI settings baseline was deleted
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The baseline no longer has the version in `ifVersionMatch`, or an Instance is allocated on a Machine of the hardware class.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: UEFI settings baselines are not supported on this Site, because it does not manage BMCs through NICo's BMC drivers or its Core version predates them.
+          $ref: '#/components/responses/GenericHttpError'
+  '/v2/org/{org}/nico/uefi-settings-baseline/{hardwareClass}/fixed':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          pattern: '^[a-z0-9-]+_[a-z0-9-]+$'
+          example: lenovo_thinksystem-sr675-v3
+        name: hardwareClass
+        in: path
+        required: true
+        description: Hardware class to list
+    get:
+      summary: Retrieve Fixed UEFI Settings
+      tags:
+        - UEFI Settings Baseline
+      operationId: get-uefi-settings-baseline-fixed
+      description: |-
+        Retrieve the UEFI settings NICo's BMC drivers set themselves on a hardware class at a Site, across every explored Machine of the hardware class. A baseline cannot set them.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+      responses:
+        '200':
+          description: Fixed UEFI settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UefiSettingsFixedSettings'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: No explored Machine at the Site reports the hardware class.
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: NICo cannot resolve a BMC driver for an explored Machine of the hardware class. The message names the driver capability and the `bmc_driver_rules` entry to add.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: UEFI settings baselines are not supported on this Site, because it does not manage BMCs through NICo's BMC drivers or its Core version predates them.
           $ref: '#/components/responses/GenericHttpError'
   '/v2/org/{org}/nico/credential/rotation':
     parameters:
@@ -21032,6 +21300,166 @@ components:
             - 'null'
           format: date-time
           description: Time when the approval was created, or null when Core did not return a timestamp.
+    UefiSettingValue:
+      title: UefiSettingValue
+      description: Value of one UEFI setting.
+      oneOf:
+        - type: string
+          maxLength: 256
+          description: String value, at most 256 bytes.
+        - type: boolean
+          description: Boolean value.
+        - type: integer
+          format: int64
+          minimum: -9007199254740991
+          maximum: 9007199254740991
+          description: Integer value.
+      examples:
+        - NPS4
+        - false
+        - 2
+    UefiSettings:
+      type: object
+      title: UefiSettings
+      description: UEFI settings keyed by the vendor's own setting name. Names are 1 to 128 bytes with no whitespace or control characters.
+      minProperties: 1
+      maxProperties: 512
+      propertyNames:
+        minLength: 1
+        maxLength: 128
+        pattern: '^\S+$'
+      additionalProperties:
+        $ref: '#/components/schemas/UefiSettingValue'
+      examples:
+        - Memory_NUMANodesPerSocket: NPS4
+          Processors_SMT: false
+    UefiSettingsBaselineCreateRequest:
+      type: object
+      title: UefiSettingsBaselineCreateRequest
+      description: Request to create the UEFI settings baseline of a hardware class.
+      examples:
+        - siteId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+          hardwareClass: lenovo_thinksystem-sr675-v3
+          settings:
+            Memory_NUMANodesPerSocket: NPS4
+            Processors_SMT: false
+      required:
+        - siteId
+        - hardwareClass
+        - settings
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site where the baseline applies.
+        hardwareClass:
+          type: string
+          pattern: '^[a-z0-9-]+_[a-z0-9-]+$'
+          description: Hardware class of the baseline, `<manufacturer>_<model>`. Each field is lowercase letters, digits and `-`.
+        settings:
+          $ref: '#/components/schemas/UefiSettings'
+    UefiSettingsBaselineUpdateRequest:
+      type: object
+      title: UefiSettingsBaselineUpdateRequest
+      description: Request to replace the settings of a UEFI settings baseline.
+      examples:
+        - siteId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+          settings:
+            Memory_NUMANodesPerSocket: NPS1
+            Processors_SMT: false
+          ifVersionMatch: V2-T1789147200000000
+      required:
+        - siteId
+        - settings
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site where the baseline applies.
+        settings:
+          $ref: '#/components/schemas/UefiSettings'
+        ifVersionMatch:
+          type: string
+          pattern: '^V[0-9]+-T[0-9]+$'
+          description: Version the baseline must still have, in `V<counter>-T<microseconds>` format. When omitted, the current version is updated.
+    UefiSettingsBaseline:
+      type: object
+      title: UefiSettingsBaseline
+      description: The UEFI settings baseline of a hardware class.
+      examples:
+        - hardwareClass: lenovo_thinksystem-sr675-v3
+          version: V2-T1789147200000000
+          settings:
+            Memory_NUMANodesPerSocket: NPS4
+            Processors_SMT: false
+          updated: '2026-11-30T12:00:00Z'
+          updatedBy: spiffe-service-id/elektra-site-agent
+      required:
+        - hardwareClass
+        - version
+        - settings
+        - updated
+        - updatedBy
+      properties:
+        hardwareClass:
+          type: string
+          description: Hardware class of the baseline, `<manufacturer>_<model>`.
+        version:
+          type: string
+          description: Version of the baseline, in `V<counter>-T<microseconds>` format. Each update advances it.
+        settings:
+          $ref: '#/components/schemas/UefiSettings'
+        updated:
+          type: string
+          format: date-time
+          description: Time of the last change.
+        updatedBy:
+          type: string
+          description: Identity NICo recorded for the last change. Changes made through this API record the Site agent's identity.
+    UefiSettingPattern:
+      type: object
+      title: UefiSettingPattern
+      description: One UEFI setting, or every setting whose name starts with or contains `value`.
+      examples:
+        - kind: exact
+          value: BootModes_SystemBootMode
+      required:
+        - kind
+        - value
+      properties:
+        kind:
+          type: string
+          enum:
+            - exact
+            - prefix
+            - contains
+          description: How `value` matches setting names. `exact` names one setting, `prefix` matches names that start with `value`, and `contains` matches names that contain it.
+        value:
+          type: string
+          description: The setting name, or the text a matching name starts with or contains.
+    UefiSettingsFixedSettings:
+      type: object
+      title: UefiSettingsFixedSettings
+      description: The UEFI settings NICo's BMC drivers set themselves on a hardware class, across every explored Machine of the hardware class. A baseline cannot set them.
+      examples:
+        - hardwareClass: lenovo_thinksystem-sr675-v3
+          settings:
+            - kind: exact
+              value: BootModes_SystemBootMode
+            - kind: exact
+              value: DevicesandIOPorts_SPRedirection
+      required:
+        - hardwareClass
+        - settings
+      properties:
+        hardwareClass:
+          type: string
+          description: Hardware class of the settings, `<manufacturer>_<model>`.
+        settings:
+          type: array
+          description: The fixed settings, ordered by `value`.
+          items:
+            $ref: '#/components/schemas/UefiSettingPattern'
     BMCCredentialRequest:
       type: object
       title: BMCCredentialRequest

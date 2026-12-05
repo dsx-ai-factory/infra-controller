@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bmc_platform::{
-    DriverOutcome, Lockdown, LockdownDesiredState, LockdownScope, LockdownStatus, OpCx,
-    PlatformError,
+    BiosAttributePattern, DriverOutcome, FixedBiosSettings, Lockdown, LockdownDesiredState,
+    LockdownScope, LockdownStatus, OpCx, PlatformError,
 };
 use nv_redfish::core::Bmc;
 use serde_json::Value;
@@ -39,6 +39,13 @@ const HOST: &[LockedAttribute] = &[LockedAttribute {
 
 #[async_trait]
 impl<B: Bmc> Lockdown<B> for Gb300Lockdown {
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            HOST.iter()
+                .map(|attribute| BiosAttributePattern::Exact(attribute.key)),
+        )
+    }
+
     async fn status(&self, cx: &OpCx<'_, B>) -> Result<LockdownStatus, PlatformError> {
         let bios = cx.bios().await?;
         let values: Vec<(&str, Option<String>)> = HOST
