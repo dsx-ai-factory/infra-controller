@@ -43,9 +43,9 @@ func NewDpuExtensionServiceObservabilityWithDefaults() *DpuExtensionServiceObser
 	return &this
 }
 
-// GetConfigs returns the Configs field value if set, zero value otherwise.
+// GetConfigs returns the Configs field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *DpuExtensionServiceObservability) GetConfigs() []DpuExtensionServiceObservabilityConfig {
-	if o == nil || IsNil(o.Configs) {
+	if o == nil {
 		var ret []DpuExtensionServiceObservabilityConfig
 		return ret
 	}
@@ -85,7 +85,7 @@ func (o DpuExtensionServiceObservability) MarshalJSON() ([]byte, error) {
 
 func (o DpuExtensionServiceObservability) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Configs) {
+	if o.Configs != nil {
 		toSerialize["configs"] = o.Configs
 	}
 	return toSerialize, nil
