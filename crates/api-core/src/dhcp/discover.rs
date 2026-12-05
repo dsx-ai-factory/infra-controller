@@ -341,6 +341,12 @@ async fn ensure_dhcp_address_for_family(
         )));
     }
 
+    // Addresses that already exist returned above. A managed device keeps getting
+    // addresses; an unassociated interface needs an expected device declaration.
+    if db::machine_interface::interface_is_unassociated(machine_interface) {
+        db::machine_interface::validate_expected_device(&mut *txn, segment, parsed_mac).await?;
+    }
+
     let initial_allocation = db::machine_interface::can_apply_expected_allocation(
         &mut *txn,
         machine_interface.id,

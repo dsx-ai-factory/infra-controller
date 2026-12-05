@@ -159,6 +159,7 @@ impl InstanceEnv {
                     vpc_id: Some(vpc_id),
                     segment_type: rpc::forge::NetworkSegmentType::Tenant as i32,
                     infer_slaac_eui64_addresses: false,
+                    ignore_unexpected_devices: false,
                 }
                 .into_request(),
             )

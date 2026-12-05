@@ -20328,8 +20328,13 @@ type NetworkSegmentConfig struct {
 	// and an interface without an existing IPv6 address. Set this only when
 	// clients derive SLAAC addresses from their MAC addresses using modified EUI-64.
 	InferSlaacEui64Addresses bool `protobuf:"varint,6,opt,name=infer_slaac_eui64_addresses,json=inferSlaacEui64Addresses,proto3" json:"infer_slaac_eui64_addresses,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Hands new dynamic DHCP addresses only to MACs that an expected machine,
+	// switch, or power shelf declares, or that belong to a device NICo already
+	// manages. Addresses that were already allocated keep working. False by
+	// default and only valid on underlay segments.
+	IgnoreUnexpectedDevices bool `protobuf:"varint,7,opt,name=ignore_unexpected_devices,json=ignoreUnexpectedDevices,proto3" json:"ignore_unexpected_devices,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *NetworkSegmentConfig) Reset() {
@@ -20400,6 +20405,13 @@ func (x *NetworkSegmentConfig) GetPrefixes() []*NetworkPrefix {
 func (x *NetworkSegmentConfig) GetInferSlaacEui64Addresses() bool {
 	if x != nil {
 		return x.InferSlaacEui64Addresses
+	}
+	return false
+}
+
+func (x *NetworkSegmentConfig) GetIgnoreUnexpectedDevices() bool {
+	if x != nil {
+		return x.IgnoreUnexpectedDevices
 	}
 	return false
 }
@@ -20578,8 +20590,13 @@ type NetworkSegmentCreationRequest struct {
 	// and an interface without an existing IPv6 address. Set this only when
 	// clients derive SLAAC addresses from their MAC addresses using modified EUI-64.
 	InferSlaacEui64Addresses bool `protobuf:"varint,9,opt,name=infer_slaac_eui64_addresses,json=inferSlaacEui64Addresses,proto3" json:"infer_slaac_eui64_addresses,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Hands new dynamic DHCP addresses only to MACs that an expected machine,
+	// switch, or power shelf declares, or that belong to a device NICo already
+	// manages. Addresses that were already allocated keep working. False by
+	// default and only valid on underlay segments.
+	IgnoreUnexpectedDevices bool `protobuf:"varint,10,opt,name=ignore_unexpected_devices,json=ignoreUnexpectedDevices,proto3" json:"ignore_unexpected_devices,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *NetworkSegmentCreationRequest) Reset() {
@@ -20664,6 +20681,13 @@ func (x *NetworkSegmentCreationRequest) GetId() *NetworkSegmentId {
 func (x *NetworkSegmentCreationRequest) GetInferSlaacEui64Addresses() bool {
 	if x != nil {
 		return x.InferSlaacEui64Addresses
+	}
+	return false
+}
+
+func (x *NetworkSegmentCreationRequest) GetIgnoreUnexpectedDevices() bool {
+	if x != nil {
+		return x.IgnoreUnexpectedDevices
 	}
 	return false
 }
@@ -85623,14 +85647,15 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x0eexpected_racks\x18\x01 \x03(\v2\x13.forge.ExpectedRackR\rexpectedRacks\"\x16\n" +
 	"\x14IBFabricSearchFilter\"4\n" +
 	"\x0eIBFabricIdList\x12\"\n" +
-	"\rib_fabric_ids\x18\x01 \x03(\tR\vibFabricIds\"\xd5\x02\n" +
+	"\rib_fabric_ids\x18\x01 \x03(\tR\vibFabricIds\"\x91\x03\n" +
 	"\x14NetworkSegmentConfig\x12$\n" +
 	"\x06vpc_id\x18\x01 \x01(\v2\r.common.VpcIdR\x05vpcId\x128\n" +
 	"\fsubdomain_id\x18\x02 \x01(\v2\x10.common.DomainIdH\x00R\vsubdomainId\x88\x01\x01\x12\x15\n" +
 	"\x03mtu\x18\x03 \x01(\x05H\x01R\x03mtu\x88\x01\x01\x12<\n" +
 	"\fsegment_type\x18\x04 \x01(\x0e2\x19.forge.NetworkSegmentTypeR\vsegmentType\x120\n" +
 	"\bprefixes\x18\x05 \x03(\v2\x14.forge.NetworkPrefixR\bprefixes\x12=\n" +
-	"\x1binfer_slaac_eui64_addresses\x18\x06 \x01(\bR\x18inferSlaacEui64AddressesB\x0f\n" +
+	"\x1binfer_slaac_eui64_addresses\x18\x06 \x01(\bR\x18inferSlaacEui64Addresses\x12:\n" +
+	"\x19ignore_unexpected_devices\x18\a \x01(\bR\x17ignoreUnexpectedDevicesB\x0f\n" +
 	"\r_subdomain_idB\x06\n" +
 	"\x04_mtu\"\xb4\x01\n" +
 	"\x14NetworkSegmentStatus\x12/\n" +
@@ -85644,7 +85669,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\adeleted\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\adeleted\x123\n" +
 	"\x06config\x18\x10 \x01(\v2\x1b.forge.NetworkSegmentConfigR\x06config\x123\n" +
 	"\x06status\x18\x11 \x01(\v2\x1b.forge.NetworkSegmentStatusR\x06status\x12+\n" +
-	"\bmetadata\x18\x12 \x01(\v2\x0f.forge.MetadataR\bmetadataJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\bc\x10dJ\x04\bd\x10eJ\x04\be\x10fJ\x04\bf\x10gJ\x04\bg\x10hR\x06vpc_idR\x04nameR\fsubdomain_idR\x03mtuR\bprefixesR\fsegment_typeR\x05flagsR\aversionR\x05stateR\ahistoryR\fstate_reasonR\tstate_sla\"\xa8\x03\n" +
+	"\bmetadata\x18\x12 \x01(\v2\x0f.forge.MetadataR\bmetadataJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\bc\x10dJ\x04\bd\x10eJ\x04\be\x10fJ\x04\bf\x10gJ\x04\bg\x10hR\x06vpc_idR\x04nameR\fsubdomain_idR\x03mtuR\bprefixesR\fsegment_typeR\x05flagsR\aversionR\x05stateR\ahistoryR\fstate_reasonR\tstate_sla\"\xe4\x03\n" +
 	"\x1dNetworkSegmentCreationRequest\x12$\n" +
 	"\x06vpc_id\x18\x02 \x01(\v2\r.common.VpcIdR\x05vpcId\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x128\n" +
@@ -85653,7 +85678,9 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\bprefixes\x18\x06 \x03(\v2\x14.forge.NetworkPrefixR\bprefixes\x12<\n" +
 	"\fsegment_type\x18\a \x01(\x0e2\x19.forge.NetworkSegmentTypeR\vsegmentType\x12-\n" +
 	"\x02id\x18\b \x01(\v2\x18.common.NetworkSegmentIdH\x02R\x02id\x88\x01\x01\x12=\n" +
-	"\x1binfer_slaac_eui64_addresses\x18\t \x01(\bR\x18inferSlaacEui64AddressesB\x0f\n" +
+	"\x1binfer_slaac_eui64_addresses\x18\t \x01(\bR\x18inferSlaacEui64Addresses\x12:\n" +
+	"\x19ignore_unexpected_devices\x18\n" +
+	" \x01(\bR\x17ignoreUnexpectedDevicesB\x0f\n" +
 	"\r_subdomain_idB\x06\n" +
 	"\x04_mtuB\x05\n" +
 	"\x03_id\"I\n" +

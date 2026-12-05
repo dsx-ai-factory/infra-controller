@@ -57,6 +57,7 @@ async fn find_by_address_bmc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::erro
         can_stretch: None,
         allocation_strategy: Default::default(),
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
     let network_segment =
         db::network_segment::persist(new_ns, &mut txn, NetworkSegmentControllerState::Ready)

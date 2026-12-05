@@ -170,6 +170,7 @@ impl From<Args> for forge::NetworkSegmentCreationRequest {
             segment_type: args.segment_type as i32,
             id: args.id,
             infer_slaac_eui64_addresses: args.infer_slaac_eui64_addresses,
+            ignore_unexpected_devices: false,
         }
     }
 }

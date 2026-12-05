@@ -197,6 +197,7 @@ impl PrefixAllocator {
             can_stretch: Some(false), // All segments allocated here are FNN linknets.
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         };
 
         // Segments created by VPC prefix allocation are fully formed (prefixes, VPC ID,

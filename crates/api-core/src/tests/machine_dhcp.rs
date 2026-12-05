@@ -186,6 +186,20 @@ pub(super) async fn enable_slaac_eui64_inference(
     Ok(())
 }
 
+/// Make a test segment serve new DHCP addresses only to expected devices.
+async fn ignore_unexpected_devices(
+    pool: &sqlx::PgPool,
+    segment_id: NetworkSegmentId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    sqlx::query("UPDATE network_segments SET ignore_unexpected_devices = true WHERE id = $1")
+        .bind(segment_id)
+        .execute(&mut *txn)
+        .await?;
+    txn.commit().await?;
+    Ok(())
+}
+
 async fn create_admin_network_segment_with_id(
     env: &TestEnv,
     id: NetworkSegmentId,
@@ -215,6 +229,7 @@ async fn create_admin_network_segment_with_id(
                 vpc_id: None,
                 segment_type: rpc::forge::NetworkSegmentType::Admin as i32,
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
         ))
         .await?
@@ -910,6 +925,214 @@ async fn test_host_bmc_identity_wins_expected_interface_mac_lookup(
     let interface = db::machine_interface::find_one(&pool, interface_id).await?;
     assert_eq!(interface.interface_type, InterfaceType::Bmc);
     assert!(!interface.primary_interface);
+
+    Ok(())
+}
+
+/// An underlay that ignores unexpected devices hands new addresses only to MACs
+/// declared by an expected machine, switch, or power shelf. A lease handed out
+/// before the setting was enabled keeps working, but is not replaced once it
+/// has been released.
+#[crate::sqlx_test]
+async fn test_dhcp_on_underlay_ignoring_unexpected_devices(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env_with_dhcp_expiry(pool.clone()).await;
+    let underlay_segment = env
+        .underlay_segment
+        .expect("test environment should have an underlay segment");
+    let relay = FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY.ip();
+    let machine_bmc_mac: MacAddress = "7A:7B:7C:7D:7E:51".parse()?;
+    let dpu_bmc_mac: MacAddress = "7A:7B:7C:7D:7E:52".parse()?;
+    let switch_bmc_mac: MacAddress = "7A:7B:7C:7D:7E:53".parse()?;
+    let switch_nvos_mac: MacAddress = "7A:7B:7C:7D:7E:54".parse()?;
+    let power_shelf_bmc_mac: MacAddress = "7A:7B:7C:7D:7E:55".parse()?;
+    let leased_mac: MacAddress = "7A:7B:7C:7D:7E:56".parse()?;
+    let unexpected_mac: MacAddress = "7A:7B:7C:7D:7E:57".parse()?;
+    let loopback_host_bmc_mac: MacAddress = "7A:7B:7C:7D:7E:5A".parse()?;
+    let dpu_os_mac: MacAddress = "7A:7B:7C:7D:7E:5B".parse()?;
+    let dpu_loopback = "192.0.2.10";
+
+    let lease = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(leased_mac, relay).tonic_request())
+        .await?
+        .into_inner();
+    ignore_unexpected_devices(&pool, underlay_segment).await?;
+
+    env.api
+        .add_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+            bmc_mac_address: machine_bmc_mac.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            chassis_serial_number: "EM-IGNORE-UNEXPECTED-001".into(),
+            host_nics: vec![rpc::forge::ExpectedInterface {
+                mac_address: Some(dpu_bmc_mac.to_string()),
+                network_segment_type: Some(rpc::forge::NetworkSegmentType::Underlay as i32),
+                role: Some(rpc::forge::ExpectedInterfaceRole::DpuBmc as i32),
+                ip_allocation: Some(rpc::forge::ExpectedInterfaceIpAllocation::Retained as i32),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await?;
+    env.api
+        .add_expected_switch(tonic::Request::new(rpc::forge::ExpectedSwitch {
+            bmc_mac_address: switch_bmc_mac.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            nvos_interfaces: vec![rpc::forge::ExpectedNvosInterface {
+                mac_address: switch_nvos_mac.to_string(),
+                is_primary: true,
+            }],
+            switch_serial_number: "ES-IGNORE-UNEXPECTED-001".into(),
+            ..Default::default()
+        }))
+        .await?;
+    env.api
+        .add_expected_power_shelf(tonic::Request::new(rpc::forge::ExpectedPowerShelf {
+            bmc_mac_address: power_shelf_bmc_mac.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            shelf_serial_number: "EP-IGNORE-UNEXPECTED-001".into(),
+            ..Default::default()
+        }))
+        .await?;
+    // A DPU loopback declaration names the DPU OS MAC only in its own table.
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(
+        &env.api.common_pools.ethernet.pool_loopback_ip,
+        &mut setup,
+        vec![dpu_loopback.parse()?],
+        false,
+    )
+    .await?;
+    setup.commit().await?;
+    env.api
+        .add_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+            bmc_mac_address: loopback_host_bmc_mac.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            chassis_serial_number: "EM-IGNORE-UNEXPECTED-002".into(),
+            is_dpf_enabled: Some(true),
+            host_nics: vec![rpc::forge::ExpectedInterface {
+                mac_address: Some(dpu_os_mac.to_string()),
+                role: Some(rpc::forge::ExpectedInterfaceRole::DpuLoopback as i32),
+                ip_allocation: Some(rpc::forge::ExpectedInterfaceIpAllocation::Fixed as i32),
+                fixed_ip: Some(dpu_loopback.into()),
+                ..Default::default()
+            }],
+            replace_dpu_loopbacks: true,
+            ..Default::default()
+        }))
+        .await?;
+
+    for (name, mac_address) in [
+        ("expected machine BMC", machine_bmc_mac),
+        ("expected machine interface", dpu_bmc_mac),
+        ("expected DPU loopback declaration", dpu_os_mac),
+        ("expected switch BMC", switch_bmc_mac),
+        ("expected switch NVOS interface", switch_nvos_mac),
+        ("expected power shelf BMC", power_shelf_bmc_mac),
+    ] {
+        let response = env
+            .api
+            .discover_dhcp(DhcpDiscovery::builder(mac_address, relay).tonic_request())
+            .await?
+            .into_inner();
+        assert_eq!(response.segment_id, Some(underlay_segment), "case: {name}");
+        assert!(!response.address.is_empty(), "case: {name}");
+    }
+
+    let error = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(unexpected_mac, relay).tonic_request())
+        .await
+        .expect_err("an unexpected MAC must not get an address");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        db::machine_interface::find_by_mac_address(&pool, unexpected_mac)
+            .await?
+            .is_empty()
+    );
+
+    let renewed = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(leased_mac, relay).tonic_request())
+        .await?
+        .into_inner();
+    assert_eq!(renewed.address, lease.address);
+
+    env.api
+        .expire_dhcp_lease(tonic::Request::new(ExpireDhcpLeaseRequest {
+            ip_address: lease.address,
+            mac_address: Some(leased_mac.to_string()),
+        }))
+        .await?;
+    let error = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(leased_mac, relay).tonic_request())
+        .await
+        .expect_err("a released lease must not be replaced for an unexpected MAC");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    let (_, addresses) = interface_addresses_for_mac(&pool, leased_mac).await?;
+    assert!(addresses.is_empty());
+
+    Ok(())
+}
+
+/// DHCPv6 INFORMATION-REQUEST does not consume a lease, but an underlay that
+/// ignores unexpected devices still records only expected MACs.
+#[crate::sqlx_test]
+async fn test_dhcp_v6_info_request_on_underlay_ignoring_unexpected_devices(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool.clone()).await;
+    let underlay_segment = env
+        .underlay_segment
+        .expect("test environment should have an underlay segment");
+    let expected_mac: MacAddress = "7A:7B:7C:7D:7E:58".parse()?;
+    let unexpected_mac: MacAddress = "7A:7B:7C:7D:7E:59".parse()?;
+
+    add_ipv6_prefix(&pool, underlay_segment, "2001:db8:51::/64", None).await?;
+    ignore_unexpected_devices(&pool, underlay_segment).await?;
+    env.api
+        .add_expected_power_shelf(tonic::Request::new(rpc::forge::ExpectedPowerShelf {
+            bmc_mac_address: expected_mac.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            shelf_serial_number: "EP-IGNORE-UNEXPECTED-002".into(),
+            ..Default::default()
+        }))
+        .await?;
+
+    let response = env
+        .api
+        .discover_dhcp(dhcpv6_discovery(
+            expected_mac,
+            "2001:db8:51::1",
+            RPC_MESSAGE_KIND_V6_INFO_REQUEST,
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(response.segment_id, Some(underlay_segment));
+    assert!(response.machine_interface_id.is_some());
+
+    let error = env
+        .api
+        .discover_dhcp(dhcpv6_discovery(
+            unexpected_mac,
+            "2001:db8:51::1",
+            RPC_MESSAGE_KIND_V6_INFO_REQUEST,
+        ))
+        .await
+        .expect_err("an unexpected MAC must not be recorded");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        db::machine_interface::find_by_mac_address(&pool, unexpected_mac)
+            .await?
+            .is_empty()
+    );
 
     Ok(())
 }

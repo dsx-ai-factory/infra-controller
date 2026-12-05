@@ -96,6 +96,7 @@ async fn create_static_assignments_segment(
             can_stretch: Some(false),
             allocation_strategy: AllocationStrategy::Reserved,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         txn.as_pgconn(),
         NetworkSegmentControllerState::Ready,
@@ -126,6 +127,7 @@ async fn create_test_segment(
             can_stretch: Some(false),
             allocation_strategy: AllocationStrategy::Reserved,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         txn.as_pgconn(),
         NetworkSegmentControllerState::Ready,
@@ -182,6 +184,7 @@ fn managed_segment(
         can_stretch: Some(false),
         allocation_strategy,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     }
 }
 
@@ -2493,6 +2496,7 @@ async fn create_admin_segment(
             can_stretch: Some(false),
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         txn.as_pgconn(),
         NetworkSegmentControllerState::Ready,

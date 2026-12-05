@@ -422,6 +422,7 @@ mod tests {
                 segment_type: forgerpc::NetworkSegmentType::Tenant as i32,
                 prefixes: vec![prefix(cidr)],
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             }),
             status: Some(forgerpc::NetworkSegmentStatus {
                 flags: vec![],
