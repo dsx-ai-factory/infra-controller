@@ -1859,6 +1859,8 @@ dependencies = [
  "carbide-tls",
  "eyre",
  "rand 0.10.1",
+ "rcgen",
+ "tempfile",
  "tokio",
  "tonic",
  "tracing",
