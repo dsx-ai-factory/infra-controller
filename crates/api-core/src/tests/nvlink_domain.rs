@@ -22,8 +22,8 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
     sqlx::raw_sql(
         r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
         VALUES ('group', 'topology', '[{"rack_id":"rack","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","cartridge_index":0}]}]');"#,
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","position":0}]}]');"#,
     )
     .execute(&pool)
     .await
