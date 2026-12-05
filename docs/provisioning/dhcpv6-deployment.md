@@ -192,7 +192,8 @@ lease can move to a new DUID or IAID only on the same MAC and Kea subnet.
 Once Kea marks the lease `expired-reclaimed`, the hook can offer that address
 to a different NIC selected by Core in the same subnet, even before the row is flushed.
 Both MACs must be identifiable. The hook refuses declined leases and leases
-from another subnet.
+from another subnet. A replacement NIC must start a new allocation even if
+the OS retained its DUID and IAID. RENEW and REBIND cannot transfer the reclaimed row.
 Ordinary SOLICIT preserves the old row. REQUEST or jointly enabled Rapid
 Commit persists the replacement in one native update. A failed update leaves
 the old target available for retry. This handoff does not expire Core's
