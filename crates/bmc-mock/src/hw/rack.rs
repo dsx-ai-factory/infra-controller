@@ -21,8 +21,7 @@ use crate::HardwareType;
 ///
 /// Built by the rack's platform implementation (see `RackInfo::placement`),
 /// which owns the arithmetic that turns a rack position into the numbers a
-/// chassis reports. Redfish and RMS both read the result from here, so they
-/// cannot disagree about where a node sits.
+/// chassis and RMS inventory report.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RackPlacement {
     position: u8,
@@ -64,6 +63,16 @@ impl RackPlacement {
 
     pub fn tray(self) -> Option<TrayPlacement> {
         self.tray
+    }
+
+    /// RMS inventory slot and type-specific tray index.
+    pub fn rms_location(self) -> Option<(u32, u32)> {
+        let tray_index = match self.tray? {
+            TrayPlacement::Compute { tray_index, .. }
+            | TrayPlacement::Switch { tray_index, .. } => tray_index,
+        };
+        let slot = u32::from(self.position - super::nvidia_gbx00::FIRST_COMPUTE_RANGE_START) + 1;
+        Some((slot, u32::from(tray_index)))
     }
 
     pub(crate) fn compute_tray_index(self) -> Option<u8> {
