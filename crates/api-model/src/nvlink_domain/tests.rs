@@ -97,13 +97,13 @@ fn managed_members_validate_positions_per_type() {
         (RackCapabilityType::Switch, 0, None),
     ] {
         let first = ExpectedRackGroupMember {
-            cartridge_index: Some(0),
+            position: Some(0),
             device_type: RackCapabilityType::Compute,
             manufacturer: "NVIDIA".into(),
             id: "c1".into(),
         };
         let second = ExpectedRackGroupMember {
-            cartridge_index: Some(second_index),
+            position: Some(second_index),
             device_type: second_type,
             id: "tray2".into(),
             ..first.clone()
@@ -127,10 +127,10 @@ fn managed_members_validate_positions_per_type() {
 fn compute_anchors_slots_in_physical_order() {
     let mut group: ExpectedRackGroup = serde_json::from_value(serde_json::json!({
         "rack_group_id":"group","topology":"topology","racks":[{"rack_id":"rack","members":[
-            {"type":"PowerShelf","cartridge_index":4,"manufacturer":"v","id":"p"},
-            {"type":"Compute","cartridge_index":13,"manufacturer":"v","id":"c2"},
-            {"type":"Switch","cartridge_index":12,"manufacturer":"v","id":"s1"},
-            {"type":"Compute","cartridge_index":11,"manufacturer":"v","id":"c1"}
+            {"type":"PowerShelf","position":4,"manufacturer":"v","id":"p"},
+            {"type":"Compute","position":13,"manufacturer":"v","id":"c2"},
+            {"type":"Switch","position":12,"manufacturer":"v","id":"s1"},
+            {"type":"Compute","position":11,"manufacturer":"v","id":"c1"}
         ]}]
     }))
     .unwrap();
@@ -142,7 +142,7 @@ fn compute_anchors_slots_in_physical_order() {
     use NvLinkDomainMemberType::{Compute, Switch};
     assert_eq!(slots, [(Compute, 3), (Switch, 2), (Compute, 1)]);
     let members = &mut group.racks[0].members;
-    members[2].cartridge_index = Some(9);
+    members[2].position = Some(9);
     assert!(
         derive_managed_members(&group)
             .unwrap_err()
@@ -154,6 +154,6 @@ fn compute_anchors_slots_in_physical_order() {
     assert!(
         derive_managed_members(&group)
             .unwrap_err()
-            .contains("no compute cartridge")
+            .contains("no compute position")
     );
 }

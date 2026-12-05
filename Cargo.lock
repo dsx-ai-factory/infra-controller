@@ -802,6 +802,7 @@ dependencies = [
  "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
+ "hex",
  "http",
  "libredfish",
  "mac_address",
@@ -2391,6 +2392,7 @@ dependencies = [
  "figment",
  "flate2",
  "futures",
+ "glob",
  "http",
  "http-body-util",
  "humantime",
@@ -2402,6 +2404,7 @@ dependencies = [
  "mac_address",
  "metrics-endpoint",
  "nv-redfish",
+ "nv-telemetry-redfish",
  "opentelemetry",
  "opentelemetry-proto",
  "prometheus",
@@ -2595,7 +2598,6 @@ dependencies = [
  "carbide-instrument",
  "carbide-instrument-macros",
  "carbide-test-support",
- "ctor",
  "dashmap",
  "futures-util",
  "logfmt",
@@ -3080,6 +3082,7 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-instrument",
  "carbide-resource-pool",
  "carbide-test-support",
  "carbide-utils",
@@ -7531,7 +7534,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.0#6f0efc87bd953a7ffb0567fcd3f2d4d15038b6ee"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.2#7369ae18c6756b8f822213233524a78a37e88932"
 dependencies = [
  "chrono",
  "clap",
@@ -8645,6 +8648,41 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-model"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583eb439e5aaacdea4baea5b2deaa09f9aa4e33b8d4599026faa8cb59b01ace8"
+dependencies = [
+ "prost",
+]
+
+[[package]]
+name = "nv-telemetry-redfish"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb56ffad1f820b38a0698ece885f355c1f45cef6344e228305e956bd4c29411b"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "nv-redfish",
+ "nv-telemetry-model",
+ "nv-telemetry-source",
+ "serde",
+ "serde_json",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-source"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "904a06695ea7198bc03f015cdda08e59c7e54b540808251eef09635a34abfefb"
+dependencies = [
+ "nv-telemetry-model",
 ]
 
 [[package]]

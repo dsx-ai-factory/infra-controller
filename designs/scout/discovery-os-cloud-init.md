@@ -202,7 +202,7 @@ discovery machines breaching time-in-state means a snippet is rebooting hosts.**
 The image build drops `power_state_change` from cloud-init's enabled final modules, which stops
 cloud-init rebooting on its own. It cannot stop a snippet calling `reboot` from `runcmd`, and reboot
 cannot be masked generally, since the platform reboots hosts for lifecycle transitions and
-`check-scout-updates` deliberately reboots to pick up a newer Scout image. The rule is therefore guarded
+`check-scout-updates` requests a reboot when the image's `Last-Modified` changes. The rule is therefore guarded
 where it can be and stated everywhere it can be. Since the guard cannot be enforcement, documentation is
 the control that does the work, and it should be repeated past the point of feeling excessive.
 
@@ -354,6 +354,8 @@ These are assumptions the design rests on, and none should be taken from documen
    itself is public (5.1)? This may constrain the migration in 4.
 3. Should a failed customization become a machine health report rather than a logged error, accepting the
    new dependency in Scout?
-4. Should the daily `check-scout-updates` reboot consider snippet changes? It currently compares only the
-   squashfs `Last-Modified`, so a snippet edit does not by itself recycle a long-lived discovery host.
+4. Should the daily Scout update check also consider cloud-init snippet changes? The update checker
+   compares the image's `Last-Modified`, so a snippet edit does not by itself reboot a long-lived discovery host.
+   Refer to [Scout Static Boot Asset Server](../../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server)
+   for image URL selection and the installed update checker's behavior.
 5. Is a deprecation window needed for sites still building against `carbide-extras`?

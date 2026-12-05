@@ -65,7 +65,7 @@ pub struct NvLinkDomainMember {
     pub component_type: NvLinkDomainMemberType,
 }
 
-/// Map each rack's lowest compute cartridge to slot 1, preserving physical offsets.
+/// Map each rack's lowest compute rack-unit position to slot 1, preserving physical offsets.
 pub fn derive_managed_members(
     group: &ExpectedRackGroup,
 ) -> Result<Vec<NvLinkDomainMember>, String> {
@@ -75,7 +75,7 @@ pub fn derive_managed_members(
             .members
             .iter()
             .filter(|member| member.device_type == RackCapabilityType::Compute)
-            .min_by_key(|member| member.cartridge_index)
+            .min_by_key(|member| member.position)
         else {
             if rack
                 .members
@@ -83,21 +83,21 @@ pub fn derive_managed_members(
                 .any(|member| member.device_type == RackCapabilityType::Switch)
             {
                 return Err(format!(
-                    "rack {} has a switch but no compute cartridge to anchor slot 1",
+                    "rack {} has a switch but no compute position to anchor slot 1",
                     rack.rack_id
                 ));
             }
             continue;
         };
-        let cartridge_index = |member: &crate::expected_rack_group::ExpectedRackGroupMember| {
-            member.cartridge_index.ok_or_else(|| {
+        let position = |member: &crate::expected_rack_group::ExpectedRackGroupMember| {
+            member.position.ok_or_else(|| {
                 format!(
-                    "rack {} member {} has no cartridge index",
+                    "rack {} member {} has no rack-unit position",
                     rack.rack_id, member.id
                 )
             })
         };
-        let base = cartridge_index(first)?;
+        let base = position(first)?;
         let rack_index =
             u32::try_from(index).map_err(|_| format!("rack index {index} exceeds u32"))?;
         let mut occupied = HashSet::new();
@@ -107,10 +107,10 @@ pub fn derive_managed_members(
                 RackCapabilityType::Switch => NvLinkDomainMemberType::Switch,
                 RackCapabilityType::PowerShelf => continue,
             };
-            let cartridge = cartridge_index(member)?;
-            let slot_index = slot_index_from_cartridge_index(cartridge, base).ok_or_else(|| {
+            let member_position = position(member)?;
+            let slot_index = slot_index_from_position(member_position, base).ok_or_else(|| {
                 format!(
-                    "rack {} cartridge {cartridge} relative to base {base} exceeds slot range",
+                    "rack {} position {member_position} relative to base {base} exceeds slot range",
                     rack.rack_id
                 )
             })?;
@@ -130,8 +130,8 @@ pub fn derive_managed_members(
     Ok(positions)
 }
 
-fn slot_index_from_cartridge_index(cartridge: u32, base: u32) -> Option<u32> {
-    cartridge
+fn slot_index_from_position(position: u32, base: u32) -> Option<u32> {
+    position
         .checked_sub(base)?
         .checked_add(1)
         .filter(|slot| i32::try_from(*slot).is_ok())

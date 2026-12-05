@@ -2763,9 +2763,10 @@ pub struct DpfDeploymentConfig {
     pub max_sf_per_pf: u32,
     /// Address families whose external DHCP CNI and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
-    /// BF3 GB200. Registration is enabled globally when any supported
-    /// deployment enables a family; omission retains this deployment and any
-    /// derivative in the map with no enabled family.
+    /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
+    /// Registration is enabled globally when any supported deployment enables an
+    /// implemented family (IPv4 only). IPv6 registrations remain deferred.
+    /// Omission retains this deployment and any derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
     /// Optional per-deployment override of the mandatory Helm services. When set,
@@ -7705,6 +7706,8 @@ path = "credentials.yaml"
             0
         );
         assert!(!config.dpu_config.allow_service_vpc_tenant_overlap);
+        // Omitted headroom must not change Astra's SF commitment.
+        assert_eq!(config.dpu_config.additional_managed_sf, 0);
         assert_eq!(config.dpf.deployments.bf3.max_sf_per_pf, 126);
         assert_eq!(config.listen, "[::]:1081".parse().unwrap());
         assert_eq!(config.metrics_endpoint, None);
@@ -9077,6 +9080,7 @@ additional_managed_sf = 2
 
     /// Verifies partial DPU blocks keep service-VPC defaults independent so setting slots,
     /// `additional_managed_sf`, or overlap cannot enable any omitted service-VPC setting.
+    /// Omitted headroom stays zero to avoid reserving Astra SFs without an explicit headroom setting.
     #[test]
     fn service_vpc_counts_default_independently() {
         value_scenarios!(
@@ -9087,19 +9091,20 @@ additional_managed_sf = 2
                     config.service_vpc_slot_count,
                     config.max_active_service_vpc_interfaces_per_dpu,
                     config.allow_service_vpc_tenant_overlap,
+                    config.additional_managed_sf,
                 )
             };
             "partial service configuration" {
-                // An explicitly empty block retains both disabled counts.
-                "" => (0, 0, false),
+                // An explicitly empty block retains both disabled counts and zero independent headroom.
+                "" => (0, 0, false, 0),
                 // Generic capacity remains independent of service-VPC provisioning and admission.
-                "additional_managed_sf = 5" => (0, 0, false),
+                "additional_managed_sf = 5" => (0, 0, false, 5),
                 // Slots may be provisioned before any endpoint admission is enabled.
-                "service_vpc_slot_count = 5" => (5, 0, false),
+                "service_vpc_slot_count = 5" => (5, 0, false, 0),
                 // Explicit false retains the same restrictive overlap policy as omission.
-                "allow_service_vpc_tenant_overlap = false" => (0, 0, false),
+                "allow_service_vpc_tenant_overlap = false" => (0, 0, false, 0),
                 // The overlap escape hatch is independent of physical service capacity.
-                "allow_service_vpc_tenant_overlap = true" => (0, 0, true),
+                "allow_service_vpc_tenant_overlap = true" => (0, 0, true, 0),
             }
         );
     }

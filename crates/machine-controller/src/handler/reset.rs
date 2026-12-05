@@ -133,6 +133,7 @@ async fn handle_deleting_instance(
     release_network_segments_with_vpc_prefix(&instance.config.network.interfaces, &mut txn).await?;
 
     release_vpc_dpu_loopback(
+        &ctx.services.instrumentation,
         state,
         common_pools,
         &ctx.services.resource_pool_registry,

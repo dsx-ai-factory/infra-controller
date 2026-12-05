@@ -37,6 +37,7 @@ cargo run -q -p nico-pre -- checks                          # every check by id,
 cargo run -q -p nico-pre -- decisions --template   # print a decisions: section for site-def.yaml, to fill in
 cargo run -q -p nico-pre -- validate --site-def crates/nico-pre/examples/site-def.yaml   # the gate alone: site-def.yaml checks, no checklist
 cargo run -q -p nico-pre -- config --site-def crates/nico-pre/examples/site-def.yaml   # a pre-flight run: the gate, then the config checklist
+cargo run -q -p nico-pre -- config --site-def crates/nico-pre/examples/site-def.yaml --show-derived   # instead of the checks: what they compute from the site definition (each controller's ASN, loopback and control-plane /31, the pools, the segments, the service VIPs); -o json for a map
 ```
 
 The site-definition schema is documented key by key in [`SITE-DEF.md`](SITE-DEF.md).

@@ -351,7 +351,7 @@ async fn discovery_records_resolution_errors_and_retries_after_repair(pool: sqlx
 
 #[carbide_macros::sqlx_test]
 async fn managed_domain_retries_all_positions_after_conflict(pool: sqlx::PgPool) {
-    let racks = r#"[{"rack_id":"rack-a","members":[{"type":"Compute","id":"c","manufacturer":"v","cartridge_index":13},{"type":"PowerShelf","id":"p","manufacturer":"v","cartridge_index":10}]},{"rack_id":"rack-b","members":[{"type":"Compute","id":"c2","manufacturer":"v","cartridge_index":40},{"type":"Switch","id":"s","manufacturer":"v","cartridge_index":42}]}]"#;
+    let racks = r#"[{"rack_id":"rack-a","members":[{"type":"Compute","id":"c","manufacturer":"v","position":13},{"type":"PowerShelf","id":"p","manufacturer":"v","position":10}]},{"rack_id":"rack-b","members":[{"type":"Compute","id":"c2","manufacturer":"v","position":40},{"type":"Switch","id":"s","manufacturer":"v","position":42}]}]"#;
     sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ('group','topology',$1::jsonb)")
         .bind(racks).execute(&pool).await.unwrap();
     let group_id = "group".parse().unwrap();

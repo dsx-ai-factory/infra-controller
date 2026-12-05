@@ -70,7 +70,7 @@ impl RackMemberRegistration {
             }
         };
         Ok(ExpectedRackGroupMember {
-            cartridge_index: Some(u32::from(self.placement.position())),
+            position: Some(u32::from(self.placement.position())),
             r#type: device_type.to_string(),
             manufacturer: manufacturer.to_string(),
             id: self.machine_config_section.clone(),

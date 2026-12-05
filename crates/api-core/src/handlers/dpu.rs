@@ -66,6 +66,7 @@ use crate::cfg::file::VpcIsolationBehaviorType;
 use crate::handlers::astra::{get_astra_config, process_astra_config_status};
 use crate::handlers::utils::{StateHandlerWakeupFailed, WakeupTrigger, convert_and_log_machine_id};
 use crate::handlers::{extension_service, lldp};
+use crate::vpc_dpu_loopback::{LoopbackInterface, RenderLoopbacks};
 use crate::{CarbideError, cfg, ethernet_virtualization};
 
 /// vxlan48 is special HBN single vxlan device. It handles networking between machines on the
@@ -74,6 +75,11 @@ const HBN_SINGLE_VLAN_DEVICE: &str = "vxlan48";
 
 /// Bounds Kubernetes label reads while Site Explorer attachment locks are held.
 const DPF_DEPLOYMENT_LABEL_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Provider attempts share this work budget, leaving a separate bounded cleanup
+// write below the single-DPU REST proxy's 40 seconds. The host-list activity has
+// one budget for several DPUs and needs separate qualification before activation.
+const NETWORK_CONFIG_PROVIDER_WORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Consolidates host-level and DPU-level `ManagedHostNetworkConfig` into
 /// the single proto sent to `carbide-dpu-agent`. The host layer
@@ -254,14 +260,13 @@ async fn service_vpc_slot_inventory(
 #[allow(clippy::too_many_arguments)]
 async fn service_interfaces_for_dpu(
     api: &Api,
-    txn: &mut PgConnection,
+    txn: &mut db::Transaction<'_>,
     snapshot: &ManagedHostStateSnapshot,
     dpu_id: DpuMachineId,
     inventory: &rpc::ServiceVpcSlotInventory,
     use_admin_network: bool,
     is_primary_dpu: bool,
-    use_vpc_vrf_loopback: bool,
-    tenant_loopback_ips: &mut HashMap<VpcId, IpAddr>,
+    loopbacks: &mut RenderLoopbacks<'_>,
 ) -> Result<Vec<rpc::ManagedHostServiceInterfaceConfig>, tonic::Status> {
     // Primary Admin configuration deliberately carries no routed service ports.
     if use_admin_network && is_primary_dpu {
@@ -312,7 +317,7 @@ async fn service_interfaces_for_dpu(
         .unique()
         .collect_vec();
     let segments = db::network_segment::find_by(
-        txn,
+        &mut *txn,
         ObjectColumnFilter::List(network_segment::IdColumn, &segment_ids),
         NetworkSegmentSearchConfig::default(),
     )
@@ -465,26 +470,9 @@ async fn service_interfaces_for_dpu(
             config
         };
 
-        // Reuse the existing request cache so host and service ports in one VPC share a loopback.
-        let tenant_vrf_loopback_ip = if use_vpc_vrf_loopback {
-            if let Some(loopback_ip) = tenant_loopback_ips.get(&endpoint.vpc_id) {
-                Some(*loopback_ip)
-            } else {
-                let loopback_ip = db::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
-                    &api.common_pools,
-                    txn,
-                    &dpu_id,
-                    &endpoint.vpc_id,
-                    Some(instance),
-                    &api.instrumentation,
-                )
-                .await?;
-                tenant_loopback_ips.insert(endpoint.vpc_id, loopback_ip);
-                Some(loopback_ip)
-            }
-        } else {
-            None
-        };
+        let tenant_vrf_loopback_ip = loopbacks
+            .address(txn, endpoint.vpc_id, LoopbackInterface::Service(instance))
+            .await?;
         let vpc_routing_profile = resolved_vpc.vpc_routing_profile.clone().ok_or_else(|| {
             CarbideError::FailedPrecondition(format!(
                 "service VPC {} has no FNN routing profile",
@@ -516,18 +504,27 @@ async fn service_interfaces_for_dpu(
     Ok(service_interfaces)
 }
 
-async fn get_managed_host_network_config_inner(
+/// Return a complete response, or commit this pass and request another render.
+/// An incomplete pass can select provider work, attach a prepared pair, or reload for deletion.
+async fn render_network_config(
     api: &Api,
     dpu_machine_id: DpuMachineId,
-) -> Result<rpc::ManagedHostNetworkConfigResponse, tonic::Status> {
-    let mut txn = api.txn_begin().await?;
+    loopbacks: &mut RenderLoopbacks<'_>,
+) -> Result<Option<rpc::ManagedHostNetworkConfigResponse>, tonic::Status> {
+    let mut txn = if loopbacks.has_provider_work() {
+        carbide_resource_pool::database_transaction(api).await?
+    } else {
+        api.txn_begin().await?
+    };
     db::tenant_prefix_overlap::lock_config(&mut txn).await?;
+    let locked_host = loopbacks.lock_for_reload(&mut txn).await?;
+    let snapshot_id = locked_host.map_or(dpu_machine_id.into(), MachineId::from);
 
     // Network configuration reads none of the hardware component lists, so
     // skip loading them. Code added below that reads one would find it empty.
     let snapshot = db::managed_host::load_snapshot_with_hardware_info_scope(
         &mut txn,
-        &dpu_machine_id,
+        &snapshot_id,
         LoadSnapshotOptions::default().with_host_health(api.runtime_config.host_health),
         HardwareInfoScope::WithoutComponents,
     )
@@ -641,14 +638,8 @@ async fn get_managed_host_network_config_inner(
         admin_l3_only = admin.l3_only;
         network_virtualization_type = VpcVirtualizationType::Fnn;
     }
-    let use_vpc_vrf_loopback = api
-        .runtime_config
-        .fnn
-        .as_ref()
-        .is_some_and(|c| c.use_vpc_vrf_loopback);
     let service_vpc_slot_inventory =
         service_vpc_slot_inventory(api, &mut txn, &snapshot, dpu_snapshot).await?;
-    let mut tenant_loopback_ips: HashMap<VpcId, IpAddr> = HashMap::new();
 
     let booturl_override = if snapshot
         .host_snapshot
@@ -678,12 +669,10 @@ async fn get_managed_host_network_config_inner(
         ethernet_virtualization::AdminNetworkOptions {
             fnn_enabled: use_fnn_over_admin_nw,
             l3_only: admin_l3_only,
-            common_pools: &api.common_pools,
             booturl: &booturl_override,
-            use_vpc_vrf_loopback,
             routing_profile: admin_vpc_routing_profile,
         },
-        &api.instrumentation,
+        loopbacks,
     )
     .await?;
 
@@ -851,34 +840,21 @@ async fn get_managed_host_network_config_inner(
                     ) }.into());
                 };
 
-                let tenant_loopback_ip = if VpcVirtualizationType::Fnn
-                    == network_virtualization_type
-                    && use_vpc_vrf_loopback
+                let tenant_loopback_ip = if network_virtualization_type
+                    == VpcVirtualizationType::Fnn
+                    && let Some(vpc_id) = segment.config.vpc_id
                 {
-                    match segment.config.vpc_id {
-                        Some(vpc_id) => {
-                            if let Some(loopback_ip) = tenant_loopback_ips.get(&vpc_id) {
-                                Some(*loopback_ip)
-                            } else {
-                                // Resolve loopbacks after the interface segment is known so each VPC
-                                // receives its own DPU loopback allocation.
-                                let loopback_ip =
-                                    db::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
-                                        &api.common_pools,
-                                        &mut txn,
-                                        &dpu_machine_id,
-                                        &vpc_id,
-                                        None,
-                                        &api.instrumentation,
-                                    )
-                                    .await?;
-
-                                tenant_loopback_ips.insert(vpc_id, loopback_ip);
-                                Some(loopback_ip)
-                            }
-                        }
-                        None => None,
-                    }
+                    loopbacks
+                        .address(
+                            &mut txn,
+                            vpc_id,
+                            LoopbackInterface::Tenant {
+                                instance,
+                                host: &snapshot.host_snapshot,
+                                uses_device_locator: iface.device_locator.is_some(),
+                            },
+                        )
+                        .await?
                 } else {
                     None
                 };
@@ -937,8 +913,7 @@ async fn get_managed_host_network_config_inner(
         &service_vpc_slot_inventory,
         use_admin_network,
         is_primary_dpu,
-        use_vpc_vrf_loopback,
-        &mut tenant_loopback_ips,
+        loopbacks,
     )
     .await?;
 
@@ -1114,9 +1089,25 @@ async fn get_managed_host_network_config_inner(
         Vec::new()
     };
 
-    // Next, get credentials for each extension service from vault. This should be done after the
-    // transaction is committed.
+    // Recheck and attach the prepared pair, then commit before Vault and Astra I/O.
+    // If response work fails afterwards, the next poll can reuse the committed pair.
+    let reload = match loopbacks
+        .finish_pass(&mut txn, &snapshot, dpu_snapshot)
+        .await
+    {
+        Ok(reload) => reload,
+        Err(error) => {
+            // Release any receipt row written by attachment before outer cancellation.
+            txn.rollback_or_log("attach DPU network configuration loopback")
+                .await;
+            return Err(error.into());
+        }
+    };
     txn.commit().await?;
+    loopbacks.committed();
+    if reload {
+        return Ok(None);
+    }
     let extension_services = join_all(extension_service_info.into_iter().map(|info| async move {
         // Get the credential if it exists
         let credential = if info.version.has_credential {
@@ -1178,6 +1169,13 @@ async fn get_managed_host_network_config_inner(
         .transpose()?
         .unwrap_or_default();
 
+    let network_security_policy_overrides = api
+        .runtime_config
+        .network_security_group
+        .policy_overrides
+        .iter()
+        .map(|rule| ethernet_virtualization::resolve_security_group_rule(rule.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
     let resp = rpc::ManagedHostNetworkConfigResponse {
         service_interfaces,
         service_vpc_slot_inventory: Some(service_vpc_slot_inventory),
@@ -1239,13 +1237,7 @@ async fn get_managed_host_network_config_inner(
         use_admin_network,
         admin_interface: Some(admin_interface_rpc),
         tenant_interfaces,
-        network_security_policy_overrides: api
-            .runtime_config
-            .network_security_group
-            .policy_overrides
-            .iter()
-            .map(|r| ethernet_virtualization::resolve_security_group_rule(r.clone()))
-            .collect::<Result<Vec<rpc::ResolvedNetworkSecurityGroupRule>, CarbideError>>()?,
+        network_security_policy_overrides,
         stateful_acls_enabled: api
             .runtime_config
             .network_security_group
@@ -1298,7 +1290,7 @@ async fn get_managed_host_network_config_inner(
     // If this all worked, we shouldn't emit a log line
     tracing::Span::current().record("logfmt.suppress", true);
 
-    Ok(resp)
+    Ok(Some(resp))
 }
 
 pub(crate) async fn get_managed_host_network_config(
@@ -1321,9 +1313,40 @@ pub(crate) async fn get_managed_host_network_config(
         .into());
     }
 
-    let resp = get_managed_host_network_config_inner(api, dpu_machine_id).await?;
-
-    Ok(Response::new(resp))
+    let enabled = api
+        .runtime_config
+        .fnn
+        .as_ref()
+        .is_some_and(|fnn| fnn.use_vpc_vrf_loopback);
+    let mut loopbacks = RenderLoopbacks::new(api, dpu_machine_id, enabled);
+    let deadline = tokio::time::Instant::now() + NETWORK_CONFIG_PROVIDER_WORK_TIMEOUT;
+    let result = async {
+        loop {
+            // Reads that need no provider work keep their existing transaction
+            // and caller deadline, even when the pool selects a provider.
+            let bounded = loopbacks.has_provider_work();
+            let render = render_network_config(api, dpu_machine_id, &mut loopbacks);
+            let response = if bounded {
+                api.cancel_token
+                    .run_until_cancelled(tokio::time::timeout_at(deadline, render))
+                    .await
+                    .ok_or(CarbideError::ResourcePoolCancelled {
+                        operation: "DPU network configuration",
+                    })?
+                    .map_err(|_| RenderLoopbacks::timeout())??
+            } else {
+                render.await?
+            };
+            if let Some(response) = response {
+                return Ok(Response::new(response));
+            }
+            loopbacks.cancel_unused().await;
+            loopbacks.prepare(deadline).await?;
+        }
+    }
+    .await;
+    loopbacks.cancel_unused().await;
+    result
 }
 
 pub(crate) async fn update_agent_reported_inventory(

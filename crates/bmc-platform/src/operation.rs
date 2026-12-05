@@ -22,6 +22,10 @@ use nv_redfish::core::{ModificationResponse, ODataId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::PlatformError;
+
+const REDFISH_TASKS_PREFIX: &str = "/redfish/v1/TaskService/Tasks/";
+
 /// Vendor job identifier, such as an iDRAC `JID_…`; never empty.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -118,13 +122,62 @@ impl OperationReference {
             } => *retry_after_seconds,
         }
     }
+
+    /// Encodes this reference into a persisted `task_id` string without losing
+    /// Task Monitor URIs, secondary `task` URIs, or `retry_after_seconds`.
+    ///
+    /// Plain `/redfish/v1/TaskService/Tasks/<id>` references stay bare `<id>`
+    /// to match legacy persisted rows; richer references serialize as JSON.
+    pub fn encode_task_id(&self) -> String {
+        if let Self::RedfishTask {
+            uri,
+            task: None,
+            retry_after_seconds: None,
+        } = self
+        {
+            let uri = uri.to_string();
+            if let Some(id) = uri.strip_prefix(REDFISH_TASKS_PREFIX)
+                && !id.is_empty()
+                && !id.contains('/')
+            {
+                return id.to_string();
+            }
+        }
+        serde_json::to_string(self).expect("OperationReference serialization is infallible")
+    }
+
+    /// Decodes a persisted `task_id` string back into an [`OperationReference`],
+    /// supporting legacy bare task IDs, `/`-prefixed URIs, and JSON-encoded
+    /// references.
+    pub fn decode_task_id(task_id: &str) -> Result<Self, PlatformError> {
+        if task_id.starts_with('{') {
+            serde_json::from_str(task_id).map_err(|error| PlatformError::InvalidResponse {
+                message: format!("invalid persisted operation reference: {error}"),
+            })
+        } else if task_id.starts_with('/') {
+            Ok(Self::RedfishTask {
+                uri: task_id.to_string().into(),
+                retry_after_seconds: None,
+                task: None,
+            })
+        } else {
+            Ok(Self::RedfishTask {
+                uri: format!("{REDFISH_TASKS_PREFIX}{task_id}").into(),
+                retry_after_seconds: None,
+                task: None,
+            })
+        }
+    }
 }
 
 /// Where asynchronous BMC work stands, read once from its [`OperationReference`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OperationStatus {
-    /// The work is queued or executing.
-    Running,
+    /// The work is queued or executing, `percent_complete` of the way through
+    /// when the BMC reports it.
+    Running {
+        percent_complete: Option<u32>,
+    },
     /// The work is staged and runs on the next host reset, such as an iDRAC
     /// configuration job in `Scheduled`.
     AwaitingReset,
@@ -138,6 +191,13 @@ pub enum OperationStatus {
     NeedsIntervention {
         state: String,
     },
+}
+
+impl OperationStatus {
+    /// Whether the operation has reached a final state and is no longer running.
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed { .. })
+    }
 }
 
 /// What a request to cancel asynchronous BMC work found.

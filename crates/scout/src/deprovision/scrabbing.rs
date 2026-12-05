@@ -344,27 +344,14 @@ async fn clean_this_nvme(nvmename: &String) -> Result<(), CarbideClientError> {
             let nsid = caps.get(1).map_or("", |m| m.as_str());
             tracing::debug!(namespace_id = nsid, "Found NVMe namespace");
 
-            // secure erase: cryptographic when the controller supports it, else user data erase
-            match cmdrun::run_prog(
-                NVME_CLI_PROG,
-                ["format", nvmename, secure_erase_flag, "-f", "-n", nsid],
+            erase_nvme_namespace_with(
+                nvmename,
+                nsid,
+                secure_erase_flag,
+                namespaces_supported,
+                async |args: &[&str]| cmdrun::run_prog(NVME_CLI_PROG, args.iter().copied()).await,
             )
-            .await
-            {
-                Ok(_) => (),
-                Err(e) => {
-                    if namespaces_supported {
-                        // format can fail if there is a wrong params for namespace. We delete it anyway.
-                        tracing::debug!(error = %e, "NVMe format error");
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-            if namespaces_supported {
-                // delete namespace
-                cmdrun::run_prog(NVME_CLI_PROG, ["delete-ns", nvmename, "-n", nsid]).await?;
-            }
+            .await?;
         }
 
         if namespaces_supported {
@@ -417,6 +404,45 @@ async fn clean_this_nvme(nvmename: &String) -> Result<(), CarbideClientError> {
         }
     }
     tracing::debug!(device = %nvmename, "Cleanup completed for NVMe device");
+    Ok(())
+}
+
+/// Secure erase one namespace: cryptographic when the controller supports it,
+/// else user data erase. With namespace management a failed format still
+/// deletes the namespace, so the failure is logged and kept for a delete error.
+async fn erase_nvme_namespace_with(
+    nvmename: &str,
+    nsid: &str,
+    secure_erase_flag: &str,
+    namespaces_supported: bool,
+    mut run_nvme: impl AsyncFnMut(&[&str]) -> Result<String, CarbideClientError>,
+) -> Result<(), CarbideClientError> {
+    let format_error =
+        match run_nvme(&["format", nvmename, secure_erase_flag, "-f", "-n", nsid]).await {
+            Ok(_) => None,
+            // format can fail if there is a wrong params for namespace. We delete it anyway.
+            Err(error) if namespaces_supported => {
+                tracing::warn!(
+                    device = %nvmename,
+                    namespace_id = nsid,
+                    %error,
+                    "NVMe format failed; deleting namespace anyway",
+                );
+                Some(error)
+            }
+            Err(error) => return Err(error),
+        };
+    if !namespaces_supported {
+        return Ok(());
+    }
+    run_nvme(&["delete-ns", nvmename, "-n", nsid])
+        .await
+        .map_err(|error| match format_error {
+            Some(format_error) => CarbideClientError::GenericError(format!(
+                "{error} (after NVMe format of namespace {nsid} failed: {format_error})"
+            )),
+            None => error,
+        })?;
     Ok(())
 }
 
@@ -1430,6 +1456,46 @@ mod tests {
                 nvme_format_secure_erase_flag(params.fna)
             },
         );
+    }
+
+    /// With namespace management a failed format still deletes the namespace,
+    /// and a failed delete reports both errors.
+    #[tokio::test]
+    async fn nvme_format_failure_still_deletes_and_is_reported() {
+        for (scenario, delete_fails) in [("delete succeeds", false), ("delete fails", true)] {
+            let mut commands = Vec::new();
+            let result = erase_nvme_namespace_with(
+                "/dev/nvme0",
+                "1",
+                "-s2",
+                true,
+                async |args: &[&str]| {
+                    commands.push(args.join(" "));
+                    match args[0] {
+                        "format" => Err(CarbideClientError::GenericError("format refused".into())),
+                        _ if delete_fails => {
+                            Err(CarbideClientError::GenericError("delete refused".into()))
+                        }
+                        _ => Ok(String::new()),
+                    }
+                },
+            )
+            .await;
+            assert_eq!(
+                commands,
+                ["format /dev/nvme0 -s2 -f -n 1", "delete-ns /dev/nvme0 -n 1"],
+                "{scenario}"
+            );
+            match result {
+                Ok(()) => assert!(!delete_fails, "{scenario}"),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(delete_fails, "{scenario}: {error}");
+                    assert!(error.contains("delete refused"), "{scenario}: {error}");
+                    assert!(error.contains("format refused"), "{scenario}: {error}");
+                }
+            }
+        }
     }
 
     #[test]

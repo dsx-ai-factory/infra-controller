@@ -484,7 +484,7 @@ async fn site_explorer_rechecks_absent_identity_after_the_allocation_fence(
         }
         // The cleanup serialization is held by this fixture transaction. Real
         // create/cleanup helpers retain history even though no row survives.
-        db::machine::create(&mut barrier, Some(&env.common_pools), &dpu_id,
+        db::machine::create(&mut barrier, Some((&env.common_pools, &env.api.instrumentation)), &dpu_id,
             model::machine::ManagedHostState::Created, None, model::machine::CURRENT_STATE_MODEL_VERSION).await?;
         db::machine::force_cleanup(&mut barrier, &dpu_id).await?;
         barrier.commit().await?;

@@ -101,17 +101,34 @@ pub async fn find_ids(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// The `members` column of a declaration row: membership aggregated in declaration order.
+const MEMBERS_COLUMN: &str = "COALESCE((SELECT jsonb_agg(jsonb_build_object('rack_index', m.rack_index, 'slot_index', m.slot_index, 'component_type', m.component_type) ORDER BY m.rack_index, m.slot_index, m.component_type) FROM nvlink_domain_members m WHERE m.domain_id=d.id), '[]'::jsonb) AS members";
+
 /// Load declarations in UUID order with membership from the same database snapshot.
 pub async fn find_by_ids(
     txn: impl DbReader<'_>,
     ids: &[Uuid],
 ) -> DatabaseResult<Vec<NvLinkDomainRecord>> {
-    let query = "SELECT d.id, d.rack_group_id, d.name, d.controller_state, d.controller_state_version, d.controller_state_outcome, d.deleted, COALESCE((SELECT jsonb_agg(jsonb_build_object('rack_index', m.rack_index, 'slot_index', m.slot_index, 'component_type', m.component_type) ORDER BY m.rack_index, m.slot_index, m.component_type) FROM nvlink_domain_members m WHERE m.domain_id=d.id), '[]'::jsonb) AS members FROM nvlink_domains d WHERE d.id = ANY($1) ORDER BY d.id";
-    sqlx::query_as(query)
+    let query = format!(
+        "SELECT d.id, d.rack_group_id, d.name, d.controller_state, d.controller_state_version, d.controller_state_outcome, d.deleted, {MEMBERS_COLUMN} FROM nvlink_domains d WHERE d.id = ANY($1) ORDER BY d.id"
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(ids)
         .fetch_all(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
+}
+
+/// Load every declaration without a pending deletion, in UUID order, with membership.
+/// Declarations predating lifecycle adoption are included.
+pub async fn find_not_deleted(txn: impl DbReader<'_>) -> DatabaseResult<Vec<NvLinkDomain>> {
+    let query = format!(
+        "SELECT d.id, d.rack_group_id, d.name, {MEMBERS_COLUMN} FROM nvlink_domains d WHERE d.deleted IS NULL ORDER BY d.id"
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+        .fetch_all(txn)
+        .await
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
 /// Mark controller-owned Domains for deletion while retaining their member claims.

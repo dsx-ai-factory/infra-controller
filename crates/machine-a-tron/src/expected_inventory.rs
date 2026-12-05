@@ -175,8 +175,8 @@ pub struct RackGroupIntent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberIntent {
-    /// Cartridge index assigned to this simulated member.
-    pub cartridge_index: u32,
+    /// Rack-unit (U) position of this simulated member.
+    pub position: u32,
     pub r#type: String,
     pub manufacturer: String,
     pub id: String,
@@ -271,9 +271,9 @@ impl RackIntent {
             .flat_map(|rack| rack.members)
             .map(|member| {
                 Ok(MemberIntent {
-                    cartridge_index: member.cartridge_index.ok_or_else(|| {
-                        eyre::eyre!("simulated member is missing cartridge_index")
-                    })?,
+                    position: member
+                        .position
+                        .ok_or_else(|| eyre::eyre!("simulated member is missing position"))?,
                     r#type: member.r#type,
                     manufacturer: member.manufacturer,
                     id: member.id,
@@ -308,7 +308,7 @@ impl RackIntent {
             .members
             .iter()
             .map(|member| ExpectedRackGroupMember {
-                cartridge_index: Some(member.cartridge_index),
+                position: Some(member.position),
                 r#type: member.r#type.clone(),
                 manufacturer: member.manufacturer.clone(),
                 id: member.id.clone(),
@@ -1254,7 +1254,7 @@ mod tests {
         let indexes: Vec<_> = own_group.racks[0]
             .members
             .iter()
-            .map(|member| member.cartridge_index)
+            .map(|member| member.position)
             .collect();
         assert_eq!(indexes, [Some(11), Some(19), Some(1)]);
         let mut site_group = own_group.clone();

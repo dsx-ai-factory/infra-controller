@@ -80,6 +80,7 @@ pub mod secrets;
 mod setup;
 mod site_prefix_controller;
 mod storage;
+mod vpc_dpu_loopback;
 mod vpc_peering_controller;
 
 #[cfg(any(test, feature = "test-support"))]

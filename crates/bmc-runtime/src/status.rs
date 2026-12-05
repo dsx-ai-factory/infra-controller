@@ -212,7 +212,9 @@ fn task_poll(
     polled: Result<ModificationResponse<Value>, PlatformError>,
 ) -> Result<TaskPoll, PlatformError> {
     match polled {
-        Ok(ModificationResponse::Task(_)) => Ok(TaskPoll::Status(OperationStatus::Running)),
+        Ok(ModificationResponse::Task(_)) => Ok(TaskPoll::Status(OperationStatus::Running {
+            percent_complete: None,
+        })),
         Ok(ModificationResponse::Empty | ModificationResponse::Message(_)) => {
             Ok(TaskPoll::Status(OperationStatus::Completed))
         }
@@ -290,7 +292,12 @@ fn task_status(task: &Task) -> Result<OperationStatus, PlatformError> {
             | TaskState::Stopping
             | TaskState::Service
             | TaskState::Cancelling,
-        ) => OperationStatus::Running,
+        ) => OperationStatus::Running {
+            percent_complete: task
+                .percent_complete
+                .flatten()
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         Some(TaskState::Completed) => OperationStatus::Completed,
         Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => failed(
             format!("{state:?}"),
@@ -315,7 +322,12 @@ fn job_status(job: &Job) -> Result<OperationStatus, PlatformError> {
             | JobState::Service
             | JobState::Continue
             | JobState::Validating,
-        ) => OperationStatus::Running,
+        ) => OperationStatus::Running {
+            percent_complete: job
+                .percent_complete
+                .flatten()
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         Some(JobState::Completed) => OperationStatus::Completed,
         Some(state @ (JobState::Exception | JobState::Cancelled | JobState::Invalid)) => {
             failed(format!("{state:?}"), joined_messages(job.messages.as_ref()))
@@ -351,7 +363,11 @@ fn dell_job_status(job: &DellJob) -> Result<OperationStatus, PlatformError> {
         | DellJobState::ReadyForExecution
         | DellJobState::Waiting
         | DellJobState::Running
-        | DellJobState::RebootPending => OperationStatus::Running,
+        | DellJobState::RebootPending => OperationStatus::Running {
+            percent_complete: job
+                .percent_complete
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         DellJobState::Completed | DellJobState::RebootCompleted => OperationStatus::Completed,
         DellJobState::Failed | DellJobState::CompletedWithErrors | DellJobState::RebootFailed => {
             failed(format!("{state:?}"), message)
