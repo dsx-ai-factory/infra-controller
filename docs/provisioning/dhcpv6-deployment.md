@@ -187,10 +187,13 @@ Verify the following before expanding the rollout:
 ## Lease Handoff and Refusal
 
 Firmware and the installed OS can use different DUIDs or IAIDs for the same NIC.
-The hook redirects allocation to Core's IA_NA address. Replacing an assigned,
-released, or reclaimed lease at that target requires a matching stored MAC and subnet. A
-foreign or unknown MAC, another subnet, or a declined target is refused.
-Ordinary SOLICIT preserves the old owner; REQUEST or jointly enabled Rapid
+The hook redirects allocation to Core's IA_NA address. An assigned or released
+lease can move to a new DUID or IAID only on the same MAC and Kea subnet.
+Once Kea marks the lease `expired-reclaimed`, the hook can offer that address
+to a different NIC selected by Core in the same subnet, even before the row is flushed.
+Both MACs must be identifiable. The hook refuses declined leases and leases
+from another subnet.
+Ordinary SOLICIT preserves the old row. REQUEST or jointly enabled Rapid
 Commit persists the replacement in one native update. A failed update leaves
 the old target available for retry. This handoff does not expire Core's
 assignment for the target address. Reclamation of another expired allocation
@@ -209,8 +212,9 @@ Core allocation; the next discovery must allocate again. It is disabled by defau
 
 Kea 3 enables multithreading by default; the repository chart explicitly disables
 it. For configurations that enable multithreading, the hook holds MAC and address guards
-through native packet processing; contention is refused with
-`lease_transaction_busy`, allowing the client to retry. Existing-DUID paths
+through native packet processing. Clients can retry after contention. Packet
+receive and existing-lease validation report `lease_transaction_busy` when a
+guard is busy. Existing-DUID paths
 also validate their persisted lease snapshots and acquire each address guard
 before native reservation cleanup or updates, including queued continuations.
 A different relay MAC cannot use an unhinted firmware DUID/IAID request to
