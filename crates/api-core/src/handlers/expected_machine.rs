@@ -156,7 +156,7 @@ fn parse_expected_machine_for_insert(
             .get_or_insert(BmcIpAllocationType::Auto);
     }
     let mut db_data: ExpectedMachineData = request.try_into()?;
-    preserve_external_bmc_credentials(&mut db_data, previous);
+    preserve_external_bmc_credentials(&mut db_data, previous)?;
 
     let mut machine = ExpectedMachine {
         id,
@@ -174,13 +174,27 @@ fn parse_expected_machine_for_insert(
 fn preserve_external_bmc_credentials(
     data: &mut ExpectedMachineData,
     existing: Option<&ExpectedMachine>,
-) {
+) -> Result<(), CarbideError> {
     if let Some(existing) = existing {
+        let old = existing
+            .data
+            .host_lifecycle_profile
+            .external_bmc_credentials;
+        if data
+            .host_lifecycle_profile
+            .external_bmc_credentials
+            .is_some_and(|requested| requested != old.unwrap_or(false))
+        {
+            return Err(CarbideError::FailedPrecondition(
+                "external BMC credential ownership cannot be changed after creating an expected machine".to_string(),
+            ));
+        }
         data.host_lifecycle_profile.external_bmc_credentials = existing
             .data
             .host_lifecycle_profile
             .external_bmc_credentials;
     }
+    Ok(())
 }
 
 /// `validate_expected_machine_for_insert` applies the validation shared by the
@@ -658,7 +672,7 @@ pub(crate) async fn update(
     preserve_omitted_dpu_loopback_reservations(&mut request, existing.as_ref());
     let overrides = LegacyHostBmcOverrides::try_from(&request)?;
     let mut data: ExpectedMachineData = request.try_into()?;
-    preserve_external_bmc_credentials(&mut data, existing.as_ref());
+    preserve_external_bmc_credentials(&mut data, existing.as_ref())?;
 
     let mut machine = ExpectedMachine {
         id,
@@ -1551,7 +1565,7 @@ async fn update_expected_machine(
     preserve_omitted_dpu_loopback_reservations(&mut machine, existing.as_ref());
     let overrides = LegacyHostBmcOverrides::try_from(&machine)?;
     let mut data: ExpectedMachineData = machine.try_into()?;
-    preserve_external_bmc_credentials(&mut data, existing.as_ref());
+    preserve_external_bmc_credentials(&mut data, existing.as_ref())?;
 
     let mut expected_machine = ExpectedMachine {
         id: Some(id),
@@ -1814,6 +1828,31 @@ mod tests {
     use carbide_test_support::{Case, Check, check_cases, check_values};
 
     use super::*;
+
+    #[test]
+    fn external_bmc_ownership_is_immutable_in_full_updates() {
+        let existing = ExpectedMachine {
+            id: None,
+            bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
+            data: ExpectedMachineData {
+                host_lifecycle_profile: model::expected_machine::HostLifecycleProfile {
+                    external_bmc_credentials: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        let mut omitted = ExpectedMachineData::default();
+        preserve_external_bmc_credentials(&mut omitted, Some(&existing)).unwrap();
+        assert_eq!(
+            omitted.host_lifecycle_profile.external_bmc_credentials,
+            Some(true)
+        );
+
+        let mut changed = ExpectedMachineData::default();
+        changed.host_lifecycle_profile.external_bmc_credentials = Some(false);
+        assert!(preserve_external_bmc_credentials(&mut changed, Some(&existing)).is_err());
+    }
 
     #[test]
     fn fixed_addresses_must_identify_a_single_interface() {

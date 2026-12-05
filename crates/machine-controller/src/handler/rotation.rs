@@ -208,10 +208,7 @@ pub(crate) async fn rotate_managed_host_bmcs(
             // A forced request announces a missing BMC so its one-shot flag
             // still clears; a passive sweep silently skips an unaddressable
             // device, exactly as `managed_host_bmc_endpoints` does.
-            None if force
-                && !is_dpu
-                && mh.host_snapshot.host_profile.external_bmc_credentials =>
-            {
+            None if force && !is_dpu && mh.host_snapshot.host_profile.external_bmc_credentials => {
                 tracing::info!(
                     machine_id = %machine_id,
                     "skipping forced BMC rotation for host with externally managed credentials"

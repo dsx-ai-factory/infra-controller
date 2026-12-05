@@ -1928,7 +1928,6 @@ mod tests {
             external_bmc_credentials: None,
         };
         assert!(!hlp.is_empty());
-
     }
 
     /// `BmcIpAllocationType::validate` against whether a `bmc_ip_address` is

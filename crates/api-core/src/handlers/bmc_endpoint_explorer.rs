@@ -1399,12 +1399,7 @@ pub(crate) async fn set_bmc_root_password(
     )
     .await?;
 
-    let bmc_mac_address = bmc_endpoint_request
-        .mac_address
-        .as_deref()
-        .expect("completed BMC endpoint has a MAC")
-        .parse::<MacAddress>()
-        .map_err(CarbideError::from)?;
+    let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &bmc_endpoint_request).await?;
     if host_bmc_credentials_are_external(api.pg_pool(), target_machine_id, bmc_mac_address).await? {
         return Err(CarbideError::FailedPrecondition(format!(
             "cannot set the BMC root password for host BMC {bmc_mac_address} because its credentials are externally managed"
@@ -1412,7 +1407,6 @@ pub(crate) async fn set_bmc_root_password(
         .into());
     }
 
-    let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &bmc_endpoint_request).await?;
     let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
     let report =
         db::explored_endpoints::find_report_by_ip(&api.database_connection, bmc_addr.ip()).await?;
@@ -1443,6 +1437,10 @@ async fn host_bmc_credentials_are_external(
     machine_id: Option<MachineId>,
     bmc_mac_address: MacAddress,
 ) -> Result<bool, CarbideError> {
+    let machine_id = match machine_id {
+        Some(id) => Some(id),
+        None => db::machine_topology::find_machine_id_by_bmc_mac(pool, bmc_mac_address).await?,
+    };
     if let Some(machine_id) = machine_id
         && !machine_id.is_dpu()
         && db::machine::find_one(pool, &machine_id, MachineSearchConfig::default())
@@ -1452,15 +1450,17 @@ async fn host_bmc_credentials_are_external(
         return Ok(true);
     }
 
-    Ok(db::expected_machine::find_by_bmc_mac_address(pool, bmc_mac_address)
-        .await?
-        .is_some_and(|expected| {
-            expected
-                .data
-                .host_lifecycle_profile
-                .external_bmc_credentials
-                .unwrap_or(false)
-        }))
+    Ok(
+        db::expected_machine::find_by_bmc_mac_address(pool, bmc_mac_address)
+            .await?
+            .is_some_and(|expected| {
+                expected
+                    .data
+                    .host_lifecycle_profile
+                    .external_bmc_credentials
+                    .unwrap_or(false)
+            }),
+    )
 }
 
 pub(crate) async fn probe_bmc_vendor(
