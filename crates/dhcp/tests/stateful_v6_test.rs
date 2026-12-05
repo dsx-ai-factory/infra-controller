@@ -1054,7 +1054,12 @@ fn handoff_with_chart_allocation_settings_survives_restart_and_expires() -> Resu
 fn retained_reclaimed_lease_can_be_assigned_before_flush() -> Result<(), eyre::Report> {
     let original = 0xac;
     let other = 0xad;
-    for (client, rapid_commit) in [(original, false), (other, false), (other, true)] {
+    for (client, duid, iaid, rapid_commit) in [
+        (original, DHCPv6Factory::duid_en(23), original, false),
+        (other, DHCPv6Factory::duid_ll(original), original, false),
+        (other, DHCPv6Factory::duid_ll(other), other, true),
+    ] {
+        let iaid = u32::from(iaid);
         let mut config = short_expiry_config();
         config.rapid_commit_v6 = rapid_commit;
         config
@@ -1074,35 +1079,36 @@ fn retained_reclaimed_lease_can_be_assigned_before_flush() -> Result<(), eyre::R
         assert_assigned_leases(&h.kea.statistics()?, 0, 0);
 
         let mac = DHCPv6Factory::mac_string(client);
-        let duid = if client == original {
-            DHCPv6Factory::duid_en(23)
-        } else {
+        if client != original {
             h.api_server
                 .set_address_override(&mac, &address.to_string());
             if !rapid_commit {
-                // A client can keep its DUID and IAID after replacing its NIC.
-                // Its old binding cannot be renewed on the replacement NIC.
+                // Keep the OS identity from renewal through fresh discovery.
                 let renew = DHCPv6Factory::renew_with_duid(
                     client,
                     server_id.clone(),
                     address,
-                    DHCPv6Factory::duid_ll(original),
+                    duid.clone(),
                     true,
                 );
-                let renew = DHCPv6Factory::with_iaid(&renew, u32::from(original));
-                assert!(send_and_recv_v6(&h.socket, renew)?.is_none());
+                assert!(
+                    send_and_recv_v6(&h.socket, DHCPv6Factory::with_iaid(&renew, iaid))?.is_none()
+                );
                 assert_eq!(h.read_leases()?, reclaimed);
+                assert!(wait_for_v6_drop_metric_at_least(
+                    h.kea.metrics_endpoint(),
+                    "stale_lease_identity",
+                    1.0,
+                    METRIC_TIMEOUT
+                ));
             }
-            DHCPv6Factory::duid_ll(client)
-        };
+        }
         let packet = if rapid_commit {
             DHCPv6Factory::solicit_with_rapid_commit_options(client, 1)
         } else {
-            let advertise = send_and_recv_v6(
-                &h.socket,
-                DHCPv6Factory::solicit_with_duid(client, duid.clone(), true),
-            )?
-            .expect("offer after reclamation");
+            let solicit = DHCPv6Factory::solicit_with_duid(client, duid.clone(), true);
+            let advertise = send_and_recv_v6(&h.socket, DHCPv6Factory::with_iaid(&solicit, iaid))?
+                .expect("offer after reclamation");
             assert_eq!(DHCPv6Factory::ia_addr(&advertise), Some(address));
             assert_eq!(
                 h.read_leases()?,
@@ -1115,10 +1121,11 @@ fn retained_reclaimed_lease_can_be_assigned_before_flush() -> Result<(), eyre::R
                 DHCPv6Factory::request_without_address_hint(client, server_id, duid.clone())
             } else {
                 // Let Kea select the reclaimed address itself for the new NIC.
-                DHCPv6Factory::request(client, server_id, address)
+                DHCPv6Factory::request_with_duid(client, server_id, address, duid.clone(), true)
             }
         };
-        let reply = send_and_recv_v6(&h.socket, packet)?.expect("allocation after reclamation");
+        let reply = send_and_recv_v6(&h.socket, DHCPv6Factory::with_iaid(&packet, iaid))?
+            .expect("allocation after reclamation");
         assert_eq!(reply.msg_type(), v6::MessageType::Reply);
         assert_eq!(
             reply.opts().get(OptionCode::RapidCommit).is_some(),
@@ -1126,7 +1133,7 @@ fn retained_reclaimed_lease_can_be_assigned_before_flush() -> Result<(), eyre::R
         );
         assert_eq!(DHCPv6Factory::ia_addr(&reply), Some(address));
         let owner = h.wait_for_active_lease(address, &DHCPv6Factory::duid_hex(&duid))?;
-        assert_eq!(owner.iaid, u32::from(client));
+        assert_eq!(owner.iaid, iaid);
         assert!(owner.hwaddr.eq_ignore_ascii_case(&mac));
         assert_eq!(h.read_leases()?.len(), 1);
         assert_assigned_leases(&h.kea.statistics()?, 1, 1);
