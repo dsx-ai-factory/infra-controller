@@ -3123,11 +3123,14 @@ dependencies = [
  "carbide-instrument",
  "carbide-macros",
  "carbide-sqlx-testing",
+ "carbide-uuid",
+ "chrono",
  "config-version",
  "sqlx",
  "state-controller",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
