@@ -1001,7 +1001,10 @@ type ForgeClient interface {
 	// allocators again. Only parked reservations are affected; active interface
 	// addresses are never released.
 	AdminReleaseReservedAddresses(ctx context.Context, in *AdminReleaseReservedAddressesRequest, opts ...grpc.CallOption) (*AdminReleaseReservedAddressesResponse, error)
-	// Starts the managed host decommissioning workflow. The host must be Ready.
+	// Starts decommissioning an unassigned host and its attached DPUs.
+	// Every attached DPU must support Redfish BFB installation.
+	// A repeated request while the host is in Decommissioning preserves the current
+	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(ctx context.Context, in *DecommissionManagedHostRequest, opts ...grpc.CallOption) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
 	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
@@ -8012,7 +8015,10 @@ type ForgeServer interface {
 	// allocators again. Only parked reservations are affected; active interface
 	// addresses are never released.
 	AdminReleaseReservedAddresses(context.Context, *AdminReleaseReservedAddressesRequest) (*AdminReleaseReservedAddressesResponse, error)
-	// Starts the managed host decommissioning workflow. The host must be Ready.
+	// Starts decommissioning an unassigned host and its attached DPUs.
+	// Every attached DPU must support Redfish BFB installation.
+	// A repeated request while the host is in Decommissioning preserves the current
+	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(context.Context, *DecommissionManagedHostRequest) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
 	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;

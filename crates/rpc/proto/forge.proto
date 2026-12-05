@@ -490,7 +490,10 @@ service Forge {
   // addresses are never released.
   rpc AdminReleaseReservedAddresses(AdminReleaseReservedAddressesRequest) returns (AdminReleaseReservedAddressesResponse);
 
-  // Starts the managed host decommissioning workflow. The host must be Ready.
+  // Starts decommissioning an unassigned host and its attached DPUs.
+  // Every attached DPU must support Redfish BFB installation.
+  // A repeated request while the host is in Decommissioning preserves the current
+  // step. A new request from Failed starts again at SuppressingSiteExplorer.
   rpc DecommissionManagedHost(DecommissionManagedHostRequest) returns (DecommissionManagedHostResponse);
 
   // Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
