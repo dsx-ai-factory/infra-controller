@@ -65,6 +65,7 @@ pub(crate) fn managed_host_bmc_endpoints(
     mh: &ManagedHostStateSnapshot,
 ) -> impl Iterator<Item = BmcEndpoint> + '_ {
     BmcEndpoint::from_machine(&mh.host_snapshot)
+        .filter(|_| !mh.host_snapshot.host_profile.external_bmc_credentials)
         .into_iter()
         .chain(
             mh.dpu_snapshots
@@ -88,14 +89,7 @@ pub(crate) async fn bmc_rotation_needed(
     services: &MachineStateHandlerServices,
     mh: &ManagedHostStateSnapshot,
 ) -> Result<bool, StateHandlerError> {
-    for endpoint in BmcEndpoint::from_machine(&mh.host_snapshot)
-        .into_iter()
-        .chain(
-            mh.dpu_snapshots
-                .iter()
-                .filter_map(BmcEndpoint::from_machine),
-        )
-    {
+    for endpoint in managed_host_bmc_endpoints(mh) {
         let needed = services
             .bmc_rotation_gate
             .rotation_needed(&services.db_pool, endpoint.device_mac)
@@ -176,7 +170,8 @@ pub(crate) async fn rotate_managed_host_bmcs(
     let host = std::iter::once((
         mh.host_snapshot.id.to_machine_id(),
         mh.host_snapshot.bmc_credential_rotation_requested,
-        BmcEndpoint::from_machine(&mh.host_snapshot),
+        BmcEndpoint::from_machine(&mh.host_snapshot)
+            .filter(|_| !mh.host_snapshot.host_profile.external_bmc_credentials),
     ));
     let dpus = mh.dpu_snapshots.iter().map(|machine| {
         (
@@ -213,6 +208,15 @@ pub(crate) async fn rotate_managed_host_bmcs(
             // A forced request announces a missing BMC so its one-shot flag
             // still clears; a passive sweep silently skips an unaddressable
             // device, exactly as `managed_host_bmc_endpoints` does.
+            None if force
+                && !is_dpu
+                && mh.host_snapshot.host_profile.external_bmc_credentials =>
+            {
+                tracing::info!(
+                    machine_id = %machine_id,
+                    "skipping forced BMC rotation for host with externally managed credentials"
+                )
+            }
             None if force => tracing::warn!(
                 machine_id = %machine_id,
                 "force-converge request on a machine with no addressable BMC; clearing the request without action"
@@ -572,6 +576,14 @@ mod tests {
     fn a_host_missing_its_bmc_mac_yields_only_dpus() {
         let mut mh = snapshot_with_distinct_bmcs();
         mh.host_snapshot.status.bmc_info.mac = None;
+
+        assert_eq!(selected_macs(&mh), vec![mac(2), mac(3)]);
+    }
+
+    #[test]
+    fn external_host_bmc_is_excluded_while_dpu_bmcs_remain_managed() {
+        let mut mh = snapshot_with_distinct_bmcs();
+        mh.host_snapshot.host_profile.external_bmc_credentials = true;
 
         assert_eq!(selected_macs(&mh), vec![mac(2), mac(3)]);
     }

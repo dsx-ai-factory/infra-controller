@@ -203,6 +203,7 @@ async fn machine_flags_select_only_supplied_fields() {
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: Some(false),
                     retain_hbn_config_on_boot: None,
+                    external_bmc_credentials: None,
                 }),
                 dpu_mode: Some(forge::DpuMode::Unspecified as i32),
                 bmc_ip_allocation: Some(forge::BmcIpAllocationType::Auto as i32),
@@ -228,6 +229,7 @@ async fn machine_flags_select_only_supplied_fields() {
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: Some(false),
                     retain_hbn_config_on_boot: None,
+                    external_bmc_credentials: None,
                 }),
                 ..Default::default()
             },
@@ -249,6 +251,7 @@ async fn machine_flags_select_only_supplied_fields() {
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: None,
                     retain_hbn_config_on_boot: Some(true),
+                    external_bmc_credentials: None,
                 }),
                 ..Default::default()
             },
@@ -622,6 +625,7 @@ async fn unsupported_machine_patches_use_the_original_read_merge_update() {
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: Some(true),
                     retain_hbn_config_on_boot: Some(true),
+                    external_bmc_credentials: None,
                 }),
                 #[allow(deprecated)]
                 dpf_enabled: true,
@@ -1492,6 +1496,7 @@ fn stored_machine() -> forge::ExpectedMachine {
         host_lifecycle_profile: Some(forge::HostLifecycleProfile {
             disable_lockdown: None,
             retain_hbn_config_on_boot: Some(true),
+            external_bmc_credentials: None,
         }),
         ..Default::default()
     }

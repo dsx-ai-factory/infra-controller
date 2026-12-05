@@ -315,6 +315,7 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 			cur.RetainsBmcCredentials() != reported.RetainsBmcCredentials() ||
 			(reported.HostLifecycleProfile.DisableLockdown != nil && !util.PtrsEqual(cur.HostLifecycleProfile.DisableLockdown, reported.HostLifecycleProfile.DisableLockdown)) ||
 			(reported.HostLifecycleProfile.RetainHBNConfigOnBoot != nil && !util.PtrsEqual(cur.HostLifecycleProfile.RetainHBNConfigOnBoot, reported.HostLifecycleProfile.RetainHBNConfigOnBoot)) ||
+			(reported.HostLifecycleProfile.ExternalBMCCredentials != nil && !util.PtrsEqual(cur.HostLifecycleProfile.ExternalBMCCredentials, reported.HostLifecycleProfile.ExternalBMCCredentials)) ||
 			!maps.Equal(cur.Labels, reported.Labels) {
 			uerr := cdb.WithTx(ctx, mei.dbSession, func(tx *cdb.Tx) error {
 				// Match the handlers: Expected Inventory lock, then new SKU,

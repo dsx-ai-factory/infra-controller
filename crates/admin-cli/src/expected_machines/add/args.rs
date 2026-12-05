@@ -76,6 +76,11 @@ allocation:
     --retain-hbn-config-on-boot true \
     --interfaces '[{\"mac_address\":\"00:11:22:33:44:55\",\"role\":\"host_bmc\",\"ip_allocation\":\"retained\"}]'
 
+Add a machine whose BMC credentials are managed outside NICo:
+    $ nico-admin-cli expected-machine add --bmc-mac-address 00:11:22:33:44:55 \
+    --bmc-username admin --bmc-password mypassword --chassis-serial-number sample_serial-1 \
+    --external-bmc-credentials true
+
 ")]
 pub(crate) struct Args {
     #[clap(short = 'a', long, help = "BMC MAC Address of the expected machine")]
@@ -215,6 +220,13 @@ pub(crate) struct Args {
         help = "If true, designate the machine to retain its HBN config on boot. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable. The machine must declare a DPU BMC and a DPU OS interface, and the host BMC and both DPU interfaces must then use a fixed or retained IP allocation. A machine whose DPU policy attaches no DPU declares neither. If unset or false, the machine will need NICo to be up in order to boot."
     )]
     retain_hbn_config_on_boot: Option<bool>,
+
+    #[clap(
+        long = "external-bmc-credentials",
+        value_name = "EXTERNAL_BMC_CREDENTIALS",
+        help = "When true, BMC credentials are managed outside NICo and must be provided before discovery. Defaults to false"
+    )]
+    external_bmc_credentials: Option<bool>,
 }
 
 impl Args {
@@ -270,10 +282,12 @@ impl TryFrom<Args> for rpc::forge::ExpectedMachine {
             replace_dpu_loopbacks: false,
             replace_host_nics: false,
             host_lifecycle_profile: (value.disable_lockdown.is_some()
-                || value.retain_hbn_config_on_boot.is_some())
+                || value.retain_hbn_config_on_boot.is_some()
+                || value.external_bmc_credentials.is_some())
             .then_some(rpc::forge::HostLifecycleProfile {
                 disable_lockdown: value.disable_lockdown,
                 retain_hbn_config_on_boot: value.retain_hbn_config_on_boot,
+                external_bmc_credentials: value.external_bmc_credentials,
             }),
             server_name: None,
         })

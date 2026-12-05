@@ -135,6 +135,7 @@ async fn convert_and_print_into_nice_table(
         "DPF Enabled",
         "Disable Lockdown",
         "Control Plane",
+        "External BMC Credentials",
         "DPU Policy",
         "DPU Loopback Reservations",
     ]);
@@ -217,6 +218,12 @@ async fn convert_and_print_into_nice_table(
                 .and_then(|hlp| hlp.retain_hbn_config_on_boot)
                 .unwrap_or_default()
                 .to_string(),
+            expected_machine
+                .host_lifecycle_profile
+                .as_ref()
+                .and_then(|hlp| hlp.external_bmc_credentials)
+                .unwrap_or_default()
+                .to_string(),
             dpu_policy_display,
             loopback_reservations,
         ]);
@@ -292,6 +299,7 @@ mod tests {
                     host_lifecycle_profile: Some(::rpc::forge::HostLifecycleProfile {
                         disable_lockdown: Some(true),
                         retain_hbn_config_on_boot: Some(true),
+                        external_bmc_credentials: None,
                     }),
                     ..Default::default()
                 },

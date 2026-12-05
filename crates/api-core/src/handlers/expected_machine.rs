@@ -155,7 +155,8 @@ fn parse_expected_machine_for_insert(
             .ip_allocation
             .get_or_insert(BmcIpAllocationType::Auto);
     }
-    let db_data: ExpectedMachineData = request.try_into()?;
+    let mut db_data: ExpectedMachineData = request.try_into()?;
+    preserve_external_bmc_credentials(&mut db_data, previous);
 
     let mut machine = ExpectedMachine {
         id,
@@ -165,6 +166,21 @@ fn parse_expected_machine_for_insert(
 
     normalize_host_bmc_configuration(&mut machine, previous, overrides)?;
     Ok(machine)
+}
+
+/// The external-credential policy is selected before discovery and is immutable
+/// after an ExpectedMachine has been created. Preserve it across full-record
+/// replacements so older clients cannot clear it by omitting the new field.
+fn preserve_external_bmc_credentials(
+    data: &mut ExpectedMachineData,
+    existing: Option<&ExpectedMachine>,
+) {
+    if let Some(existing) = existing {
+        data.host_lifecycle_profile.external_bmc_credentials = existing
+            .data
+            .host_lifecycle_profile
+            .external_bmc_credentials;
+    }
 }
 
 /// `validate_expected_machine_for_insert` applies the validation shared by the
@@ -641,7 +657,8 @@ pub(crate) async fn update(
     preserve_omitted_rpc_role_and_allocation(&mut request, existing.as_ref());
     preserve_omitted_dpu_loopback_reservations(&mut request, existing.as_ref());
     let overrides = LegacyHostBmcOverrides::try_from(&request)?;
-    let data: ExpectedMachineData = request.try_into()?;
+    let mut data: ExpectedMachineData = request.try_into()?;
+    preserve_external_bmc_credentials(&mut data, existing.as_ref());
 
     let mut machine = ExpectedMachine {
         id,
@@ -1533,7 +1550,8 @@ async fn update_expected_machine(
     preserve_omitted_rpc_role_and_allocation(&mut machine, existing.as_ref());
     preserve_omitted_dpu_loopback_reservations(&mut machine, existing.as_ref());
     let overrides = LegacyHostBmcOverrides::try_from(&machine)?;
-    let data: ExpectedMachineData = machine.try_into()?;
+    let mut data: ExpectedMachineData = machine.try_into()?;
+    preserve_external_bmc_credentials(&mut data, existing.as_ref());
 
     let mut expected_machine = ExpectedMachine {
         id: Some(id),
@@ -1954,6 +1972,7 @@ mod tests {
                         host_lifecycle_profile: model::expected_machine::HostLifecycleProfile {
                             disable_lockdown: None,
                             retain_hbn_config_on_boot,
+                            external_bmc_credentials: None,
                         },
                         interfaces: vec![ExpectedInterface {
                             mac_address: Some(mac),
@@ -2047,6 +2066,7 @@ mod tests {
                         host_lifecycle_profile: model::expected_machine::HostLifecycleProfile {
                             disable_lockdown: None,
                             retain_hbn_config_on_boot,
+                            external_bmc_credentials: None,
                         },
                         interfaces: declare(&roles),
                         ..Default::default()
@@ -2103,6 +2123,7 @@ mod tests {
                         host_lifecycle_profile: model::expected_machine::HostLifecycleProfile {
                             disable_lockdown: None,
                             retain_hbn_config_on_boot,
+                            external_bmc_credentials: None,
                         },
                         interfaces: Vec::new(),
                         ..Default::default()

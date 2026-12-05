@@ -8187,6 +8187,9 @@ message HostLifecycleProfile {
   // IP allocation. A machine whose dpu_policy attaches no DPU declares neither.
   // If unset or false, the machine does not retain the configuration.
   optional bool retain_hbn_config_on_boot = 2;
+  // If true, BMC credentials are managed outside NICo and must be provided
+  // before discovery. Unset or false preserves the managed-credentials flow.
+  optional bool external_bmc_credentials = 3;
 }
 
 message ExpectedMachine {

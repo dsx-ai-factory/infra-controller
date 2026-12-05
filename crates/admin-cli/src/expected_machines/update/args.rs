@@ -33,10 +33,11 @@ Omitted or `null` `interfaces` preserves the stored list; `[]` clears it. The `h
 accepted, but do not supply both spellings. Interface role and allocation inheritance follow
 `expected-machine patch`. An empty `fallback_dpu_serial_numbers` array clears that list.
 
-Omitted or `null` `host_lifecycle_profile` preserves the profile. When supplying the object, set
-`disable_lockdown` and `retain_hbn_config_on_boot` explicitly to `true` or `false`. Omitting either key inside a
-supplied object preserves that setting. An empty object preserves both settings with both
-Core PATCH and legacy fallback.
+Omitted or `null` `host_lifecycle_profile` preserves the profile. This command can update
+`disable_lockdown` and `retain_hbn_config_on_boot`; omitting either key inside a supplied object
+preserves that setting. `external_bmc_credentials` is immutable after Expected Machine creation,
+so omit it from update files. An empty object preserves both editable settings with both Core PATCH
+and legacy fallback.
 
 The command first tries Core PATCH, which merges selected fields atomically. It falls back to
 the legacy update on `Unimplemented` or `PermissionDenied`, or when a MAC lookup returns no ID.

@@ -1032,7 +1032,7 @@ func TestAPIExpectedMachine_HostLifecycleProfile_JSONRoundTrip(t *testing.T) {
 		assert.NoError(t, err)
 		// Profile fields carry no omitempty, so an unset sibling is rendered as
 		// null rather than dropped. See the REST empty-value contract.
-		assert.Contains(t, string(raw), `"hostLifecycleProfile":{"disableLockdown":true,"retainHbnConfigOnBoot":null}`)
+		assert.Contains(t, string(raw), `"hostLifecycleProfile":{"disableLockdown":true,"retainHbnConfigOnBoot":null,"externalBmcCredentials":null}`)
 
 		var round APIExpectedMachine
 		assert.NoError(t, json.Unmarshal(raw, &round))
@@ -1051,7 +1051,7 @@ func TestAPIExpectedMachine_HostLifecycleProfile_JSONRoundTrip(t *testing.T) {
 
 		raw, err := json.Marshal(orig)
 		assert.NoError(t, err)
-		assert.Contains(t, string(raw), `"hostLifecycleProfile":{"disableLockdown":null,"retainHbnConfigOnBoot":true}`)
+		assert.Contains(t, string(raw), `"hostLifecycleProfile":{"disableLockdown":null,"retainHbnConfigOnBoot":true,"externalBmcCredentials":null}`)
 
 		var round APIExpectedMachine
 		assert.NoError(t, json.Unmarshal(raw, &round))

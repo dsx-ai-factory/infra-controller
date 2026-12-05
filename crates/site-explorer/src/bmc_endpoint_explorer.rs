@@ -1091,6 +1091,50 @@ impl EndpointExplorer for BmcEndpointExplorer {
             }
 
             Err(EndpointExplorationError::MissingCredentials { .. }) => {
+                let expected_external = matches!(expected, Some(ExpectedEntity::Machine(machine))
+                    if machine.data.host_lifecycle_profile.external_bmc_credentials.unwrap_or(false));
+                let managed_external = if let Some(pool) = &self.database_connection {
+                    let machine_id: Option<carbide_uuid::machine::MachineId> =
+                        db::machine_topology::find_machine_id_by_bmc_mac(pool, bmc_mac_address)
+                            .await
+                            .map_err(|error| EndpointExplorationError::SecretsEngineError {
+                                cause: format!(
+                                    "failed to resolve BMC credential ownership: {error}"
+                                ),
+                            })?;
+                    if let Some(machine_id) = machine_id {
+                        let machine = db::machine::find_one(
+                            pool,
+                            &machine_id,
+                            model::machine::machine_search_config::MachineSearchConfig::default(),
+                        )
+                        .await
+                        .map_err(|error| {
+                            EndpointExplorationError::SecretsEngineError {
+                                cause: format!("failed to load BMC credential ownership: {error}"),
+                            }
+                        })?;
+                        machine
+                        .ok_or_else(|| EndpointExplorationError::SecretsEngineError {
+                            cause: "associated machine is missing while checking BMC credential ownership"
+                                .to_string(),
+                        })?
+                        .host_profile
+                        .external_bmc_credentials
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if expected_external || managed_external {
+                    return Err(EndpointExplorationError::MissingCredentials {
+                        key: format!("machines/bmc/{bmc_mac_address}/root"),
+                        cause:
+                            "externally managed BMC credentials must be provided before discovery"
+                                .to_string(),
+                    });
+                }
                 // No per-BMC vault entry exists. Now try to:
                 //   1) Login with expected/factory credentials
                 //   2) Rotate the BMC root password to the sitewide root password

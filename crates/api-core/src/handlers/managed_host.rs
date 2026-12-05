@@ -58,6 +58,13 @@ pub(crate) async fn decommission_managed_host(
         .into());
     }
 
+    if machine.host_profile.external_bmc_credentials {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "managed host {machine_id} cannot be decommissioned while its host BMC credentials are externally managed; decommissioning factory-resets the host BMC"
+        ))
+        .into());
+    }
+
     // Keep this a separate statement after the row lock. Under READ COMMITTED it sees an
     // instance committed while this request waited for the lock, which the locking read above
     // may not. Do not fold it into that query.
