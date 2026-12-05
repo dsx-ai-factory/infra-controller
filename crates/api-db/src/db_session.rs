@@ -32,6 +32,21 @@ impl DbSessionGuard {
         })
     }
 
+    /// Starts a read-write transaction with a transaction-local statement cap,
+    /// preserving any shorter nonzero operator limit. The cap is truncated to
+    /// milliseconds and must be in `1..=i32::MAX`. It bounds each statement,
+    /// not the complete transaction; callers must enclose acquisition and work
+    /// in their deadline and drop this guard if that work is cancelled.
+    pub async fn begin_with_statement_timeout(
+        &mut self,
+        statement_timeout: Duration,
+    ) -> Result<Transaction<'_>, DatabaseError> {
+        let timeout_ms = statement_timeout_millis(statement_timeout)?;
+        let mut txn = Transaction::begin_inner(self.as_pgconn()).await?;
+        cap_statement_timeout(txn.as_pgconn(), timeout_ms).await?;
+        Ok(txn)
+    }
+
     /// Start a read-committed, read-only transaction for retention membership.
     /// `statement_timeout` is truncated to whole milliseconds and must be in
     /// `1..=2147483647` milliseconds. After setup, each statement uses this cap
@@ -47,12 +62,7 @@ impl DbSessionGuard {
         &mut self,
         statement_timeout: Duration,
     ) -> Result<(), DatabaseError> {
-        let timeout_ms = statement_timeout.as_millis();
-        if !(1..=i32::MAX as u128).contains(&timeout_ms) {
-            return Err(DatabaseError::InvalidArgument(
-                "statement timeout must be between 1 and 2147483647 milliseconds".into(),
-            ));
-        }
+        let timeout_ms = statement_timeout_millis(statement_timeout)?;
         // A cancelled BEGIN can have reached the server. Bare pool return must
         // discard this session until a consuming COMMIT establishes completion.
         self.retention_read_open = true;
@@ -61,16 +71,7 @@ impl DbSessionGuard {
             .execute(self.as_pgconn())
             .await
             .map_err(|error| DatabaseError::query(query, error))?;
-        // `current_setting` includes units such as `5s`; parse the interval to
-        // recover milliseconds without scanning `pg_settings` for the cap.
-        let query = "SELECT set_config('statement_timeout', \
-            LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
-                * 1000)::bigint, 0), $1::text::bigint)::text, true)";
-        sqlx::query(query)
-            .bind(timeout_ms.to_string())
-            .execute(self.as_pgconn())
-            .await
-            .map_err(|error| DatabaseError::query(query, error))?;
+        cap_statement_timeout(self.as_pgconn(), timeout_ms).await?;
         // PostgreSQL 15 has the idle timer; newer servers may also expose a
         // transaction timer. Neither may expire while physical work continues.
         let query = "SELECT set_config(name, '0', true) FROM pg_settings WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout')";
@@ -114,12 +115,7 @@ impl DbSessionGuard {
         &mut self,
         statement_timeout: Duration,
     ) -> Result<Transaction<'_>, DatabaseError> {
-        let timeout_ms = statement_timeout.as_millis();
-        if !(1..=i32::MAX as u128).contains(&timeout_ms) {
-            return Err(DatabaseError::InvalidArgument(
-                "statement timeout must be between 1 and 2147483647 milliseconds".into(),
-            ));
-        }
+        let timeout_ms = statement_timeout_millis(statement_timeout)?;
         let connection = self
             .connection
             .as_deref_mut()
@@ -127,19 +123,7 @@ impl DbSessionGuard {
         let mut txn = Transaction::begin_inner(connection).await?;
         crate::set_read_only_snapshot(&mut txn).await?;
 
-        // `current_setting` includes units such as `5s`; parse the interval to
-        // recover milliseconds without scanning `pg_settings` for the cap.
-        // `NULLIF` lets our cap replace a disabled timeout; `LEAST` preserves a
-        // shorter limit. The `true` argument limits the change to this transaction.
-        sqlx::query(
-            "SELECT set_config('statement_timeout', \
-                LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
-                    * 1000)::bigint, 0), $1::text::bigint)::text, true)",
-        )
-        .bind(timeout_ms.to_string())
-        .execute(txn.as_pgconn())
-        .await
-        .map_err(|error| DatabaseError::query("set read session statement timeout", error))?;
+        cap_statement_timeout(txn.as_pgconn(), timeout_ms).await?;
         Ok(txn)
     }
 
@@ -157,12 +141,39 @@ impl DbSessionGuard {
     }
 }
 
+fn statement_timeout_millis(timeout: Duration) -> Result<u128, DatabaseError> {
+    let millis = timeout.as_millis();
+    if !(1..=i32::MAX as u128).contains(&millis) {
+        return Err(DatabaseError::InvalidArgument(
+            "statement timeout must be between 1 and 2147483647 milliseconds".into(),
+        ));
+    }
+    Ok(millis)
+}
+
+async fn cap_statement_timeout(
+    connection: &mut sqlx::PgConnection,
+    timeout_ms: u128,
+) -> Result<(), DatabaseError> {
+    // Settings include units such as `5s`; NULLIF replaces a disabled limit,
+    // LEAST preserves a shorter one, and `true` makes this transaction-local.
+    let query = "SELECT set_config('statement_timeout', \
+        LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
+            * 1000)::bigint, 0), $1::text::bigint)::text, true)";
+    sqlx::query(query)
+        .bind(timeout_ms.to_string())
+        .execute(connection)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
+}
+
 impl Drop for DbSessionGuard {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.take() {
             // Detaching frees the local pool slot immediately. Closing the
             // socket does not guarantee that PostgreSQL stops immediately;
-            // after snapshot setup, its statement timeout separately bounds
+            // after capped transaction setup, its statement timeout bounds
             // each subsequent SQL statement. Discarded server sessions may
             // briefly remain alongside replacements and exceed the pool limit.
             drop(connection.detach());
@@ -173,6 +184,43 @@ impl Drop for DbSessionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[crate::sqlx_test]
+    async fn capped_write_transaction_installs_and_restores_the_limit(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = DbSessionGuard::acquire(&pool).await?;
+        // Disabled, longer, and shorter operator limits exercise installation,
+        // clipping, and preservation through this read-write entry point.
+        for (configured_ms, expected_ms) in [(0, 5000), (60000, 5000), (1500, 1500)] {
+            sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                .bind(configured_ms.to_string())
+                .execute(session.as_pgconn())
+                .await?;
+            let mut txn = session
+                .begin_with_statement_timeout(Duration::from_secs(5))
+                .await?;
+            let cap: i32 = sqlx::query_scalar(
+                "SELECT setting::integer FROM pg_settings WHERE name = 'statement_timeout'",
+            )
+            .fetch_one(txn.as_pgconn())
+            .await?;
+            assert_eq!(cap, expected_ms);
+            // This path must permit writes, unlike the retained snapshot reader.
+            sqlx::query("CREATE TEMP TABLE capped_write_proof (value integer)")
+                .execute(txn.as_pgconn())
+                .await?;
+            txn.rollback().await?;
+            let cap: i32 = sqlx::query_scalar(
+                "SELECT setting::integer FROM pg_settings WHERE name = 'statement_timeout'",
+            )
+            .fetch_one(session.as_pgconn())
+            .await?;
+            assert_eq!(cap, configured_ms);
+        }
+        session.return_to_pool();
+        Ok(())
+    }
 
     /// Snapshot setup must configure read-only, repeatable-read queries and the
     /// server cap without extending a tighter operator limit or changing the
@@ -344,6 +392,10 @@ mod tests {
         ] {
             assert!(matches!(
                 connection.begin_retention_read(cap).await,
+                Err(DatabaseError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                connection.begin_with_statement_timeout(cap).await,
                 Err(DatabaseError::InvalidArgument(_))
             ));
             let result = connection.begin_read_only_snapshot(cap).await;

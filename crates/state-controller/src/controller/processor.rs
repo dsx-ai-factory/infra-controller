@@ -768,7 +768,11 @@ async fn process_object<IO: StateControllerIO>(
                         .map_err(StateHandlerError::from_transaction)?
                 };
                 if let Err(e) = pending_db_writes.apply_all(&mut txn).await {
-                    if matches!(e, StateHandlerError::IterationInvalidated { .. }) {
+                    if matches!(
+                        e,
+                        StateHandlerError::IterationInvalidated { .. }
+                            | StateHandlerError::IterationDeferred { .. }
+                    ) {
                         txn.rollback()
                             .await
                             .map_err(StateHandlerError::from_transaction)?;
@@ -780,7 +784,10 @@ async fn process_object<IO: StateControllerIO>(
                     (Ok(outcome), txn)
                 }
             }
-            Err(e @ StateHandlerError::IterationInvalidated { .. }) => return Err(e),
+            Err(
+                e @ (StateHandlerError::IterationInvalidated { .. }
+                | StateHandlerError::IterationDeferred { .. }),
+            ) => return Err(e),
             Err(e) => (
                 Err(e),
                 database
@@ -915,8 +922,16 @@ async fn process_object<IO: StateControllerIO>(
     }
 
     let deleted = matches!(&result, Ok(Ok(StateHandlerOutcome::Deleted { .. })));
+    let deferred = matches!(
+        &result,
+        Ok(Err(StateHandlerError::IterationDeferred { .. }))
+    );
     let result = match result {
         Ok(Ok(_result)) => Ok(()),
+        Ok(Err(StateHandlerError::IterationDeferred { source_ref })) => {
+            tracing::debug!(%object_id, %source_ref, "Controller iteration deferred");
+            Ok(())
+        }
         Ok(Err(StateHandlerError::IterationInvalidated { source_ref })) => {
             tracing::info!(%object_id, %source_ref, "Controller iteration invalidated");
             metrics.common.iteration_invalidated = true;
@@ -960,7 +975,8 @@ async fn process_object<IO: StateControllerIO>(
     if let Some(recorder) = &per_object_state {
         if object_gone {
             recorder.clear(&object_id.to_string());
-        } else if !metrics.common.iteration_invalidated
+        } else if !deferred
+            && !metrics.common.iteration_invalidated
             && let (Some(final_state), Some(entered)) =
                 (final_state, metrics.common.state_entered_at)
         {
@@ -992,10 +1008,9 @@ async fn process_object<IO: StateControllerIO>(
                 manual_intervention,
             );
         } else {
-            // The state could not be loaded, or a conditional write rejected
-            // this iteration. A prerequisite rejection need not mean the
-            // object's own state changed. Keep existing series alive until
-            // the requeued/next pass can record a fresh observation.
+            // The state could not be loaded, a conditional write rejected the
+            // iteration, or an unavailable dependency deferred it. Keep existing
+            // series alive until a later pass can record a fresh observation.
             recorder.touch(&object_id.to_string());
         }
     }

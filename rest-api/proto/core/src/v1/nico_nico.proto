@@ -573,6 +573,15 @@ service Forge {
   // Mark host as having completed manual firmware upgrade
   rpc MarkManualFirmwareUpgradeComplete(common.MachineId) returns (google.protobuf.Empty);
   // Report the result of a scout-based firmware upgrade
+  // Persist only a report for the current WaitingForScoutUpgrade task. Database
+  // work (including pool acquisition, retries, and commit) has a 300-second limit
+  // from handler entry. A valid shorter grpc-timeout is measured from ingress;
+  // an absent or malformed header leaves the handler limit in effect.
+  // Handler expiry, or SQL cancellation received after that deadline, returns
+  // DEADLINE_EXCEEDED (NICO-API-504). Earlier SQL cancellation remains a database
+  // error. Transport and admission timers can expire earlier with their own errors.
+  // A timeout after COMMIT was dispatched does not prove the result was lost.
+  // Best-effort controller wakeup follows commit, outside the persistence budget.
   rpc ReportScoutFirmwareUpgradeStatus(ScoutFirmwareUpgradeStatusRequest) returns (google.protobuf.Empty);
 
   rpc GetDpuInfoList(GetDpuInfoListRequest) returns (GetDpuInfoListResponse);

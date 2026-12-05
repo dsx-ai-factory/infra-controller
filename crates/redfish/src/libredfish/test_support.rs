@@ -264,6 +264,7 @@ pub struct RedfishSimAuthAttempt {
 #[derive(Debug)]
 struct RedfishSimHostState {
     power: PowerState,
+    bmc_event_log: Option<Vec<libredfish::model::sel::LogEntry>>,
     onboard_nics: Option<EnabledDisabled>,
     lockdown: libredfish::EnabledDisabled,
     actions: Vec<RedfishSimAction>,
@@ -291,6 +292,7 @@ impl Default for RedfishSimHostState {
     fn default() -> Self {
         Self {
             power: PowerState::default(),
+            bmc_event_log: None,
             onboard_nics: None,
             lockdown: libredfish::EnabledDisabled::Disabled,
             actions: Vec::default(),
@@ -567,6 +569,19 @@ impl RedfishSim {
             .entry(host.to_string())
             .or_default()
             .power = power;
+    }
+
+    /// Set the complete event-log response for one BMC, including an empty
+    /// successful response. Without an override, event logs remain unsupported.
+    /// The response is unfiltered; consumers must check each entry's timestamp.
+    pub fn set_bmc_event_log(&self, host: &str, entries: Vec<libredfish::model::sel::LogEntry>) {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.to_string())
+            .or_default()
+            .bmc_event_log = Some(entries);
     }
 
     /// Inject a transient error into the next power-state read only.
@@ -2305,9 +2320,15 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<Vec<libredfish::model::sel::LogEntry>, RedfishError>>
     {
         Box::pin(async move {
-            Err(RedfishError::NotSupported(
-                "BMC Event Log not supported for tests".to_string(),
-            ))
+            self.state
+                .lock()
+                .unwrap()
+                .hosts
+                .get(&self._host)
+                .and_then(|host| host.bmc_event_log.clone())
+                .ok_or_else(|| {
+                    RedfishError::NotSupported("BMC Event Log not supported for tests".to_string())
+                })
         })
     }
 

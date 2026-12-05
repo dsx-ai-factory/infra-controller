@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-
 use carbide_instrument::testing::capture_logs;
 use carbide_test_support::{Check, check_values, value_scenarios};
 use component_manager::firmware_inventory::{FirmwareComponent, FirmwareInventoryEntry};
@@ -8,6 +7,7 @@ use component_manager::firmware_jobs::FirmwareJobObservation;
 use model::firmware::FirmwareComponentType;
 
 use super::*;
+use crate::api::RequestReceivedAt;
 
 /// The listener's clock includes queue delay. Parsing must never restart the
 /// caller's budget at handler entry, and all standard wire units remain valid.

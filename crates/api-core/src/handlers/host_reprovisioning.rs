@@ -24,7 +24,9 @@ use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
 use crate::api::{Api, log_request_data, truncate};
-use crate::handlers::utils::{StateHandlerWakeupFailed, WakeupTrigger, convert_and_log_machine_id};
+use crate::handlers::utils::{
+    StateHandlerWakeupFailed, WakeupTrigger, convert_and_log_machine_id, grpc_request_deadline,
+};
 
 pub(crate) async fn reset_host_reprovisioning(
     api: &Api,
@@ -166,117 +168,170 @@ pub(crate) async fn report_scout_firmware_upgrade_status(
     api: &Api,
     request: Request<rpc::ScoutFirmwareUpgradeStatusRequest>,
 ) -> Result<Response<()>, Status> {
+    const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+    // This persistence backstop includes pool acquisition, retries, and commit.
+    // Scout's default transport and API admission budgets can expire earlier.
+    // Preserve valid device results when an optional timeout header is malformed.
+    let server_deadline = tokio::time::Instant::now() + REPORT_TIMEOUT;
+    let deadline = grpc_request_deadline(&request)
+        .ok()
+        .flatten()
+        .map_or(server_deadline, |caller| caller.min(server_deadline));
     log_request_data(&request);
 
     let req = request.into_inner();
     let machine_id: HostMachineId = convert_and_log_machine_id(req.machine_id.as_ref())?;
 
-    let (machine, mut txn) = api.load_machine(&machine_id, Default::default()).await?;
-
-    enum HostReprovisionContext {
-        Ready { retry_count: u32 },
-        Assigned,
+    if tokio::time::Instant::now() >= deadline {
+        return Err(CarbideError::ScoutFirmwareReportDeadlineExceeded.into());
     }
 
-    let (reprovision_state, context) = match machine.current_state().clone() {
-        ManagedHostState::HostReprovision {
-            reprovision_state,
-            retry_count,
-        } => (
-            reprovision_state,
-            HostReprovisionContext::Ready { retry_count },
-        ),
-        ManagedHostState::Assigned {
-            instance_state: InstanceState::HostReprovision { reprovision_state },
-        } => (reprovision_state, HostReprovisionContext::Assigned),
-        _ => {
-            return Err(CarbideError::FailedPrecondition(format!(
-                "machine {machine_id} is not in WaitingForScoutUpgrade state"
-            ))
-            .into());
+    tokio::time::timeout_at(deadline, async {
+        let db_error = |error| scout_database_error(error, deadline);
+        loop {
+            use db::machine::ManagedHostTransitionAdmission;
+
+            let mut session = db::DbSessionGuard::acquire(api.pg_pool())
+                .await
+                .map_err(db_error)?;
+            // PostgreSQL takes whole milliseconds. Rounding down can cancel SQL
+            // before the request budget expires; allow at most one extra ms.
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now())
+                + std::time::Duration::from_millis(1);
+            let mut txn = session
+                .begin_with_statement_timeout(remaining)
+                .await
+                .map_err(db_error)?;
+            let machine: Option<model::machine::HostMachine> =
+                db::machine::find_one(txn.as_mut(), &machine_id, Default::default())
+                    .await
+                    .map_err(db_error)?;
+            let Some(machine) = machine else {
+                txn.rollback().await.map_err(db_error)?;
+                session.return_to_pool();
+                return Err(CarbideError::NotFoundError {
+                    kind: "machine",
+                    id: machine_id.to_string(),
+                }
+                .into());
+            };
+            // Reject an obsolete task before reading or waiting on its DPUs.
+            // Admission below verifies this same host token under its row lock;
+            // a changed token causes a fresh read and authorization check.
+            let mut new_state = machine.current_state().clone();
+            let reprovision_state = match &mut new_state {
+                ManagedHostState::HostReprovision {
+                    reprovision_state, ..
+                }
+                | ManagedHostState::Assigned {
+                    instance_state: InstanceState::HostReprovision { reprovision_state },
+                } => Some(reprovision_state),
+                _ => None,
+            };
+            let Some(HostReprovisionState::WaitingForScoutUpgrade {
+                upgrade_task_id,
+                result,
+                ..
+            }) = reprovision_state
+            else {
+                txn.rollback().await.map_err(db_error)?;
+                session.return_to_pool();
+                return Err(CarbideError::FailedPrecondition(format!(
+                    "machine {machine_id} is not in WaitingForScoutUpgrade state"
+                ))
+                .into());
+            };
+            if req.upgrade_task_id != *upgrade_task_id {
+                tracing::warn!(
+                    %machine_id,
+                    expected_upgrade_task_id = %upgrade_task_id,
+                    reported_upgrade_task_id = %req.upgrade_task_id,
+                    "Rejecting stale scout firmware upgrade status report",
+                );
+                txn.rollback().await.map_err(db_error)?;
+                session.return_to_pool();
+                return Err(CarbideError::FailedPrecondition(format!(
+                    "scout firmware upgrade status task ID mismatch for machine {machine_id}"
+                ))
+                .into());
+            }
+
+            let dpu_ids = db::machine::find_dpu_ids_by_host_machine_id(txn.as_mut(), &machine_id)
+                .await
+                .map_err(db_error)?;
+            match db::machine::try_prepare_managed_host_transition(
+                txn.as_mut(),
+                &machine_id,
+                machine.state.version,
+                &dpu_ids,
+            )
+            .await
+            .map_err(db_error)?
+            {
+                ManagedHostTransitionAdmission::Acquired => {}
+                ManagedHostTransitionAdmission::Contended(resource) => {
+                    txn.rollback().await.map_err(db_error)?;
+                    session.return_to_pool();
+                    db::machine::wait_for_managed_host_transition_lock(
+                        api.pg_pool(),
+                        &resource,
+                        deadline,
+                    )
+                    .await
+                    .map_err(db_error)?;
+                    continue;
+                }
+                ManagedHostTransitionAdmission::Stale => {
+                    txn.rollback().await.map_err(db_error)?;
+                    session.return_to_pool();
+                    continue;
+                }
+            }
+
+            // Keep the JSON state row small. Scout logs retain the captured,
+            // sanitized output up to Scout's own capture limit.
+            const MAX_STORED_OUTPUT_SIZE: usize = 1500;
+            *result = Some(Box::new(ScoutUpgradeResult {
+                success: req.success,
+                exit_code: req.exit_code,
+                stdout: truncate(req.stdout, MAX_STORED_OUTPUT_SIZE),
+                stderr: truncate(req.stderr, MAX_STORED_OUTPUT_SIZE),
+                error: truncate(req.error, MAX_STORED_OUTPUT_SIZE),
+            }));
+
+            let version = machine.state.version;
+            if matches!(
+                db::machine::try_update_controller_state(
+                    &mut txn,
+                    &machine_id,
+                    version,
+                    version.increment(),
+                    &new_state,
+                )
+                .await
+                .map_err(db_error)?,
+                db::ConditionalWrite::NotApplied(_)
+            ) {
+                txn.rollback().await.map_err(db_error)?;
+                session.return_to_pool();
+                return Err(Status::aborted(
+                    "scout firmware task state changed; retry completion report",
+                ));
+            }
+
+            // Do not dispatch a commit once this handler knows its budget expired.
+            // Cancellation after COMMIT was sent can still leave a committed result.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CarbideError::ScoutFirmwareReportDeadlineExceeded.into());
+            }
+            txn.commit().await.map_err(db_error)?;
+            session.return_to_pool();
+            return Ok::<(), Status>(());
         }
-    };
-
-    let HostReprovisionState::WaitingForScoutUpgrade {
-        upgrade_task_id,
-        firmware_type,
-        final_version,
-        power_drains_needed,
-        started_at,
-        deadline,
-        delivered_at,
-        task_json,
-        ..
-    } = reprovision_state
-    else {
-        return Err(CarbideError::FailedPrecondition(format!(
-            "machine {machine_id} is not in WaitingForScoutUpgrade state"
-        ))
-        .into());
-    };
-
-    if req.upgrade_task_id != upgrade_task_id {
-        tracing::warn!(
-            %machine_id,
-            expected_upgrade_task_id = %upgrade_task_id,
-            reported_upgrade_task_id = %req.upgrade_task_id,
-            "Rejecting stale scout firmware upgrade status report",
-        );
-        return Err(CarbideError::FailedPrecondition(format!(
-            "scout firmware upgrade status task ID mismatch for machine {machine_id}"
-        ))
-        .into());
-    }
-
-    // Cap stdout/stderr/error so the JSON state row stays small; full output
-    // is available in the scout logs if an operator needs to dig deeper.
-    const MAX_STORED_OUTPUT_SIZE: usize = 1500;
-
-    let reprovision_state = HostReprovisionState::WaitingForScoutUpgrade {
-        upgrade_task_id,
-        firmware_type,
-        final_version,
-        power_drains_needed,
-        started_at,
-        deadline,
-        delivered_at,
-        task_json,
-        result: Some(Box::new(ScoutUpgradeResult {
-            success: req.success,
-            exit_code: req.exit_code,
-            stdout: truncate(req.stdout, MAX_STORED_OUTPUT_SIZE),
-            stderr: truncate(req.stderr, MAX_STORED_OUTPUT_SIZE),
-            error: truncate(req.error, MAX_STORED_OUTPUT_SIZE),
-        })),
-    };
-    let new_state = match context {
-        HostReprovisionContext::Ready { retry_count } => ManagedHostState::HostReprovision {
-            reprovision_state,
-            retry_count,
-        },
-        HostReprovisionContext::Assigned => ManagedHostState::Assigned {
-            instance_state: InstanceState::HostReprovision { reprovision_state },
-        },
-    };
-
-    let version = machine.state.version;
-    if matches!(
-        db::machine::try_update_controller_state(
-            &mut txn,
-            &machine_id,
-            version,
-            version.increment(),
-            &new_state,
-        )
-        .await?,
-        db::ConditionalWrite::NotApplied(_)
-    ) {
-        return Err(Status::aborted(
-            "scout firmware task state changed; retry completion report",
-        ));
-    }
-
-    txn.commit().await?;
+    })
+    .await
+    .map_err(|_| CarbideError::ScoutFirmwareReportDeadlineExceeded)??;
 
     if let Err(err) = api
         .machine_state_handler_enqueuer
@@ -291,4 +346,56 @@ pub(crate) async fn report_scout_firmware_upgrade_status(
     }
 
     Ok(Response::new(()))
+}
+
+fn scout_database_error(error: db::DatabaseError, deadline: tokio::time::Instant) -> Status {
+    // PostgreSQL and Tokio can report cancellation in either order. Once the
+    // request budget has elapsed, a SQL cancellation has the same deadline
+    // status. A shorter operator limit or cancellation received before then
+    // remains a database error, with Core's operator metadata and diagnostics.
+    let error = CarbideError::from(error);
+    if tokio::time::Instant::now() >= deadline && error.pg_sqlstate().as_deref() == Some("57014") {
+        tracing::warn!(%error, "Scout SQL cancellation arrived after the report deadline");
+        CarbideError::ScoutFirmwareReportDeadlineExceeded.into()
+    } else {
+        error.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[crate::sqlx_test]
+    async fn sql_timeout_status_respects_the_remaining_request_budget(pool: sqlx::PgPool) {
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("SET statement_timeout = '10ms'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        // Real PostgreSQL time distinguishes SQL-first cancellation from the
+        // virtual-clock tests of the enclosing Tokio deadline.
+        for (budget, expected) in [
+            (Duration::from_millis(10), tonic::Code::DeadlineExceeded),
+            (Duration::from_secs(60), tonic::Code::Internal),
+        ] {
+            let deadline = tokio::time::Instant::now() + budget;
+            let query = "SELECT pg_sleep(1)";
+            let error = sqlx::query(query)
+                .execute(&mut *connection)
+                .await
+                .unwrap_err();
+            let status = scout_database_error(db::DatabaseError::query(query, error), deadline);
+            assert_eq!(status.code(), expected);
+            assert!(status.metadata().get("nico-error-code").is_some());
+            if expected == tonic::Code::DeadlineExceeded {
+                assert_eq!(
+                    status.metadata().get("nico-error-code").unwrap(),
+                    "NICO-API-504"
+                );
+            }
+        }
+    }
 }

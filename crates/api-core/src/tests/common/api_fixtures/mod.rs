@@ -648,6 +648,40 @@ impl TestEnv {
             .await;
     }
 
+    /// Distinguish dependency deferral from stale-snapshot invalidation while a
+    /// test holds its gate. Separate framework passes prove persistence effects.
+    pub(in crate::tests) async fn assert_machine_iteration_deferred(&self, host: &TestManagedHost) {
+        let mut txn = self.db_txn().await;
+        let mut snapshot = host.snapshot(&mut txn).await;
+        txn.commit().await.unwrap();
+        let state = snapshot.managed_state.clone();
+        let mut services = self.machine_state_handler_services();
+        let mut metrics = carbide_machine_controller::metrics::MachineMetrics::default();
+        let mut writes = state_controller::db_write_batch::DbWriteBatch::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut ctx = StateHandlerContext {
+            deadline,
+            services: &mut services,
+            metrics: &mut metrics,
+            pending_db_writes: &mut writes,
+        };
+        let result = tokio::time::timeout_at(
+            deadline,
+            self.machine_state_handler.handle_object_state(
+                &host.id.into(),
+                &mut snapshot,
+                &state,
+                &mut ctx,
+            ),
+        )
+        .await
+        .expect("busy dependency must not block the handler");
+        assert!(
+            matches!(result, Err(StateHandlerError::IterationDeferred { .. })),
+            "busy dependency must defer to ordinary scheduling"
+        );
+    }
+
     /// Reports membership in the latest database object-ID list so integration
     /// tests can verify which identity the machine controller read after discovery.
     pub(in crate::tests) async fn machine_object_ids_from_database_contains(
