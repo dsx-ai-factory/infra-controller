@@ -183,7 +183,7 @@ func (mt ManageTenant) CreateOrUpdateTenantOnSite(ctx context.Context, siteID uu
 	// Build an update request for tenant that needs a sync metadata and call UpdateTenant.
 	if controllerTenant == nil {
 		workflowOptions := client.StartWorkflowOptions{
-			ID:        "site-tenant-create-" + tenant.Org,
+			ID:        "tenant-create-" + tenant.Org,
 			TaskQueue: queue.SiteTaskQueue,
 		}
 

@@ -31,6 +31,7 @@ import (
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
+	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
 // ~~~~~ Create Handler ~~~~~ //
@@ -1122,7 +1123,16 @@ func (utah UpdateTenantAccountHandler) handleProviderSiteCapabilitiesUpdate(c ec
 		return common.HandleTxError(c, logger, err, "Failed to update Tenant Account capabilities")
 	}
 	for _, siteID := range newSiteIDs {
-		utah.scp.StartTenantCreate(ctx, logger, ta.Tenant, siteID)
+		stc, err := utah.scp.GetClientByID(siteID)
+		if err == nil {
+			_, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
+				ID:        "tenant-create-" + ta.Tenant.Org,
+				TaskQueue: queue.SiteTaskQueue,
+			}, "CreateTenant", ta.Tenant.ToCreateRequestProto())
+		}
+		if err != nil {
+			logger.Error().Err(err).Str("Site ID", siteID.String()).Str("Tenant ID", ta.Tenant.ID.String()).Msg("failed to trigger Tenant creation; inventory reconciliation will retry")
+		}
 	}
 
 	ta, err = taDAO.GetByID(ctx, nil, taID, nil)

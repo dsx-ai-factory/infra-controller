@@ -17,6 +17,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	temporalClient "go.temporal.io/sdk/client"
 	"golang.org/x/sync/singleflight"
 
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
@@ -26,6 +27,7 @@ import (
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
+	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
 // orgEntityInitTimeout bounds the shared initialization a burst of first requests waits on.
@@ -414,7 +416,16 @@ func (r *OrgEntityResolver) startServiceAccountTenantCreates(ctx context.Context
 		return
 	}
 	for _, site := range sites {
-		r.scp.StartTenantCreate(ctx, logger, tenant, site.ID)
+		stc, err := r.scp.GetClientByID(site.ID)
+		if err == nil {
+			_, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
+				ID:        "tenant-create-" + tenant.Org,
+				TaskQueue: queue.SiteTaskQueue,
+			}, "CreateTenant", tenant.ToCreateRequestProto())
+		}
+		if err != nil {
+			logger.Error().Err(err).Str("Site ID", site.ID.String()).Str("Tenant ID", tenant.ID.String()).Msg("failed to trigger Tenant creation; inventory reconciliation will retry")
+		}
 	}
 }
 

@@ -29,6 +29,7 @@ import (
 	auth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
+	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
 // ~~~~~ Create Handler ~~~~~ //
@@ -232,7 +233,17 @@ func ensurePrivilegedTenantSites(ctx context.Context, dbSession *cdb.Session, sc
 		if created == nil {
 			continue
 		}
-		we := scp.StartTenantCreate(ctx, logger, tenant, site.ID)
+		var we temporalClient.WorkflowRun
+		stc, err := scp.GetClientByID(site.ID)
+		if err == nil {
+			we, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
+				ID:        "tenant-create-" + tenant.Org,
+				TaskQueue: queue.SiteTaskQueue,
+			}, "CreateTenant", tenant.ToCreateRequestProto())
+		}
+		if err != nil {
+			logger.Error().Err(err).Str("Site ID", site.ID.String()).Str("Tenant ID", tenant.ID.String()).Msg("failed to trigger Tenant creation; inventory reconciliation will retry")
+		}
 		if we != nil && len(onlySiteIDs) > 0 {
 			wctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 			// Core reports a Tenant that is still missing; waiting only avoids racing its creation.
