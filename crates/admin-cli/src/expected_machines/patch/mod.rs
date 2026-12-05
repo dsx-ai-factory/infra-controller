@@ -54,6 +54,7 @@ impl Run for Args {
                     .then_some(::rpc::forge::HostLifecycleProfile {
                         disable_lockdown: self.disable_lockdown,
                         retain_hbn_config_on_boot: self.retain_hbn_config_on_boot,
+                        external_bmc_credentials: None,
                     }),
                 self.interfaces,
             )

@@ -42999,8 +42999,11 @@ type HostLifecycleProfile struct {
 	// IP allocation. A machine whose dpu_policy attaches no DPU declares neither.
 	// If unset or false, the machine does not retain the configuration.
 	RetainHbnConfigOnBoot *bool `protobuf:"varint,2,opt,name=retain_hbn_config_on_boot,json=retainHbnConfigOnBoot,proto3,oneof" json:"retain_hbn_config_on_boot,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// If true, BMC credentials are managed outside NICo and must be provided
+	// before discovery. Unset or false preserves the managed-credentials flow.
+	ExternalBmcCredentials *bool `protobuf:"varint,3,opt,name=external_bmc_credentials,json=externalBmcCredentials,proto3,oneof" json:"external_bmc_credentials,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *HostLifecycleProfile) Reset() {
@@ -43043,6 +43046,13 @@ func (x *HostLifecycleProfile) GetDisableLockdown() bool {
 func (x *HostLifecycleProfile) GetRetainHbnConfigOnBoot() bool {
 	if x != nil && x.RetainHbnConfigOnBoot != nil {
 		return *x.RetainHbnConfigOnBoot
+	}
+	return false
+}
+
+func (x *HostLifecycleProfile) GetExternalBmcCredentials() bool {
+	if x != nil && x.ExternalBmcCredentials != nil {
+		return *x.ExternalBmcCredentials
 	}
 	return false
 }
@@ -87801,12 +87811,14 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x05_roleB\x10\n" +
 	"\x0e_ip_allocationB\x12\n" +
 	"\x10_physical_ifnameB\x11\n" +
-	"\x0f_logical_ifname\"\xb8\x01\n" +
+	"\x0f_logical_ifname\"\x94\x02\n" +
 	"\x14HostLifecycleProfile\x12.\n" +
 	"\x10disable_lockdown\x18\x01 \x01(\bH\x00R\x0fdisableLockdown\x88\x01\x01\x12=\n" +
-	"\x19retain_hbn_config_on_boot\x18\x02 \x01(\bH\x01R\x15retainHbnConfigOnBoot\x88\x01\x01B\x13\n" +
+	"\x19retain_hbn_config_on_boot\x18\x02 \x01(\bH\x01R\x15retainHbnConfigOnBoot\x88\x01\x01\x12=\n" +
+	"\x18external_bmc_credentials\x18\x03 \x01(\bH\x02R\x16externalBmcCredentials\x88\x01\x01B\x13\n" +
 	"\x11_disable_lockdownB\x1c\n" +
-	"\x1a_retain_hbn_config_on_boot\"\xf8\f\n" +
+	"\x1a_retain_hbn_config_on_bootB\x1b\n" +
+	"\x19_external_bmc_credentials\"\xf8\f\n" +
 	"\x0fExpectedMachine\x12&\n" +
 	"\x0fbmc_mac_address\x18\x01 \x01(\tR\rbmcMacAddress\x12!\n" +
 	"\fbmc_username\x18\x02 \x01(\tR\vbmcUsername\x12!\n" +

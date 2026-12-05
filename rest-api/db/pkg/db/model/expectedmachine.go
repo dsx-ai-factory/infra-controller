@@ -210,13 +210,16 @@ type HostLifecycleProfile struct {
 	// setting is unset, so Core preserves
 	// its existing value (patch semantics).
 	RetainHBNConfigOnBoot *bool `json:"retain_hbn_config_on_boot,omitempty"`
+	// ExternalBMCCredentials, when true, marks BMC credentials as externally
+	// managed and required before discovery. Nil preserves the existing policy.
+	ExternalBMCCredentials *bool `json:"external_bmc_credentials,omitempty"`
 }
 
 // HasSetFields reports whether the profile carries at least one explicitly set
 // field. Keep this method in sync when adding fields to HostLifecycleProfile so
 // update paths do not mistake an empty patch object for a requested write.
 func (h HostLifecycleProfile) HasSetFields() bool {
-	return h.DisableLockdown != nil || h.RetainHBNConfigOnBoot != nil
+	return h.DisableLockdown != nil || h.RetainHBNConfigOnBoot != nil || h.ExternalBMCCredentials != nil
 }
 
 // ToProto returns the workflow proto for this profile, or nil when no setting
@@ -226,8 +229,9 @@ func (h HostLifecycleProfile) ToProto() *corev1.HostLifecycleProfile {
 		return nil
 	}
 	return &corev1.HostLifecycleProfile{
-		DisableLockdown:       h.DisableLockdown,
-		RetainHbnConfigOnBoot: h.RetainHBNConfigOnBoot,
+		DisableLockdown:        h.DisableLockdown,
+		RetainHbnConfigOnBoot:  h.RetainHBNConfigOnBoot,
+		ExternalBmcCredentials: h.ExternalBMCCredentials,
 	}
 }
 
@@ -240,6 +244,7 @@ func (h *HostLifecycleProfile) FromProto(proto *corev1.HostLifecycleProfile) {
 	}
 	h.DisableLockdown = proto.DisableLockdown
 	h.RetainHBNConfigOnBoot = proto.RetainHbnConfigOnBoot
+	h.ExternalBMCCredentials = proto.ExternalBmcCredentials
 }
 
 // ExpectedMachineCredentials carries the BMC credentials for one

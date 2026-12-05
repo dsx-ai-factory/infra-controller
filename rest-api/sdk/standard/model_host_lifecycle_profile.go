@@ -26,6 +26,8 @@ type HostLifecycleProfile struct {
 	DisableLockdown NullableBool `json:"disableLockdown,omitempty"`
 	// When true, the machine is designated to retain HBN configuration on boot. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable. A designated machine must declare a dpu_bmc and a dpu_os interface, and requires a fixed or retained IP allocation on the host BMC and on both DPU interfaces. A machine whose dpuPolicy attaches no DPU declares neither. When omitted, the existing value is preserved.
 	RetainHbnConfigOnBoot NullableBool `json:"retainHbnConfigOnBoot,omitempty"`
+	// When true, BMC credentials are managed outside NICo and must be provided before discovery. Omission or false keeps the managed-credentials flow. This setting can be supplied when creating an Expected Machine and is immutable afterward; update requests must omit it.
+	ExternalBmcCredentials NullableBool `json:"externalBmcCredentials,omitempty"`
 }
 
 // NewHostLifecycleProfile instantiates a new HostLifecycleProfile object
@@ -131,6 +133,49 @@ func (o *HostLifecycleProfile) UnsetRetainHbnConfigOnBoot() {
 	o.RetainHbnConfigOnBoot.Unset()
 }
 
+// GetExternalBmcCredentials returns the ExternalBmcCredentials field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *HostLifecycleProfile) GetExternalBmcCredentials() bool {
+	if o == nil || IsNil(o.ExternalBmcCredentials.Get()) {
+		var ret bool
+		return ret
+	}
+	return *o.ExternalBmcCredentials.Get()
+}
+
+// GetExternalBmcCredentialsOk returns a tuple with the ExternalBmcCredentials field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *HostLifecycleProfile) GetExternalBmcCredentialsOk() (*bool, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.ExternalBmcCredentials.Get(), o.ExternalBmcCredentials.IsSet()
+}
+
+// HasExternalBmcCredentials returns a boolean if a field has been set.
+func (o *HostLifecycleProfile) HasExternalBmcCredentials() bool {
+	if o != nil && o.ExternalBmcCredentials.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetExternalBmcCredentials gets a reference to the given NullableBool and assigns it to the ExternalBmcCredentials field.
+func (o *HostLifecycleProfile) SetExternalBmcCredentials(v bool) {
+	o.ExternalBmcCredentials.Set(&v)
+}
+
+// SetExternalBmcCredentialsNil sets the value for ExternalBmcCredentials to be an explicit nil
+func (o *HostLifecycleProfile) SetExternalBmcCredentialsNil() {
+	o.ExternalBmcCredentials.Set(nil)
+}
+
+// UnsetExternalBmcCredentials ensures that no value is present for ExternalBmcCredentials, not even an explicit nil
+func (o *HostLifecycleProfile) UnsetExternalBmcCredentials() {
+	o.ExternalBmcCredentials.Unset()
+}
+
 func (o HostLifecycleProfile) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -146,6 +191,9 @@ func (o HostLifecycleProfile) ToMap() (map[string]interface{}, error) {
 	}
 	if o.RetainHbnConfigOnBoot.IsSet() {
 		toSerialize["retainHbnConfigOnBoot"] = o.RetainHbnConfigOnBoot.Get()
+	}
+	if o.ExternalBmcCredentials.IsSet() {
+		toSerialize["externalBmcCredentials"] = o.ExternalBmcCredentials.Get()
 	}
 	return toSerialize, nil
 }

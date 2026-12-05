@@ -380,6 +380,17 @@ async fn check_preconditions(
         return transition_to_power_cycle(ctx, mh_snapshot).await;
     }
 
+    if mh_snapshot
+        .host_snapshot
+        .host_profile
+        .external_bmc_credentials
+    {
+        return Err(StateHandlerError::ManualInterventionRequired(format!(
+            "tenant release for host {} cannot factory-reset its externally managed BMC credentials",
+            mh_snapshot.host_snapshot.id
+        )));
+    }
+
     let host_bmc_mac = require_bmc_mac(mh_snapshot)?;
 
     // Only enter the reset when we can actually recover the factory password
@@ -442,6 +453,19 @@ async fn reset_to_defaults(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     mh_snapshot: &ManagedHostStateSnapshot,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
+    // This check also protects a persisted ResetToDefaults state restored after
+    // an upgrade, where CheckPreconditions may have run under older behavior.
+    if mh_snapshot
+        .host_snapshot
+        .host_profile
+        .external_bmc_credentials
+    {
+        return Err(StateHandlerError::ManualInterventionRequired(format!(
+            "tenant release for host {} cannot factory-reset its externally managed BMC credentials",
+            mh_snapshot.host_snapshot.id
+        )));
+    }
+
     let host_bmc_mac = require_bmc_mac(mh_snapshot)?;
 
     // The BMC is still on its normal (per-device / site-wide) credential here, so

@@ -1295,6 +1295,10 @@ pub struct HostProfile {
     /// because snapshots written before this field exists omit it.
     #[serde(default)]
     pub retain_hbn_config_on_boot: bool,
+    /// When true, BMC credentials are managed outside NICo and must be
+    /// provided before discovery. Older snapshots default to false.
+    #[serde(default)]
+    pub external_bmc_credentials: bool,
 }
 
 impl HostProfile {
@@ -1314,6 +1318,10 @@ impl HostProfile {
                 retain_hbn_config_on_boot: d
                     .host_lifecycle_profile
                     .retain_hbn_config_on_boot
+                    .unwrap_or_default(),
+                external_bmc_credentials: d
+                    .host_lifecycle_profile
+                    .external_bmc_credentials
                     .unwrap_or_default(),
             },
             None => Self::default(),
@@ -6930,11 +6938,13 @@ mod tests {
                 HostProfile {
                     disable_lockdown: true,
                     retain_hbn_config_on_boot: false,
+                    external_bmc_credentials: false,
                 } => Yields((
-                    r#"{"disable_lockdown":true,"retain_hbn_config_on_boot":false}"#.to_string(),
+                    r#"{"disable_lockdown":true,"retain_hbn_config_on_boot":false,"external_bmc_credentials":false}"#.to_string(),
                     HostProfile {
                         disable_lockdown: true,
                         retain_hbn_config_on_boot: false,
+                        external_bmc_credentials: false,
                     },
                 )),
             }
@@ -6943,11 +6953,13 @@ mod tests {
                 HostProfile {
                     disable_lockdown: false,
                     retain_hbn_config_on_boot: false,
+                    external_bmc_credentials: false,
                 } => Yields((
-                    r#"{"disable_lockdown":false,"retain_hbn_config_on_boot":false}"#.to_string(),
+                    r#"{"disable_lockdown":false,"retain_hbn_config_on_boot":false,"external_bmc_credentials":false}"#.to_string(),
                     HostProfile {
                         disable_lockdown: false,
                         retain_hbn_config_on_boot: false,
+                        external_bmc_credentials: false,
                     },
                 )),
             }
@@ -6956,11 +6968,13 @@ mod tests {
                 HostProfile {
                     disable_lockdown: false,
                     retain_hbn_config_on_boot: true,
+                    external_bmc_credentials: false,
                 } => Yields((
-                    r#"{"disable_lockdown":false,"retain_hbn_config_on_boot":true}"#.to_string(),
+                    r#"{"disable_lockdown":false,"retain_hbn_config_on_boot":true,"external_bmc_credentials":false}"#.to_string(),
                     HostProfile {
                         disable_lockdown: false,
                         retain_hbn_config_on_boot: true,
+                        external_bmc_credentials: false,
                     },
                 )),
             }
@@ -6982,6 +6996,7 @@ mod tests {
             HostProfile {
                 disable_lockdown: false,
                 retain_hbn_config_on_boot: false,
+                external_bmc_credentials: false,
             }
         );
     }

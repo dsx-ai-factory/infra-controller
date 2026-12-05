@@ -68,6 +68,7 @@ fn machine(id: Uuid, suffix: u8) -> forge::ExpectedMachine {
         host_lifecycle_profile: Some(forge::HostLifecycleProfile {
             disable_lockdown: Some(true),
             retain_hbn_config_on_boot: None,
+            external_bmc_credentials: None,
         }),
         host_nics: vec![
             forge::ExpectedInterface {
@@ -276,6 +277,7 @@ async fn patch_expected_machine_preserves_unselected_fields(pool: PgPool) {
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: Some(false),
                     retain_hbn_config_on_boot: None,
+                    external_bmc_credentials: None,
                 }),
                 ..Default::default()
             }),
@@ -312,6 +314,7 @@ async fn patch_expected_machine_preserves_unselected_fields(pool: PgPool) {
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: None,
                     retain_hbn_config_on_boot: Some(false),
+                    external_bmc_credentials: None,
                 }),
                 ..Default::default()
             }),
@@ -744,6 +747,7 @@ async fn patch_rejects_retain_hbn_config_on_boot_designation_without_a_declared_
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: None,
                     retain_hbn_config_on_boot: Some(true),
+                    external_bmc_credentials: None,
                 }),
                 ..Default::default()
             }),
@@ -794,6 +798,7 @@ async fn patch_rejects_retain_hbn_config_on_boot_designation_with_a_dynamic_decl
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: None,
                     retain_hbn_config_on_boot: Some(true),
+                    external_bmc_credentials: None,
                 }),
                 ..Default::default()
             }),

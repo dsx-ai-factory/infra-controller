@@ -1161,6 +1161,14 @@ impl ApiClient {
         host_lifecycle_profile: Option<::rpc::forge::HostLifecycleProfile>,
         interfaces: Option<String>,
     ) -> Result<(), CarbideCliError> {
+        if host_lifecycle_profile
+            .as_ref()
+            .is_some_and(|profile| profile.external_bmc_credentials.is_some())
+        {
+            return Err(CarbideCliError::UnsupportedOperation(
+                "external_bmc_credentials is immutable after Expected Machine creation; set it when creating the machine",
+            ));
+        }
         let parsed_interfaces = interfaces
             .as_deref()
             .map(serde_json::from_str::<Vec<rpc::ExpectedInterface>>)
@@ -1274,17 +1282,15 @@ impl ApiClient {
             }
         }
 
-        // An older site has no `retain_hbn_config_on_boot` field, so its update RPC drops the
-        // designation and still answers OK. That would report a designation the
-        // site never stored and never validated, so refuse instead. Reached for
-        // both an Unimplemented PATCH and a legacy record that has no ID.
-        if host_lifecycle_profile
+        // Older sites can ignore new lifecycle fields and still answer OK,
+        // which would report a policy they never stored. Refuse the legacy
+        // fallback for either designation when the site cannot PATCH it.
+        let unsupported_lifecycle_field = host_lifecycle_profile
             .as_ref()
-            .is_some_and(|profile| profile.retain_hbn_config_on_boot.is_some())
-        {
+            .is_some_and(|profile| profile.retain_hbn_config_on_boot.is_some());
+        if unsupported_lifecycle_field {
             return Err(CarbideCliError::UnsupportedOperation(
-                "this site cannot store a retain-hbn-config-on-boot designation. Upgrade the site, or retry \
-                 without --retain-hbn-config-on-boot",
+                "this site cannot store the requested host lifecycle profile field. Upgrade the site, or retry without the unsupported lifecycle option",
             ));
         }
 
@@ -1403,6 +1409,9 @@ impl ApiClient {
                     retain_hbn_config_on_boot: supplied
                         .retain_hbn_config_on_boot
                         .or(existing.retain_hbn_config_on_boot),
+                    external_bmc_credentials: supplied
+                        .external_bmc_credentials
+                        .or(existing.external_bmc_credentials),
                 })
             }
             None => expected_machine.host_lifecycle_profile,
@@ -1486,6 +1495,7 @@ impl ApiClient {
                         ::rpc::forge::HostLifecycleProfile {
                             disable_lockdown: hlp.disable_lockdown,
                             retain_hbn_config_on_boot: hlp.retain_hbn_config_on_boot,
+                            external_bmc_credentials: hlp.external_bmc_credentials,
                         }
                     }),
                     server_name: machine.server_name,

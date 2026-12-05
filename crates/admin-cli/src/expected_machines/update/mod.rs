@@ -80,6 +80,7 @@ impl Run for Args {
                     ::rpc::forge::HostLifecycleProfile {
                         disable_lockdown: hlp.disable_lockdown,
                         retain_hbn_config_on_boot: hlp.retain_hbn_config_on_boot,
+                        external_bmc_credentials: hlp.external_bmc_credentials,
                     }
                 }),
                 interfaces,

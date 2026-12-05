@@ -24,7 +24,7 @@ use carbide_redfish::state_handler::state_handler_platform_error as platform_err
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialWriter, Credentials,
 };
-use carbide_uuid::machine::{DpuMachineId, MachineId, MachineIdSubtypeTrait};
+use carbide_uuid::machine::{AsMachineId, DpuMachineId, MachineId, MachineIdSubtypeTrait};
 use db::TransactionVending as _;
 use itertools::Itertools;
 use libredfish::Redfish;
@@ -81,6 +81,13 @@ pub(super) async fn handle_suppressing_site_explorer(
     state: &ManagedHostStateSnapshot,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
+    if state.host_snapshot.host_profile.external_bmc_credentials {
+        return Err(StateHandlerError::ManualInterventionRequired(format!(
+            "managed host {} cannot be decommissioned while its host BMC credentials are externally managed; decommissioning factory-resets the host BMC",
+            state.host_snapshot.id
+        )));
+    }
+
     let machine_id = state.host_snapshot.id;
     let mut bmc_mac_addresses = Vec::with_capacity(state.dpu_snapshots.len() + 1);
     bmc_mac_addresses.push(bmc_mac_address(&state.host_snapshot)?);
@@ -961,6 +968,15 @@ async fn factory_reset_bmc(
     state: &ManagedHostStateSnapshot,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
+    if machine.id.to_machine_id() == state.host_snapshot.id.to_machine_id()
+        && state.host_snapshot.host_profile.external_bmc_credentials
+    {
+        return Err(StateHandlerError::ManualInterventionRequired(format!(
+            "managed host {} cannot be decommissioned while its host BMC credentials are externally managed; decommissioning factory-resets the host BMC",
+            state.host_snapshot.id
+        )));
+    }
+
     let mac = bmc_mac_address(machine)?;
     let host_id = state.host_snapshot.id;
     if db::bmc_suppression::find(

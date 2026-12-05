@@ -391,6 +391,10 @@ impl From<ExpectedMachine> for rpc::forge::ExpectedMachine {
                         .data
                         .host_lifecycle_profile
                         .retain_hbn_config_on_boot,
+                    external_bmc_credentials: expected_machine
+                        .data
+                        .host_lifecycle_profile
+                        .external_bmc_credentials,
                 }),
             server_name: expected_machine.data.server_name,
             replace_dpu_loopbacks: false,
@@ -527,6 +531,7 @@ impl TryFrom<rpc::forge::ExpectedMachine> for ExpectedMachineData {
                 .map(|hlp| HostLifecycleProfile {
                     disable_lockdown: hlp.disable_lockdown,
                     retain_hbn_config_on_boot: hlp.retain_hbn_config_on_boot,
+                    external_bmc_credentials: hlp.external_bmc_credentials,
                 })
                 .unwrap_or_default(),
             server_name: em.server_name,
@@ -1623,6 +1628,7 @@ mod tests {
             host_lifecycle_profile: disable_lockdown.map(|dl| rpc::forge::HostLifecycleProfile {
                 disable_lockdown: Some(dl),
                 retain_hbn_config_on_boot: None,
+                external_bmc_credentials: None,
             }),
             ..Default::default()
         }
@@ -1681,6 +1687,7 @@ mod tests {
                         rpc::forge::HostLifecycleProfile {
                             disable_lockdown: None,
                             retain_hbn_config_on_boot: Some(cp),
+                            external_bmc_credentials: None,
                         }
                     }),
                     ..Default::default()

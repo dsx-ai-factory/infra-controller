@@ -17,6 +17,7 @@
 use ::rpc::forge as rpc;
 use ::rpc::forge::bmc_credential_rotation_request::Mode;
 use carbide_uuid::device::DeviceId;
+use carbide_uuid::machine::MachineIdSubtypeTrait;
 use mac_address::MacAddress;
 use sqlx::PgConnection;
 use tonic::{Request, Response, Status};
@@ -47,6 +48,16 @@ pub(crate) async fn trigger_bmc_credential_rotation(
     match mode {
         Mode::Set => match target {
             DeviceId::Machine(id) => {
+                if !id.is_dpu()
+                    && db::machine::find_one(&mut txn, &id, Default::default())
+                        .await?
+                        .is_some_and(|machine| machine.host_profile.external_bmc_credentials)
+                {
+                    return Err(CarbideError::FailedPrecondition(format!(
+                        "host {id} has externally managed BMC credentials; forced BMC rotation is not allowed"
+                    ))
+                    .into());
+                }
                 db::machine::set_bmc_credential_rotation_requested(&mut txn, &id).await?;
             }
             DeviceId::Switch(id) => {

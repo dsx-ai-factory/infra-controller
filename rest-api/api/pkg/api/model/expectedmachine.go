@@ -347,6 +347,9 @@ type APIHostLifecycleProfile struct {
 	// and both DPU interfaces must then use a fixed or retained IP allocation. When
 	// omitted, the existing value is preserved.
 	RetainHBNConfigOnBoot *bool `json:"retainHbnConfigOnBoot"`
+	// ExternalBMCCredentials marks BMC credentials as externally managed and
+	// required before discovery. When omitted, the existing value is preserved.
+	ExternalBMCCredentials *bool `json:"externalBmcCredentials"`
 }
 
 // ToDBModel converts the API profile into its DB model form. A nil receiver
@@ -356,8 +359,9 @@ func (p *APIHostLifecycleProfile) ToDBModel() cdbm.HostLifecycleProfile {
 		return cdbm.HostLifecycleProfile{}
 	}
 	return cdbm.HostLifecycleProfile{
-		DisableLockdown:       p.DisableLockdown,
-		RetainHBNConfigOnBoot: p.RetainHBNConfigOnBoot,
+		DisableLockdown:        p.DisableLockdown,
+		RetainHBNConfigOnBoot:  p.RetainHBNConfigOnBoot,
+		ExternalBMCCredentials: p.ExternalBMCCredentials,
 	}
 }
 
@@ -381,8 +385,9 @@ func NewAPIHostLifecycleProfile(p cdbm.HostLifecycleProfile) *APIHostLifecyclePr
 		return nil
 	}
 	return &APIHostLifecycleProfile{
-		DisableLockdown:       p.DisableLockdown,
-		RetainHBNConfigOnBoot: p.RetainHBNConfigOnBoot,
+		DisableLockdown:        p.DisableLockdown,
+		RetainHBNConfigOnBoot:  p.RetainHBNConfigOnBoot,
+		ExternalBMCCredentials: p.ExternalBMCCredentials,
 	}
 }
 
@@ -573,6 +578,11 @@ func (emur *APIExpectedMachineUpdateRequest) InterfacesToDBModel() []cdbm.Expect
 
 // Validate ensure the values passed in request are acceptable
 func (emur *APIExpectedMachineUpdateRequest) Validate() error {
+	if emur.HostLifecycleProfile != nil && emur.HostLifecycleProfile.ExternalBMCCredentials != nil {
+		return validation.Errors{
+			"hostLifecycleProfile.externalBmcCredentials": errors.New("externalBmcCredentials can only be set when creating an Expected Machine"),
+		}
+	}
 	if emur.ID != nil {
 		if *emur.ID == "" {
 			return validation.Errors{

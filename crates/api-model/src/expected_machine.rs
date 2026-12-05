@@ -1124,6 +1124,10 @@ pub struct HostLifecycleProfile {
     /// if NICo is unavailable.
     #[serde(default)]
     pub retain_hbn_config_on_boot: Option<bool>,
+    /// If true, BMC credentials are managed outside NICo and must be provided
+    /// before discovery. Unset or false preserves the managed-credentials flow.
+    #[serde(default)]
+    pub external_bmc_credentials: Option<bool>,
 }
 
 impl HostLifecycleProfile {
@@ -1131,7 +1135,9 @@ impl HostLifecycleProfile {
     /// specify any profile value. Used by the UPDATE path to send SQL `NULL`
     /// so that `COALESCE` preserves the existing DB row.
     pub fn is_empty(&self) -> bool {
-        self.disable_lockdown.is_none() && self.retain_hbn_config_on_boot.is_none()
+        self.disable_lockdown.is_none()
+            && self.retain_hbn_config_on_boot.is_none()
+            && self.external_bmc_credentials.is_none()
     }
 }
 
@@ -1896,12 +1902,14 @@ mod tests {
         let hlp = HostLifecycleProfile {
             disable_lockdown: Some(true),
             retain_hbn_config_on_boot: None,
+            external_bmc_credentials: None,
         };
         assert!(!hlp.is_empty());
 
         let hlp = HostLifecycleProfile {
             disable_lockdown: Some(false),
             retain_hbn_config_on_boot: None,
+            external_bmc_credentials: None,
         };
         assert!(!hlp.is_empty());
 
@@ -1910,12 +1918,14 @@ mod tests {
         let hlp = HostLifecycleProfile {
             disable_lockdown: None,
             retain_hbn_config_on_boot: Some(true),
+            external_bmc_credentials: None,
         };
         assert!(!hlp.is_empty());
 
         let hlp = HostLifecycleProfile {
             disable_lockdown: None,
             retain_hbn_config_on_boot: Some(false),
+            external_bmc_credentials: None,
         };
         assert!(!hlp.is_empty());
     }

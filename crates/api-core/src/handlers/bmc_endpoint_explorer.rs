@@ -26,7 +26,9 @@ use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_utils::none_if_empty::NoneIfEmpty;
 use carbide_utils::redfish::BmcAccessInfo;
 use carbide_uuid::device::DeviceId;
-use carbide_uuid::machine::{HostMachineId, HostMachineIdSubtype, MachineId, MachineInterfaceId};
+use carbide_uuid::machine::{
+    HostMachineId, HostMachineIdSubtype, MachineId, MachineIdSubtypeTrait, MachineInterfaceId,
+};
 use db::WithTransaction;
 use db::db_read::DbReader;
 use db::machine_interface::{MachineInterfaces, find_by_ip};
@@ -1390,7 +1392,7 @@ pub(crate) async fn set_bmc_root_password(
         .map(|id| try_parse_machine_id(id))
         .transpose()?;
 
-    let (bmc_endpoint_request, _) = validate_and_complete_bmc_endpoint_request(
+    let (bmc_endpoint_request, target_machine_id) = validate_and_complete_bmc_endpoint_request(
         api.pg_pool(),
         req.bmc_endpoint_request,
         machine_id,
@@ -1398,6 +1400,13 @@ pub(crate) async fn set_bmc_root_password(
     .await?;
 
     let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &bmc_endpoint_request).await?;
+    if host_bmc_credentials_are_external(api.pg_pool(), target_machine_id, bmc_mac_address).await? {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "cannot set the BMC root password for host BMC {bmc_mac_address} because its credentials are externally managed"
+        ))
+        .into());
+    }
+
     let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
     let report =
         db::explored_endpoints::find_report_by_ip(&api.database_connection, bmc_addr.ip()).await?;
@@ -1417,6 +1426,41 @@ pub(crate) async fn set_bmc_root_password(
     tracing::info!(bmc_address = %bmc_addr, "Successfully set BMC root password");
 
     Ok(Response::new(rpc::SetBmcRootPasswordResponse {}))
+}
+
+/// Determine host BMC ownership from either the durable ingested machine
+/// snapshot or its expected-machine enrollment. Credential-store update APIs
+/// remain available so the external owner can supply a changed password; this
+/// check only blocks NICo's Redfish password mutation.
+async fn host_bmc_credentials_are_external(
+    pool: &sqlx::PgPool,
+    machine_id: Option<MachineId>,
+    bmc_mac_address: MacAddress,
+) -> Result<bool, CarbideError> {
+    let machine_id = match machine_id {
+        Some(id) => Some(id),
+        None => db::machine_topology::find_machine_id_by_bmc_mac(pool, bmc_mac_address).await?,
+    };
+    if let Some(machine_id) = machine_id
+        && !machine_id.is_dpu()
+        && db::machine::find_one(pool, &machine_id, MachineSearchConfig::default())
+            .await?
+            .is_some_and(|machine| machine.host_profile.external_bmc_credentials)
+    {
+        return Ok(true);
+    }
+
+    Ok(
+        db::expected_machine::find_by_bmc_mac_address(pool, bmc_mac_address)
+            .await?
+            .is_some_and(|expected| {
+                expected
+                    .data
+                    .host_lifecycle_profile
+                    .external_bmc_credentials
+                    .unwrap_or(false)
+            }),
+    )
 }
 
 pub(crate) async fn probe_bmc_vendor(

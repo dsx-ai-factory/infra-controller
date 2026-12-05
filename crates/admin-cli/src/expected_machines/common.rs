@@ -195,6 +195,9 @@ pub(crate) struct HostLifecycleProfile {
     /// as retain or fixed.
     #[serde(default)]
     pub(crate) retain_hbn_config_on_boot: Option<bool>,
+    /// If true, require externally managed BMC credentials before discovery.
+    #[serde(default)]
+    pub(crate) external_bmc_credentials: Option<bool>,
 }
 
 #[cfg(test)]
