@@ -1156,7 +1156,7 @@ mod tests {
                     user: "test".to_string(),
                     password: "test".to_string(),
                     ssh_key_path: None,
-                    bmc_vendor: SshBmcVendor::Dell,
+                    shell: SshBmcVendor::Dell.ssh_shell_spec(),
                 })),
                 origin,
                 pool.pool

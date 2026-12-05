@@ -50,7 +50,7 @@ impl RestartError {
 #[async_trait]
 pub trait IPMITool: Send + Sync + 'static {
     /// Send one chassis reset attempt without retrying its result.
-    /// The production tool bounds the command to 60 seconds and terminates it
+    /// The production tool bounds the command to 60 seconds and requests termination
     /// when the owning future is dropped. Unsupported implementations fail before sending.
     async fn restart_once(
         &self,
@@ -90,6 +90,10 @@ pub trait IPMITool: Send + Sync + 'static {
 
 /// Creates an IPMI transport whose command Events use the supplied destination.
 /// Retain its provider while transport operations can run.
+///
+/// Dropping a running command requests termination of its local `ipmitool` process.
+/// Tokio reaps the child in the background on a best-effort basis. A power request
+/// the BMC has already accepted still needs reconciliation.
 pub fn tool(
     cred_provider: Arc<dyn CredentialReader>,
     attempts: Option<u32>,

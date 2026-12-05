@@ -125,11 +125,12 @@ configuration. The removed configuration includes VPC VRF membership, SVI,
 VNI, tenant prefixes, and any Network Security Group ACLs. The agent also
 reconfigures the DPU-side DHCP server.
 
-**Detach the host from the tenant overlay/VPC.** NICo moves every host
-interface out of the tenant VPC's VRF and into the admin VRF. NICo tears down
-the per-VPC VRF, its link-net/SVI addressing, and the per-VPC DPU loopback used
-as the EVPN next-hop. NICo returns the instance's tenant IPs and the per-VPC DPU
-loopback to their pools.
+**Detach the host from the tenant overlay.** NICo removes the host's tenant
+interface configuration and returns the instance's tenant IPs to their pools.
+NICo retains the per-VPC DPU loopback while an Admin segment references that
+VPC or another host or service interface on the same DPU uses it. Refer to
+[IP Resource Pools](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips)
+for allocation and retention rules.
 
 **Revert the host to the admin or isolated network state.** With
 `use_admin_network` set, the DPU places all host interfaces on the admin

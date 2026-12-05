@@ -177,7 +177,10 @@ pub trait IpxeScriptRenderer {
     fn fabricate_cached_urls(&self, ipxeos: &IpxeScript) -> IpxeScript;
 }
 
-/// Default implementation of IpxeScriptRenderer
+/// Renders iPXE scripts from built-in or supplied templates.
+///
+/// Built-in host Scout scripts use the discovered PXE URL at boot. Without
+/// discovery, they use the last nonempty `pxe_uri` parameter or omit the argument.
 pub struct DefaultIpxeScriptRenderer {
     templates: HashMap<String, IpxeTemplate>,
 }
@@ -311,6 +314,28 @@ impl IpxeScriptRenderer for DefaultIpxeScriptRenderer {
                     .or_default()
                     .push(reserved_param.value.clone());
             }
+        }
+
+        if matches!(
+            template.name.as_str(),
+            "discovery-scout-aarch64" | "discovery-scout-x86_64"
+        ) && template.template.contains("{{scout_pxe_fallback}}")
+        {
+            // The updater expects at most one exact `pxe_uri` argument. Scout
+            // startup uses the last match it finds.
+            let mut fallback = None;
+            for (idx, param) in ipxeos.parameters.iter().enumerate() {
+                if param.name == "pxe_uri" {
+                    consumed_param_indices.insert(idx);
+                    if !param.value.is_empty() {
+                        fallback = Some(&param.value);
+                    }
+                }
+            }
+            let fallback_command = fallback
+                .map(|url| format!("set scout-pxe-argument pxe_uri={url} ||"))
+                .unwrap_or_default();
+            consumption_map.insert("scout_pxe_fallback".to_string(), vec![fallback_command]);
         }
 
         // Step 4: Replace placeholders in template (lowercase keys)
@@ -959,7 +984,8 @@ mod tests {
         let script = result.unwrap();
         assert!(script.contains("http://pxe.local"));
         assert!(script.contains("ttyS0,115200"));
-        assert!(script.contains("http://example.com/image.qcow2"));
+        assert!(script.contains("image_url=http://example.com/image.qcow2"));
+        assert!(!script.contains(" ds="));
     }
 
     #[test]
@@ -975,6 +1001,11 @@ mod tests {
         ipxeos.parameters.push(IpxeTemplateParameter {
             name: "rootfs_uuid".to_string(),
             value: "12345678".to_string(),
+        });
+
+        ipxeos.parameters.push(IpxeTemplateParameter {
+            name: "ds".to_string(),
+            value: "nocloud;s=${tenant-cloudinit-url}".to_string(),
         });
 
         // Update hash
@@ -997,6 +1028,12 @@ mod tests {
         let script = result.unwrap();
         assert!(script.contains("image_sha=sha256:abc123"));
         assert!(script.contains("rootfs_uuid=12345678"));
+        assert!(script.contains("image_url=http://example.com/image.qcow2"));
+        assert!(
+            script
+                .split_ascii_whitespace()
+                .any(|arg| arg == "ds=nocloud;s=${tenant-cloudinit-url}")
+        );
     }
 
     #[test]
@@ -1275,6 +1312,117 @@ mod tests {
             !dpu.required_params.iter().any(|p| p == "cloudinit_url"),
             "a stored kickstart URL goes stale when the route prefixes change; \
              the boot script supplies it instead",
+        );
+    }
+
+    #[test]
+    fn discovery_scout_templates_render_one_pxe_argument() {
+        const CLEAR: &str = "clear scout-pxe-argument ||";
+        const DISCOVERED: &str = "isset ${nico-discovered-pxe-url} && set scout-pxe-argument pxe_uri=${nico-discovered-pxe-url} ||";
+
+        let renderer = DefaultIpxeScriptRenderer::new();
+        for (name, supplied, fallback) in [
+            (
+                "discovery-scout-aarch64",
+                &["http://first.example", "http://selected.example:8080", ""][..],
+                Some("set scout-pxe-argument pxe_uri=http://selected.example:8080 ||"),
+            ),
+            (
+                "discovery-scout-x86_64",
+                &["http://configured.example"][..],
+                Some("set scout-pxe-argument pxe_uri=http://configured.example ||"),
+            ),
+            ("discovery-scout-x86_64", &[][..], None),
+        ] {
+            let template = renderer.get_template_by_name(name).unwrap();
+            let mut definition = base_script(&template.id);
+            definition.parameters = [
+                ("mac", "02:00:00:00:00:01"),
+                ("cli_cmd", "auto-detect"),
+                ("machine_id", "machine"),
+                ("server_uri", "https://api.example:1079"),
+                ("ExtraFlag", "https://images.example/pxe_uri"),
+            ]
+            .into_iter()
+            .chain(supplied.iter().map(|&value| ("pxe_uri", value)))
+            .chain((name == "discovery-scout-x86_64").then_some(("serial_console", "ttyS0")))
+            .map(|(name, value)| IpxeTemplateParameter {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
+            definition.hash = renderer.hash(&definition);
+
+            let reserved = template
+                .reserved_params
+                .iter()
+                .map(|name| IpxeTemplateParameter {
+                    name: name.clone(),
+                    value: "${base-url}".to_string(),
+                })
+                .collect::<Vec<_>>();
+            let script = renderer.render(&definition, &reserved).unwrap();
+
+            let commands = script
+                .lines()
+                .filter(|line| line.contains("scout-pxe-argument"))
+                .collect::<Vec<_>>();
+            let kernel = script
+                .lines()
+                .find(|line| line.starts_with("kernel "))
+                .unwrap();
+            let expected = [Some(CLEAR), fallback, Some(DISCOVERED), Some(kernel)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert_eq!(commands, expected, "{name} with {supplied:?}");
+            assert_eq!(
+                kernel.matches("${scout-pxe-argument}").count(),
+                1,
+                "{kernel}"
+            );
+            assert!(!kernel.contains(" pxe_uri="), "{kernel}");
+            assert!(
+                kernel.contains("server_uri=https://api.example:1079"),
+                "{kernel}"
+            );
+            assert!(
+                kernel
+                    .ends_with("ExtraFlag=https://images.example/pxe_uri ${scout-pxe-argument} ||"),
+                "{kernel}",
+            );
+        }
+    }
+
+    #[test]
+    fn supplied_scout_named_template_preserves_extra_arguments() {
+        let template = IpxeTemplate {
+            id: "custom-scout".to_string(),
+            name: "discovery-scout-x86_64".to_string(),
+            description: String::new(),
+            template: "#!ipxe\nkernel https://images.example/scout.efi {{extra}}".to_string(),
+            reserved_params: vec![],
+            required_params: vec![],
+            required_artifacts: vec![],
+            visibility: IpxeTemplateVisibility::Internal,
+        };
+        let mut definition = base_script(&template.id);
+        let renderer = DefaultIpxeScriptRenderer::with_templates(HashMap::from([(
+            template.name.clone(),
+            template,
+        )]));
+        definition.parameters = [("pxe_uri", "http://configured.example")]
+            .into_iter()
+            .map(|(name, value)| IpxeTemplateParameter {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
+        definition.hash = renderer.hash(&definition);
+
+        assert_eq!(
+            renderer.render(&definition, &[]).unwrap(),
+            "#!ipxe\nkernel https://images.example/scout.efi pxe_uri=http://configured.example",
         );
     }
 

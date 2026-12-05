@@ -382,7 +382,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  rendered (`externalService.enabled: true`, and `nico-ntp.enabled` not false) before \
                  their per-pod pins count; `unbound.enabled: true` with the built-in resolver, the \
                  umbrella chart's default being off; `serviceVips.unbound` planned exactly when the \
-                 resolver is the built-in unbound; every `externalService.type` stated is `LoadBalancer`, the \
+                 resolver is the built-in unbound; every `externalService.type` stated is `LoadBalancer` (an empty one is the chart's default, so also \
+                 passes), the \
                  only type MetalLB serves; Kea's `nameservers`, \
                  `provisioningServer` and `ntpServer` (from `config.kea.hookParameters`, or from \
                  the parameters of the libdhcp.so `hooks-libraries` entry of `config.keaConfigJsonRaw` when that is set, \
@@ -499,7 +500,7 @@ pub(crate) const CHECKS: &[Check] = &[
                  collateral by identity when the script path is absolute; observed the switches \
                  found and which decisions were not pinned.\n\
                  Warn: `--skip-dpf` while the TOML carries `[dpf.deployments.*]`, which setup.sh \
-                 then leaves undeployed; an operand or default whose file is not present here, or \
+                 then leaves undeployed, each deployment named; an operand or default whose file is not present here, or \
                  a relative operand after a `cd`, so the collateral is not verified as the file \
                  setup.sh reads, as is one whose place relative to the script's directory \
                  (`helm-prereqs/` for a bare `./setup.sh`) is not the collateral's; the fix names the remedy of each warning.\n\
@@ -2804,18 +2805,18 @@ fn setup_command(ctx: &Ctx) -> eyre::Result<Outcome> {
     let mut warnings: Vec<String> = Vec::new();
     if !cmd.installs_dpf()
         && let Ok(core) = collaterals::core_values(ctx)
-        && core
+        && let Some(deployments) = core
             .toml
             .get("dpf")
             .and_then(|d| d.get("deployments"))
             .and_then(toml::Value::as_table)
-            .is_some_and(|t| !t.is_empty())
+        && !deployments.is_empty()
     {
-        warnings.push(
+        warnings.push(format!(
             "DPF skipped by setup.command/env while the TOML carries [dpf.deployments.*], which \
-             stay undeployed"
-                .to_string(),
-        );
+             stay undeployed: {}",
+            deployments.keys().cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
     match ctx.decision("rms") {
         Some(_) => compare(
@@ -3222,8 +3223,18 @@ fn setup_env(ctx: &Ctx) -> eyre::Result<Outcome> {
     // required one (`NICO_SKIP_DFP`) would pass every check above; it warns here.
     // A variable the command line itself expands (`--core-values "$CORE_VALUES"`) is read,
     // by the shell rather than setup.sh.
+    // `$CORE` is not `$CORE_VALUES`: the name ends where a character that cannot continue
+    // it begins.
     let referenced = |k: &str| {
-        setup.command.contains(&format!("${k}")) || setup.command.contains(&format!("${{{k}"))
+        ["$", "${"].iter().any(|open| {
+            setup
+                .command
+                .match_indices(&format!("{open}{k}"))
+                .any(|(i, found)| {
+                    !setup.command[i + found.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+        })
     };
     let unknown: Vec<&str> = setup
         .env
@@ -3823,6 +3834,21 @@ mod setup_tests {
                 observed_has: "not read by setup.sh: NICO_SKIP_DFP",
             },
             Case {
+                name: "a variable that is a prefix of one the command expands is not read",
+                splices: &[
+                    (
+                        "    KUBECONFIG: ~/.kube/site1\n",
+                        "    KUBECONFIG: ~/.kube/site1\n    CORE: values\n",
+                    ),
+                    (
+                        COMMAND,
+                        "command: ./setup.sh -y --core-values \"$CORE_VALUES\" --metallb-config values/metallb-config.yaml --skip-rms",
+                    ),
+                ],
+                pass: false,
+                observed_has: "not read by setup.sh: CORE",
+            },
+            Case {
                 name: "a variable assigned on the command line counts as set",
                 splices: &[
                     ("    NICO_DPF_DPU_INTERFACE: ens1f0np0\n", ""),
@@ -3871,13 +3897,13 @@ mod setup_tests {
                 observed_has: "2 tags compared with versions",
             },
             Case {
-                name: "an empty repository variable takes setup.sh's default",
+                name: "an empty repository variable is setup.sh's default repository, so the Core values' URL no longer matches",
                 splices: &[(
-                    "    REGISTRY_PULL_SECRET: { from: env }",
-                    "    REGISTRY_PULL_SECRET: { from: env }\n    NICO_DPF_HELM_REPO_CARBIDE: \"\"",
+                    "NICO_DPF_HELM_REPO_CARBIDE: oci://registry.site1.dc1.example.net/nico-charts",
+                    "NICO_DPF_HELM_REPO_CARBIDE: \"\"",
                 )],
-                pass: true,
-                observed_has: "1 DPF repositories match",
+                pass: false,
+                observed_has: "is none of NICO_DPF_HELM_REPO_CARBIDE/_OCI/_HTTPS",
             },
             Case {
                 name: "an empty value is unset, as setup.sh reads it",
@@ -4044,23 +4070,38 @@ mod setup_tests {
         );
     }
 
-    /// DPF skipped while the TOML writes deployments warns: setup.sh leaves them undeployed.
+    /// DPF skipped while the TOML writes deployments warns, naming each: setup.sh leaves
+    /// them undeployed. An empty deployments table has none to name and warns of nothing.
     #[test]
     fn dpf_skipped_against_written_deployments_warns() {
-        let ex = crate::fixture::Example::new();
-        ex.splice("site-def.yaml", COMMAND, &format!("{COMMAND} --skip-dpf"));
-        ex.splice(
-            "helm-prereqs/values/nico-core.yaml",
-            "      [secrets]\n",
-            "      [dpf.deployments.bf4_generic]\n      bluefield_software = \"x\"\n\n      [secrets]\n",
-        );
-        let o = ex.run(setup_command);
-        assert!(
-            matches!(o, Outcome::Warn { .. })
-                && crate::fixture::observed(&o)
-                    .contains("[dpf.deployments.*], which stay undeployed"),
-            "{o:?}"
-        );
+        for (tables, named) in [
+            (
+                "      [dpf.deployments.bf4_generic]\n      bluefield_software = \"x\"\n\n",
+                Some("which stay undeployed: bf4_generic"),
+            ),
+            (
+                "      [dpf.deployments.bf3]\n      bfb_url = \"http://x/bf3.bfb\"\n\n      [dpf.deployments.bf4_generic]\n      bluefield_software = \"x\"\n\n",
+                Some("which stay undeployed: bf3, bf4_generic"),
+            ),
+            ("      [dpf.deployments]\n\n", None),
+        ] {
+            let ex = crate::fixture::Example::new();
+            ex.splice("site-def.yaml", COMMAND, &format!("{COMMAND} --skip-dpf"));
+            ex.splice(
+                "helm-prereqs/values/nico-core.yaml",
+                "      [secrets]\n",
+                &format!("{tables}      [secrets]\n"),
+            );
+            let o = ex.run(setup_command);
+            let observed = crate::fixture::observed(&o);
+            match named {
+                Some(text) => assert!(
+                    matches!(o, Outcome::Warn { .. }) && observed.contains(text),
+                    "{tables}: {o:?}"
+                ),
+                None => assert!(!observed.contains("undeployed"), "{tables}: {o:?}"),
+            }
+        }
     }
 }
 
@@ -4223,6 +4264,16 @@ fn metallb_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
             }
         }
     }
+
+    // Notes that hold in either mode, read before the modes part.
+    // With every pool `autoAssign: false`, a Service pinning nothing gets no VIP.
+    if !m.pools.is_empty() && m.pools.iter().all(|p| !p.auto_assign) {
+        restricted.push(
+            "every IPAddressPool has autoAssign: false, so a LoadBalancer Service with no loadBalancerIPs pin and no address-pool request gets no VIP"
+                .to_string(),
+        );
+    }
+    restricted.extend(vip_notes);
 
     // One announcement mode: MetalLB is set up here over BGP or in L2, not both, and
     // setup.sh's preflight refuses a manifest carrying both.
@@ -4478,13 +4529,6 @@ fn metallb_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
             ));
         }
     }
-    // With every pool `autoAssign: false`, a Service pinning nothing gets no VIP.
-    if !m.pools.is_empty() && m.pools.iter().all(|p| !p.auto_assign) {
-        restricted.push(
-            "every IPAddressPool has autoAssign: false, so a LoadBalancer Service with no loadBalancerIPs pin and no address-pool request gets no VIP"
-                .to_string(),
-        );
-    }
     let pool_names: Vec<&str> = m.pools.iter().map(|p| p.name.as_str()).collect();
     let mut observed = format!(
         "{} VIPs in {} pools ({}); {}",
@@ -4503,7 +4547,6 @@ fn metallb_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
             unevaluated.join(", ")
         ));
     }
-    restricted.extend(vip_notes);
     if !problems.is_empty() {
         Ok(Outcome::Fail {
             observed: format!("{observed}; {}", problems.join("; ")),
@@ -8000,6 +8043,24 @@ mod collateral_tests {
                     observed_has: &["`sitenmae` is not a key of the v2.0.10 config"],
                 },
                 Case {
+                    name: "a malformed VIP annotation does not hide a misspelled key",
+                    splices: &[
+                        REL,
+                        (
+                            CORE,
+                            "      sitename = \"site1\"\n",
+                            "      sitename = \"site1\"\n      sitenmae = \"typo\"\n",
+                        ),
+                        (
+                            CORE,
+                            "loadBalancerIPs: 10.10.126.194",
+                            "loadBalancerIPs: not-an-ip",
+                        ),
+                    ],
+                    want: |o| matches!(o, Outcome::Fail { .. }),
+                    observed_has: &["`sitenmae` is not a key of the v2.0.10 config"],
+                },
+                Case {
                     name: "a deprecated key warns naming its replacement",
                     splices: &[
                         REL,
@@ -9612,7 +9673,9 @@ fn helm_prereqs_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
         {
             continue;
         }
+        // An empty type is the chart's default, LoadBalancer, as an omitted one is.
         if let Some(t) = core.str(&format!("{svc}.externalService.type"))
+            && !t.is_empty()
             && t != "LoadBalancer"
         {
             problems.push(format!(
@@ -9819,7 +9882,12 @@ fn helm_prereqs_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
         Some(got) => {
             let mut listed: Vec<String> = got.split(',').map(|s| canonical(s.trim())).collect();
             listed.sort();
-            let mut want: Vec<String> = ntp_vips.iter().map(|v| canonical(v)).collect();
+            // A dual-stack pin names both addresses in one annotation, as Kea lists them.
+            let mut want: Vec<String> = ntp_vips
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(|v| canonical(v.trim()))
+                .collect();
             want.sort();
             if !want.is_empty() && listed != want {
                 problems.push(format!(
@@ -10086,10 +10154,15 @@ fn helm_prereqs_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
     }
     // `rms.enabled` deploys the in-cluster RMS: the `rms` decision when pinned or implied
     // (an external RMS sits in the components without being installed here), else the
-    // components pin, else the command when it runs setup.sh.
+    // components pin, else the command when it runs setup.sh. One ticking RMS says it is in
+    // use, not where: unless the command settles it, Core may name an external RMS
+    // (`rms.apiUrl`) with `rms.enabled: false`, as the derived readers read it, so the
+    // location stays open and the rule is not applied.
+    let command_decides = cmd.runs_setup_sh() && cmd.unexpanded.is_empty();
     let (in_cluster_rms, rms_says) = match ctx.decision("rms") {
         Some(_) => (Some(ctx.decided("rms", "In-cluster nv-rms")), "rms"),
         None => match ctx.decision("optional-components") {
+            Some(_) if ctx.decided("optional-components", "RMS") && !command_decides => (None, ""),
             Some(_) => (
                 Some(ctx.decided("optional-components", "RMS")),
                 "optional-components",
@@ -10379,6 +10452,36 @@ fn compare_derived(
 
 #[cfg(test)]
 mod rules_tests {
+    /// A dual-stack nico-ntp pin names both addresses in one annotation; Kea's `ntpServer`
+    /// lists them one by one, and the two agree.
+    #[test]
+    fn a_dual_stack_ntp_pin_matches_the_kea_ntp_servers_listed_per_address() {
+        use super::*;
+        use crate::fixture::{Example, observed};
+        let core = "helm-prereqs/values/nico-core.yaml";
+        let ex = Example::new();
+        ex.splice(
+            core,
+            "    perPodAnnotations:\n      - metallb.universe.tf/loadBalancerIPs: 10.10.126.199\n",
+            "    ipFamilyPolicy: RequireDualStack\n    ipFamilies: [IPv4, IPv6]\n    perPodAnnotations:\n      - metallb.universe.tf/loadBalancerIPs: 10.10.126.199,2001:db8::123\n",
+        );
+        ex.splice(
+            core,
+            "ntpServer: 10.10.126.199,10.10.126.200,10.10.126.201",
+            "ntpServer: 10.10.126.199,2001:db8::123,10.10.126.200,10.10.126.201",
+        );
+        let o = ex.run(helm_prereqs_rules);
+        let obs = observed(&o);
+        assert!(!obs.contains("the nico-ntp VIPs are"), "observed `{obs}`");
+        ex.splice(
+            core,
+            "ntpServer: 10.10.126.199,2001:db8::123,10.10.126.200,10.10.126.201",
+            "ntpServer: 10.10.126.199,10.10.126.200,10.10.126.201",
+        );
+        let o = ex.run(helm_prereqs_rules);
+        let obs = observed(&o);
+        assert!(obs.contains("the nico-ntp VIPs are"), "observed `{obs}`");
+    }
     use super::*;
     use crate::fixture::{Example, observed};
 
@@ -10574,6 +10677,23 @@ mod rules_tests {
                         "enable_route_servers = false",
                         "enable_route_servers = \"false\"",
                     )],
+                    want: |o| matches!(o, Outcome::Fail { .. }),
+                    observed_has: &["enable_route_servers is not a boolean"],
+                },
+                Case {
+                    name: "a malformed VIP annotation does not hide the TOML's own fault",
+                    splices: &[
+                        (
+                            CORE,
+                            "enable_route_servers = false",
+                            "enable_route_servers = \"false\"",
+                        ),
+                        (
+                            CORE,
+                            "loadBalancerIPs: 10.10.126.194",
+                            "loadBalancerIPs: not-an-ip",
+                        ),
+                    ],
                     want: |o| matches!(o, Outcome::Fail { .. }),
                     observed_has: &["enable_route_servers is not a boolean"],
                 },
@@ -11446,6 +11566,16 @@ mod rules_tests {
                     ],
                 },
                 Case {
+                    name: "an empty Service type is the chart's default LoadBalancer",
+                    splices: &[(
+                        CORE,
+                        "nico-dns:\n  externalService:\n    enabled: true\n",
+                        "nico-dns:\n  externalService:\n    enabled: true\n    type: \"\"\n",
+                    )],
+                    want: |o| matches!(o, Outcome::Pass(_)),
+                    observed_has: &["all hold"],
+                },
+                Case {
                     name: "a planned relay VIP with the relay switched off fails",
                     splices: &[
                         (
@@ -11558,6 +11688,28 @@ mod rules_tests {
                     observed_has: &[
                         "rms.enabled true provisions RMS prerequisites while rms says no in-cluster RMS",
                     ],
+                },
+                Case {
+                    name: "another deployer with an external RMS and rms.enabled false is not asked for the in-cluster install",
+                    splices: &[
+                        (
+                            "site-def.yaml",
+                            "command: ./setup.sh -y --core-values values/nico-core.yaml --metallb-config values/metallb-config.yaml --skip-rms",
+                            "command: python3 tools/deploy.py --site dc1",
+                        ),
+                        (
+                            "site-def.yaml",
+                            "  optional-components: [REST group]",
+                            "  optional-components: [REST group, RMS]",
+                        ),
+                        (
+                            CORE,
+                            "nico-api:\n",
+                            "nico-api:\n  rms:\n    apiUrl: https://rms.example.net\n",
+                        ),
+                    ],
+                    want: |o| !matches!(o, Outcome::Fail { .. }),
+                    observed_has: &[],
                 },
                 Case {
                     name: "CARBIDE_ADDRESS, the agent's fallback, stands in for CORE_GRPC_ADDRESS",
@@ -12078,6 +12230,36 @@ mod rules_tests {
         std::fs::write(&path, serde_yaml::to_string(&list).unwrap()).unwrap();
         let o = ex.run(metallb_rules);
         assert!(matches!(o, Outcome::Pass(_)), "{o:?}");
+    }
+
+    /// The notes that hold in either mode (every pool `autoAssign: false`, a pin MetalLB
+    /// may not assign) reach the L2 row as they do the BGP row.
+    #[test]
+    fn l2_mode_keeps_the_notes_shared_with_bgp() {
+        use serde::Deserialize as _;
+        let ex = Example::new();
+        let path = ex.path("helm-prereqs/values/metallb-config.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut docs: Vec<String> = serde_yaml::Deserializer::from_str(&text)
+            .map(|d| serde_yaml::Value::deserialize(d).unwrap())
+            .filter(|v| v.get("kind").and_then(serde_yaml::Value::as_str) == Some("IPAddressPool"))
+            .map(|mut v| {
+                v["spec"]["autoAssign"] = serde_yaml::Value::Bool(false);
+                serde_yaml::to_string(&v).unwrap()
+            })
+            .collect();
+        docs.push(
+            "apiVersion: metallb.io/v1beta1\nkind: L2Advertisement\nmetadata:\n  name: all\nspec: {}\n"
+                .to_string(),
+        );
+        std::fs::write(&path, docs.join("---\n")).unwrap();
+        let o = ex.run(metallb_rules);
+        assert!(matches!(o, Outcome::Warn { .. }), "{o:?}");
+        let obs = observed(&o);
+        assert!(
+            obs.contains("L2 mode") && obs.contains("every IPAddressPool has autoAssign: false"),
+            "observed `{obs}`"
+        );
     }
 
     #[test]

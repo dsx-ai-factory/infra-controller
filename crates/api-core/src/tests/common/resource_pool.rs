@@ -234,10 +234,18 @@ impl RemotePoolFixture {
     /// `start_ipv6` moves the optional DPU IPv6 loopback pool to the provider.
     /// The three provisioned values can be exposed incrementally by growth.
     pub(in crate::tests) async fn start_ipv6(database: PgPool) -> eyre::Result<Self> {
+        Self::start_ipv6_pool(database, model::resource_pool::common::LOOPBACK_IP_V6).await
+    }
+
+    /// Give the selected address pool an IPv6-only provider and a matching definition.
+    pub(in crate::tests) async fn start_ipv6_pool(
+        database: PgPool,
+        pool_name: &'static str,
+    ) -> eyre::Result<Self> {
         let mut fixture = Self::start_with_typed_values(
             database,
             &[RemotePool {
-                name: model::resource_pool::common::LOOPBACK_IP_V6,
+                name: pool_name,
                 start: 0xa,
                 auto_assign: true,
             }],
@@ -252,7 +260,7 @@ impl RemotePoolFixture {
         // Address fixtures are not registered until initialize; replace the
         // generic fixture's IPv4 declaration with this pool's actual family.
         fixture.definitions.insert(
-            model::resource_pool::common::LOOPBACK_IP_V6.to_owned(),
+            pool_name.to_owned(),
             ResourcePoolDef {
                 pool_type: ResourcePoolType::Ipv6,
                 prefix: None,
@@ -545,7 +553,7 @@ impl RemotePoolFixture {
             let (result, logs) = capture_logs_async(db::resource_pool::reconcile_pool_defs(
                 &mut txn,
                 &self.definitions,
-                &carbide_instrument::Instrumentation::noop(),
+                &self.env.api.instrumentation,
             ))
             .await;
             result?;
@@ -564,6 +572,7 @@ impl RemotePoolFixture {
                 self.env.api.work_lock_manager_handle.clone(),
             )
             .with_resource_pool_registry(registry)
+            .with_instrumentation(self.env.api.instrumentation.clone())
             .with_endpoint_explorer(self.env.endpoint_explorer.clone())
             .with_runtime_config(self.env.config.clone())
             .build(),

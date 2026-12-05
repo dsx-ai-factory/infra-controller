@@ -77,6 +77,7 @@ impl<T> AllocationStatus<T> {
 /// Identifies a reservation in both provider receipts and Integrated inventory.
 #[derive(Clone, Copy)]
 pub struct AllocationOwnerIds<'a> {
+    pub owner_type: OwnerType,
     /// Permanent entity ID used with the slot to find the provider assignment.
     pub entity_id: &'a str,
     /// How to identify the owner name recorded by Integrated at allocation time.
@@ -154,6 +155,7 @@ where
     /// An allocation that no longer permits release returns `NotApplied`.
     pub async fn release(
         self,
+        instrumentation: &carbide_instrument::Instrumentation,
         txn: &mut db::Transaction<'_>,
     ) -> Result<ConditionalWrite<(), ResourcePoolAllocationNotOwned>, ResourcePoolBackendError>
     {
@@ -167,9 +169,16 @@ where
             OwnedAllocationSource::Integrated {
                 owner_type,
                 owner_id,
-            } => db::resource_pool::release(self.pool, txn, self.value, owner_type, &owner_id)
-                .await
-                .map_err(Into::into),
+            } => db::resource_pool::release(
+                instrumentation,
+                self.pool,
+                txn,
+                self.value,
+                owner_type,
+                &owner_id,
+            )
+            .await
+            .map_err(Into::into),
             OwnedAllocationSource::Remote {
                 request_id,
                 provider_allocation_id,
@@ -327,10 +336,10 @@ impl ResourcePoolRegistry {
     /// assignment fails the operation so the caller can roll back the deletion.
     pub async fn release_value<T>(
         &self,
+        instrumentation: &carbide_instrument::Instrumentation,
         pool: &ResourcePool<T>,
         txn: &mut db::Transaction<'_>,
         value: T,
-        owner_type: OwnerType,
         ids: AllocationOwnerIds<'_>,
         slot: &str,
     ) -> Result<(), ResourcePoolBackendError>
@@ -338,6 +347,7 @@ impl ResourcePoolRegistry {
         T: ToString + FromStr + PartialEq + Send + Sync + 'static,
         T::Err: std::error::Error + Send + Sync + 'static,
     {
+        let owner_type = ids.owner_type;
         let Some(backend) = self.get_or_load_backend(txn, pool.name()).await? else {
             return Ok(());
         };
@@ -346,12 +356,18 @@ impl ResourcePoolRegistry {
                 let released = match ids.integrated_owner {
                     IntegratedAllocationOwner::Known(owner) => {
                         integrated
-                            .release(pool, txn, value, owner_type, owner)
+                            .release(instrumentation, pool, txn, value, owner_type, owner)
                             .await?
                     }
                     IntegratedAllocationOwner::Recorded => {
-                        db::resource_pool::release_by_recorded_owner(pool, txn, value, owner_type)
-                            .await?
+                        db::resource_pool::release_by_recorded_owner(
+                            instrumentation,
+                            pool,
+                            txn,
+                            value,
+                            owner_type,
+                        )
+                        .await?
                     }
                 };
                 // An already-free or missing native value needs no further cleanup.
@@ -369,7 +385,7 @@ impl ResourcePoolRegistry {
                         pool.name(), ids.entity_id, value.to_string(),
                     ))
                 })?;
-                match owned.release(txn).await? {
+                match owned.release(instrumentation, txn).await? {
                     ConditionalWrite::Applied(()) => Ok(()),
                     ConditionalWrite::NotApplied(_) => {
                         Err(RemoteResourcePoolError::NotCurrent.into())

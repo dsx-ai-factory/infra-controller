@@ -16,7 +16,7 @@
  */
 
 use bmc_platform::{
-    DriverOutcome, OperationReference, OperationStatus, PlatformError, VendorJobId,
+    Cancellation, DriverOutcome, OperationReference, OperationStatus, PlatformError, VendorJobId,
 };
 use libredfish::model::task::{Task, TaskState};
 use libredfish::{JobState, Redfish};
@@ -37,6 +37,32 @@ impl BackendBmc {
             // Boxed so callers' futures stay within the stack limit.
             Self::Drivers(bmc) => Box::pin(bmc.operation_status(reference)).await,
         }
+    }
+
+    /// See [`bmc_runtime::ConnectedBmc::cancel_operation`].
+    pub async fn cancel_operation(
+        &self,
+        reference: &OperationReference,
+    ) -> Result<Cancellation, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                libredfish_cancel_operation(client.as_ref(), reference).await
+            }
+            // Boxed so callers' futures stay within the stack limit.
+            Self::Drivers(bmc) => Box::pin(bmc.cancel_operation(reference)).await,
+        }
+    }
+}
+
+async fn libredfish_cancel_operation(
+    client: &dyn Redfish,
+    reference: &OperationReference,
+) -> Result<Cancellation, PlatformError> {
+    let task_id = redfish_task_id(reference).ok_or(PlatformError::Unsupported)?;
+    match client.cancel_task(&task_id).await {
+        Ok(true) => Ok(Cancellation::Stopped),
+        Ok(false) => Ok(Cancellation::Requested),
+        Err(error) => Err(platform_error(error)),
     }
 }
 
@@ -108,7 +134,9 @@ pub fn redfish_task_id(reference: &OperationReference) -> Option<String> {
 fn job_status(state: JobState) -> OperationStatus {
     match state {
         JobState::Scheduled => OperationStatus::AwaitingReset,
-        JobState::Running | JobState::Unknown => OperationStatus::Running,
+        JobState::Running | JobState::Unknown => OperationStatus::Running {
+            percent_complete: None,
+        },
         JobState::Completed => OperationStatus::Completed,
         JobState::ScheduledWithErrors | JobState::CompletedWithErrors | JobState::Failed => {
             OperationStatus::Failed {
@@ -119,21 +147,36 @@ fn job_status(state: JobState) -> OperationStatus {
     }
 }
 
-/// A Task that reports no state is an empty response.
+/// Mirrors [`bmc_runtime::status::task_status`]: non-terminal states and an
+/// omitted `TaskState` are still running; only terminal failure states map to
+/// `OperationStatus::Failed`.
 fn task_status(task: Task) -> Result<OperationStatus, PlatformError> {
-    Ok(match task.task_state.ok_or(PlatformError::NoContent)? {
-        TaskState::New | TaskState::Starting | TaskState::Running | TaskState::Pending => {
-            OperationStatus::Running
-        }
-        TaskState::Completed => OperationStatus::Completed,
-        state => OperationStatus::Failed {
-            state: format!("{state:?}"),
-            message: task
-                .messages
-                .into_iter()
-                .next()
-                .map(|message| message.message),
+    Ok(match task.task_state {
+        None
+        | Some(
+            TaskState::New
+            | TaskState::Starting
+            | TaskState::Running
+            | TaskState::Suspended
+            | TaskState::Interrupted
+            | TaskState::Pending
+            | TaskState::Stopping
+            | TaskState::Service
+            | TaskState::Cancelling,
+        ) => OperationStatus::Running {
+            percent_complete: task.percent_complete,
         },
+        Some(TaskState::Completed) => OperationStatus::Completed,
+        Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => {
+            OperationStatus::Failed {
+                state: format!("{state:?}"),
+                message: task
+                    .messages
+                    .into_iter()
+                    .next()
+                    .map(|message| message.message),
+            }
+        }
     })
 }
 
@@ -154,8 +197,8 @@ mod tests {
                 JobState::Scheduled => OperationStatus::AwaitingReset,
             }
             "running, including states libredfish does not recognize" {
-                JobState::Running => OperationStatus::Running,
-                JobState::Unknown => OperationStatus::Running,
+                JobState::Running => OperationStatus::Running { percent_complete: None },
+                JobState::Unknown => OperationStatus::Running { percent_complete: None },
             }
             "completed" {
                 JobState::Completed => OperationStatus::Completed,
@@ -216,8 +259,9 @@ mod tests {
 
     #[test]
     fn task_states_map_to_operation_statuses() {
-        let task = |task_state| Task {
+        let task = |task_state, percent_complete| Task {
             task_state,
+            percent_complete,
             ..serde_json::from_value(serde_json::json!({
                 "@odata.id": "/redfish/v1/TaskService/Tasks/7",
                 "@odata.type": "#Task.v1_4_3.Task",
@@ -225,26 +269,34 @@ mod tests {
             }))
             .expect("minimal task")
         };
-        value_scenarios!(run = |task_state: Option<TaskState>| task_status(task(task_state));
-            "running" {
-                Some(TaskState::New) => Ok(OperationStatus::Running),
-                Some(TaskState::Pending) => Ok(OperationStatus::Running),
+        value_scenarios!(run = |(task_state, percent_complete)| task_status(task(task_state, percent_complete));
+            "running, including non-terminal and omitted states" {
+                (None, None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::New), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Pending), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Suspended), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Stopping), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Cancelling), None) => Ok(OperationStatus::Running { percent_complete: None }),
+            }
+            "running, with the progress it reports" {
+                (Some(TaskState::Running), Some(45)) => Ok(OperationStatus::Running { percent_complete: Some(45) }),
             }
             "completed" {
-                Some(TaskState::Completed) => Ok(OperationStatus::Completed),
+                (Some(TaskState::Completed), None) => Ok(OperationStatus::Completed),
             }
             "ended without completing" {
-                Some(TaskState::Suspended) => Ok(OperationStatus::Failed {
-                    state: "Suspended".to_string(),
+                (Some(TaskState::Killed), None) => Ok(OperationStatus::Failed {
+                    state: "Killed".to_string(),
                     message: None,
                 }),
-                Some(TaskState::Exception) => Ok(OperationStatus::Failed {
+                (Some(TaskState::Exception), None) => Ok(OperationStatus::Failed {
                     state: "Exception".to_string(),
                     message: None,
                 }),
-            }
-            "reports no state" {
-                None => Err(PlatformError::NoContent),
+                (Some(TaskState::Cancelled), None) => Ok(OperationStatus::Failed {
+                    state: "Cancelled".to_string(),
+                    message: None,
+                }),
             }
         );
     }

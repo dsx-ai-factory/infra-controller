@@ -34,6 +34,32 @@ offer: write the current short name (`registry-host: None` of an older file beco
 options). A derived entry the file left to the collaterals stays a comment carrying its
 default; only an uncommented line is a stated value or a pin. The keys are documented below.
 
+`nico-pre site-def --fill site-def.yaml` (experimental) needs a terminal on stdin, and exits
+with an error when stdin is a pipe or a file. It asks for every `REQUIRED` at the
+prompt, in file order, and writes each answer to the file as it is given: the key's meaning from
+its own comment, for a decision the numbered options with the recommendation and what each is
+checked by. At a decision Enter takes the recommended option, or the code's default when there is no
+recommendation (at a derived decision the template carries as a comment, that pins it), and at any
+other key it leaves the value for later; `s` leaves any key for later; `?` prints more about the key
+(for a decision, its register notes in `register/notes.md` and where its value is read from; for any
+other key, its `SITE-DEF.md` entry), `b` returns to the previous key and shows the answer it had,
+which Enter keeps and anything else replaces (before the first answer of a run, `b` steps back
+through the values the file already has), `q` stops the questions, and Ctrl-C quits with every
+answer so far saved. A key whose value is a list of plain values, such as the DNS and NTP VIPs, takes the whole
+list at one prompt, written `10.10.126.195, 10.10.126.196` or in brackets. Values inside other
+lists and flow maps (the hosts, the pools) are answered one placeholder at a time; adding or
+removing repeated host or pool records is done by hand in the file, outside `--fill`. A
+file that does not exist yet is written from the template first; a file written against an older
+schema, one that never mentions a required key or a stated decision the rules do not imply, is
+re-templated in place first, its values kept, so the keys and decisions it never mentioned appear
+and newly required ones are asked. Its comments and layout become the template's, and the
+original is kept beside it as `<file>.before-refresh`. A complete file that leaves out only
+optional keys, derived decisions or implied ones is not touched. At the end, and after every
+`validate` text report, an "Assumed, not failures" block lists what the file leaves to defaults and rules: the
+optional keys absent, and the stated decisions left to the rules. `--fill` writes the file only;
+validating it is the separate `nico-pre validate --site-def <file>` step, which it names at the
+end.
+
 ## Top level
 
 | Key | Required | Type | Read by | Meaning |
