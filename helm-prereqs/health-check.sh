@@ -427,7 +427,11 @@ fi
 section "DPF"
 if [[ -n "${DPF_NS:-}" ]]; then
   _check_deployment "${DPF_NS}" dpf-operator-controller-manager
-  _check_deployment "${DPF_NS}" kamaji
+  if [[ "$(kc get dpucluster carbide-dpf-cluster -n "${DPF_NS}" -o jsonpath='{.spec.type}' || true)" == "static" ]]; then
+    skip "deployment/kamaji: DPUCluster carbide-dpf-cluster uses an existing cluster (type static)"
+  else
+    _check_deployment "${DPF_NS}" kamaji
+  fi
   _check_deployment "${DPF_NS}" maintenance-operator
   _check_deployment "${DPF_NS}" node-feature-discovery-master
   _check_deployment "${DPF_NS}" argo-cd-argocd-repo-server

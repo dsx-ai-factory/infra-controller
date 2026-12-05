@@ -618,6 +618,58 @@ _check_dpf_upgrade_source() {
     return 0
 }
 
+_check_dpf_existing_cluster() {
+    local _file="$1" _summary _problems _can_i _tab=$'\t'
+    if ! _summary="$(kubectl config view --kubeconfig "${_file}" --minify --flatten --raw -o json 2>/dev/null \
+        | jq -r '(.clusters[0].cluster // {}) as $c | (.users[0].user // {}) as $u
+            | "ok\t" + ([
+                (if ($c.server // "") == "" then "no API server address" else empty end),
+                (if ($c["certificate-authority-data"] // "") == "" then "no embedded certificate-authority-data" else empty end),
+                (if ($u.exec // $u["auth-provider"]) != null then "a client credential plugin (exec or auth-provider)" else empty end),
+                (if ($u.tokenFile // "") != "" then "a token file (tokenFile)" else empty end),
+                (if ($u.token // "") == "" and (($u["client-certificate-data"] // "") == "" or ($u["client-key-data"] // "") == "")
+                    then "no embedded token or client certificate and key" else empty end)
+              ] | join(", "))' 2>/dev/null)" || [[ "${_summary}" != "ok${_tab}"* ]]; then
+        ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not a kubeconfig with a current context - point it at the existing DPU cluster's admin kubeconfig")
+        return 0
+    fi
+    _problems="${_summary#ok"${_tab}"}"
+    if [[ -n "${_problems}" ]]; then
+        ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}': its current context has ${_problems} - DPF needs the API server address, the cluster CA, and credentials embedded in the kubeconfig (docs/manuals/dpf.md §3.3)")
+    fi
+    _can_i="$(kubectl --kubeconfig "${_file}" --request-timeout=20s \
+        auth can-i '*' '*' --all-namespaces 2>/dev/null || true)"
+    case "${_can_i}" in
+        yes) ;;
+        no*) ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not cluster-admin on the existing DPU cluster - DPF needs cluster-admin there") ;;
+        *) WARNINGS+=("Could not reach the existing DPU cluster with NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' from this host - the DPF operator in this cluster and the DPUs must reach its API server") ;;
+    esac
+    return 0
+}
+
+_check_dpf_cluster_mode() {
+    local _installed _crd _secret="carbide-dpf-cluster-existing-kubeconfig"
+    if ! _installed="$(kubectl get dpuclusters.provisioning.dpu.nvidia.com carbide-dpf-cluster \
+        -n dpf-operator-system --ignore-not-found \
+        -o jsonpath='{.spec.type}{"|"}{.spec.kubeconfig}' 2>/dev/null)"; then
+        if _crd="$(kubectl get crd dpuclusters.provisioning.dpu.nvidia.com \
+            --ignore-not-found -o name 2>/dev/null)" && [[ -z "${_crd}" ]]; then
+            return 0
+        fi
+        ERRORS+=("Could not read DPUCluster dpf-operator-system/carbide-dpf-cluster to check which DPU cluster it uses - check access to this cluster and rerun preflight")
+        return 0
+    fi
+    [[ -n "${_installed}" ]] || return 0
+    if [[ -n "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+        [[ "${_installed}" == "static|${_secret}" ]] && return 0
+        ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. NICO_DPF_EXISTING_CLUSTER_KUBECONFIG applies type static with kubeconfig ${_secret}, and DPF does not let spec.kubeconfig change - unset NICO_DPF_EXISTING_CLUSTER_KUBECONFIG, or delete that DPUCluster and its DPUs first")
+    else
+        [[ "${_installed%%|*}" == "kamaji" ]] && return 0
+        ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. Without NICO_DPF_EXISTING_CLUSTER_KUBECONFIG setup.sh switches DPF to a Kamaji DPU cluster and leaves those DPUs behind - set NICO_DPF_EXISTING_CLUSTER_KUBECONFIG to that cluster's admin kubeconfig, or delete that DPUCluster and its DPUs first")
+    fi
+    return 0
+}
+
 # A phase that installs from a pinned helm-prereqs/<name> submodule needs git
 # and a record of the pinned commit: the gitlink in a git checkout of this
 # repository, or the helm-prereqs/<name>.pin file shipped with the packaged
@@ -668,10 +720,21 @@ if [[ "${INSTALL_DPF:-true}" == "true" ]]; then
     command -v envsubst &>/dev/null || \
         ERRORS+=("DPF requires 'envsubst' (gettext) to render DPF manifests — install it, or pass --skip-dpf")
     _resolve_dpf_target_tag
-    [[ -z "${NICO_DPF_DPU_INTERFACE:-}" ]] && \
-        ERRORS+=("NICO_DPF_DPU_INTERFACE is not set    (controller interface for the DPU cluster keepalived VIP; required unless --skip-dpf)")
-    [[ -z "${NICO_DPF_DPU_CLUSTER_VIP:-}" ]] && \
-        ERRORS+=("NICO_DPF_DPU_CLUSTER_VIP is not set    (VIP the DPUs use to reach their control plane; required unless --skip-dpf)")
+    if [[ -n "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+        if [[ ! -r "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG}" || ! -s "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG}" ]]; then
+            ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG}' is not a readable, non-empty file    (admin kubeconfig of the existing DPU cluster)")
+        fi
+        for _v in NICO_DPF_DPU_INTERFACE NICO_DPF_DPU_CLUSTER_VIP NICO_DPF_METALLB_POOL NICO_DPF_CP_LABEL_VALUE; do
+            if [[ -n "${!_v:-}" ]]; then
+                WARNINGS+=("${_v} is set but unused - with NICO_DPF_EXISTING_CLUSTER_KUBECONFIG the DPUs join the existing cluster through its API server, with no keepalived VIP")
+            fi
+        done
+    else
+        [[ -z "${NICO_DPF_DPU_INTERFACE:-}" ]] && \
+            ERRORS+=("NICO_DPF_DPU_INTERFACE is not set    (controller interface for the DPU cluster keepalived VIP; required unless --skip-dpf)")
+        [[ -z "${NICO_DPF_DPU_CLUSTER_VIP:-}" ]] && \
+            ERRORS+=("NICO_DPF_DPU_CLUSTER_VIP is not set    (VIP the DPUs use to reach their control plane; required unless --skip-dpf)")
+    fi
     # The DPU cluster CoreDNS otherwise forwards to the host node's resolv.conf,
     # which usually does not serve the .forge zone. Default to the DHCP resolver.
     # Kept in a private variable so that sourcing this file does not turn the
@@ -684,7 +747,7 @@ if [[ "${INSTALL_DPF:-true}" == "true" ]]; then
     if [[ -z "${NICO_DPF_NGC_API_KEY:-${REGISTRY_PULL_SECRET:-}}" ]]; then
         WARNINGS+=("NICO_DPF_NGC_API_KEY / REGISTRY_PULL_SECRET not set — the DPF operator + public DOCA images still pull anonymously, but the Argo repo secrets are skipped, so the private NICo DPUService charts (carbide) won't authenticate unless you mirror/build them into your own registry")
     fi
-    if [[ "${NICO_MANAGE_DEFAULT_STORAGE_CLASS:-true}" == "false" ]]; then
+    if [[ "${NICO_MANAGE_DEFAULT_STORAGE_CLASS:-true}" == "false" && -z "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
         WARNINGS+=("DPF (default) with NICO_MANAGE_DEFAULT_STORAGE_CLASS=false — Kamaji's etcd PVCs use the local-path StorageClass; ensure a usable StorageClass exists")
     fi
     # Validate the site config actually enables [dpf] *before* setup.sh installs
@@ -1555,6 +1618,13 @@ if [[ "${_CLUSTER_REACHABLE}" == "true" ]]; then
     # -----------------------------------------------------------------------
     if [[ "${INSTALL_DPF:-true}" == "true" ]]; then
         _check_dpf_upgrade_source "${_DPF_TARGET_TAG:-}"
+    fi
+
+    if [[ "${INSTALL_DPF:-true}" == "true" ]]; then
+        _check_dpf_cluster_mode
+    fi
+    if [[ "${INSTALL_DPF:-true}" == "true" && -s "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+        _check_dpf_existing_cluster "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG}"
     fi
 
     # -----------------------------------------------------------------------
