@@ -3233,6 +3233,7 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
         pool.clone(),
         TestEnvOverrides {
             config: Some(Box::new(config_with_rack_profiles())),
+            compute_tray_use_state_controller: Some(true),
             ..Default::default()
         },
     )
@@ -3327,6 +3328,62 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
 
     let rack = get_db_rack(&env.pool, &rack_id).await;
     assert!(rack.config.maintenance_requested.is_none());
+    let failed = rack
+        .firmware_upgrade_job
+        .as_ref()
+        .expect("retain pre-dispatch failure");
+    let mut retained_ids: Vec<_> = failed.machines.iter().map(|m| m.node_id.clone()).collect();
+    retained_ids.sort();
+    assert_eq!(retained_ids, ids.map(|id| id.to_string()));
+    for machine in &failed.machines {
+        assert_eq!(machine.status, model::rack::FirmwareProgressState::Failed);
+        assert!(machine.job_id.is_none());
+    }
+    let mac = host.host_snapshot.status.bmc_info.mac.unwrap();
+    db::direct_dispatch_rms_job::save(
+        &pool,
+        mac,
+        db::direct_dispatch_rms_job::RmsJobKind::FirmwareObject,
+        "old-direct",
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE direct_dispatch_rms_jobs SET created = now() - interval '1 day' WHERE bmc_mac = $1",
+    )
+    .bind(mac)
+    .execute(&pool)
+    .await?;
+    let statuses = env
+        .api
+        .get_component_firmware_status(tonic::Request::new(
+            rpc::forge::GetComponentFirmwareStatusRequest {
+                target: Some(
+                    rpc::forge::get_component_firmware_status_request::Target::MachineIds(
+                        rpc::common::HostMachineIdList {
+                            machine_ids: vec![host.host_snapshot.id],
+                        },
+                    ),
+                ),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .statuses;
+    assert_eq!(
+        statuses[0].state,
+        rpc::forge::FirmwareUpdateState::FwStateFailed as i32
+    );
+    assert!(statuses[0].target_version.is_empty());
+    assert!(
+        statuses[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .error
+            .contains("desired power state is Off")
+    );
+
     for id in ids {
         let machine = db::machine::find_one(&pool, &id, Default::default())
             .await?

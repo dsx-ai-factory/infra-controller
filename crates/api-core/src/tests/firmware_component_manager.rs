@@ -1601,3 +1601,239 @@ async fn core_compute_firmware_status_rejects_device_overrides(
     );
     Ok(())
 }
+
+#[crate::sqlx_test]
+async fn compute_firmware_status_prefers_newer_rack_cycle(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::rack::{FirmwareProgressState, FirmwareUpgradeDeviceStatus, FirmwareUpgradeJob};
+    let fixture = create_firmware_object_fixture(pool.clone()).await?;
+    let machine = db::machine::find_one(&pool, &fixture.machine_id, Default::default())
+        .await?
+        .unwrap();
+    let mac = machine.status.bmc_info.mac.unwrap();
+    db::direct_dispatch_rms_job::save(
+        &pool,
+        mac,
+        db::direct_dispatch_rms_job::RmsJobKind::FirmwareObject,
+        "old-direct",
+    )
+    .await?;
+    // Both predecessor signals would falsely report completion if selected.
+    sqlx::query("UPDATE machines SET update_complete = true WHERE id = $1")
+        .bind(fixture.machine_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "UPDATE direct_dispatch_rms_jobs SET created = now() - interval '1 day' WHERE bmc_mac = $1",
+    )
+    .bind(mac)
+    .execute(&pool)
+    .await?;
+    let response = crate::handlers::component_manager::update_component_firmware(
+        &fixture.env.api,
+        compute_request(fixture.machine_id, false),
+    )
+    .await?
+    .into_inner();
+    assert_eq!(
+        response.results[0].status,
+        rpc::ComponentManagerStatusCode::Success as i32
+    );
+    let mut rack = db::rack::find_by(
+        &pool,
+        db::ObjectColumnFilter::One(db::rack::IdColumn, &fixture.rack_id),
+    )
+    .await?
+    .pop()
+    .unwrap();
+    let accepted = rack.config.maintenance_requested.clone().unwrap();
+    let started = accepted.requested_at.unwrap() + chrono::Duration::seconds(1);
+    let query = |by_mac| rpc::GetComponentFirmwareStatusRequest {
+        target: Some(if by_mac {
+            rpc::get_component_firmware_status_request::Target::ComputeBmcMacs(
+                rpc::MacAddressList {
+                    mac_addresses: vec![mac.to_string()],
+                },
+            )
+        } else {
+            rpc::get_component_firmware_status_request::Target::MachineIds(
+                ::rpc::common::HostMachineIdList {
+                    machine_ids: vec![fixture.machine_id],
+                },
+            )
+        }),
+        ..Default::default()
+    };
+    // API wiring and retained status are proved here; controller production of
+    // these existing job fields is covered by rack-controller integration tests.
+    for (progress, cleanup, by_mac, credentials, expected) in [
+        (
+            None,
+            false,
+            false,
+            false,
+            rpc::FirmwareUpdateState::FwStateQueued,
+        ),
+        (
+            Some(FirmwareProgressState::InProgress),
+            false,
+            true,
+            false,
+            rpc::FirmwareUpdateState::FwStateInProgress,
+        ),
+        (
+            Some(FirmwareProgressState::Completed),
+            true,
+            false,
+            false,
+            rpc::FirmwareUpdateState::FwStateCompleted,
+        ),
+        (
+            Some(FirmwareProgressState::Failed),
+            true,
+            true,
+            true,
+            rpc::FirmwareUpdateState::FwStateFailed,
+        ),
+        (
+            Some(FirmwareProgressState::InProgress),
+            true,
+            false,
+            false,
+            rpc::FirmwareUpdateState::FwStateFailed,
+        ),
+    ] {
+        rack.config.maintenance_requested = (!cleanup).then_some(accepted.clone());
+        if progress.is_some() {
+            // A saved direct reference between rack admission and recorded rack
+            // start loses to that rack result before and after scope cleanup.
+            sqlx::query("UPDATE direct_dispatch_rms_jobs SET job_id = 'intervening-direct', created = $2 WHERE bmc_mac = $1")
+                .bind(mac).bind(started - chrono::Duration::milliseconds(500))
+                .execute(&pool).await?;
+        }
+        let parent_failed = expected == rpc::FirmwareUpdateState::FwStateFailed
+            && progress == Some(FirmwareProgressState::InProgress);
+        let job = progress.map(|progress| FirmwareUpgradeJob {
+            job_id: Some("rack-parent".into()),
+            started_at: Some(started),
+            status: Some(if parent_failed {
+                FirmwareProgressState::Failed
+            } else {
+                progress.clone()
+            }),
+            machines: vec![FirmwareUpgradeDeviceStatus {
+                node_id: fixture.machine_id.to_string(),
+                mac: mac.to_string(),
+                bmc_ip: String::new(),
+                status: progress,
+                job_id: Some("rack-child".into()),
+                parent_job_id: Some("rack-parent".into()),
+                error_message: Some("rack child failed".into()),
+            }],
+            ..Default::default()
+        });
+        let mut txn = pool.txn_begin().await?;
+        db::rack::update(txn.as_mut(), &fixture.rack_id, &rack.config).await?;
+        db::rack::update_firmware_upgrade_job(txn.as_mut(), &fixture.rack_id, job.as_ref()).await?;
+        txn.commit().await?;
+        // Device credentials must not restore the historical direct route.
+        let mut request = query(by_mac);
+        if credentials {
+            request.credential_overrides = Some(request_credentials(false));
+        }
+        let statuses = crate::handlers::component_manager::get_component_firmware_status(
+            &fixture.env.api,
+            Request::new(request),
+        )
+        .await?
+        .into_inner()
+        .statuses;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].state, expected as i32);
+        if expected == rpc::FirmwareUpdateState::FwStateFailed {
+            assert!(
+                statuses[0]
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .contains(if parent_failed {
+                        "maintenance failed"
+                    } else {
+                        "rack child failed"
+                    })
+            );
+        }
+    }
+    assert!(
+        fixture
+            .compute_tray_manager
+            .submitted_credentials
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    // Without a direct reference, later legacy host work keeps its existing status path.
+    db::direct_dispatch_rms_job::delete(
+        &pool,
+        mac,
+        db::direct_dispatch_rms_job::RmsJobKind::FirmwareObject,
+    )
+    .await?;
+    let mut txn = pool.txn_begin().await?;
+    assert!(
+        db::host_machine_update::try_trigger_host_reprovisioning_request(
+            txn.as_mut(),
+            "Automated",
+            &fixture.machine_id
+        )
+        .await?
+    );
+    db::machine::update_state(
+        txn.as_mut(),
+        &fixture.machine_id,
+        &model::machine::ManagedHostState::HostReprovision {
+            reprovision_state: model::machine::HostReprovisionState::CheckingFirmware,
+            retry_count: 0,
+        },
+    )
+    .await?;
+    txn.commit().await?;
+    let statuses = crate::handlers::component_manager::get_component_firmware_status(
+        &fixture.env.api,
+        Request::new(query(false)),
+    )
+    .await?
+    .into_inner()
+    .statuses;
+    assert_eq!(
+        statuses[0].state,
+        rpc::FirmwareUpdateState::FwStateVerifying as i32
+    );
+    db::direct_dispatch_rms_job::save(
+        &pool,
+        mac,
+        db::direct_dispatch_rms_job::RmsJobKind::FirmwareObject,
+        "new-direct",
+    )
+    .await?;
+    // A later direct reference must be routed to the backend, even with a
+    // retained rack failure. Do not permanently prefer the rack projection.
+    sqlx::query("UPDATE direct_dispatch_rms_jobs SET job_id = 'new-direct', created = now() + interval '1 day' WHERE bmc_mac = $1")
+        .bind(mac).execute(&pool).await?;
+    crate::handlers::component_manager::get_component_firmware_status(
+        &fixture.env.api,
+        Request::new(query(false)),
+    )
+    .await?;
+    assert!(
+        !fixture
+            .compute_tray_manager
+            .submitted_credentials
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}

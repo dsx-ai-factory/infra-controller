@@ -5875,6 +5875,98 @@ async fn power_shelf_firmware_statuses(
     Ok(statuses)
 }
 
+/// Prefer the selected rack cycle to an older direct-dispatch reference.
+/// This is a latest-status projection, not a historical operation lookup.
+fn compute_rack_firmware_status(
+    machine: &HostMachine,
+    rack: &model::rack::Rack,
+    direct_created: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<rpc::FirmwareUpdateStatus> {
+    // Without a direct reference, preserve legacy host-firmware derivation.
+    let direct_created = direct_created?;
+    let scope = rack.config.maintenance_requested.as_ref().filter(|scope| {
+        (scope.is_full_rack() || scope.machine_ids.contains(&machine.id))
+            && scope.should_run(&MaintenanceActivity::FirmwareUpgrade {
+                firmware_version: None,
+                components: vec![],
+                force_update: false,
+            })
+    });
+    // Firmware admission resets this job atomically with accepting the scope.
+    let job = rack.firmware_upgrade_job.as_ref();
+    let boundary = job
+        .and_then(|job| job.started_at)
+        .or_else(|| scope.and_then(|scope| scope.requested_at));
+    if let Some(boundary) = boundary
+        && direct_created > boundary
+    {
+        return None;
+    }
+    let device = job.and_then(|job| {
+        job.machines.iter().find(|device| {
+            device.node_id == machine.id.to_string()
+                || machine
+                    .status
+                    .bmc_info
+                    .mac
+                    .is_some_and(|mac| device.mac.parse::<MacAddress>().ok() == Some(mac))
+        })
+    });
+    if scope.is_none() && device.is_none() {
+        return None;
+    }
+    let (state, error) = match device {
+        Some(device)
+            if job.is_some_and(|job| job.status == Some(FirmwareProgressState::Failed))
+                && !device.status.is_terminal() =>
+        {
+            (
+                rpc::FirmwareUpdateState::FwStateFailed,
+                Some("rack maintenance failed; controller stopped tracking this device and RMS work may still be running".into()),
+            )
+        }
+        Some(device) => match &device.status {
+            FirmwareProgressState::Pending => (rpc::FirmwareUpdateState::FwStateQueued, None),
+            FirmwareProgressState::InProgress => {
+                (rpc::FirmwareUpdateState::FwStateInProgress, None)
+            }
+            FirmwareProgressState::Completed => (rpc::FirmwareUpdateState::FwStateCompleted, None),
+            FirmwareProgressState::Failed => (
+                rpc::FirmwareUpdateState::FwStateFailed,
+                Some(
+                    device
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "firmware upgrade failed".into()),
+                ),
+            ),
+            FirmwareProgressState::Unknown(_) => (rpc::FirmwareUpdateState::FwStateUnknown, None),
+        },
+        None if job.is_some() => (
+            rpc::FirmwareUpdateState::FwStateUnknown,
+            Some("no firmware result recorded for this machine in the current rack job".into()),
+        ),
+        None => (rpc::FirmwareUpdateState::FwStateQueued, None),
+    };
+    Some(rpc::FirmwareUpdateStatus {
+        result: Some(match error {
+            Some(error) => error_result(machine.id.to_string(), error),
+            None => success_result(machine.id.to_string()),
+        }),
+        state: state as i32,
+        target_version: device
+            .filter(|device| device.job_id.is_some() || device.parent_job_id.is_some())
+            .and(job)
+            .and_then(|job| job.firmware_id.as_deref())
+            .map(safe_firmware_target_display)
+            .unwrap_or_default(),
+        updated_at: job
+            .and_then(|job| job.completed_at.or(job.started_at))
+            .or(boundary)
+            .map(Into::into),
+    })
+}
+
 /// Routes each machine to the backend or to the database, depending on whether a
 /// firmware update was dispatched around the state controller.
 async fn routed_machine_firmware_statuses(
@@ -5886,9 +5978,8 @@ async fn routed_machine_firmware_statuses(
         return Err(Status::invalid_argument("machine_ids must not be empty"));
     }
 
-    // In direct-dispatch mode all IDs go to the compute-tray backend. In
-    // state-controller mode, IDs with a persisted direct-dispatch job poll the
-    // live backend; the rest use the database-only status path.
+    // In state-controller mode, select current rack results before consulting
+    // historical direct-dispatch references or machine-version heuristics.
     let Some(cm) = api.component_manager.as_ref() else {
         if credentials.is_some() {
             return Err(Status::failed_precondition(
@@ -5906,24 +5997,71 @@ async fn routed_machine_firmware_statuses(
                 "standalone compute status does not support device credential overrides",
             ));
         }
-        return compute_tray_firmware_statuses(cm, api, &machines_by_id, machine_ids, credentials)
-            .await;
     }
-
-    let bmc_macs_with_direct_fw_updates = if cm.compute_tray_use_state_controller {
-        let bmc_macs: Vec<MacAddress> = machine_ids
-            .iter()
-            .filter_map(|id| machines_by_id.get(id).and_then(|m| m.status.bmc_info.mac))
-            .collect();
-
-        db::direct_dispatch_rms_job::find_macs_with_firmware_job(api.pg_pool(), &bmc_macs)
+    let bmc_macs: Vec<_> = machines_by_id
+        .values()
+        .filter_map(|machine| machine.status.bmc_info.mac)
+        .collect();
+    let direct_jobs = if cm.compute_tray_use_state_controller {
+        db::direct_dispatch_rms_job::firmware_job_timestamps(api.pg_pool(), &bmc_macs)
             .await
             .map_err(|e| Status::internal(format!("db error: {e}")))?
     } else {
-        HashSet::new()
+        HashMap::new()
     };
-
-    match select_firmware_status_routing(
+    let mut rack_statuses = Vec::new();
+    let mut remaining = Vec::new();
+    if cm.compute_tray_use_state_controller && !direct_jobs.is_empty() {
+        let mut rack_ids: Vec<_> = machines_by_id
+            .values()
+            .filter_map(|machine| machine.rack_id.clone())
+            .collect();
+        rack_ids.sort_unstable();
+        rack_ids.dedup();
+        let racks = db::rack::find_by(
+            api.pg_pool(),
+            db::ObjectColumnFilter::List(db::rack::IdColumn, &rack_ids),
+        )
+        .await
+        .map_err(|e| Status::internal(format!("failed to look up racks: {e}")))?;
+        let racks: HashMap<_, _> = racks
+            .into_iter()
+            .map(|rack| (rack.id.clone(), rack))
+            .collect();
+        for id in machine_ids {
+            let status = machines_by_id.get(id).and_then(|machine| {
+                let rack = racks.get(machine.rack_id.as_ref()?)?;
+                compute_rack_firmware_status(
+                    machine,
+                    rack,
+                    machine
+                        .status
+                        .bmc_info
+                        .mac
+                        .and_then(|mac| direct_jobs.get(&mac).copied()),
+                )
+            });
+            match status {
+                Some(status) => rack_statuses.push(status),
+                None => remaining.push(*id),
+            }
+        }
+    } else {
+        remaining.extend_from_slice(machine_ids);
+    }
+    if remaining.is_empty() {
+        return Ok(rack_statuses);
+    }
+    let machine_ids = &remaining;
+    if credentials.is_some() {
+        rack_statuses.extend(
+            compute_tray_firmware_statuses(cm, api, &machines_by_id, machine_ids, credentials)
+                .await?,
+        );
+        return Ok(rack_statuses);
+    }
+    let bmc_macs_with_direct_fw_updates = direct_jobs.into_keys().collect();
+    let statuses = match select_firmware_status_routing(
         cm.compute_tray_use_state_controller,
         machine_ids,
         &machines_by_id,
@@ -5967,7 +6105,9 @@ async fn routed_machine_firmware_statuses(
             statuses.extend(fallback_statuses);
             Ok(statuses)
         }
-    }
+    }?;
+    rack_statuses.extend(statuses);
+    Ok(rack_statuses)
 }
 
 /// Rack status is entirely database-derived; a missing rack is reported per ID

@@ -68210,7 +68210,9 @@ type GetComponentFirmwareStatusRequest struct {
 	Target isGetComponentFirmwareStatusRequest_Target `protobuf_oneof:"target"`
 	// Device login overrides for backend status queries after direct dispatch.
 	// Omitted pairs retain stored lookup. Unsupported for rack targets.
-	// Supplied overrides select backend polling for ingested components instead of
+	// In compute state-controller mode, a selected rack cycle can supersede an
+	// older saved direct-dispatch reference.
+	// Otherwise, overrides select backend polling for ingested components instead of
 	// controller status. Standalone compute targets and the core compute tray
 	// backend are unsupported. Core does not persist these credentials.
 	CredentialOverrides *ComponentCredentialOverrides `protobuf:"bytes,8,opt,name=credential_overrides,json=credentialOverrides,proto3" json:"credential_overrides,omitempty"`
