@@ -127,6 +127,18 @@ reconfigures the DPU-side DHCP server.
 
 **Detach the host from the tenant overlay.** NICo removes the host's tenant
 interface configuration and returns the instance's tenant IPs to their pools.
+A Flat instance on a zero-DPU host uses the host NIC's `HostInband` address.
+During release, NICo deletes the instance's row in `instance_addresses`.
+The address stays assigned to the host NIC.
+
+NICo marks network segments generated for the instance from VPC prefixes for
+deletion. The segment controller waits for the IP allocations to drain before
+deleting the segment and releasing its segment VNI, if it has one. The
+`network_segment_drain_time` setting in `[network_segment_state_controller]`
+defaults to five minutes. Each time the controller finds allocated IPs, it
+restarts the drain timer.
+The VPC keeps its active VNI when the instance is released.
+
 NICo retains the per-VPC DPU loopback while an Admin segment references that
 VPC or another host or service interface on the same DPU uses it. Refer to
 [IP Resource Pools](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips)
@@ -386,8 +398,15 @@ nico-admin-cli -a <core-api-url> att mb machine show <machine-id>
 A released host is ready for reuse when all required gates pass:
 
 - The prior instance is released and no longer active.
-- Tenant VPC prefix segments and DPU loopback IP allocations are released.
-- DPU and DPA networking have returned to the admin network.
+- NICo has removed the prior instance's address records.
+- For each managed DPU, `Use Admin Network` is `true` in the desired
+  configuration and the reported version matches the desired version. See
+  [Network Cleanup](#network-cleanup-between-tenants) for the fields to compare.
+- If East-West Ethernet is enabled, check the host's
+  [state history](#track-progress) for a transition past
+  `Assigned/WaitingForNetworkReconfig`. Before advancing, NICo checks that
+  each DPA outside `Provisioning` has reported its expected configuration
+  revision.
 - Extension services from the prior tenant have terminated.
 - Scout cleanup has completed.
 - NVMe and HDD/SAS cleanup have succeeded, or an approved exception exists.
