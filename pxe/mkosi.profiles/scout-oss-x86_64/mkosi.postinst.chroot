@@ -43,6 +43,14 @@ apt-cache search nvidia-driver | grep "^nvidia-driver" | head -20
 
 apt-get ${APT_SANDBOX_OPTS} -y install ${NV_PACKAGES}
 
+NERDCTL_VERSION=2.4.2
+NERDCTL_SHA256=41a66995888043c0ba05f8061574eaba1b9e06b9b21c2a238215179df2728d3f
+NERDCTL_ARCHIVE=nerdctl-${NERDCTL_VERSION}-linux-amd64.tar.gz
+curl -fsSL --retry 5 -o /tmp/${NERDCTL_ARCHIVE} https://github.com/containerd/nerdctl/releases/download/v${NERDCTL_VERSION}/${NERDCTL_ARCHIVE}
+echo "${NERDCTL_SHA256}  /tmp/${NERDCTL_ARCHIVE}" | sha256sum -c -
+tar -xzf /tmp/${NERDCTL_ARCHIVE} -C /usr/local/bin nerdctl
+rm /tmp/${NERDCTL_ARCHIVE}
+
 # lldpd must be running for forge-scout to collect LLDP neighbors via lldpcli.
 # Enable it explicitly rather than relying on the package postinst.
 echo 'DAEMON_ARGS="-M 1"' >/etc/default/lldpd
@@ -119,6 +127,7 @@ cp /build-output/forge-scout-network.sh /opt/forge/
 # Ensure key commands are present
 for bin in /opt/forge/forge-scout \
            /opt/forge/mlx-firmware-supervisor \
+           /usr/local/bin/nerdctl \
            /usr/bin/nvidia-container-cli \
            /usr/bin/nvidia-container-runtime \
            /usr/bin/nvidia-container-runtime-hook \
@@ -155,6 +164,7 @@ done
 # These commands must run during the image build without GPU hardware.
 nvidia-container-cli --version
 nvidia-ctk --version
+/usr/local/bin/nerdctl --version
 
 # Check the nvidia driver versions are consistent
 NV_PKGS="nvidia-open libnvidia-compute nvidia-dkms-open nvidia-driver-open nvidia-fabricmanager
