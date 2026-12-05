@@ -205,45 +205,37 @@ impl PxeInstructions {
             mac_address = %mac_address,
             "machine network boot parameters",
         );
-        let is_scout = arch == rpc::MachineArchitecture::X86
-            || matches!(machine_type, MachineType::Host | MachineType::PredictedHost);
-        let instructions = match arch {
-            rpc::MachineArchitecture::Arm => {
-                if is_scout {
-                    InstructionGenerator {
-                        kernel: "${base-url}/internal/aarch64/scout.efi".to_string(),
-                        command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=${{nico-service-url}} ds=nocloud;s=${{scout-cloudinit-url}}"),
-                        initrd: None,
-                    }
+        let artifact_arch = match arch {
+            rpc::MachineArchitecture::Arm
+                if !matches!(machine_type, MachineType::Host | MachineType::PredictedHost) =>
+            {
+                // For the DPUs, bfks => BlueField Kick Start script
+                return InstructionGenerator {
+                    kernel: "${base-url}/internal/aarch64/carbide.efi".to_string(),
+                    command_line: format!("console=tty0 console=ttyS0,115200 console=ttyAMA0 console=hvc0 ip=dhcp cli_cmd=auto-detect bfnet=oob_net0:dhcp bfks=${{dpu-cloudinit-url}}/user-data machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url]"),
+                    initrd: Some("${base-url}/internal/aarch64/carbide.root".to_string()),
                 }
-                else {
-                     // For the DPUs, bfks => BlueField Kick Start script
-                     InstructionGenerator {
-                        kernel: "${base-url}/internal/aarch64/carbide.efi".to_string(),
-                        command_line: format!("console=tty0 console=ttyS0,115200 console=ttyAMA0 console=hvc0 ip=dhcp cli_cmd=auto-detect bfnet=oob_net0:dhcp bfks=${{dpu-cloudinit-url}}/user-data machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url]"),
-                        initrd: Some("${base-url}/internal/aarch64/carbide.root".to_string()),
-                    }
-                }
+                .serialize_pxe_instructions();
             }
-            rpc::MachineArchitecture::X86 => {
-                InstructionGenerator {
-                    kernel: "${base-url}/internal/x86_64/scout.efi".to_string(),
-                    command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=${{nico-service-url}} ds=nocloud;s=${{scout-cloudinit-url}}"),
-                    initrd: None,
-                }
-            }
-        }.serialize_pxe_instructions();
-
-        if is_scout {
-            // Older PXE wrappers substitute `[pxe_url]` but leave `nico-service-url` unset.
-            format!(
-                "set nico-service-url [pxe_url]\n\
-                 isset ${{nico-discovered-pxe-url}} && set nico-service-url ${{nico-discovered-pxe-url}} ||\n\
-                 {instructions}"
-            )
-        } else {
-            instructions
+            rpc::MachineArchitecture::Arm => "aarch64",
+            rpc::MachineArchitecture::X86 => "x86_64",
+        };
+        let instructions = InstructionGenerator {
+            kernel: format!("${{base-url}}/internal/{artifact_arch}/scout.efi"),
+            command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=${{nico-service-url}} ds=nocloud;s=${{scout-cloudinit-url}} ${{scout-rootfs-argument}}"),
+            initrd: None,
         }
+        .serialize_pxe_instructions();
+
+        // Older PXE services substitute `[pxe_url]` but their wrappers leave
+        // `nico-service-url` unset.
+        format!(
+            r#"
+set nico-service-url [pxe_url]
+isset ${{nico-discovered-pxe-url}} && set nico-service-url ${{nico-discovered-pxe-url}} ||
+clear scout-rootfs-argument ||
+isset ${{nico-discovered-pxe-url}} && set scout-rootfs-argument newrootfs=${{base-url}}internal/{artifact_arch}/scout.squashfs ||{instructions}"#
+        )
     }
 
     /// Render an IpxeScript definition using the template-based renderer
@@ -699,6 +691,52 @@ exit ||
 #[cfg(test)]
 mod tests {
     use mac_address::MacAddress;
+
+    use super::{MachineInterfaceId, MachineType, PxeInstructions, rpc};
+
+    #[test]
+    fn default_host_scout_rootfs_requires_discovery() {
+        let interface_id: MachineInterfaceId =
+            "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        let mac_address: MacAddress = "02:00:00:00:00:01".parse().unwrap();
+        for (arch, artifact_arch) in [
+            (rpc::MachineArchitecture::Arm, "aarch64"),
+            (rpc::MachineArchitecture::X86, "x86_64"),
+        ] {
+            let script = PxeInstructions::get_pxe_instruction_for_arch(
+                arch,
+                interface_id,
+                mac_address,
+                "ttyS0",
+                MachineType::Host,
+            );
+            let default = format!(
+                "isset ${{nico-discovered-pxe-url}} && set scout-rootfs-argument newrootfs=${{base-url}}internal/{artifact_arch}/scout.squashfs ||"
+            );
+            let mut lines = script.lines().filter(|line| {
+                line.contains("scout-rootfs-argument") || line.starts_with("kernel ")
+            });
+            assert_eq!(
+                lines.next(),
+                Some("clear scout-rootfs-argument ||"),
+                "{script}",
+            );
+            assert_eq!(lines.next(), Some(default.as_str()), "{script}");
+            let kernel = lines.next().unwrap();
+            assert!(
+                kernel.starts_with(&format!(
+                    "kernel ${{base-url}}/internal/{artifact_arch}/scout.efi "
+                )),
+                "{script}",
+            );
+            assert_eq!(
+                kernel.matches("${scout-rootfs-argument}").count(),
+                1,
+                "{script}",
+            );
+            assert_eq!(script.matches("newrootfs=").count(), 1, "{script}");
+        }
+    }
 
     #[test]
     /// test_formatted_mac_for_instruction_generator makes sure the MAC address
