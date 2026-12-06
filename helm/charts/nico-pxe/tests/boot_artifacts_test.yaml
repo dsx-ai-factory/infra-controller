@@ -101,6 +101,24 @@ tests:
             name: boot-artifacts-permissions
           any: true
 
+  - it: should include the permissions init container when fixPermissions is unset (reuse-values upgrade)
+    # Nulling the field inside the map deletes the key (see security_context_test.yaml),
+    # reproducing a --reuse-values upgrade from before fixPermissions existed.
+    set:
+      bootArtifactContainers:
+        - name: boot-artifacts-x86-64
+          image: registry.example.com/boot-artifacts-x86_64:latest
+          command: ["sh", "-c", "cp -r /x86_64 /forge-boot-artifacts/blobs/internal"]
+      bootArtifacts:
+        fixPermissions: null
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 2
+      - equal:
+          path: spec.template.spec.initContainers[1].name
+          value: boot-artifacts-permissions
+
   - it: should build image from repository + tag when provided (new fields win)
     set:
       bootArtifactContainers:
