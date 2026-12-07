@@ -1134,7 +1134,7 @@ nicocli instance-type create --data '{"name": "GB200-NVL72", "siteId": "<site-uu
 
 Associate machines with the new instance type before allocating. Machine association is available through the REST API and through `nico-admin-cli`; see [Creating and Managing Instance Types](#creating-and-managing-instance-types-provider-admin) for details.
 
-Use the TUI to create the allocation -- it filters instance types by the selected site and validates capacity:
+Use the TUI to create the allocation. It filters instance types by site, and the REST API rejects requests that exceed available capacity. When prompted for a description, you can press Enter to skip it:
 
 ```bash
 nicocli tui
