@@ -402,8 +402,11 @@ async fn poll_firmware_task() {
         action,
         &machine,
         uuid::Uuid::nil(),
-        &config,
-        &Instrumentation::noop(),
+        ActionContext {
+            config: &config,
+            platform: &LinuxScout,
+            instrumentation: &Instrumentation::noop(),
+        },
         script_poll,
         None,
     ))
