@@ -643,7 +643,7 @@ mod tests {
             .unwrap();
         MachineStateHandlerServices {
             resource_pool_registry: Default::default(),
-            instrumentation: carbide_instrument::Instrumentation::global(),
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             db_pool: db_pool.clone(),
             db_reader: db_pool.into(),
             redfish_client_pool: redfish_sim.clone(),
