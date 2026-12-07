@@ -1124,8 +1124,9 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			// Status can be absent when the Instance reports only NVLink config.
 			nvLinkStatus := controllerInstance.GetStatus().GetNvlink()
 			// Set once for the whole config. Deriving it per GPU would leave it false when every
-			// reported GPU is skipped, so a Deleting row would never retire.
-			isNVLinkConfigSynced = nvLinkStatus.GetConfigsSynced() == corev1.SyncState_SYNCED
+			// reported GPU is skipped, so a Deleting row would never retire. SYNCED is the enum's
+			// zero value, so a missing status must not count as the Site confirming the config.
+			isNVLinkConfigSynced = nvLinkStatus != nil && nvLinkStatus.GetConfigsSynced() == corev1.SyncState_SYNCED
 
 			// Check an update DB cache for each NVLink Interface based on the GPU Config and Status
 			configStatusMismatch := false

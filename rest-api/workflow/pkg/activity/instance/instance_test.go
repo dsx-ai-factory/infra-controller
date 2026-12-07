@@ -2370,7 +2370,8 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	_, err = dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlifcDelF1.ID.String())
 	require.NoError(t, err)
 
-	// Instance G: the Site reports a GPU config without NVLink status, so the recovered binding stays Pending.
+	// Instance G: the Site reports a GPU config without NVLink status, so the recovered binding stays
+	// Pending and the aged Deleting binding for GPU 1 is kept until the Site confirms the config.
 	machineNvlG := util.TestBuildMachine(t, dbSession, ip.ID, site4.ID, nil, cutil.GetPtr(true), cdbm.MachineStatusReady)
 	nvlinkDelInstG, err := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
 		Name: "test-instance-nvlink-G", TenantID: tenant.ID, InfrastructureProviderID: ip.ID, SiteID: site4.ID,
@@ -2382,6 +2383,9 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	_, err = dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlinkDelInstG.ID.String())
 	assert.NoError(t, err)
 	_ = util.TestBuildInterface(t, dbSession, &nvlinkDelInstG.ID, &subnet4.ID, nil, true, nil, nil, nil, &tnu.ID, cdbm.InterfaceStatusPending)
+	nvlifcDelG1 := util.TestBuildNVLinkInterface(t, dbSession, nvlinkDelInstG.ID, site4.ID, nvllPartition4.ID, cutil.GetPtr(""), 1, nil, nil, cdbm.NVLinkInterfaceStatusDeleting)
+	_, err = dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlifcDelG1.ID.String())
+	require.NoError(t, err)
 
 	// Instance H: the Site reports only NVLink config and no status at all.
 	machineNvlH := util.TestBuildMachine(t, dbSession, ip.ID, site4.ID, nil, cutil.GetPtr(true), cdbm.MachineStatusReady)
@@ -2835,7 +2839,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 			instanceInventory:        nvlinkDelInventory,
 			deletedNVLinkInterfaces:  []*cdbm.NVLinkInterface{nvlifcDelA1, nvlifcDelB1, retiredIntermediate, nvlifcDelC1, nvlifcDelF1},
 			readyNVLinkInterfaces:    []*cdbm.NVLinkInterface{nvlifcDelA2, nvlifcDelB2},
-			deletingNVLinkInterfaces: []*cdbm.NVLinkInterface{nvlifcDelD1, nvlifcDelE1},
+			deletingNVLinkInterfaces: []*cdbm.NVLinkInterface{nvlifcDelD1, nvlifcDelE1, nvlifcDelG1},
 			recoveredNVLinkInterfaces: []recoveredNVLinkInterface{
 				{instanceID: nvlinkDelInstF.ID, deviceInstance: 1, status: cdbm.NVLinkInterfaceStatusReady, gpuGUID: cutil.GetPtr(gpuGuidRecovered)},
 				{instanceID: nvlinkDelInstG.ID, deviceInstance: 0, status: cdbm.NVLinkInterfaceStatusPending},
@@ -3247,10 +3251,10 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 			for _, expected := range tc.recoveredNVLinkInterfaces {
 				nvIfcs, _, err := nvifcDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{expected.instanceID}}, cdbp.PageInput{}, nil)
 				require.NoError(t, err)
-				require.Len(t, nvIfcs, 1, "Instance %s should have only the recovered NVLink Interface", expected.instanceID)
-				assert.Equal(t, expected.deviceInstance, nvIfcs[0].DeviceInstance)
-				assert.Equal(t, expected.status, nvIfcs[0].Status)
-				assert.Equal(t, expected.gpuGUID, nvIfcs[0].GpuGUID)
+				matching := slices.DeleteFunc(nvIfcs, func(nvIfc cdbm.NVLinkInterface) bool { return nvIfc.DeviceInstance != expected.deviceInstance })
+				require.Len(t, matching, 1, "Instance %s should have one NVLink Interface for GPU %d", expected.instanceID, expected.deviceInstance)
+				assert.Equal(t, expected.status, matching[0].Status)
+				assert.Equal(t, expected.gpuGUID, matching[0].GpuGUID)
 			}
 		})
 	}
