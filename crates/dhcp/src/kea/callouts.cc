@@ -1586,7 +1586,9 @@ int pkt6_receive(CalloutHandle &handle) {
         if (current && (!current->duid_ || !client_id ||
                         current->duid_->getDuid() != client_id->getData() ||
                         !ia || current->iaid_ != ia->getIAID() ||
-                        (current->stateExpiredReclaimed() && lease6_mac(current) != mac))) {
+                        (current->stateExpiredReclaimed() &&
+                         (lease6_mac(current) != mac ||
+                          duid_lease_segment(current) != duid_query_segment(handle))))) {
           record_dropped_v6_request("stale_lease_identity");
           return 0;
         }
