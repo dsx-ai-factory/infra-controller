@@ -117,6 +117,7 @@ use crate::cfg::file::{
 };
 use crate::cfg::load::all_configuration_files;
 use crate::cfg::resource_pool::ResourcePoolBackendConfig;
+use crate::cfg::site_config::DeclaredObjects;
 use crate::dpa::handler::start_svpc_handler;
 use crate::dpu_service_sync_metrics::DpuServiceSyncHoldMonitor;
 use crate::handlers::machine_validation::apply_config_on_startup;
@@ -345,6 +346,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     // or writing to the database. Authoritative instances also merge networks
     // and VPCs here, then create them once the API has its required pools.
     let pool_config = resolve_resource_pool_config(&carbide_config, initial_objects.as_ref())?;
+    let declared_objects = DeclaredObjects::resolve(&carbide_config, initial_objects.as_ref());
     let seed_data = if carbide_config.listen_only {
         tracing::info!("Not populating initial seed data in database, as listen_only=true");
         None
@@ -916,6 +918,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         bmc_proxy_passthrough,
         bmc_session_manager,
         runtime_config: carbide_config.clone(),
+        declared_objects,
         scout_stream_registry: ConnectionRegistry::new(),
         rms_client: rms_client.clone(),
         nmxc_client_pool: shared_nmxc_pool.clone(),

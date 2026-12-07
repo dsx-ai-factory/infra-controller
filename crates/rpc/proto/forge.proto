@@ -42,6 +42,17 @@ service Forge {
   // What version of Forge is this service running? Matches `--version` command line.
   rpc Version(VersionRequest) returns (BuildInfo);
 
+  // Returns the site configuration of this nico-api instance: the
+  // configuration it loaded at startup, with secrets removed. A value changes
+  // only when nico-api restarts with a changed configuration file or
+  // CARBIDE_API_ environment variable. Requires an authorized caller. Returns
+  // Internal when a declared pool range or policy override has no reportable
+  // form, with a message that names the configuration key.
+  // Returns PermissionDenied on older nico-api servers that predate
+  // this RPC: the RBAC middleware rejects unknown RPC names with HTTP 403
+  // before gRPC dispatch, so Unimplemented is never reached on those servers.
+  rpc GetSiteConfig(GetSiteConfigRequest) returns (SiteConfig);
+
   // What version is the RMS backend running?
   // Returns Unavailable if RMS is not configured on this nico-api instance.
   // Returns PermissionDenied on older nico-api servers that predate this RPC:
@@ -2273,6 +2284,567 @@ message BuildInfo {
   optional RuntimeConfig runtime_config = 50;
 }
 
+// GetSiteConfigRequest asks nico-api for the site configuration it loaded at startup.
+message GetSiteConfigRequest {
+}
+
+// SiteConfig holds the site configuration of nico-api, with secrets removed.
+// Each field is named after its top-level key in the configuration file and
+// reports the value nico-api runs with. pools, networks and vpcs report the
+// declarations resolved across the configuration file and the initial objects
+// file. database_url, other configuration sections and deprecated keys are not
+// part of it.
+message SiteConfig {
+  // Human-readable name of the Site. Unset when the site configuration does
+  // not set it.
+  optional string sitename = 1;
+  // Autonomous System Number that DPUs use for BGP routing.
+  uint32 asn = 2;
+  // DHCP server IPv4 addresses announced to DPUs.
+  repeated string dhcp_servers = 3;
+  // Route server IP addresses for L2VPN support.
+  repeated string route_servers = 4;
+  // Whether route servers are added to DPU routing configuration.
+  bool enable_route_servers = 5;
+  // Configured IPv4 and IPv6 prefixes in CIDR notation that tenant instances
+  // are blocked from reaching. Only FNN applies the IPv6 prefixes.
+  repeated string deny_prefixes = 6;
+  // IPv4 and IPv6 prefixes in CIDR notation assigned for tenant use within the
+  // Site.
+  repeated string site_fabric_prefixes = 7;
+  // Maximum number of tenant-managed SitePrefixes retained for one tenant.
+  uint32 max_site_prefixes_per_tenant = 8;
+  // VPC isolation policy. Never VPC_ISOLATION_INVALID.
+  VpcIsolationBehaviorType vpc_isolation_behavior = 9;
+  // Domain that nico-api creates when none exists. Unset when the site
+  // configuration does not set it.
+  optional string initial_domain_name = 10;
+  // DPU agent upgrade policy that nico-api stores at startup. It stores one
+  // only when none is stored. Unset when the site configuration does not set
+  // it, in which case the policy to store is UP_DOWN.
+  optional AgentUpgradePolicy initial_dpu_agent_upgrade_policy = 11;
+  // Whether TPM-based machine attestation is enabled.
+  bool attestation_enabled = 12;
+  // NTP server IPv4 addresses used for BMC time configuration and announced
+  // through DHCP.
+  repeated string ntp_servers = 13;
+  // DHCPv6 Preference value, 0 through 255, that DPU DHCP servers send in
+  // ADVERTISE messages. Unset when the site configuration does not set it,
+  // which leaves the option out of the message.
+  optional uint32 dhcpv6_server_preference = 14;
+  // IPv4 and IPv6 prefixes in CIDR notation that the site configuration
+  // declares as FNN blackhole routes under mutual isolation. Unset when the
+  // site configuration omits the key, in which case nico-api derives the
+  // routes. A set but empty list declares that no routes are installed.
+  optional common.StringList site_fabric_null_routes = 15;
+  // Whether tenant prefix overlap checks are enabled.
+  bool tenant_prefix_overlap_enabled = 16;
+  // Maximum compacted DPU site-prefix input admitted for a new tenant root
+  // under mutual isolation, 0 through 64.
+  uint32 max_site_prefix_isolation_rules = 17;
+  // ASN that tenants use to peer with the DPU. Unset when the site
+  // configuration does not set it, in which case any ASN is accepted.
+  optional uint32 common_tenant_host_asn = 18;
+  // How new machine hostnames are derived. Never
+  // HOST_NAMING_STRATEGY_UNSPECIFIED.
+  HostNamingStrategy host_naming_strategy = 19;
+  // VPC peering creation policy. Unset when the site configuration does not
+  // set it, which disables creation.
+  optional VpcPeeringPolicy vpc_peering_policy = 20;
+  // Activation policy for stored VPC peerings. Unset when the site
+  // configuration does not set it, in which case vpc_peering_policy applies.
+  optional VpcPeeringPolicy vpc_peering_policy_on_existing = 21;
+  // L3 VNI that the network infrastructure provides for FNN VPC Internet
+  // connectivity.
+  uint32 internet_l3_vni = 22;
+  // Datacenter ASN that FNN uses for datacenter-specific route targets.
+  uint32 datacenter_asn = 23;
+  // VNI that every VRF shares. Unset when the site configuration does not set
+  // it, in which case each VRF has its own VNI.
+  optional uint32 site_global_vpc_vni = 24;
+  // Routing profile assigned to a tenant when it is created.
+  string default_tenant_routing_profile_type = 25;
+  // Whether nico-api releases an IP address when its DHCP lease expires.
+  bool dhcp_lease_expiry_handling = 26;
+  // How compute allocations are enforced on new instance requests. Never
+  // COMPUTE_ALLOCATION_ENFORCEMENT_UNSPECIFIED.
+  ComputeAllocationEnforcement compute_allocation_enforcement = 27;
+  // Whether a Ready host rotates its BMC credentials without being forced.
+  bool bmc_rotation_enabled = 28;
+  // Whether a Ready host rotates its host and DPU UEFI credentials without
+  // being forced.
+  bool uefi_rotation_enabled = 29;
+  // Whether SuperNIC lockdown keys migrate to a staged IKM version as tenants
+  // cycle.
+  bool nic_lockdown_ikm_rotation_enabled = 30;
+  // Whether tenant release factory-resets the host BMC.
+  bool bmc_factory_reset_on_instance_termination_enabled = 31;
+  // Whether machine registration requires a TPM module.
+  bool tpm_required = 32;
+  // Socket address the gRPC API server listens on.
+  string listen = 33;
+  // Whether this instance only serves RPC and web connections and runs no
+  // background services.
+  bool listen_only = 34;
+  // Transport mode of the gRPC API server. Never LISTEN_MODE_UNSPECIFIED.
+  ListenMode listen_mode = 35;
+  // Maximum size of the database connection pool.
+  uint32 max_database_connections = 36;
+  // How long a caller may wait for a connection from the database pool before
+  // the attempt fails.
+  google.protobuf.Duration database_pool_acquire_timeout = 37;
+  // How long a pooled database connection may sit unused before the pool
+  // closes it.
+  google.protobuf.Duration database_pool_idle_timeout = 38;
+  // Maximum age of a pooled database connection before it is closed and
+  // replaced.
+  google.protobuf.Duration database_pool_max_lifetime = 39;
+  // How long nico-api keeps retrying the initial database connection at
+  // startup. Zero fails on the first attempt.
+  google.protobuf.Duration database_startup_retry_timeout = 40;
+  // Permits of the admission gate in front of the admin-segment advisory
+  // locks, 1 through 256. Unset when the configuration does not set it, in
+  // which case the ADMIN_LOCK_ADMISSION environment variable applies, then 16.
+  optional uint64 admin_lock_admission_permits = 41;
+  // Maximum number of IDs or names that one find-by-IDs style request accepts.
+  uint32 max_find_by_ids = 42;
+  // Whether an unknown configuration field prevents startup.
+  bool deny_unknown_fields = 43;
+  // Path of the file that seeds the database with initial objects. Unset when
+  // the configuration does not set it.
+  optional string initial_objects_file = 44;
+  // How long nico-api waits for a graceful shutdown before it aborts
+  // background tasks.
+  google.protobuf.Duration shutdown_timeout = 45;
+  // Whether nico-api serves the admin web UI.
+  bool enable_admin_ui = 46;
+  // Whether role-based access control enforcement is disabled.
+  bool bypass_rbac = 47;
+  // Password source for sites where the leaf ToR requires BGP session
+  // passwords. Unset when the configuration does not set it.
+  optional BgpLeafSessionPassword bgp_leaf_session_password = 48;
+  // Socket address of the HTTP server that serves Prometheus metrics. Unset
+  // when the configuration does not set it.
+  optional string metrics_endpoint = 49;
+  // Alternative metric prefix emitted alongside carbide_. Unset when the
+  // configuration does not set it.
+  optional string alt_metric_prefix = 50;
+  // Whether nico-api panics when a background task finishes before shutdown.
+  bool panic_on_early_task_return = 51;
+  // IPMI tool implementation for DPU power control. Unset when the
+  // configuration does not set it.
+  optional string dpu_ipmi_tool_impl = 52;
+  // Pinger implementation that the DPU network monitor uses to check DPU
+  // links. Unset when the configuration does not set it.
+  optional string dpu_network_monitor_pinger_type = 53;
+  // Number of consecutive HTTP 401 or 403 responses from a BMC after which
+  // nico-api stops attempting session logins to that BMC. nico-api applies at
+  // least 1.
+  uint32 bmc_session_lockout_threshold = 54;
+  // Maximum number of outstanding Redfish sessions per calling service
+  // identity on one BMC. nico-api applies at least 1.
+  uint64 bmc_max_sessions_per_caller = 55;
+  // Client that BMC operations run through. Never BMC_BACKEND_UNSPECIFIED.
+  BmcBackend bmc_backend = 56;
+  // gRPC endpoint of the SSH console service. Unset when the configuration
+  // does not set it, in which case console log streaming is unavailable.
+  optional string ssh_console_url = 57;
+  // Total process attempts per command of the production IPMI tool. Unset
+  // when the configuration does not set it, in which case three apply.
+  optional uint32 dpu_ipmi_reboot_attempts = 58;
+  // Interval in seconds at which the machine update manager checks for
+  // machine updates. Unset when the configuration does not set it, in which
+  // case the built-in interval applies.
+  optional uint64 machine_update_run_interval = 59;
+  // How long a retained boot interface pair stays applicable after its
+  // machine interface was deleted. Unset when the configuration does not set
+  // it, in which case the pair is retained forever.
+  optional google.protobuf.Duration retained_boot_interface_window = 60;
+  // Minimum number of established DPU ToR BGP links, where zero disables the
+  // check. Unset when the configuration does not set it, in which case both
+  // uplinks are checked.
+  optional uint32 min_dpu_functioning_links = 61;
+  // Whether GetBmcCredentials may return a user name and password for a BMC
+  // that has no Redfish SessionService.
+  bool allow_bmc_basic_auth_fallback = 62;
+  // Whether machine discovery trusts the interface ID that the caller
+  // supplies.
+  bool allow_insecure_discovery = 63;
+  // Whether nico-api may correct a recorded boot interface selection from the
+  // PCI addresses that scout reports.
+  bool scout_boot_interface_correction_enabled = 64;
+  // Value of the maintenance_end_boot_config_recheck_enabled key.
+  bool maintenance_end_boot_config_recheck_enabled = 65;
+  // BMC vendors for which the state controller pins the UEFI HTTP boot URL on
+  // the BMC. Never BMC_VENDOR_UNSPECIFIED.
+  repeated BmcVendor set_http_boot_uri_for_vendors = 66;
+  // URL that overrides the PXE boot URL on x86 machines. Unset when the
+  // configuration does not set it.
+  optional string x86_pxe_boot_url_override = 67;
+  // URL that overrides the PXE boot URL on ARM machines. Unset when the
+  // configuration does not set it.
+  optional string arm_pxe_boot_url_override = 68;
+  // Base URL for Scout firmware downloads, used when nico_pxe_service_url is
+  // unset or empty.
+  string pxe_public_base_url = 69;
+  // API URL handed to hosts on the static-assignments segment. Unset when the
+  // configuration does not set it, in which case they get the internal URL.
+  optional string external_api_url = 70;
+  // PXE URL handed to hosts on the static-assignments segment. Unset when the
+  // configuration does not set it.
+  optional string external_pxe_url = 71;
+  // Static PXE URL handed to hosts on the static-assignments segment. Unset
+  // when the configuration does not set it, in which case external_pxe_url
+  // applies.
+  optional string external_static_pxe_url = 72;
+  // BIOS profile type applied to a machine when its model has no override.
+  // Never BIOS_PROFILE_TYPE_UNSPECIFIED.
+  BiosProfileType selected_profile = 73;
+  // InfiniBand fabric management settings. Unset when the configuration does
+  // not set ib_config, in which case InfiniBand is not managed.
+  optional SiteConfigIbConfig ib_config = 74;
+  // Declared InfiniBand fabrics, sorted by name.
+  repeated SiteConfigIbFabric ib_fabrics = 75;
+  // Declared resource pools, sorted by name. An entry declared in the initial
+  // objects file takes precedence over one of the same name in the
+  // configuration file. Values added to a pool after startup are not part of
+  // its declaration.
+  repeated SiteConfigPool pools = 76;
+  // Named resource pool backends that pools and InfiniBand fabrics can select,
+  // sorted by name.
+  repeated SiteConfigResourcePoolBackend resource_pool_backends = 77;
+  // Network segments declared for creation at startup, sorted by name and
+  // resolved like pools.
+  repeated SiteConfigNetwork networks = 78;
+  // VPCs declared for creation at startup, sorted by name and resolved like
+  // pools.
+  repeated SiteConfigVpc vpcs = 79;
+  // Fabric Nearest Neighbor (FNN) settings. Unset when the configuration does
+  // not set fnn.
+  optional SiteConfigFnn fnn = 80;
+  // Network security group settings. Always set.
+  SiteConfigNetworkSecurityGroup network_security_group = 81;
+  // PXE service URL for Scout firmware downloads and DPU DHCP configuration.
+  // Unset when the configuration does not set it. A non-empty value takes
+  // precedence over pxe_public_base_url for firmware downloads. An empty value
+  // is reported as declared.
+  optional string nico_pxe_service_url = 82;
+}
+
+// SiteConfigRange is one declared range of pool values. Both bounds are part
+// of the range. The configuration file declares an exclusive end, which this
+// message reports as the last value before it.
+message SiteConfigRange {
+  // First value of the range. An integer keeps the notation it was declared
+  // in, decimal or 0x-prefixed hexadecimal. An IPv6 prefix pool reports a
+  // prefix in CIDR notation.
+  string first = 1;
+  // Last value of the range. An integer keeps the notation the exclusive end
+  // was declared in, which can differ from the notation of first. A negative
+  // integer is decimal.
+  string last = 2;
+  // Whether nico-api hands out values of this range on its own. False reserves
+  // the range for requests that name a value.
+  bool auto_assign = 3;
+}
+
+// SiteConfigIbConfig holds the ib_config settings.
+message SiteConfigIbConfig {
+  // Maximum number of InfiniBand partitions per tenant, from 1 to 31.
+  int32 max_partition_per_tenant = 1;
+  // Whether nico-api manages InfiniBand fabrics.
+  bool enabled = 2;
+  // Whether a fabric configuration that does not meet the security
+  // requirements for tenant isolation is accepted.
+  bool allow_insecure = 3;
+  // Maximum transmission unit of fabric traffic in KiB, either 2 or 4.
+  int32 mtu = 4;
+  // Rate limit of fabric traffic in Gb/s. The value 2 stands for 2.5 Gb/s.
+  int32 rate_limit = 5;
+  // Quality of service level of InfiniBand packets, from 0 to 15.
+  int32 service_level = 6;
+  // Interval between runs of the fabric monitor.
+  google.protobuf.Duration fabric_monitor_run_interval = 7;
+}
+
+// SiteConfigIbFabric holds one entry of ib_fabrics.
+message SiteConfigIbFabric {
+  // Name of the fabric, the key of the entry.
+  string name = 1;
+  // Fully qualified UFM endpoint addresses, such as https://192.0.2.10:443.
+  repeated string endpoints = 2;
+  // Declared PKey ranges of the fabric. A declared range that covers no value
+  // is not listed.
+  repeated SiteConfigRange pkeys = 3;
+  // Name of the resource pool backend that allocates this fabric's PKeys.
+  // Unset when the entry does not select one, in which case nico-api
+  // allocates them from its own database.
+  optional string backend = 4;
+  // Name the backend knows the PKey pool by. Unset when the entry does not set
+  // it, in which case the pool's own name applies.
+  optional string remote_pool = 5;
+  // How nico-api authenticates to the fabric's UFM endpoints. Unset when the
+  // entry does not set it, in which case the stored UFM credential selects the
+  // method.
+  optional UfmAuthMode auth = 6;
+}
+
+// UfmAuthMode selects how nico-api authenticates to a UFM endpoint.
+enum UfmAuthMode {
+  UFM_AUTH_MODE_UNSPECIFIED = 0;
+  // Authenticates with nico-api's SPIFFE client certificate.
+  UFM_AUTH_MODE_CLIENT_CERTIFICATE = 1;
+  // Authenticates with the stored UFM credential as a token.
+  UFM_AUTH_MODE_TOKEN = 2;
+}
+
+// SiteConfigPool holds one declared resource pool. It declares its values
+// either through ranges or through prefix.
+message SiteConfigPool {
+  // Name of the pool, the key of the entry.
+  string name = 1;
+  // Type of the values the pool holds.
+  ResourcePoolType type = 2;
+  // Declared value ranges. A declared range that covers no value is not
+  // listed.
+  repeated SiteConfigRange ranges = 3;
+  // Prefix in CIDR notation whose addresses the pool holds. Unset when the
+  // pool declares ranges.
+  optional string prefix = 4;
+  // Length of the prefixes an IPv6 prefix pool delegates out of prefix. Unset
+  // when the entry does not set it.
+  optional uint32 delegate_prefix_len = 5;
+  // Name of the resource pool backend that allocates the pool's values. Unset
+  // when the entry does not select one, in which case nico-api allocates them
+  // from its own database.
+  optional string backend = 6;
+  // Name the backend knows the pool by. Unset when the entry does not set it,
+  // in which case the pool's own name applies.
+  optional string remote_pool = 7;
+}
+
+// SiteConfigResourcePoolBackend holds one entry of resource_pool_backends.
+message SiteConfigResourcePoolBackend {
+  // Name of the backend, the key of the entry.
+  string name = 1;
+  // Allocator the backend uses. Never
+  // RESOURCE_POOL_BACKEND_KIND_UNSPECIFIED.
+  ResourcePoolBackendKind type = 2;
+  // Origin of the remote allocator. Set only for
+  // RESOURCE_POOL_BACKEND_KIND_GRPC.
+  optional string endpoint = 3;
+  // TLS files for the connection to the remote allocator. Unset when the
+  // entry does not set tls.
+  optional SiteConfigResourcePoolTls tls = 4;
+}
+
+// SiteConfigResourcePoolTls names the TLS files of a resource pool backend.
+// It reports file paths, never file contents.
+message SiteConfigResourcePoolTls {
+  // Path of the CA bundle that validates the remote allocator. Unset when the
+  // host's root store applies.
+  optional string ca_cert_file = 1;
+  // Path of the PEM client certificate chain. Unset when no client
+  // certificate is presented.
+  optional string client_cert_file = 2;
+  // Path of the PEM client private key. Unset when no client certificate is
+  // presented.
+  optional string client_key_file = 3;
+}
+
+// SiteConfigNetwork holds one network segment declared for creation at
+// startup. A later change of the declaration does not update a segment that
+// already exists.
+message SiteConfigNetwork {
+  // Name of the network segment, the key of the entry.
+  string name = 1;
+  // Type of the segment: ADMIN, UNDERLAY or HOST_INBAND. Never TENANT.
+  NetworkSegmentType type = 2;
+  // Prefix of the segment in CIDR notation.
+  string prefix = 3;
+  // IPv6 prefix of a dual-stack segment in CIDR notation. Unset when the
+  // entry does not set it.
+  optional string prefix_v6 = 4;
+  // Gateway address of the prefix. Unset when the entry does not set it.
+  optional string gateway = 5;
+  // DHCPv6 relay link address that identifies the segment. Unset when the
+  // entry does not set it.
+  optional string dhcpv6_link_address = 6;
+  // Maximum transmission unit of the segment in bytes.
+  int32 mtu = 7;
+  // Number of addresses skipped at the start of the prefix before allocation.
+  int32 reserve_first = 8;
+  // How DHCP hands out addresses on the segment. Never
+  // NETWORK_ALLOCATION_STRATEGY_UNSPECIFIED.
+  NetworkAllocationStrategy allocation_strategy = 9;
+  // Whether the entry enables inferring modified EUI-64 SLAAC addresses for
+  // clients that make stateless DHCPv6 requests. nico-api infers one only on a
+  // segment with dynamic allocation and a single IPv6 /64 prefix, for an
+  // interface without an IPv6 address.
+  bool infer_slaac_eui64_addresses = 10;
+  // Name of the declared VPC the segment is attached to on creation. Unset
+  // when the entry does not set it.
+  optional string vpc_name = 11;
+}
+
+// NetworkAllocationStrategy selects how DHCP hands out addresses on a network
+// segment.
+enum NetworkAllocationStrategy {
+  NETWORK_ALLOCATION_STRATEGY_UNSPECIFIED = 0;
+  // Addresses are allocated from the segment's pool. A reservation can still
+  // pin an address.
+  NETWORK_ALLOCATION_STRATEGY_DYNAMIC = 1;
+  // Only reserved addresses are served. A device without a reservation gets
+  // no DHCP response.
+  NETWORK_ALLOCATION_STRATEGY_RESERVED = 2;
+}
+
+// SiteConfigVpc holds one VPC declared for creation at startup.
+message SiteConfigVpc {
+  // Name of the VPC, the key of the entry.
+  string name = 1;
+  // Organization that owns the VPC. Unset when the entry does not set it.
+  optional string organization_id = 2;
+  // Network virtualization type of the VPC.
+  VpcVirtualizationType network_virtualization_type = 3;
+  // Name of the routing profile the VPC uses. Unset when the entry does not
+  // set it.
+  optional string routing_profile_type = 4;
+  // Routing-profile properties set directly on the VPC. Unset when the entry
+  // does not set them. An instance that seeds the database refuses to start
+  // when an entry sets them.
+  optional VpcRoutingProfileOverrides routing_profile_overrides = 5;
+  // VNI requested for the VPC. Unset when the entry does not set it, in which
+  // case nico-api allocates one.
+  optional int32 vni = 6;
+}
+
+// SiteConfigFnn holds the fnn settings.
+message SiteConfigFnn {
+  // FNN settings of the admin network VPC. Unset when fnn does not set them.
+  optional SiteConfigFnnAdminVpc admin_vpc = 1;
+  // Route target added to internal tenant routes on export. Unset when fnn
+  // does not set it.
+  optional common.RouteTarget common_internal_route_target = 2;
+  // Route targets imported on DPU VRFs in addition to the per-VPC ones.
+  repeated common.RouteTarget additional_route_target_imports = 3;
+  // Named routing profiles, sorted by name.
+  repeated NamedRoutingProfile routing_profiles = 4;
+  // Whether nico-api allocates a loopback address for each VPC VRF.
+  bool use_vpc_vrf_loopback = 5;
+}
+
+// SiteConfigFnnAdminVpc holds the fnn.admin_vpc settings.
+message SiteConfigFnnAdminVpc {
+  // Whether FNN applies to the admin network.
+  bool enabled = 1;
+  // Whether the admin host link is routed without an L2VNI or VLAN SVI.
+  bool l3_only = 2;
+  // VNI of the admin network VPC. Unset when fnn.admin_vpc does not set it.
+  optional uint32 vpc_vni = 3;
+  // Routing profile of the admin network. Always set.
+  NamedRoutingProfileConfig routing_profile = 4;
+}
+
+// SiteConfigNetworkSecurityGroup holds the network_security_group settings.
+message SiteConfigNetworkSecurityGroup {
+  // Maximum number of rules a network security group expands to.
+  uint32 max_network_security_group_size = 1;
+  // Whether network security groups may enable stateful egress.
+  bool stateful_acls_enabled = 2;
+  // Rules applied before the rules of every network security group, in
+  // declared order. A rule is reported as declared, so its priority can exceed
+  // the maximum for a rule of a network security group.
+  repeated NetworkSecurityGroupRuleAttributes policy_overrides = 3;
+}
+
+// HostNamingStrategy selects how nico-api derives new machine hostnames.
+enum HostNamingStrategy {
+  HOST_NAMING_STRATEGY_UNSPECIFIED = 0;
+  // From the interface's IP address, such as 10-1-2-3.
+  HOST_NAMING_STRATEGY_IP_ADDRESS = 1;
+  // From the machine's hardware serial number.
+  HOST_NAMING_STRATEGY_SERIAL_NUMBER = 2;
+  // From each interface's own MAC address.
+  HOST_NAMING_STRATEGY_MAC_ADDRESS = 3;
+  // A stable adjective-noun handle, such as wholesale-walrus.
+  HOST_NAMING_STRATEGY_FUN = 4;
+}
+
+// VpcPeeringPolicy selects which VPC peerings the site configuration allows.
+enum VpcPeeringPolicy {
+  VPC_PEERING_POLICY_UNSPECIFIED = 0;
+  // Only VPCs with compatible network virtualization capabilities can peer.
+  VPC_PEERING_POLICY_EXCLUSIVE = 1;
+  // Deprecated compatibility value. Behaves as VPC_PEERING_POLICY_EXCLUSIVE.
+  VPC_PEERING_POLICY_MIXED = 2;
+  // VPC peering is not allowed.
+  VPC_PEERING_POLICY_NONE = 3;
+}
+
+// ComputeAllocationEnforcement selects how nico-api applies compute
+// allocations to new instance requests.
+enum ComputeAllocationEnforcement {
+  COMPUTE_ALLOCATION_ENFORCEMENT_UNSPECIFIED = 0;
+  // Never reject a request. Log what enforcement would have done.
+  COMPUTE_ALLOCATION_ENFORCEMENT_WARN_ONLY = 1;
+  // Enforce only for a tenant that has allocations.
+  COMPUTE_ALLOCATION_ENFORCEMENT_ENFORCE_IF_PRESENT = 2;
+  // Always enforce. A tenant without allocations has its request rejected.
+  COMPUTE_ALLOCATION_ENFORCEMENT_ALWAYS = 3;
+}
+
+// ListenMode selects the transport mode of the gRPC API server.
+enum ListenMode {
+  LISTEN_MODE_UNSPECIFIED = 0;
+  // Plaintext HTTP/1.1, without TLS.
+  LISTEN_MODE_PLAINTEXT_HTTP1 = 1;
+  // Plaintext HTTP/2, without TLS.
+  LISTEN_MODE_PLAINTEXT_HTTP2 = 2;
+  // TLS-encrypted connections.
+  LISTEN_MODE_TLS = 3;
+}
+
+// BgpLeafSessionPassword selects the source of leaf ToR BGP session passwords.
+enum BgpLeafSessionPassword {
+  BGP_LEAF_SESSION_PASSWORD_UNSPECIFIED = 0;
+  // One site-wide password, read from the credentials store.
+  BGP_LEAF_SESSION_PASSWORD_SITE_WIDE = 1;
+}
+
+// BmcBackend selects the client that BMC operations run through.
+enum BmcBackend {
+  BMC_BACKEND_UNSPECIFIED = 0;
+  // libredfish clients.
+  BMC_BACKEND_LIBREDFISH = 1;
+  // The drivers selected for each BMC by the driver rules.
+  BMC_BACKEND_DRIVERS = 2;
+}
+
+// BiosProfileType selects a BIOS profile.
+enum BiosProfileType {
+  BIOS_PROFILE_TYPE_UNSPECIFIED = 0;
+  BIOS_PROFILE_TYPE_PERFORMANCE = 1;
+  BIOS_PROFILE_TYPE_POWER_EFFICIENCY = 2;
+}
+
+// BmcVendor names the vendor of a BMC.
+enum BmcVendor {
+  BMC_VENDOR_UNSPECIFIED = 0;
+  BMC_VENDOR_LENOVO = 1;
+  BMC_VENDOR_LENOVO_AMI = 2;
+  BMC_VENDOR_GIGA_COMPUTING = 3;
+  BMC_VENDOR_DELL = 4;
+  BMC_VENDOR_SUPERMICRO = 5;
+  BMC_VENDOR_HPE = 6;
+  BMC_VENDOR_NVIDIA = 7;
+  BMC_VENDOR_LITEON = 8;
+  BMC_VENDOR_DELTA = 9;
+  BMC_VENDOR_SUSHY = 10;
+  // A vendor name that nico-api does not recognize.
+  BMC_VENDOR_UNKNOWN = 11;
+}
+
 // GetRmsVersionRequest asks nico-api to forward a GetVersion call to its RMS backend.
 message GetRmsVersionRequest {
 }
@@ -2282,6 +2854,10 @@ message GetRmsVersionResponse {
   string version = 1;
 }
 
+// RuntimeConfig is the configuration summary that Version reports when
+// display_config is set. Version answers callers that present no client
+// certificate, so do not add configuration here. Report it through SiteConfig
+// instead, which GetSiteConfig returns to authorized callers only.
 message RuntimeConfig {
   option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";

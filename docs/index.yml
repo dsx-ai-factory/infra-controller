@@ -568,6 +568,8 @@ navigation:
                   path: automation/ansible/modules/service_account_info.md
                 - page: site
                   path: automation/ansible/modules/site.md
+                - page: site_config_info
+                  path: automation/ansible/modules/site_config_info.md
                 - page: site_explorer_endpoint_action
                   path: automation/ansible/modules/site_explorer_endpoint_action.md
                 - page: site_explorer_endpoint_info

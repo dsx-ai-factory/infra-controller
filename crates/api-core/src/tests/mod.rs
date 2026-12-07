@@ -103,6 +103,7 @@ mod resource_pool;
 mod resource_pool_inspection;
 mod rest_vpc_completion;
 mod routing_profiles;
+mod site_config;
 mod site_explorer;
 mod site_prefix;
 mod sku;

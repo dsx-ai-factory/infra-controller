@@ -46,6 +46,7 @@ use tracing_subscriber::EnvFilter;
 use super::Api;
 use crate::api::metrics::ApiMetricsEmitter;
 use crate::cfg::file::CarbideConfig;
+use crate::cfg::site_config::DeclaredObjects;
 use crate::dynamic_settings::DynamicSettings;
 use crate::ethernet_virtualization::{EthVirtData, SiteFabricPrefixList};
 use crate::logging::level_filter::ActiveLevel;
@@ -357,6 +358,7 @@ impl TestApiBuilder {
         Api {
             instrumentation: self.instrumentation,
             dpf_sdk: self.dpf_sdk,
+            declared_objects: DeclaredObjects::resolve(&runtime_config, None),
             runtime_config,
             credential_manager,
             certificate_provider,

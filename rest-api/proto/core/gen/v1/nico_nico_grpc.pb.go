@@ -24,6 +24,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	Forge_Version_FullMethodName                                            = "/forge.Forge/Version"
+	Forge_GetSiteConfig_FullMethodName                                      = "/forge.Forge/GetSiteConfig"
 	Forge_GetRmsVersion_FullMethodName                                      = "/forge.Forge/GetRmsVersion"
 	Forge_GetRmsJobStatus_FullMethodName                                    = "/forge.Forge/GetRmsJobStatus"
 	Forge_StreamConsoleLogs_FullMethodName                                  = "/forge.Forge/StreamConsoleLogs"
@@ -609,6 +610,16 @@ const (
 type ForgeClient interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(ctx context.Context, in *VersionRequest, opts ...grpc.CallOption) (*BuildInfo, error)
+	// Returns the site configuration of this nico-api instance: the
+	// configuration it loaded at startup, with secrets removed. A value changes
+	// only when nico-api restarts with a changed configuration file or
+	// CARBIDE_API_ environment variable. Requires an authorized caller. Returns
+	// Internal when a declared pool range or policy override has no reportable
+	// form, with a message that names the configuration key.
+	// Returns PermissionDenied on older nico-api servers that predate
+	// this RPC: the RBAC middleware rejects unknown RPC names with HTTP 403
+	// before gRPC dispatch, so Unimplemented is never reached on those servers.
+	GetSiteConfig(ctx context.Context, in *GetSiteConfigRequest, opts ...grpc.CallOption) (*SiteConfig, error)
 	// What version is the RMS backend running?
 	// Returns Unavailable if RMS is not configured on this nico-api instance.
 	// Returns PermissionDenied on older nico-api servers that predate this RPC:
@@ -1891,6 +1902,16 @@ func (c *forgeClient) Version(ctx context.Context, in *VersionRequest, opts ...g
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(BuildInfo)
 	err := c.cc.Invoke(ctx, Forge_Version_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetSiteConfig(ctx context.Context, in *GetSiteConfigRequest, opts ...grpc.CallOption) (*SiteConfig, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SiteConfig)
+	err := c.cc.Invoke(ctx, Forge_GetSiteConfig_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7620,6 +7641,16 @@ func (c *forgeClient) RemoveExternalValidationHold(ctx context.Context, in *Remo
 type ForgeServer interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(context.Context, *VersionRequest) (*BuildInfo, error)
+	// Returns the site configuration of this nico-api instance: the
+	// configuration it loaded at startup, with secrets removed. A value changes
+	// only when nico-api restarts with a changed configuration file or
+	// CARBIDE_API_ environment variable. Requires an authorized caller. Returns
+	// Internal when a declared pool range or policy override has no reportable
+	// form, with a message that names the configuration key.
+	// Returns PermissionDenied on older nico-api servers that predate
+	// this RPC: the RBAC middleware rejects unknown RPC names with HTTP 403
+	// before gRPC dispatch, so Unimplemented is never reached on those servers.
+	GetSiteConfig(context.Context, *GetSiteConfigRequest) (*SiteConfig, error)
 	// What version is the RMS backend running?
 	// Returns Unavailable if RMS is not configured on this nico-api instance.
 	// Returns PermissionDenied on older nico-api servers that predate this RPC:
@@ -8899,6 +8930,9 @@ type UnimplementedForgeServer struct{}
 
 func (UnimplementedForgeServer) Version(context.Context, *VersionRequest) (*BuildInfo, error) {
 	return nil, status.Error(codes.Unimplemented, "method Version not implemented")
+}
+func (UnimplementedForgeServer) GetSiteConfig(context.Context, *GetSiteConfigRequest) (*SiteConfig, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetSiteConfig not implemented")
 }
 func (UnimplementedForgeServer) GetRmsVersion(context.Context, *GetRmsVersionRequest) (*GetRmsVersionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetRmsVersion not implemented")
@@ -10641,6 +10675,24 @@ func _Forge_Version_Handler(srv interface{}, ctx context.Context, dec func(inter
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).Version(ctx, req.(*VersionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetSiteConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetSiteConfigRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetSiteConfig(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetSiteConfig_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetSiteConfig(ctx, req.(*GetSiteConfigRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -20879,6 +20931,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Version",
 			Handler:    _Forge_Version_Handler,
+		},
+		{
+			MethodName: "GetSiteConfig",
+			Handler:    _Forge_GetSiteConfig_Handler,
 		},
 		{
 			MethodName: "GetRmsVersion",
