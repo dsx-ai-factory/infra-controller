@@ -38,10 +38,11 @@ pub use capabilities::{
     Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl, BootController,
     BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, BootProgressTypes, Console,
     ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus, Dpu, DpuStatus,
-    EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent, FirmwareUpload, HostPrivilegeLevel,
-    Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
-    ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError, Power,
-    RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus,
+    EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent, FirmwareFile, FirmwareUpload,
+    HostPrivilegeLevel, Lockdown, LockdownDesiredState, LockdownScope, LockdownState,
+    LockdownStatus, ManagerSettings, ManagerSettingsDiff, ManagerSettingsStatus, NicMode,
+    NonEmptyBytes, NonEmptyBytesError, Power, RshimState, SecureBoot, SecureBootStatus,
+    SshShellSpec, Storage, SuperNic, TimeStatus,
 };
 pub use error::{AuthError, PlatformError};
 pub use identity::{

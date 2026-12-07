@@ -37,9 +37,6 @@ use crate::observe::observe;
 /// The message of a `Scheduled` iDRAC job that will never start.
 const JOB_INITIALIZATION_FAILURE: &str = "Job processing initialization failure.";
 
-/// The message by which a task hands its work to the job named in its first argument.
-const TRANSITIONED_TO_JOB: &str = "Update.1.0.OperationTransitionedToJob";
-
 impl<B: Bmc + 'static> ConnectedBmc<B>
 where
     B::Error: ClassifyBmcError,
@@ -207,7 +204,8 @@ enum TaskPoll {
 /// while the work runs and, once it finishes, with the operation's own
 /// response, such as Supermicro's `{"Success": …}`; a 4xx then means the
 /// operation was rejected, except a 404 or 410, which means the monitor is
-/// gone rather than that the work failed.
+/// gone rather than that the work failed, and a 408 or 429, which asks for the
+/// poll to be retried.
 fn task_poll(
     polled: Result<ModificationResponse<Value>, PlatformError>,
 ) -> Result<TaskPoll, PlatformError> {
@@ -228,10 +226,12 @@ fn task_poll(
             status: status @ 400..=499,
             message,
             ..
-        }) if !matches!(status, 404 | 410) => Ok(TaskPoll::Status(OperationStatus::Failed {
-            state: format!("HTTP {status}"),
-            message: Some(message),
-        })),
+        }) if !matches!(status, 404 | 408 | 410 | 429) => {
+            Ok(TaskPoll::Status(OperationStatus::Failed {
+                state: format!("HTTP {status}"),
+                message: Some(message),
+            }))
+        }
         Err(error) => Err(error),
     }
 }
@@ -246,12 +246,17 @@ fn is_task(body: &Value) -> bool {
         || body.get("TaskState").is_some()
 }
 
-/// The job a task handed its work to, if it did.
+/// The job a task handed its work to, if it did, named in the first argument
+/// of its `OperationTransitionedToJob` message. The Update registry version in
+/// the message id varies: Lenovo XCC2 sends `Update.1.0`, XCC3 `Update.1.0.1`.
 fn transitioned_job(task: &Task) -> Option<ODataId> {
     task.messages
         .iter()
         .flatten()
-        .find(|message| message.message_id == TRANSITIONED_TO_JOB)?
+        .find(|message| {
+            message.message_id.starts_with("Update.")
+                && message.message_id.ends_with(".OperationTransitionedToJob")
+        })?
         .message_args
         .as_ref()?
         .first()
