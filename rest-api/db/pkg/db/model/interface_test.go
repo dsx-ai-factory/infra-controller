@@ -1495,6 +1495,10 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 	_, err = ifcd.Update(ctx, nil, InterfaceUpdateInput{
 		InterfaceID:          ifc.ID,
 		SecondaryVpcPrefixID: &secondaryVpcPrefix.ID,
+		MacAddress:           cutil.GetPtr("02:00:00:00:00:01"),
+		Device:               cutil.GetPtr("BlueField"),
+		DeviceInstance:       cutil.GetPtr(1),
+		VirtualFunctionID:    cutil.GetPtr(2),
 	})
 	require.NoError(t, err)
 	deletedIfc, err := ifcd.Create(ctx, nil, InterfaceCreateInput{
@@ -1564,6 +1568,13 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 			verifyChildSpanner: true,
 		},
 		{
+			desc: "can clear observed MAC address, device and virtual function ID",
+			dao:  ifcd,
+			input: InterfaceClearInput{
+				InterfaceID: ifc.ID, MacAddress: true, Device: true, DeviceInstance: true, VirtualFunctionID: true,
+			},
+		},
+		{
 			desc:  "can clear soft-delete timestamp",
 			dao:   ifcd,
 			input: InterfaceClearInput{InterfaceID: deletedIfc.ID, Deleted: true},
@@ -1580,6 +1591,12 @@ func TestInterfaceSQLDAO_Clear(t *testing.T) {
 			}
 
 			assert.Nil(t, got.Deleted)
+			if tc.input.MacAddress {
+				assert.Nil(t, got.MacAddress)
+				assert.Nil(t, got.Device)
+				assert.Nil(t, got.DeviceInstance)
+				assert.Nil(t, got.VirtualFunctionID)
+			}
 			assert.Equal(t, tc.expectRequestedIP, got.RequestedIpAddress)
 			assert.Equal(t, tc.expectRouting, got.InlineRoutingProfile)
 			assert.Equal(t, tc.expectSecondaryID, got.SecondaryVpcPrefixID)

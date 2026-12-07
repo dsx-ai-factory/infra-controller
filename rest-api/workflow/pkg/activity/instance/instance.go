@@ -67,14 +67,18 @@ func getDevicelessInterfaceKey(networkResourceID string, isPhysical bool, virtua
 // siteInterfaceKey returns the key that matches a Site Interface config to its REST
 // Interface during inventory reconciliation, or "" if the config selects no network.
 func siteInterfaceKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
+	if interfaceConfig == nil {
+		return ""
+	}
+	isPhysical := interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
+	var virtualFunctionID *int
+	if interfaceConfig.VirtualFunctionId != nil {
+		virtualFunctionID = cwutil.GetPtr(int(*interfaceConfig.VirtualFunctionId))
+	}
 	deviceInstanceId := ""
 	if interfaceConfig.Device != nil {
-		deviceInstanceId = fmt.Sprintf("%s-%d", *interfaceConfig.Device, interfaceConfig.DeviceInstance)
-		if interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION {
-			deviceInstanceId = fmt.Sprintf("%s-physical", deviceInstanceId)
-		} else {
-			deviceInstanceId = fmt.Sprintf("%s-virtual-%d", deviceInstanceId, *interfaceConfig.VirtualFunctionId)
-		}
+		// Core allocates a virtual function ID the config omits.
+		deviceInstanceId = getDevicelessInterfaceKey(fmt.Sprintf("%s-%d", *interfaceConfig.Device, interfaceConfig.DeviceInstance), isPhysical, virtualFunctionID)
 	}
 
 	switch networkDetails := interfaceConfig.NetworkDetails.(type) {
@@ -84,26 +88,22 @@ func siteInterfaceKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
 			return deviceInstanceId
 		}
 		// Device-less FNN interface
-		var virtualFunctionID *int
-		if interfaceConfig.VirtualFunctionId != nil {
-			value := int(*interfaceConfig.VirtualFunctionId)
-			virtualFunctionID = &value
+		vpcPrefixID := networkDetails.VpcPrefixId.GetValue()
+		if vpcPrefixID == "" {
+			return ""
 		}
-		isPhysical := interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
-		return getDevicelessInterfaceKey(networkDetails.VpcPrefixId.Value, isPhysical, virtualFunctionID)
+		return getDevicelessInterfaceKey(vpcPrefixID, isPhysical, virtualFunctionID)
 	case *corev1.InstanceInterfaceConfig_SegmentId:
-		return networkDetails.SegmentId.Value
+		return networkDetails.SegmentId.GetValue()
 	case *corev1.InstanceInterfaceConfig_Vpc:
 		if interfaceConfig.Device != nil {
 			return deviceInstanceId
 		}
-		if networkDetails.Vpc != nil && networkDetails.Vpc.VpcId != nil {
-			return "vpc-" + networkDetails.Vpc.VpcId.Value
+		if vpcID := networkDetails.Vpc.GetVpcId().GetValue(); vpcID != "" {
+			return "vpc-" + vpcID
 		}
 	case nil:
-		if interfaceConfig.NetworkSegmentId != nil {
-			return interfaceConfig.NetworkSegmentId.Value
-		}
+		return interfaceConfig.GetNetworkSegmentId().GetValue()
 	}
 	return ""
 }
@@ -490,8 +490,26 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				continue
 			}
 
+			siteInterfaceKeyCounts := map[string]int{}
+			for _, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
+				siteInterfaceKeyCounts[siteInterfaceKey(interfaceConfig)]++
+			}
+
 			// Build a lookup map from persisted interface intent.
 			interfaceMap := map[string]*cdbm.Interface{}
+			// registerFunctionKeys maps an Interface by its function on a device or VPC Prefix.
+			// Core allocates a virtual function ID the config omits, so a stored ID also maps
+			// the key without it, unless more than one Site config uses that key.
+			registerFunctionKeys := func(networkResourceID string, ifc *cdbm.Interface) {
+				interfaceMap[getDevicelessInterfaceKey(networkResourceID, ifc.IsPhysical, ifc.VirtualFunctionID)] = ifc
+				if ifc.IsPhysical || ifc.VirtualFunctionID == nil {
+					return
+				}
+				key := getDevicelessInterfaceKey(networkResourceID, false, nil)
+				if _, taken := interfaceMap[key]; !taken && siteInterfaceKeyCounts[key] == 1 {
+					interfaceMap[key] = ifc
+				}
+			}
 			for _, ifc := range interfaces {
 				curIfc := ifc
 
@@ -511,21 +529,17 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					// Build multi DPU interface map where the same network selector can have multiple interfaces
 					if (ifc.VpcID != nil || ifc.VpcPrefixID != nil) && ifc.Device != nil {
 						// Multi DPU interface
-						deviceInstanceId := fmt.Sprintf("%s-%d", *ifc.Device, 0)
+						deviceInstance := 0
 						if ifc.DeviceInstance != nil {
-							deviceInstanceId = fmt.Sprintf("%s-%d", *ifc.Device, *ifc.DeviceInstance)
+							deviceInstance = *ifc.DeviceInstance
 						}
-						if ifc.IsPhysical {
-							deviceInstanceId = fmt.Sprintf("%s-physical", deviceInstanceId)
-						} else {
-							deviceInstanceId = fmt.Sprintf("%s-virtual-%d", deviceInstanceId, *ifc.VirtualFunctionID)
-						}
-						interfaceMap[deviceInstanceId] = &curIfc
-					} else if ifc.VpcID == nil && ifc.VpcPrefixID != nil {
-						// Device-less FNN interfaces may share a VPC Prefix, so include
-						// the function identity in the reconciliation key.
-						key := getDevicelessInterfaceKey(ifc.VpcPrefixID.String(), ifc.IsPhysical, ifc.VirtualFunctionID)
-						interfaceMap[key] = &curIfc
+						registerFunctionKeys(fmt.Sprintf("%s-%d", *ifc.Device, deviceInstance), &curIfc)
+					}
+					// Status reports a device for a device-less FNN Interface too, so it stays
+					// registered by its VPC Prefix. Such Interfaces may share a VPC Prefix, so
+					// include the function identity in the reconciliation key.
+					if ifc.VpcID == nil && ifc.VpcPrefixID != nil {
+						registerFunctionKeys(ifc.VpcPrefixID.String(), &curIfc)
 					}
 
 					if ifc.SubnetID != nil && ifc.Status != cdbm.InterfaceStatusDeleting {
@@ -542,13 +556,11 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 			}
 
-			siteInterfaceKeyCounts := map[string]int{}
-			for _, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
-				siteInterfaceKeyCounts[siteInterfaceKey(interfaceConfig)]++
-			}
-
 			// Update DB cache for each Interface based on the Interface Config and Status
 			for idx, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
+				if interfaceConfig == nil {
+					continue
+				}
 				_, usesVpcSelection := interfaceConfig.NetworkDetails.(*corev1.InstanceInterfaceConfig_Vpc)
 
 				// Match the controller config to its persisted REST interface intent.
@@ -1586,8 +1598,9 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 }
 
 // createOrUpdateInterfaceFromSite recovers an Interface the Site reports for an existing
-// Instance. The Interface's Subnet, VPC Prefix, or VPC must belong to the Instance's Site
-// and Tenant, and a Subnet must be in the Instance's VPC. Returns nil when skipped.
+// Instance. The Interface's Subnet, VPC Prefix, or VPC must belong to the Instance's Site.
+// A Subnet must also belong to the Instance's Tenant and VPC, while a VPC Prefix or VPC may
+// belong to another Tenant, as REST allows for cross-Tenant Interfaces. Returns nil when skipped.
 func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
@@ -1692,14 +1705,6 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		if serr != nil {
 			return nil, fmt.Errorf("unable to recover Interface: failed to retrieve Interfaces, DB error: %w", serr)
 		}
-		// Until the Site applies an update, its config still lists the Interfaces the update removed.
-		for i := range interfaces {
-			if interfaces[i].Deleted == nil && interfaces[i].Status == cdbm.InterfaceStatusDeleting {
-				logger.Info().Msg("not recovering Interface yet because an Instance update is removing Interfaces")
-				return nil, nil
-			}
-		}
-
 		switch {
 		case segmentID != nil:
 			subnets, _, rerr := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
@@ -1727,8 +1732,8 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				}
 				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve VPC Prefix, DB error: %w", rerr)
 			}
-			if vpcPrefix.SiteID != site.ID || vpcPrefix.TenantID != lockedInstance.TenantID {
-				logger.Warn().Msgf("unable to recover Interface: VPC Prefix %s differs in Site or Tenant from Instance", input.VpcPrefixID)
+			if vpcPrefix.SiteID != site.ID {
+				logger.Warn().Msgf("unable to recover Interface: VPC Prefix %s belongs to a different Site", input.VpcPrefixID)
 				return nil, nil
 			}
 		default:
@@ -1743,8 +1748,8 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				logger.Warn().Msgf("unable to recover Interface: no VPC was found for Controller ID: %s", controllerVpcID)
 				return nil, nil
 			}
-			if vpcs[0].TenantID != lockedInstance.TenantID {
-				logger.Warn().Msgf("unable to recover Interface: VPC for Controller ID %s belongs to a different Tenant", controllerVpcID)
+			if vpcs[0].IsCreationPendingOrRejected() {
+				logger.Warn().Msgf("unable to recover Interface: VPC creation for Controller ID %s does not establish ownership of the Site VPC", controllerVpcID)
 				return nil, nil
 			}
 			input.VpcID = &vpcs[0].ID
@@ -1773,14 +1778,23 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				}
 			}
 			if ifc.Deleted == nil {
-				active = ifc
-				break
+				// Prefer an active entry an Instance update is not removing.
+				if active == nil || active.Status == cdbm.InterfaceStatusDeleting {
+					active = ifc
+				}
+				continue
 			}
 			if deleted == nil || ifc.Deleted.After(*deleted.Deleted) {
 				deleted = ifc
 			}
 		}
 		if active != nil {
+			// Until the Site applies an update, its config still lists the Interface the update
+			// is removing. Reconciling it would move the entry back to Ready.
+			if active.Status == cdbm.InterfaceStatusDeleting {
+				logger.Info().Str("Interface ID", active.ID.String()).Msg("not recovering Interface because an Instance update is removing it")
+				return nil, nil
+			}
 			return active, nil
 		}
 		if deleted != nil {
@@ -1788,13 +1802,36 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				logger.Info().Msg("not undeleting Interface yet because it was deleted within the inventory staleness window")
 				return nil, nil
 			}
-			if _, clearErr := interfaceDAO.Clear(ctx, tx, cdbm.InterfaceClearInput{InterfaceID: deleted.ID, Deleted: true}); clearErr != nil {
+			// Reset what the deleted entry last observed or was configured with, so it does not
+			// outlive the undelete when this pass does not reconcile the Interface's status. A VPC
+			// selection resolves its VPC Prefix again, while a VPC Prefix Interface is matched by it.
+			_, clearErr := interfaceDAO.Clear(ctx, tx, cdbm.InterfaceClearInput{
+				InterfaceID:          deleted.ID,
+				Deleted:              true,
+				VpcPrefixID:          input.VpcID != nil,
+				SecondaryVpcPrefixID: true,
+				MacAddress:           true,
+				Device:               input.Device == nil,
+				DeviceInstance:       input.DeviceInstance == nil,
+				VirtualFunctionID:    input.VirtualFunctionID == nil,
+				RequestedIpAddress:   input.RequestedIpAddress == nil,
+				InlineRoutingProfile: input.InlineRoutingProfile == nil,
+			})
+			if clearErr != nil {
 				return nil, fmt.Errorf("unable to recover Interface: failed to undelete Interface, DB error: %w", clearErr)
 			}
 			// Inventory deletes Interfaces from Deleting, which would queue the row for deletion again.
 			restored, updateErr := interfaceDAO.Update(ctx, tx, cdbm.InterfaceUpdateInput{
-				InterfaceID: deleted.ID,
-				Status:      cwutil.GetPtr(cdbm.InterfaceStatusPending),
+				InterfaceID:          deleted.ID,
+				Status:               cwutil.GetPtr(cdbm.InterfaceStatusPending),
+				VpcIPFamilyMode:      input.VpcIPFamilyMode,
+				Device:               input.Device,
+				DeviceInstance:       input.DeviceInstance,
+				VirtualFunctionID:    input.VirtualFunctionID,
+				RequestedIpAddress:   input.RequestedIpAddress,
+				InlineRoutingProfile: input.InlineRoutingProfile,
+				IpAddresses:          []string{},
+				IPPrefixes:           []string{},
 			})
 			if updateErr != nil {
 				return nil, fmt.Errorf("unable to recover Interface: failed to reset Interface status, DB error: %w", updateErr)

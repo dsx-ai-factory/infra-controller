@@ -2505,6 +2505,93 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 
 	mtc4 := &tmocks.Client{}
 
+	// Site 5: Interfaces the Site reports, recovered or matched during inventory reconciliation.
+	ifcRecovery := newInterfaceRecoveryFixture(t, ctx, dbSession)
+	recoveryMac := "02:00:00:00:00:01"
+	segmentInterfaceConfig := &corev1.InstanceInterfaceConfig{
+		FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+		NetworkDetails: &corev1.InstanceInterfaceConfig_SegmentId{SegmentId: &corev1.NetworkSegmentId{Value: ifcRecovery.segmentID.String()}},
+	}
+	vpcSelectionConfig := func(functionType corev1.InterfaceFunctionType) *corev1.InstanceInterfaceConfig {
+		return &corev1.InstanceInterfaceConfig{
+			FunctionType: functionType,
+			NetworkDetails: &corev1.InstanceInterfaceConfig_Vpc{Vpc: &corev1.InstanceInterfaceVpcSelection{
+				VpcId:      &corev1.VpcId{Value: ifcRecovery.vpc.ControllerVpcID.String()},
+				FamilyMode: corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
+			}},
+		}
+	}
+	// Recovery skips a config with an IPv6 interface configuration, so only the reconciliation
+	// map can match the Interfaces these configs select.
+	vpcPrefixConfigWithoutRecovery := func(functionType corev1.InterfaceFunctionType, device *string) *corev1.InstanceInterfaceConfig {
+		return &corev1.InstanceInterfaceConfig{
+			FunctionType:        functionType,
+			NetworkDetails:      &corev1.InstanceInterfaceConfig_VpcPrefixId{VpcPrefixId: &corev1.VpcPrefixId{Value: ifcRecovery.vpcPrefix.ID.String()}},
+			Device:              device,
+			Ipv6InterfaceConfig: &corev1.InstanceInterfaceIpv6Config{},
+		}
+	}
+
+	// A Subnet Interface REST does not have.
+	ifcRecoverSubnetInst := ifcRecovery.addInstance(t, ctx, dbSession, "test-instance-recover-subnet")
+	// Device-less VPC selections that share a VPC have no key that identifies either alone.
+	ifcRecoverSharedVpcInst := ifcRecovery.addInstance(t, ctx, dbSession, "test-instance-recover-shared-vpc")
+	// A device-bound virtual function whose ID Core allocated, so its config has none.
+	ifcCoreAllocatedVfInst := ifcRecovery.addInstance(t, ctx, dbSession, "test-instance-core-allocated-vf")
+	ifcCoreAllocatedVf, err := ifcDAO.Create(ctx, nil, cdbm.InterfaceCreateInput{
+		InstanceID: ifcCoreAllocatedVfInst.ID, VpcPrefixID: &ifcRecovery.vpcPrefix.ID, Device: cutil.GetPtr("BlueField"),
+		DeviceInstance: cutil.GetPtr(0), VirtualFunctionID: cutil.GetPtr(3), Status: cdbm.InterfaceStatusPending, CreatedBy: ifcRecovery.user.ID,
+	})
+	require.NoError(t, err)
+	// A device-less VPC Prefix Interface whose device an earlier status reported.
+	ifcObservedDeviceInst := ifcRecovery.addInstance(t, ctx, dbSession, "test-instance-observed-device")
+	ifcObservedDevice, err := ifcDAO.Create(ctx, nil, cdbm.InterfaceCreateInput{
+		InstanceID: ifcObservedDeviceInst.ID, VpcPrefixID: &ifcRecovery.vpcPrefix.ID, IsPhysical: true, Device: cutil.GetPtr("BlueField"),
+		DeviceInstance: cutil.GetPtr(0), Status: cdbm.InterfaceStatusPending, CreatedBy: ifcRecovery.user.ID,
+	})
+	require.NoError(t, err)
+	_, err = dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE site_id = ?", time.Now().Add(-2*cutil.DefaultInventoryReceiptInterval), ifcRecovery.site.ID)
+	require.NoError(t, err)
+
+	recoveryInstance := func(instance *cdbm.Instance, configs []*corev1.InstanceInterfaceConfig, statuses []*corev1.InstanceInterfaceStatus) *corev1.Instance {
+		return &corev1.Instance{
+			Id:     &corev1.InstanceId{Value: instance.ID.String()},
+			Config: &corev1.InstanceConfig{Network: &corev1.InstanceNetworkConfig{Interfaces: configs}},
+			Status: &corev1.InstanceStatus{
+				Tenant:  &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
+				Network: &corev1.InstanceNetworkStatus{ConfigsSynced: corev1.SyncState_SYNCED, Interfaces: statuses},
+			},
+		}
+	}
+	ifcRecoveryInventory := &corev1.InstanceInventory{Instances: []*corev1.Instance{
+		recoveryInstance(ifcRecoverSubnetInst,
+			[]*corev1.InstanceInterfaceConfig{segmentInterfaceConfig},
+			[]*corev1.InstanceInterfaceStatus{{MacAddress: &recoveryMac}}),
+		recoveryInstance(ifcRecoverSharedVpcInst,
+			[]*corev1.InstanceInterfaceConfig{
+				vpcSelectionConfig(corev1.InterfaceFunctionType_PHYSICAL_FUNCTION),
+				vpcSelectionConfig(corev1.InterfaceFunctionType_VIRTUAL_FUNCTION),
+			},
+			[]*corev1.InstanceInterfaceStatus{{MacAddress: &recoveryMac}, {MacAddress: &recoveryMac}}),
+		recoveryInstance(ifcCoreAllocatedVfInst,
+			[]*corev1.InstanceInterfaceConfig{vpcPrefixConfigWithoutRecovery(corev1.InterfaceFunctionType_VIRTUAL_FUNCTION, cutil.GetPtr("BlueField"))},
+			[]*corev1.InstanceInterfaceStatus{{MacAddress: &recoveryMac, Device: cutil.GetPtr("BlueField"), VirtualFunctionId: cutil.GetPtr(uint32(3))}}),
+		recoveryInstance(ifcObservedDeviceInst,
+			[]*corev1.InstanceInterfaceConfig{vpcPrefixConfigWithoutRecovery(corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, nil)},
+			[]*corev1.InstanceInterfaceStatus{{MacAddress: &recoveryMac, Device: cutil.GetPtr("BlueField")}}),
+	}}
+	// reconciledToReady checks that the Site's status reached the Interface.
+	reconciledToReady := func(want *cdbm.Interface) func(*testing.T, []cdbm.Interface) {
+		return func(t *testing.T, interfaces []cdbm.Interface) {
+			require.Len(t, interfaces, 1)
+			if want != nil {
+				assert.Equal(t, want.ID, interfaces[0].ID)
+			}
+			assert.Equal(t, cdbm.InterfaceStatusReady, interfaces[0].Status)
+			assert.Equal(t, &recoveryMac, interfaces[0].MacAddress)
+		}
+	}
+
 	assert.NotNil(t, tSiteClientPool)
 
 	wtc := &tmocks.Client{}
@@ -2552,13 +2639,15 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		updatedDpuExtServiceDeployments       []*cdbm.DpuExtensionServiceDeployment
 		deletedDpuExtServiceDeployments       []*cdbm.DpuExtensionServiceDeployment
 		recoveredDpuExtServiceDeployments     []recoveredDpuExtensionServiceDeployment
-		readyNVLinkInterfaces                 []*cdbm.NVLinkInterface
-		deletedNVLinkInterfaces               []*cdbm.NVLinkInterface
-		deletingNVLinkInterfaces              []*cdbm.NVLinkInterface
-		requiredMetadataUpdate                bool
-		metadataInstanceUpdate                *cdbm.Instance
-		tpmCertificateUpdatedInstance         *cdbm.Instance
-		expectErr                             bool
+		// reconciledInterfaces checks each Instance's Interfaces after inventory reconciliation.
+		reconciledInterfaces          map[uuid.UUID]func(t *testing.T, interfaces []cdbm.Interface)
+		readyNVLinkInterfaces         []*cdbm.NVLinkInterface
+		deletedNVLinkInterfaces       []*cdbm.NVLinkInterface
+		deletingNVLinkInterfaces      []*cdbm.NVLinkInterface
+		requiredMetadataUpdate        bool
+		metadataInstanceUpdate        *cdbm.Instance
+		tpmCertificateUpdatedInstance *cdbm.Instance
+		expectErr                     bool
 	}{
 		{
 			name:              "test Instance inventory processing error, non-existent site",
@@ -2730,6 +2819,24 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 			deletedNVLinkInterfaces:  []*cdbm.NVLinkInterface{nvlifcDelA1, nvlifcDelB1, retiredIntermediate, nvlifcDelC1},
 			readyNVLinkInterfaces:    []*cdbm.NVLinkInterface{nvlifcDelA2, nvlifcDelB2},
 			deletingNVLinkInterfaces: []*cdbm.NVLinkInterface{nvlifcDelD1, nvlifcDelE1},
+		},
+		{
+			name:              "test Interface recovery and matching from Site inventory",
+			siteID:            ifcRecovery.site.ID,
+			clientPoolSiteID:  ifcRecovery.site.ID.String(),
+			clientPoolClient:  &tmocks.Client{},
+			instanceInventory: ifcRecoveryInventory,
+			reconciledInterfaces: map[uuid.UUID]func(t *testing.T, interfaces []cdbm.Interface){
+				ifcRecoverSubnetInst.ID: func(t *testing.T, interfaces []cdbm.Interface) {
+					reconciledToReady(nil)(t, interfaces)
+					assert.Equal(t, &ifcRecovery.subnet.ID, interfaces[0].SubnetID)
+				},
+				ifcRecoverSharedVpcInst.ID: func(t *testing.T, interfaces []cdbm.Interface) {
+					assert.Empty(t, interfaces)
+				},
+				ifcCoreAllocatedVfInst.ID: reconciledToReady(ifcCoreAllocatedVf),
+				ifcObservedDeviceInst.ID:  reconciledToReady(ifcObservedDevice),
+			},
 		},
 	}
 
@@ -3109,6 +3216,12 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				assert.Equal(t, expected.status, deployments[0].Status)
 			}
 
+			for instanceID, check := range tc.reconciledInterfaces {
+				interfaces, _, err := ifcDAO.GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				check(t, interfaces)
+			}
+
 			if tc.readyNVLinkInterfaces != nil {
 				for _, nvIfc := range tc.readyNVLinkInterfaces {
 					unvIfc, err := nvifcDAO.GetByID(ctx, nil, nvIfc.ID, nil)
@@ -3352,14 +3465,21 @@ func newInterfaceRecoveryFixture(t *testing.T, ctx context.Context, dbSession *c
 	f.tenant = util.TestBuildTenant(t, dbSession, "test-tenant", "test-tenant-org", nil, f.user)
 	f.vpc = util.TestBuildVpc(t, dbSession, f.ip, f.site, f.tenant, "test-vpc")
 	f.vpc.ControllerVpcID = cutil.GetPtr(uuid.New())
-	_, err := dbSession.DB.NewUpdate().Model(f.vpc).Column("controller_vpc_id").WherePK().Exec(ctx)
+	f.vpc.Status = cdbm.VpcStatusReady
+	_, err := dbSession.DB.NewUpdate().Model(f.vpc).Column("controller_vpc_id", "status").WherePK().Exec(ctx)
 	require.NoError(t, err)
 	f.subnet = util.TestBuildSubnet(t, dbSession, f.tenant, f.vpc, "test-subnet", cdbm.SubnetStatusReady, &f.segmentID)
 	f.vpcPrefix = util.TestBuildVPCPrefix(t, dbSession, "test-vpc-prefix", f.site, f.tenant, f.vpc.ID, nil, cutil.GetPtr("192.0.2.0/28"), cutil.GetPtr(28), cdbm.VpcPrefixStatusReady, f.user)
 
-	f.instance = &cdbm.Instance{
+	f.instance = f.addInstance(t, ctx, dbSession, "test-instance")
+	return f
+}
+
+// addInstance adds a Ready Instance with no Interfaces to the fixture's VPC.
+func (f *interfaceRecoveryFixture) addInstance(t *testing.T, ctx context.Context, dbSession *cdb.Session, name string) *cdbm.Instance {
+	instance := &cdbm.Instance{
 		ID:                       uuid.New(),
-		Name:                     "test-instance",
+		Name:                     name,
 		TenantID:                 f.tenant.ID,
 		InfrastructureProviderID: f.ip.ID,
 		SiteID:                   f.site.ID,
@@ -3368,10 +3488,10 @@ func newInterfaceRecoveryFixture(t *testing.T, ctx context.Context, dbSession *c
 		Status:                   cdbm.InstanceStatusReady,
 		CreatedBy:                f.user.ID,
 	}
-	f.instance.ControllerInstanceID = &f.instance.ID
-	_, err = dbSession.DB.NewInsert().Model(f.instance).Exec(ctx)
+	instance.ControllerInstanceID = &instance.ID
+	_, err := dbSession.DB.NewInsert().Model(instance).Exec(ctx)
 	require.NoError(t, err)
-	return f
+	return instance
 }
 
 func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
@@ -3482,6 +3602,67 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			},
 		},
 		{
+			name:   "restores VPC selection with the reported family mode, resetting what it last observed",
+			config: vpcConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				ifc := createInterface(t, ctx, dbSession, f, cdbm.InterfaceCreateInput{
+					VpcID: &f.vpc.ID, VpcIPFamilyMode: cutil.GetPtr(cdbm.InterfaceVpcIPFamilyModeIPv4Only), VpcPrefixID: &f.vpcPrefix.ID,
+					IsPhysical: true, Device: observedDevice, DeviceInstance: cutil.GetPtr(1), RequestedIpAddress: cutil.GetPtr("192.0.2.9"),
+					InlineRoutingProfile: &cdbm.InterfaceInlineRoutingProfile{}, Status: cdbm.InterfaceStatusDeleting,
+				})
+				interfaceDAO := cdbm.NewInterfaceDAO(dbSession)
+				_, err := interfaceDAO.Update(ctx, nil, cdbm.InterfaceUpdateInput{
+					InterfaceID: ifc.ID, SecondaryVpcPrefixID: &f.vpcPrefix.ID, MacAddress: cutil.GetPtr("02:00:00:00:00:09"),
+					IpAddresses: []string{"192.0.2.9"}, IPPrefixes: []string{"192.0.2.9/32"},
+				})
+				require.NoError(t, err)
+				require.NoError(t, interfaceDAO.Delete(ctx, nil, ifc.ID))
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Interface)(nil), ifc.ID)
+				return ifc
+			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.Equal(t, cutil.GetPtr(cdbm.InterfaceVpcIPFamilyModeDualStack), ifc.VpcIPFamilyMode)
+				assert.Nil(t, ifc.VpcPrefixID)
+				assert.Nil(t, ifc.SecondaryVpcPrefixID)
+				assert.Nil(t, ifc.MacAddress)
+				assert.Nil(t, ifc.Device)
+				assert.Nil(t, ifc.DeviceInstance)
+				assert.Nil(t, ifc.RequestedIpAddress)
+				assert.Nil(t, ifc.InlineRoutingProfile)
+				assert.Empty(t, ifc.IPAddresses)
+				assert.Empty(t, ifc.IPPrefixes)
+			},
+		},
+		{
+			name: "restores VPC Prefix Interface with its VPC Prefix and the reported config",
+			config: func(f *interfaceRecoveryFixture) *corev1.InstanceInterfaceConfig {
+				return &corev1.InstanceInterfaceConfig{
+					FunctionType:      corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+					NetworkDetails:    &corev1.InstanceInterfaceConfig_VpcPrefixId{VpcPrefixId: &corev1.VpcPrefixId{Value: f.vpcPrefix.ID.String()}},
+					Device:            cutil.GetPtr("BlueField"),
+					DeviceInstance:    1,
+					VirtualFunctionId: cutil.GetPtr(uint32(2)),
+					IpAddress:         cutil.GetPtr("192.0.2.5"),
+				}
+			},
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				ifc := createInterface(t, ctx, dbSession, f, cdbm.InterfaceCreateInput{
+					VpcPrefixID: &f.vpcPrefix.ID, Device: cutil.GetPtr("BlueField"), DeviceInstance: cutil.GetPtr(1), VirtualFunctionID: cutil.GetPtr(2),
+					RequestedIpAddress: cutil.GetPtr("192.0.2.9"), Status: cdbm.InterfaceStatusDeleting,
+				})
+				require.NoError(t, cdbm.NewInterfaceDAO(dbSession).Delete(ctx, nil, ifc.ID))
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Interface)(nil), ifc.ID)
+				return ifc
+			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.Equal(t, &f.vpcPrefix.ID, ifc.VpcPrefixID)
+				assert.Equal(t, cutil.GetPtr("BlueField"), ifc.Device)
+				assert.Equal(t, cutil.GetPtr(1), ifc.DeviceInstance)
+				assert.Equal(t, cutil.GetPtr(2), ifc.VirtualFunctionID)
+				assert.Equal(t, cutil.GetPtr("192.0.2.5"), ifc.RequestedIpAddress)
+			},
+		},
+		{
 			name:   "defers recently soft-deleted Interface",
 			config: segmentConfig,
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
@@ -3581,11 +3762,31 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			},
 		},
 		{
-			name:   "skips while an Instance update is removing an Interface",
+			name:   "skips an Interface an Instance update is removing",
+			config: segmentConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				createSubnetInterface(t, ctx, dbSession, f, cdbm.InterfaceStatusDeleting)
+				return nil
+			},
+		},
+		{
+			name:   "returns the active Interface an Instance update is not removing",
+			config: segmentConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				createSubnetInterface(t, ctx, dbSession, f, cdbm.InterfaceStatusDeleting)
+				return createSubnetInterface(t, ctx, dbSession, f, cdbm.InterfaceStatusPending)
+			},
+			want: returnsExisting,
+		},
+		{
+			name:   "recovers while an Instance update removes a different Interface",
 			config: vpcConfig,
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
 				createSubnetInterface(t, ctx, dbSession, f, cdbm.InterfaceStatusDeleting)
 				return nil
+			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.Equal(t, &f.vpc.ID, ifc.VpcID)
 			},
 		},
 		{
@@ -3617,7 +3818,7 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			},
 		},
 		{
-			name:   "skips VPC Prefix owned by another Tenant",
+			name:   "recovers cross-Tenant VPC Prefix Interface",
 			config: vpcPrefixConfig,
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
 				f.vpcPrefix.TenantID = otherTenant(t, dbSession, f).ID
@@ -3625,13 +3826,29 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 				require.NoError(t, err)
 				return nil
 			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.Equal(t, &f.vpcPrefix.ID, ifc.VpcPrefixID)
+			},
 		},
 		{
-			name:   "skips VPC owned by another Tenant",
+			name:   "recovers cross-Tenant VPC selection",
 			config: vpcConfig,
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
 				f.vpc.TenantID = otherTenant(t, dbSession, f).ID
 				_, err := dbSession.DB.NewUpdate().Model(f.vpc).Column("tenant_id").WherePK().Exec(ctx)
+				require.NoError(t, err)
+				return nil
+			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.Equal(t, &f.vpc.ID, ifc.VpcID)
+			},
+		},
+		{
+			name:   "skips VPC whose creation is pending",
+			config: vpcConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				f.vpc.Status = cdbm.VpcStatusPending
+				_, err := dbSession.DB.NewUpdate().Model(f.vpc).Column("status").WherePK().Exec(ctx)
 				require.NoError(t, err)
 				return nil
 			},
@@ -3712,95 +3929,6 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, ifc.ID, repeated.ID)
-		})
-	}
-}
-
-func TestManageInstance_UpdateInstancesInDBRecoversInterfaces(t *testing.T) {
-	const reportedMac = "02:00:00:00:00:01"
-
-	tests := []struct {
-		name       string
-		interfaces func(f *interfaceRecoveryFixture) []*corev1.InstanceInterfaceConfig
-		want       func(t *testing.T, f *interfaceRecoveryFixture, interfaces []cdbm.Interface)
-	}{
-		{
-			name: "inventory reconciles recovered Subnet Interface in the same pass",
-			interfaces: func(f *interfaceRecoveryFixture) []*corev1.InstanceInterfaceConfig {
-				return []*corev1.InstanceInterfaceConfig{{
-					FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
-					NetworkDetails: &corev1.InstanceInterfaceConfig_SegmentId{SegmentId: &corev1.NetworkSegmentId{Value: f.segmentID.String()}},
-				}}
-			},
-			want: func(t *testing.T, f *interfaceRecoveryFixture, interfaces []cdbm.Interface) {
-				require.Len(t, interfaces, 1)
-				require.NotNil(t, interfaces[0].SubnetID)
-				assert.Equal(t, f.subnet.ID, *interfaces[0].SubnetID)
-				assert.Equal(t, cdbm.InterfaceStatusReady, interfaces[0].Status)
-				assert.Equal(t, cutil.GetPtr(reportedMac), interfaces[0].MacAddress)
-			},
-		},
-		{
-			name: "skips device-less VPC selections that share a VPC",
-			interfaces: func(f *interfaceRecoveryFixture) []*corev1.InstanceInterfaceConfig {
-				selection := func(functionType corev1.InterfaceFunctionType) *corev1.InstanceInterfaceConfig {
-					return &corev1.InstanceInterfaceConfig{
-						FunctionType: functionType,
-						NetworkDetails: &corev1.InstanceInterfaceConfig_Vpc{Vpc: &corev1.InstanceInterfaceVpcSelection{
-							VpcId:      &corev1.VpcId{Value: f.vpc.ControllerVpcID.String()},
-							FamilyMode: corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
-						}},
-					}
-				}
-				return []*corev1.InstanceInterfaceConfig{
-					selection(corev1.InterfaceFunctionType_PHYSICAL_FUNCTION),
-					selection(corev1.InterfaceFunctionType_VIRTUAL_FUNCTION),
-				}
-			},
-			want: func(t *testing.T, f *interfaceRecoveryFixture, interfaces []cdbm.Interface) {
-				assert.Empty(t, interfaces)
-			},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			dbSession := util.TestInitDB(t)
-			t.Cleanup(func() {
-				dbSession.Close()
-			})
-			util.TestSetupSchema(t, dbSession)
-
-			f := newInterfaceRecoveryFixture(t, ctx, dbSession)
-			util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
-
-			configs := tc.interfaces(f)
-			statuses := make([]*corev1.InstanceInterfaceStatus, 0, len(configs))
-			for range configs {
-				statuses = append(statuses, &corev1.InstanceInterfaceStatus{MacAddress: cutil.GetPtr(reportedMac)})
-			}
-			inventory := &corev1.InstanceInventory{Instances: []*corev1.Instance{{
-				Id:     &corev1.InstanceId{Value: f.instance.ID.String()},
-				Config: &corev1.InstanceConfig{Network: &corev1.InstanceNetworkConfig{Interfaces: configs}},
-				Status: &corev1.InstanceStatus{
-					Tenant: &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
-					Network: &corev1.InstanceNetworkStatus{
-						ConfigsSynced: corev1.SyncState_SYNCED,
-						Interfaces:    statuses,
-					},
-				},
-			}}}
-
-			siteClientPool := testTemporalSiteClientPool(t)
-			siteClientPool.IDClientMap[f.site.ID.String()] = &tmocks.Client{}
-			manager := NewManageInstance(dbSession, siteClientPool, &tmocks.Client{}, config.GetTestConfig())
-			_, err := manager.UpdateInstancesInDB(ctx, f.site.ID, inventory)
-			require.NoError(t, err)
-
-			interfaces, _, err := cdbm.NewInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
-			require.NoError(t, err)
-			tc.want(t, f, interfaces)
 		})
 	}
 }

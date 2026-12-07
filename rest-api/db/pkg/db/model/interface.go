@@ -254,6 +254,10 @@ type InterfaceClearInput struct {
 	SecondaryVpcPrefixID bool
 	RequestedIpAddress   bool
 	InlineRoutingProfile bool
+	MacAddress           bool
+	Device               bool
+	DeviceInstance       bool
+	VirtualFunctionID    bool
 	// Deleted clears the soft-delete timestamp.
 	Deleted bool
 }
@@ -763,6 +767,22 @@ func (ifcd InterfaceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input Interfac
 	if input.InlineRoutingProfile {
 		i.InlineRoutingProfile = nil
 		updatedFields = append(updatedFields, "inline_routing_profile")
+	}
+	if input.MacAddress {
+		i.MacAddress = nil
+		updatedFields = append(updatedFields, "mac_address")
+	}
+	if input.Device {
+		i.Device = nil
+		updatedFields = append(updatedFields, "device")
+	}
+	if input.DeviceInstance {
+		i.DeviceInstance = nil
+		updatedFields = append(updatedFields, "device_instance")
+	}
+	if input.VirtualFunctionID {
+		i.VirtualFunctionID = nil
+		updatedFields = append(updatedFields, "virtual_function_id")
 	}
 	if input.Deleted {
 		i.Deleted = nil
