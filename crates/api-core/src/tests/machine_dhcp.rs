@@ -1196,6 +1196,54 @@ async fn test_dhcp_checks_expected_device_against_locked_interface(
     Ok(())
 }
 
+/// Machine cleanup clears the owner columns of an interface but keeps its
+/// association type. Once the lease is released, the undeclared MAC must not
+/// get a new address.
+#[crate::sqlx_test]
+async fn test_dhcp_checks_expected_device_after_owner_cleanup(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env_with_dhcp_expiry(pool.clone()).await;
+    let underlay_segment = env
+        .underlay_segment
+        .expect("test environment should have an underlay segment");
+    let relay = FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY.ip();
+    let mac: MacAddress = "7A:7B:7C:7D:7E:5D".parse()?;
+
+    let lease = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(mac, relay).tonic_request())
+        .await?
+        .into_inner();
+    ignore_unexpected_devices(&pool, underlay_segment).await?;
+    env.api
+        .expire_dhcp_lease(tonic::Request::new(ExpireDhcpLeaseRequest {
+            ip_address: lease.address,
+            mac_address: Some(mac.to_string()),
+        }))
+        .await?;
+    let (interface_id, _) = interface_addresses_for_mac(&pool, mac).await?;
+
+    // The state that cleanup_machine_by_id leaves behind.
+    let mut txn = pool.txn_begin().await?;
+    sqlx::query("UPDATE machine_interfaces SET association_type = 'Machine' WHERE id = $1")
+        .bind(interface_id)
+        .execute(&mut *txn)
+        .await?;
+    txn.commit().await?;
+
+    let error = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(mac, relay).tonic_request())
+        .await
+        .expect_err("a MAC without an owner or a declaration must not get an address");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    let (_, addresses) = interface_addresses_for_mac(&pool, mac).await?;
+    assert!(addresses.is_empty());
+
+    Ok(())
+}
+
 #[crate::sqlx_test]
 // This test exercises DHCP through the compatibility fields sent to older agents.
 #[allow(deprecated)]
