@@ -461,17 +461,17 @@ nicocli ip-block create --data '{
 }'
 ```
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `name` | yes | IP Block name, 2 to 256 characters |
-| `siteId` | yes | Site that owns the range |
+| Field  | Required | Description |
+| :----- | :------: | :---------- |
+| `name` | yes | IP block name, 2 to 256 characters |
+| `siteId` | yes | UUID of the site that owns the range |
 | `routingType` | yes | `Public` or `DatacenterOnly` |
-| `prefix` | yes | IPv4 or IPv6 network address |
+| `prefix` | yes | Network address in the family specified by `protocolVersion`, with host bits set to zero for the specified prefix length |
 | `prefixLength` | yes | 1 to 32 for IPv4, 1 to 128 for IPv6 |
 | `protocolVersion` | yes | `IPv4` or `IPv6` |
 | `description` | no | Free-form description |
 
-The API rejects a range that overlaps an existing Site IP Block. Note the returned IP Block ID, which is the `resourceTypeId` for the network allocation.
+The API returns HTTP 409 if the range overlaps an existing provider-owned site IP block, including across routing types. If the API indicates that fabric inventory is updating, retry when reconciliation finishes. Use the ID returned by a successful create as the `resourceTypeId` for the network allocation.
 
 ### Creating a Network Allocation
 
