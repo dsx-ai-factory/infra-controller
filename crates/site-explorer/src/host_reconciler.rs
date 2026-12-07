@@ -35,6 +35,7 @@ use model::site_explorer::{
     EndpointExplorationReport, EndpointType, ExploredDpu, ExploredManagedHost,
 };
 use sqlx::{PgConnection, PgPool};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::boot_interfaces::{initial_selection_source, zero_dpu_primary_mac};
@@ -60,6 +61,8 @@ pub(super) struct HostReconciler {
     resource_pool_registry: ResourcePoolRegistry,
     common_pools: Arc<CommonPools>,
     pub(super) preparation_cancel_token: CancellationToken,
+    #[cfg(feature = "test-support")]
+    pub(super) predicted_host_admission_requested: Notify,
 }
 
 impl db::TransactionVending for HostReconciler {
@@ -88,6 +91,8 @@ impl HostReconciler {
             resource_pool_registry,
             common_pools,
             preparation_cancel_token: CancellationToken::new(),
+            #[cfg(feature = "test-support")]
+            predicted_host_admission_requested: Notify::new(),
         }
     }
 
@@ -228,6 +233,8 @@ impl HostReconciler {
             // Release the read transaction before waiting for admission so the
             // queue cannot occupy pool connections. Revalidate after the wait.
             txn.rollback().await?;
+            #[cfg(feature = "test-support")]
+            self.predicted_host_admission_requested.notify_one();
             _admin_admission = Some(db::machine_interface::admin_lock_admission().await);
             txn = self.txn_begin().await?;
             if !matches!(
