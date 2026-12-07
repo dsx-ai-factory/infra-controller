@@ -1304,7 +1304,7 @@ async fn reconcile_unassociated_expected_interface_settings(
 /// `association_type` is checked together with every ownership column because
 /// this predicate protects ExpectedMachine reconciliation from changing
 /// already-managed interface settings.
-pub fn interface_is_unassociated(interface: &MachineInterfaceSnapshot) -> bool {
+fn interface_is_unassociated(interface: &MachineInterfaceSnapshot) -> bool {
     matches!(
         interface.association_type,
         Some(InterfaceAssociationType::None)
