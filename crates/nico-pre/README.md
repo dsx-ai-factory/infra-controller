@@ -31,11 +31,13 @@ crate is the foundation: the site-definition schema, the decision register compi
 ```bash
 (set -o noclobber; cargo run -q -p nico-pre -- site-def --template > site-def.yaml)   # a new site definition to fill in: every key with its meaning, REQUIRED where a value is due; the subshell's noclobber refuses to overwrite one that exists
 (set -o noclobber; cargo run -q -p nico-pre -- site-def --template --site-def site-def.yaml > site-def.refreshed.yaml)   # an existing file's values carried into a fresh template, written beside it to inspect before replacing the original; a failed run leaves an empty file to delete before retrying
+cargo run -q -p nico-pre -- site-def --fill site-def.yaml   # experimental: answer every REQUIRED and every decision at the prompt, saved as you go; Enter takes a decision's recommended option, s leaves a key for later (an unpinned decision is read from the collaterals); validate is the separate step
 cargo run -q -p nico-pre -- decisions   # print the register: every decision, its options and default
 cargo run -q -p nico-pre -- checks                          # every check by id, implemented or not; --format md writes CHECKS.md
 cargo run -q -p nico-pre -- decisions --template   # print a decisions: section for site-def.yaml, to fill in
 cargo run -q -p nico-pre -- validate --site-def crates/nico-pre/examples/site-def.yaml   # the gate alone: site-def.yaml checks, no checklist
 cargo run -q -p nico-pre -- config --site-def crates/nico-pre/examples/site-def.yaml   # a pre-flight run: the gate, then the config checklist
+cargo run -q -p nico-pre -- config --site-def crates/nico-pre/examples/site-def.yaml --show-derived   # instead of the checks: what they compute from the site definition (each controller's ASN, loopback and control-plane /31, the pools, the segments, the service VIPs); -o json for a map
 ```
 
 The site-definition schema is documented key by key in [`SITE-DEF.md`](SITE-DEF.md).

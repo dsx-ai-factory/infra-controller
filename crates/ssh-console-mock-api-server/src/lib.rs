@@ -42,6 +42,7 @@ pub struct MockHost {
     pub sys_vendor: &'static str,
     pub bmc_ip: IpAddr,
     pub serial_console_ssh_port: Option<u16>,
+    pub serial_console_ipmi_port: Option<u16>,
     pub ipmi_port: Option<u16>,
     pub bmc_user: String,
     pub bmc_password: String,

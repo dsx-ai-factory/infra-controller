@@ -60,10 +60,10 @@ type RackGroup struct {
 }
 
 type Member struct {
-	CartridgeIndex uint32 `json:"cartridgeIndex"`
-	Type           string `json:"type"`
-	Manufacturer   string `json:"manufacturer"`
-	ID             string `json:"id"`
+	Position     uint32 `json:"position"`
+	Type         string `json:"type"`
+	Manufacturer string `json:"manufacturer"`
+	ID           string `json:"id"`
 }
 
 // DeviceKind is a served device's kind, on the wire in serde snake_case.

@@ -2132,7 +2132,7 @@ async fn test_dpu_discovery_rolls_back_when_a_new_group_member_is_busy(
     .await?;
     db::machine::create(
         setup.as_mut(),
-        Some(&env.common_pools),
+        Some((&env.common_pools, &env.api.instrumentation)),
         &member_id,
         ManagedHostState::Ready,
         None,

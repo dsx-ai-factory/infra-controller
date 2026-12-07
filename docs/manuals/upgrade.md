@@ -142,13 +142,16 @@ kubectl get svc -A -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.
     > pre-upgrade-vips.txt
 ```
 
-On a site with Vault, verify that it is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Skip this check only when no `vault` release is installed:
+On a site with Vault, verify that every Vault pod is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Check each pod, not only `vault-0`: after a failover, the active node can be any pod in the cluster, and `vault-0` may be a standby. Skip this check only when no `vault` release is installed:
 
 ```bash
-kubectl exec -n vault vault-0 -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized"
+for pod in vault-0 vault-1 vault-2; do
+    echo "${pod}:"
+    kubectl exec -n vault "${pod}" -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized|HA Mode"
+done
 ```
 
-Both should show `Initialized true` and `Sealed false`.
+Every pod should show `Initialized true` and `Sealed false`. Exactly one pod shows `HA Mode active`, and the others show `HA Mode standby`. Note which pod is active, because it is not necessarily `vault-0`.
 
 ### Pull the new release
 
@@ -586,6 +589,10 @@ NICo 2.5 adds `Drive` components and the `upgradeScript` field to the Host Firmw
 
 Finish upgrading a Site's Core and Site Agent before configuring drive firmware or upgrade scripts for it. Refer to [Drive firmware through the API](../operations/firmware-updates/configuration.md#drive-firmware-through-the-api).
 
+### 2.4 → 2.5: Kea 3.0 LTS
+
+The DHCP runtime and NICo hook move to Kea 3.0 LTS in [issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084). Single IPv4 catch-all deployments whose retained leases use subnet ID `1` can upgrade directly, making that ID explicit; no preparation release or Core database change is required. Follow [Upgrade Kea to 3.0 LTS](../provisioning/kea-lts-upgrade.md) to preserve subnet IDs and replace obsolete hook-path and catch-all-pool overrides. Operator-owned IPv4 raw configurations and external ConfigMaps need those changes plus explicit cache and threading settings. Ship their GitOps source updates with the matching hook and daemon images; Kea 2.x hooks are incompatible. Preserve custom lease filenames where configured and the server identity. The stock IPv4 chart has no lease volume: release tooling must provide lease retention and writer coordination before applying the guide's retained-storage backup and rollback procedure. Exercise upgrade, renewal, and rollback before rollout. An image revert alone does not establish lease-format compatibility.
+
 ### 2.3 → 2.4: Standalone Temporal/Keycloak PostgreSQL deprecated
 
 <Warning>
@@ -730,6 +737,8 @@ For NICo Core and REST, the Helm release is rolled back in-place, and the databa
 The database dumps from the [pre-upgrade checklist](#back-up-the-databases) are the rollback foundation: `nico-pg-cluster` holds `nico_system_nico` (NICo Core), `nico_rest` (NICo REST), `flow`, and any retained `psm` or `nsm` databases from a predecessor bundled-manager deployment. The `temporal`, `temporal_visibility`, and `keycloak` databases are there too, unless the Site still runs the standalone `postgres` StatefulSet. Restoring means replaying the SQL against a clean instance (`psql -f <dump>.sql`).
 
 Re-running `setup.sh` with the prior image tags alone is **not** a complete rollback if the new version's migrations already ran. Restore the database dumps first, then deploy the prior version.
+
+For persistent Kea lease storage, also follow the [Kea recovery procedure](../provisioning/kea-lts-upgrade.md#deployment-and-recovery) before restoring older DHCP images. Database dumps do not include memfiles, and allocations made since the lease backup must be reconciled before restoring it.
 
 If you have upgraded to
 [asynchronous peering deletion](#upgrades-that-introduce-asynchronous-peering-deletion),

@@ -1673,10 +1673,11 @@ pub enum PerObjectStateMetricObjectType {
     SpdmAttestation,
     IbPartition,
     NvlinkDomain,
+    ExtensionService,
 }
 
 impl PerObjectStateMetricObjectType {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Machine,
         Self::Switch,
         Self::Rack,
@@ -1686,6 +1687,7 @@ impl PerObjectStateMetricObjectType {
         Self::SpdmAttestation,
         Self::IbPartition,
         Self::NvlinkDomain,
+        Self::ExtensionService,
     ];
 
     /// The `object_type` label token; must match what the controllers record.
@@ -1700,6 +1702,7 @@ impl PerObjectStateMetricObjectType {
             Self::SpdmAttestation => "spdm_attestation",
             Self::IbPartition => "ib_partition",
             Self::NvlinkDomain => "nvlink_domain",
+            Self::ExtensionService => "extension_service",
         }
     }
 }
@@ -2748,16 +2751,18 @@ pub struct DpfDeploymentConfig {
     /// Label key applied to DPUNode CRs for this deployment's node selector.
     pub node_label_key: String,
     /// Operator-declared SF ceiling per parent PF (default 126).
-    /// Must be positive and bounds the generated pool when BF3/generic BF4 service slots are enabled.
-    /// Ignored with zero slots; GB200 uses its fixed 128-SF profile and Astra ignores this field.
-    /// The platform's SF BAR size gives the allocation, not physical firmware qualification.
+    /// Must be positive and bounds the generated pool when BF3 or BF4 service slots are enabled.
+    /// Astra also applies it to nonzero independent SF headroom. Ignored with zero slots and
+    /// headroom on Astra, or zero slots on BF3/generic BF4; GB200 uses its fixed 128-SF profile.
+    /// BF4 uses 16 MiB per SF per PF; the ceiling declares an envelope, not physical qualification.
     #[serde(default = "default_dpf_max_sf_per_pf")]
     pub max_sf_per_pf: u32,
     /// Address families whose external DHCP CNI and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
-    /// BF3 GB200. Registration is enabled globally when any supported non-Astra
-    /// deployment enables a family; omission retains this deployment and any
-    /// derivative in the map with no enabled family.
+    /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
+    /// Registration is enabled globally when any supported deployment enables an
+    /// implemented family (IPv4 only). IPv6 registrations remain deferred.
+    /// Omission retains this deployment and any derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
     /// Optional per-deployment override of the mandatory Helm services. When set,
@@ -3965,34 +3970,15 @@ impl CarbideConfig {
             self.dpu_config.service_vpc_slot_count == 0 || self.site_global_vpc_vni.is_none(),
             "dpu_config.service_vpc_slot_count requires site_global_vpc_vni to be unset because service VPCs require distinct HBN VRFs"
         );
-        let supported_family_enabled = !self
+        let supported_family_enabled = self
             .dpf
             .deployments
-            .bf3
-            .service_vpc_enabled_address_families
-            .is_empty()
-            || self
-                .dpf
-                .deployments
-                .bf4_generic
-                .as_ref()
-                .is_some_and(|deployment| {
-                    !deployment.service_vpc_enabled_address_families.is_empty()
-                });
+            .all()
+            .iter()
+            .any(|(_, deployment)| !deployment.service_vpc_enabled_address_families.is_empty());
         eyre::ensure!(
             !supported_family_enabled || self.dpu_config.service_vpc_slot_count > 0,
             "dpf deployment service_vpc_enabled_address_families requires service_vpc_slot_count > 0"
-        );
-        eyre::ensure!(
-            self.dpf
-                .deployments
-                .bf4_astra
-                .as_ref()
-                .is_none_or(|deployment| deployment
-                    .service_vpc_enabled_address_families
-                    .is_empty()),
-            // xtask:allow-error-case: BF4 Astra is a deployment name
-            "BF4 Astra does not support service_vpc_enabled_address_families"
         );
         Ok(())
     }
@@ -5711,21 +5697,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn per_object_state_metrics_accepts_nvlink_domains() {
-        let config: PerObjectStateMetricsConfig = toml::from_str(
-            r#"enabled = true
-object_types = ["nvlink_domain"]"#,
-        )
-        .unwrap();
+    fn per_object_state_metrics_accepts_controller_types() {
+        for token in ["nvlink_domain", "extension_service"] {
+            let config: PerObjectStateMetricsConfig =
+                toml::from_str(&format!("enabled = true\nobject_types = [\"{token}\"]")).unwrap();
+            assert!(config.enabled);
+            assert_eq!(config.object_types.len(), 1);
+            let object_type = config.object_types[0];
+            assert_eq!(object_type.as_str(), token);
+            assert_eq!(serde_json::to_value(object_type).unwrap(), token);
+            assert!(
+                PerObjectStateMetricsConfig::default()
+                    .object_types
+                    .contains(&object_type)
+            );
+        }
+    }
+
+    #[test]
+    fn per_object_state_metrics_defaults_include_extension_services() {
+        let config: PerObjectStateMetricsConfig = toml::from_str("enabled = true").unwrap();
         assert!(config.enabled);
-        assert_eq!(config.object_types.len(), 1);
-        let domain = config.object_types[0];
-        assert_eq!(domain.as_str(), "nvlink_domain");
-        assert_eq!(serde_json::to_value(domain).unwrap(), "nvlink_domain");
         assert!(
-            PerObjectStateMetricsConfig::default()
+            config
                 .object_types
-                .contains(&domain)
+                .iter()
+                .any(|object_type| object_type.as_str() == "extension_service")
         );
     }
 
@@ -7152,7 +7149,7 @@ path = "credentials.yaml"
         );
     }
 
-    /// Verifies family enablement requires fixed capacity and excludes Astra deployments.
+    /// Verifies BF3 and Astra family enablement require fixed capacity and Astra does not enable BF3.
     /// These startup failures prevent a declaration from advertising infrastructure it cannot
     /// safely use.
     #[test]
@@ -7184,7 +7181,13 @@ path = "credentials.yaml"
         config.dpu_config.service_vpc_slot_count = 1;
         assert!(config.validate_service_vpc_slots().is_ok());
 
-        // Astra uses a separate networking model and must not opt into the slot-backed declaration.
+        // An Astra-only family declaration must satisfy the same fixed-slot requirement.
+        config
+            .dpf
+            .deployments
+            .bf3
+            .service_vpc_enabled_address_families = Default::default();
+        config.dpu_config.service_vpc_slot_count = 0;
         let astra = DpfDeploymentConfig {
             service_vpc_enabled_address_families: [ServiceVpcAddressFamily::Ipv4]
                 .into_iter()
@@ -7197,7 +7200,22 @@ path = "credentials.yaml"
                 .validate_service_vpc_slots()
                 .unwrap_err()
                 .to_string()
-                .contains("BF4 Astra")
+                .contains("requires service_vpc_slot_count > 0")
+        );
+
+        // One dormant slot enables Astra's declaration without authorizing either BF3 class.
+        config.dpu_config.service_vpc_slot_count = 1;
+        assert!(config.validate_service_vpc_slots().is_ok());
+        assert_eq!(
+            config.dpf.deployments.service_vpc_address_families(),
+            BTreeMap::from([
+                (DpuDeploymentType::Bf3, BTreeSet::new()),
+                (DpuDeploymentType::Bf3Gb200, BTreeSet::new()),
+                (
+                    DpuDeploymentType::Bf4Astra,
+                    BTreeSet::from([ServiceVpcAddressFamily::Ipv4])
+                ),
+            ])
         );
     }
 
@@ -7684,6 +7702,8 @@ path = "credentials.yaml"
             0
         );
         assert!(!config.dpu_config.allow_service_vpc_tenant_overlap);
+        // Omitted headroom must not change Astra's SF commitment.
+        assert_eq!(config.dpu_config.additional_managed_sf, 0);
         assert_eq!(config.dpf.deployments.bf3.max_sf_per_pf, 126);
         assert_eq!(config.listen, "[::]:1081".parse().unwrap());
         assert_eq!(config.metrics_endpoint, None);
@@ -9056,6 +9076,7 @@ additional_managed_sf = 2
 
     /// Verifies partial DPU blocks keep service-VPC defaults independent so setting slots,
     /// `additional_managed_sf`, or overlap cannot enable any omitted service-VPC setting.
+    /// Omitted headroom stays zero to avoid reserving Astra SFs without an explicit headroom setting.
     #[test]
     fn service_vpc_counts_default_independently() {
         value_scenarios!(
@@ -9066,19 +9087,20 @@ additional_managed_sf = 2
                     config.service_vpc_slot_count,
                     config.max_active_service_vpc_interfaces_per_dpu,
                     config.allow_service_vpc_tenant_overlap,
+                    config.additional_managed_sf,
                 )
             };
             "partial service configuration" {
-                // An explicitly empty block retains both disabled counts.
-                "" => (0, 0, false),
+                // An explicitly empty block retains both disabled counts and zero independent headroom.
+                "" => (0, 0, false, 0),
                 // Generic capacity remains independent of service-VPC provisioning and admission.
-                "additional_managed_sf = 5" => (0, 0, false),
+                "additional_managed_sf = 5" => (0, 0, false, 5),
                 // Slots may be provisioned before any endpoint admission is enabled.
-                "service_vpc_slot_count = 5" => (5, 0, false),
+                "service_vpc_slot_count = 5" => (5, 0, false, 0),
                 // Explicit false retains the same restrictive overlap policy as omission.
-                "allow_service_vpc_tenant_overlap = false" => (0, 0, false),
+                "allow_service_vpc_tenant_overlap = false" => (0, 0, false, 0),
                 // The overlap escape hatch is independent of physical service capacity.
-                "allow_service_vpc_tenant_overlap = true" => (0, 0, true),
+                "allow_service_vpc_tenant_overlap = true" => (0, 0, true, 0),
             }
         );
     }

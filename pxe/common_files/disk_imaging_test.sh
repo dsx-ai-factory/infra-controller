@@ -273,6 +273,11 @@ assert_parsed_argument \
 	'ds=nocloud-net;s=https://cloud.example/data?token=c=d' \
 	cloud_init_url \
 	'https://cloud.example/data?token=c=d'
+for argument in \
+	'ds=nocloud;s=https://cloud.example/seed/?token=a=b;h=qa-node;i=qa-instance' \
+	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;'; do
+	assert_parsed_argument "$argument" cloud_init_url 'https://cloud.example/seed/?token=a=b'
+done
 
 forge_test_user=
 forge_test_pass=
@@ -663,6 +668,29 @@ run_tls_policy_tests() (
 )
 run_tls_policy_tests || exit $?
 
+echo "cloud-init document URLs accept seed URLs with or without a trailing slash"
+run_cloud_init_url_tests() (
+	local cloud_init_function
+	cloud_init_function=$(declare -f add_cloud_init)
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-url-root}"
+	curl_download() {
+		printf '%s\n' "$1" >>"$temp_dir/cloud-url-requests"
+	}
+	local seed_url expected_requests
+	expected_requests=$(printf '%s\n' \
+		https://cloud.example/seed/user-data \
+		https://cloud.example/seed/meta-data \
+		https://cloud.example/seed/network-config)
+	for seed_url in https://cloud.example/seed https://cloud.example/seed/; do
+		cloud_init_url=$seed_url
+		: >"$temp_dir/cloud-url-requests"
+		add_cloud_init >/dev/null || exit 1
+		assert_eq "$seed_url document requests" "$expected_requests" \
+			"$(cat "$temp_dir/cloud-url-requests")"
+	done
+)
+run_cloud_init_url_tests || exit $?
+
 # Exercise main's cloud-init failure branch with all disk operations replaced.
 # Keep the real cloud-init downloader and its curl/tee status handling.
 echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
@@ -1031,6 +1059,57 @@ if get_distro_image >/dev/null 2>&1; then
 	fail "get_distro_image succeeded when the checksum was missing"
 fi
 assert_log_contains "not found in"
+
+for distro_name in ubuntu debian; do
+	case "$distro_name" in
+		ubuntu)
+			distro_version=22.04
+			image_name="ubuntu-22.04-server-cloudimg-$distro_arch.img"
+			digest_tool=sha256sum
+			;;
+		debian)
+			distro_version=12
+			image_name="debian-12-generic-$distro_arch-daily.qcow2"
+			digest_tool=sha512sum
+			;;
+	esac
+	printf 'target image\n' >"$image_name"
+	printf 'old image\n' >"$image_name.old"
+	good_digest=$("$digest_tool" "$image_name")
+	good_digest=${good_digest%% *}
+	bad_digest=$("$digest_tool" "$image_name.old")
+	bad_digest=${bad_digest%% *}
+	for manifest_case in neighbour text binary missing; do
+		echo "get_distro_image: $distro_name checksum $manifest_case"
+		marker='*'
+		if [ "$manifest_case" == text ]; then
+			marker=' '
+		fi
+		curl() {
+			: >shafile
+			if [ "$manifest_case" == neighbour ] || [ "$manifest_case" == missing ]; then
+				printf '%s *%s.old\n' "$bad_digest" "$image_name" >>shafile
+			fi
+			if [ "$manifest_case" != missing ]; then
+				printf '%s %s%s\n' "$good_digest" "$marker" "$image_name" >>shafile
+			fi
+		}
+		if [ "$manifest_case" == missing ]; then
+			if get_distro_image >/dev/null 2>&1; then
+				fail "$distro_name accepted a neighbouring filename without an exact entry"
+			fi
+			assert_eq "$distro_name missing checksum" "" "$image_sha"
+			assert_log_contains "Checksum for $image_name not found in"
+		else
+			get_distro_image >/dev/null 2>&1 || fail "$distro_name checksum lookup failed"
+			assert_eq "$distro_name $manifest_case checksum line" \
+				"$good_digest $marker$image_name" "$image_sha"
+			# Match main's argument splitting of the manifest line.
+			# shellcheck disable=SC2086
+			verify_sha $image_sha >/dev/null 2>&1 || fail "$distro_name image verification failed"
+		fi
+	done
+done
 
 popd >/dev/null || fail "cannot leave $distro_workdir"
 unset -f curl
