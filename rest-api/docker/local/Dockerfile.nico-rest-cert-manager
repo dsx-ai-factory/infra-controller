@@ -45,7 +45,7 @@ RUN VERSION=${VERSION} && \
         ./cmd/credsmgr
 
 # Final stage
-FROM nvcr.io/nvidia/distroless/go:v4.2.3@sha256:537925be7885b4681ac627aaa7adfa9fe722e694be98b6e6abd94984b9c0c49e AS final
+FROM nvcr.io/nvidia/distroless/go:v4.2.5@sha256:ac671abf62b809027a55338d70f93306c270f08840595165dcaf1a4255cda150 AS final
 
 WORKDIR /app
 
