@@ -28,7 +28,7 @@ use attestation::{
 };
 use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task, redfish_task_id};
 use bmc_platform::{
-    HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
+    BootController, HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
     LockdownState as PlatformLockdownState, OperationStatus, PlatformError, PowerState, ResetType,
     RshimState, SecureBootStatus, VendorJobId,
 };
@@ -1948,14 +1948,33 @@ impl MachineStateHandler {
 
                 match cleanup_state {
                     CleanupState::Init => {
-                        if mh_snapshot.host_snapshot.bmc_vendor().is_dell()
-                            && let Some(boss_controller_id) = bmc
-                                .storage()
-                                .map_err(|e| platform_error("storage", e.into()))?
-                                .boot_controller()
-                                .await
-                                .map_err(|e| platform_error("boot_controller", e))?
-                        {
+                        let boss_controller_id =
+                            if mh_snapshot.host_snapshot.bmc_vendor().is_dell() {
+                                match bmc
+                                    .storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))?
+                                {
+                                    Some(controller)
+                                        if boss_controller_reports_no_drives(&controller) =>
+                                    {
+                                        tracing::info!(
+                                            machine_id = %host_machine_id,
+                                            boss_controller_id = %controller.id,
+                                            "Skipping BOSS cleanup because the controller reports no drives",
+                                        );
+                                        None
+                                    }
+                                    Some(controller) => Some(controller.id),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+
+                        if let Some(boss_controller_id) = boss_controller_id {
                             let secure_erase_boss_state = match cleanup_context {
                                 CleanupContext::Deprovision | CleanupContext::Reset => {
                                     SecureEraseBossState::UnlockHost
@@ -1993,6 +2012,60 @@ impl MachineStateHandler {
                     } => {
                         let boss_controller_id =
                             secure_erase_boss_context.boss_controller_id.clone();
+
+                        let before_job = matches!(
+                            &secure_erase_boss_context.secure_erase_boss_state,
+                            SecureEraseBossState::UnlockHost
+                                | SecureEraseBossState::SecureEraseBoss
+                        ) && secure_erase_boss_context.secure_erase_jid.is_none();
+                        if before_job {
+                            let controller = async {
+                                bmc.storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))
+                            }
+                            .await;
+                            if let Err(error) = &controller {
+                                tracing::warn!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %boss_controller_id,
+                                    error = %error,
+                                    "Could not rediscover BOSS controller; continuing cleanup with saved controller ID",
+                                );
+                            }
+                            if let Ok(Some(controller)) = controller
+                                && controller.id == boss_controller_id
+                                && boss_controller_reports_no_drives(&controller)
+                            {
+                                if should_reenable_boss_lockdown(
+                                    *cleanup_context,
+                                    mh_snapshot.host_snapshot.host_profile.disable_lockdown,
+                                ) {
+                                    bmc.set_lockdown(
+                                        LockdownScope::BmcSystemLockdown,
+                                        LockdownDesiredState::Enabled,
+                                    )
+                                    .await
+                                    .map_err(|e| platform_error("set_idrac_lockdown", e))?;
+                                }
+
+                                tracing::info!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %controller.id,
+                                    "Skipping BOSS cleanup because the controller reports no drives",
+                                );
+
+                                let next_state = waiting_for_cleanup_state(
+                                    CleanupState::HostCleanup {
+                                        boss_controller_id: None,
+                                    },
+                                    *cleanup_context,
+                                );
+                                return Ok(StateHandlerOutcome::transition(next_state));
+                            }
+                        }
 
                         match secure_erase_boss_context.secure_erase_boss_state {
                             SecureEraseBossState::UnlockHost => {
@@ -3738,6 +3811,7 @@ impl StateHandler for MachineStateHandler {
         let service_vpc_reload_required =
             !matches!(mh_snapshot.managed_state, ManagedHostState::ForceDeletion)
                 && Box::pin(extension_services::service_vpc::reconcile(
+                    &ctx.services.instrumentation,
                     mh_snapshot,
                     &ctx.services.db_pool,
                     self.instance_handler.dpf_sdk.as_deref(),
@@ -6294,7 +6368,13 @@ impl DpuMachineStateHandler {
                     .await
                     .map_err(|e| platform_error("certificate_upload_status", e))?
                 {
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { percent_complete } => {
+                        return Ok(StateHandlerOutcome::wait(format!(
+                            "Waiting for certificate upload task {task_id} to complete{}",
+                            task_progress(percent_complete),
+                        )));
+                    }
+                    OperationStatus::AwaitingReset => {
                         return Ok(StateHandlerOutcome::wait(format!(
                             "Waiting for certificate upload task {task_id} to complete"
                         )));
@@ -10935,6 +11015,7 @@ impl StateHandler for InstanceStateHandler {
 
                     // Keep Admin loopbacks when returning the host to inventory.
                     release_vpc_dpu_loopback(
+                        &ctx.services.instrumentation,
                         mh_snapshot,
                         self.common_pools.as_deref(),
                         &ctx.services.resource_pool_registry,
@@ -11379,6 +11460,7 @@ async fn handle_instance_network_config_update_request(
                 release_network_segments_with_vpc_prefix(&resources_to_be_released, &mut txn)
                     .await?;
                 release_vpc_dpu_loopback_for_memberships(
+                    &ctx.services.instrumentation,
                     instance.id,
                     common_pools.as_deref(),
                     &ctx.services.resource_pool_registry,
@@ -11564,6 +11646,7 @@ fn check_instance_network_synced_and_dpu_healthy(
 /// Release each DPU's tenant loopbacks in the caller's transaction. Keep Admin
 /// loopbacks for the next tenant. Callers without pools skip loopback cleanup.
 pub async fn release_vpc_dpu_loopback(
+    instrumentation: &carbide_instrument::Instrumentation,
     mh_snapshot: &ManagedHostStateSnapshot,
     common_pools: Option<&CommonPools>,
     registry: &ResourcePoolRegistry,
@@ -11574,7 +11657,8 @@ pub async fn release_vpc_dpu_loopback(
     };
     for dpu in &mh_snapshot.dpu_snapshots {
         let removed = db::vpc_dpu_loopback::delete_for_dpu(&dpu.id, txn, false).await?;
-        release_removed_vpc_dpu_loopbacks(registry, common_pools, txn, removed).await?;
+        release_removed_vpc_dpu_loopbacks(instrumentation, registry, common_pools, txn, removed)
+            .await?;
     }
     Ok(())
 }
@@ -11590,6 +11674,7 @@ pub async fn release_vpc_dpu_loopback(
 /// mutation, preserving address → Instance → segment ordering and preventing
 /// endpoint publication between the membership read and loopback deletion.
 async fn release_vpc_dpu_loopback_for_memberships(
+    instrumentation: &carbide_instrument::Instrumentation,
     instance_id: InstanceId,
     common_pools: Option<&CommonPools>,
     registry: &ResourcePoolRegistry,
@@ -11609,7 +11694,7 @@ async fn release_vpc_dpu_loopback_for_memberships(
     )
     .await
     .map_err(loopback_cleanup_error)?;
-    release_removed_vpc_dpu_loopbacks(registry, common_pools, txn, removed)
+    release_removed_vpc_dpu_loopbacks(instrumentation, registry, common_pools, txn, removed)
         .await
         .map_err(loopback_cleanup_error)
 }
@@ -11626,6 +11711,7 @@ fn loopback_cleanup_error(error: impl std::fmt::Display) -> StateHandlerError {
 /// Integrated frees the value here. For a provider, recovery returns the grant
 /// after commit. Roll back the deletion if recording a release fails.
 pub async fn release_removed_vpc_dpu_loopbacks(
+    instrumentation: &carbide_instrument::Instrumentation,
     registry: &ResourcePoolRegistry,
     common_pools: &CommonPools,
     txn: &mut db::Transaction<'_>,
@@ -11635,11 +11721,12 @@ pub async fn release_removed_vpc_dpu_loopbacks(
         let dpu_id = association.dpu_id.to_string();
         registry
             .release_value(
+                instrumentation,
                 &common_pools.ethernet.pool_vpc_dpu_loopback_ip,
                 txn,
                 association.loopback_ip,
-                model::resource_pool::OwnerType::Machine,
                 AllocationOwnerIds {
+                    owner_type: model::resource_pool::OwnerType::Machine,
                     entity_id: &dpu_id,
                     integrated_owner: IntegratedAllocationOwner::Known(&dpu_id),
                 },
@@ -14330,6 +14417,11 @@ fn should_reenable_boss_lockdown(cleanup_context: CleanupContext, disable_lockdo
     ) && !disable_lockdown
 }
 
+/// Returns whether the boot controller explicitly reports no drives.
+fn boss_controller_reports_no_drives(controller: &BootController) -> bool {
+    controller.drive_count == Some(0)
+}
+
 fn handle_boss_controller_job_error(
     boss_controller_id: String,
     iterations: u32,
@@ -14462,7 +14554,7 @@ async fn wait_for_boss_controller_job_to_scheduled(
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
             );
         }
-        OperationStatus::Running => {
+        OperationStatus::Running { .. } => {
             return Ok(StateHandlerOutcome::wait(format!(
                 "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
             )));
@@ -14601,9 +14693,11 @@ async fn wait_for_boss_controller_job_to_complete(
             )
         }
         // The job is still running (hopefully...); wait for the job to complete
-        OperationStatus::Running | OperationStatus::AwaitingReset => Ok(StateHandlerOutcome::wait(
-            format!("waiting for job {job_id} to complete; current state: {job_status:#?}"),
-        )),
+        OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
+            Ok(StateHandlerOutcome::wait(format!(
+                "waiting for job {job_id} to complete; current state: {job_status:#?}"
+            )))
+        }
     }
 }
 
@@ -15874,7 +15968,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running => {
+                    OperationStatus::Running { .. } => {
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
                         )));
@@ -15960,7 +16054,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
                         // Job is still running, wait for completion
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to complete; current state: {job_status:#?}"

@@ -177,3 +177,57 @@ fn vendor_job_ids_reject_empty_values() {
     }
     assert!("JID_42".parse::<VendorJobId>().is_ok());
 }
+
+#[test]
+fn task_id_encoding_round_trips_losslessly_for_tasks_and_task_monitors() {
+    let plain_task = OperationReference::RedfishTask {
+        uri: "/redfish/v1/TaskService/Tasks/95".to_string().into(),
+        retry_after_seconds: None,
+        task: None,
+    };
+    let encoded = plain_task.encode_task_id();
+    assert_eq!(encoded, "95");
+    assert_eq!(
+        OperationReference::decode_task_id(&encoded).expect("decode plain task"),
+        plain_task
+    );
+
+    // Pin the exact JSON shape so serde renames cannot silently break persisted rows.
+    let monitor_with_task = monitor_reference();
+    let encoded = monitor_with_task.encode_task_id();
+    assert_eq!(
+        encoded,
+        r#"{"type":"redfish_task","uri":"/redfish/v1/TaskService/TaskMonitors/42","retry_after_seconds":null,"task":"/redfish/v1/TaskService/Tasks/42"}"#,
+    );
+    assert_eq!(
+        OperationReference::decode_task_id(&encoded).expect("decode monitor"),
+        monitor_with_task
+    );
+
+    let sub_monitor = OperationReference::RedfishTask {
+        uri: "/redfish/v1/TaskService/Tasks/95/Monitor"
+            .to_string()
+            .into(),
+        retry_after_seconds: None,
+        task: None,
+    };
+    let encoded = sub_monitor.encode_task_id();
+    assert_eq!(
+        encoded,
+        r#"{"type":"redfish_task","uri":"/redfish/v1/TaskService/Tasks/95/Monitor","retry_after_seconds":null}"#,
+    );
+    assert_eq!(
+        OperationReference::decode_task_id(&encoded).expect("decode sub-monitor"),
+        sub_monitor
+    );
+
+    assert_eq!(
+        OperationReference::decode_task_id("/redfish/v1/TaskService/TaskMonitors/42")
+            .expect("decode bare uri"),
+        OperationReference::RedfishTask {
+            uri: "/redfish/v1/TaskService/TaskMonitors/42".to_string().into(),
+            retry_after_seconds: None,
+            task: None,
+        }
+    );
+}

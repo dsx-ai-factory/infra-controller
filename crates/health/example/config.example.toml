@@ -125,6 +125,9 @@ gzip = false
 # Accepted range: 1 through 9. Validated for enabled sinks even when gzip is false.
 gzip_level = 1
 
+# Export per-component report severity and observation time on /metrics.
+component_health_state = false
+
 [sinks.log_file]
 enabled = false
 
@@ -287,6 +290,12 @@ log_mode = "unreachable"
 [collectors.sensors]
 sensor_fetch_interval = "1m"
 include_sensor_thresholds = true
+# A nonempty list selects matching sensor paths per BMC. With zero matches
+# on a BMC, the collector polls no sensors and logs a warning.
+# include_sensor_paths = [
+#   "/redfish/v1/Chassis/HGX_GPU_*/Sensors/HGX_GPU_*_Power_0",
+#   "/redfish/v1/Chassis/HGX_CPU_*/Sensors/ProcessorModule_*_CPU_*_Power_*",
+# ]
 
 [collectors.metrics]
 fetch_interval = "2m"

@@ -99,9 +99,10 @@ pub trait StateControllerIO: Send + Sync + std::fmt::Debug + 'static + Default {
     /// condition returns `NotApplied(ControllerStateNotCurrent)`; database
     /// failures remain errors. The processor records history only after an
     /// applied write and rolls back the iteration's writes on rejection.
+    /// Use `txn` for writes that must commit or roll back with the transition.
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
@@ -135,6 +136,12 @@ pub trait StateControllerIO: Send + Sync + std::fmt::Debug + 'static + Default {
     /// attribute on each metric. The 2nd value - if not empty - will be used for
     /// an optional substate attribute.
     fn metric_state_names(state: &Self::ControllerState) -> (&'static str, &'static str);
+
+    /// Whether the retained lifecycle state represents completed deletion.
+    /// Per-object metric series are cleared even while the database row remains.
+    fn is_terminal_deleted(_state: &Self::ControllerState) -> bool {
+        false
+    }
 
     /// Returns a stable reason token when the state itself signals that the
     /// object requires manual operator action (e.g. a terminal failure state),
