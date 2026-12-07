@@ -4634,6 +4634,31 @@ pub async fn update_last_dhcp(
     Ok(())
 }
 
+/// Store a DPU-reported DHCP timestamp only when it differs from the stored
+/// PostgreSQL timestamp. DPU agents resend retained observations on each report.
+///
+/// For timestamps accepted by PostgreSQL's text conversion, equal values and
+/// missing interfaces are successful no-ops. Changed values, including older
+/// timestamps, replace the stored value. DHCP discovery uses [`update_last_dhcp`]
+/// to lock the interface before inserting vendor rows.
+pub async fn update_reported_last_dhcp(
+    txn: &mut PgConnection,
+    interface_id: MachineInterfaceId,
+    timestamp: DateTime<Utc>,
+) -> Result<(), DatabaseError> {
+    let query = "UPDATE machine_interfaces SET last_dhcp = $1::TIMESTAMPTZ
+                 WHERE id = $2::uuid AND last_dhcp IS DISTINCT FROM $1::TIMESTAMPTZ";
+    // Text binding preserves PostgreSQL's rounding to microseconds; a native
+    // SQLx timestamp binding would truncate the fractional microseconds instead.
+    sqlx::query(query)
+        .bind(timestamp.to_rfc3339())
+        .bind(interface_id)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
+}
+
 /// Delete an interface.
 ///
 /// When `release_reserved_addresses` is `false` (the default teardown for

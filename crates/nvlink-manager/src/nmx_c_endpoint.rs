@@ -23,11 +23,15 @@ use db::{self, DatabaseResult};
 
 use crate::config::NvLinkConfig;
 
-/// Whether an NMX-C monitor group is keyed by chassis serial or rack id.
+/// Whether an NMX-C monitor group is keyed by chassis serial, rack id, or
+/// declared NVLink Domain id.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ManagedHostGroupType {
     Chassis,
     Rack,
+    /// Hosts at positions declared by one `nvlink_domains` row. The group id is
+    /// the declaration UUID, not the domain UUID NMX-C reports in Hello.
+    Domain,
 }
 
 impl ManagedHostGroupType {
@@ -35,6 +39,7 @@ impl ManagedHostGroupType {
         match self {
             Self::Chassis => "chassis",
             Self::Rack => "rack",
+            Self::Domain => "domain",
         }
     }
 }
@@ -103,6 +108,8 @@ impl NmxCEndpointResolution {
 /// - [`ManagedHostGroupType::Chassis`]: looks up `nvlink_nmxc_endpoints` by `chassis_serial`.
 /// - [`ManagedHostGroupType::Rack`]: uses the first ready Fabric Manager control-plane switch's
 ///   NVOS IP in `rack_id`. Does not fall back to the chassis-serial mapping.
+/// - [`ManagedHostGroupType::Domain`]: not resolvable here. The partition monitor
+///   selects a Domain's endpoint from its declared switches.
 pub async fn resolve_nmx_c_endpoint_url<DB>(
     db: &mut DB,
     group_type: ManagedHostGroupType,
@@ -114,6 +121,7 @@ where
     for<'db> &'db mut DB: DbReader<'db>,
 {
     match group_type {
+        ManagedHostGroupType::Domain => Ok(NmxCEndpointResolution::NotFound),
         ManagedHostGroupType::Chassis => {
             let Some(chassis_serial) = chassis_serial else {
                 return Ok(NmxCEndpointResolution::NotFound);

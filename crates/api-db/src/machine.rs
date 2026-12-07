@@ -26,6 +26,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::ops::Deref;
 use std::str::FromStr;
 
+use carbide_instrument::Instrumentation;
 use carbide_uuid::dpa_interface::DpaInterfaceId;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::instance_type::InstanceTypeId;
@@ -170,7 +171,7 @@ impl<T> ExactSizeIterator for MachineRowLockOrderIter<T> {}
 /// Existing machines retain their allocations.
 pub async fn get_or_create(
     txn: &mut PgConnection,
-    common_pools: Option<&CommonPools>,
+    common_pools: Option<(&CommonPools, &Instrumentation)>,
     stable_machine_id: &MachineId,
     interface: &MachineInterfaceSnapshot,
 ) -> DatabaseResult<AnyMachine> {
@@ -661,7 +662,7 @@ pub async fn find_id_by_bmc_ip(
     conn: impl DbReader<'_>,
     bmc_ip: &IpAddr,
 ) -> Result<Option<MachineId>, DatabaseError> {
-    crate::machine_topology::find_machine_id_by_bmc_ip(conn, &bmc_ip.to_string()).await
+    crate::machine_topology::find_machine_id_by_bmc_ip(conn, *bmc_ip).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2673,14 +2674,13 @@ pub async fn clear_failure_details(
 /// Callers preparing resources separately pass `None` and attach them after interface writes.
 pub async fn create(
     txn: &mut PgConnection,
-    common_pools: Option<&CommonPools>,
+    common_pools: Option<(&CommonPools, &Instrumentation)>,
     stable_machine_id: &MachineId,
     state: ManagedHostState,
     expected_machine_data: Option<&ExpectedMachineData>,
     state_model_version: i16,
 ) -> DatabaseResult<AnyMachine> {
     let stable_machine_id_string = stable_machine_id.to_string();
-    let asn_pool = common_pools.map(|pools| &pools.ethernet.pool_fnn_asn);
 
     let default_metadata = &Metadata::default();
     let metadata = expected_machine_data
@@ -2716,8 +2716,15 @@ pub async fn create(
     let network_config_version = ConfigVersion::initial();
     let loopback_ip_v6 = if stable_machine_id.machine_type() == MachineType::Dpu {
         match common_pools {
-            Some(common_pools) => {
-                allocate_loopback_ip_v6(common_pools, txn, &stable_machine_id_string, None).await?
+            Some((common_pools, instrumentation)) => {
+                allocate_loopback_ip_v6(
+                    common_pools,
+                    instrumentation,
+                    txn,
+                    &stable_machine_id_string,
+                    None,
+                )
+                .await?
             }
             None => None,
         }
@@ -2729,7 +2736,8 @@ pub async fn create(
         ..Default::default()
     };
     let asn: Option<i64> = if stable_machine_id.machine_type() == MachineType::Dpu {
-        if let Some(asn_pool) = asn_pool {
+        if let Some((pools, instrumentation)) = common_pools {
+            let asn_pool = &pools.ethernet.pool_fnn_asn;
             match crate::resource_pool::allocate(
                 asn_pool,
                 txn,
@@ -2742,6 +2750,7 @@ pub async fn create(
                 Ok(asn) => Some(asn as i64),
                 Err(e) => {
                     crate::resource_pool::emit_best_effort_dpu_asn_allocation_failure(
+                        instrumentation,
                         asn_pool.value_type,
                         &stable_machine_id_string,
                         &e,
@@ -3906,6 +3915,7 @@ pub async fn find_dpu_infos(conn: impl DbReader<'_>) -> Result<Vec<DpuInfo>, Dat
 /// a value already owned by this DPU is reused either way.
 pub async fn allocate_loopback_ip_v6(
     common_pools: &CommonPools,
+    instrumentation: &Instrumentation,
     txn: &mut PgConnection,
     owner_id: &str,
     requested_value: Option<Ipv6Addr>,
@@ -3947,7 +3957,7 @@ pub async fn allocate_loopback_ip_v6(
             ),
         ) => {
             crate::resource_pool::emit_allocation_failure(
-                &carbide_instrument::Instrumentation::global(),
+                instrumentation,
                 pool.value_type,
                 owner_id,
                 false,
@@ -3960,7 +3970,7 @@ pub async fn allocate_loopback_ip_v6(
         }
         Err(error) => {
             crate::resource_pool::emit_allocation_failure(
-                &carbide_instrument::Instrumentation::global(),
+                instrumentation,
                 pool.value_type,
                 owner_id,
                 false,
@@ -3968,57 +3978,6 @@ pub async fn allocate_loopback_ip_v6(
                 &error,
             );
             Err(error.into())
-        }
-    }
-}
-
-/// Allocate a value from the loopback IP resource pool.
-///
-/// If the pool exists but is empty or has en error, return that.
-/// Allocation failure events use the caller's `instrumentation`.
-pub async fn allocate_vpc_dpu_loopback(
-    common_pools: &CommonPools,
-    txn: &mut PgConnection,
-    owner_id: &str,
-    instrumentation: &carbide_instrument::Instrumentation,
-) -> Result<IpAddr, DatabaseError> {
-    match crate::resource_pool::allocate(
-        &common_pools.ethernet.pool_vpc_dpu_loopback_ip,
-        txn,
-        resource_pool::OwnerType::Machine,
-        owner_id,
-        None,
-    )
-    .await
-    {
-        Ok(val) => Ok(val),
-        Err(
-            error @ crate::resource_pool::ResourcePoolDatabaseError::ResourcePool(
-                resource_pool::ResourcePoolError::Empty,
-            ),
-        ) => {
-            crate::resource_pool::emit_allocation_failure(
-                instrumentation,
-                common_pools.ethernet.pool_vpc_dpu_loopback_ip.value_type,
-                owner_id,
-                false,
-                "vpc-dpu-lo-ip",
-                &error,
-            );
-            Err(DatabaseError::ResourceExhausted(
-                "pool vpc-dpu-lo-ip".to_string(),
-            ))
-        }
-        Err(err) => {
-            crate::resource_pool::emit_allocation_failure(
-                instrumentation,
-                common_pools.ethernet.pool_vpc_dpu_loopback_ip.value_type,
-                owner_id,
-                false,
-                "vpc-dpu-lo-ip",
-                &err,
-            );
-            Err(err.into())
         }
     }
 }
@@ -4945,6 +4904,7 @@ mod test {
     use std::str::FromStr;
     use std::sync::Arc;
 
+    use carbide_instrument::Instrumentation;
     use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
     use carbide_uuid::machine::{
         DpuMachineId, HostMachineId, HostMachineIdSubtypeTrait, MachineId, MachineIdSource,
@@ -9330,11 +9290,11 @@ mod test {
                 (0, usize::from(exhaust_pool)),
                 "{scenario}: verify the pool state before creating the DPU"
             );
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
 
             let (machine, logs) = capture_logs_async(super::create(
                 txn.as_mut(),
-                Some(&common_pools),
+                Some((&common_pools, metrics.instrumentation())),
                 &dpu_id,
                 ManagedHostState::Ready,
                 None,
@@ -9674,6 +9634,7 @@ mod test {
         assert_eq!(
             super::allocate_loopback_ip_v6(
                 &common_pools,
+                &Instrumentation::noop(),
                 txn.as_mut(),
                 &dpu_machine_id.to_string(),
                 None,
@@ -9685,6 +9646,7 @@ mod test {
         assert!(
             super::allocate_loopback_ip_v6(
                 &common_pools,
+                &Instrumentation::noop(),
                 txn.as_mut(),
                 &dpu_machine_id.to_string(),
                 Some("2001:db8::20".parse()?)
@@ -9695,7 +9657,7 @@ mod test {
 
         let dpu = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, &Instrumentation::noop())),
             &dpu_machine_id,
             ManagedHostState::Ready,
             None,
@@ -9713,6 +9675,8 @@ mod test {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let common_pools = common_pools(&pool, Some("2001:db8:1::1/128")).await?;
+        let first = MetricsCapture::owned();
+        let second = MetricsCapture::owned();
         let first_dpu_id =
             MachineId::from_str("fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80")?;
         let second_dpu_id =
@@ -9721,7 +9685,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let first_dpu = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, first.instrumentation())),
             &first_dpu_id,
             ManagedHostState::Ready,
             None,
@@ -9737,6 +9701,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let reused = super::allocate_loopback_ip_v6(
             &common_pools,
+            first.instrumentation(),
             txn.as_mut(),
             &first_dpu_id.to_string(),
             None,
@@ -9751,7 +9716,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let error = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, second.instrumentation())),
             &second_dpu_id,
             ManagedHostState::Ready,
             None,
@@ -9760,6 +9725,16 @@ mod test {
         .await
         .expect_err("a configured but exhausted IPv6 loopback pool must fail DPU creation");
         assert!(matches!(error, crate::DatabaseError::ResourceExhausted(_)));
+        let labels = &[
+            ("operation", "allocate"),
+            ("failure", "exhausted"),
+            ("failure_policy", "required"),
+            ("allocation_mode", "automatic"),
+            ("value_type", "ipv6"),
+        ];
+        let metric = "carbide_resource_pool_lifecycle_failures_total";
+        assert_eq!(first.counter_delta(metric, labels), 0.0);
+        assert_eq!(second.counter_delta(metric, labels), 1.0);
         txn.rollback().await?;
 
         let stats = crate::resource_pool::stats(&pool, LOOPBACK_IP_V6).await?;
@@ -9779,7 +9754,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let dpu = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, &Instrumentation::noop())),
             &dpu_machine_id,
             ManagedHostState::Ready,
             None,
@@ -9835,6 +9810,7 @@ mod test {
 
         let reused = super::allocate_loopback_ip_v6(
             &common_pools,
+            &Instrumentation::noop(),
             txn.as_mut(),
             &dpu_machine_id.to_string(),
             None,

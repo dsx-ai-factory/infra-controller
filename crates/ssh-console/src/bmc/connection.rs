@@ -171,6 +171,7 @@ pub(super) async fn lookup(
         port: _,
         ssh_port: _,
         serial_console_ssh_port,
+        serial_console_ipmi_port,
         ipmi_port,
         vendor,
         console_spec,
@@ -206,7 +207,9 @@ pub(super) async fn lookup(
             reason: format!("invalid SSH serial-console port: {e:?}"),
         })?
         .or(config.override_bmc_ssh_port);
-    let explored_ipmi_port = ipmi_port
+    let explored_ipmi_port = serial_console_ipmi_port
+        .filter(|port| (1..=u32::from(u16::MAX)).contains(port))
+        .or(ipmi_port)
         .map(u16::try_from)
         .transpose()
         .map_err(|e| LookupError::InvalidBmcMetadata {
