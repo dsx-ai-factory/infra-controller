@@ -717,7 +717,15 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 		isInfiniBandConfigStatusEmpty := true
 		isInfiniBandConfigSynced := false
-		if controllerInstance.Config.Infiniband != nil && controllerInstance.Status.Infiniband != nil {
+		// Keys the Site reports that no live row represents. A Deleting row with one of these keys
+		// is kept, since the Site has not dropped that InfiniBand Interface yet.
+		ibReportedWithoutLiveRow := map[string]bool{}
+		// Status can be absent when the Instance reports only InfiniBand config.
+		if controllerInstance.Config.Infiniband != nil && controllerInstance.GetStatus().GetInfiniband() != nil {
+			// Set once for the whole config. Deriving it per Interface would leave it false when every
+			// reported Interface is skipped, so a Deleting row would never retire.
+			isInfiniBandConfigSynced = controllerInstance.Status.Infiniband.ConfigsSynced == corev1.SyncState_SYNCED
+
 			ibifcKeyCounts := map[string]int{}
 			for _, interfaceConfig := range controllerInstance.Config.Infiniband.IbInterfaces {
 				if interfaceConfig != nil {
@@ -742,6 +750,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					// Recovery needs a key that identifies this InfiniBand Interface alone. A physical
 					// and a virtual function of one device instance in the same Partition share one.
 					if ibifcKeyCounts[ibifcKey] > 1 {
+						ibReportedWithoutLiveRow[ibifcKey] = true
 						continue
 					}
 					recovered, rerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, site, instance, interfaceConfig)
@@ -749,6 +758,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						slogger.Error().Err(rerr).Int("InfiniBand Interface Index", idx).Msg("failed to recover InfiniBand Interface from Site inventory")
 					}
 					if recovered == nil {
+						ibReportedWithoutLiveRow[ibifcKey] = true
 						continue
 					}
 					ibifc = recovered
@@ -773,16 +783,12 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					}
 
 					var status *string
-					if controllerInstance.Status.Infiniband.ConfigsSynced == corev1.SyncState_SYNCED {
-						// If the InfiniBand Config is synced
-						isInfiniBandConfigSynced = true
-						if ibifc.Status != cdbm.InfiniBandInterfaceStatusReady {
-							// If the InfiniBand Interface is not in Ready state, set the status to Ready
-							status = cwutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady)
-						}
+					if isInfiniBandConfigSynced && ibifc.Status != cdbm.InfiniBandInterfaceStatusReady {
+						// If the InfiniBand Interface is not in Ready state, set the status to Ready
+						status = cwutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady)
 					}
 
-					if guid == nil && status == nil {
+					if physicalGUID == nil && guid == nil && status == nil {
 						continue
 					}
 
@@ -808,6 +814,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			for _, ibifc := range deletingInfiniBandInterfaces {
 				if site.IsTimeWithinStaleInventoryThreshold(ibifc.Updated) {
 					// If the InfiniBand Interface was modified within stale inventory threshold, defer to next inventory update
+					continue
+				}
+				if ibifc.InfiniBandPartition != nil && ibifc.InfiniBandPartition.ControllerIBPartitionID != nil &&
+					ibReportedWithoutLiveRow[fmt.Sprintf("%s-%s-%d", *ibifc.InfiniBandPartition.ControllerIBPartitionID, ibifc.Device, ibifc.DeviceInstance)] {
 					continue
 				}
 				// Continue with deletion
@@ -1585,8 +1595,9 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 }
 
 // createOrUpdateInfiniBandInterfaceFromSite recovers an InfiniBand Interface the Site reports
-// for an existing Instance. Its InfiniBand Partition must be Ready and belong to the Instance's
-// Site and Tenant. Returns nil when skipped.
+// for an existing Instance. Its InfiniBand Partition must exist on the Instance's Site and belong
+// to its Tenant, in any status, since the Site can report an Interface before Partition inventory
+// promotes a Pending Partition. Returns nil when skipped.
 func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
@@ -1649,14 +1660,6 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 		if serr != nil {
 			return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to retrieve InfiniBand Interfaces, DB error: %w", serr)
 		}
-		// Until the Site applies an update, its config still lists the InfiniBand Interfaces the update removed.
-		for i := range ibifcs {
-			if ibifcs[i].Deleted == nil && ibifcs[i].Status == cdbm.InfiniBandInterfaceStatusDeleting {
-				logger.Info().Msg("not recovering InfiniBand Interface yet because an Instance update is removing InfiniBand Interfaces")
-				return nil, nil
-			}
-		}
-
 		partitions, _, perr := cdbm.NewInfiniBandPartitionDAO(mi.dbSession).GetAll(ctx, tx, cdbm.InfiniBandPartitionFilterInput{
 			ControllerIBPartitionIDs: []uuid.UUID{controllerPartitionID},
 			SiteIDs:                  []uuid.UUID{site.ID},
@@ -1674,27 +1677,37 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 			logger.Warn().Msg("unable to recover InfiniBand Interface: InfiniBand Partition belongs to a different Tenant")
 			return nil, nil
 		}
-		if partition.Status != cdbm.InfiniBandPartitionStatusReady {
-			logger.Warn().Msg("unable to recover InfiniBand Interface: InfiniBand Partition is not in Ready state")
-			return nil, nil
-		}
 		input.InfiniBandPartitionID = partition.ID
 
+		// A non-Deleting active row takes precedence over a Deleting duplicate of the same identity.
 		var active, deleted *cdbm.InfiniBandInterface
 		for i := range ibifcs {
 			ibifc := &ibifcs[i]
 			if ibifc.InfiniBandPartitionID != input.InfiniBandPartitionID || ibifc.Device != input.Device ||
-				ibifc.DeviceInstance != input.DeviceInstance || ibifc.IsPhysical != input.IsPhysical ||
-				!util.PtrsEqual(ibifc.VirtualFunctionID, input.VirtualFunctionID) {
+				ibifc.DeviceInstance != input.DeviceInstance || ibifc.IsPhysical != input.IsPhysical {
+				continue
+			}
+			// Core reports no virtual function ID, while REST-created virtual Interfaces store one,
+			// so compare it only when the Site reports it.
+			if input.VirtualFunctionID != nil && !util.PtrsEqual(ibifc.VirtualFunctionID, input.VirtualFunctionID) {
 				continue
 			}
 			if ibifc.Deleted == nil {
-				active = ibifc
-				break
+				if active == nil || active.Status == cdbm.InfiniBandInterfaceStatusDeleting {
+					active = ibifc
+				}
+				continue
 			}
 			if deleted == nil || ibifc.Deleted.After(*deleted.Deleted) {
 				deleted = ibifc
 			}
+		}
+		// Until the Site applies an update, its config still lists the InfiniBand Interface the
+		// update is removing. Returning that row would let the caller flip it back to Ready.
+		// Interfaces with another identity on the same Instance do not block recovery.
+		if active != nil && active.Status == cdbm.InfiniBandInterfaceStatusDeleting {
+			logger.Info().Msg("not recovering InfiniBand Interface because an Instance update is removing it")
+			return nil, nil
 		}
 		if active != nil {
 			return active, nil
@@ -1704,18 +1717,22 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 				logger.Info().Msg("not undeleting InfiniBand Interface yet because it was deleted within the inventory staleness window")
 				return nil, nil
 			}
-			// Inventory refills the GUIDs from the Site's current status.
-			if _, clearErr := ibifcDAO.Clear(ctx, tx, cdbm.InfiniBandInterfaceClearInput{
+			// Inventory refills the GUIDs from the Site's current status. Vendor is not part of the
+			// identity, so it takes the reported value or is cleared when the Site omits it.
+			_, clearErr := ibifcDAO.Clear(ctx, tx, cdbm.InfiniBandInterfaceClearInput{
 				InfiniBandInterfaceID: deleted.ID,
+				Vendor:                input.Vendor == nil,
 				PhysicalGUID:          true,
 				GUID:                  true,
 				Deleted:               true,
-			}); clearErr != nil {
+			})
+			if clearErr != nil {
 				return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to undelete InfiniBand Interface, DB error: %w", clearErr)
 			}
 			// Inventory deletes InfiniBand Interfaces from Deleting, which would queue the row for deletion again.
 			restored, updateErr := ibifcDAO.Update(ctx, tx, cdbm.InfiniBandInterfaceUpdateInput{
 				InfiniBandInterfaceID: deleted.ID,
+				Vendor:                input.Vendor,
 				Status:                cwutil.GetPtr(cdbm.InfiniBandInterfaceStatusPending),
 			})
 			if updateErr != nil {
