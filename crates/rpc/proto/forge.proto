@@ -772,6 +772,8 @@ service Forge {
   rpc DeleteAllExpectedRackGroups(google.protobuf.Empty) returns (google.protobuf.Empty);
 
   // Perform Attestation Procedure for Measured Boot
+  // ABORTED means the hardware profile could not be confirmed while saving the quote.
+  // No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
   rpc AttestQuote	(AttestQuoteRequest) returns (AttestQuoteResponse);
 
   //
@@ -3181,6 +3183,11 @@ message PowerShelfStatus {
   repeated HealthSourceOrigin health_sources = 8;
   // Lifecycle related status
   LifecycleStatus lifecycle = 9;
+  // Last request skipped because rack firmware reprovisioning was disabled.
+  // Cleared when a subsequent enabled rack reprovisioning request is admitted.
+  // Until then it stays set even after a later rack operation succeeds, so
+  // read it with `requested_at`.
+  PowerShelfRackReprovisioningSkip rack_firmware_reprovisioning_skip = 10;
 }
 
 // Describe a PowerShelf configuration and status
@@ -3659,8 +3666,10 @@ message ExpectedRackGroupMember {
   string manufacturer = 2;
   // Non-blank external inventory identifier.
   string id = 3;
-  // Required in declarations; absent in legacy records. Zero is valid.
-  optional uint32 cartridge_index = 4;
+  reserved 4;
+  reserved "cartridge_index";
+  // Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+  optional uint32 position = 5;
 }
 
 message ExpectedRackGroupRequest {
@@ -10617,6 +10626,11 @@ message NVLinkLogicalPartitionConfig {
   Metadata metadata = 1;
   // The ID of tenant that NVLPartition belong to
   string tenant_organization_id = 2;
+  // When true, each physical partition of this logical partition is created with a
+  // multicast groups limit proportional to the number of GPUs assigned to it in that
+  // NVLink domain, instead of the flat default. Unset on create means false; unset on
+  // update leaves the stored value unchanged.
+  optional bool scale_multicast_with_gpu_count = 3;
 }
 
 // Describe the status and applied configuration of an Logical Partition
@@ -13974,6 +13988,16 @@ message NvLinkDomain {
   optional string name = 3;
   // Members sorted by rack index, slot index, and component type.
   repeated NvLinkDomainMember members = 4;
+  // Observed controller status. Absent for declarations without lifecycle state.
+  NvLinkDomainStatus status = 5;
+  // Time Core accepted deletion. Member positions remain claimed until removal.
+  google.protobuf.Timestamp deleted = 6;
+}
+
+message NvLinkDomainStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // State JSON, state version and last controller outcome, as in RackStatus.
+  LifecycleStatus lifecycle = 1;
 }
 
 message NvLinkDomainMember {
@@ -14591,6 +14615,13 @@ message MachineStateList {
   repeated MachineStateSummary machines = 1;
 }
 
+// Last rack reprovisioning request skipped by a power shelf controller.
+message PowerShelfRackReprovisioningSkip {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  google.protobuf.Timestamp requested_at = 1;
+  string reason = 2;
+}
+
 // --- Component firmware details ---
 
 // Selects 1-64 unique managed IDs of one kind. Missing target, empty or oversized
@@ -14875,7 +14906,8 @@ message ComponentStoredFirmwareActions {
 
 // Selected target facts; payloads, URLs and stored failure text never appear.
 message ComponentFirmwareWorkTarget {
-  // Always selected; an absent leaf field means unknown recorded metadata.
+  // Always selected; an absent leaf field means unknown recorded metadata
+  // or an object ID withheld for safe display.
   oneof target {
     // Host firmware controller work.
     ComponentHostFirmwareTarget host = 1;
@@ -14900,13 +14932,14 @@ message ComponentHostFirmwareTarget {
 
 // Firmware object identity only; never inline JSON or an artifact location.
 message ComponentFirmwareObjectTarget {
-  // Recorded Id/object_id, or absent for unavailable/malformed target metadata.
+  // Recorded Id/object_id; absent when unknown, malformed, or withheld for
+  // safe display.
   optional string object_id = 1;
 }
 
 // Selected recorded NVOS target metadata.
 message ComponentNvosFirmwareTarget {
-  // Recorded firmware-object ID, if known.
+  // Recorded firmware-object ID; absent when unknown or withheld for safe display.
   optional string object_id = 1;
   // Recorded NVOS version, if known.
   optional string version = 2;

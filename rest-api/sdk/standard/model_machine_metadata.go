@@ -321,14 +321,11 @@ func (o *MachineMetadata) UnmarshalJSON(data []byte) (err error) {
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
-		"dmiData",
-		"bmcInfo",
 		"gpus",
 		"gpuSkus",
 		"disks",
 		"networkInterfaces",
 		"infinibandInterfaces",
-		"lifecycleState",
 		"lldpNeighbors",
 	}
 
@@ -340,16 +337,19 @@ func (o *MachineMetadata) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"dmiData":        {},
-		"bmcInfo":        {},
-		"lifecycleState": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["dmiData"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "dmiData")
+	}
+	if _, exists := allProperties["bmcInfo"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bmcInfo")
+	}
+	if _, exists := allProperties["lifecycleState"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lifecycleState")
 	}
 
 	varMachineMetadata := _MachineMetadata{}

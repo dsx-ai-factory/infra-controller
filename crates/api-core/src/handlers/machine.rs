@@ -731,6 +731,7 @@ async fn force_delete_cleanup_txn(
         // Force deletion includes Admin loopbacks. Release each IP before its DPU row disappears.
         let removed = db::vpc_dpu_loopback::delete_for_dpu(&dpu_machine.id, &mut txn, true).await?;
         carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+            &api.instrumentation,
             &api.resource_pool_registry,
             &api.common_pools,
             &mut txn,
@@ -750,7 +751,7 @@ async fn force_delete_cleanup_txn(
             .await?
         {
             let loopback_ip = *owned.value();
-            match owned.release(&mut txn).await? {
+            match owned.release(&api.instrumentation, &mut txn).await? {
                 ConditionalWrite::Applied(()) => {}
                 ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {
                     return Err(CarbideError::FailedPrecondition(format!(
@@ -786,7 +787,7 @@ async fn force_delete_cleanup_txn(
             .await?
         {
             let loopback_ip_v6 = *owned.value();
-            match owned.release(&mut txn).await? {
+            match owned.release(&api.instrumentation, &mut txn).await? {
                 ConditionalWrite::Applied(()) => {}
                 ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {
                     return Err(CarbideError::FailedPrecondition(format!(
@@ -821,7 +822,7 @@ async fn force_delete_cleanup_txn(
             .await?
         {
             let asn = *owned.value();
-            match owned.release(&mut txn).await? {
+            match owned.release(&api.instrumentation, &mut txn).await? {
                 ConditionalWrite::Applied(()) => {}
                 ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {
                     return Err(CarbideError::FailedPrecondition(format!(

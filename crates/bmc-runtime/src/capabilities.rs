@@ -87,7 +87,9 @@ where
     ) -> Result<BoundDriver<'a, D, B>, CatalogError> {
         driver
             .map(|driver| BoundDriver { driver, bmc: self })
-            .inspect_err(|error| driver_unavailable(self.endpoint(), capability, error))
+            .inspect_err(|error| {
+                driver_unavailable(&self.instrumentation, self.endpoint(), capability, error)
+            })
     }
 }
 

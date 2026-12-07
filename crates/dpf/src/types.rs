@@ -135,9 +135,10 @@ pub struct InitDpfResourcesConfig {
     pub(crate) flavor_name: String,
     /// Service templates and configs for M4 DPUDeployment.
     /// When empty, `default_services()` is used automatically.
-    /// BF4 Astra rejects consumers of SF NADs declared in these services when
-    /// absent from the effective service chains and fixed service-VPC DHCP slots.
-    /// Namespace-qualified local references are checked during SDK initialization.
+    /// Direct consumers of SF NADs declared in these services add one SF each when
+    /// absent from the effective service chains. Fixed service-VPC DHCP listeners
+    /// are included in slot demand.
+    /// Namespace-qualified local references are counted during SDK initialization.
     pub(crate) services: Vec<ServiceDefinition>,
 
     /// Number of hardware VFs provisioned per DPU PF for BF3 and generic BF4.
@@ -164,7 +165,8 @@ pub struct InitDpfResourcesConfig {
     pub(crate) max_active_service_vpc_interfaces_per_dpu: u32,
     /// Operator-declared SF ceiling per parent PF (default 126, positive when slots are enabled).
     /// BF3/generic BF4 ignore it with zero slots; GB200 retains its fixed 128-SF ceiling.
-    /// Astra applies it when slots or independent headroom are nonzero, at 16 MiB per SF per PF.
+    /// Astra applies it when slots, independent headroom, or direct local SF demand are nonzero,
+    /// at 16 MiB per SF per PF.
     /// A ceiling does not establish physical BAR qualification.
     pub(crate) max_sf_per_pf: u32,
     /// Enables deployment-scoped DPUServiceInterface names and node selectors.
@@ -1399,12 +1401,21 @@ impl From<DpuStatusPhase> for DpuPhase {
 pub struct DpuEvent {
     /// Name of the DPU resource.
     pub dpu_name: String,
+    /// Kubernetes UID of the DPU resource, which tells it from a replacement with the same name.
+    pub uid: Option<String>,
     /// DPU device name (DPUDevice CR name; matches operator label dpudevice-name).
     pub device_name: String,
     /// Name of the DPUNode containing this DPU.
     pub node_name: String,
     /// Observed phase.
     pub phase: DpuPhase,
+    /// DPF's own `status.phase`, which `phase` folds into fewer values.
+    pub status_phase: DpuStatusPhase,
+    /// Labels of the DPU resource.
+    pub labels: BTreeMap<String, String>,
+    /// The entry of `status.conditions` whose status changed most recently, whatever that
+    /// status is, or `None` when DPF has set no condition.
+    pub latest_condition: Option<Condition>,
 }
 
 /// Event emitted when a DPU is in the Rebooting phase.

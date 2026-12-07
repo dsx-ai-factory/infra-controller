@@ -2996,7 +2996,7 @@ impl PreingestionManagerStatic {
     async fn is_ingested_host(&self, endpoint: &ExploredEndpoint) -> bool {
         match db::machine_topology::find_machine_id_by_bmc_ip(
             &self.database_connection,
-            &endpoint.address.to_string(),
+            endpoint.address,
         )
         .await
         {

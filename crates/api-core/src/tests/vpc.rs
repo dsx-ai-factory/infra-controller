@@ -5726,6 +5726,7 @@ async fn vpc_deletion_rejects_inconsistent_owned_allocations(
                     .expect("created VPC has an active VNI");
                 assert_eq!(
                     db::resource_pool::release(
+                        &env.api.instrumentation,
                         &env.common_pools.ethernet.pool_vpc_vni,
                         &mut txn,
                         i32::try_from(active_vni)?,
