@@ -1144,10 +1144,10 @@ nicocli tui
 
 ### Step 5: Create Network Allocation (Provider Admin)
 
-A network allocation references a Site IP Block. List the IP Blocks at the site and note the ID of a `Ready` block with enough address space:
+A network allocation references a provider-owned site IP block. List the blocks at the site and choose a `Ready` parent block with enough free address space:
 
 ```bash
-nicocli ip-block list --site-id <site-uuid> --output table
+nicocli ip-block list --site-id '<site-uuid>' --include-usage-stats --all --output json
 ```
 
 If the required range does not exist, follow [IP Blocks](#ip-blocks) to check how NICo reconciles configured fabric prefixes before creating an additional, non-overlapping block.
