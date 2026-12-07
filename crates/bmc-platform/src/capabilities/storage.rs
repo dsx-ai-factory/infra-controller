@@ -26,10 +26,8 @@ use crate::{DriverOutcome, OpCx, PlatformError};
 pub struct BootController {
     /// The controller identifier accepted by storage operations.
     pub id: String,
-    /// The reported drive count, or `None` when the backend cannot determine it.
-    ///
-    /// Both backends use `None` when the BMC omits or nulls `Drives`; libredfish
-    /// also uses it when the controller detail resource cannot be read.
+    /// The reported drive count, or `None` when the BMC omits or nulls
+    /// `Drives` or when the controller detail resource cannot be read.
     pub drive_count: Option<usize>,
 }
 
@@ -39,9 +37,8 @@ pub trait Storage<B: Bmc>: Send + Sync {
     /// Returns the boot controller, or `None` when there is none.
     ///
     /// `drive_count` is `Some`, including `Some(0)`, when the BMC reports its
-    /// drives. Both backends use `None` when the drive list is missing or null;
-    /// libredfish also uses it when the controller detail resource cannot be
-    /// read.
+    /// drives and `None` when the drive list is missing or null or when the
+    /// controller detail resource cannot be read.
     async fn boot_controller(
         &self,
         cx: &OpCx<'_, B>,
