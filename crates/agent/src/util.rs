@@ -230,22 +230,31 @@ impl ServiceAddresses {
         })
     }
 
-    /// Looks up `carbide-pxe.forge` again while it has no addresses, so the reconcile recovers
-    /// once DNS does without an agent restart.
-    pub(super) async fn retry_unresolved_pxe(&mut self) {
-        self.retry_unresolved_pxe_with(|| async {
+    /// Looks up `carbide-pxe.forge` again while DHCP is missing a PXE address it needs: any
+    /// address, or an IPv4 one when `needs_ipv4` (a managed host with an IPv4 loopback). The
+    /// reconcile then recovers once DNS does, without an agent restart. Addresses already found
+    /// are kept.
+    pub(super) async fn retry_unresolved_pxe(&mut self, needs_ipv4: bool) {
+        self.retry_unresolved_pxe_with(needs_ipv4, || async {
             UrlResolver::try_new()?.resolve("carbide-pxe.forge").await
         })
         .await
     }
 
-    async fn retry_unresolved_pxe_with<F, Fut>(&mut self, lookup: F)
+    async fn retry_unresolved_pxe_with<F, Fut>(&mut self, needs_ipv4: bool, lookup: F)
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Vec<IpAddr>, eyre::Report>>,
     {
-        if self.pxe_ips.is_empty() {
-            self.pxe_ips = pxe_ips_or_empty(lookup().await);
+        let missing =
+            self.pxe_ips.is_empty() || (needs_ipv4 && !self.pxe_ips.iter().any(IpAddr::is_ipv4));
+        if !missing {
+            return;
+        }
+        for ip in pxe_ips_or_empty(lookup().await) {
+            if !self.pxe_ips.contains(&ip) {
+                self.pxe_ips.push(ip);
+            }
         }
     }
 
@@ -441,19 +450,53 @@ mod tests {
         };
 
         addrs
-            .retry_unresolved_pxe_with(|| async { Err(eyre::eyre!("still no record")) })
+            .retry_unresolved_pxe_with(false, || async { Err(eyre::eyre!("still no record")) })
             .await;
         assert!(addrs.pxe_ips.is_empty());
 
         addrs
-            .retry_unresolved_pxe_with(|| async move { Ok(vec![ip]) })
+            .retry_unresolved_pxe_with(false, || async move { Ok(vec![ip]) })
             .await;
         assert_eq!(addrs.pxe_ips, vec![ip]);
 
         addrs
-            .retry_unresolved_pxe_with(|| async { panic!("resolved addresses are kept") })
+            .retry_unresolved_pxe_with(true, || async { panic!("resolved addresses are kept") })
             .await;
         assert_eq!(addrs.pxe_ips, vec![ip]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_ipv4_pxe_address_is_looked_up_again_when_dhcp_needs_one() {
+        let v4: IpAddr = "192.0.2.80".parse().unwrap();
+        let v6: IpAddr = "2001:db8::80".parse().unwrap();
+        let mut addrs = ServiceAddresses {
+            pxe_ips: vec![v6],
+            ntpservers: vec![],
+            nameservers: vec![],
+        };
+
+        // An IPv6 address is enough for a host without an IPv4 loopback.
+        addrs
+            .retry_unresolved_pxe_with(false, || async { panic!("no lookup is needed") })
+            .await;
+        assert_eq!(addrs.pxe_ips, vec![v6]);
+
+        // A host with an IPv4 loopback keeps looking until an IPv4 address resolves, and
+        // keeps the IPv6 address it already has.
+        addrs
+            .retry_unresolved_pxe_with(true, || async { Err(eyre::eyre!("still no record")) })
+            .await;
+        assert_eq!(addrs.pxe_ips, vec![v6]);
+
+        addrs
+            .retry_unresolved_pxe_with(true, || async move { Ok(vec![v6, v4]) })
+            .await;
+        assert_eq!(addrs.pxe_ips, vec![v6, v4]);
+
+        addrs
+            .retry_unresolved_pxe_with(true, || async { panic!("IPv4 is already resolved") })
+            .await;
+        assert_eq!(addrs.pxe_ips, vec![v6, v4]);
     }
 
     #[test]
