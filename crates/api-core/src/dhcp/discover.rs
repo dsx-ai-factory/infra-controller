@@ -345,13 +345,16 @@ pub(crate) async fn ensure_dhcp_address_for_family(
     // addresses; an interface without an owner needs an expected device declaration.
     // Read the owner columns from the locked row: a cleanup can release the
     // interface after the caller read its snapshot, and it keeps the association type.
-    let locked_interface = db::machine_interface::find_one(&mut *txn, machine_interface.id).await?;
-    let has_owner = locked_interface.machine_id.is_some()
-        || locked_interface.attached_dpu_machine_id.is_some()
-        || locked_interface.switch_id.is_some()
-        || locked_interface.power_shelf_id.is_some();
-    if !has_owner {
-        db::machine_interface::validate_expected_device(&mut *txn, segment, parsed_mac).await?;
+    if segment.config.ignore_unexpected_devices {
+        let locked_interface =
+            db::machine_interface::find_one(&mut *txn, machine_interface.id).await?;
+        let has_owner = locked_interface.machine_id.is_some()
+            || locked_interface.attached_dpu_machine_id.is_some()
+            || locked_interface.switch_id.is_some()
+            || locked_interface.power_shelf_id.is_some();
+        if !has_owner {
+            db::machine_interface::validate_expected_device(&mut *txn, segment, parsed_mac).await?;
+        }
     }
 
     let initial_allocation = db::machine_interface::can_apply_expected_allocation(
