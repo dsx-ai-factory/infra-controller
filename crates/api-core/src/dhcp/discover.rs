@@ -259,7 +259,7 @@ async fn options_only_dhcpv6_record_from_interface(
 /// addresses:
 /// both are IPv6 rows on the same interface, so the existing unique family index
 /// requires replacing the inferred row before allocating the DHCP lease.
-async fn ensure_dhcp_address_for_family(
+pub(crate) async fn ensure_dhcp_address_for_family(
     txn: &mut PgConnection,
     machine_interface: &MachineInterfaceSnapshot,
     segment: &NetworkSegment,
@@ -343,7 +343,10 @@ async fn ensure_dhcp_address_for_family(
 
     // Addresses that already exist returned above. A managed device keeps getting
     // addresses; an unassociated interface needs an expected device declaration.
-    if db::machine_interface::interface_is_unassociated(machine_interface) {
+    // Read ownership from the locked row: a cleanup can release the interface
+    // after the caller read its snapshot.
+    let locked_interface = db::machine_interface::find_one(&mut *txn, machine_interface.id).await?;
+    if db::machine_interface::interface_is_unassociated(&locked_interface) {
         db::machine_interface::validate_expected_device(&mut *txn, segment, parsed_mac).await?;
     }
 
