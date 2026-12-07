@@ -376,11 +376,10 @@ deployment of a Current release and re-ingest hosts.
 
 #### Practical Notes
 
-- **Pre-release builds:** Production-style deployments use final `vX.Y.Z` tags.
-  `main`, `-pr`, and `-rc` builds are for prerelease testing.
-- **Backups:** Because the PostgreSQL schema is not guaranteed across releases
-  and rollback is not supported, take a database backup before any upgrade. This
-  is a recommendation and is not required by this policy.
+- **Backups.** Complete the
+  [pre-upgrade checklist](docs/manuals/upgrade.md#pre-upgrade-checklist), including
+  the database backups. The [disaster recovery procedure](docs/manuals/upgrade.md#rollback)
+  relies on those backups.
 
 ## Backward Compatibility
 
