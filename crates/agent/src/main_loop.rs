@@ -1746,7 +1746,7 @@ impl MainLoop {
 
         let now = Instant::now();
         self.client_cert_renewer
-            .renew_certificates_if_necessary(None)
+            .renew_certificates_if_necessary()
             .await;
 
         // Beside renewal because the two revolve around the same files:
