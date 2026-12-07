@@ -454,7 +454,7 @@ The prefix and relay fields have the following contract:
 | `mtu` | MTU advertised to clients on this segment, in bytes. Accepted range: 576–9000, inclusive. |
 | `reserve_first` | Number of leading addresses in the prefix to hold back from the dynamic pool. A typical value is 5. |
 | `allocation_strategy` | `dynamic` (default) permits pool allocation and Fixed reservations; `reserved` serves leases only for [reserved addresses](expected-machine-interfaces.md#allow-only-reserved-addresses) and does not allocate from a pool. |
-| `ignore_unexpected_devices` | Optional, `false` by default, and valid only with `type = "underlay"`. When `true`, DHCP allocates a new address only for a MAC that an Expected Machine (BMC or declared interface), Expected Switch (BMC or NVOS interface), or Expected Power Shelf (BMC) declares, or for an interface that a managed device already owns. Addresses that were already allocated keep working; after one is released, an undeclared MAC does not get a new one. |
+| `ignore_unexpected_devices` | Optional, `false` by default, and valid only with `type = "underlay"`. When `true`, DHCP allocates a new address only for a MAC that an Expected Machine (BMC, declared interface, or the DPU OS MAC of a `dpu_loopback` entry), Expected Switch (BMC or NVOS interface), or Expected Power Shelf (BMC) declares, or for an interface that a managed device already owns. Addresses that were already allocated keep working; after one is released, an undeclared MAC does not get a new one. |
 
 Supply `type`, `mtu`, and `reserve_first` in every definition. Optional address
 fields must be omitted rather than set to an empty string.
