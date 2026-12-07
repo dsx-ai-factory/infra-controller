@@ -330,6 +330,7 @@ func testRackGroupMutation(t *testing.T, workflowName string) {
 						require.Len(t, wire.Racks, 2)
 						require.Equal(t, "rack-01", wire.Racks[0].GetRackId().GetId())
 						require.Equal(t, "Switch", wire.Racks[0].Members[0].Type)
+						require.EqualValues(t, 19, wire.Racks[0].Members[0].GetPosition())
 						require.Empty(t, wire.Racks[1].Members)
 						if scenario == "missing protocol" {
 							require.Empty(t, wire.GetProtocol())
@@ -370,7 +371,7 @@ func testRackGroupMutation(t *testing.T, workflowName string) {
 				user.OrgData = cdbm.OrgData{"other": cdbm.Org{Name: "other", Roles: []string{"FORGE_PROVIDER_ADMIN"}}}
 				_, _, _ = testExpectedRackSetupTestData(t, session, "other")
 			}
-			method, body := http.MethodPost, fmt.Sprintf(`{"siteId":%q,"rackGroupId":"new","topology":"new","protocol":"NVLINK_V6","racks":[{"rackId":"rack-01","members":[{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01","cartridgeIndex":0}]},{"rackId":"rack-02","members":[]}]}`, site.ID.String())
+			method, body := http.MethodPost, fmt.Sprintf(`{"siteId":%q,"rackGroupId":"new","topology":"new","protocol":"NVLINK_V6","racks":[{"rackId":"rack-01","members":[{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01","position":19}]},{"rackId":"rack-02","members":[]}]}`, site.ID.String())
 			status := http.StatusCreated
 			var handle func(echo.Context) error
 			switch workflowName {
@@ -447,6 +448,10 @@ func testRackGroupMutation(t *testing.T, workflowName string) {
 						require.Equal(t, "new", response.Topology)
 						require.Len(t, response.Racks, 2)
 						require.Equal(t, "NVSwitch", response.Racks[0].Members[0].Type)
+						require.NotNil(t, response.Racks[0].Members[0].Position)
+						require.EqualValues(t, 19, *response.Racks[0].Members[0].Position)
+						require.NotNil(t, stored.Racks[0].Members[0].Position)
+						require.EqualValues(t, 19, *stored.Racks[0].Members[0].Position)
 						require.NotNil(t, response.Racks[1].Members)
 						for _, list := range []bool{false, true} {
 							readCtx, readRec := rackGroupValidationContext(http.MethodGet, "")
