@@ -122,17 +122,16 @@ impl BackendBios<'_> {
                 // This ensures tenant-specific EGM settings are cleared during host sanitization
                 let system = client.get_system().await.map_err(platform_error)?;
                 let model = system.model.as_deref().unwrap_or("");
-                if model.contains("GB200") || model.contains("GB300") {
-                    if let Err(e) = client
+                if (model.contains("GB200") || model.contains("GB300"))
+                    && let Err(e) = client
                         .set_bios(HashMap::from([("EGMHypervisorReservedMemory".to_string(), json!(0))]))
                         .await
-                    {
-                        warn!(
-                            "failed to reset EGM hypervisor reserved memory on {}: {}",
-                            model,
-                            e
-                        );
-                    }
+                {
+                    warn!(
+                        "failed to reset EGM hypervisor reserved memory on {}: {}",
+                        model,
+                        e
+                    );
                 }
 
                 Ok(DriverOutcome::complete())
