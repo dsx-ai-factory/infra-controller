@@ -201,6 +201,12 @@ async fn ignore_unexpected_devices(
     Ok(())
 }
 
+/// Assert that DHCP refused a MAC because its segment ignores unexpected devices.
+fn assert_unexpected_device_refused(status: &tonic::Status) {
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(status.message().contains("ignores unexpected devices"));
+}
+
 async fn create_admin_network_segment_with_id(
     env: &TestEnv,
     id: NetworkSegmentId,
@@ -1050,7 +1056,7 @@ async fn test_dhcp_on_underlay_ignoring_unexpected_devices(
         .discover_dhcp(DhcpDiscovery::builder(unexpected_mac, relay).tonic_request())
         .await
         .expect_err("an unexpected MAC must not get an address");
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_unexpected_device_refused(&error);
     assert!(
         db::machine_interface::find_by_mac_address(&pool, unexpected_mac)
             .await?
@@ -1075,7 +1081,7 @@ async fn test_dhcp_on_underlay_ignoring_unexpected_devices(
         .discover_dhcp(DhcpDiscovery::builder(leased_mac, relay).tonic_request())
         .await
         .expect_err("a released lease must not be replaced for an unexpected MAC");
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_unexpected_device_refused(&error);
     let (_, addresses) = interface_addresses_for_mac(&pool, leased_mac).await?;
     assert!(addresses.is_empty());
 
@@ -1128,7 +1134,7 @@ async fn test_dhcp_v6_info_request_on_underlay_ignoring_unexpected_devices(
         ))
         .await
         .expect_err("an unexpected MAC must not be recorded");
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_unexpected_device_refused(&error);
     assert!(
         db::machine_interface::find_by_mac_address(&pool, unexpected_mac)
             .await?
@@ -1192,7 +1198,7 @@ async fn test_dhcp_checks_expected_device_against_locked_interface(
     .await
     .expect_err("a stale owner must not skip the expected-device check");
     let status = tonic::Status::from(error);
-    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_unexpected_device_refused(&status);
     txn.rollback().await?;
 
     Ok(())
@@ -1239,7 +1245,7 @@ async fn test_dhcp_checks_expected_device_after_owner_cleanup(
         .discover_dhcp(DhcpDiscovery::builder(mac, relay).tonic_request())
         .await
         .expect_err("a MAC without an owner or a declaration must not get an address");
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_unexpected_device_refused(&error);
     let (_, addresses) = interface_addresses_for_mac(&pool, mac).await?;
     assert!(addresses.is_empty());
 
