@@ -507,8 +507,11 @@ Indicates that the dpu-agent disk utilization on the DPU is above a critical thr
 Indicates that `dpu-agent` could not inspect the 32 expected Astra fabric-plane
 ports. The agent reports this alert when the Astra configuration does not name
 32 distinct logical ports, the provisioned logical-to-netdev mapping cannot be
-loaded, or the host network sysfs directory cannot be read. The alert has no
-target or classifications.
+loaded, a configured port cannot be mapped, or the host network sysfs directory
+cannot be accessed. Containerized deployments with Astra multiplane
+configuration must set `xplaneMaintenance.enabled=true` in the `nico-dpu-agent`
+chart; generated deployments with the DOCA Xplane service enable it
+automatically. The alert has no target or classifications.
 
 ### `DpuFabricPlanePortDown`
 

@@ -29,7 +29,7 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Internal mount access for Xplane sockets and the provisioned netdev mapping, derived from [ewethers_config] partial-multiplane in the NICo site config."
+          "description": "Required when Core sends Spectrum-X multiplane configuration. Mounts host sysfs, the Xplane socket, and the provisioned netdev mapping read-only. Generated deployments enable it with the DOCA Xplane service."
         }
       }
     },

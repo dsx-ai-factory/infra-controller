@@ -71,11 +71,19 @@ pub(crate) async fn check(
         }
     };
 
+    let (ports, mapping_errors) = resolve_ports(expected, &links);
+    record_health(hr, sysfs_network_dir, &ports, &mapping_errors);
+}
+
+fn resolve_ports(
+    expected: &[rpc::forge::AstraMultiplaneInterface],
+    links: &[rtnetlink::packet_route::link::LinkMessage],
+) -> (Vec<PlanePort>, Vec<String>) {
     let mut mapping_errors = Vec::new();
     let ports = expected
         .iter()
         .map(|port| {
-            let netdev = match crate::astra_xplane::resolve_netdev(&port.logical_ifname, &links) {
+            let netdev = match crate::astra_xplane::resolve_netdev(&port.logical_ifname, links) {
                 Ok(netdev) => Some(netdev),
                 Err(error) => {
                     mapping_errors.push(format!("{}: {error}", port.logical_ifname));
@@ -89,7 +97,7 @@ pub(crate) async fn check(
         })
         .collect::<Vec<_>>();
 
-    record_health(hr, sysfs_network_dir, &ports, &mapping_errors);
+    (ports, mapping_errors)
 }
 
 fn record_health(
@@ -98,15 +106,28 @@ fn record_health(
     ports: &[PlanePort],
     mapping_errors: &[String],
 ) {
-    if let Err(error) = fs::read_dir(sysfs_network_dir) {
-        record_check_failure(
-            hr,
-            format!(
-                "Failed to inspect DPU fabric plane ports at {}: {error}",
-                sysfs_network_dir.display()
-            ),
-        );
-        return;
+    match sysfs_network_dir.try_exists() {
+        Ok(true) => {}
+        Ok(false) => {
+            record_check_failure(
+                hr,
+                format!(
+                    "Failed to inspect DPU fabric plane ports at {}: directory does not exist",
+                    sysfs_network_dir.display()
+                ),
+            );
+            return;
+        }
+        Err(error) => {
+            record_check_failure(
+                hr,
+                format!(
+                    "Failed to inspect DPU fabric plane ports at {}: {error}",
+                    sysfs_network_dir.display()
+                ),
+            );
+            return;
+        }
     }
 
     if mapping_errors.is_empty() {
@@ -177,31 +198,9 @@ fn read_operational_state(path: &Path) -> PortState {
 
 fn port_target(port: &PlanePort) -> String {
     match &port.netdev {
-        Some(netdev) => match cerebro_ifname(netdev) {
-            Some(cerebro) => format!("{cerebro} ({netdev}, {})", port.logical_ifname),
-            None => format!("{} ({netdev})", port.logical_ifname),
-        },
+        Some(netdev) => format!("{} ({netdev})", port.logical_ifname),
         None => format!("{} (netdev unavailable)", port.logical_ifname),
     }
-}
-
-fn cerebro_ifname(netdev: &str) -> Option<String> {
-    let (adapter, lane) = netdev.strip_prefix('A')?.rsplit_once('p')?;
-    // VR adapter-to-cage ownership is static; this mirrors
-    // model::machine::astra::ASTRA_NIC_MAPPINGS without pulling api-model into the agent.
-    let cage = match adapter {
-        "3" => "C7-1",
-        "6" => "C7-2",
-        "13" => "C5-1",
-        "16" => "C5-2",
-        "43" => "C3-1",
-        "46" => "C3-2",
-        "53" => "C1-1",
-        "56" => "C1-2",
-        _ => return None,
-    };
-    let lane = lane.parse::<u8>().ok()?;
-    (lane < 4).then(|| format!("{cage}-L{}", lane + 1))
 }
 
 fn display_state(state: PortState) -> &'static str {
@@ -227,7 +226,7 @@ mod tests {
             operational: Option<&'static str>,
         }
 
-        let target = "C7-1-L1 (A3p0, eth_r0_p0)";
+        let target = "eth_r0_p0 (A3p0)";
         let check_success = HealthProbeSuccess {
             id: probe_id("DpuFabricPlanePortCheck"),
             target: None,
@@ -369,6 +368,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reports_a_port_mapping_error() {
+        let expected = [expected_port("eth_r0_p0")];
+        let (ports, mapping_errors) = resolve_ports(&expected, &[]);
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].netdev, None);
+        assert_eq!(
+            mapping_errors,
+            vec!["eth_r0_p0: no netdev owns logical interface eth_r0_p0"]
+        );
+
+        let tempdir = TempDir::new().unwrap();
+        let mut report = HealthReport::empty(HealthReport::DPU_AGENT_SOURCE.to_string());
+        record_health(&mut report, tempdir.path(), &ports, &mapping_errors);
+
+        assert!(report.successes.is_empty());
+        assert_eq!(
+            report.alerts,
+            vec![
+                HealthProbeAlert {
+                    id: probe_id("DpuFabricPlanePortCheck"),
+                    target: None,
+                    in_alert_since: None,
+                    message: "Failed to map expected DPU fabric plane ports: eth_r0_p0: no netdev owns logical interface eth_r0_p0".to_string(),
+                    tenant_message: None,
+                    classifications: vec![],
+                },
+                port_alert(
+                    "eth_r0_p0 (netdev unavailable)",
+                    "unavailable",
+                    "unavailable",
+                ),
+            ]
+        );
+    }
+
     fn plane_port() -> PlanePort {
         PlanePort {
             logical_ifname: "eth_r0_p0".to_string(),
@@ -386,6 +421,13 @@ mod tests {
             ),
             tenant_message: None,
             classifications: vec![],
+        }
+    }
+
+    fn expected_port(logical_ifname: &str) -> rpc::forge::AstraMultiplaneInterface {
+        rpc::forge::AstraMultiplaneInterface {
+            logical_ifname: logical_ifname.to_string(),
+            ..Default::default()
         }
     }
 

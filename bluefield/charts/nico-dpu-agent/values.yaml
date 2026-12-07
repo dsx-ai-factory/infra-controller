@@ -22,9 +22,10 @@ exposedPorts:
 ### Cert directory on the host (also used as the container mountPath).
 certsDir: /opt/forge
 
-### Internal container access for Spectrum-X maintenance, derived from [ewethers_config] partial-multiplane NICO site configuration.
-### Mounts host sysfs, the Xplane socket directory, and the provisioned netdev
-### mapping directory read-only, without changing pod networking.
+### Required internal container access when Core sends Spectrum-X multiplane configuration.
+### Generated deployments enable this with the DOCA Xplane service. It mounts host
+### sysfs, the Xplane socket directory, and the provisioned netdev mapping directory
+### read-only, without changing pod networking.
 xplaneMaintenance:
   enabled: false
 

@@ -179,7 +179,7 @@ tests:
             name: AGENT_PLATFORM_TYPE
             value: containerized
 
-  - it: mounts host sysfs into the agent when xplane maintenance is enabled
+  - it: mounts every host input required by xplane maintenance
     set:
       image:
         repository: test
@@ -191,6 +191,18 @@ tests:
           content:
             name: sys
             mountPath: /host-sys
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: xplane-socket-dir
+            mountPath: /var/run/xplane
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: xplane-netdev-mapping
+            mountPath: /etc/nico/xplane
             readOnly: true
 
   - it: should hostPath-mount the host runtime directory read-only in the sidecar
