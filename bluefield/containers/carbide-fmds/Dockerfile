@@ -19,14 +19,11 @@
 # build-artifacts-container-cross-aarch64 image and copied into this
 # minimal runtime container.
 
-ARG CC_VERSION=v3.4.1 # NVIDIA Distroless Container version
-ARG TAG=${CC_VERSION}
-ARG IMG=nvcr.io/nvidia/distroless/cc
-ARG DEBUG_DISTROLESS=true
-ARG DISTROLESS_DEBUG_TAG=${DEBUG_DISTROLESS:+"dev"} # 'dev' provides a busybox shell
+# 'dev' provides a busybox shell.
+ARG RUNTIME_IMAGE=nvcr.io/nvidia/distroless/cc:v3.4.1-dev@sha256:2c1431fda5f8352450aae91e701c74aa4246e0d58dd913336b7578a7d222973b
 
 # NVIDIA Distroless Container
-FROM ${IMG}:${TAG}-${DISTROLESS_DEBUG_TAG}
+FROM ${RUNTIME_IMAGE}
 
 COPY --chmod=755 target/aarch64-unknown-linux-gnu/release/carbide-fmds /usr/bin/carbide-fmds
 
