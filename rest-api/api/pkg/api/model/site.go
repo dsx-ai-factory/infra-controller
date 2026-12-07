@@ -42,7 +42,7 @@ func (ascr APISiteCreateRequest) Validate() error {
 		validation.Field(&ascr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&ascr.SerialConsoleHostname, validationis.Host.Error(validationErrorInvalidHostname)),
 	)
 
@@ -131,7 +131,7 @@ func (asur APISiteUpdateRequest) Validate(isProvider bool, isTenant bool) error 
 			validation.Field(&asur.Name,
 				validation.NilOrNotEmpty.Error(validationErrorStringLength),
 				validation.When(asur.Name != nil, validation.By(util.ValidateNameCharacters)),
-				validation.When(asur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+				validation.When(asur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 			validation.Field(&asur.SerialConsoleHostname, validationis.Host.Error(validationErrorInvalidHostname)),
 			validation.Field(&asur.SerialConsoleIdleTimeout, validation.Min(1).Error("value must be greater than 0")),
 			validation.Field(&asur.SerialConsoleMaxSessionLength, validation.Min(1).Error("value must be greater than 0")),

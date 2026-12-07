@@ -5,6 +5,7 @@ package model
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +22,20 @@ func TestAPISpectrumXPartitionCreateRequest_Validate(t *testing.T) {
 		request APISpectrumXPartitionCreateRequest
 		wantErr bool
 	}{
+		{
+			name: "Unicode metadata at character limits",
+			request: APISpectrumXPartitionCreateRequest{
+				SiteID:      uuid.NewString(),
+				Name:        strings.Repeat("界", 256),
+				Description: cutil.GetPtr(strings.Repeat("界", 1024)),
+				Labels:      map[string]string{strings.Repeat("界", 255): strings.Repeat("界", 255)},
+			},
+		},
+		{
+			name:    "single multibyte character is below minimum name length",
+			request: APISpectrumXPartitionCreateRequest{Name: "界", SiteID: uuid.NewString()},
+			wantErr: true,
+		},
 		{
 			name: "test validation success, VNI omitted",
 			request: APISpectrumXPartitionCreateRequest{

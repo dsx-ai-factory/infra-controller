@@ -136,7 +136,7 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 	err := validation.ValidateStruct(vpcr,
 		validation.Field(&vpcr.Name,
 			validation.Required.Error(validationErrorStringLength),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&vpcr.VpcID,
 			validation.Required.Error(validationErrorValueRequired),
 			validationis.UUID.Error(validationErrorInvalidUUID)),
@@ -201,7 +201,7 @@ func (vpur *APIVpcPrefixUpdateRequest) Validate() error {
 		validation.Field(&vpur.Name,
 			// length validation rule accepts empty string as valid, hence, required is needed
 			validation.When(vpur.Name != nil, validation.Required.Error(validationErrorStringLength)),
-			validation.When(vpur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(vpur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 	)
 
 	if vpur.IPBlockID != nil || vpur.PrefixLength != nil {

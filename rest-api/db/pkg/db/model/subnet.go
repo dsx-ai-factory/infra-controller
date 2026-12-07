@@ -255,7 +255,7 @@ func (s *Subnet) Validate() error {
 	return validation.ValidateStruct(s,
 		validation.Field(&s.Name,
 			validation.Required.Error("Subnet Name must be specified"),
-			validation.Length(2, 256).Error("Subnet Name must be at least 2 characters and maximum 256 characters"),
+			validation.RuneLength(2, 256).Error("Subnet Name must be at least 2 characters and maximum 256 characters"),
 			validation.By(validateSubnetNameWhitespace)),
 		validation.Field(&s.Status,
 			validation.Required.Error("Subnet Status must be specified"),

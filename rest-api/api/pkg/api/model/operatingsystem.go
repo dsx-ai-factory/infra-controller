@@ -285,7 +285,7 @@ func (oscr *APIOperatingSystemCreateRequest) Validate() error {
 		validation.Field(&oscr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&oscr.InfrastructureProviderID,
 			// infrastructure provider id must be nil
 			validation.Nil.Error(validationErrorInfrastructureProviderIDExpectNil)),
@@ -518,7 +518,7 @@ func (osur *APIOperatingSystemUpdateRequest) Validate(existingOS *cdbm.Operating
 		validation.Field(&osur.Name,
 			validation.When(osur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(osur.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(osur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(osur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 		validation.Field(&osur.UserData,
 			validation.When(osur.UserData != nil,
 				validation.Length(0, util.MaxUserDataBytes).Error(validationErrorUserDataLength)),

@@ -151,7 +151,7 @@ func (nvllp *NVLinkLogicalPartition) Validate() error {
 	return validation.ValidateStruct(nvllp,
 		validation.Field(&nvllp.Name,
 			validation.Required.Error("NVLinkLogicalPartition Name must be specified"),
-			validation.Length(NVLinkLogicalPartitionNameMinLength, NVLinkLogicalPartitionNameMaxLength).Error("NVLinkLogicalPartition Name must be at least 2 characters and maximum 256 characters"),
+			validation.RuneLength(NVLinkLogicalPartitionNameMinLength, NVLinkLogicalPartitionNameMaxLength).Error("NVLinkLogicalPartition Name must be at least 2 characters and maximum 256 characters"),
 			validation.By(validateNVLinkLogicalPartitionNameWhitespace)),
 		validation.Field(&nvllp.Status,
 			validation.Required.Error("NVLinkLogicalPartition Status must be specified"),
@@ -487,7 +487,7 @@ func (nvllpsd NVLinkLogicalPartitionSQLDAO) Update(ctx context.Context, tx *db.T
 	if input.Name != nil {
 		err := validation.Validate(*input.Name,
 			validation.Required.Error("NVLinkLogicalPartition Name must be specified"),
-			validation.Length(NVLinkLogicalPartitionNameMinLength, NVLinkLogicalPartitionNameMaxLength).Error("NVLinkLogicalPartition Name must be at least 2 characters and maximum 256 characters"),
+			validation.RuneLength(NVLinkLogicalPartitionNameMinLength, NVLinkLogicalPartitionNameMaxLength).Error("NVLinkLogicalPartition Name must be at least 2 characters and maximum 256 characters"),
 			validation.By(validateNVLinkLogicalPartitionNameWhitespace))
 		if err != nil {
 			return nil, err

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -905,7 +906,7 @@ func (mskg ManageSSHKeyGroup) createOrUpdateSSHKeyGroupFromSite(
 				case deletedKeyByFingerprint[fingerprint] != nil:
 					deleted := deletedKeyByFingerprint[fingerprint]
 					baseKeyName := defaultKeyName
-					if len(deleted.Name) >= 2 && len(deleted.Name) <= 256 && !usedKeyNames[deleted.Name] && strings.TrimSpace(deleted.Name) == deleted.Name {
+					if nameLength := utf8.RuneCountInString(deleted.Name); nameLength >= 2 && nameLength <= 256 && !usedKeyNames[deleted.Name] && strings.TrimSpace(deleted.Name) == deleted.Name {
 						baseKeyName = deleted.Name
 					}
 					keyName := getUniqueName(baseKeyName, usedKeyNames)

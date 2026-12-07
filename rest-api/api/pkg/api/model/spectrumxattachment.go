@@ -88,11 +88,11 @@ func (sacr APISpectrumXAttachmentCreateOrUpdateRequest) Validate() error {
 			validation.Field(&sacr.BridgeName,
 				validation.Required.Error("bridgeName is required for an OVS attachment"),
 				validation.Match(spectrumXAttachmentBridgeNameRegexp).Error("bridgeName can only contain letters, digits, '_', '.' and '-'"),
-				validation.Length(1, 32).Error("bridgeName must be 32 characters or less")),
+				validation.RuneLength(1, 32).Error("bridgeName must be 32 characters or less")),
 			validation.Field(&sacr.OvnNetworkName,
 				validation.NilOrNotEmpty.Error("ovnNetworkName cannot be empty"),
 				validation.Match(spectrumXAttachmentOvnNetworkNameRegexp).Error("ovnNetworkName can only contain letters, digits, '_' and '-'"),
-				validation.Length(1, 256).Error("ovnNetworkName must be 256 characters or less")),
+				validation.RuneLength(1, 256).Error("ovnNetworkName must be 256 characters or less")),
 		)
 		if err != nil {
 			return err

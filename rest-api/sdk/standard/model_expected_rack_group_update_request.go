@@ -34,9 +34,9 @@ type ExpectedRackGroupUpdateRequest struct {
 	Racks []ExpectedRackGroupRackRequest `json:"racks,omitempty"`
 	// ASCII human-readable name, at most 256 characters. An empty string is allowed.
 	Name NullableString `json:"name,omitempty" validate:"regexp=^[\\x00-\\x7F]*$"`
-	// Human-readable description, at most 1024 UTF-8 bytes. An empty string is allowed.
+	// Human-readable description, at most 1024 characters. An empty string is allowed.
 	Description NullableString `json:"description,omitempty"`
-	// User-defined key-value pairs with ASCII keys and Unicode values, each at most 255 UTF-8 bytes. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location. Omission or null preserves existing labels; an empty object clears them. When labels is null, provide a non-null value for at least one of `rackGroupId`, `topology`, `protocol`, `racks`, `name`, or `description`.
+	// User-defined key-value pairs with ASCII keys and Unicode values, each at most 255 characters. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location. Omission or null preserves existing labels; an empty object clears them. When labels is null, provide a non-null value for at least one of `rackGroupId`, `topology`, `protocol`, `racks`, `name`, or `description`.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
