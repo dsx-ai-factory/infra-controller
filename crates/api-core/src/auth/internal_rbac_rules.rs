@@ -735,6 +735,7 @@ impl InternalRBACRules {
         );
         x.perm("UpsertHostFirmwareConfig", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("DeleteHostFirmwareConfig", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("SetFirmwareBaseline", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("CreateNicFirmwareProfile", vec![ForgeAdminCLI]);
         x.perm("FindNicFirmwareProfileIds", vec![ForgeAdminCLI]);
         x.perm("FindNicFirmwareProfilesByIds", vec![ForgeAdminCLI]);
@@ -1617,6 +1618,7 @@ mod rbac_rule_tests {
             ("SetFirmwareUpdateTimeWindow", false),
             ("UpsertHostFirmwareConfig", false),
             ("DeleteHostFirmwareConfig", false),
+            ("SetFirmwareBaseline", false),
         ] {
             assert_eq!(
                 InternalRBACRules::allowed_from_static(method, std::slice::from_ref(&probe)),

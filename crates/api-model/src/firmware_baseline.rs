@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use bmc_vendor::BMCVendor;
 use carbide_uuid::device::DeviceId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 
@@ -26,7 +27,7 @@ pub enum FirmwareBaselineScope {
     /// Machines outside racks whose explored report has this vendor and model.
     VendorModel {
         /// The report's vendor.
-        vendor: String,
+        vendor: BMCVendor,
         /// The report's model, matched case-insensitively.
         model: String,
     },
@@ -34,4 +35,54 @@ pub enum FirmwareBaselineScope {
     Rack(RackId),
     /// One device.
     Device(DeviceId),
+}
+
+impl FirmwareBaselineScope {
+    /// Whether this is a vendor-model scope covering a machine whose BMC
+    /// report has `vendor` and `model`. A report also matches its vendor's
+    /// firmware fallback, as host firmware configuration lookups do.
+    pub fn covers_vendor_model(&self, vendor: BMCVendor, model: &str) -> bool {
+        let Self::VendorModel {
+            vendor: scope_vendor,
+            model: scope_model,
+        } = self
+        else {
+            return false;
+        };
+        scope_model.to_lowercase() == model.trim().to_lowercase()
+            && (*scope_vendor == vendor || vendor.firmware_fallback() == Some(*scope_vendor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bmc_vendor::BMCVendor;
+    use carbide_test_support::value_scenarios;
+    use carbide_uuid::rack::RackId;
+
+    use super::FirmwareBaselineScope;
+
+    #[test]
+    fn covers_vendor_model_trims_matches_case_insensitively_and_applies_fallback() {
+        let vendor_model = |vendor, model: &str| FirmwareBaselineScope::VendorModel {
+            vendor,
+            model: model.to_string(),
+        };
+        value_scenarios!(
+            run = |(scope, vendor, model): (FirmwareBaselineScope, BMCVendor, &str)| {
+                scope.covers_vendor_model(vendor, model)
+            };
+            "matching vendor and model" {
+                (vendor_model(BMCVendor::Lenovo, "ThinkSystem SR675 V3"), BMCVendor::Lenovo, "thinksystem sr675 v3") => true,
+                (vendor_model(BMCVendor::Lenovo, "ThinkSystem SR675 V3"), BMCVendor::Lenovo, " ThinkSystem SR675 V3 ") => true,
+                (vendor_model(BMCVendor::Lenovo, "ThinkSystem SR675 V3"), BMCVendor::LenovoAMI, "ThinkSystem SR675 V3") => true,
+            }
+            "non-matching vendor, model, or scope" {
+                (vendor_model(BMCVendor::LenovoAMI, "ThinkSystem SR675 V3"), BMCVendor::Lenovo, "ThinkSystem SR675 V3") => false,
+                (vendor_model(BMCVendor::Lenovo, "ThinkSystem SR675 V3"), BMCVendor::Dell, "ThinkSystem SR675 V3") => false,
+                (vendor_model(BMCVendor::Lenovo, "ThinkSystem SR675 V3"), BMCVendor::Lenovo, "PowerEdge R760") => false,
+                (FirmwareBaselineScope::Rack(RackId::new("rack-1")), BMCVendor::Lenovo, "ThinkSystem SR675 V3") => false,
+            }
+        );
+    }
 }
