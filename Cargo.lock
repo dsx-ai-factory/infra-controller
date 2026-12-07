@@ -802,6 +802,7 @@ dependencies = [
  "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
+ "hex",
  "http",
  "libredfish",
  "mac_address",
@@ -1606,6 +1607,7 @@ dependencies = [
  "chrono",
  "config-version",
  "criterion",
+ "derive_more",
  "dns-record",
  "duration-str",
  "eyre",
@@ -1787,6 +1789,7 @@ dependencies = [
  "bytes",
  "carbide-authn",
  "carbide-instrument",
+ "carbide-metrics-utils",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
@@ -1936,6 +1939,7 @@ dependencies = [
  "prometheus",
  "prost",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -2139,6 +2143,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tower-test",
  "tracing",
  "tracing-subscriber",
@@ -2303,6 +2308,8 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-tracing",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.0",
  "sqlx",
  "temp-dir",
@@ -2387,6 +2394,7 @@ dependencies = [
  "figment",
  "flate2",
  "futures",
+ "glob",
  "http",
  "http-body-util",
  "humantime",
@@ -2398,6 +2406,7 @@ dependencies = [
  "mac_address",
  "metrics-endpoint",
  "nv-redfish",
+ "nv-telemetry-redfish",
  "opentelemetry",
  "opentelemetry-proto",
  "prometheus",
@@ -2591,7 +2600,6 @@ dependencies = [
  "carbide-instrument",
  "carbide-instrument-macros",
  "carbide-test-support",
- "ctor",
  "dashmap",
  "futures-util",
  "logfmt",
@@ -2864,6 +2872,7 @@ dependencies = [
  "carbide-measured-boot",
  "carbide-proto-compiler",
  "carbide-redfish",
+ "carbide-resource-pool",
  "carbide-secrets",
  "carbide-state-controller-common",
  "carbide-test-harness",
@@ -2919,6 +2928,7 @@ dependencies = [
  "carbide-utils",
  "carbide-uuid",
  "chrono",
+ "config-version",
  "futures-util",
  "libc",
  "reqwest 0.13.4",
@@ -3074,6 +3084,8 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-instrument",
+ "carbide-resource-pool",
  "carbide-test-support",
  "carbide-utils",
  "carbide-uuid",
@@ -3113,11 +3125,14 @@ dependencies = [
  "carbide-instrument",
  "carbide-macros",
  "carbide-sqlx-testing",
+ "carbide-uuid",
+ "chrono",
  "config-version",
  "sqlx",
  "state-controller",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -3690,7 +3705,9 @@ dependencies = [
  "http",
  "lazy_static",
  "metrics-endpoint",
+ "nix 0.31.3",
  "once_cell",
+ "prost",
  "rcgen",
  "regex",
  "reqwest 0.13.4",
@@ -3873,6 +3890,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bmc-backend",
+ "bmc-platform",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-health-report",
@@ -3888,7 +3906,9 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "nras",
+ "nv-redfish",
  "opentelemetry",
+ "serde_json",
  "sqlx",
  "state-controller",
  "tracing",
@@ -4711,9 +4731,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
@@ -4991,9 +5011,9 @@ dependencies = [
 
 [[package]]
 name = "ctor"
-version = "1.0.6"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d765eb1c0bda10d31e0ea185f5ee15da532d60b0912d2bd1441783439e749c5"
+checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
@@ -5267,6 +5287,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.117",
+ "unicode-xid",
 ]
 
 [[package]]
@@ -7518,7 +7539,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.2#7369ae18c6756b8f822213233524a78a37e88932"
 dependencies = [
  "chrono",
  "clap",
@@ -7605,15 +7626,15 @@ dependencies = [
 
 [[package]]
 name = "link-section"
-version = "0.17.2"
+version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d1e908a416d6e9f725743b84a36feea40c4c131e805fbc26d61f9f451f36080"
+checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
 name = "linktime-proc-macro"
-version = "0.1.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a44cd706ff0d503ee32b2071166510ca27e281228de10cd3aa8d35ff94560f81"
+checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linux-raw-sys"
@@ -8632,6 +8653,41 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-model"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583eb439e5aaacdea4baea5b2deaa09f9aa4e33b8d4599026faa8cb59b01ace8"
+dependencies = [
+ "prost",
+]
+
+[[package]]
+name = "nv-telemetry-redfish"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb56ffad1f820b38a0698ece885f355c1f45cef6344e228305e956bd4c29411b"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "nv-redfish",
+ "nv-telemetry-model",
+ "nv-telemetry-source",
+ "serde",
+ "serde_json",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-source"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "904a06695ea7198bc03f015cdda08e59c7e54b540808251eef09635a34abfefb"
+dependencies = [
+ "nv-telemetry-model",
 ]
 
 [[package]]
@@ -10932,6 +10988,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "semver-parser"

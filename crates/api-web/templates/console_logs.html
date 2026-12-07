@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "common_ui.html" as common %}
 
 {% block title %}Console Logs — {{ machine_id }}{% endblock %}
 
@@ -11,8 +12,8 @@
     <span class="log-field">Machine</span>
     {{ machine_id|machine_id_link|safe }}
     <span id="console-status" class="bubble log-status">Connecting…</span>
-    <button id="follow" type="button" class="btn-secondary">Pause following</button>
-    <button id="clear" type="button" class="btn-secondary">Clear</button>
+    <button id="follow" type="button" class="btn-secondary">{% call common::log_pause_icons() %}{% endcall %}<span class="btn-label">Pause following</span></button>
+    <button id="clear" type="button" class="btn-secondary">{% call common::log_clear_icon() %}{% endcall %}<span>Clear</span></button>
   </div>
   <div id="console-output" class="log-console"></div>
 </section>
@@ -48,7 +49,8 @@
   source.onerror = () => { setStatus("Disconnected; retrying…", "warning"); };
   followButton.onclick = () => {
     follow = !follow;
-    followButton.textContent = follow ? "Pause following" : "Follow";
+    const label = followButton.querySelector(".btn-label");
+    if (label) label.textContent = follow ? "Pause following" : "Follow";
     followButton.classList.toggle("active", !follow);
     if (follow) output.scrollTop = output.scrollHeight;
   };

@@ -685,6 +685,22 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 		omitRoutingProfile bool
 	}{
 		{
+			name:   "missing NVLink Logical Partition",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIVpcCreateRequest{
+					Name:                      "test-vpc-missing-nvlink-partition",
+					SiteID:                    st1.ID.String(),
+					NetworkVirtualizationType: cutil.GetPtr(cdbm.VpcFNN),
+					NVLinkLogicalPartitionID:  cutil.GetPtr(uuid.NewString()),
+				},
+				reqOrg:      tnOrg,
+				reqUser:     tnu,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Could not find NVLink Logical Partition with ID specified in request data",
+			},
+		},
+		{
 			name: "test VPC create API endpoint rejects power resource group when DPS power management is disabled",
 			fields: fields{
 				dbSession: dbSession,
@@ -2013,6 +2029,9 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 	vpc := testVPCBuildVPC(t, dbSession, "test-vpc", ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cutil.GetPtr(nvllp1.ID), map[string]string{"zone": "west1"}, cdbm.VpcStatusReady, tnu)
 	assert.NotNil(t, vpc)
 
+	vpcFNNWithPartition := testVPCBuildVPC(t, dbSession, "test-vpc-fnn-with-partition", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), cutil.GetPtr(nvllp1.ID), nil, cdbm.VpcStatusReady, tnu)
+	require.NotNil(t, vpcFNNWithPartition)
+
 	vpc2 := testVPCBuildVPC(t, dbSession, "test-vpc-2", ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, map[string]string{"zone": "wes2"}, cdbm.VpcStatusReady, tnu)
 	assert.NotNil(t, vpc2)
 	vpcFNN := testVPCBuildVPC(t, dbSession, "test-vpc-fnn", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), nil, nil, cdbm.VpcStatusReady, tnu)
@@ -2131,6 +2150,20 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		expectedRoutingProfileOverrides   *model.APIVpcRoutingProfileOverrides
 		expectNoRoutingProfileMutation    bool
 	}{
+		{
+			name:   "missing NVLink Logical Partition",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIVpcUpdateRequest{
+					NVLinkLogicalPartitionID: cutil.GetPtr(uuid.NewString()),
+				},
+				reqVPCID:    vpcFNNWithPartition.ID.String(),
+				reqOrg:      tnOrg,
+				reqUser:     tnu,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Could not find NVLink Logical Partition with ID specified in request data",
+			},
+		},
 		{
 			name: "test VPC update rejects power resource group when DPS power management is disabled",
 			fields: fields{

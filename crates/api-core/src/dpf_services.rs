@@ -496,6 +496,7 @@ pub(crate) fn doca_hbn_service(
     // An operator Helm overlay may customize other chart values but must not split that contract.
     set_hbn_sf_count(&mut helm_values, interfaces.len());
     ServiceDefinition {
+        critical: true,
         helm_values: Some(helm_values),
 
         config_values: Some(serde_json::json!({
@@ -604,6 +605,7 @@ pub(crate) fn dpu_agent_service(
     bootstrap_ca: &DpfDpuAgentBootstrapCa,
 ) -> ServiceDefinition {
     ServiceDefinition {
+        critical: true,
         helm_values: Some(dpu_agent_helm_values(cfg, bootstrap_ca)),
 
         service_daemon_set_annotations: Some(BTreeMap::new()),
@@ -1120,6 +1122,10 @@ pub(crate) fn doca_weave_flow_controller_service(
         "weaveFlowController": {
             "containers": {
                 "weaveFlowController": {
+                    // Register counters for the OVS telemetry configured in crates/dpf/src/flavor.rs.
+                    // The prometheus/dts receiver in
+                    // bluefield/charts/nico-otelcol/files/otel_config.yaml retains them.
+                    "env": [{ "name": "ENABLE_OVS_METRICS", "value": "true" }],
                     "image": {
                         "repository": cfg.docker_repo_url,
                         "tag": cfg.docker_image_tag,
@@ -1151,6 +1157,14 @@ pub(crate) fn doca_xplane_service(cfg: &DpfServiceConfig) -> ServiceDefinition {
         "image": {
             "repository": cfg.docker_repo_url,
             "tag": cfg.docker_image_tag,
+        },
+        "features": {
+            "telemetry": {
+                // Register counters for the OVS telemetry configured in crates/dpf/src/flavor.rs.
+                // The prometheus/dts receiver in
+                // bluefield/charts/nico-otelcol/files/otel_config.yaml retains them.
+                "dts_telemetry": true
+            }
         }
     });
     apply_helm_values(&mut helm_values, cfg);
@@ -2093,6 +2107,31 @@ mod tests {
     }
 
     #[test]
+    fn service_readiness_labels() {
+        let interfaces = build_dpu_interfaces_vec();
+        let bootstrap_ca = DpfDpuAgentBootstrapCa::default();
+        value_scenarios!(
+            run = |service: ServiceDefinition| {
+                let configuration = build_service_configuration(&service, TEST_NS, "", &BTreeMap::new());
+                let configuration = serde_json::to_value(configuration).expect("serialize service configuration");
+                configuration.pointer("/spec/serviceConfiguration/metadata/labels").cloned()
+            };
+            "boot-critical services carry the DPUService label" {
+                dpu_agent_service(&default_dpu_agent_service(), &bootstrap_ca) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+                doca_hbn_service(
+                    &default_doca_hbn_service(),
+                    &interfaces,
+                    ServiceVpcSlots::default(),
+                ) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+            }
+            "other services retain their default criticality" {
+                dhcp_server_service(&default_dhcp_server_service(), &interfaces) => None,
+                fmds_service(&default_fmds_service(), &interfaces, false) => None,
+            }
+        );
+    }
+
+    #[test]
     fn service_upgrade_policies() {
         let interfaces = build_dpu_interfaces_vec();
         let bootstrap_ca = DpfDpuAgentBootstrapCa::default();
@@ -2721,6 +2760,25 @@ mod tests {
     fn weave_flow_controller_service_emits_underlay_config_values() {
         let svc =
             doca_weave_flow_controller_service(&default_doca_weave_flow_controller_service(), None);
+        let template = build_service_template(&svc, TEST_NS, "bf4astra");
+        let template_values = template
+            .spec
+            .helm_chart
+            .values
+            .expect("Helm values must be set");
+        assert_eq!(
+            template_values["weaveFlowController"]["containers"]["weaveFlowController"]["env"],
+            serde_json::json!([{ "name": "ENABLE_OVS_METRICS", "value": "true" }])
+        );
+        let configuration =
+            build_service_configuration(&svc, TEST_NS, "bf4astra", &BTreeMap::new());
+        let configuration_value = serde_json::to_value(&configuration)
+            .expect("DPUServiceConfiguration must serialize to JSON");
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["weaveFlowController"]
+                ["containers"]["weaveFlowController"]["env"]
+                .is_null()
+        );
         let helm_values = svc.helm_values.expect("helm_values must be set");
         assert_eq!(
             helm_values["weaveFlowController"]["containers"]["weaveFlowController"]["image"]["repository"],
@@ -2759,6 +2817,43 @@ mod tests {
         assert_eq!(
             interfaces.as_slice(),
             weave_flow_controller_underlay_interfaces().as_slice()
+        );
+    }
+
+    #[test]
+    fn weave_flow_controller_service_preserves_site_environment() {
+        let env = serde_json::json!([
+            { "name": "ENABLE_OVS_METRICS", "value": "false" },
+            { "name": "DHCP_GRPC_TARGET", "value": "unix:///run/site/dhcp.sock" }
+        ]);
+        let mut cfg = default_doca_weave_flow_controller_service();
+        cfg.extra_helm_values = serde_json::json!({
+            "weaveFlowController": {
+                "containers": { "weaveFlowController": { "env": env } }
+            }
+        })
+        .as_object()
+        .cloned();
+        let svc = doca_weave_flow_controller_service(&cfg, None);
+        let template = build_service_template(&svc, TEST_NS, "bf4astra");
+        let values = template
+            .spec
+            .helm_chart
+            .values
+            .expect("Helm values must be set");
+        assert_eq!(
+            values["weaveFlowController"]["containers"]["weaveFlowController"]["env"],
+            env
+        );
+
+        let configuration =
+            build_service_configuration(&svc, TEST_NS, "bf4astra", &BTreeMap::new());
+        let configuration_value = serde_json::to_value(&configuration)
+            .expect("DPUServiceConfiguration must serialize to JSON");
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["weaveFlowController"]
+                ["containers"]["weaveFlowController"]["env"]
+                .is_null()
         );
     }
 
@@ -2977,6 +3072,34 @@ mod tests {
 
     // ---- xplane manifest generation ----
 
+    #[test]
+    fn xplane_telemetry_can_be_disabled_by_site_override() {
+        let mut cfg = default_doca_xplane_service();
+        cfg.extra_helm_values = serde_json::json!({
+            "features": { "telemetry": { "dts_telemetry": false } }
+        })
+        .as_object()
+        .cloned();
+        let svc = doca_xplane_service(&cfg);
+        let template = build_service_template(&svc, TEST_NS, "bf4astra");
+        let values = template
+            .spec
+            .helm_chart
+            .values
+            .expect("Helm values must be set");
+        assert_eq!(values["features"]["telemetry"]["dts_telemetry"], false);
+
+        let configuration =
+            build_service_configuration(&svc, TEST_NS, "bf4astra", &BTreeMap::new());
+        let configuration_value = serde_json::to_value(&configuration)
+            .expect("DPUServiceConfiguration must serialize to JSON");
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["features"]
+                ["telemetry"]
+                .is_null()
+        );
+    }
+
     /// Exercises `default_doca_xplane_service` end to end: renders the xplane
     /// `ServiceDefinition` into its `DPUServiceTemplate` and
     /// `DPUServiceConfiguration` CRs, serializes both to YAML, and writes the
@@ -3019,6 +3142,11 @@ mod tests {
             Some(cfg.docker_repo_url.as_str())
         );
         assert_eq!(image["tag"].as_str(), Some(cfg.docker_image_tag.as_str()));
+        assert_eq!(
+            template_value["spec"]["helmChart"]["values"]["features"]["telemetry"]["dts_telemetry"]
+                .as_bool(),
+            Some(true)
+        );
 
         let configuration_value: serde_yaml::Value =
             serde_yaml::from_str(&configuration_yaml).expect("configuration YAML must be valid");
@@ -3029,6 +3157,11 @@ mod tests {
         assert_eq!(
             configuration_value["spec"]["deploymentServiceName"].as_str(),
             Some(DOCA_XPLANE_SERVICE_NAME)
+        );
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["features"]
+                ["telemetry"]
+                .is_null()
         );
 
         // Persist the manifests so they can be inspected outside the test run.

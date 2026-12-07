@@ -66,7 +66,7 @@ NICo defines two named loopback pools in the `[pools.<name>]` section of `siteCo
 | Pool name | Allocation unit | Required | Purpose |
 |---|---|---|---|
 | `lo-ip` | One IP per managed DPU | Yes | DPU loopback advertised over BGP; VTEP address for the VXLAN underlay; BGP peer identifier |
-| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | Yes | Per-VPC VTEP used in the VPC overlay; allocated on demand when an instance is first placed on a DPU for a given VPC |
+| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active service interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
 
 Define each pool with either a `prefix` or one or more `ranges`. Providing both, or neither, prevents the API server from starting.
 
@@ -257,9 +257,9 @@ refer to
 [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
 
 The legacy top-level `bmc_ip_address` and `bmc_ip_allocation` fields remain
-supported. They act as explicit overrides when a matching `host_bmc` entry is
-also present. Existing manifests that only set `bmc_ip_address` continue to
-work without conversion.
+supported. Existing manifests that only set `bmc_ip_address` work without conversion.
+For precedence when both forms are present, refer to
+[Configure Host BMC Allocation](expected-machine-interfaces.md#configure-host-bmc-allocation).
 
 For the full `expected_machines.json` schema and upload command, see
 [Ingesting Hosts](ingesting-hosts.md).
@@ -281,8 +281,7 @@ The shared topology has these requirements:
 
 - Configure the `HostInband` segment with `allocation_strategy = "dynamic"`
   (the default) whenever either interface needs an unreserved DHCP allocation.
-  A `reserved` segment answers only clients whose fixed reservation already
-  exists.
+  To obtain a lease on a `reserved` segment, the interface needs a [reservation for the requested family](expected-machine-interfaces.md#allow-only-reserved-addresses).
 - Associate the segment with a valid DNS subdomain. Network creation at
   startup requires one selected initial forward domain and associates the
   segment with it automatically; startup skips segment creation if no forward
@@ -351,9 +350,8 @@ DHCPv6 for relay-facing physical networks is opt-in and uses a separate Kea6 wor
 The hook callouts (`lease4_select` and `lease4_renew`) overwrite the lease that Kea would have selected — `yiaddr`, valid lifetime, and DHCP options are replaced with the values `nico-api` produced, and the hook can return `SKIP` to cancel Kea's own lease assignment and database write. The result is written to Kea's memfile (`kea-leases4.csv`), but the authoritative record lives in `nico-api`. From an operator perspective this means:
 
 - The state-of-truth for every lease lives in `nico-api`'s database, not in Kea's lease file.
-- There is no standalone DHCP configuration file to populate with
-  reservations. Reservations come from `expected_machines.json`, and network
-  segments come from `siteConfig`.
+- There is no standalone DHCP reservation file. Use a Fixed Expected Machine
+  declaration or [assign a Static address to an existing interface](expected-machine-interfaces.md#allow-only-reserved-addresses).
 - If `nico-api` is unreachable, the hooks library serves cached negative responses (negative cache TTL: 5 minutes); this is a degraded-mode safety net, not a fallback pool.
 
 ### 2.2 DHCP Configuration for Physical Machine Interfaces
@@ -455,7 +453,7 @@ The prefix and relay fields have the following contract:
 | `dhcpv6_link_address` | Optional IPv6 address, without a CIDR suffix, used to match a DHCPv6 relay's link-address. Requires an IPv6 prefix. It can lie outside that prefix but must be unique across network prefixes. Omission leaves no explicit link-address match; it does not infer a gateway or relay address. |
 | `mtu` | MTU advertised to clients on this segment, in bytes. Accepted range: 576–9000, inclusive. |
 | `reserve_first` | Number of leading addresses in the prefix to hold back from the dynamic pool. A typical value is 5. |
-| `allocation_strategy` | `dynamic` (default) permits pool allocation and Fixed reservations; `reserved` serves only reservations created before DHCP. Dynamic and Retained interfaces cannot acquire their first address on a reserved segment. |
+| `allocation_strategy` | `dynamic` (default) permits pool allocation and Fixed reservations; `reserved` serves leases only for [reserved addresses](expected-machine-interfaces.md#allow-only-reserved-addresses) and does not allocate from a pool. |
 
 Supply `type`, `mtu`, and `reserve_first` in every definition. Optional address
 fields must be omitted rather than set to an empty string.
@@ -537,9 +535,8 @@ To configure these flows:
    replace it. Follow the targeted address update procedure in
    [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
 1. **For reservation-only segments**, set
-   `allocation_strategy = "reserved"` and configure every Fixed reservation
-   before DHCP. Dynamic and Retained declarations cannot acquire their first
-   address when no reservation exists.
+   `allocation_strategy = "reserved"` and [reserve each required family](expected-machine-interfaces.md#allow-only-reserved-addresses)
+   before the interface requests a lease. Dynamic and Retained declarations cannot create a missing reservation.
 1. **Set `dhcp_servers`** in `siteConfig` to the list of DHCP server IPs
    reachable from bare-metal hosts. This list is informational and is passed
    through to agents; it does not change how `nico-dhcp` itself serves leases.
@@ -669,7 +666,7 @@ The required DNS records are shown with both PXE and NTP names where they differ
 |---|---|---|---|---|
 | `carbide-api.forge` (default) or `nico-api.nico` (rebranded image) | 443 | `nico-api` external LoadBalancer VIP | NICo gRPC API | Partly - there is no `NICO_API_URL` setting. Stock DPU agents use `carbide-api.forge` unless the interface is on the static-assignments segment and `external_api_url` is set; see [DNS Service Endpoints](../configuration/dns-service-endpoints.md) |
 | `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | `nico-pxe` LoadBalancer VIP | iPXE scripts, cloud-init, internal APT, and the legacy bootstrap-CA endpoint | The DNS record remains fixed for general consumers. Stock DPU agents resolve `carbide-pxe.forge` at startup and stop if it does not resolve. DPF can separately configure bootstrap CA acquisition through a complete URL override or mounted Secret or ConfigMap. Non-DPF boot instructions include `pxe_uri`. Other consumers retain the compatibility hostname. |
-| `carbide-static-pxe.forge` (stock fallback) | 80 | Static PXE asset server VIP | Full Scout filesystem and update assets | **Yes, at boot.** Scout accepts `newrootfs=` for its full-image download and `pxe_uri=` for update checks. Embedded fallback URLs remain; see the [canonical endpoint reference](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server). |
+| `carbide-static-pxe.forge` (stock fallback) | 80 | `nico-pxe` VIP in the reference Helm deployment, or a site-specific asset server | Full Scout filesystem and update checks | **Yes, at boot.** Refer to [Scout Static Boot Asset Server](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) for full-image and update URL selection. |
 | `carbide-ntp.forge` (stock) or `nico-ntp.nico` (rebranded image) | 123 | Operator-supplied NTP server IPs — A and AAAA records point at your existing NTP infrastructure, not a NICo-deployed service | Per-family NTP fallback for DPU-agent DHCP when that family has no valid site-configured address | **Fallback only.** Prefer `siteConfig.ntp_servers` for IPv4. Configure the exact hostname queried by the agent with at least one AAAA record for DHCPv6 option 56. |
 | `unbound.nico` | 53 | `unbound` LoadBalancer VIP | Recursive DNS resolver | Yes — the resolver address itself is distributed via DHCP option 6 |
 | `otel-receiver.forge` (default) | 443 | OTel receiver VIP on the site controller | OTLP ingestion endpoint for DPU otel-collector sidecars | Yes — set in the otel-collector configuration YAML and re-deployed |
@@ -773,11 +770,13 @@ If `external_api_url` is set, also check its hostname from the
 static-assignments segment.
 The loop checks `carbide-static-pxe.forge`, Scout's stock fallback. If
 Scout's effective full-image or update URL names a different host, add that
-hostname, and drop the fallback once no URL uses it. The `newrootfs=` and
-`pxe_uri=` arguments select these URLs independently. Omit the DNS check for
-any URL containing a literal IP address. An unused `nico-static-pxe.nico`
-alias does not need to resolve.
-Refer to the [Static Boot Asset Server reference](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server)
+hostname. Also check the hostname in Scout's `pxe_uri=` bootstrap-CA URL.
+When that argument is absent or empty, the CA hostname is `carbide-pxe.forge`.
+Omit the static fallback from this manual loop only when none of these URLs uses it.
+Omit the DNS check when the URL's host is a literal IP address. An unused
+`nico-static-pxe.nico` alias does not need to resolve. The reference Helm health
+check still expects `carbide-static-pxe.forge` when it verifies Unbound DNS.
+Refer to the [Scout Static Boot Asset Server reference](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server)
 for URL selection.
 
 ```bash
@@ -828,7 +827,7 @@ infrastructure prerequisites before powering on the first host BMC. Complete
 the runtime checks as the first managed endpoints come online and before
 expanding the rollout to the rest of the fleet:
 
-- [ ] `siteConfig` `[pools.lo-ip]` and `[pools.vpc-dpu-lo]` populated with non-empty ranges.
+- [ ] Ensure `[pools.lo-ip]` has addresses for managed DPUs. When `fnn.use_vpc_vrf_loopback` is enabled, also size `[pools.vpc-dpu-lo]` for one address per distinct (DPU, VPC) pair.
 - [ ] `siteConfig` network definitions follow the [Initial Network Configuration](#initial-network-configuration) requirements, including a gateway whenever an IPv4 prefix is present.
 - [ ] Each required physical segment declared in `[networks.<name>]`:
       `underlay` capacity for every DPU BMC/OOB pair and isolated host BMC, and
@@ -851,8 +850,8 @@ expanding the rollout to the rest of the fleet:
       receiver hostname set by `otlpSiteEndpoint` (default
       `otel-receiver.forge`).
       The resolver can also resolve each hostname used by Scout's effective
-      full-image and update URLs in the required address family. An unused
-      `nico-static-pxe.nico` alias is optional. Include A records for the exact
+      full-image, update, and bootstrap-CA URLs in the required address family.
+      An unused `nico-static-pxe.nico` alias is optional. Include A records for the exact
       NTP hostname queried by the deployed agent and AAAA records for its
       DHCPv6 option-56 fallback (`carbide-ntp.forge` for stock agents).
 - [ ] `nico-dns` zone for `initial_domain_name` is delegated from upstream DNS, or `unbound` forwards the zone to the `nico-dns` VIPs.

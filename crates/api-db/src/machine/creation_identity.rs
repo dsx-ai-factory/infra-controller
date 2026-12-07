@@ -118,6 +118,11 @@ impl MachineCreationIdentity {
         Ok(true)
     }
 
+    /// Whether the captured row was in `ForceDeletion`. An absent row returns false.
+    pub fn is_force_deleting(&self) -> bool {
+        self.force_deleting
+    }
+
     /// `created` returns the captured row's immutable creation time, or `None`
     /// when the machine row was absent at capture time.
     pub fn created(&self) -> Option<DateTime<Utc>> {
