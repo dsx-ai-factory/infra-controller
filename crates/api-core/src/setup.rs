@@ -1213,8 +1213,14 @@ fn build_dpf_init_config(
     })
 }
 
-/// Validates DPF startup before lazily constructing resources and reconciles the configured IPv4
-/// platform release before returning operations to callers.
+/// Validates DPF startup before lazily constructing resources and reconciles the configured
+/// service-VPC platform release before returning operations to callers.
+///
+/// # Arguments
+/// * `carbide_config` - Site configuration used for DPF validation and explicit family management.
+/// * `platform_helm_version` - Packaged DHCP chart version required for explicit family management.
+/// * `resource_initialization` - Future awaited after validation when DPF is enabled to create
+///   resources.
 async fn initialize_dpf_sdk(
     carbide_config: &CarbideConfig,
     platform_helm_version: &str,
@@ -1236,27 +1242,22 @@ async fn initialize_dpf_sdk(
         return Ok(None);
     }
 
-    let platform_service_vpc_ipv4 = crate::dpf_services::platform_service_vpc_ipv4(
+    let platform_service_vpc = crate::dpf_services::platform_service_vpc(
         &carbide_config.dpf.resolved_mandatory_services().dhcp_server,
         platform_helm_version,
     )
-    .map_err(|error| {
-        eyre::eyre!("invalid IPv4 service-VPC platform release configuration: {error}")
-    })?;
+    .map_err(|error| eyre::eyre!("invalid service-VPC platform release configuration: {error}"))?;
 
     let dpf_sdk = resource_initialization.await?;
 
     // Omission must leave a stable release from an earlier configuration untouched, while any
     // explicitly configured release must reconcile before callers receive DPF operations.
-    if let Some(platform_service) = platform_service_vpc_ipv4.as_ref() {
-        crate::dpf_services::reconcile_platform_service_vpc_ipv4(
-            dpf_sdk.as_ref(),
-            platform_service,
-        )
-        .await
-        .map_err(|error| {
-            eyre::eyre!("failed to reconcile the IPv4 service-VPC platform release: {error}")
-        })?;
+    if let Some(platform_service) = platform_service_vpc.as_ref() {
+        crate::dpf_services::reconcile_platform_service_vpc(dpf_sdk.as_ref(), platform_service)
+            .await
+            .map_err(|error| {
+                eyre::eyre!("failed to reconcile the service-VPC platform release: {error}")
+            })?;
     }
 
     Ok(Some(dpf_sdk))
@@ -3125,8 +3126,10 @@ mod tests {
         .as_object()
         .cloned();
 
-        // Return an error if polled so the future exposes unwanted DPF resource construction.
+        // Record polling separately so an early return cannot hide unwanted resource construction.
+        let mut resources_polled = false;
         let resource_initialization = async {
+            resources_polled = true;
             Err::<Arc<dyn DpfOperations>, eyre::Report>(eyre::eyre!(
                 "DPF resource construction sentinel"
             ))
@@ -3139,6 +3142,7 @@ mod tests {
 
         // Disabled startup returns no operations without touching the resource future.
         assert!(initialized_dpf_sdk.is_none());
+        assert!(!resources_polled);
     }
 
     /// Verifies DPF startup validates platform management before resource initialization because
@@ -3158,8 +3162,10 @@ mod tests {
         .as_object()
         .cloned();
 
-        // Fail if startup polls resource construction before validating the platform control.
+        // Record polling so validation must stop startup before resource construction runs.
+        let mut resources_polled = false;
         let resource_initialization = async {
+            resources_polled = true;
             Err::<Arc<dyn DpfOperations>, eyre::Report>(eyre::eyre!(
                 "DPF resource construction sentinel"
             ))
@@ -3170,7 +3176,8 @@ mod tests {
             .await
             .expect_err("malformed platform management must stop DPF initialization");
 
-        // This diagnostic proves platform validation won before the sentinel future was polled.
+        // The diagnostic and untouched future prove validation stopped resource construction.
+        assert!(!resources_polled);
         let message = error.to_string();
         assert!(
             message.contains("serviceVpcNetworks.ipv4.enabled must be a Boolean"),
@@ -3280,7 +3287,7 @@ mod tests {
         .cloned();
 
         // Model an owned stable release whose IPv4 NAD remains enabled from an earlier startup.
-        let desired = crate::dpf_services::platform_service_vpc_ipv4(
+        let desired = crate::dpf_services::platform_service_vpc(
             &config.dpf.resolved_mandatory_services().dhcp_server,
             "test-platform-version",
         )
@@ -3370,7 +3377,7 @@ mod tests {
         // Preserve both startup reconciliation context and the injected DPF error in the diagnostic.
         let message = error.to_string();
         assert!(
-            message.contains("failed to reconcile the IPv4 service-VPC platform release"),
+            message.contains("failed to reconcile the service-VPC platform release"),
             "{message}"
         );
         assert!(

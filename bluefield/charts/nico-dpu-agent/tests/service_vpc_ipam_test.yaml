@@ -1,0 +1,56 @@
+suite: service-VPC IPAM installation
+templates:
+  - daemonset.yaml
+tests:
+  # Mount the host CNI directory in the privileged init container without exposing it to workloads.
+  - it: installs the executable into the DPF default host directory
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].args
+          content: --service-vpc-cni-bin-dir=/host-cni-bin
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.privileged
+          value: true
+      - contains:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          content:
+            name: host-cni-bin
+            mountPath: /host-cni-bin
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-cni-bin
+            hostPath:
+              path: /opt/cni/bin
+              type: DirectoryOrCreate
+      - notContains:
+          path: spec.template.spec.containers[*].volumeMounts
+          content:
+            name: host-cni-bin
+          any: true
+  # An overridden CNI installation must use the same configured directory as DPF.
+  - it: installs into the configured host directory
+    set:
+      serviceVpcIpam.cniBinDir: /var/lib/cni/bin
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-cni-bin
+            hostPath:
+              path: /var/lib/cni/bin
+              type: DirectoryOrCreate
+  # Reject a legacy certificate override that would duplicate the init container's fixed CNI mount.
+  - it: rejects a certificate directory that collides with the host CNI mount
+    set:
+      certsDir: /host-cni-bin
+    asserts:
+      - failedTemplate:
+          errorMessage: certsDir must not be /host-cni-bin because the init container reserves that mountPath for service-VPC IPAM installation
+  # Reject relative paths before hostPath can select an unintended installation directory.
+  - it: rejects a relative host directory
+    set:
+      serviceVpcIpam.cniBinDir: cni/bin
+    asserts:
+      - failedTemplate:
+          errorPattern: serviceVpcIpam.cniBinDir

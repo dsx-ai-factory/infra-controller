@@ -41,7 +41,6 @@ use crate::util::{get_periodic_dpu_config, get_sitename, jittered_interval};
 struct PeriodicFetcherState {
     instrumentation: carbide_instrument::Instrumentation,
     config: PeriodicConfigFetcherConfig,
-    netconf: ArcSwapOption<rpc::ManagedHostNetworkConfigResponse>,
     instmeta: ArcSwapOption<InstanceMetadata>,
     cancel_token: CancellationToken,
     sitename: Option<String>,
@@ -111,7 +110,7 @@ pub(super) struct IBInstanceConfig {
 
 impl PeriodicConfigFetcherReader {
     pub(super) fn net_conf_read(&self) -> Option<Arc<rpc::ManagedHostNetworkConfigResponse>> {
-        self.state.netconf.load_full()
+        self.state.config.network_config.load_full()
     }
 
     pub(super) fn meta_data_conf_reader(&self) -> Option<Arc<InstanceMetadata>> {
@@ -148,7 +147,6 @@ impl PeriodicConfigFetcher {
 
         let state = Arc::new(PeriodicFetcherState {
             instrumentation,
-            netconf: ArcSwapOption::default(),
             instmeta: ArcSwapOption::default(),
             sitename,
             config,
@@ -186,7 +184,8 @@ impl PeriodicConfigFetcher {
 
     pub(super) fn get_host_machine_interface_id(&self) -> Option<MachineInterfaceId> {
         self.state
-            .netconf
+            .config
+            .network_config
             .load()
             .as_ref()
             .and_then(|netconf| netconf.host_interface_id.as_ref())
@@ -195,6 +194,8 @@ impl PeriodicConfigFetcher {
 }
 
 pub(super) struct PeriodicConfigFetcherConfig {
+    /// Shares the validated response with AgentLocal so endpoint withdrawal is atomic.
+    pub(super) network_config: Arc<ArcSwapOption<rpc::ManagedHostNetworkConfigResponse>>,
     /// Wait between recurring fetches, plus up to 10% jitter. An initial
     /// fetch failure gets one immediate background retry.
     pub(super) config_fetch_interval: Duration,
@@ -246,7 +247,7 @@ async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Opti
         "Fetching periodic configuration"
     );
 
-    let accepted = state.netconf.load_full();
+    let accepted = state.config.network_config.load_full();
     let result = state
         .config
         .source
@@ -261,7 +262,10 @@ async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Opti
     // failed fetch, so finish conversion before choosing the retry delay.
     let result = match result {
         Ok(resp) => {
-            state.netconf.store(Some(Arc::new(resp.clone())));
+            state
+                .config
+                .network_config
+                .store(Some(Arc::new(resp.clone())));
             instance_metadata_from_instance(resp.instance, state.sitename.clone())
         }
         Err(err) => Err(err),
@@ -280,7 +284,7 @@ async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Opti
         }
         Err(err) => match err.downcast_ref::<tonic::Status>() {
             Some(grpc_status) if grpc_status.code() == tonic::Code::NotFound => {
-                state.netconf.store(None);
+                state.config.network_config.store(None);
                 state.instmeta.store(None);
                 ConfigFetch::NotFound {
                     machine_id: state.config.machine_id.to_string(),

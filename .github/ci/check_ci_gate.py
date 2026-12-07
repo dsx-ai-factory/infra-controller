@@ -461,18 +461,37 @@ def _rest_jobs_allowed_to_skip(
     should_run = _workflow_should_run(job_results, "run_rest_ci")
     is_pull_request = _is_pull_request_run(environment)
     is_merge_group_event = _is_merge_group_event(environment)
+
+    # The Ansible suite runs on its own path filter, so it can be expected
+    # to skip on a pull request that did not touch the Ansible surface —
+    # independently of the REST gate. Outside a pull request the gate
+    # always requests it, so a skip there is an error.
+    ansible_may_skip = False
+    if not _workflow_should_run(job_results, "run_ansible_ci"):
+        if not is_pull_request:
+            raise GateInputError(
+                "`changes.run_ansible_ci` was false outside a pull request"
+            )
+        ansible_may_skip = True
+
     if not should_run:
         if not is_pull_request:
             raise GateInputError(
                 "`changes.run_rest_ci` was false outside a pull request"
             )
-        return set(job_results) - {"changes"}
+        allowed = set(job_results) - {"changes"}
+    elif is_pull_request or is_merge_group_event:
+        # Both reusable build callers are direct gate dependencies; only
+        # the one _not_ expected for this run should be skipped.
+        allowed = {"build-and-push"}
+    else:
+        allowed = {"build-and-push-pr"}
 
-    # Both reusable build callers are direct gate dependencies; only the one
-    # _not_ expected for this run should be skipped.
-    if is_pull_request or is_merge_group_event:
-        return {"build-and-push"}
-    return {"build-and-push-pr"}
+    if ansible_may_skip:
+        allowed.add("ansible")
+    else:
+        allowed.discard("ansible")
+    return allowed
 
 
 def result_errors(
