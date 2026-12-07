@@ -54,6 +54,12 @@ func resolvedVpcPrefixIDs(prefixes *corev1.InstanceInterfaceResolvedVpcPrefixes)
 	return prefixes.Ipv6VpcPrefixId, nil
 }
 
+// getInfiniBandInterfaceKey identifies an InfiniBand Interface by its Partition's Core ID, device,
+// device instance and function type. Core does not report a virtual function ID, so it is left out.
+func getInfiniBandInterfaceKey(controllerPartitionID string, device string, deviceInstance int, isPhysical bool) string {
+	return fmt.Sprintf("%s-%s-%d-%t", controllerPartitionID, device, deviceInstance, isPhysical)
+}
+
 func getDevicelessInterfaceKey(networkResourceID string, isPhysical bool, virtualFunctionID *int) string {
 	if isPhysical {
 		return networkResourceID + "-physical"
@@ -708,9 +714,9 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				}
 			} else {
 				// Construct a map of InfiniBand Interface ID to InfiniBand Interface
-				// using the InfiniBand Partition ID, device and device Instance
-				// as the key
-				ibifcKey := fmt.Sprintf("%s-%s-%d", *ibifc.InfiniBandPartition.ControllerIBPartitionID, ibifc.Device, ibifc.DeviceInstance)
+				// using the InfiniBand Partition ID, device, device Instance and
+				// function type as the key
+				ibifcKey := getInfiniBandInterfaceKey(ibifc.InfiniBandPartition.ControllerIBPartitionID.String(), ibifc.Device, ibifc.DeviceInstance, ibifc.IsPhysical)
 				infiniBandInterfaceMap[ibifcKey] = &curIbIfc
 			}
 		}
@@ -726,12 +732,6 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			// reported Interface is skipped, so a Deleting row would never retire.
 			isInfiniBandConfigSynced = controllerInstance.Status.Infiniband.ConfigsSynced == corev1.SyncState_SYNCED
 
-			ibifcKeyCounts := map[string]int{}
-			for _, interfaceConfig := range controllerInstance.Config.Infiniband.IbInterfaces {
-				if interfaceConfig != nil {
-					ibifcKeyCounts[fmt.Sprintf("%s-%s-%d", interfaceConfig.IbPartitionId.GetValue(), interfaceConfig.Device, interfaceConfig.DeviceInstance)]++
-				}
-			}
 			for idx, interfaceConfig := range controllerInstance.Config.Infiniband.IbInterfaces {
 
 				// If the InfiniBand Config as well as Status is not empty, set the flag to false
@@ -744,15 +744,11 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				}
 
 				// Get the InfiniBand Interface from the map
-				ibifcKey := fmt.Sprintf("%s-%s-%d", interfaceConfig.IbPartitionId.Value, interfaceConfig.Device, interfaceConfig.DeviceInstance)
+				// A missing Partition ID reaches the recovery validation below instead of panicking.
+				ibifcKey := getInfiniBandInterfaceKey(interfaceConfig.GetIbPartitionId().GetValue(), interfaceConfig.GetDevice(), int(interfaceConfig.GetDeviceInstance()),
+					interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION)
 				ibifc, ok := infiniBandInterfaceMap[ibifcKey]
 				if !ok {
-					// Recovery needs a key that identifies this InfiniBand Interface alone. A physical
-					// and a virtual function of one device instance in the same Partition share one.
-					if ibifcKeyCounts[ibifcKey] > 1 {
-						ibReportedWithoutLiveRow[ibifcKey] = true
-						continue
-					}
 					recovered, rerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, site, instance, interfaceConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("InfiniBand Interface Index", idx).Msg("failed to recover InfiniBand Interface from Site inventory")
@@ -817,7 +813,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 				if ibifc.InfiniBandPartition != nil && ibifc.InfiniBandPartition.ControllerIBPartitionID != nil &&
-					ibReportedWithoutLiveRow[fmt.Sprintf("%s-%s-%d", *ibifc.InfiniBandPartition.ControllerIBPartitionID, ibifc.Device, ibifc.DeviceInstance)] {
+					ibReportedWithoutLiveRow[getInfiniBandInterfaceKey(ibifc.InfiniBandPartition.ControllerIBPartitionID.String(), ibifc.Device, ibifc.DeviceInstance, ibifc.IsPhysical)] {
 					continue
 				}
 				// Continue with deletion

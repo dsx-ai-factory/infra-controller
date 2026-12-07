@@ -4371,14 +4371,36 @@ func TestUpdateInstancesInDB_InfiniBandInterfaceReconciliation(t *testing.T) {
 		assert.Equal(t, cutil.GetPtr(guid), ibifcs[0].GUID)
 	})
 
-	t.Run("skips physical and virtual functions that share a device instance and Partition", func(t *testing.T) {
+	// Core reports no virtual function ID, so the function type alone keeps a virtual function
+	// that replaces a recovered physical function on the same slot from matching its row.
+	t.Run("a virtual function on a recovered physical function's slot gets its own row", func(t *testing.T) {
 		ib := newIBInventory(t)
+		recovered := report(t, ib, []*corev1.InstanceIBInterfaceConfig{physical(ib, 0)}, bothGUIDs, corev1.SyncState_SYNCED)
+		require.Len(t, recovered, 1)
 		virtual := physical(ib, 0)
 		virtual.FunctionType = corev1.InterfaceFunctionType_VIRTUAL_FUNCTION
-		virtual.VirtualFunctionId = cutil.GetPtr(uint32(1))
+		const virtualGUID = "1070fd0300bd43ae"
 
-		ibifcs := report(t, ib, []*corev1.InstanceIBInterfaceConfig{physical(ib, 0), virtual},
-			append(bothGUIDs, bothGUIDs...), corev1.SyncState_SYNCED)
+		ibifcs := report(t, ib, []*corev1.InstanceIBInterfaceConfig{virtual},
+			[]*corev1.InstanceIBInterfaceStatus{{PfGuid: cutil.GetPtr(guid), Guid: cutil.GetPtr(virtualGUID)}}, corev1.SyncState_SYNCED)
+
+		require.Len(t, ibifcs, 2)
+		byPhysical := map[bool]cdbm.InfiniBandInterface{}
+		for _, ibifc := range ibifcs {
+			byPhysical[ibifc.IsPhysical] = ibifc
+		}
+		assert.Equal(t, recovered[0].ID, byPhysical[true].ID)
+		assert.Equal(t, cutil.GetPtr(guid), byPhysical[true].GUID, "the physical function keeps its GUID")
+		assert.Equal(t, cutil.GetPtr(virtualGUID), byPhysical[false].GUID)
+		assert.Equal(t, cdbm.InfiniBandInterfaceStatusReady, byPhysical[false].Status)
+	})
+
+	t.Run("a reported Interface without a Partition ID is skipped", func(t *testing.T) {
+		ib := newIBInventory(t)
+		missingPartition := physical(ib, 0)
+		missingPartition.IbPartitionId = nil
+
+		ibifcs := report(t, ib, []*corev1.InstanceIBInterfaceConfig{missingPartition}, bothGUIDs, corev1.SyncState_SYNCED)
 
 		assert.Empty(t, ibifcs)
 	})
