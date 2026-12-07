@@ -530,6 +530,267 @@ allowed to do**. A realm role of `acme-corp:TENANT_ADMIN` makes someone a Tenant
 operations for `acme-corp`, and it does not create an Infrastructure Provider.
 `nicocli infrastructure-provider current` creates the Infrastructure Provider.
 
+## Setting a Tenant's Token Lifetime
+
+Keycloak, not NICo, decides how long a token is valid. NICo validates the token each
+request carries and does not configure its lifetime, so changing how long a Tenant's
+tokens last is a Keycloak change. Keycloak applies the realm's Access Token Lifespan to
+every client unless the client overrides it. The bundled `nico` realm sets no lifespan of
+its own, so its tokens last the Keycloak default of 5 minutes (300 seconds). The bundled
+`ncx-service` client is an example of an override: `realm-configmap.yaml` sets its
+`access.token.lifespan` to `1800`.
+
+<Note title="Not using Keycloak">
+This section applies only to deployments that use the `keycloak` authentication mode.
+When NICo is configured with `issuers` for another identity provider, NICo cannot change
+token lifetimes. Set the access-token lifetime in that provider and follow its
+documentation. For the NICo side of that setup, which covers issuers, audiences, and
+claim mapping, see
+[Authentication and Authorization](/rest-api-reference/authentication-and-authorization).
+</Note>
+
+### Choose the Scope of the Change
+
+Keycloak sets a token lifespan for the whole realm or for one client. It has no per-user
+or per-role setting. A Tenant therefore needs a client of its own before its lifetime can
+differ from other Tenants. Changing the realm, or a client that other Tenants share,
+changes the lifetime for all of them.
+
+| Tenant identity | Client to change |
+|-----------------|------------------|
+| Automation using client credentials | The Tenant's own client, such as `acme-corp-service` from [Onboarding a Tenant Org](#create-the-tenants-identity). Go to [Extend a Client Credentials Client](#extend-a-client-credentials-client) |
+| Human users signing in with `nicocli` | A dedicated client for the Tenant. The sign-in example in this guide uses the shared `nico-rest` client, which the other Tenants use too, so do not change it. Go to [Create a Dedicated Client for Human Users](#create-a-dedicated-client-for-human-users) |
+
+The examples use Tenant `acme-corp` and realm `nico`. Lifetimes are in seconds: `900` is
+15 minutes, `1800` is 30 minutes, and `3600` is 1 hour.
+
+<Warning title="Longer lifetimes widen the exposure window">
+A token stays valid until it expires, and changing a client's setting does not revoke
+tokens already issued. A longer lifetime lengthens the time a leaked token can be used.
+Choose the shortest lifetime that fits the Tenant's workload.
+</Warning>
+
+### Check the Current Values
+
+Open an admin session as described in [Opening an Admin Session](#opening-an-admin-session).
+Read the realm's lifetimes and note them, because the session values limit what a client
+can extend later in this section:
+
+```bash
+/opt/keycloak/bin/kcadm.sh get realms/nico \
+  --fields accessTokenLifespan,ssoSessionIdleTimeout,ssoSessionMaxLifespan
+```
+
+An unmodified realm reports Keycloak's defaults: `accessTokenLifespan` of `300`,
+`ssoSessionIdleTimeout` of `1800`, and `ssoSessionMaxLifespan` of `36000`.
+
+### Extend a Client Credentials Client
+
+1. Find the client's internal ID. Keycloak addresses a client by UUID, not by `clientId`.
+   The command prints exactly one UUID:
+
+   ```bash
+   CLIENT_ID=acme-corp-service
+   CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
+     -q clientId="$CLIENT_ID" --fields id --format csv --noquotes)
+   echo "$CLIENT_UUID"
+   ```
+
+   If it prints nothing, the client does not exist in the `nico` realm. See
+   [Troubleshooting](#troubleshooting).
+
+2. Set the access-token lifespan on the client. `kcadm.sh update` merges the value into
+   the client and leaves its other settings and attributes in place:
+
+   ```bash
+   TOKEN_LIFETIME_SECONDS=1800
+
+   /opt/keycloak/bin/kcadm.sh update "clients/$CLIENT_UUID" -r nico \
+     -s "attributes.\"access.token.lifespan\"=$TOKEN_LIFETIME_SECONDS"
+   ```
+
+3. Confirm Keycloak stored it:
+
+   ```bash
+   /opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID" -r nico \
+     --fields 'clientId,attributes(*)'
+   ```
+
+   The output contains `"access.token.lifespan" : "1800"`. Keep the `(*)`: a bare
+   `--fields attributes` prints an empty `attributes` object even when the value is set.
+
+4. Exit the pod shell, then request a **new** token and read `expires_in`. Tokens issued
+   before the change keep their original expiration. As in
+   [Verify the Token Maps to the Org](#verify-the-token-maps-to-the-org), the request goes
+   through a pod inside the cluster, and the secret travels on stdin so it never becomes a
+   process argument. This form sends the secret without URL-encoding it, so use it only
+   when the secret contains none of `&`, `=`, `+`, or `%`. Keycloak-generated secrets are
+   alphanumeric.
+
+   ```bash
+   CLIENT_SECRET_FILE=/path/to/client-secret
+
+   RESPONSE=$(
+     printf 'data = "grant_type=client_credentials&client_id=acme-corp-service&client_secret=%s"\n' \
+       "$(cat "$CLIENT_SECRET_FILE")" \
+     | kubectl run -i --rm --restart=Never --image=curlimages/curl "curl-lifetime-$$" \
+         -n nico-rest --quiet -- \
+         -sf -K - "http://keycloak.nico-rest:8082/realms/nico/protocol/openid-connect/token"
+   )
+
+   printf '%s\n' "$RESPONSE" | grep -o '"expires_in":[0-9]*'
+   ```
+
+   The output is `"expires_in":1800`.
+
+Repeat the steps for each client the Tenant uses. A Tenant that has both an automation
+client and a human client needs the change on both.
+
+### Create a Dedicated Client for Human Users
+
+A human user signs in with the password grant, so the client needs `directAccessGrantsEnabled`
+and a client secret. It also needs the `oidc_id` mapper that the bundled `nico-rest` client
+carries, which new clients do not inherit. Without it, the user's first request fails with
+`401 Failed to retrieve or create user record, DB error`. Client credentials clients do not
+need the mapper, because NICo keys a service account on the token's `sub` claim instead.
+
+Users keep the realm roles they already hold, such as `acme-corp:TENANT_ADMIN`, so the new
+client needs no role assignment. Leave the client's **Full scope allowed** setting at its
+default of on, which is what puts those realm roles into the token.
+
+1. Open an admin session and create the client with the lifetime already set. Keycloak
+   generates the client secret, and `-i` prints the new client's UUID:
+
+   ```bash
+   TOKEN_LIFETIME_SECONDS=1800
+
+   CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh create clients -r nico -i \
+     -s clientId=acme-corp-cli \
+     -s enabled=true \
+     -s publicClient=false \
+     -s directAccessGrantsEnabled=true \
+     -s standardFlowEnabled=false \
+     -s serviceAccountsEnabled=false \
+     -s "attributes.\"access.token.lifespan\"=$TOKEN_LIFETIME_SECONDS")
+   echo "$CLIENT_UUID"
+   ```
+
+   To extend an existing dedicated client instead, find its UUID and run the `update`
+   command from the previous procedure.
+
+2. Add the `oidc_id` mapper to the client:
+
+   ```bash
+   /opt/keycloak/bin/kcadm.sh create "clients/$CLIENT_UUID/protocol-mappers/models" -r nico \
+     -s name=oidc_id \
+     -s protocol=openid-connect \
+     -s protocolMapper=oidc-usermodel-attribute-mapper \
+     -s consentRequired=false \
+     -s 'config."user.attribute"=oidc_id' \
+     -s 'config."claim.name"=oidc_id' \
+     -s 'config."jsonType.label"=String' \
+     -s 'config."id.token.claim"=true' \
+     -s 'config."access.token.claim"=true' \
+     -s 'config."userinfo.token.claim"=true'
+   ```
+
+   Each user also needs a unique `oidc_id` attribute, as set in
+   [Create the Tenant's Identity](#create-the-tenants-identity).
+
+3. Read the generated secret and store it as `auth.oidc.client_secret` in the Tenant's
+   `nicocli` config file, the same way as the earlier sign-in example. The value prints to
+   this terminal only:
+
+   ```bash
+   /opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID/client-secret" -r nico \
+     --fields value --format csv --noquotes
+   ```
+
+   Exit the pod shell afterward.
+
+4. Sign in with the new client. `--client-id` is a global flag, so it goes before `login`.
+   Placing it after `login` fails with `flag provided but not defined`:
+
+   ```bash
+   nicocli --config ~/.nico/acme-corp.yaml \
+     --keycloak-url http://keycloak.nico-rest:8082 \
+     --keycloak-realm nico \
+     --client-id acme-corp-cli \
+     login \
+     --username tenant-admin@acme-corp.example
+   ```
+
+   To avoid passing the flag each time, set `auth.oidc.client_id: acme-corp-cli` in the
+   Tenant's config file.
+
+5. Check the lifetime of the token `nicocli` stored. `exp` minus `iat` equals the
+   configured lifespan. The command reads `auth.oidc.token` from the config file and
+   decodes the payload. JWT segments use the URL-safe base64 alphabet, so `tr` converts it
+   and `awk` restores the padding before decoding:
+
+   ```bash
+   TENANT_TOKEN=$(awk '$1 == "token:" {print $2}' ~/.nico/acme-corp.yaml)
+
+   printf '%s' "$TENANT_TOKEN" \
+     | cut -d. -f2 \
+     | tr '_-' '/+' \
+     | awk '{ while (length($0) % 4) $0 = $0 "="; print }' \
+     | base64 --decode \
+     | grep -oE '"(iat|exp)":[0-9]+'
+   ```
+
+   Confirm the Tenant can use the token with `nicocli --config ~/.nico/acme-corp.yaml user get`.
+
+### Keep Users Signed In Longer
+
+Access-token lifetime and login-session lifetime are separate settings. `nicocli` saves a
+refresh token and uses it to obtain a new access token automatically for as long as the
+Keycloak session stays valid. Lengthening the access token alone therefore changes how
+often a token is refreshed, not how often a user signs in again. Set the session
+attributes on the Tenant's client when users need to stay signed in longer:
+
+| Client attribute | Controls |
+|------------------|----------|
+| `access.token.lifespan` | How long each access token is valid |
+| `client.session.idle.timeout` | How long the session can sit idle before refresh stops working. Each refresh resets the timer |
+| `client.session.max.lifespan` | The absolute limit on the session, even while refreshes continue |
+
+```bash
+/opt/keycloak/bin/kcadm.sh update "clients/$CLIENT_UUID" -r nico \
+  -s 'attributes."client.session.idle.timeout"=3600' \
+  -s 'attributes."client.session.max.lifespan"=28800'
+```
+
+The parent realm SSO session can end sooner than a client's session settings. Compare the
+values with the realm's `ssoSessionIdleTimeout` and `ssoSessionMaxLifespan` from
+[Check the Current Values](#check-the-current-values). Extending a session beyond those
+values means changing the realm settings, which affects every client in the realm.
+Session settings decide whether a refresh succeeds. They do not revoke a token that has
+already been issued.
+
+A session limit also caps the tokens issued inside it. When `client.session.max.lifespan`
+is shorter than `access.token.lifespan`, Keycloak shortens `expires_in` to the time left in
+the session, and each refresh returns a smaller value than the last. Set the session
+limits at or above the access-token lifespan.
+
+Client credentials automation has no refresh token or session. The application requests a
+new token with its client credentials after the current one expires.
+
+### Make the Change Permanent
+
+The attributes above live in Keycloak's database, so a rebuilt realm loses them. To keep
+them, add the client and its attributes to `helm-prereqs/keycloak/realm-configmap.yaml`
+using the same `attributes` block as the bundled `ncx-service` client, then follow
+[Making Realm Changes Permanent](#making-realm-changes-permanent):
+
+```json
+"attributes": {
+  "access.token.lifespan": "1800",
+  "client.session.idle.timeout": "3600",
+  "client.session.max.lifespan": "28800"
+}
+```
+
 ## Making Realm Changes Permanent
 
 Changes made with `kcadm.sh` or the admin console live in Keycloak's database. They
@@ -539,8 +800,9 @@ realm loses them.
 The bundled Keycloak imports `helm-prereqs/keycloak/realm-configmap.yaml` with
 `--import-realm`, which imports only a realm that does not already exist. **Editing that
 file and re-running `setup.sh` does not change an existing realm.** To fold a Tenant org
-into the reproducible baseline, add its roles and identities to the file and re-import
-from a clean state:
+into the reproducible baseline, add its roles, identities, and any client token-lifetime
+attributes (see [Setting a Tenant's Token Lifetime](#setting-a-tenants-token-lifetime)) to
+the file and re-import from a clean state:
 
 ```bash
 helm-prereqs/keycloak/clean.sh
@@ -583,6 +845,8 @@ authentication inactive, so confirm Keycloak is ready first.
 | `400 Tenant Account status is not Invited` | The account is already `Ready` | No action needed, the invitation was already accepted |
 | A role added in Keycloak has no effect | Org data cached on the user record | Retry after one minute |
 | Realm edits to `realm-configmap.yaml` do not appear | `--import-realm` skips an existing realm | Apply with `kcadm.sh`, or re-import from clean |
+| Token `expires_in` is still `300` after raising a Tenant's lifespan | The token was issued before the change, or the request used a different client such as the shared `nico-rest` | Request a new token with the Tenant's own client and read `expires_in`. Check `azp` and `client_id` in the payload, and confirm the attribute with `kcadm.sh get clients/<uuid> -r nico --fields 'clientId,attributes(*)'`. See [Setting a Tenant's Token Lifetime](#setting-a-tenants-token-lifetime) |
+| Users must sign in again after the session window although the access-token lifespan was raised | The client session idle or max setting, or the realm SSO session, ended the session so `nicocli` can no longer refresh | Compare the client's `client.session.idle.timeout` and `client.session.max.lifespan` with the realm's `ssoSessionIdleTimeout` and `ssoSessionMaxLifespan`. See [Keep Users Signed In Longer](#keep-users-signed-in-longer) |
 
 ## Related Documentation
 
