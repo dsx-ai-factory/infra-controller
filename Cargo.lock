@@ -2308,6 +2308,8 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-tracing",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.0",
  "sqlx",
  "temp-dir",
