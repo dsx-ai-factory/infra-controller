@@ -342,7 +342,7 @@ pub(crate) async fn compare_pub_key_against_cert(
 pub(crate) async fn has_passed_attestation<DB>(
     db: &mut DB,
     machine_id: &MachineId,
-    _report_id: &MeasurementReportId,
+    report_id: &MeasurementReportId,
 ) -> CarbideResult<bool>
 where
     for<'db> &'db mut DB: DbReader<'db>,
@@ -358,7 +358,16 @@ where
     .await
     .map_err(|e| CarbideError::AttestQuoteError(e.to_string()))?;
 
-    Ok(measuring_outcome == MeasuringOutcome::PassedOk)
+    if measuring_outcome != MeasuringOutcome::PassedOk {
+        return Ok(false);
+    }
+
+    // Read the report ID and passing state from the same latest journal entry.
+    let current = db::measured_boot::journal::get_latest_for_machine_id(db, *machine_id).await?;
+    Ok(current.is_some_and(|entry| {
+        entry.report_id == *report_id
+            && entry.state == ::measured_boot::records::MeasurementMachineState::Measured
+    }))
 }
 
 #[cfg(not(feature = "linux-build"))]

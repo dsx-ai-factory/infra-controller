@@ -283,7 +283,8 @@ impl fmt::Display for RackHardwareClass {
 
 /// RackCapabilityType represents a category of rack component capability.
 /// String parsing uses the same case-sensitive names as Serde serialization.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "rack_capability_type", rename_all = "snake_case")]
 pub enum RackCapabilityType {
     Compute,
     Switch,

@@ -1472,6 +1472,14 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     };
     assert_eq!(expected.entries[0].version, "runtime-default");
     assert_eq!(expected.entries[0].component, "bmc");
+    assert_eq!(
+        expected.entries[0].component_ref,
+        Some(rpc::HostFirmwareComponentRef {
+            r#type: rpc::HostFirmwareComponentType::Bmc as i32,
+            drive_model: None,
+        }),
+        "effective defaults include the typed component for API consumers"
+    );
     assert!(entry.desired.as_ref().unwrap().observed_at.is_none());
     let backend = entry.actions.as_ref().unwrap().backend.as_ref().unwrap();
     assert_eq!(
@@ -1880,7 +1888,7 @@ async fn component_firmware_details_caller_budget_bounds_credentials(
     let mock = Arc::new(MockRmsApi::new());
     let (mut api, fetcher) = api(&env, pool, config, mock.clone(), false).await?;
     api.component_manager.as_mut().unwrap().compute_tray = Arc::new(
-        component_manager::core_compute_manager::CoreComputeTrayManager::new(
+        component_manager::core_component_manager::CoreComponentManager::new(
             api.direct_redfish_pool.pool(),
         ),
     );
@@ -1970,7 +1978,7 @@ async fn component_firmware_details_bound_installed_workflows(pool: sqlx::PgPool
     let redfish = Arc::new(RedfishSim::default());
     redfish.set_create_client_error("released workflow completes without hardware");
     api.component_manager.as_mut().unwrap().compute_tray = Arc::new(
-        component_manager::core_compute_manager::CoreComputeTrayManager::new(redfish.clone()),
+        component_manager::core_component_manager::CoreComponentManager::new(redfish.clone()),
     );
     let (arrivals, mut arrived) = tokio::sync::mpsc::unbounded_channel();
     api.credential_manager = Arc::new(CompositeCredentialManager::new(
@@ -2187,7 +2195,12 @@ async fn component_firmware_details_keep_owning_sources_and_target_identity(
         .unwrap()
         .current[0];
     assert!(
-        matches!(current.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.as_deref() == Some("frozen-host-version"))
+        matches!(current.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.as_deref() == Some("frozen-host-version")
+        && target.component.as_deref() == Some("bmc")
+        && target.component_ref == Some(rpc::HostFirmwareComponentRef {
+            r#type: rpc::HostFirmwareComponentType::Bmc as i32,
+            drive_model: None,
+        }))
     );
     let pending = &response.entries[2]
         .actions
@@ -2198,7 +2211,7 @@ async fn component_firmware_details_keep_owning_sources_and_target_identity(
         .unwrap()
         .outstanding_requests[0];
     assert!(
-        matches!(pending.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.is_none())
+        matches!(pending.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.is_none() && target.component.is_none() && target.component_ref.is_none())
     );
     assert!(
         response.entries[0]

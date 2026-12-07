@@ -4,6 +4,7 @@
 package service
 
 import (
+	"bytes"
 	"cmp"
 	"slices"
 	"strings"
@@ -79,7 +80,7 @@ func assembleRackFirmwareDetails(members []component.Component, core map[uuid.UU
 		if a.Type != b.Type {
 			return cmp.Compare(a.Type, b.Type)
 		}
-		return strings.Compare(a.Info.ID.String(), b.Info.ID.String())
+		return bytes.Compare(a.Info.ID[:], b.Info.ID[:])
 	})
 	result := rackFirmwareDetails{tasks: &pb.FirmwareTaskDetailsList{}}
 	if tasks == nil {

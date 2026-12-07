@@ -27,6 +27,7 @@ use db::vpc::{self};
 use db::vpc_peering::get_prefixes_by_vpcs;
 use db::{self, ObjectColumnFilter, network_security_group};
 use ipnetwork::IpNetwork;
+use model::dhcp_option_set::DhcpOptions;
 use model::instance::config::network::{
     InstanceInterfaceConfig, InstanceInterfaceRoutingProfile, InstanceNetworkConfig,
     InterfaceFunctionId,
@@ -37,7 +38,6 @@ use model::network_security_group::{
     NetworkSecurityGroup, NetworkSecurityGroupRule, NetworkSecurityGroupRuleNet,
 };
 use model::network_segment::NetworkSegment;
-use model::resource_pool::common::CommonPools;
 use model::vpc::{ALL_VPC_VIRTUALIZATION_TYPES, Vpc, VpcVirtualizationTypeCapabilities};
 use model::vpc_prefix::VpcPrefix;
 use sqlx::PgConnection;
@@ -56,9 +56,7 @@ pub(crate) struct EthVirtData {
 pub(crate) struct AdminNetworkOptions<'a> {
     pub(crate) fnn_enabled: bool,
     pub(crate) l3_only: bool,
-    pub(crate) common_pools: &'a CommonPools,
     pub(crate) booturl: &'a Option<String>,
-    pub(crate) use_vpc_vrf_loopback: bool,
     pub(crate) routing_profile: Option<&'a FnnRoutingProfileConfig>,
 }
 
@@ -404,18 +402,16 @@ fn build_ipv6_interface_config(
 // agents can consume IPv4-only and dual-stack payloads during the rollout.
 #[allow(deprecated)]
 pub(crate) async fn admin_network(
-    txn: &mut PgConnection,
+    txn: &mut db::Transaction<'_>,
     snapshot: &ManagedHostStateSnapshot,
     dpu_machine_id: &DpuMachineId,
     options: AdminNetworkOptions<'_>,
-    instrumentation: &carbide_instrument::Instrumentation,
+    loopbacks: &mut crate::vpc_dpu_loopback::RenderLoopbacks<'_>,
 ) -> Result<(rpc::FlatInterfaceConfig, MachineInterfaceId), tonic::Status> {
     let AdminNetworkOptions {
         fnn_enabled: fnn_enabled_on_admin,
         l3_only,
-        common_pools,
         booturl,
-        use_vpc_vrf_loopback,
         routing_profile: admin_vpc_routing_profile,
     } = options;
 
@@ -611,21 +607,15 @@ pub(crate) async fn admin_network(
                                 "admin VPC {vpc_id} has a negative allocated VNI"
                             ))
                         })?;
-                        let tenant_loopback_ip = if use_vpc_vrf_loopback {
-                            Some(
-                                db::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
-                                    common_pools,
-                                    txn,
-                                    dpu_machine_id,
-                                    &vpc.id,
-                                    instrumentation,
-                                )
-                                .await?,
+                        let tenant_loopback_ip = loopbacks
+                            .address(
+                                txn,
+                                vpc.id,
+                                crate::vpc_dpu_loopback::LoopbackInterface::Admin {
+                                    ipv6: ipv6_interface_config.is_some(),
+                                },
                             )
-                        } else {
-                            None
-                        };
-
+                            .await?;
                         (vpc_vni, tenant_loopback_ip)
                     }
                     None => {
@@ -668,6 +658,7 @@ pub(crate) async fn admin_network(
         prefix: prefix.map(|prefix| prefix.prefix.to_string()),
         fqdn: format!("{}.{}", active_interface.hostname, domain),
         booturl: booturl.clone(),
+        tenant_dhcp_options: None,
         svi_ip,
         tenant_vrf_loopback_ip: tenant_vrf_loopback_for_legacy_ipv4_field(tenant_vrf_loopback_ip),
         is_l2_segment: !(fnn_enabled_on_admin && l3_only),
@@ -895,6 +886,7 @@ pub(crate) async fn tenant_network(
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     booturl: &Option<String>,
     fnn_config: Option<&FnnConfig>,
+    dhcp_options: Option<&DhcpOptions>,
 ) -> Result<rpc::FlatInterfaceConfig, tonic::Status> {
     // Any stretchable segment is treated as L2 segment by FNN.
     let is_l2_segment = segment.status.can_stretch.unwrap_or(true);
@@ -1015,6 +1007,7 @@ pub(crate) async fn tenant_network(
         // user's provided fqdn later.
         fqdn,
         booturl: booturl.clone(),
+        tenant_dhcp_options: dhcp_options.cloned().map(Into::into),
         svi_ip,
         tenant_vrf_loopback_ip: tenant_vrf_loopback_for_legacy_ipv4_field(loopback_ip),
         is_l2_segment,

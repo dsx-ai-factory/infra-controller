@@ -80,6 +80,19 @@ func (bcih BatchCreateInstanceHandler) buildBatchInstanceCreateRequestOsConfig(c
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		if apiRequest.DhcpOptionSetID != nil {
+			return &corev1.InstanceOperatingSystemConfig{
+				RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
+				PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
+				Variant: &corev1.InstanceOperatingSystemConfig_External{
+					External: &corev1.ExternalBoot{
+						DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *apiRequest.DhcpOptionSetID},
+					},
+				},
+				UserData: apiRequest.UserData,
+			}, nil, nil
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
 			RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
@@ -959,6 +972,16 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 			Msg("validated Network Security Group")
 	}
 
+	// Validate DHCP Option Set if specified (shared across all instances)
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, bcih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
+	}
+
 	// Validate and load SSH key groups (shared across all instances)
 	sshKeyGroups := []cdbm.SSHKeyGroup{}
 	skgsaDAO := cdbm.NewSSHKeyGroupSiteAssociationDAO(bcih.dbSession)
@@ -1468,6 +1491,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 				MachineID:                cutil.GetPtr(machine.ID),
 				OperatingSystemID:        osID,
 				IpxeScript:               apiRequest.IpxeScript,
+				DhcpOptionSetID:          dhcpOptionSetID,
 				AlwaysBootWithCustomIpxe: *apiRequest.AlwaysBootWithCustomIpxe,
 				PhoneHomeEnabled:         *apiRequest.PhoneHomeEnabled,
 				UserData:                 apiRequest.UserData,

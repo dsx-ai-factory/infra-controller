@@ -51,6 +51,8 @@ impl StateHandlerContextObjects for MachineStateHandlerContextObjects {
 pub struct MachineStateHandlerServices {
     /// Destination for Event metrics owned by this controller instance.
     pub instrumentation: carbide_instrument::Instrumentation,
+    /// Selects the backend that owns each pool used by machine cleanup.
+    pub resource_pool_registry: Arc<carbide_resource_pool::ResourcePoolRegistry>,
     pub db_pool: PgPool,
     /// Postgres database pool that can be passed directly to read-only db functions without a
     /// transaction

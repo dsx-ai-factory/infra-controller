@@ -44,6 +44,10 @@ pub(super) async fn setup_and_run(
 
     // Setup client certificate renewal
     let forge_api_server = agent_config.forge_system.api_server.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the embedding process owns the certificate renewal meter"
+    )]
     let client_cert_renewer = ClientCertRenewer::new(
         forge_api_server.clone(),
         Arc::clone(&carbide_client_config),

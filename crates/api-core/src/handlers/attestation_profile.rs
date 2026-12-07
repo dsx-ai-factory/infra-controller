@@ -350,7 +350,7 @@ async fn require_recorded_class(
 }
 
 async fn find_for_update(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     hardware_class: &str,
 ) -> Result<AttestationProfile, CarbideError> {
     db::attestation_profile::find_for_update(txn, hardware_class)

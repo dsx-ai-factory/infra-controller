@@ -166,10 +166,10 @@ pub async fn update(txn: &mut PgConnection, group: &ExpectedRackGroup) -> Databa
             .racks
             .iter()
             .flat_map(|rack| &rack.members)
-            .any(|member| member.cartridge_index.is_none())
+            .any(|member| member.position.is_none())
         {
             return Err(DatabaseError::InvalidArgument(
-                "member cartridge_index is required".into(),
+                "member position is required".into(),
             ));
         }
         let query = "SELECT EXISTS (SELECT 1 FROM nvlink_domains WHERE rack_group_id=$1)";

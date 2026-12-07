@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 use bmc_explorer::nv_generate_exploration_report;
+use bmc_mock::injection::{Action, Rule, Selector};
 use bmc_mock::test_support;
 use model::site_explorer::{EndpointExplorationReport, EndpointType};
 use serde_json::{Value, json};
@@ -61,6 +62,240 @@ async fn explore_dell_poweredge_r750() {
             .is_some_and(|status| { status.diffs.iter().any(|diff| diff.key == "BootSeqRetry") }),
         "disabled BootSeqRetry must be reported as a setup mismatch"
     );
+}
+
+#[test]
+async fn dell_boot_order_uses_nic_description_when_related_item_is_absent() {
+    const SYSTEM: &str = "/redfish/v1/Systems/System.Embedded.1";
+    const ADAPTERS: &str = "/redfish/v1/Chassis/System.Embedded.1/NetworkAdapters";
+    const FUNCTION: &str = "/redfish/v1/Chassis/System.Embedded.1/NetworkAdapters/NIC.Slot.2/NetworkDeviceFunctions/NIC.Slot.2-1-1";
+    const MAC: &str = "00:11:22:33:44:55";
+    const FUNCTION_ID: &str = "NIC.Slot.2-1-1";
+    const DESCRIPTION: &str = "NIC in Slot 2 Port 1 Partition 1";
+    const HTTP: &str = "HTTP Device 1: NIC in Slot 2 Port 1 Partition 1 - Nvidia Network Adapter - 00:11:22:33:44:55 - IPv4";
+    const OTHER: &str = "HTTP Device 1: NIC in Slot 3 Port 1 Partition 1";
+    const PXE: &str = "PXE Device 1: NIC in Slot 2 Port 1 Partition 1";
+
+    #[derive(Clone, Copy)]
+    struct Case {
+        name: &'static str,
+        display_name: &'static str,
+        second_display_name: &'static str,
+        alias: Option<&'static str>,
+        second_alias: Option<&'static str>,
+        related_items: Option<&'static [&'static str]>,
+        second_related_items: Option<&'static [&'static str]>,
+        description: Option<&'static str>,
+        bios_interface: &'static str,
+        first: &'static str,
+        expected_diff: Option<(&'static str, &'static str)>,
+        expected_bios_diff: Option<(&'static str, &'static str)>,
+    }
+
+    let correct = Case {
+        name: "correct first HTTP option with a null link and Dell detail suffix",
+        display_name: HTTP,
+        second_display_name: OTHER,
+        alias: None,
+        second_alias: None,
+        related_items: None,
+        second_related_items: Some(&["/redfish/v1/Chassis/Other/NetworkDeviceFunctions/Other"]),
+        description: Some(DESCRIPTION),
+        bios_interface: FUNCTION_ID,
+        first: "Boot0001",
+        expected_diff: None,
+        expected_bios_diff: None,
+    };
+    let cases = [
+        correct,
+        Case {
+            name: "first of equivalent unlinked options still reports an independent BIOS conflict",
+            display_name: "HTTP Device 1: NIC in Slot 2 Port 1 Partition 1",
+            second_display_name: "HTTP Device 1: NIC in Slot 2 Port 1 Partition 1",
+            related_items: Some(&[]),
+            second_related_items: Some(&[]),
+            bios_interface: "NIC.Slot.3-1-1",
+            first: "Boot0002",
+            expected_bios_diff: Some((FUNCTION_ID, "NIC.Slot.3-1-1")),
+            ..correct
+        },
+        Case {
+            name: "linked PXE cannot displace linked HTTP regardless of collection order",
+            second_display_name: PXE,
+            related_items: Some(&[FUNCTION]),
+            second_related_items: Some(&[FUNCTION]),
+            first: "Boot0002",
+            expected_diff: Some((HTTP, PXE)),
+            ..correct
+        },
+        Case {
+            name: "a blank description cannot establish NIC identity",
+            description: Some(" \t"),
+            display_name: "HTTP Device 1:  \t",
+            expected_diff: Some(("Not found", "HTTP Device 1:  \t")),
+            ..correct
+        },
+        Case {
+            name: "a longer partition number must not match the description prefix",
+            display_name: "HTTP Device 1: NIC in Slot 2 Port 1 Partition 11",
+            expected_diff: Some((
+                "Not found",
+                "HTTP Device 1: NIC in Slot 2 Port 1 Partition 11",
+            )),
+            ..correct
+        },
+        Case {
+            name: "a conflicting link cannot be overridden by the name",
+            related_items: Some(&["/redfish/v1/Chassis/Other/NetworkDeviceFunctions/Other"]),
+            expected_diff: Some(("Not found", HTTP)),
+            ..correct
+        },
+        Case {
+            name: "a matching link remains authoritative without a matching name",
+            display_name: "Linked boot interface",
+            related_items: Some(&[
+                "/redfish/v1/Chassis/Other/NetworkDeviceFunctions/Other",
+                FUNCTION,
+            ]),
+            description: None,
+            ..correct
+        },
+        Case {
+            name: "a later linked option for the same NIC cannot displace the correct first option",
+            display_name: "HTTP Device 1: NIC in Slot 2 Port 1 Partition 1 - Adapter with PXE Device support",
+            second_display_name: "HTTP Device 1: NIC in Slot 2 Port 1 Partition 1",
+            second_related_items: Some(&[FUNCTION]),
+            ..correct
+        },
+        Case {
+            name: "a PXE alias contradicts a generic target link",
+            display_name: "Linked boot interface",
+            second_display_name: HTTP,
+            alias: Some("Pxe"),
+            related_items: Some(&[FUNCTION]),
+            second_related_items: Some(&[FUNCTION]),
+            expected_diff: Some((HTTP, "Linked boot interface")),
+            ..correct
+        },
+        Case {
+            name: "a target link with an HTTP alias takes precedence over a generic target link",
+            display_name: "Linked boot interface",
+            second_display_name: "HTTP boot interface",
+            second_alias: Some("UefiHttp"),
+            related_items: Some(&[FUNCTION]),
+            second_related_items: Some(&[FUNCTION]),
+            description: None,
+            expected_diff: Some(("HTTP boot interface", "Linked boot interface")),
+            ..correct
+        },
+    ];
+    for case in cases {
+        let h = test_support::dell_poweredge_r750_bmc().await;
+        let boot_option =
+            |reference: &str, name: &str, alias: Option<&str>, links: Option<&[&str]>| {
+                let id = format!("Option-{reference}");
+                json!({
+                    "@odata.id": format!("{SYSTEM}/BootOptions/{id}"),
+                    "@odata.type": "#BootOption.v1_0_4.BootOption",
+                    "Id": id, "Name": "UEFI boot option",
+                    "BootOptionReference": reference,
+                    "DisplayName": name,
+                    "Alias": alias,
+                    "RelatedItem": links.map(|links| {
+                        links.iter().map(|path| json!({"@odata.id": path})).collect::<Vec<_>>()
+                    })
+                })
+            };
+        let network_function =
+            |id: &str, current_mac: &str, permanent_mac: &str, description: Option<&str>| {
+                json!({
+                    "@odata.id": format!("{ADAPTERS}/NIC.Slot.2/NetworkDeviceFunctions/{id}"),
+                    "@odata.type": "#NetworkDeviceFunction.v1_9_0.NetworkDeviceFunction",
+                    "Id": id, "Name": "Network device function",
+                    "Ethernet": {
+                        "MACAddress": current_mac,
+                        "PermanentMACAddress": permanent_mac
+                    },
+                    "Oem": {"Dell": {"DellNIC": {"DeviceDescription": description}}}
+                })
+            };
+        for (id, path, patch) in [
+            (
+                "boot-order",
+                SYSTEM.to_string(),
+                json!({"Boot": {"BootOrder": [case.first, if case.first == "Boot0001" { "Boot0002" } else { "Boot0001" }]}}),
+            ),
+            (
+                "http-interface",
+                format!("{SYSTEM}/Bios"),
+                json!({"Attributes": {"HttpDev1Interface": case.bios_interface}}),
+            ),
+            (
+                "boot-options",
+                format!("{SYSTEM}/BootOptions"),
+                json!({"Members@odata.count": 2, "Members": [
+                    boot_option("Boot0001", case.display_name, case.alias, case.related_items),
+                    boot_option("Boot0002", case.second_display_name, case.second_alias, case.second_related_items)
+                ]}),
+            ),
+            (
+                "network-adapters",
+                ADAPTERS.to_string(),
+                json!({"Members@odata.count": 1, "Members": [{
+                    "@odata.id": format!("{ADAPTERS}/NIC.Slot.2"),
+                    "@odata.type": "#NetworkAdapter.v1_7_0.NetworkAdapter",
+                    "Id": "NIC.Slot.2", "Name": "Network adapter",
+                    "NetworkDeviceFunctions": {
+                        "@odata.id": format!("{ADAPTERS}/NIC.Slot.2/NetworkDeviceFunctions"),
+                        "@odata.type": "#NetworkDeviceFunctionCollection.NetworkDeviceFunctionCollection",
+                        "Name": "Network device functions",
+                        "Members@odata.count": 2,
+                        "Members": [
+                            network_function(
+                                "NIC.Slot.2-2-1", MAC, "00:11:22:33:44:66",
+                                Some("NIC in Slot 2 Port 2 Partition 1")
+                            ),
+                            network_function(
+                                FUNCTION_ID, "00:11:22:33:44:77", MAC, case.description
+                            )
+                        ]
+                    }
+                }]}),
+            ),
+        ] {
+            h.state.injection.upsert(Rule {
+                id: id.into(),
+                selector: Selector::OdataId(path),
+                action: Action::JsonMerge(patch),
+                remaining: None,
+            });
+        }
+        let config = bmc_explorer::Config {
+            boot_interface_mac: Some(MAC.parse().expect("boot interface MAC")),
+            ..common::explorer_config()
+        };
+        let report = nv_generate_exploration_report(h.service_root, &config)
+            .await
+            .expect("Dell exploration report");
+        let status = report.machine_setup_status.expect("machine setup status");
+        let bios_diff = status
+            .diffs
+            .iter()
+            .find(|diff| diff.key == "HttpDev1Interface");
+        assert_eq!(
+            bios_diff.map(|diff| (diff.expected.as_str(), diff.actual.as_str())),
+            case.expected_bios_diff,
+            "{}: BIOS interface",
+            case.name
+        );
+        let boot_diff = status.diffs.iter().find(|diff| diff.key == "boot_first");
+        assert_eq!(
+            boot_diff.map(|diff| (diff.expected.as_str(), diff.actual.as_str())),
+            case.expected_diff,
+            "{}",
+            case.name
+        );
+    }
 }
 
 const STORAGE: &str = "/redfish/v1/Systems/System.Embedded.1/Storage";

@@ -1633,12 +1633,14 @@ pub(crate) async fn machine_validation_test_approve_full_host(
         )
         .into());
     };
-    if !test.verified || !plugin.host_access_full {
+    if !plugin.host_access_full {
         return Err(CarbideError::InvalidArgument(
-            "only verified full host plugin revisions can receive full host approval".into(),
+            "only full host plugin revisions can receive full host approval".into(),
         )
         .into());
     }
+    // Access approval permits on-demand qualification before verification.
+    // Enablement still requires both approval and verification.
     let plugin: rpc::MachineValidationPlugin = plugin.clone().into();
     validate_machine_validation_plugin(&plugin, &api.runtime_config.machine_validation_config)
         .map_err(Status::from)?;

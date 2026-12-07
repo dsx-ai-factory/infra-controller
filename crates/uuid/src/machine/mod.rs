@@ -202,6 +202,7 @@ pub struct MachineId {
     ty: MachineType,
 }
 
+/// Machine IDs sort in the same order as their canonical text.
 impl Ord for MachineId {
     fn cmp(&self, other: &Self) -> Ordering {
         self.ty

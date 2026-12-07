@@ -883,7 +883,7 @@ mod tests {
     use super::*;
     use crate::bmc::BoxFuture;
     use crate::config::NvueRestPaths;
-    use crate::endpoint::EndpointMetadata;
+    use crate::endpoint::{EndpointMetadata, SwitchLogCheckpointIdentity};
 
     /// Assert StateSet semantics: one 0/1 series per state (current => 1.0),
     /// each with unit "state" and a `state` label. `entity` (if set) is present
@@ -1175,7 +1175,9 @@ mod tests {
         );
 
         endpoint.metadata = Some(EndpointMetadata::Switch(crate::endpoint::SwitchData {
-            log_checkpoint_identity: Some("test-switch".to_string()),
+            log_checkpoint_identity: Some(SwitchLogCheckpointIdentity::ApiName(
+                "test-switch".to_string(),
+            )),
             id: None,
             serial: Some("MT2515600ZYB".to_string()),
             slot_number: None,

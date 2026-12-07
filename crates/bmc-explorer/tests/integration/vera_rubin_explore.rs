@@ -14,7 +14,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use bmc_explorer::hw::HwType;
 use bmc_explorer::nv_generate_exploration_report;
+use bmc_explorer::test_support::detect_hw_type;
 use bmc_mock::test_support;
 use model::site_explorer::EndpointType;
 use tokio::test;
@@ -28,6 +30,13 @@ use crate::common;
 async fn explore_nvidia_dgx_vr_and_generate_machine_id() {
     let h = test_support::nvidia_dgx_vr_host_bmc().await;
     let config = common::explorer_config();
+
+    assert_eq!(
+        detect_hw_type(h.service_root.clone(), &config)
+            .await
+            .unwrap(),
+        Some(HwType::VeraRubin),
+    );
 
     let mut report = nv_generate_exploration_report(h.service_root.clone(), &config)
         .await

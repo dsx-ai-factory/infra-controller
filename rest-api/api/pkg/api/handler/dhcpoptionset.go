@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
 	temporalEnums "go.temporal.io/api/enums/v1"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
@@ -651,6 +653,9 @@ func (udosh UpdateDhcpOptionSetHandler) Handle(c echo.Context) error {
 		logger.Info().Str("DHCP Option Set ID", dos.ID.String()).Msg("updating DHCP Option Set via Core proxy")
 
 		coreReq := apiRequest.ToProto(current)
+		if coreReq.GetOptions().GetV4().GetBootUrl() == "" && coreReq.GetOptions().GetV6().GetBootUrl() == "" {
+			return cutil.NewAPIError(http.StatusBadRequest, "DHCP Option Set must keep an IPv4 or IPv6 boot URL", nil)
+		}
 		coreResp := &corev1.UpdateDhcpOptionSetResponse{}
 		proxyErr := common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_UpdateDhcpOptionSet_FullMethodName, coreReq, coreResp, "")
 		if proxyErr != nil {
@@ -782,6 +787,16 @@ func (ddosh DeleteDhcpOptionSetHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIError(http.StatusInternalServerError, "Could not retrieve DHCP Option Set to delete", nil)
 		}
 
+		// The Site may have released the set while REST still has an Instance, such as a Terminating one, booting from it.
+		_, instanceCount, derr := cdbm.NewInstanceDAO(ddosh.dbSession).GetAll(ctx, tx, cdbm.InstanceFilterInput{DhcpOptionSetIDs: []uuid.UUID{current.ID}}, paginator.PageInput{Limit: cutil.GetPtr(0)}, nil)
+		if derr != nil {
+			logger.Error().Err(derr).Msg("error retrieving Instances that boot from DHCP Option Set")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Instances that boot from DHCP Option Set, DB error", nil)
+		}
+		if instanceCount > 0 {
+			return cutil.NewAPIError(http.StatusPreconditionFailed, "Cannot delete DHCP Option Set, one or more Instances boot from it", nil)
+		}
+
 		logger.Info().Str("DHCP Option Set ID", current.ID.String()).Msg("deleting DHCP Option Set via Core proxy")
 
 		// A retry joins a running call. After it closes, Temporal can start a new execution.
@@ -812,4 +827,39 @@ func (ddosh DeleteDhcpOptionSetHandler) Handle(c echo.Context) error {
 
 	logger.Info().Msg("finishing API handler")
 	return c.NoContent(http.StatusNoContent)
+}
+
+// getDhcpOptionSetIDForInstance checks that the DHCP Option Set an Instance boots from exists
+// and belongs to the Instance's Site and Tenant, and returns its ID
+func getDhcpOptionSetIDForInstance(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, requestedID string, siteID uuid.UUID, tenantID uuid.UUID) (*uuid.UUID, *cutil.APIError) {
+	id, err := uuid.Parse(requestedID)
+	if err != nil {
+		return nil, cutil.NewAPIError(http.StatusBadRequest, "Invalid DHCP Option Set ID specified in request data", nil)
+	}
+
+	dos, err := cdbm.NewDhcpOptionSetDAO(dbSession).GetByID(ctx, nil, id, nil)
+	if err != nil {
+		if errors.Is(err, cdb.ErrDoesNotExist) {
+			return nil, cutil.NewAPIError(http.StatusBadRequest, "Could not find DHCP Option Set with ID specified in request data", nil)
+		}
+		logger.Error().Err(err).Msg("error retrieving DHCP Option Set with ID specified in request data")
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve DHCP Option Set with ID specified in request data", nil)
+	}
+
+	if dos.SiteID != siteID {
+		logger.Warn().Msg("DHCP Option Set in request does not belong to Site")
+		return nil, cutil.NewAPIError(http.StatusForbidden, "DHCP Option Set with ID specified in request data does not belong to Site", nil)
+	}
+
+	if dos.TenantID != tenantID {
+		logger.Warn().Msg("DHCP Option Set in request does not belong to Tenant")
+		return nil, cutil.NewAPIError(http.StatusForbidden, "DHCP Option Set with ID specified in request data does not belong to Tenant", nil)
+	}
+
+	// Sets created before a boot URL was required, or synced from a Site, may have none.
+	if dos.Options == nil || (dos.Options.GetV4().GetBootUrl() == "" && dos.Options.GetV6().GetBootUrl() == "") {
+		return nil, cutil.NewAPIError(http.StatusBadRequest, "DHCP Option Set with ID specified in request data has no boot URL", nil)
+	}
+
+	return &dos.ID, nil
 }

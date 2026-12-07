@@ -21,6 +21,7 @@ use std::sync::Arc;
 use mac_address::MacAddress;
 use serde_json::json;
 
+use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct LenovoGB300Nvl<'a> {
@@ -300,8 +301,10 @@ impl LenovoGB300Nvl<'_> {
                 })
                 .collect(),
             advertise_legacy_http_push_uri: true,
-            host_bmc_inventory_id: Some("BMC".to_string()),
-            host_uefi_inventory_id: None,
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "BMC".into(),
+                uefi_inventory_id: None,
+            }),
             ..Default::default()
         }
     }

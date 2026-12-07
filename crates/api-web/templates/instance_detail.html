@@ -1,4 +1,5 @@
 {% extends "detail_base.html" %}
+{% import "common_ui.html" as common %}
 {% import "detail_ui.html" as ui %}
 
 {% block title %}Instance {{ id }}{% endblock %}
@@ -7,9 +8,9 @@
 
 {% block detail_content %}
 <div class="tab-nav">
-	<button class="tab-button active" data-tab="overview">Overview</button>
-	<button class="tab-button" data-tab="network">Network</button>
-	<button class="tab-button" data-tab="os">Operating System</button>
+	<button class="tab-button active" data-tab="overview">{% call common::tab_icon("overview") %}{% endcall %}<span>Overview</span></button>
+	<button class="tab-button" data-tab="network">{% call common::tab_icon("network") %}{% endcall %}<span>Network</span></button>
+	<button class="tab-button" data-tab="os">{% call common::tab_icon("os") %}{% endcall %}<span>Operating System</span></button>
 	<div class="tab-indicator"></div>
 </div>
 

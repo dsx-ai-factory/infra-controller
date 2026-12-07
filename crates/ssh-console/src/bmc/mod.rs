@@ -19,6 +19,7 @@ pub(super) mod client;
 pub(super) mod client_pool;
 pub(super) mod connection;
 mod connection_impl;
+pub(super) mod console_spec;
 pub(super) mod message_proxy;
 mod pending_output_line;
 pub(super) mod vendor;

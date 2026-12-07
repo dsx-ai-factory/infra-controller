@@ -126,7 +126,7 @@ async fn exercise_remediation_queries(
         let applied = persist_applied_remediation(
             NewAppliedRemediation {
                 id: expected.id,
-                dpu_machine_id: dpu_machine_id.to_string(),
+                dpu_machine_id,
                 attempt: 2,
                 succeeded: true,
                 status: status.clone(),

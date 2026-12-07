@@ -23,6 +23,7 @@
 //! their code when they hold a [`ConnectedBmc`] instead.
 
 mod accounts;
+mod attestation;
 mod bios;
 mod bmc_control;
 mod connector;
@@ -36,6 +37,7 @@ mod storage;
 mod super_nic;
 
 pub use accounts::{BackendAccountBmc, BackendAccounts};
+pub use attestation::{BackendAttestation, BackendEvidenceProgress, BackendPendingTask};
 pub use bios::BackendBios;
 pub use bmc_control::BackendBmcControl;
 use bmc_runtime::ConnectedBmc;

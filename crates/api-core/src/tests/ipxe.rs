@@ -214,6 +214,8 @@ async fn test_dpu_pxe_gets_correct_os_when_machine_is_not_created(
             .contains("bfks=${dpu-cloudinit-url}/user-data"),
         "DPU should fetch its kickstart from the dpu cloud-init prefix"
     );
+    assert!(instructions.pxe_script.contains("pxe_uri=[pxe_url]"));
+    assert!(!instructions.pxe_script.contains("set nico-service-url"));
     assert!(
         !instructions.pxe_script.contains("scout-cloudinit-url"),
         "the Scout snippet datasource is for hosts, not DPUs"
@@ -313,20 +315,33 @@ async fn test_pxe_host(pool: sqlx::PgPool) {
     )
     .await;
 
-    let instructions = get_pxe_instructions(
-        &env,
-        host_interface_id,
-        rpc::forge::MachineArchitecture::X86,
-        None,
-    )
-    .await;
-    assert!(instructions.pxe_script.contains("x86_64/scout.efi"));
-    assert!(
-        instructions
-            .pxe_script
-            .contains("ds=nocloud;s=${scout-cloudinit-url}"),
-        "a host booting Scout should be given the discovery cloud-init datasource"
-    );
+    for (arch, kernel) in [
+        (rpc::forge::MachineArchitecture::X86, "x86_64/scout.efi"),
+        (rpc::forge::MachineArchitecture::Arm, "aarch64/scout.efi"),
+    ] {
+        let instructions = get_pxe_instructions(&env, host_interface_id, arch, None).await;
+        let script = instructions.pxe_script;
+        let mut lines = script.lines();
+        for command in [
+            "set nico-service-url [pxe_url]",
+            "isset ${nico-discovered-pxe-url} && set nico-service-url ${nico-discovered-pxe-url} ||",
+        ] {
+            assert!(
+                lines.any(|line| line == command),
+                "{arch:?}: missing or out of order: {command}\n{script}"
+            );
+        }
+        assert!(
+            lines.any(|line| {
+                line.starts_with("kernel ")
+                    && line.contains(kernel)
+                    && line.contains(
+                        "server_uri=[api_url] pxe_uri=${nico-service-url} ds=nocloud;s=${scout-cloudinit-url}",
+                    )
+            }),
+            "{arch:?}: missing Scout kernel after URL setup\n{script}"
+        );
+    }
 
     move_machine_to_needed_state(
         host_id.into(),

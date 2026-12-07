@@ -394,7 +394,7 @@ pub struct FirmwareComponent {
     pub known_firmware: Vec<FirmwareEntry>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareEntry {
     pub version: String,
@@ -424,6 +424,29 @@ pub struct FirmwareEntry {
     pub files: Vec<FirmwareFileArtifact>,
     #[serde(default)]
     pub scout: Option<ScoutConfig>,
+}
+
+// The API logs both the site catalog and the catalog after runtime overrides.
+// Artifact and Scout script locations in either can carry credentials.
+impl fmt::Debug for FirmwareEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FirmwareEntry")
+            .field("version", &self.version)
+            .field("default", &self.default)
+            .field("artifact_count", &self.artifact_count())
+            .field(
+                "mandatory_upgrade_from_priority",
+                &self.mandatory_upgrade_from_priority,
+            )
+            .field("install_only_specified", &self.install_only_specified)
+            .field("power_drains_needed", &self.power_drains_needed)
+            .field(
+                "preingestion_exclusive_config",
+                &self.preingestion_exclusive_config,
+            )
+            .field("pre_update_resets", &self.pre_update_resets)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -611,7 +634,11 @@ fn validate_scout_script(config: &ScoutConfig, url: &str, sha256: &str) -> Resul
 /// `loggable_url` removes userinfo, query parameters, and fragments from
 /// artifact URLs before they reach logs or operator-visible errors.
 pub fn loggable_url(url: &str) -> String {
-    let Ok(url) = url::Url::parse(url) else {
+    let Some(url) = url::Url::parse(url)
+        .ok()
+        .filter(|url| url.has_host() || url.scheme() == "file")
+    else {
+        // Without an authority a user:password pair can parse as scheme:path.
         return "<invalid firmware URL>".to_string();
     };
     format!(
@@ -1086,6 +1113,40 @@ sha256 = "abc123"
         );
     }
 
+    /// Catalog diagnostics identify the version without exposing any of its download locations.
+    #[test]
+    fn firmware_entry_debug_omits_download_locations() {
+        let source = "https://firmware.example/image?catalog-secret";
+        let artifact = FirmwareFileArtifact {
+            url: Some(source.to_string()),
+            ..Default::default()
+        };
+        let entry = FirmwareEntry {
+            version: "3.4.5".into(),
+            url: Some(source.into()),
+            files: vec![artifact.clone()],
+            scout: Some(ScoutConfig {
+                script: Some(artifact),
+                execution_timeout_seconds: 30,
+                artifact_download_timeout_seconds: 30,
+            }),
+            ..Default::default()
+        };
+        let diagnostic = format!("{entry:?}");
+        assert!(diagnostic.contains("3.4.5"));
+        assert!(diagnostic.contains("artifact_count: 1"));
+        assert!(!diagnostic.contains("catalog-secret"));
+        // The original locations still serialize for all three consumers.
+        let stored = serde_json::to_value(entry).unwrap();
+        for value in [
+            &stored["url"],
+            &stored["files"][0]["url"],
+            &stored["scout"]["script"]["url"],
+        ] {
+            assert_eq!(value, source);
+        }
+    }
+
     /// Origin credentials and malformed authority text never appear in the logged URL.
     #[test]
     fn loggable_url_removes_credentials() {
@@ -1103,6 +1164,10 @@ sha256 = "abc123"
             "local files" {
                 // Credential removal leaves the local source path intact.
                 "file:///tmp/bmc.fwpkg" => "file:///tmp/bmc.fwpkg".to_string(),
+            }
+            "missing scheme before userinfo" {
+                // URL parsing alone accepts this as an opaque URI with the username as its scheme.
+                "user:password@firmware.example/bmc.fwpkg?token=secret" => "<invalid firmware URL>".to_string(),
             }
             "malformed URL" {
                 // Unparseable authority text cannot safely be echoed back.

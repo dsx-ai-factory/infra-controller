@@ -2177,7 +2177,7 @@ async fn new_mock_host_with_dpf_inner(
 
 /// Seeds one expected switch (plus BMC/NVOS machine interfaces) into the database.
 pub(in crate::tests) async fn create_expected_switch(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     index: u32,
 ) -> model::expected_switch::ExpectedSwitch {
     use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
@@ -2261,7 +2261,7 @@ pub(in crate::tests) async fn create_expected_switch(
 /// create_expected_switches seeds 6 expected switches into the database,
 /// replacing the create_expected_switch.sql fixture.
 pub(in crate::tests) async fn create_expected_switches(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
 ) -> Vec<model::expected_switch::ExpectedSwitch> {
     let mut created = Vec::new();
     for i in 0..6 {

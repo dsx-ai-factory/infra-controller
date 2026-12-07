@@ -136,13 +136,10 @@ async fn switch_maintenance_trace_correlation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let trace_id: TraceId = "1234567890abcdef1234567890abcdef".parse()?;
     let mut txn = pool.txn_begin().await?;
-    let id = crate::test_support::switch::create_seeded_discovered(
-        txn.as_mut(),
-        78,
-        "trace correlation",
-    )
-    .await?
-    .id;
+    let id =
+        crate::test_support::switch::create_seeded_discovered(&mut txn, 78, "trace correlation")
+            .await?
+            .id;
     scope(
         trace_id,
         crate::switch::set_switch_maintenance_requested(

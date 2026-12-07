@@ -187,7 +187,7 @@ pub async fn remediation_applied(
     let metadata = status.metadata.unwrap_or_default();
 
     let new_applied_remediation = NewAppliedRemediation {
-        dpu_machine_id: machine_id.to_string(),
+        dpu_machine_id: machine_id,
         id: remediation_id,
         succeeded: status.succeeded,
         status: metadata.labels,
@@ -211,7 +211,7 @@ pub async fn persist_applied_remediation(
 
     sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(value.id)
-        .bind(&value.dpu_machine_id)
+        .bind(value.dpu_machine_id)
         .bind(value.attempt)
         .bind(value.succeeded)
         .bind(sqlx::types::Json(&value.status))

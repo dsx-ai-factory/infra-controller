@@ -28,7 +28,7 @@ jobs:
       contents: read
       id-token: write  # OIDC -> Vault -> nvcr.io
       security-events: write
-    uses: NVIDIA/security-workflows/.github/workflows/security-suite.yml@c736f0454dc99764a66af6b906adfcdfbf621985  # v0.4.0
+    uses: NVIDIA/security-workflows/.github/workflows/security-suite.yml@89c6b98ce7ce96672f93ba983db2a566ebbbefcf  # v0.6.1
     with:
       enable-secret-scan: true
       enable-sast-scan: true

@@ -191,7 +191,7 @@ async fn telemetry_http_bodies_preserve_compact_and_generic_metrics_with_gzip() 
         ] {
             let config = PrometheusSinkConfig {
                 gzip: enabled,
-                gzip_level: 1,
+                ..Default::default()
             };
 
             let (mut client, server, shutdown) = connect(manager.clone(), config).await;
@@ -281,7 +281,7 @@ async fn unacceptable_telemetry_does_not_start_encoding() {
             manager,
             PrometheusSinkConfig {
                 gzip,
-                gzip_level: 1,
+                ..Default::default()
             },
             export_limit(),
             CancellationToken::new(),

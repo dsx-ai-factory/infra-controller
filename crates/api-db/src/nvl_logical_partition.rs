@@ -17,6 +17,7 @@
 
 use carbide_uuid::nvlink::NvLinkLogicalPartitionId;
 use config_version::ConfigVersion;
+use model::metadata::Metadata;
 use model::nvl_logical_partition::{
     LogicalPartition, LogicalPartitionSnapshotPgJson, LogicalPartitionState, NewLogicalPartition,
 };
@@ -61,19 +62,23 @@ pub async fn create(
                 id,
                 name,
                 description,
+                labels,
                 tenant_organization_id,
                 config_version,
-                partition_state)
-            VALUES ($1, $2, $3, $4, $5, $6)
+                partition_state,
+                scale_multicast_with_gpu_count)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             RETURNING row_to_json(nvlink_logical_partitions.*)";
 
     let partition: LogicalPartitionSnapshotPgJson = sqlx::query_as(query)
         .bind(value.id)
         .bind(&config.metadata.name)
         .bind(&config.metadata.description)
+        .bind(sqlx::types::Json(&config.metadata.labels))
         .bind(&config.tenant_organization_id)
         .bind(config_version)
         .bind(sqlx::types::Json(&state))
+        .bind(config.scale_multicast_with_gpu_count)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
@@ -195,27 +200,31 @@ pub async fn mark_as_deleted(
 pub struct LogicalPartitionNotCurrent;
 
 /// `update` changes metadata and advances the config version only while the
-/// partition still has the snapshot's version.
+/// partition still has the snapshot's version. `scale_multicast_with_gpu_count`
+/// is written only when given; `None` keeps the stored value.
 ///
 /// Returns `Applied(partition_id)` on success, or
 /// `NotApplied(LogicalPartitionNotCurrent)` for a missing or changed partition.
 /// Database failures remain errors; the caller must commit the transaction.
 pub async fn update(
     partition: &LogicalPartition,
-    name: String,
-    description: String,
+    metadata: &Metadata,
+    scale_multicast_with_gpu_count: Option<bool>,
     txn: &mut PgConnection,
 ) -> Result<ConditionalWrite<NvLinkLogicalPartitionId, LogicalPartitionNotCurrent>, DatabaseError> {
     let next_version = partition.config_version.increment();
-    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, updated=NOW(), config_version=$3
-                 WHERE id=$4::uuid AND config_version=$5 RETURNING id";
+    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, labels=$3, updated=NOW(), config_version=$4,
+                 scale_multicast_with_gpu_count=COALESCE($7, scale_multicast_with_gpu_count)
+                 WHERE id=$5::uuid AND config_version=$6 RETURNING id";
 
     let updated_id: Option<NvLinkLogicalPartitionId> = sqlx::query_as(query)
-        .bind(name)
-        .bind(&description)
+        .bind(&metadata.name)
+        .bind(&metadata.description)
+        .bind(sqlx::types::Json(&metadata.labels))
         .bind(next_version)
         .bind(partition.id)
         .bind(partition.config_version)
+        .bind(scale_multicast_with_gpu_count)
         .fetch_optional(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
@@ -265,12 +274,101 @@ pub async fn final_delete_unreferenced(
 mod tests {
     use std::time::Duration;
 
-    use model::metadata::Metadata;
     use model::nvl_logical_partition::LogicalPartitionConfig;
     use tokio::sync::Barrier;
 
     use super::*;
     use crate::TransactionVending as _;
+
+    const MULTICAST_SCALE_MIGRATION: &str =
+        include_str!("../migrations/20261202101500_nvlink_multicast_scale_with_gpu_count.sql");
+
+    // sqlx_test applies every migration on empty tables, which never exercises the
+    // new column defaults against existing rows. Rewind to the predecessor schema first.
+    #[crate::sqlx_test]
+    async fn multicast_scale_migration_leaves_existing_rows_unscaled(pool: sqlx::PgPool) {
+        sqlx::raw_sql(
+            "ALTER TABLE nvlink_logical_partitions
+                 DROP COLUMN scale_multicast_with_gpu_count;
+             ALTER TABLE nvlink_partitions
+                 DROP COLUMN multicast_groups_limit;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let logical_partition_id: NvLinkLogicalPartitionId = sqlx::query_scalar(
+            "INSERT INTO nvlink_logical_partitions (name, tenant_organization_id, config_version)
+             VALUES ('existing', 'tenant-a', $1) RETURNING id",
+        )
+        .bind(ConfigVersion::initial())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nvlink_partitions (nmx_c_partition_id, name, domain_uuid, logical_partition_id)
+             VALUES (7, 'existing', gen_random_uuid(), $1)",
+        )
+        .bind(logical_partition_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(MULTICAST_SCALE_MIGRATION)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let logical_partitions = find_by(&pool, ObjectColumnFilter::<IdColumn>::All)
+            .await
+            .unwrap();
+        assert_eq!(logical_partitions.len(), 1);
+        assert!(
+            !logical_partitions[0].scale_multicast_with_gpu_count,
+            "an existing logical partition keeps the flat limit"
+        );
+
+        let partitions = crate::nvl_partition::find_by(
+            &pool,
+            ObjectColumnFilter::<crate::nvl_partition::IdColumn>::All,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partitions.len(), 1);
+        assert_eq!(
+            partitions[0].multicast_groups_limit, None,
+            "the limit of an existing partition is unknown"
+        );
+    }
+
+    #[crate::sqlx_test]
+    async fn labels_default_for_existing_partitions_and_older_writers(pool: sqlx::PgPool) {
+        sqlx::query("ALTER TABLE nvlink_logical_partitions DROP COLUMN labels")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old_insert =
+            "INSERT INTO nvlink_logical_partitions (tenant_organization_id, config_version)
+                          VALUES ('example', 'V1-T0')";
+        sqlx::query(old_insert).execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261203033041_nvlink_logical_partition_labels.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(old_insert).execute(&pool).await.unwrap();
+
+        let partitions = find_by(&pool, ObjectColumnFilter::<IdColumn>::All)
+            .await
+            .unwrap();
+        assert_eq!(partitions.len(), 2);
+        assert!(
+            partitions
+                .iter()
+                .all(|partition| partition.labels.is_empty())
+        );
+    }
 
     #[crate::sqlx_test]
     async fn concurrent_metadata_updates_require_current_version(pool: sqlx::PgPool) {
@@ -290,8 +388,12 @@ mod tests {
             barrier.wait().await;
             let result = update(
                 &partition,
-                name.to_string(),
-                format!("{name} description"),
+                &Metadata {
+                    name: name.to_string(),
+                    description: format!("{name} description"),
+                    ..Default::default()
+                },
+                None,
                 &mut txn,
             )
             .await
@@ -310,6 +412,7 @@ mod tests {
                         ..Default::default()
                     },
                     tenant_organization_id: "example".parse().unwrap(),
+                    scale_multicast_with_gpu_count: false,
                 },
             },
             &mut txn,
@@ -367,6 +470,7 @@ mod tests {
                             ..Default::default()
                         },
                         tenant_organization_id: "example".parse().unwrap(),
+                        scale_multicast_with_gpu_count: false,
                     },
                 },
                 txn,
@@ -388,6 +492,7 @@ mod tests {
                 logical_partition_id: referenced,
                 domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
                 nmx_c_partition_id: 1,
+                multicast_groups_limit: None,
             },
             &mut txn,
         )
@@ -428,6 +533,7 @@ mod tests {
                             ..Default::default()
                         },
                         tenant_organization_id: "example".parse().unwrap(),
+                        scale_multicast_with_gpu_count: false,
                     },
                 },
                 txn,
@@ -452,6 +558,7 @@ mod tests {
                 logical_partition_id: referenced,
                 domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
                 nmx_c_partition_id: 1,
+                multicast_groups_limit: None,
             },
             &mut inserting,
         )

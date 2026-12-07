@@ -226,7 +226,7 @@ func (o *NVLinkDomain) GetComponents() []RackComponent {
 }
 
 // GetComponentsOk returns a tuple with the Components field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *NVLinkDomain) GetComponentsOk() ([]RackComponent, bool) {
 	if o == nil || IsNil(o.Components) {
 		return nil, false

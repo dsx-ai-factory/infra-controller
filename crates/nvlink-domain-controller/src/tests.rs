@@ -20,6 +20,8 @@ use crate::{
     NvLinkDomainStateControllerIO, NvLinkDomainStateHandler, NvLinkDomainStateHandlerServices,
 };
 
+mod power_sequence;
+
 #[carbide_macros::sqlx_test]
 async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
     sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ('group', 'topology', '[{\"rack_id\":\"rack-a\",\"members\":[]}]')")

@@ -28,7 +28,7 @@ impl<B: Bmc> Console<B> for LenovoAmiConsole {
         ))
     }
 
-    async fn spec(&self, _cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError> {
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
         Ok(ConsoleSpec::SshDirect { port: SSH_PORT })
     }
 }

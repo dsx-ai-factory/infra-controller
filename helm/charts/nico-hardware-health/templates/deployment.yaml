@@ -29,28 +29,18 @@ spec:
           image: "{{ include "nico-hardware-health.image" . }}"
           imagePullPolicy: {{ .Values.global.image.pullPolicy }}
           securityContext:
-            capabilities:
-              add:
-                - SYS_PTRACE
+            allowPrivilegeEscalation: false
+            {{- with .Values.containerSecurityContext }}
+            {{- $ctxOverrides := omit . "allowPrivilegeEscalation" }}
+            {{- with $ctxOverrides }}
+            {{- toYaml $ctxOverrides | nindent 12 }}
+            {{- end }}
+            {{- end }}
           command:
             - /bin/sh
             - -c
             - |
-              {{- $fdLimit := 65536 }}
-              {{- if not (kindIs "invalid" .Values.fileDescriptorLimit) }}
-              {{- $fdLimit = .Values.fileDescriptorLimit | int }}
-              {{- end }}
-              {{- if le $fdLimit 0 }}
-              {{- fail "fileDescriptorLimit must be a positive integer" }}
-              {{- end }}
-              FD_LIMIT={{ $fdLimit }}
-              FD_REQUESTED="$FD_LIMIT"
-              FD_HARD="$(ulimit -Hn)"
-              if [ "$FD_HARD" != "unlimited" ] && [ "$FD_LIMIT" -gt "$FD_HARD" ]; then
-                echo "fileDescriptorLimit ${FD_LIMIT} exceeds the hard limit ${FD_HARD}; clamping" >&2
-                FD_LIMIT="$FD_HARD"
-              fi
-              ulimit -Sn "$FD_LIMIT" || { echo "ulimit -Sn ${FD_LIMIT} failed (requested ${FD_REQUESTED}, hard limit ${FD_HARD})" >&2; exit 1; }
+              {{- include "nico-helm-common.fdLimitWrapper" . | nindent 14 }}
               if [ -x /opt/nico/nico-hw-health ]; then
                 exec /opt/nico/nico-hw-health
               else

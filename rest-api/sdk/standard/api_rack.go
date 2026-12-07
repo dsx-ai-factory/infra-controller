@@ -694,6 +694,8 @@ FirmwareUpdateRack Firmware update a Rack
 
 Update firmware on a Rack identified by its Rack ID.
 
+Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
+
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -847,6 +849,8 @@ FirmwareUpdateRacks Firmware update Racks
 Update firmware on explicitly named Racks. Provide a nonempty `filter.names` list.
 An omitted, null, or empty filter, including an empty names list, is rejected before task creation.
 For a site-wide update, list every intended rack.
+
+Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 

@@ -1609,20 +1609,18 @@ async fn test_dhcp_v6_info_request_with_non_64_prefix_keeps_fqdn_after_expiratio
     Ok(())
 }
 
-// A DHCPv6 relay link-address can identify the segment even when it sits
-// outside the segment's IPv6 prefix.
+// The relay's link-address selects the segment without consuming its only IPv6 address.
 #[crate::sqlx_test]
-async fn test_dhcp_v6_link_address_matches_segment_outside_prefix(
+async fn test_dhcp_v6_solicit_returns_lease_on_single_address_prefix(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env(pool.clone()).await;
     let mac = MacAddress::from_str("02:00:00:00:00:03").unwrap();
 
-    // Seed a DHCPv6 link-address outside the prefix and use it as the relay.
     add_ipv6_prefix(
         &pool,
         env.admin_segment(),
-        "2001:db8:5::/64",
+        "2001:db8:5::41/128",
         Some("2001:db8:ffff::1"),
     )
     .await?;
@@ -1636,7 +1634,8 @@ async fn test_dhcp_v6_link_address_matches_segment_outside_prefix(
         .await?
         .into_inner();
     assert_eq!(response.segment_id.unwrap(), env.admin_segment());
-    assert!(response.address.parse::<IpAddr>()?.is_ipv6());
+    assert_eq!(response.address, "2001:db8:5::41");
+    assert_eq!(response.prefix, "2001:db8:5::41/128");
 
     // Verify a nearby address with no equality match resolves to no segment.
     let missing = db::network_segment::for_relay(&pool, "2001:db8:ffff::2".parse()?).await?;
@@ -3799,10 +3798,14 @@ async fn attach_bare_instance(
     machine_id: impl MachineIdSubtypeTrait,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = env.pool.txn_begin().await?;
-    sqlx::query("INSERT INTO instances (machine_id) VALUES ($1)")
-        .bind(machine_id.to_machine_id())
-        .execute(txn.as_mut())
-        .await?;
+    // DHCP loads the host snapshot, so the row needs the columns every instance has.
+    sqlx::query(
+        "INSERT INTO instances (machine_id, os_ipxe_script, network_config, nvlink_config) \
+         VALUES ($1, 'exit', '{\"interfaces\": []}'::jsonb, '{\"gpu_configs\": []}'::jsonb)",
+    )
+    .bind(machine_id.to_machine_id())
+    .execute(txn.as_mut())
+    .await?;
     txn.commit().await?;
     Ok(())
 }
@@ -3940,6 +3943,116 @@ async fn test_dhcp_allows_zero_dpu_host_with_instance(
         .into_inner();
 
     assert_eq!(response.mac_address, host_mac.to_string());
+
+    Ok(())
+}
+
+// Kea answers zero-DPU hosts from Core's record, so a Ready instance that boots
+// via its option set must get the tenant values there. The host keeps its default
+// admin-network flag, which only matters for DPU hosts.
+#[crate::sqlx_test]
+async fn test_dhcp_record_carries_zero_dpu_tenant_dhcp_values(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides {
+            site_prefixes: Some(vec![
+                IpNetwork::new(
+                    FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY.network(),
+                    FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY.prefix(),
+                )
+                .unwrap(),
+                IpNetwork::new(
+                    FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY.network(),
+                    FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY.prefix(),
+                )
+                .unwrap(),
+            ]),
+            ..Default::default()
+        },
+    )
+    .await;
+    create_host_inband_network_segment(&env.api, None).await;
+    let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
+
+    common::api_fixtures::tenant::create_fixture_tenant(&env, "Tenant1").await?;
+    let set_id = env
+        .api
+        .create_dhcp_option_set(tonic::Request::new(
+            rpc::forge::CreateDhcpOptionSetRequest {
+                id: None,
+                tenant_organization_id: "Tenant1".to_string(),
+                metadata: Some(rpc::forge::Metadata {
+                    name: "tenant boot".to_string(),
+                    ..Default::default()
+                }),
+                options: Some(rpc::forge::DhcpOptions {
+                    v4: Some(rpc::forge::DhcpOptionsV4 {
+                        boot_url: Some("http://boot.example.com/x.efi".to_string()),
+                        dns_servers: vec!["10.0.0.53".to_string()],
+                    }),
+                    v6: None,
+                }),
+            },
+        ))
+        .await?
+        .into_inner()
+        .dhcp_option_set
+        .and_then(|set| set.id)
+        .unwrap();
+
+    // A Ready instance on the host.
+    let mut txn = env.pool.txn_begin().await?;
+    sqlx::query(
+        "INSERT INTO instances (machine_id, tenant_org, os_ipxe_script, network_config, nvlink_config) \
+         VALUES ($1, 'Tenant1', 'exit', '{\"interfaces\": []}'::jsonb, '{\"gpu_configs\": []}'::jsonb)",
+    )
+    .bind(mh.host().id.to_machine_id())
+    .execute(txn.as_mut())
+    .await?;
+    db::machine::update_state(
+        txn.as_mut(),
+        &mh.host().id,
+        &model::machine::ManagedHostState::Assigned {
+            instance_state: model::machine::InstanceState::Ready,
+        },
+    )
+    .await?;
+    txn.commit().await?;
+
+    // Tenant values reach the record only when the OS boots via the option set.
+    let (host_mac, gateway) = host_interface_and_gateway(&env, mh.host().id).await?;
+    for (external_boot_set, expected) in [
+        (
+            Some(set_id),
+            (
+                Some("http://boot.example.com/x.efi".to_string()),
+                vec!["10.0.0.53".to_string()],
+            ),
+        ),
+        (None, (None, vec![])),
+    ] {
+        sqlx::query("UPDATE instances SET os_external_boot_id = $1 WHERE machine_id = $2")
+            .bind(external_boot_set)
+            .bind(mh.host().id.to_machine_id())
+            .execute(&env.pool)
+            .await?;
+        let record = env
+            .api
+            .discover_dhcp(
+                DhcpDiscovery::builder(host_mac, FIXTURE_DHCP_RELAY_ADDRESS)
+                    .link_address(gateway.to_string())
+                    .tonic_request(),
+            )
+            .await?
+            .into_inner();
+        assert_eq!(
+            (record.booturl, record.dns_servers),
+            expected,
+            "os_external_boot_id = {external_boot_set:?}"
+        );
+    }
 
     Ok(())
 }

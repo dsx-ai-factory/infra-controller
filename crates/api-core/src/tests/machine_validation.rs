@@ -1440,6 +1440,111 @@ async fn named_adapter_launch_authorization_rechecks_persisted_policy(
 }
 
 #[crate::sqlx_test]
+async fn plugin_full_host_approval_allows_unverified_qualification(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = get_config();
+    config.machine_validation_config.approved_plugin_registries =
+        vec!["registry.example.com".to_owned()];
+    config.machine_validation_config.allow_privileged_plugins = true;
+    config.machine_validation_config.allow_full_host_plugins = true;
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let created = env
+        .api
+        .add_machine_validation_test(tonic::Request::new(
+            rpc::forge::MachineValidationTestAddRequest {
+                name: "full-host-qualification".to_owned(),
+                contexts: vec!["OnDemand".to_owned()],
+                command: String::new(),
+                args: String::new(),
+                timeout: Some(60),
+                plugin: Some(rpc::forge::MachineValidationPlugin {
+                    r#type: "container".to_owned(),
+                    container_plugin_adapter: None,
+                    image: "registry.example.com/plugins/check@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    entrypoint: vec!["/plugin/check".to_owned()],
+                    parameters_json: "{}".to_owned(),
+                    privileged: true,
+                    host_access_full: true,
+                }),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner();
+    env.api
+        .machine_validation_test_approve_full_host(tonic::Request::new(
+            MachineValidationTestFullHostApprovalRequest {
+                test_id: created.test_id.clone(),
+                version: created.version.clone(),
+            },
+        ))
+        .await?;
+    let approved = env
+        .api
+        .get_machine_validation_tests(tonic::Request::new(
+            rpc::forge::MachineValidationTestsGetRequest {
+                test_id: Some(created.test_id.clone()),
+                version: Some(created.version.clone()),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .tests
+        .pop()
+        .expect("approved plugin revision must exist");
+    assert!(approved.full_host_approved);
+    assert!(!approved.verified);
+    assert!(!approved.is_enabled);
+
+    let enable = env
+        .api
+        .machine_validation_test_enable_disable_test(tonic::Request::new(
+            rpc::forge::MachineValidationTestEnableDisableTestRequest {
+                test_id: created.test_id.clone(),
+                version: created.version.clone(),
+                is_enabled: true,
+            },
+        ))
+        .await;
+    assert_eq!(enable.unwrap_err().code(), tonic::Code::InvalidArgument);
+    env.api
+        .machine_validation_test_verfied(tonic::Request::new(MachineValidationTestVerfiedRequest {
+            test_id: created.test_id.clone(),
+            version: created.version.clone(),
+        }))
+        .await?;
+    env.api
+        .machine_validation_test_enable_disable_test(tonic::Request::new(
+            rpc::forge::MachineValidationTestEnableDisableTestRequest {
+                test_id: created.test_id.clone(),
+                version: created.version.clone(),
+                is_enabled: true,
+            },
+        ))
+        .await?;
+    let promoted = env
+        .api
+        .get_machine_validation_tests(tonic::Request::new(
+            rpc::forge::MachineValidationTestsGetRequest {
+                test_id: Some(created.test_id),
+                version: Some(created.version),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .tests
+        .pop()
+        .expect("promoted revision must exist");
+    assert!(promoted.full_host_approved);
+    assert!(promoted.verified);
+    assert!(promoted.is_enabled);
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn plugin_full_host_approval_and_enablement_are_server_managed(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {

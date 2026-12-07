@@ -368,12 +368,9 @@ async fn reservations_of(env: &TestEnv, id: Uuid) -> Vec<forge::ExpectedInterfac
         .collect()
 }
 
-/// A native patch that selects `host_nics` with loopback entries validates each
-/// reserved address against its pool before persisting, replaces the stored set
-/// (an empty list clears it), and leaves the set untouched when the field is not
-/// selected. This is the only reservation validation the native patch path runs,
-/// so exercising it here guards the fast path against silently persisting an
-/// out-of-pool or auto-assignable address.
+/// PATCH validates changed loopback addresses before committing. Omitting
+/// `host_nics` preserves reservations. Selecting an empty list also preserves
+/// them unless `replace_dpu_loopbacks` is true.
 #[crate::sqlx_test]
 async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
     use std::net::IpAddr;
@@ -400,19 +397,19 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
         .await
         .unwrap();
 
-    let reservation = |mac: &str, v4: &str| forge::ExpectedInterface {
-        mac_address: Some(mac.to_string()),
+    let reservation = |v4: &str| forge::ExpectedInterface {
+        mac_address: Some("02:00:00:00:00:01".into()),
         role: Some(forge::ExpectedInterfaceRole::DpuLoopback as i32),
         ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Fixed as i32),
         fixed_ip: Some(v4.to_string()),
         ..Default::default()
     };
-    let patch = |reservations: Vec<forge::ExpectedInterface>| {
+    let patch = |reservations, replace_dpu_loopbacks| {
         Request::new(forge::PatchExpectedMachineRequest {
             expected_machine: Some(forge::ExpectedMachine {
                 id: rpc_id(id),
                 host_nics: reservations,
-                replace_dpu_loopbacks: true,
+                replace_dpu_loopbacks,
                 ..Default::default()
             }),
             update_mask: mask(&["host_nics"]),
@@ -422,10 +419,7 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
     // A reserved address outside the pool is rejected on the native path.
     let error = env
         .api
-        .patch_expected_machine(patch(vec![reservation(
-            "02:00:00:00:00:01",
-            "198.51.100.1",
-        )]))
+        .patch_expected_machine(patch(vec![reservation("198.51.100.1")], true))
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
@@ -433,20 +427,18 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
     // An auto-assignable value cannot be explicitly reserved.
     let error = env
         .api
-        .patch_expected_machine(patch(vec![reservation("02:00:00:00:00:01", "192.0.2.20")]))
+        .patch_expected_machine(patch(vec![reservation("192.0.2.20")], true))
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
 
     // A free, requestable value is accepted and stored.
+    let declared = vec![reservation("192.0.2.10")];
     env.api
-        .patch_expected_machine(patch(vec![reservation("02:00:00:00:00:01", "192.0.2.10")]))
+        .patch_expected_machine(patch(declared.clone(), true))
         .await
         .unwrap();
-    assert_eq!(
-        reservations_of(&env, id).await,
-        vec![reservation("02:00:00:00:00:01", "192.0.2.10")]
-    );
+    assert_eq!(reservations_of(&env, id).await, declared);
 
     // A patch that does not select the field leaves the reservation untouched.
     env.api
@@ -463,14 +455,19 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
         }))
         .await
         .unwrap();
-    assert_eq!(
-        reservations_of(&env, id).await,
-        vec![reservation("02:00:00:00:00:01", "192.0.2.10")]
-    );
+    assert_eq!(reservations_of(&env, id).await, declared);
 
-    // Selecting the field with an empty list clears the reservation.
-    env.api.patch_expected_machine(patch(vec![])).await.unwrap();
-    assert_eq!(reservations_of(&env, id).await, Vec::new());
+    for (replace, expected) in [(false, declared), (true, vec![])] {
+        env.api
+            .patch_expected_machine(patch(vec![], replace))
+            .await
+            .unwrap();
+        assert_eq!(
+            reservations_of(&env, id).await,
+            expected,
+            "replace: {replace}"
+        );
+    }
 }
 
 /// An operator can clear and restore a DPU's loopback declaration before
@@ -637,7 +634,7 @@ async fn patch_expected_machine_dpu_loopback_reservation_restore_owned(pool: PgP
     tokio::pin!(transfer);
     tokio::select! {
         result = &mut transfer => panic!("reservation transfer did not wait: {result:?}"),
-        _ = wait_for_blocked_query(&pool, blocker_pid, "expected_dpu_loopback_reservations") => {}
+        _ = wait_for_blocked_query(&pool, blocker_pid, "SELECT 1 FROM expected_dpu_loopback_reservations") => {}
     }
     txn.commit().await.unwrap();
     let err = transfer.await.unwrap_err();
@@ -877,6 +874,85 @@ async fn patch_expected_machine_sets_preserves_and_clears_server_name(pool: PgPo
         .unwrap();
     expected["server_name"] = json!(null);
     assert_eq!(machine_row(&env.pool, id).await, expected);
+}
+
+/// An unchanged machine-level Host BMC address is an echo on replacement but
+/// an override when selected by PATCH. Check the raw row: an inventory read
+/// projects the machine-level address onto the interface and could hide a mismatch.
+#[crate::sqlx_test]
+async fn host_bmc_address_echo_on_replace_and_override_on_patch(pool: PgPool) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    let (old, edited) = ("192.0.2.220", "192.0.2.221");
+    let fixed = Some(forge::ExpectedInterfaceIpAllocation::Fixed as i32);
+    let mut fixture = machine(id, 71);
+    fixture.host_nics.truncate(1);
+    fixture.host_nics[0].ip_allocation = fixed;
+    fixture.host_nics[0].fixed_ip = Some(old.into());
+    env.api
+        .add_expected_machine(Request::new(fixture))
+        .await
+        .unwrap();
+    // Replay the exported machine under a new row ID. Its MAC identifies the
+    // previous declaration; the unchanged machine address is not a second edit.
+    let mut replacement = env
+        .api
+        .get_expected_machine(Request::new(forge::ExpectedMachineRequest {
+            id: rpc_id(id),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replacement.bmc_ip_address.as_deref(), Some(old));
+    let replacement_id = Uuid::new_v4();
+    replacement.id = rpc_id(replacement_id);
+    replacement.bmc_ip_allocation = None;
+    replacement.host_nics[0].fixed_ip = Some(edited.into());
+    replacement.replace_host_nics = true;
+    env.api
+        .replace_all_expected_machines(Request::new(forge::ExpectedMachineList {
+            expected_machines: vec![replacement.clone()],
+        }))
+        .await
+        .unwrap();
+    let check_row = async |allocation, nested: Option<ExpectedInterfaceIpAllocation>| {
+        let row = machine_row(&env.pool, replacement_id).await;
+        assert_eq!(row["bmc_ip_address"], json!(edited));
+        assert_eq!(row["host_nics"][0]["fixed_ip"], json!(edited));
+        assert_eq!(row["bmc_ip_allocation"], json!(allocation));
+        assert_eq!(row["host_nics"][0]["ip_allocation"], json!(nested));
+    };
+    let explicit = Some(ExpectedInterfaceIpAllocation::Fixed);
+    check_row(BmcIpAllocationType::Fixed, explicit).await;
+
+    // Try to put the interface back at the old IP, but select the unchanged
+    // machine address too. Only a separately selected Auto policy drops Fixed.
+    let mut patch = replacement;
+    patch.bmc_ip_address = Some(edited.into());
+    patch.bmc_ip_allocation = Some(forge::BmcIpAllocationType::Auto as i32);
+    patch.host_nics[0].fixed_ip = Some(old.into());
+    for (paths, allocation, nested) in [
+        (
+            &["host_nics", "bmc_ip_address"][..],
+            BmcIpAllocationType::Fixed,
+            explicit,
+        ),
+        (
+            &["host_nics", "bmc_ip_address", "bmc_ip_allocation"][..],
+            BmcIpAllocationType::Auto,
+            None,
+        ),
+    ] {
+        env.api
+            .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+                expected_machine: Some(patch.clone()),
+                update_mask: mask(paths),
+            }))
+            .await
+            .unwrap();
+        check_row(allocation, nested).await;
+    }
 }
 
 #[crate::sqlx_test]

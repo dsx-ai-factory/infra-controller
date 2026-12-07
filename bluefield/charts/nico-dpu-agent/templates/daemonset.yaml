@@ -84,6 +84,12 @@ spec:
         {{- end }}
     spec:
       dnsPolicy: ClusterFirst
+      {{- /* No container in this pod calls the Kubernetes API, so the default
+             service-account token is not mounted. The token's mount point,
+             /var/run/secrets/kubernetes.io/serviceaccount, would land inside
+             the sidecar's read-only host /run mount, and runc cannot create
+             /run/secrets there on a freshly booted DPU. */}}
+      automountServiceAccountToken: false
       {{- if not (empty .Values.serviceDaemonSet.nodeSelector) }}
       affinity:
         nodeAffinity:

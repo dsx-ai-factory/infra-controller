@@ -37,7 +37,7 @@ use model::site_explorer::{
     Chassis, ComputerSystem, EndpointExplorationError, EndpointExplorationReport, EndpointType,
     ExploredDpu, ExploredManagedHost, MachineSetupStatus, Manager, PCIeDevice, ServiceRoot,
 };
-use model::test_support::{DpuConfig, ManagedHostConfig};
+use model::test_support::{DpuConfig, HardwareInfoTemplate, ManagedHostConfig};
 use rpc::forge::forge_server::Forge;
 use rpc::{DiscoveryData, DiscoveryInfo, MachineDiscoveryInfo};
 use sqlx::PgPool;
@@ -484,7 +484,7 @@ async fn site_explorer_rechecks_absent_identity_after_the_allocation_fence(
         }
         // The cleanup serialization is held by this fixture transaction. Real
         // create/cleanup helpers retain history even though no row survives.
-        db::machine::create(&mut barrier, Some(&env.common_pools), &dpu_id,
+        db::machine::create(&mut barrier, Some((&env.common_pools, &env.api.instrumentation)), &dpu_id,
             model::machine::ManagedHostState::Created, None, model::machine::CURRENT_STATE_MODEL_VERSION).await?;
         db::machine::force_cleanup(&mut barrier, &dpu_id).await?;
         barrier.commit().await?;
@@ -942,9 +942,7 @@ async fn test_delete_explored_endpoint(pool: PgPool) -> Result<(), Box<dyn std::
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert_eq!(
         error.message(),
-        format!(
-            "cannot delete endpoint {host_ip} because a machine exists for it. did you mean to force-delete the machine?"
-        )
+        format!("cannot delete endpoint {host_ip} because an ingested device owns it")
     );
 
     // Try to delete the DPU endpoint - should also fail
@@ -959,9 +957,7 @@ async fn test_delete_explored_endpoint(pool: PgPool) -> Result<(), Box<dyn std::
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert_eq!(
         error.message(),
-        format!(
-            "cannot delete endpoint {dpu_ip} because a machine exists for it. did you mean to force-delete the machine?"
-        )
+        format!("cannot delete endpoint {dpu_ip} because an ingested device owns it")
     );
 
     // Verify both endpoints still exist
@@ -1028,6 +1024,71 @@ async fn test_get_machine_position_info(pool: PgPool) -> Result<(), Box<dyn std:
     assert_eq!(info.compute_tray_index, Some(2));
     assert_eq!(info.topology_id, Some(10));
     assert_eq!(info.revision_id, Some(3));
+
+    Ok(())
+}
+
+/// A host GPU reports the SKU of the GPU chassis with its serial in the host
+/// BMC's Site Explorer report; GPUs without such a chassis report none.
+#[sqlx_test]
+async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = api_fixtures::create_test_env(pool).await;
+    let host = api_fixtures::create_managed_host_with_hardware_info_template(
+        &env,
+        HardwareInfoTemplate::Custom(api_fixtures::host::GB200_COMPUTE_TRAY_1_INFO_JSON),
+    )
+    .await
+    .host();
+
+    let mut txn = env.pool.txn_begin().await?;
+    let bmc_ip = host
+        .bmc_ip(txn.as_mut())
+        .await
+        .expect("host should have a BMC IP");
+    let existing = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![bmc_ip])
+        .await?
+        .pop()
+        .expect("host should have a Site Explorer report");
+    let mut report = existing.report;
+    report.chassis.push(Chassis {
+        id: "HGX_GPU_0".to_string(),
+        serial_number: Some("1654422005699".to_string()),
+        sku: Some("0x6C070000".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(
+        db::explored_endpoints::try_update(
+            bmc_ip,
+            existing.report_version,
+            &report,
+            existing.waiting_for_explorer_refresh,
+            txn.as_mut(),
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await?;
+
+    let machine = host.rpc_machine().await;
+    let gpus = &machine
+        .status
+        .as_ref()
+        .and_then(|status| status.discovery_info.as_ref())
+        .expect("host should have discovery info")
+        .gpus;
+    assert_eq!(
+        gpus.iter()
+            .map(|gpu| (gpu.serial.as_str(), gpu.sku.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1654422005699", Some("0x6C070000")),
+            ("1754422005699", None),
+            ("1854422005699", None),
+            ("1954422005699", None),
+        ],
+    );
 
     Ok(())
 }

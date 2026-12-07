@@ -219,7 +219,7 @@ impl Target {
                 &self.password,
             ))),
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         );
         Arc::new(EndpointIpmiOps::new(
             tool,

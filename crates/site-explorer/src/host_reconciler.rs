@@ -298,6 +298,7 @@ impl HostReconciler {
                     self.instrumentation.clone(),
                 ),
                 PreparedDpuAsn::prepare(
+                    &self.instrumentation,
                     &self.database_connection,
                     &self.resource_pool_registry,
                     &self.common_pools,

@@ -218,10 +218,7 @@ mod tests {
 
     #[test]
     fn append_roce_optimized_firmware_skips_existing_names() {
-        let mut parameters = vec![
-            "LINK_TYPE_P1=ETH".to_string(),
-            "CNP_DSCP_P1=48".to_string(),
-        ];
+        let mut parameters = vec!["LINK_TYPE_P1=ETH".to_string(), "CNP_DSCP_P1=48".to_string()];
         append_roce_optimized_firmware_parameters(&mut parameters);
         assert!(parameters.contains(&"ROCE_CC_PRIO_MASK_P1=255".to_string()));
         assert!(parameters.contains(&"CNP_DSCP_P2=4".to_string()));

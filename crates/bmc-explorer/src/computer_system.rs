@@ -240,22 +240,19 @@ impl<B: Bmc> ExploredComputerSystem<B> {
                 .power_state()
                 .and_then(model_power_state)
                 .unwrap_or_default();
-            let serial_console_ssh_port = self.system
-            .raw()
-            .serial_console
-            .as_ref()
-            .and_then(|console| console.ssh.as_ref())
-            .map(enabled_serial_console_ssh_port)
-            .transpose()
-            .unwrap_or_else(|invalid_port| {
-                tracing::warn!(system_id = %self.system.raw().id, serial_console_ssh_port = invalid_port,
-                    "Ignoring invalid SSH serial-console port reported by Redfish");
-                None
-            })
-            .flatten();
+            let system = self.system.raw();
+            let console = system.serial_console.as_ref();
+            let port = |name, protocol: Option<&SerialConsoleProtocol>| {
+                let protocol = protocol?;
+                enabled_serial_console_port(protocol).unwrap_or_else(|invalid_port| {
+                    tracing::warn!(system_id = %system.id, protocol = name, invalid_port,
+                        "Ignoring invalid serial-console port reported by Redfish");
+                    None
+                })
+            };
 
             ModelComputerSystem {
-                id: self.system.raw().id.clone(),
+                id: system.id.clone(),
                 manufacturer: hw_id.manufacturer.map(|value| value.to_string()),
                 model: hw_id.model.map(|value| value.to_string()),
                 serial_number: hw_id
@@ -271,7 +268,8 @@ impl<B: Bmc> ExploredComputerSystem<B> {
                     .flatten()
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty()),
-                serial_console_ssh_port,
+                serial_console_ssh_port: port("SSH", console.and_then(|c| c.ssh.as_ref())),
+                serial_console_ipmi_port: port("IPMI", console.and_then(|c| c.ipmi.as_ref())),
                 part_number: self.system.raw().part_number.clone().flatten(),
                 ..Default::default()
             }
@@ -780,10 +778,11 @@ fn pcie_device_to_model<B: Bmc>(
     })
 }
 
-fn enabled_serial_console_ssh_port(ssh: &SerialConsoleProtocol) -> Result<Option<u16>, i64> {
-    ssh.service_enabled
+fn enabled_serial_console_port(protocol: &SerialConsoleProtocol) -> Result<Option<u16>, i64> {
+    protocol
+        .service_enabled
         .filter(|enabled| *enabled)
-        .and(ssh.port.flatten())
+        .and(protocol.port.flatten())
         .map(|port| {
             let converted = u16::try_from(port).map_err(|_| port)?;
             (converted != 0).then_some(converted).ok_or(port)
@@ -796,7 +795,7 @@ mod tests {
     use carbide_test_support::value_scenarios;
 
     use super::{
-        SerialConsoleProtocol, enabled_serial_console_ssh_port, is_usable_ethernet_mac_address,
+        SerialConsoleProtocol, enabled_serial_console_port, is_usable_ethernet_mac_address,
     };
 
     #[tokio::test]
@@ -901,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_only_enabled_valid_ssh_serial_console_ports() {
+    fn extracts_only_enabled_valid_ssh_and_ipmi_serial_console_ports() {
         let cases = [
             ("enabled", Some(true), Some(Some(2200)), Ok(Some(2200))),
             ("disabled", Some(false), Some(Some(2200)), Ok(None)),
@@ -926,7 +925,7 @@ mod tests {
 
         for (name, service_enabled, port, expected) in cases {
             assert_eq!(
-                enabled_serial_console_ssh_port(&SerialConsoleProtocol {
+                enabled_serial_console_port(&SerialConsoleProtocol {
                     service_enabled,
                     port,
                     shared_with_manager_cli: None,

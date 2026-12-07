@@ -23,16 +23,18 @@ import (
 // checks if the TaskReportV1Step type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &TaskReportV1Step{}
 
-// TaskReportV1Step Execution state of one rule sequence step. Pairs 1:1 with the rule's ordered steps within the containing stage and shares its index. Unresolved components (`totalComponents - succeededComponents - failedComponents`) have no reported terminal outcome, even if the step has failed or timed out.
+// TaskReportV1Step Execution state of one rule sequence step. Pairs 1:1 with the rule's ordered steps within the containing stage and shares its index. The remainder (`totalComponents - succeededComponents - failedComponents`) is not a running count. For BestEffort, it includes terminal `Unknown` and `Skipped` targets as well as unfinished targets; inspect `targets` for their outcomes. For Strict, it represents components without a reported success or failure, even if the step has failed or timed out.
 type TaskReportV1Step struct {
+	// Terminal per-target outcomes for BestEffort tasks, in admitted target order. Updated as action waves finish; unfinished targets are not included yet. Empty for Strict tasks and tasks without per-target reporting. Skipped means an earlier failure or unknown outcome excluded the target; error explains the cause.
+	Targets []TaskTargetResult `json:"targets"`
 	// Component class this step targets, e.g. `Compute`, `NVLSwitch`, `PowerShelf`.
 	ComponentType string             `json:"componentType"`
 	Status        TaskReportV1Status `json:"status"`
 	// Count of components of `componentType` this step targets, including zero for skipped steps.
 	TotalComponents int32 `json:"totalComponents"`
-	// Number of requested components reported as successfully completed, combining the latest successful poll of the current batch with outcomes from completed batches. May decrease if a component is absent from a later poll. Zero when no successful outcomes have been reported.
+	// For BestEffort, the number of targets whose actions in this step all completed successfully, updated as action waves finish. For Strict, combines the latest successful poll of the current batch with outcomes from completed batches and may decrease if a component is absent from a later poll. Zero when no successful outcomes have been reported.
 	SucceededComponents int32 `json:"succeededComponents"`
-	// Number of requested components reported as `Failed`, using the same counting rules as `succeededComponents`. Zero when no failed outcomes have been reported.
+	// Number of requested components reported as `Failed`, using the same counting rules as `succeededComponents`. BestEffort `Unknown` and `Skipped` outcomes are not counted here. Zero when no failed outcomes have been reported.
 	FailedComponents int32 `json:"failedComponents"`
 	// Set when the step leaves `pending`. `skipped` steps carry no timestamp.
 	StartedAt *time.Time `json:"startedAt,omitempty"`
@@ -48,8 +50,9 @@ type _TaskReportV1Step TaskReportV1Step
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTaskReportV1Step(componentType string, status TaskReportV1Status, totalComponents int32, succeededComponents int32, failedComponents int32) *TaskReportV1Step {
+func NewTaskReportV1Step(targets []TaskTargetResult, componentType string, status TaskReportV1Status, totalComponents int32, succeededComponents int32, failedComponents int32) *TaskReportV1Step {
 	this := TaskReportV1Step{}
+	this.Targets = targets
 	this.ComponentType = componentType
 	this.Status = status
 	this.TotalComponents = totalComponents
@@ -64,6 +67,30 @@ func NewTaskReportV1Step(componentType string, status TaskReportV1Status, totalC
 func NewTaskReportV1StepWithDefaults() *TaskReportV1Step {
 	this := TaskReportV1Step{}
 	return &this
+}
+
+// GetTargets returns the Targets field value
+func (o *TaskReportV1Step) GetTargets() []TaskTargetResult {
+	if o == nil {
+		var ret []TaskTargetResult
+		return ret
+	}
+
+	return o.Targets
+}
+
+// GetTargetsOk returns a tuple with the Targets field value
+// and a boolean to check if the value has been set.
+func (o *TaskReportV1Step) GetTargetsOk() ([]TaskTargetResult, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.Targets, true
+}
+
+// SetTargets sets field value
+func (o *TaskReportV1Step) SetTargets(v []TaskTargetResult) {
+	o.Targets = v
 }
 
 // GetComponentType returns the ComponentType field value
@@ -292,6 +319,7 @@ func (o TaskReportV1Step) MarshalJSON() ([]byte, error) {
 
 func (o TaskReportV1Step) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
+	toSerialize["targets"] = o.Targets
 	toSerialize["componentType"] = o.ComponentType
 	toSerialize["status"] = o.Status
 	toSerialize["totalComponents"] = o.TotalComponents
@@ -314,6 +342,7 @@ func (o *TaskReportV1Step) UnmarshalJSON(data []byte) (err error) {
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
+		"targets",
 		"componentType",
 		"status",
 		"totalComponents",

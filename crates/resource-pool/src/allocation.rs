@@ -34,6 +34,11 @@ use crate::{
     ResourcePoolWithBackend, database_transaction, registration,
 };
 
+/// `FOREGROUND_ATTACHMENT_TIMEOUT` bounds synchronous attachment authority from
+/// database preparation. Consumers preparing several values must reserve time
+/// within this window for their final entity transaction.
+pub const FOREGROUND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(60);
+
 // Lease contention and provider allocation share one budget. Callers leave
 // additional time in their completion authority to validate and save the entity.
 const ALLOCATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,7 +125,24 @@ where
 {
     /// Returns whether preparing an allocation can reserve capacity with a provider.
     pub fn uses_provider(&self) -> bool {
-        self.backend.remote().is_some()
+        self.backend.requires_external_preparation()
+    }
+
+    /// Allocate and record the owner in the caller's transaction. A backend
+    /// that needs external preparation returns an error before contacting its provider.
+    /// Omit `requested` to choose an automatic value, or supply a manual value.
+    pub async fn allocate_in_transaction(
+        &self,
+        txn: &mut db::Transaction<'_>,
+        owner_type: OwnerType,
+        owner_id: &str,
+        requested: Option<T>,
+    ) -> Result<T, ResourcePoolBackendError> {
+        Ok(self
+            .backend
+            .require_integrated()?
+            .allocate(self.pool, txn, owner_type, owner_id, requested)
+            .await?)
     }
 
     /// `prepare_allocation` gets an allocation ready for the entity transaction.
@@ -137,6 +159,7 @@ where
     /// expires 60 seconds after preparation on the database clock, so a retry
     /// cannot attach a previous caller's allocation. On failure, we try to save
     /// cancellation before returning the original error; recovery finishes it.
+    /// Recovery requests cancellation when an unattached foreground request expires.
     pub async fn prepare_allocation(
         &self,
         database: &PgPool,
@@ -280,8 +303,9 @@ where
                 },
             });
         }
-        let query = "SELECT clock_timestamp() + interval '60 seconds'";
+        let query = "SELECT clock_timestamp() + make_interval(secs => $1)";
         let attach_before = sqlx::query_scalar(query)
+            .bind(FOREGROUND_ATTACHMENT_TIMEOUT.as_secs_f64())
             .fetch_one(&mut **txn)
             .await
             .map_err(|error| DatabaseError::query(query, error))?;
@@ -610,9 +634,10 @@ where
                     Some(Err(_)) => Err(RemoteResourcePoolError::Incomplete),
                     None => Err(RemoteResourcePoolError::Cancelled),
                 };
-                // Foreground resolution cannot be resumed by a controller. Save
-                // cleanup even when its caller stopped waiting or Core shut down.
-                if assignment.is_err()
+                // A confirmed rejection already committed its cancellation. Other
+                // foreground failures still need cleanup if the caller stops waiting.
+                if let Err(error) = &assignment
+                    && !matches!(error, RemoteResourcePoolError::Rejected(_))
                     && matches!(authority, CompletionAuthority::Foreground { .. })
                     && let Err(cleanup_error) = cancel_request(database, request.request_id).await
                 {

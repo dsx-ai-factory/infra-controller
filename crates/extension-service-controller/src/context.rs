@@ -46,10 +46,8 @@ impl ServiceVpcRegistrationConfig {
     /// activation.
     pub fn family_enabled(&self, family: ServiceVpcAddressFamily) -> bool {
         self.enabled_address_families
-            .iter()
-            .any(|(deployment, families)| {
-                *deployment != DpuDeploymentType::Bf4Astra && families.contains(&family)
-            })
+            .values()
+            .any(|families| families.contains(&family))
     }
 
     /// Returns whether registration reconciliation can create DPF resources for the declared

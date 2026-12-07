@@ -196,6 +196,12 @@ func TestCreateVpcPeeringHandler_Handle(t *testing.T) {
 		SiteID: st1.ID.String(),
 	}
 	dupBodyBytes, _ := json.Marshal(dupBody)
+	reversedDupBody := model.APIVpcPeeringCreateRequest{
+		Vpc1ID: vpc2.ID.String(),
+		Vpc2ID: vpc1.ID.String(),
+		SiteID: st1.ID.String(),
+	}
+	reversedDupBodyBytes, _ := json.Marshal(reversedDupBody)
 
 	// Invalid VPC ID
 	invalidVpcIDBody := model.APIVpcPeeringCreateRequest{
@@ -412,6 +418,14 @@ func TestCreateVpcPeeringHandler_Handle(t *testing.T) {
 			expectedVpcIDs:    []string{vpc2.ID.String(), vpc4.ID.String()},
 			expectedSiteID:    st1.ID.String(),
 			removeBeforeReady: true,
+		},
+		{
+			name:           "error when peering already exists in reverse order",
+			reqOrgName:     tnOrg1,
+			reqBody:        reversedDupBodyBytes,
+			user:           tnu1,
+			expectedErr:    true,
+			expectedStatus: http.StatusConflict,
 		},
 	}
 

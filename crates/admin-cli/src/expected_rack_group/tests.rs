@@ -118,7 +118,7 @@ fn populated_group() -> forge::ExpectedRackGroup {
             forge::ExpectedRackGroupRack {
                 rack_id: Some("rack-01".parse().unwrap()),
                 members: vec![forge::ExpectedRackGroupMember {
-                    cartridge_index: Some(0),
+                    position: Some(0),
                     r#type: "Switch".into(),
                     manufacturer: "NVIDIA".into(),
                     id: "switch-01".into(),
@@ -144,7 +144,7 @@ fn populated_group() -> forge::ExpectedRackGroup {
 async fn writes_dispatch_expected_rpc_payloads() {
     let attributes = [
         "--rack",
-        r#"{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","cartridge_index":0}]}"#,
+        r#"{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","position":0}]}"#,
         "--rack",
         r#"{"rack_id":"rack-02","members":[]}"#,
         "--meta-name",
@@ -425,8 +425,26 @@ async fn json_export_round_trips_and_count_guard_prevents_replace() {
     result.unwrap();
     let path =
         std::env::temp_dir().join(format!("expected-rack-group-{}.json", uuid::Uuid::new_v4()));
+    let help = parse(&["replace-all", "--help"]).unwrap_err().to_string();
+    let example = help
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(r#"{"expected_rack_groups":"#))
+        .expect("replace-all help must include an inventory JSON example")
+        .to_owned();
     for (json, expected) in [
         (output, Some(groups)),
+        (
+            example,
+            Some(forge::ExpectedRackGroupList {
+                expected_rack_groups: vec![forge::ExpectedRackGroup {
+                    rack_group_id: Some("nvl5-gp1-jhb01".parse().unwrap()),
+                    protocol: String::new(),
+                    topology: "gb200_nvl72r1_c2g4".into(),
+                    ..Default::default()
+                }],
+            }),
+        ),
         (
             r#"{"expected_rack_groups":[],"expected_rack_groups_count":0}"#.into(),
             Some(forge::ExpectedRackGroupList::default()),

@@ -181,6 +181,7 @@ impl From<&ManagedHostConfig> for HardwareInfo {
                     numa_node: 1,
                     description: None,
                     slot: None,
+                    device_id: None,
                 }),
             })
             .chain(config.non_dpu_macs.iter().map(|m| NetworkInterface {
@@ -323,6 +324,7 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
                 boot_order: None,
                 bios_version: None,
                 serial_console_ssh_port: None,
+                serial_console_ipmi_port: None,
                 processors: None,
                 part_number: None,
             }],
@@ -332,6 +334,7 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
                 model: Some("PowerEdge R750".to_string()),
                 part_number: Some("SB27A42862".to_string()),
                 serial_number: Some(value.serial),
+                sku: None,
                 assemblies: Vec::new(),
                 network_adapters,
                 compute_tray_index: None,

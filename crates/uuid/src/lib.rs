@@ -25,6 +25,7 @@ pub mod dpu_remediations;
 pub mod extension_service;
 /// Typed identities for the external-validation workflow.
 pub mod external_validation;
+pub mod firmware_baseline;
 pub mod infiniband;
 pub mod instance;
 pub mod instance_type;

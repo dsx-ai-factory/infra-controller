@@ -29,8 +29,8 @@
     </div>
     <label class="log-spans" title="Show span-completion summaries"><input type="checkbox" id="log-show-spans" checked> Spans</label>
     <span id="log-status" class="bubble log-status">Connecting…</span>
-    <button type="button" class="btn-secondary" id="log-pause">Pause</button>
-    <button type="button" class="btn-secondary" id="log-clear">Clear</button>
+    <button type="button" class="btn-secondary" id="log-pause">{% call common::log_pause_icons() %}{% endcall %}<span class="btn-label">Pause</span></button>
+    <button type="button" class="btn-secondary" id="log-clear">{% call common::log_clear_icon() %}{% endcall %}<span>Clear</span></button>
   </div>
   <div id="log-output" class="log-console"></div>
 </section>
@@ -207,7 +207,8 @@
   });
   pauseBtn.addEventListener('click', function () {
     paused = !paused;
-    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    const label = pauseBtn.querySelector('.btn-label');
+    if (label) label.textContent = paused ? 'Resume' : 'Pause';
     pauseBtn.classList.toggle('active', paused);
     if (!paused) out.scrollTop = out.scrollHeight;
   });

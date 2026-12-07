@@ -25,7 +25,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::db_read::DbReader;
-use crate::{DatabaseError, DatabaseResult};
+use crate::{DatabaseError, DatabaseResult, Transaction};
 
 mod nvos_interface;
 
@@ -89,7 +89,7 @@ where
 /// check before either row lands (check-then-write under READ COMMITTED).
 /// The lock releases with the transaction; the namespaced key keeps it from
 /// colliding with other subsystems' advisory locks.
-async fn lock_expected_switch_writes(txn: &mut PgConnection) -> DatabaseResult<()> {
+async fn lock_expected_switch_writes(txn: &mut Transaction<'_>) -> DatabaseResult<()> {
     let sql = "SELECT pg_advisory_xact_lock(hashtextextended('expected_switches:write', 0))";
     sqlx::query(sql)
         .execute(txn)
@@ -259,10 +259,18 @@ pub async fn find_one_linked(
         .map_err(|err| DatabaseError::query(sql, err))
 }
 
-/// create inserts a new expected switch record. If the id field is None,
-/// a new UUID is generated.
+/// Inserts an expected switch, generating a UUID if needed. The transaction's
+/// advisory lock protects the NVOS MAC check and the subsequent inserts.
+///
+/// A connection alone does not guarantee that those statements share the lock:
+///
+/// ```compile_fail
+/// async fn register(conn: &mut sqlx::PgConnection, switch: model::expected_switch::ExpectedSwitch) {
+///     db::expected_switch::create(conn, switch).await.unwrap();
+/// }
+/// ```
 pub async fn create(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     switch: ExpectedSwitch,
 ) -> DatabaseResult<ExpectedSwitch> {
     // NVOS MACs resolve a DHCPing management port to a single expected switch
@@ -357,9 +365,22 @@ pub async fn find(
     }
 }
 
-/// Locks the expected-switch write domain and returns the selected row for update.
+/// Takes the expected-switch advisory lock, then locks the matching row for update.
+/// An ID takes precedence over a MAC. Returns `None` for a missing row or
+/// [`DatabaseError::InvalidArgument`] for an empty selector, after taking the advisory lock.
+/// Committing a savepoint does not release either lock.
+///
+/// The caller must supply the transaction that will use the locked row:
+///
+/// ```compile_fail
+/// use model::expected_switch::ExpectedSwitchRequest;
+///
+/// async fn lock_switch(connection: &mut sqlx::PgConnection, request: &ExpectedSwitchRequest) {
+///     db::expected_switch::find_for_update(connection, request).await.unwrap();
+/// }
+/// ```
 pub async fn find_for_update(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     req: &ExpectedSwitchRequest,
 ) -> DatabaseResult<Option<ExpectedSwitch>> {
     lock_expected_switch_writes(&mut *txn).await?;
@@ -454,7 +475,8 @@ pub async fn delete_by_id(txn: &mut PgConnection, id: Uuid) -> DatabaseResult<()
     Ok(())
 }
 
-pub async fn clear(txn: &mut PgConnection) -> Result<(), DatabaseError> {
+/// Takes the expected-switch advisory lock before deleting all expected switches.
+pub async fn clear(txn: &mut Transaction<'_>) -> Result<(), DatabaseError> {
     // Take the write lock before the DELETE grabs row locks so clear-then-
     // create flows (`replace_all_expected_switches`) acquire locks in the same
     // order as `create`/`update` -- advisory first, rows second -- instead of
@@ -470,9 +492,9 @@ pub async fn clear(txn: &mut PgConnection) -> Result<(), DatabaseError> {
         .map_err(|err| DatabaseError::query(query, err))
 }
 
-/// update updates an existing expected switch. If expected_switch_id is set,
-/// matches by ID; otherwise matches by bmc_mac_address.
-pub async fn update(txn: &mut PgConnection, switch: &ExpectedSwitch) -> DatabaseResult<()> {
+/// Updates an expected switch by ID if supplied, otherwise by BMC MAC. The
+/// transaction's advisory lock protects the NVOS MAC check and port replacement.
+pub async fn update(txn: &mut Transaction<'_>, switch: &ExpectedSwitch) -> DatabaseResult<()> {
     // The lock serializes the existence read, conflict check, and UPDATE as
     // one unit against concurrent expected-switch writers.
     lock_expected_switch_writes(&mut *txn).await?;
@@ -564,10 +586,10 @@ pub async fn update(txn: &mut PgConnection, switch: &ExpectedSwitch) -> Database
     Ok(())
 }
 
-/// fn will insert rows that are not currently present in DB for each expected_switch arg in list,
-/// but will NOT overwrite existing rows matching by MAC addr.
+/// Skips BMC MACs found by the initial read. Each remaining switch goes through
+/// [`create`] in the same transaction, including its advisory lock and conflict checks.
 pub async fn create_missing_from(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     expected_switches: &[ExpectedSwitch],
 ) -> DatabaseResult<()> {
     let existing_switches = find_all(&mut *txn).await?;

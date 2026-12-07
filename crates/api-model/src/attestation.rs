@@ -114,8 +114,12 @@ pub mod spdm {
     }
 
     impl SpdmDeviceAttestation {
+        pub fn nonce_bytes(&self) -> [u8; 32] {
+            Sha256::digest(self.nonce.as_bytes()).into()
+        }
+
         pub fn nonce_hex(&self) -> String {
-            hex::encode(Sha256::digest(self.nonce.as_bytes()))
+            hex::encode(self.nonce_bytes())
         }
     }
 

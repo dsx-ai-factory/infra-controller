@@ -1422,7 +1422,7 @@ mod tests {
                         WHERE job_id = $1 AND machine_id = $3 AND device_id = 'GPU_0'")
                         .bind(job_id).bind(target).bind(machine_id).execute(&mut *txn).await.map_err(|e| e.to_string())?;
                 }
-                machine_ids.sort_by_key(ToString::to_string);
+                machine_ids.sort();
 
                 let job_status = get_attestation_job_status(&mut txn, &job_id)
                     .await

@@ -206,10 +206,23 @@ async fn test_update_nvl_logical_partition(pool: sqlx::PgPool) {
     let partition = partition_list.partitions[0].clone();
     let old_version: ConfigVersion = partition.config_version.parse().unwrap();
 
+    let metadata = partition.config.clone().unwrap().metadata.unwrap();
+    assert_eq!(
+        metadata.labels,
+        [rpc::Label {
+            key: "team".to_string(),
+            value: Some("compute".to_string())
+        }]
+    );
+    let replacement = rpc::Label {
+        key: "reserved".to_string(),
+        value: None,
+    };
     let config = rpc::NvLinkLogicalPartitionConfig {
         metadata: Some(rpc::Metadata {
             name: "new_partition3".to_string(),
-            ..partition.config.clone().unwrap().metadata.unwrap()
+            labels: vec![replacement.clone()],
+            ..metadata
         }),
         ..partition.config.unwrap()
     };
@@ -250,10 +263,77 @@ async fn test_update_nvl_logical_partition(pool: sqlx::PgPool) {
     assert_eq!(id, clone3.id.unwrap());
     let new_version: ConfigVersion = clone3.config_version.parse().unwrap();
     assert_eq!(new_version.version_nr(), old_version.version_nr() + 1);
-    assert_eq!(
-        "new_partition3".to_string(),
-        clone3.config.unwrap().metadata.unwrap().name
-    );
+    let metadata = clone3.config.unwrap().metadata.unwrap();
+    assert_eq!(metadata.name, "new_partition3");
+    assert_eq!(metadata.labels, [replacement]);
+}
+
+/// The multicast scaling setting is stored at create, returned on read, kept by an
+/// update that leaves it unset, and changed by an update that sets it.
+#[crate::sqlx_test]
+async fn test_nvl_logical_partition_scale_multicast_setting_round_trips(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let config = |scale_multicast_with_gpu_count| rpc::NvLinkLogicalPartitionConfig {
+        metadata: Some(rpc::Metadata {
+            name: "scaled".to_string(),
+            ..Default::default()
+        }),
+        tenant_organization_id: "example".to_string(),
+        scale_multicast_with_gpu_count,
+    };
+    let id = env
+        .api
+        .create_nv_link_logical_partition(tonic::Request::new(
+            rpc::NvLinkLogicalPartitionCreationRequest {
+                id: None,
+                config: Some(config(Some(true))),
+            },
+        ))
+        .await
+        .expect("create")
+        .into_inner()
+        .id
+        .expect("id");
+
+    let stored_setting = || async {
+        env.api
+            .find_nv_link_logical_partitions_by_ids(tonic::Request::new(
+                rpc::NvLinkLogicalPartitionsByIdsRequest {
+                    partition_ids: vec![id],
+                    include_history: false,
+                },
+            ))
+            .await
+            .expect("find")
+            .into_inner()
+            .partitions
+            .remove(0)
+            .config
+            .expect("config")
+            .scale_multicast_with_gpu_count
+    };
+    assert_eq!(stored_setting().await, Some(true), "stored at create");
+
+    for (update, expect, why) in [
+        (None, Some(true), "an update that leaves it unset keeps it"),
+        (
+            Some(false),
+            Some(false),
+            "an update that sets it changes it",
+        ),
+    ] {
+        env.api
+            .update_nv_link_logical_partition(tonic::Request::new(
+                rpc::NvLinkLogicalPartitionUpdateRequest {
+                    id: Some(id),
+                    config: Some(config(update)),
+                    if_version_match: None,
+                },
+            ))
+            .await
+            .expect("update");
+        assert_eq!(stored_setting().await, expect, "{why}");
+    }
 }
 
 #[crate::sqlx_test]

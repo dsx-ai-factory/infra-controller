@@ -38,6 +38,7 @@ dashmap = { workspace = true }
 figment = { workspace = true, features = ["toml", "env"] }
 flate2 = { workspace = true }
 futures = { workspace = true }
+glob = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 humantime = { workspace = true }
@@ -104,6 +105,7 @@ nv-redfish = { workspace = true, features = [
   "update-service",
   "resource-status",
 ] }
+nv-telemetry-redfish = { workspace = true }
 rand = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true }

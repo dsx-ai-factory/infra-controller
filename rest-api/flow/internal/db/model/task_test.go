@@ -66,7 +66,7 @@ func TestTask_UpdateTaskStatus(t *testing.T) {
 
 		deadline := time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
 		mock.ExpectExec(
-			`UPDATE "task" AS "t" SET .*"queue_expires_at" = '2030-01-02 03:04:05\+00:00'.* WHERE \(id =`,
+			`UPDATE "task" AS "t" SET .*"queue_expires_at" = '2030-01-02 03:04:05\+00:00'.* WHERE \(id =.*AND \(status IN \('waiting', 'pending', 'running'\)\)`,
 		).WillReturnResult(sqlmock.NewResult(0, 1))
 		task := &Task{ID: uuid.New()}
 
@@ -77,6 +77,8 @@ func TestTask_UpdateTaskStatus(t *testing.T) {
 			"Waiting for target linkage",
 			nil,
 			&deadline,
+			false,
+			false,
 		)
 
 		require.NoError(t, err)
@@ -94,7 +96,7 @@ func TestTask_UpdateTaskStatus(t *testing.T) {
 		db := bun.NewDB(sqlDB, pgdialect.New())
 		defer db.Close()
 
-		mock.ExpectExec(`UPDATE "task" AS "t" SET .*"queue_expires_at" = NULL.* WHERE \(id =`).
+		mock.ExpectExec(`UPDATE "task" AS "t" SET .*"queue_expires_at" = NULL.* WHERE \(id =.*AND \(status IN \('waiting', 'pending', 'running'\)\)`).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		deadline := time.Now().Add(time.Hour).UTC()
 		task := &Task{ID: uuid.New(), QueueExpiresAt: &deadline}
@@ -106,6 +108,8 @@ func TestTask_UpdateTaskStatus(t *testing.T) {
 			"Expired",
 			nil,
 			nil,
+			false,
+			false,
 		)
 
 		require.NoError(t, err)
@@ -255,6 +259,7 @@ func TestTaskComponentIDFilter_GeneratedSQL(t *testing.T) {
 	assert.Contains(t, got, "attributes @?")
 	assert.Contains(t, got, "::jsonpath")
 	assert.Contains(t, got, "$.components_by_type.*[*]")
+	assert.Contains(t, got, "$.firmware_restart_compute_ids[*]")
 	assert.Contains(t, got, compID.String(),
 		"the UUID must appear literally inside the jsonpath string so the planner can use the GIN index")
 }
@@ -283,7 +288,7 @@ func TestTaskListOptionsToFilterable_FullQuerySQL(t *testing.T) {
 	gotSQL := string(sql)
 
 	// Each predicate must be present; combined under AND by bun's Where
-	// chaining (no OR or aliasing surprises).
+	// chaining; the two membership paths are OR-combined inside that filter.
 	for _, frag := range []string{
 		"rack_id = ",
 		rackID.String(),
@@ -293,8 +298,10 @@ func TestTaskListOptionsToFilterable_FullQuerySQL(t *testing.T) {
 	} {
 		assert.Contains(t, gotSQL, frag, "missing fragment %q", frag)
 	}
-	assert.Equal(t, 0, strings.Count(gotSQL, " OR "),
-		"filters must be AND-combined, got: %s", gotSQL)
+	assert.Equal(t, 1, strings.Count(gotSQL, " OR "))
+	assert.Contains(t, gotSQL, "AND ((attributes @?")
+	assert.True(t, strings.HasSuffix(gotSQL, "::jsonpath))"),
+		"membership alternatives must stay grouped beneath AND: %s", gotSQL)
 }
 
 func TestListTasksForRacksByStatus_GeneratedSQL(t *testing.T) {

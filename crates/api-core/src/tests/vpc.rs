@@ -5726,6 +5726,7 @@ async fn vpc_deletion_rejects_inconsistent_owned_allocations(
                     .expect("created VPC has an active VNI");
                 assert_eq!(
                     db::resource_pool::release(
+                        &env.api.instrumentation,
                         &env.common_pools.ethernet.pool_vpc_vni,
                         &mut txn,
                         i32::try_from(active_vni)?,
@@ -6056,9 +6057,17 @@ async fn create_admin_vpc(pool: sqlx::PgPool) -> Result<(), eyre::Report> {
 async fn create_admin_vpc_updates_existing_admin_vpc_vni(
     pool: sqlx::PgPool,
 ) -> Result<(), eyre::Report> {
-    let env = create_test_env(pool).await;
-    let initial_vni = 10000;
+    // An enabled Admin with an empty routing profile accepts the historical zero VNI.
+    let initial_vni = 0;
     let updated_vni = 10001;
+    let mut overrides = TestEnvOverrides::default().with_fnn_config(None);
+    overrides.fnn_config.as_mut().unwrap().admin_vpc = Some(AdminFnnConfig {
+        enabled: true,
+        l3_only: false,
+        vpc_vni: Some(initial_vni),
+        routing_profile: Default::default(),
+    });
+    let env = create_test_env_with_overrides(pool, overrides).await;
 
     // Create the initial admin VPC and verify the admin segments attach to it.
     db_init::create_admin_vpc(&env.api, Some(initial_vni)).await?;

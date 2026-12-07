@@ -25,7 +25,7 @@
 
 	<div class="tab-nav">
 		{% for group in config.groups %}
-		<button class="tab-button{% if loop.first %} active{% endif %}" data-tab="{{ group.slug }}">{{ group.title }}</button>
+		<button class="tab-button{% if loop.first %} active{% endif %}" data-tab="{{ group.slug }}">{% call common::tab_icon(group.slug) %}{% endcall %}<span>{{ group.title }}</span></button>
 		{% endfor %}
 		<div class="tab-indicator"></div>
 	</div>

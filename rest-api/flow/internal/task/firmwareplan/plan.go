@@ -6,7 +6,6 @@
 package firmwareplan
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -15,6 +14,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/firmwarecomponents"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/firmwareversion"
 )
 
 // Build returns per-tray firmware options for explicit sub-targets. Every name
@@ -65,35 +65,7 @@ func Build(info task.ExecutionInfo, firmware operations.FirmwareControlTaskInfo)
 	return plan, nil
 }
 
-// TargetVersion resolves one tray's version input. A recognized per-tray JSON
-// mapping excludes missing types; shared input passes through unchanged. String
-// mapping values are unquoted and object values remain raw JSON.
+// TargetVersion resolves one tray's version input; see firmwareversion.Extract.
 func TargetVersion(raw string, typ devicetypes.ComponentType) (string, bool) {
-	if raw == "" {
-		return "", true
-	}
-	var layered map[string]json.RawMessage
-	err := json.Unmarshal([]byte(raw), &layered)
-	if err != nil {
-		return raw, true
-	}
-	key := strings.ToLower(devicetypes.ComponentTypeToString(typ))
-	section, exists := layered[key]
-	if exists {
-		if len(section) > 0 && section[0] == '"' {
-			var value string
-			err := json.Unmarshal(section, &value)
-			if err == nil {
-				return value, true
-			}
-		}
-		return string(section), true
-	}
-	for _, known := range []string{"compute", "nvswitch", "powershelf"} {
-		_, found := layered[known]
-		if found {
-			return "", false
-		}
-	}
-	return raw, true
+	return firmwareversion.Extract(raw, typ)
 }

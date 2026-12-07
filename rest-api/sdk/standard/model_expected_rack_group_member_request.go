@@ -30,8 +30,8 @@ type ExpectedRackGroupMemberRequest struct {
 	Manufacturer string `json:"manufacturer"`
 	// Non-blank external device identifier.
 	Id string `json:"id"`
-	// Required cartridge index. Zero is valid.
-	CartridgeIndex uint32 `json:"cartridgeIndex"`
+	// Required rack-unit (U) position. Zero is valid.
+	Position uint32 `json:"position"`
 }
 
 type _ExpectedRackGroupMemberRequest ExpectedRackGroupMemberRequest
@@ -40,12 +40,12 @@ type _ExpectedRackGroupMemberRequest ExpectedRackGroupMemberRequest
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedRackGroupMemberRequest(type_ string, manufacturer string, id string, cartridgeIndex uint32) *ExpectedRackGroupMemberRequest {
+func NewExpectedRackGroupMemberRequest(type_ string, manufacturer string, id string, position uint32) *ExpectedRackGroupMemberRequest {
 	this := ExpectedRackGroupMemberRequest{}
 	this.Type = type_
 	this.Manufacturer = manufacturer
 	this.Id = id
-	this.CartridgeIndex = cartridgeIndex
+	this.Position = position
 	return &this
 }
 
@@ -129,28 +129,28 @@ func (o *ExpectedRackGroupMemberRequest) SetId(v string) {
 	o.Id = v
 }
 
-// GetCartridgeIndex returns the CartridgeIndex field value
-func (o *ExpectedRackGroupMemberRequest) GetCartridgeIndex() uint32 {
+// GetPosition returns the Position field value
+func (o *ExpectedRackGroupMemberRequest) GetPosition() uint32 {
 	if o == nil {
 		var ret uint32
 		return ret
 	}
 
-	return o.CartridgeIndex
+	return o.Position
 }
 
-// GetCartridgeIndexOk returns a tuple with the CartridgeIndex field value
+// GetPositionOk returns a tuple with the Position field value
 // and a boolean to check if the value has been set.
-func (o *ExpectedRackGroupMemberRequest) GetCartridgeIndexOk() (*uint32, bool) {
+func (o *ExpectedRackGroupMemberRequest) GetPositionOk() (*uint32, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return &o.CartridgeIndex, true
+	return &o.Position, true
 }
 
-// SetCartridgeIndex sets field value
-func (o *ExpectedRackGroupMemberRequest) SetCartridgeIndex(v uint32) {
-	o.CartridgeIndex = v
+// SetPosition sets field value
+func (o *ExpectedRackGroupMemberRequest) SetPosition(v uint32) {
+	o.Position = v
 }
 
 func (o ExpectedRackGroupMemberRequest) MarshalJSON() ([]byte, error) {
@@ -166,7 +166,7 @@ func (o ExpectedRackGroupMemberRequest) ToMap() (map[string]interface{}, error) 
 	toSerialize["type"] = o.Type
 	toSerialize["manufacturer"] = o.Manufacturer
 	toSerialize["id"] = o.Id
-	toSerialize["cartridgeIndex"] = o.CartridgeIndex
+	toSerialize["position"] = o.Position
 	return toSerialize, nil
 }
 
@@ -178,7 +178,7 @@ func (o *ExpectedRackGroupMemberRequest) UnmarshalJSON(data []byte) (err error) 
 		"type",
 		"manufacturer",
 		"id",
-		"cartridgeIndex",
+		"position",
 	}
 
 	allProperties := make(map[string]interface{})

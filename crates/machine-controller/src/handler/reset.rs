@@ -107,8 +107,8 @@ async fn handle_deleting_instance(
         ));
     }
 
-    // Admin acknowledgement proves every DPU accepted networking without the Instance,
-    // while endpoint tombstones retain ownership until DPF cleanup completes.
+    // Admin acknowledgement proves every DPU accepted the host network configuration,
+    // while endpoint tombstones retain ownership until service-network and DPF cleanup completes.
     if !db::instance::find_service_vpc_memberships(&ctx.services.db_pool, instance.id)
         .await?
         .is_empty()
@@ -132,7 +132,15 @@ async fn handle_deleting_instance(
 
     release_network_segments_with_vpc_prefix(&instance.config.network.interfaces, &mut txn).await?;
 
-    release_vpc_dpu_loopback(state, common_pools, &mut txn).await?;
+    release_vpc_dpu_loopback(
+        &ctx.services.instrumentation,
+        state,
+        common_pools,
+        &ctx.services.resource_pool_registry,
+        &mut txn,
+    )
+    .await
+    .map_err(super::loopback_cleanup_error)?;
 
     // Cleanup is not exempt from failure parking, so an old failure record would stop the reset.
     db::machine::clear_failure_details(&state.host_snapshot.id, &mut txn).await?;

@@ -291,6 +291,7 @@ fn spawn_generic_redfish_collectors(
                 shared,
                 request_concurrency: ctx.bmc_request_concurrency,
                 include_sensor_thresholds: sensor_cfg.include_sensor_thresholds,
+                include_sensor_paths: sensor_cfg.include_sensor_paths.clone(),
             },
             CollectorStartContext {
                 limiter: ctx.limiter.clone(),

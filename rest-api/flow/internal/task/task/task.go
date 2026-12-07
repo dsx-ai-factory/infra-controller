@@ -78,9 +78,14 @@ type ExecutionInfo struct {
 	TraceID    string `json:"trace_id,omitempty"`
 	TaskID     uuid.UUID
 	Components []WorkflowComponent
+	// TargetResolution preserves the admission result through workflow retries.
+	TargetResolution *taskcommon.TargetResolution
 
-	// RuleDefinition is the resolved operation rule, determined at task
-	// creation time and carried through to the workflow unchanged.
+	// AdditionalSteps run after the main rule with their own targets and options.
+	AdditionalSteps []ExecutionStep `json:",omitempty"`
+
+	// RuleDefinition is the resolved operation rule, determined before
+	// dispatch and carried through to the workflow unchanged.
 	RuleDefinition *operationrules.RuleDefinition
 
 	// OperationType identifies which workflow to dispatch to. The executor
@@ -141,7 +146,7 @@ func (r *ExecutionRequest) Validate() error {
 		return fmt.Errorf("components list is empty")
 	}
 
-	return nil
+	return r.Info.ValidateAdditionalSteps()
 }
 
 // IsValid reports whether the ExecutionResponse contains a non-empty execution ID.
@@ -168,7 +173,15 @@ type TaskStatusUpdate struct {
 	QueueExpiresAt *time.Time
 	// Report, when non-empty, replaces the stored report document. An
 	// empty value leaves the stored report untouched.
-	Report json.RawMessage
+	// Omit an absent report from Temporal payloads: decoding JSON null into
+	// RawMessage produces non-empty bytes, which would clear the stored report.
+	Report json.RawMessage `json:",omitempty"`
+	// OnlyIfPendingUnscheduled makes the update a no-op if cancellation or
+	// scheduling has already taken ownership of the task.
+	OnlyIfPendingUnscheduled bool `json:",omitempty"`
+	// RetryBatchDispatch releases this caller's claimed batch work when
+	// validation deferred execution before any external submission.
+	RetryBatchDispatch bool `json:",omitempty"`
 }
 
 // TaskReportUpdate replaces the stored report with the supplied snapshot

@@ -40,6 +40,10 @@ func firmwareCatalogRequest(c probeapi.ConfigResponse, vendor, model string, s F
 			name = alias
 		}
 		component := corev1.HostFirmwareComponentType(corev1.HostFirmwareComponentType_value["HOST_FIRMWARE_COMPONENT_TYPE_"+name])
+		// Cx8's read identity does not expand this runner's supported update cohort.
+		if component == corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX8 {
+			return nil, false, instanceIssue("firmware catalog ordering includes unsupported Cx8")
+		}
 		if component == 0 || seen[component] {
 			return nil, false, instanceIssue("firmware catalog component ordering is unknown or ambiguous")
 		}

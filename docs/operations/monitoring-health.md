@@ -96,6 +96,30 @@ env:
 
 Enable log collection only through the target site's deployment values.
 
+#### Sensor Selection
+
+Set the sensor path list as a string in the site's Helm values. The same list
+applies to every BMC that the hardware health service monitors. Before rollout,
+verify the patterns against the sensor paths for each BMC type at the site.
+
+```yaml
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__SENSORS__INCLUDE_SENSOR_PATHS: '["/redfish/v1/Chassis/*/Sensors/*Power*"]'
+```
+
+Apply the values to roll out new hardware health pods. The `NICO_HEALTH__`
+value takes precedence over the equivalent `CARBIDE_HEALTH__` value and the
+TOML setting. When a nonempty list matches no sensors on a BMC, hw-health skips
+sensor reads on that BMC and logs the following warning when it enters that state.
+
+```text
+Sensor path patterns matched no sensors. Skipping sensor reads
+```
+
+Set the list to `'[]'` to restore full sensor polling. See
+[pattern matching and health-report behavior](../architecture/redfish_workflow.md#sensor-collection).
+
 ### Hardware Health Service Configuration
 
 The hardware health service config example,
@@ -177,7 +201,8 @@ Collector defaults from the example config:
 | Sensor collector | `sensor_fetch_interval` | `"1m"` | Sensor polling cadence. |
 | Sensor collector | `rediscover_interval` | `"5m"` | Sensor inventory rediscovery cadence. |
 | Sensor collector | `state_refresh_interval` | `"30m"` | Broader BMC state refresh cadence. |
-| Sensor collector | `include_sensor_thresholds` | `true` | Include BMC threshold data when available. |
+| Sensor collector | `include_sensor_thresholds` | `true` | Export critical-threshold metric attributes and reading-range series. |
+| Sensor collector | `include_sensor_paths` | `[]` | Select sensor paths to poll. See [Sensor Selection](#sensor-selection). |
 | Entity discovery | `refresh_interval` | `"5m"` | Redfish entity inventory rediscovery cadence. |
 | Entity discovery | `discovery_concurrency` | `1` | Concurrent endpoint identity resolutions. |
 | Entity metrics collector | `fetch_interval` | `"2m"` | Entity metrics polling cadence. |
@@ -268,9 +293,10 @@ What it collects, per entity type discovered on the BMC:
 | `DriveMetrics` | Correctable/uncorrectable read and write I/O errors, bad blocks, power-on hours, read/write volume. |
 | `PowerSupplyMetrics` | Input voltage/current/power, output power, energy, frequency, temperature, fan speed. |
 
-Sensor-backed values (carrying a Redfish `DataSourceUri`) are skipped:
-the sensor collector already publishes them as `hw_sensor` series, so nothing
-is double-reported.
+The entity metrics collector skips sensor-backed values that carry a Redfish
+`DataSourceUri`. The sensor collector exports valid readings as `hw_sensor`
+series. Sensors excluded by `include_sensor_paths` are absent from both
+collectors' outputs.
 
 The entity metrics collector exports gauges named
 `{prefix}_hw_metric_{metric_type}_{unit}`. With the default
@@ -647,6 +673,14 @@ configuration applications.
 
 On DPF, `DhcpServer` and `Fmds` mean that the DPU agent could not reach or update the DHCP server or FMDS pod on that DPU, and the message contains the error. Both prevent allocations but not host state changes. Check whether that pod is running on the DPU.
 
+While its push to FMDS fails, the agent does not acknowledge an instance configuration that FMDS has not accepted from it. Until FMDS accepts the current instance configuration, the `nico-admin-cli instance show <instance-id>` output shows `CONFIGS SYNCED` as `Pending`. An instance that would otherwise be `Ready` shows `TENANT STATE` as `Configuring`. An instance still provisioning remains `Provisioning`.
+
+This happens when the instance configuration changes while pushes fail, and when FMDS has accepted nothing for the instance from the running agent, for example when the agent starts before its FMDS pod is reachable. An instance that the agent cannot parse is an exception: the agent can then report no version, which NICo reads as synchronized.
+
+While the instance is `Configuring`, NICo REST rejects a request to enter [online repair](../manuals/repair/online_repair.md) with HTTP 400 and keeps Ethernet interfaces that an instance update removed in `Deleting` status.
+
+A `Ready` instance does not prove that FMDS holds its metadata. The agent tracks what FMDS accepted from it, not what FMDS serves. If the FMDS pod restarts, it loses the metadata, and while later pushes fail the agent keeps acknowledging the version accepted before the restart. Use the `Fmds` alert, not the instance state, to detect the failure. Refer to [`Fmds`](../architecture/health/health_probe_ids.md#fmds) for each case.
+
 Refer to [DPU ToR Uplink Health](../dpu-management/dpu_configuration.md#dpu-tor-uplink-health)
 for the configuration values, classifications, and complete transport matrix.
 
@@ -933,8 +967,9 @@ count(carbide_object_unhealthy_by_classification_count{object_type="machine",cla
 
 NICo can expose current state progress for individual machines, switches,
 power shelves, and racks (plus network segments, VPC prefixes, SPDM
-attestation, and IB partitions) from a dedicated Prometheus listener. This
-endpoint is disabled by default and uses a separate registry, so enabling it
+attestation, IB partitions, NVLink domains, and extension services) from a
+dedicated Prometheus listener. This endpoint is disabled by default and uses a
+separate registry, so enabling it
 does not add high-cardinality series to the existing `/metrics` endpoint.
 
 ```toml
@@ -942,7 +977,8 @@ does not add high-cardinality series to the existing `/metrics` endpoint.
 enabled = true
 listen_address = "[::]:9091"
 # Defaults to all supported object types; also valid: "network_segment",
-# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain".
+# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain",
+# "extension_service".
 object_types = ["machine", "switch", "power_shelf", "rack"]
 ```
 

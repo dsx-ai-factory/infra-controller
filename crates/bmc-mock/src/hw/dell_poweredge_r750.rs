@@ -21,6 +21,7 @@ use std::sync::Arc;
 use mac_address::MacAddress;
 use serde_json::json;
 
+use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct DellPowerEdgeR750<'a> {
@@ -226,10 +227,10 @@ impl DellPowerEdgeR750<'_> {
                         .unwrap_or(&Cow::Borrowed("unknown")),
                 ))
                 .build();
-            redfish::network_adapter::builder_from_nic(
-                &redfish::network_adapter::chassis_resource(chassis_id, &network_adapter_id),
-                nic,
-            )
+            nic.network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                chassis_id,
+                &network_adapter_id,
+            ))
             .status(redfish::resource::Status::Ok.into())
             .build_with_functions(
                 &redfish::network_device_function::chassis_collection(
@@ -246,10 +247,10 @@ impl DellPowerEdgeR750<'_> {
             .iter()
             .map(|(slot, nic)| {
                 let pcie_device_id = format!("mat_{}", slot);
-                redfish::pcie_device::builder_from_nic(
-                    &redfish::pcie_device::chassis_resource(chassis_id, &pcie_device_id),
-                    nic,
-                )
+                nic.pcie_device_builder(&redfish::pcie_device::chassis_resource(
+                    chassis_id,
+                    &pcie_device_id,
+                ))
                 .status(redfish::resource::Status::Ok.into())
                 .build()
             })
@@ -292,8 +293,10 @@ impl DellPowerEdgeR750<'_> {
             })
             .collect(),
             advertise_multipart_push_uri: false,
-            host_bmc_inventory_id: Some("HostBMC_0".to_string()),
-            host_uefi_inventory_id: Some("HostBIOS_0".to_string()),
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "HostBMC_0".into(),
+                uefi_inventory_id: Some("HostBIOS_0".into()),
+            }),
             ..Default::default()
         }
     }

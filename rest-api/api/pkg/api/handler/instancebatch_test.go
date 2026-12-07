@@ -353,6 +353,13 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 		testInstanceBuildMachineInstanceType(t, dbSession, mc, istVpcSelection)
 	}
 
+	istDhcpOptionSet := testInstanceBuildInstanceType(t, dbSession, ip, "test-instance-type-dhcp-option-set", st1, cdbm.InstanceStatusReady)
+	testInstanceSiteBuildAllocationContraints(t, dbSession, al1, cdbm.AllocationResourceTypeInstanceType, istDhcpOptionSet.ID, cdbm.AllocationConstraintTypeReserved, 2, ipu)
+	for range 2 {
+		mc := testBatchBuildMachineWithNVLinkDomain(t, dbSession, ip.ID, st1.ID, "nvlink-domain-dhcp-option-set")
+		testInstanceBuildMachineInstanceType(t, dbSession, mc, istDhcpOptionSet)
+	}
+
 	istCrossTenantVpc := testInstanceBuildInstanceType(t, dbSession, ip, "test-instance-type-cross-tenant-vpc", st1, cdbm.InstanceStatusReady)
 	assert.NotNil(t, istCrossTenantVpc)
 	alcCrossTenantVpc := testInstanceSiteBuildAllocationContraints(t, dbSession, al1, cdbm.AllocationResourceTypeInstanceType, istCrossTenantVpc.ID, cdbm.AllocationConstraintTypeReserved, 2, ipu)
@@ -551,7 +558,48 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
+	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+
 	tests := []batchCase{
+		{
+			name: "test batch instance create API endpoint succeeds booting from a DHCP Option Set",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix:      "test-batch-dhcp-option-set",
+					Count:           2,
+					TenantID:        tn1.ID.String(),
+					InstanceTypeID:  istDhcpOptionSet.ID.String(),
+					VpcID:           vpc1.ID.String(),
+					Interfaces:      createInterfacesForCount(2, subnet1.ID.String()),
+					DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String()),
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: func(t *testing.T, response []model.APIInstance) {
+				for _, inst := range response {
+					assert.Equal(t, cutil.GetPtr(dhcpOptionSet.ID.String()), inst.DhcpOptionSetID)
+				}
+				var batchReq *corev1.BatchInstanceAllocationRequest
+				for i := len(tsc.Calls) - 1; i >= 0 && batchReq == nil; i-- {
+					if tsc.Calls[i].Method == "ExecuteWorkflow" && tsc.Calls[i].Arguments[2] == "CreateInstances" {
+						batchReq = tsc.Calls[i].Arguments[3].(*corev1.BatchInstanceAllocationRequest)
+					}
+				}
+				require.NotNil(t, batchReq)
+				for _, instReq := range batchReq.InstanceRequests {
+					assert.Equal(t, dhcpOptionSet.ID.String(), instReq.Config.Os.GetExternal().GetDhcpOptionSetId().GetValue())
+					assert.True(t, instReq.Config.Os.RunProvisioningInstructionsOnEveryBoot)
+				}
+			},
+		},
 		{
 			name: "test batch instance create API endpoint succeeds with valid request",
 			fields: fields{

@@ -516,6 +516,7 @@ pub(super) async fn setup_and_run(
         dhcp_interface_translation_mode,
         health_controller,
         current_network_version: CurrentNetworkVersion::default(),
+        fmds_instance_config_version: FmdsInstanceConfigVersion::default(),
         last_ovs_restart_version: None,
         ovs_restart_retry_backoff: None,
     };
@@ -602,6 +603,7 @@ struct MainLoop {
     /// in containerized (DPF) mode; unused in DpuOs mode.
     health_controller: metrics_endpoint::HealthController,
     current_network_version: CurrentNetworkVersion,
+    fmds_instance_config_version: FmdsInstanceConfigVersion,
     last_ovs_restart_version: Option<String>,
     ovs_restart_retry_backoff: Option<OvsRestartRetryBackoff>,
 }
@@ -691,8 +693,9 @@ impl CurrentNetworkVersion {
     }
 
     /// Updates `CurrentNetworkVersion` after successful HBN and DHCP results only when cached
-    /// versions and the normalized response fingerprint still match `applied`. Clears it after any
-    /// other HBN attempt so later iterations cannot skip a response that may no longer match HBN.
+    /// versions and the normalized response fingerprint still match `applied`. Retains applied
+    /// inputs when only the embedded service generation changed; otherwise clears them after an
+    /// HBN attempt so later iterations cannot skip a response that may no longer match HBN.
     ///
     /// Callers must supply the update and DHCP results for `applied`, set `hbn_attempted`
     /// when NVUE reconciliation was attempted, and read `latest` from the cache after that work.
@@ -714,20 +717,48 @@ impl CurrentNetworkVersion {
             // differ from the order that selected HBN's first policy for an NSG ID.
             if hbn_attempted {
                 self.update_from(applied, supplemental_config);
+            } else if let Some(observation) = self.service_vpc_network_observation.as_mut() {
+                // Identical HBN inputs already establish the applied UUID set; successful current
+                // DHCP submission lets an empty removal report advance without another NVUE call.
+                observation.network_config_version =
+                    ethernet_virtualization::service_vpc_network_config_version(applied)
+                        .map(str::to_owned);
             }
             return true;
         }
 
-        // Clear `CurrentNetworkVersion` because an HBN attempt may change HBN before failing.
         if hbn_attempted {
-            *self = Self::default();
+            // Preserve confirmed HBN inputs when only the receipt generation changed during I/O;
+            // the obsolete receipt stays unacknowledged until a later successful DHCP iteration.
+            if hbn_result.is_ok()
+                && dhcp_result.is_ok()
+                && latest
+                    .is_some_and(|latest| Self::describes_same_rendered_network(applied, latest))
+            {
+                self.update_from(applied, supplemental_config);
+            } else {
+                // An unsuccessful or different-input attempt cannot prove the cached HBN state.
+                *self = Self::default();
+            }
         }
         false
     }
 
-    /// Compares `managed_host_config_version`, `instance_network_config_version`, and normalized
-    /// response fingerprints so obsolete completions cannot acknowledge newer desired service inputs.
+    /// Compares `managed_host_config_version`, `instance_network_config_version`, the generation
+    /// selected by `service_vpc_network_config_version`, and normalized response fingerprints so
+    /// obsolete completions cannot acknowledge newer desired service inputs.
     fn describes_same_desired_network(
+        applied: &ManagedHostNetworkConfigResponse,
+        latest: &ManagedHostNetworkConfigResponse,
+    ) -> bool {
+        Self::describes_same_rendered_network(applied, latest)
+            && ethernet_virtualization::service_vpc_network_config_version(applied)
+                == ethernet_virtualization::service_vpc_network_config_version(latest)
+    }
+
+    /// Compares HBN versions and normalized inputs independently of the service receipt generation
+    /// so metadata-only Instance changes do not repeat an already successful NVUE application.
+    fn describes_same_rendered_network(
         applied: &ManagedHostNetworkConfigResponse,
         latest: &ManagedHostNetworkConfigResponse,
     ) -> bool {
@@ -801,6 +832,9 @@ impl CurrentNetworkVersion {
         config.ntp_servers.clear();
         config.dhcpv6_server_preference = None;
         config.nico_pxe_service_url = None;
+        for interface in &mut config.tenant_interfaces {
+            interface.tenant_dhcp_options = None;
+        }
 
         // `host_interface_id` helps resolve the host machine ID when the agent
         // starts, but a later change does not affect HBN rendering.
@@ -950,6 +984,45 @@ impl CurrentNetworkVersion {
                 )
             })
         });
+    }
+}
+
+/// `FmdsInstanceConfigVersion` tracks the instance config version that FMDS
+/// last accepted from this agent process. The agent acknowledges no other
+/// instance config to Core.
+///
+/// It records what this process pushed, not what FMDS serves. It starts empty
+/// on every agent start, and an external FMDS loses the accepted metadata when
+/// it restarts and is sent nothing once the instance is gone.
+#[derive(Debug, Default)]
+struct FmdsInstanceConfigVersion {
+    accepted: Option<config_version::ConfigVersion>,
+}
+
+impl FmdsInstanceConfigVersion {
+    /// Records one FMDS push of the instance metadata at version `pushed`, or
+    /// of no instance when `pushed` is `None`, and returns the version to
+    /// acknowledge.
+    ///
+    /// A failed push leaves the acknowledgement at the version FMDS last
+    /// accepted. An instance pushed before FMDS has accepted anything is
+    /// acknowledged as `ConfigVersion::invalid()`, which matches no instance
+    /// config, and never as `None`: Core skips the comparison for a missing
+    /// version and would report the unpushed instance config as synced.
+    /// Without an instance Core has nothing to compare, so the last accepted
+    /// version is returned as it is.
+    fn record_push(
+        &mut self,
+        pushed: Option<config_version::ConfigVersion>,
+        fmds_update: &eyre::Result<()>,
+    ) -> Option<config_version::ConfigVersion> {
+        if fmds_update.is_ok() {
+            self.accepted = pushed;
+        }
+        match (self.accepted, pushed) {
+            (None, Some(_)) => Some(config_version::ConfigVersion::invalid()),
+            (accepted, _) => accepted,
+        }
     }
 }
 
@@ -1505,13 +1578,11 @@ impl MainLoop {
                         .await;
                 }
 
-                // Feed the latest instance metadata to FMDS and acknowledge it
-                // Note: Performing the update here instead of the FMDS mechanism directly
-                // pulling the Metadata is preferred - since the mainloop will make sure
-                // all the information (Instance Metadata and Network Config) is in sync.
-                // It will guarantee that the Instance Config that is acknowledged to
-                // carbide via the status message is actually visible to the tenant via
-                // FMDS
+                // Feed the latest instance metadata to FMDS before reporting status.
+                // Pushing from the main loop, instead of FMDS pulling the metadata,
+                // hands FMDS the instance metadata and network config of one
+                // iteration together, and lets that iteration's status report
+                // acknowledge only an instance config that FMDS accepted.
                 let fmds_update = self
                     .fmds_updater
                     .update(instance_data.clone(), Some(conf.clone()))
@@ -1528,9 +1599,20 @@ impl MainLoop {
                     self.health_controller.set_ready(true);
                 }
 
-                status_out.instance_config_version = instance_data
-                    .as_ref()
-                    .map(|instance| instance.config_version.version_string());
+                // Acknowledge only the instance config FMDS accepted. Core derives
+                // an instance's reported sync state from this version, and its
+                // state machine never waits on it, so a failed push holds back
+                // neither the network acknowledgements above nor an instance
+                // release.
+                status_out.instance_config_version = self
+                    .fmds_instance_config_version
+                    .record_push(
+                        instance_data
+                            .as_ref()
+                            .map(|instance| instance.config_version),
+                        &fmds_update,
+                    )
+                    .map(|version| version.version_string());
                 current_instance_config_version = status_out.instance_config_version.clone();
                 current_instance_id = status_out.instance_id.as_ref().map(|id| id.to_string());
 

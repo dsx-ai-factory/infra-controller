@@ -411,6 +411,23 @@ The human submitter must proofread the pull request text before submitting, the
 human is accountable for the pull-request description, comments, and code that's
 being assisted with AI.
 
+For AI-assisted work, use your own Git author identity and DCO sign-off.
+Reserve `Co-authored-by` lines in commits and PR descriptions for people who
+contributed to the change.
+
+Claude Code adds a co-author trailer by default. To disable it for this
+checkout, create or edit `.claude/settings.json` in the repository root.
+Set `attribution.commit` to an empty string, preserving any other settings.
+Git ignores this file.
+
+```json
+{
+  "attribution": {
+    "commit": ""
+  }
+}
+```
+
 Do not submit AI slop in pull requests or in comments. A human is reviewing your
 submission, treat their time with respect.
 

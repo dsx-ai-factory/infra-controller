@@ -74,8 +74,9 @@ pub(super) fn register_external_connection_metric(meter: &Meter) -> Arc<AtomicBo
 
 impl FmdsUpdater {
     /// Pushes the given instance/network config to FMDS and returns why the
-    /// push failed, so callers (the readiness gate and the NVUE health check)
-    /// can tell a real apply from a dropped one.
+    /// push failed, so callers (the readiness gate, the NVUE health check, and
+    /// the instance config acknowledgement) can tell a real apply from a
+    /// dropped one.
     pub(super) async fn update(
         &mut self,
         instance_data: Option<Arc<InstanceMetadata>>,
@@ -225,7 +226,7 @@ impl FmdsGrpcClient {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use config_version::ConfigVersion;
@@ -267,7 +268,7 @@ mod test {
 
     /// Serves [`RecordingFmdsServer`] on an already-bound listener. The caller
     /// owns the returned handle and aborts it at the end of the test.
-    fn serve_fmds(
+    pub(crate) fn serve_fmds(
         listener: TcpListener,
         reject_updates: bool,
     ) -> (
