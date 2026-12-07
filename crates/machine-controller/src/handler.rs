@@ -6788,11 +6788,10 @@ fn restart_schedule(
         retry_at
     };
     // Let's stop at 15 cycles of reboot.
-    let retry_cycles = Duration::minutes(wait_period.num_minutes() * 15);
     let max_retry_duration = if hold_first_restart {
-        first_restart_delay + retry_cycles
+        first_restart_delay + wait_period * 15
     } else {
-        retry_cycles
+        Duration::minutes(wait_period.num_minutes() * 15)
     };
     RestartSchedule {
         next_potential_reboot_time,
@@ -17490,29 +17489,34 @@ mod tests {
             uefi_boot_wait: Duration::zero(),
             dpu_first_restart_delay: Some(Duration::minutes(20)),
         };
-        let wait_period = Duration::minutes(1);
-        let mut last_reboot_requested_at = entered_state_at - Duration::minutes(60);
-        let mut restarts = Vec::new();
-        let mut now = entered_state_at;
-        loop {
-            let schedule = restart_schedule(
-                &reachability_params,
-                true,
-                wait_period,
-                last_reboot_requested_at,
-                entered_state_at,
-            );
-            if entered_state_at + schedule.max_retry_duration <= now {
-                break;
+        let cases: [(Duration, [i64; 2]); 2] = [
+            (Duration::minutes(1), [20 * 60 + 1, 21 * 60 + 2]),
+            (Duration::seconds(90), [20 * 60 + 1, 21 * 60 + 32]),
+        ];
+        for (wait_period, first_two_restarts) in cases {
+            let mut last_reboot_requested_at = entered_state_at - Duration::minutes(60);
+            let mut restarts = Vec::new();
+            let mut now = entered_state_at;
+            loop {
+                let schedule = restart_schedule(
+                    &reachability_params,
+                    true,
+                    wait_period,
+                    last_reboot_requested_at,
+                    entered_state_at,
+                );
+                if entered_state_at + schedule.max_retry_duration <= now {
+                    break;
+                }
+                if schedule.next_potential_reboot_time < now {
+                    restarts.push((now - entered_state_at).num_seconds());
+                    last_reboot_requested_at = now;
+                }
+                now += Duration::seconds(1);
             }
-            if schedule.next_potential_reboot_time < now {
-                restarts.push((now - entered_state_at).num_seconds());
-                last_reboot_requested_at = now;
-            }
-            now += Duration::seconds(1);
+            assert_eq!(restarts.len(), 15, "{wait_period}");
+            assert_eq!(restarts[..2], first_two_restarts, "{wait_period}");
         }
-        assert_eq!(restarts.len(), 15);
-        assert_eq!(restarts[..2], [20 * 60 + 1, 21 * 60 + 2]);
     }
 
     #[test]
