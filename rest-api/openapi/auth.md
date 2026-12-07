@@ -431,6 +431,21 @@ kubectl create secret generic keycloak-client-secret \
 
 For Helm deployments, set `secrets.keycloakClientSecret` if the secret name differs from `keycloak-client-secret`. For Kustomize deployments, ensure the REST API Deployment mounts the secret at the path configured by `keycloak.clientSecretPath`.
 
+#### Browser Login Flow
+
+The REST API runs the authorization code flow with PKCE on behalf of a backend-for-frontend (BFF). The BFF owns the browser session, the REST API does not keep any login state.
+
+1. The BFF calls `POST /auth/login` with `email` and `redirectUri`. The response carries `authURL`, `state` and `codeVerifier`.
+2. The BFF stores `state` and `codeVerifier` in the session of the browser that started the login, then redirects the browser to `authURL`. `codeVerifier` must stay on the server side and must never be placed in a URL or sent to the browser.
+3. Keycloak redirects the browser back to `redirectUri` with `code` and `state`. The BFF compares that `state` with the one in the browser's session, and removes both stored values so they can't be used twice.
+4. The BFF calls `POST /auth/callback` with `code`, `redirectUri`, `state` and `codeVerifier`.
+
+The REST API signs `state` over `redirectUri` and the S256 challenge of `codeVerifier`, and it is valid for `15m`. The callback returns `400` when `state` was not issued by the REST API, has expired, was issued for a different `redirectUri`, or does not match `codeVerifier`, and it does so before the code is sent to Keycloak. A callback from a browser session that did not start the login has no matching `codeVerifier`, so a code and `state` from someone else's login are rejected. `401` means Keycloak refused the code.
+
+Set the Keycloak client's `pkce.code.challenge.method` attribute to `S256` (Proof Key for Code Exchange Code Challenge Method in the admin console), so Keycloak also refuses an authorization request without a challenge. The realm imports in `helm-prereqs/keycloak/` and `rest-api/deploy/kustomize/base/keycloak/` set it. An existing realm is not re-imported, so set it on the client by hand. Every application that uses this client's authorization code flow must then send a challenge.
+
+A BFF that generates its own `state`, or does not send `codeVerifier`, gets `400` on every callback. Deploy a BFF that follows the steps above together with this REST API version. Logins that are in flight during the upgrade fail and have to be started again.
+
 If Keycloak is exposed through an ingress, only expose the public endpoints required for authentication and key discovery:
 
 - `/realms/{realm}/protocol/openid-connect/certs`
