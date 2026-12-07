@@ -7,19 +7,23 @@ import (
 	"testing"
 
 	"github.com/labstack/echo/v4"
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 )
 
-// TestResolveOrgEntity resolves the request org's entities with a new OrgEntityResolver and stores them in the
-// request context, as OrgEntityMiddleware does. Call it after setting "user" on c. Each call uses a new resolver,
-// so tests never share a cache.
+// TestResolveOrgEntity runs a fresh OrgEntityMiddleware instance on c and returns the resolved OrgEntity stored in
+// the request context. Call it after setting "user" on c. Each call uses a new middleware instance, so tests never
+// share a cache.
 func TestResolveOrgEntity(t *testing.T, c echo.Context, dbSession *cdb.Session, scp *sc.ClientPool) *OrgEntity {
 	t.Helper()
-	oe, err := resolveOrgEntity(c, NewOrgEntityResolver(dbSession, scp), zerolog.Nop())
+	var oe *OrgEntity
+	err := OrgEntityMiddleware(dbSession, scp)(func(c echo.Context) error {
+		oe = GetOrgEntity(c.Request().Context())
+		return nil
+	})(c)
 	require.NoError(t, err)
+	require.NotNil(t, oe)
 	return oe
 }

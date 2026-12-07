@@ -5,7 +5,6 @@ package middleware
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -33,6 +32,10 @@ import (
 // orgEntityInitTimeout bounds the shared initialization a burst of first requests waits on.
 const orgEntityInitTimeout = 30 * time.Second
 
+type orgEntityContextKey string
+
+const orgEntityKey orgEntityContextKey = "orgEntity"
+
 // OrgEntity carries the org's Infrastructure Provider and Tenant resolved for the request user's roles.
 // InfrastructureProvider is set for Provider Admins and Viewers, Tenant for Tenant Admins.
 type OrgEntity struct {
@@ -41,297 +44,289 @@ type OrgEntity struct {
 	IsServiceAccount       bool
 }
 
-type orgEntityContextKey struct{}
-
 // WithOrgEntity returns a copy of ctx that carries oe.
 func WithOrgEntity(ctx context.Context, oe *OrgEntity) context.Context {
-	return context.WithValue(ctx, orgEntityContextKey{}, oe)
+	return context.WithValue(ctx, orgEntityKey, oe)
 }
 
 // GetOrgEntity returns the OrgEntity stored by OrgEntityMiddleware, or nil when the middleware did not run.
 func GetOrgEntity(ctx context.Context) *OrgEntity {
-	oe, _ := ctx.Value(orgEntityContextKey{}).(*OrgEntity)
+	oe, _ := ctx.Value(orgEntityKey).(*OrgEntity)
 	return oe
 }
 
-// orgEntityOptions is what a request needs resolved for its org, derived from the user's roles.
-type orgEntityOptions struct {
-	provider       bool
-	tenant         bool
-	serviceAccount bool
+// OrgEntityMiddleware resolves the request org's Infrastructure Provider and Tenant, caches them for the pod's
+// lifetime and stores a role-scoped copy in the request context. A Provider Admin or Viewer gets the Infrastructure
+// Provider, a Tenant Admin gets the Tenant. Either is created on first request when missing. A service account,
+// which holds both roles, also gets a Ready TenantAccount with TargetedInstanceCreation enabled. The API never deletes
+// either entity, so a cached entry only refreshes when the token carries a new org display name.
+//
+// OrgEntityMiddleware never rejects a request based on roles, handlers keep their own authorization. It must run
+// after authentication.
+func OrgEntityMiddleware(dbSession *cdb.Session, scp *sc.ClientPool) echo.MiddlewareFunc {
+	var (
+		mu sync.RWMutex
+		// cache maps each lowercased org name to the entities resolved on this pod. On a cached entry,
+		// IsServiceAccount records whether the org's service account TenantAccount has been verified.
+		cache = map[string]*OrgEntity{}
+		inits singleflight.Group
+	)
+
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			org := strings.ToLower(c.Param("orgName"))
+			logger := log.With().Str("Middleware", "OrgEntity").Str("Org", org).Logger()
+			user, ok := c.Get("user").(*cdbm.User)
+			if org == "" || !ok || user == nil {
+				logger.Error().Msg("request has no org or user to resolve org entities for")
+				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to initialize org's Infrastructure Provider/Tenant", nil)
+			}
+
+			wantProvider := authz.ValidateUserRoles(user, org, nil, authz.ProviderAdminRole, authz.ProviderViewerRole)
+			wantTenant := authz.ValidateUserRoles(user, org, nil, authz.TenantAdminRole)
+			isServiceAccount := cauth.GetIsServiceAccountFromContext(c) && wantProvider && wantTenant
+			if !wantProvider && !wantTenant {
+				c.SetRequest(c.Request().WithContext(WithOrgEntity(c.Request().Context(), &OrgEntity{})))
+				return next(c)
+			}
+
+			name := org
+			displayName := ""
+			userOrg, err := user.OrgData.GetOrgByName(org)
+			if err == nil {
+				if userOrg.Name != "" {
+					name = userOrg.Name
+				}
+				displayName = userOrg.DisplayName
+			}
+
+			mu.RLock()
+			cached := cache[org]
+			mu.RUnlock()
+
+			cacheHit := cached != nil &&
+				(!wantProvider || (cached.InfrastructureProvider != nil && !orgDisplayNameStale(cached.InfrastructureProvider.OrgDisplayName, displayName))) &&
+				(!wantTenant || (cached.Tenant != nil && !orgDisplayNameStale(cached.Tenant.OrgDisplayName, displayName))) &&
+				(!isServiceAccount || cached.IsServiceAccount)
+
+			if !cacheHit {
+				key := fmt.Sprintf("%s/%t/%t/%t", org, wantProvider, wantTenant, isServiceAccount)
+				v, err, _ := inits.Do(key, func() (any, error) {
+					// Runs without the caller's cancellation, so one caller disconnecting doesn't fail the others waiting on it.
+					ictx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), orgEntityInitTimeout)
+					defer cancel()
+
+					resolved, derr := syncOrgEntities(ictx, logger, dbSession, scp, org, name, displayName, user.ID, wantProvider, wantTenant, isServiceAccount)
+					if derr != nil {
+						return nil, derr
+					}
+
+					mu.Lock()
+					defer mu.Unlock()
+
+					merged := &OrgEntity{}
+					prev := cache[org]
+					if prev != nil {
+						*merged = *prev
+					}
+					if resolved.InfrastructureProvider != nil {
+						merged.InfrastructureProvider = resolved.InfrastructureProvider
+					}
+					if resolved.Tenant != nil {
+						merged.Tenant = resolved.Tenant
+					}
+					if resolved.IsServiceAccount {
+						merged.IsServiceAccount = true
+					}
+					cache[org] = merged
+					return merged, nil
+				})
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to resolve org's Infrastructure Provider/Tenant")
+					return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to initialize org's Infrastructure Provider/Tenant", nil)
+				}
+				cached = v.(*OrgEntity)
+			}
+
+			// Copy the cached entities so a handler that mutates one cannot mutate the cache.
+			oe := &OrgEntity{IsServiceAccount: isServiceAccount}
+			if wantProvider && cached.InfrastructureProvider != nil {
+				ip := *cached.InfrastructureProvider
+				oe.InfrastructureProvider = &ip
+			}
+			if wantTenant && cached.Tenant != nil {
+				tn := *cached.Tenant
+				oe.Tenant = &tn
+			}
+
+			c.SetRequest(c.Request().WithContext(WithOrgEntity(c.Request().Context(), oe)))
+			return next(c)
+		}
+	}
 }
 
-// orgEntityState is what the DB holds for an org while it is being resolved.
-type orgEntityState struct {
-	infrastructureProvider      *cdbm.InfrastructureProvider
-	tenant                      *cdbm.Tenant
-	serviceAccountTenantAccount *cdbm.TenantAccount
-	// serviceAccountRepaired is set when the service account TenantAccount was created or made Ready.
-	serviceAccountRepaired bool
-}
-
-// orgEntityCacheEntry is what has been resolved for an org on this pod.
-type orgEntityCacheEntry struct {
-	infrastructureProvider *cdbm.InfrastructureProvider
-	tenant                 *cdbm.Tenant
-	// serviceAccountReady is set once the service account TenantAccount has been checked on this pod.
-	serviceAccountReady bool
-}
-
-// OrgEntityResolver gets or creates the org's Infrastructure Provider and Tenant, and caches them for the pod's
-// lifetime. The API never deletes either entity, so a cached entry can only go stale on its org display name,
-// which every request compares against the token.
-type OrgEntityResolver struct {
-	dbSession *cdb.Session
-	scp       *sc.ClientPool
-	mu        sync.RWMutex
-	cache     map[string]*orgEntityCacheEntry
-	inits     singleflight.Group
-}
-
-// NewOrgEntityResolver initializes and returns a new OrgEntityResolver with an empty cache
-func NewOrgEntityResolver(dbSession *cdb.Session, scp *sc.ClientPool) *OrgEntityResolver {
-	return &OrgEntityResolver{
-		dbSession: dbSession,
-		scp:       scp,
-		cache:     map[string]*orgEntityCacheEntry{},
-	}
-}
-
-// Resolve returns the org's entities that the user's roles grant. A Provider Admin or Viewer gets the
-// Infrastructure Provider, a Tenant Admin gets the Tenant, and either is created when missing. A service account,
-// which holds both roles, also gets a Ready TenantAccount between the two with TargetedInstanceCreation enabled.
-func (r *OrgEntityResolver) Resolve(ctx context.Context, logger zerolog.Logger, org string, user *cdbm.User, isServiceAccount bool) (*OrgEntity, error) {
-	needs := orgEntityOptions{
-		provider: authz.ValidateUserRoles(user, org, nil, authz.ProviderAdminRole, authz.ProviderViewerRole),
-		tenant:   authz.ValidateUserRoles(user, org, nil, authz.TenantAdminRole),
-	}
-	needs.serviceAccount = isServiceAccount && needs.provider && needs.tenant
-	if !needs.provider && !needs.tenant {
-		return &OrgEntity{}, nil
-	}
-
-	name := org
-	displayName := ""
-	userOrg, err := user.OrgData.GetOrgByName(org)
-	if err == nil {
-		if userOrg.Name != "" {
-			name = userOrg.Name
-		}
-		displayName = userOrg.DisplayName
-	}
-
-	r.mu.RLock()
-	entry := r.cache[org]
-	r.mu.RUnlock()
-
-	if !entry.satisfies(needs, displayName) {
-		key := fmt.Sprintf("%s/%t/%t/%t", org, needs.provider, needs.tenant, needs.serviceAccount)
-		v, err, _ := r.inits.Do(key, func() (any, error) {
-			// Runs without the caller's cancellation, so one caller disconnecting doesn't fail the others waiting on it.
-			ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orgEntityInitTimeout)
-			defer cancel()
-			return r.initialize(ictx, logger, org, name, displayName, user.ID, needs)
-		})
-		if err != nil {
-			return nil, err
-		}
-		entry = v.(*orgEntityCacheEntry)
-	}
-
-	return entry.orgEntity(needs), nil
-}
-
-func (r *OrgEntityResolver) initialize(ctx context.Context, logger zerolog.Logger, org, name, displayName string, createdBy uuid.UUID, needs orgEntityOptions) (*orgEntityCacheEntry, error) {
-	// An org that is already set up, such as on the first request after a pod starts, needs no lock.
-	state, err := r.load(ctx, nil, org, needs)
-	if err != nil {
-		return nil, err
-	}
-	if !state.needsWrite(needs, displayName) {
-		return r.store(org, state, needs), nil
-	}
-
-	state, err = cdb.WithTxResult(ctx, r.dbSession, func(tx *cdb.Tx) (*orgEntityState, error) {
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString("org-entities-"+org), nil)
-		if derr != nil {
-			return nil, fmt.Errorf("failed to acquire org entity lock: %w", derr)
-		}
-		locked, derr := r.load(ctx, tx, org, needs)
-		if derr != nil {
-			return nil, derr
-		}
-		derr = r.write(ctx, tx, org, name, displayName, createdBy, needs, locked)
-		if derr != nil {
-			return nil, derr
-		}
-		return locked, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	logger.Info().Bool("Service Account", needs.serviceAccount).Msg("created or updated org's Infrastructure Provider/Tenant")
-
-	if state.serviceAccountRepaired {
-		r.initiateServiceAccountTenantCreation(ctx, logger, state.tenant)
-	}
-
-	return r.store(org, state, needs), nil
-}
-
-func (r *OrgEntityResolver) load(ctx context.Context, tx *cdb.Tx, org string, needs orgEntityOptions) (*orgEntityState, error) {
-	state := &orgEntityState{}
-
-	if needs.provider {
-		ips, err := cdbm.NewInfrastructureProviderDAO(r.dbSession).GetAllByOrg(ctx, tx, org, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to retrieve Infrastructure Provider for org: %w", err)
-		}
-		if len(ips) > 0 {
-			state.infrastructureProvider = &ips[0]
-		}
-	}
-
-	if needs.tenant {
-		tns, _, err := cdbm.NewTenantDAO(r.dbSession).GetAll(ctx, tx, cdbm.TenantFilterInput{Orgs: []string{org}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to retrieve Tenant for org: %w", err)
-		}
-		if len(tns) > 0 {
-			state.tenant = &tns[0]
-		}
-	}
-
-	if needs.serviceAccount && state.infrastructureProvider != nil {
-		tas, _, err := cdbm.NewTenantAccountDAO(r.dbSession).GetAll(ctx, tx, cdbm.TenantAccountFilterInput{
-			InfrastructureProviderID: &state.infrastructureProvider.ID,
-			TenantOrgs:               []string{org},
-		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to retrieve service account Tenant Account for org: %w", err)
-		}
-		if len(tas) > 0 {
-			state.serviceAccountTenantAccount = &tas[0]
-		}
-	}
-
-	return state, nil
-}
-
-func (s *orgEntityState) needsWrite(needs orgEntityOptions, displayName string) bool {
-	if needs.provider && (s.infrastructureProvider == nil || orgDisplayNameStale(s.infrastructureProvider.OrgDisplayName, displayName)) {
-		return true
-	}
-	if needs.tenant && (s.tenant == nil || orgDisplayNameStale(s.tenant.OrgDisplayName, displayName)) {
-		return true
-	}
-	return needs.serviceAccount && !serviceAccountTenantAccountReady(s.serviceAccountTenantAccount, s.tenant)
-}
-
-func (r *OrgEntityResolver) write(ctx context.Context, tx *cdb.Tx, org, name, displayName string, createdBy uuid.UUID, needs orgEntityOptions, s *orgEntityState) error {
+func syncOrgEntities(
+	ctx context.Context,
+	logger zerolog.Logger,
+	dbSession *cdb.Session,
+	scp *sc.ClientPool,
+	org, name, displayName string,
+	createdBy uuid.UUID,
+	wantProvider, wantTenant, isServiceAccount bool,
+) (*OrgEntity, error) {
 	orgDisplayName := displayName
 	if orgDisplayName == "" {
 		orgDisplayName = org
 	}
 
-	if needs.provider {
-		ipDAO := cdbm.NewInfrastructureProviderDAO(r.dbSession)
-		if s.infrastructureProvider == nil {
-			ip, err := ipDAO.Create(ctx, tx, cdbm.InfrastructureProviderCreateInput{
-				Name:           name,
-				Org:            org,
-				OrgDisplayName: &orgDisplayName,
-				CreatedBy:      createdBy,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to create Infrastructure Provider for org: %w", err)
-			}
-			s.infrastructureProvider = ip
-		} else if orgDisplayNameStale(s.infrastructureProvider.OrgDisplayName, displayName) {
-			ip, err := ipDAO.Update(ctx, tx, cdbm.InfrastructureProviderUpdateInput{
-				InfrastructureProviderID: s.infrastructureProvider.ID,
-				OrgDisplayName:           &displayName,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to update Infrastructure Provider org display name: %w", err)
-			}
-			s.infrastructureProvider = ip
-		}
-	}
+	resolved := &OrgEntity{IsServiceAccount: isServiceAccount}
+	written := false
+	serviceAccountRepaired := false
 
-	if needs.tenant {
-		tnDAO := cdbm.NewTenantDAO(r.dbSession)
-		if s.tenant == nil {
-			tn, err := tnDAO.Create(ctx, tx, cdbm.TenantCreateInput{
-				Name:           name,
-				DisplayName:    &orgDisplayName,
-				Org:            org,
-				OrgDisplayName: &orgDisplayName,
-				CreatedBy:      createdBy,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to create Tenant for org: %w", err)
-			}
-			err = r.linkTenantAccounts(ctx, tx, tn)
-			if err != nil {
-				return err
-			}
-			s.tenant = tn
-		} else if orgDisplayNameStale(s.tenant.OrgDisplayName, displayName) {
-			tn, err := tnDAO.Update(ctx, tx, cdbm.TenantUpdateInput{
-				TenantID:       s.tenant.ID,
-				OrgDisplayName: &displayName,
-			})
-			if err != nil {
-				return fmt.Errorf("failed to update Tenant org display name: %w", err)
-			}
-			s.tenant = tn
-		}
-	}
-
-	if needs.serviceAccount && !serviceAccountTenantAccountReady(s.serviceAccountTenantAccount, s.tenant) {
-		err := r.ensureServiceAccountTenantAccount(ctx, tx, org, createdBy, s)
-		if err != nil {
-			return err
-		}
-		s.serviceAccountRepaired = true
-	}
-
-	return nil
-}
-
-// linkTenantAccounts sets the new Tenant's ID on the TenantAccounts Providers created for its org beforehand.
-func (r *OrgEntityResolver) linkTenantAccounts(ctx context.Context, tx *cdb.Tx, tenant *cdbm.Tenant) error {
-	taDAO := cdbm.NewTenantAccountDAO(r.dbSession)
-	tas, _, err := taDAO.GetAll(ctx, tx, cdbm.TenantAccountFilterInput{TenantOrgs: []string{tenant.Org}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-	if err != nil {
-		return fmt.Errorf("failed to retrieve Tenant Accounts for org: %w", err)
-	}
-	for _, ta := range tas {
-		_, err = taDAO.Update(ctx, tx, cdbm.TenantAccountUpdateInput{
-			TenantAccountID: ta.ID,
-			TenantID:        &tenant.ID,
+	err := cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+		// Retry until ictx (orgEntityInitTimeout) expires so a burst of replicas starting together does not
+		// exhaust the default three-attempt cap.
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString("org-entities-"+org), &cdb.LockRetryOptions{
+			Retries: cutil.GetPtr(0),
 		})
-		if err != nil {
-			return fmt.Errorf("failed to set Tenant ID on Tenant Account %s: %w", ta.ID, err)
+		if derr != nil {
+			return fmt.Errorf("failed to acquire org entity lock: %w", derr)
 		}
+
+		if wantProvider {
+			ipDAO := cdbm.NewInfrastructureProviderDAO(dbSession)
+			ips, derr := ipDAO.GetAllByOrg(ctx, tx, org, nil)
+			if derr != nil {
+				return fmt.Errorf("failed to retrieve Infrastructure Provider for org: %w", derr)
+			}
+			if len(ips) == 0 {
+				ip, derr := ipDAO.Create(ctx, tx, cdbm.InfrastructureProviderCreateInput{
+					Name:           name,
+					Org:            org,
+					OrgDisplayName: &orgDisplayName,
+					CreatedBy:      createdBy,
+				})
+				if derr != nil {
+					return fmt.Errorf("failed to create Infrastructure Provider for org: %w", derr)
+				}
+				resolved.InfrastructureProvider = ip
+				written = true
+			} else if orgDisplayNameStale(ips[0].OrgDisplayName, displayName) {
+				ip, derr := ipDAO.Update(ctx, tx, cdbm.InfrastructureProviderUpdateInput{
+					InfrastructureProviderID: ips[0].ID,
+					OrgDisplayName:           &displayName,
+				})
+				if derr != nil {
+					return fmt.Errorf("failed to update Infrastructure Provider org display name: %w", derr)
+				}
+				resolved.InfrastructureProvider = ip
+				written = true
+			} else {
+				resolved.InfrastructureProvider = &ips[0]
+			}
+		}
+
+		if wantTenant {
+			tnDAO := cdbm.NewTenantDAO(dbSession)
+			tns, _, derr := tnDAO.GetAll(ctx, tx, cdbm.TenantFilterInput{Orgs: []string{org}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if derr != nil {
+				return fmt.Errorf("failed to retrieve Tenant for org: %w", derr)
+			}
+			if len(tns) == 0 {
+				tn, derr := tnDAO.Create(ctx, tx, cdbm.TenantCreateInput{
+					Name:           name,
+					DisplayName:    &orgDisplayName,
+					Org:            org,
+					OrgDisplayName: &orgDisplayName,
+					CreatedBy:      createdBy,
+				})
+				if derr != nil {
+					return fmt.Errorf("failed to create Tenant for org: %w", derr)
+				}
+				// Set the new Tenant's ID on TenantAccounts that Providers created for its org beforehand.
+				taDAO := cdbm.NewTenantAccountDAO(dbSession)
+				tas, _, derr := taDAO.GetAll(ctx, tx, cdbm.TenantAccountFilterInput{TenantOrgs: []string{org}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+				if derr != nil {
+					return fmt.Errorf("failed to retrieve Tenant Accounts for org: %w", derr)
+				}
+				for _, ta := range tas {
+					_, derr = taDAO.Update(ctx, tx, cdbm.TenantAccountUpdateInput{
+						TenantAccountID: ta.ID,
+						TenantID:        &tn.ID,
+					})
+					if derr != nil {
+						return fmt.Errorf("failed to set Tenant ID on Tenant Account %s: %w", ta.ID, derr)
+					}
+				}
+				resolved.Tenant = tn
+				written = true
+			} else if orgDisplayNameStale(tns[0].OrgDisplayName, displayName) {
+				tn, derr := tnDAO.Update(ctx, tx, cdbm.TenantUpdateInput{
+					TenantID:       tns[0].ID,
+					OrgDisplayName: &displayName,
+				})
+				if derr != nil {
+					return fmt.Errorf("failed to update Tenant org display name: %w", derr)
+				}
+				resolved.Tenant = tn
+				written = true
+			} else {
+				resolved.Tenant = &tns[0]
+			}
+		}
+
+		if isServiceAccount {
+			repaired, derr := ensureServiceAccountTenantAccount(ctx, tx, dbSession, resolved.InfrastructureProvider, resolved.Tenant, createdBy)
+			if derr != nil {
+				return derr
+			}
+			if repaired {
+				serviceAccountRepaired = true
+				written = true
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil
+
+	if written {
+		logger.Info().Bool("Service Account", isServiceAccount).Msg("created or updated org's Infrastructure Provider/Tenant")
+	}
+	if serviceAccountRepaired {
+		initiateServiceAccountTenantCreation(ctx, logger, dbSession, scp, resolved.Tenant)
+	}
+
+	return resolved, nil
 }
 
-func (r *OrgEntityResolver) ensureServiceAccountTenantAccount(ctx context.Context, tx *cdb.Tx, org string, createdBy uuid.UUID, s *orgEntityState) error {
-	taDAO := cdbm.NewTenantAccountDAO(r.dbSession)
-	sdDAO := cdbm.NewStatusDetailDAO(r.dbSession)
-	ip := s.infrastructureProvider
-	tn := s.tenant
+func ensureServiceAccountTenantAccount(
+	ctx context.Context,
+	tx *cdb.Tx,
+	dbSession *cdb.Session,
+	ip *cdbm.InfrastructureProvider,
+	tn *cdbm.Tenant,
+	createdBy uuid.UUID,
+) (bool, error) {
+	taDAO := cdbm.NewTenantAccountDAO(dbSession)
+	tas, _, err := taDAO.GetAll(ctx, tx, cdbm.TenantAccountFilterInput{
+		InfrastructureProviderID: &ip.ID,
+		TenantOrgs:               []string{tn.Org},
+	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to retrieve service account Tenant Account for org: %w", err)
+	}
+
+	sdDAO := cdbm.NewStatusDetailDAO(dbSession)
 	readyMessage := cutil.GetPtr("service account enabled, tenant account ready")
 
-	ta := s.serviceAccountTenantAccount
-	if ta == nil {
+	if len(tas) == 0 {
 		created, err := taDAO.Create(ctx, tx, cdbm.TenantAccountCreateInput{
 			AccountNumber:             cdbm.GenerateAccountNumber(),
 			TenantID:                  &tn.ID,
-			TenantOrg:                 org,
+			TenantOrg:                 tn.Org,
 			InfrastructureProviderID:  ip.ID,
 			InfrastructureProviderOrg: ip.Org,
 			Status:                    cdbm.TenantAccountStatusReady,
@@ -339,7 +334,7 @@ func (r *OrgEntityResolver) ensureServiceAccountTenantAccount(ctx context.Contex
 			CreatedBy:                 createdBy,
 		})
 		if err != nil {
-			return fmt.Errorf("failed to create service account Tenant Account: %w", err)
+			return false, fmt.Errorf("failed to create service account Tenant Account: %w", err)
 		}
 		_, err = sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{
 			EntityID: created.ID.String(),
@@ -347,22 +342,26 @@ func (r *OrgEntityResolver) ensureServiceAccountTenantAccount(ctx context.Contex
 			Message:  readyMessage,
 		})
 		if err != nil {
-			return fmt.Errorf("failed to create Status Detail for service account Tenant Account: %w", err)
+			return false, fmt.Errorf("failed to create Status Detail for service account Tenant Account: %w", err)
 		}
-		s.serviceAccountTenantAccount = created
-		return nil
+		return true, nil
+	}
+
+	ta := tas[0]
+	if ta.Status == cdbm.TenantAccountStatusReady && ta.Config.TargetedInstanceCreation && ta.TenantID != nil && *ta.TenantID == tn.ID {
+		return false, nil
 	}
 
 	accountConfig := ta.Config
 	accountConfig.TargetedInstanceCreation = true
-	updated, err := taDAO.Update(ctx, tx, cdbm.TenantAccountUpdateInput{
+	_, err = taDAO.Update(ctx, tx, cdbm.TenantAccountUpdateInput{
 		TenantAccountID: ta.ID,
 		TenantID:        &tn.ID,
 		Status:          cutil.GetPtr(cdbm.TenantAccountStatusReady),
 		Config:          &accountConfig,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to update service account Tenant Account: %w", err)
+		return false, fmt.Errorf("failed to update service account Tenant Account: %w", err)
 	}
 	if ta.Status != cdbm.TenantAccountStatusReady {
 		_, err = sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{
@@ -371,18 +370,21 @@ func (r *OrgEntityResolver) ensureServiceAccountTenantAccount(ctx context.Contex
 			Message:  readyMessage,
 		})
 		if err != nil {
-			return fmt.Errorf("failed to create Status Detail for service account Tenant Account: %w", err)
+			return false, fmt.Errorf("failed to create Status Detail for service account Tenant Account: %w", err)
 		}
 	}
-	s.serviceAccountTenantAccount = updated
-	return nil
+	return true, nil
 }
 
 // initiateServiceAccountTenantCreation triggers Tenant creation on the service account's Registered privileged Sites.
 // A Site with a TenantSite is skipped, since creating the TenantSite already triggered it. Failures are logged,
-// and inventory reconciliation retries them.
-func (r *OrgEntityResolver) initiateServiceAccountTenantCreation(ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant) {
-	siteIDs, err := cdbm.GetPrivilegedAccessSiteIDsForTenant(ctx, nil, r.dbSession, tenant)
+// inventory reconciliation retries them.
+func initiateServiceAccountTenantCreation(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, scp *sc.ClientPool, tenant *cdbm.Tenant) {
+	if scp == nil {
+		return
+	}
+
+	siteIDs, err := cdbm.GetPrivilegedAccessSiteIDsForTenant(ctx, nil, dbSession, tenant)
 	if err != nil {
 		logger.Warn().Err(err).Msg("failed to retrieve privileged Sites for service account Tenant creation")
 		return
@@ -391,7 +393,7 @@ func (r *OrgEntityResolver) initiateServiceAccountTenantCreation(ctx context.Con
 		return
 	}
 
-	tss, _, err := cdbm.NewTenantSiteDAO(r.dbSession).GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
+	tss, _, err := cdbm.NewTenantSiteDAO(dbSession).GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
 		TenantIDs: []uuid.UUID{tenant.ID},
 		SiteIDs:   siteIDs,
 	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
@@ -407,7 +409,7 @@ func (r *OrgEntityResolver) initiateServiceAccountTenantCreation(ctx context.Con
 		return
 	}
 
-	sites, _, err := cdbm.NewSiteDAO(r.dbSession).GetAll(ctx, nil, cdbm.SiteFilterInput{
+	sites, _, err := cdbm.NewSiteDAO(dbSession).GetAll(ctx, nil, cdbm.SiteFilterInput{
 		SiteIDs:  missingSiteIDs.ToSlice(),
 		Statuses: []string{cdbm.SiteStatusRegistered},
 	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
@@ -416,7 +418,7 @@ func (r *OrgEntityResolver) initiateServiceAccountTenantCreation(ctx context.Con
 		return
 	}
 	for _, site := range sites {
-		stc, err := r.scp.GetClientByID(site.ID)
+		stc, err := scp.GetClientByID(site.ID)
 		if err == nil {
 			_, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
 				ID:        "tenant-create-" + tenant.Org,
@@ -429,97 +431,8 @@ func (r *OrgEntityResolver) initiateServiceAccountTenantCreation(ctx context.Con
 	}
 }
 
-// store merges state into the org's cache entry and returns the merged entry. Entities a request didn't need are
-// kept from the previous entry, and a missing entity is never cached.
-func (r *OrgEntityResolver) store(org string, state *orgEntityState, needs orgEntityOptions) *orgEntityCacheEntry {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	next := &orgEntityCacheEntry{}
-	previous := r.cache[org]
-	if previous != nil {
-		*next = *previous
-	}
-	if state.infrastructureProvider != nil {
-		next.infrastructureProvider = state.infrastructureProvider
-	}
-	if state.tenant != nil {
-		next.tenant = state.tenant
-	}
-	if needs.serviceAccount {
-		next.serviceAccountReady = true
-	}
-	r.cache[org] = next
-	return next
-}
-
-func (e *orgEntityCacheEntry) satisfies(needs orgEntityOptions, displayName string) bool {
-	if e == nil {
-		return false
-	}
-	if needs.provider && (e.infrastructureProvider == nil || orgDisplayNameStale(e.infrastructureProvider.OrgDisplayName, displayName)) {
-		return false
-	}
-	if needs.tenant && (e.tenant == nil || orgDisplayNameStale(e.tenant.OrgDisplayName, displayName)) {
-		return false
-	}
-	return !needs.serviceAccount || e.serviceAccountReady
-}
-
-// orgEntity returns copies of the cached entities, so a handler that changes one can't change the cache.
-func (e *orgEntityCacheEntry) orgEntity(needs orgEntityOptions) *OrgEntity {
-	oe := &OrgEntity{IsServiceAccount: needs.serviceAccount}
-	if needs.provider && e.infrastructureProvider != nil {
-		ip := *e.infrastructureProvider
-		oe.InfrastructureProvider = &ip
-	}
-	if needs.tenant && e.tenant != nil {
-		tn := *e.tenant
-		oe.Tenant = &tn
-	}
-	return oe
-}
-
 // orgDisplayNameStale reports whether the token carries an org display name the entity doesn't have yet.
 // An empty display name never replaces a stored one, since some token issuers omit it.
 func orgDisplayNameStale(stored *string, displayName string) bool {
 	return displayName != "" && (stored == nil || *stored != displayName)
-}
-
-func serviceAccountTenantAccountReady(ta *cdbm.TenantAccount, tenant *cdbm.Tenant) bool {
-	return ta != nil && tenant != nil && ta.Status == cdbm.TenantAccountStatusReady && ta.Config.TargetedInstanceCreation &&
-		ta.TenantID != nil && *ta.TenantID == tenant.ID
-}
-
-// resolveOrgEntity resolves the entities for the org in the request path and stores them in the request context.
-func resolveOrgEntity(c echo.Context, resolver *OrgEntityResolver, logger zerolog.Logger) (*OrgEntity, error) {
-	org := strings.ToLower(c.Param("orgName"))
-	user, ok := c.Get("user").(*cdbm.User)
-	if org == "" || !ok || user == nil {
-		return nil, errors.New("request has no org or user to resolve org entities for")
-	}
-
-	oe, err := resolver.Resolve(c.Request().Context(), logger.With().Str("Org", org).Logger(), org, user, cauth.GetIsServiceAccountFromContext(c))
-	if err != nil {
-		return nil, err
-	}
-	c.SetRequest(c.Request().WithContext(WithOrgEntity(c.Request().Context(), oe)))
-	return oe, nil
-}
-
-// OrgEntityMiddleware stores the request org's OrgEntity in the request context, creating the org's
-// Infrastructure Provider and Tenant on the first request from a user whose roles grant them. It never rejects a
-// request based on roles, handlers keep their own authorization. It must run after authentication.
-func OrgEntityMiddleware(resolver *OrgEntityResolver) echo.MiddlewareFunc {
-	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
-			logger := log.With().Str("Middleware", "OrgEntity").Logger()
-			_, err := resolveOrgEntity(c, resolver, logger)
-			if err != nil {
-				logger.Error().Err(err).Msg("failed to resolve org's Infrastructure Provider/Tenant")
-				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to initialize org's Infrastructure Provider/Tenant", nil)
-			}
-			return next(c)
-		}
-	}
 }

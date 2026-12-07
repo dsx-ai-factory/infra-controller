@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -20,6 +19,7 @@ import (
 
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
+	cauth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/config"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
@@ -48,7 +48,7 @@ func testOrgEntityBuildSite(t *testing.T, dbSession *cdb.Session, ip *cdbm.Infra
 	return site
 }
 
-func TestOrgEntityResolver_Resolve(t *testing.T) {
+func TestOrgEntityMiddleware(t *testing.T) {
 	ctx := context.Background()
 	dbSession := cdbu.TestInitDB(t)
 	defer dbSession.Close()
@@ -83,18 +83,28 @@ func TestOrgEntityResolver_Resolve(t *testing.T) {
 	tests := []struct {
 		name             string
 		org              string
+		orgParam         string
 		displayName      string
 		roles            []string
 		isServiceAccount bool
-		// setup prepares the org's DB entries and returns the Sites the resolver may start Tenant creation on.
+		omitUser         bool
+		wantStatusCode   int
+		// setup prepares the org's DB entries and returns the Sites the middleware may start Tenant creation on.
 		setup func(t *testing.T, org string, user *cdbm.User) []*cdbm.Site
-		// resolvers is how many resolvers, each with its own cache, resolve the org concurrently.
-		resolvers int
-		// beforeSecondResolve, when set, runs after the first Resolve, then the same resolver resolves again.
-		beforeSecondResolve func(t *testing.T, org string, oe *OrgEntity)
+		// instances is how many separate middleware instances, each with its own cache, run concurrently.
+		instances int
+		// beforeSecondRequest, when set, runs after the first request, then a second request hits the same middleware.
+		// Returning a non-nil user sends the second request as that user instead of the initial user.
+		beforeSecondRequest func(t *testing.T, org string, oe *OrgEntity) *cdbm.User
 		wantCreateTenantOn  []string
 		check               func(t *testing.T, org string, oe *OrgEntity)
 	}{
+		{
+			name:           "responds 500 without calling the next handler when user is missing from context",
+			org:            "missing-user-org",
+			omitUser:       true,
+			wantStatusCode: http.StatusInternalServerError,
+		},
 		{
 			name:  "user without a Provider or Tenant role gets no entities and creates none",
 			org:   "no-role-org",
@@ -106,12 +116,14 @@ func TestOrgEntityResolver_Resolve(t *testing.T) {
 			},
 		},
 		{
-			name:        "Provider Viewer on a new org creates the Infrastructure Provider only",
+			name:        "Provider Viewer on a new org creates the Infrastructure Provider for the lowercased path org",
 			org:         "viewer-org",
+			orgParam:    "Viewer-Org",
 			displayName: "Viewer Org",
 			roles:       []string{authz.ProviderViewerRole},
 			check: func(t *testing.T, org string, oe *OrgEntity) {
 				require.NotNil(t, oe.InfrastructureProvider)
+				assert.Equal(t, org, oe.InfrastructureProvider.Org)
 				assert.Equal(t, org, oe.InfrastructureProvider.Name)
 				assert.Equal(t, "Viewer Org", *oe.InfrastructureProvider.OrgDisplayName)
 				assert.Nil(t, oe.Tenant)
@@ -146,16 +158,34 @@ func TestOrgEntityResolver_Resolve(t *testing.T) {
 			},
 		},
 		{
-			name:  "second Resolve on the same resolver returns the cached Tenant without reading the DB",
+			name:  "second request on the same middleware returns the cached Tenant without reading the DB",
 			org:   "cached-org",
 			roles: []string{authz.TenantAdminRole},
-			beforeSecondResolve: func(t *testing.T, org string, oe *OrgEntity) {
+			beforeSecondRequest: func(t *testing.T, org string, oe *OrgEntity) *cdbm.User {
 				_, err := tnDAO.Update(ctx, nil, cdbm.TenantUpdateInput{TenantID: oe.Tenant.ID, Name: cutil.GetPtr("renamed-in-db")})
 				require.NoError(t, err)
+				return nil
 			},
 			check: func(t *testing.T, org string, oe *OrgEntity) {
 				require.NotNil(t, oe.Tenant)
 				assert.Equal(t, org, oe.Tenant.Name)
+			},
+		},
+		{
+			name:             "cached service account org returns only role-granted entities to a Tenant-only caller",
+			org:              "shared-cache-org",
+			roles:            []string{authz.ProviderAdminRole, authz.TenantAdminRole},
+			isServiceAccount: true,
+			beforeSecondRequest: func(t *testing.T, org string, oe *OrgEntity) *cdbm.User {
+				require.NotNil(t, oe.InfrastructureProvider)
+				require.NotNil(t, oe.Tenant)
+				assert.True(t, oe.IsServiceAccount)
+				return testOrgEntityBuildUser(t, dbSession, org, "", authz.TenantAdminRole)
+			},
+			check: func(t *testing.T, org string, oe *OrgEntity) {
+				require.NotNil(t, oe.Tenant)
+				assert.Nil(t, oe.InfrastructureProvider)
+				assert.False(t, oe.IsServiceAccount)
 			},
 		},
 		{
@@ -251,11 +281,11 @@ func TestOrgEntityResolver_Resolve(t *testing.T) {
 			},
 		},
 		{
-			name:             "parallel first requests through separate resolvers create one of each entity",
+			name:             "parallel first requests through separate middleware instances create one of each entity",
 			org:              "parallel-org",
 			roles:            []string{authz.ProviderAdminRole, authz.TenantAdminRole},
 			isServiceAccount: true,
-			resolvers:        5,
+			instances:        5,
 			check: func(t *testing.T, org string, oe *OrgEntity) {
 				assert.Len(t, getProviders(t, org), 1)
 				assert.Len(t, getTenants(t, org), 1)
@@ -266,7 +296,10 @@ func TestOrgEntityResolver_Resolve(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			user := testOrgEntityBuildUser(t, dbSession, tt.org, tt.displayName, tt.roles...)
+			var user *cdbm.User
+			if !tt.omitUser {
+				user = testOrgEntityBuildUser(t, dbSession, tt.org, tt.displayName, tt.roles...)
+			}
 
 			var sites []*cdbm.Site
 			if tt.setup != nil {
@@ -281,38 +314,76 @@ func TestOrgEntityResolver_Resolve(t *testing.T) {
 				siteClients[site.Name] = stc
 			}
 
-			resolve := func(r *OrgEntityResolver) (*OrgEntity, error) {
-				return r.Resolve(ctx, zerolog.Nop(), tt.org, user, tt.isServiceAccount)
+			orgParam := tt.orgParam
+			if orgParam == "" {
+				orgParam = tt.org
+			}
+			wantStatusCode := tt.wantStatusCode
+			if wantStatusCode == 0 {
+				wantStatusCode = http.StatusOK
+			}
+
+			runRequest := func(mw echo.MiddlewareFunc, reqUser *cdbm.User, isSA bool) (*OrgEntity, int, bool, error) {
+				rec := httptest.NewRecorder()
+				c := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
+				c.SetParamNames("orgName")
+				c.SetParamValues(orgParam)
+				if reqUser != nil {
+					c.Set("user", reqUser)
+				}
+				cauth.SetIsServiceAccountInContext(c, isSA)
+
+				var resolved *OrgEntity
+				nextCalled := false
+				err := mw(func(c echo.Context) error {
+					nextCalled = true
+					resolved = GetOrgEntity(c.Request().Context())
+					return c.NoContent(http.StatusOK)
+				})(c)
+				return resolved, rec.Code, nextCalled, err
 			}
 
 			var oe *OrgEntity
-			if tt.resolvers > 1 {
-				results := make([]*OrgEntity, tt.resolvers)
-				errs := make([]error, tt.resolvers)
+			if tt.instances > 1 {
+				results := make([]*OrgEntity, tt.instances)
+				codes := make([]int, tt.instances)
+				errs := make([]error, tt.instances)
 				var wg sync.WaitGroup
-				for i := range tt.resolvers {
+				for i := range tt.instances {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						results[i], errs[i] = resolve(NewOrgEntityResolver(dbSession, scp))
+						results[i], codes[i], _, errs[i] = runRequest(OrgEntityMiddleware(dbSession, scp), user, tt.isServiceAccount)
 					}()
 				}
 				wg.Wait()
-				for i := range tt.resolvers {
+				for i := range tt.instances {
 					require.NoError(t, errs[i])
+					require.Equal(t, http.StatusOK, codes[i])
 					assert.Equal(t, results[0].Tenant.ID, results[i].Tenant.ID)
 					assert.Equal(t, results[0].InfrastructureProvider.ID, results[i].InfrastructureProvider.ID)
 				}
 				oe = results[0]
 			} else {
-				resolver := NewOrgEntityResolver(dbSession, scp)
-				var err error
-				oe, err = resolve(resolver)
+				mw := OrgEntityMiddleware(dbSession, scp)
+				resolved, code, nextCalled, err := runRequest(mw, user, tt.isServiceAccount)
 				require.NoError(t, err)
-				if tt.beforeSecondResolve != nil {
-					tt.beforeSecondResolve(t, tt.org, oe)
-					oe, err = resolve(resolver)
+				assert.Equal(t, wantStatusCode, code)
+				assert.Equal(t, wantStatusCode == http.StatusOK, nextCalled)
+				oe = resolved
+
+				if tt.beforeSecondRequest != nil {
+					secondUser := tt.beforeSecondRequest(t, tt.org, oe)
+					secondIsSA := tt.isServiceAccount
+					if secondUser == nil {
+						secondUser = user
+					} else {
+						secondIsSA = false
+					}
+					oe, code, nextCalled, err = runRequest(mw, secondUser, secondIsSA)
 					require.NoError(t, err)
+					assert.Equal(t, http.StatusOK, code)
+					assert.True(t, nextCalled)
 				}
 			}
 
@@ -325,66 +396,8 @@ func TestOrgEntityResolver_Resolve(t *testing.T) {
 				}
 				stc.AssertNumberOfCalls(t, "ExecuteWorkflow", wantCalls)
 			}
-			tt.check(t, tt.org, oe)
-		})
-	}
-}
-
-func TestOrgEntityMiddleware(t *testing.T) {
-	dbSession := cdbu.TestInitDB(t)
-	defer dbSession.Close()
-	cdbm.TestSetupSchema(t, dbSession)
-
-	org := "middleware-org"
-	user := testOrgEntityBuildUser(t, dbSession, org, "", authz.TenantAdminRole)
-
-	tests := []struct {
-		name           string
-		orgParam       string
-		user           *cdbm.User
-		wantStatusCode int
-		wantNextCalled bool
-	}{
-		{
-			name:           "stores the OrgEntity of the lowercased path org for the next handler",
-			orgParam:       "Middleware-Org",
-			user:           user,
-			wantStatusCode: http.StatusOK,
-			wantNextCalled: true,
-		},
-		{
-			name:           "responds 500 without calling the next handler when org entities can't be resolved",
-			orgParam:       org,
-			wantStatusCode: http.StatusInternalServerError,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			c := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
-			c.SetParamNames("orgName")
-			c.SetParamValues(tt.orgParam)
-			if tt.user != nil {
-				c.Set("user", tt.user)
-			}
-
-			var nextOrgEntity *OrgEntity
-			nextCalled := false
-			next := func(c echo.Context) error {
-				nextCalled = true
-				nextOrgEntity = GetOrgEntity(c.Request().Context())
-				return c.NoContent(http.StatusOK)
-			}
-
-			err := OrgEntityMiddleware(NewOrgEntityResolver(dbSession, sc.NewClientPool(nil)))(next)(c)
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantStatusCode, rec.Code)
-			assert.Equal(t, tt.wantNextCalled, nextCalled)
-			if tt.wantNextCalled {
-				require.NotNil(t, nextOrgEntity)
-				require.NotNil(t, nextOrgEntity.Tenant)
-				assert.Equal(t, org, nextOrgEntity.Tenant.Org)
+			if tt.check != nil {
+				tt.check(t, tt.org, oe)
 			}
 		})
 	}

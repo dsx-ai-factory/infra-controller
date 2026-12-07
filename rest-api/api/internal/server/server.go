@@ -252,7 +252,7 @@ func InitAPIServer(cfg *config.Config, dbSession *cdb.Session, tc tsdkClient.Cli
 	// Wrap the auth middleware to check readiness (optional, can be removed if panic is sufficient)
 	authMiddleware := authn.Auth(dbSession, tc, tokenOriginConfig, payloadEncryptionConfig, keycloakConfig)
 	routeGroup.Use(authMiddleware)
-	routeGroup.Use(middleware.OrgEntityMiddleware(middleware.NewOrgEntityResolver(dbSession, scp)))
+	routeGroup.Use(middleware.OrgEntityMiddleware(dbSession, scp))
 
 	apiRoutes := api.NewAPIRoutes(dbSession, tc, tnc, scp, cfg, dps)
 	for _, apiRoute := range apiRoutes {

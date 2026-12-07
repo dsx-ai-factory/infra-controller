@@ -117,13 +117,13 @@ func TestServiceAccountHandler_GetCurrent(t *testing.T) {
 			site := sites[test.org]
 			scp := sc.NewClientPool(nil)
 			tsc := &tmocks.Client{}
-			// The org entity resolver also starts Tenant creation when it repairs the service account
-			// Tenant Account. TestOrgEntityResolver_Resolve covers that, so it gets its own client here.
+			// OrgEntityMiddleware also starts Tenant creation when it repairs the service account
+			// Tenant Account. TestOrgEntityMiddleware covers that, so it gets its own client here.
 			resolverScp := sc.NewClientPool(nil)
 			rtsc := &tmocks.Client{}
 			if site != nil && !test.skipOrgEntity {
 				scp.IDClientMap[site.ID.String()] = tsc
-				// The resolver syncs the Tenant's org display name from the token, which TestBuildUser sets to the org.
+				// OrgEntityMiddleware syncs the Tenant's org display name from the token, which TestBuildUser sets to the org.
 				tsc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", &corev1.CreateTenantRequest{
 					OrganizationId: test.org, Metadata: &corev1.Metadata{Name: test.org},
 				}).Return(&tmocks.WorkflowRun{}, nil).Once()
