@@ -518,9 +518,9 @@ automatically. The alert has no target or classifications.
 Indicates that an expected Astra fabric-plane port does not have both carrier
 and operational state up. A missing interface, unreadable state file, or
 unrecognized state is reported as unavailable and raises the same alert. The
-target identifies the Cerebro, DPU netdev, and logical interface names, for
-example `C7-1-L1 (A3p0, eth_r0_p0)`. Each healthy sample reports success for
-the same target and clears its alert. The alert has no classifications.
+target identifies the logical interface and DPU netdev names, for example
+`eth_r0_p0 (A3p0)`. Each healthy sample reports success for the same target and
+clears its alert. The alert has no classifications.
 
 ## Other health probe identifiers
 
