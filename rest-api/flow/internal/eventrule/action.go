@@ -14,6 +14,7 @@ import (
 // ActionCondition determines whether one action applies to an envelope.
 // Values within a field use OR semantics; different fields use AND semantics.
 type ActionCondition struct {
+	ResourceKinds  []ResourceKind
 	Severities     []Severity
 	ComponentTypes []flowtypes.ComponentType
 }
@@ -21,12 +22,26 @@ type ActionCondition struct {
 // Clone returns an independent copy of the condition.
 func (c ActionCondition) Clone() ActionCondition {
 	cloned := c
+	cloned.ResourceKinds = slices.Clone(c.ResourceKinds)
 	cloned.Severities = slices.Clone(c.Severities)
 	cloned.ComponentTypes = slices.Clone(c.ComponentTypes)
 	return cloned
 }
 
 func (c ActionCondition) validate() error {
+	err := validateOptionalSlice("resource_kinds", c.ResourceKinds)
+	if err != nil {
+		return err
+	}
+	for i, kind := range c.ResourceKinds {
+		err := kind.Validate()
+		if err != nil {
+			return fmt.Errorf("resource_kinds[%d]: %w", i, err)
+		}
+	}
+	if c.ComponentTypes != nil && c.ResourceKinds != nil && !slices.Contains(c.ResourceKinds, ResourceKindComponent) {
+		return fmt.Errorf("component_types requires a component resource kind")
+	}
 	if err := validateOptionalSlice("severities", c.Severities); err != nil {
 		return err
 	}
@@ -57,6 +72,9 @@ func (c ActionCondition) validate() error {
 // AppliesTo reports whether the condition accepts the envelope and its
 // canonically resolved resource.
 func (c ActionCondition) AppliesTo(envelope Envelope, resource ResolvedResource) bool {
+	if c.ResourceKinds != nil && !slices.Contains(c.ResourceKinds, resource.Kind) {
+		return false
+	}
 	if c.Severities != nil &&
 		!slices.Contains(c.Severities, envelope.Severity) {
 		return false
@@ -194,7 +212,7 @@ type TargetStrategy string
 
 const (
 	TargetStrategyNone               TargetStrategy = "none"
-	TargetStrategyComponent          TargetStrategy = "component"
+	TargetStrategySource             TargetStrategy = "source"
 	TargetStrategyRack               TargetStrategy = "rack"
 	TargetStrategyAffectedComponents TargetStrategy = "affected_components"
 )
@@ -203,7 +221,7 @@ const (
 func (s TargetStrategy) Validate() error {
 	switch s {
 	case TargetStrategyNone,
-		TargetStrategyComponent,
+		TargetStrategySource,
 		TargetStrategyRack,
 		TargetStrategyAffectedComponents:
 		return nil

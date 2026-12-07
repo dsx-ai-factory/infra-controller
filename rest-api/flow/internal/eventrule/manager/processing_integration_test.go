@@ -41,9 +41,10 @@ func TestManager_Start(t *testing.T) {
 	_, err = manager.Bind(ctx, rule.ID, eventrule.Scope{
 		Type: eventrule.ScopeTypeRack,
 		ID:   rackID,
-	})
+	}, nil)
 	require.NoError(t, err)
-	require.NoError(t, manager.SetEnabled(ctx, rule.ID, true))
+	_, err = manager.Update(ctx, rule.ID, eventrule.RuleUpdate{Enabled: new(true)})
+	require.NoError(t, err)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -135,7 +136,7 @@ func TestManager_ProcessIntegration(t *testing.T) {
 	_, err = manager.Bind(ctx, rackRule.ID, eventrule.Scope{
 		Type: eventrule.ScopeTypeRack,
 		ID:   rackID,
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	envelope := eventrule.Envelope{
@@ -151,7 +152,8 @@ func TestManager_ProcessIntegration(t *testing.T) {
 	require.Equal(t, rackID, processed.Resource.ID)
 	require.Equal(t, builtIn.ID, processed.AppliedRuleID)
 
-	require.NoError(t, manager.SetEnabled(ctx, rackRule.ID, true))
+	_, err = manager.Update(ctx, rackRule.ID, eventrule.RuleUpdate{Enabled: new(true)})
+	require.NoError(t, err)
 
 	envelope.Key.SourceKey = "event-2"
 	err = manager.Process(ctx, envelope)
@@ -159,6 +161,25 @@ func TestManager_ProcessIntegration(t *testing.T) {
 
 	processed = storedEvent(t, store, envelope.Key.SourceKey)
 	require.Equal(t, rackRule.ID, processed.AppliedRuleID)
+	beforeEvents, err := store.Events()
+	require.NoError(t, err)
+	beforeExecutions, err := store.Executions()
+	require.NoError(t, err)
+
+	_, err = manager.Update(ctx, rackRule.ID, eventrule.RuleUpdate{Description: new("updated while bound")})
+	require.NoError(t, err)
+	afterEvents, err := store.Events()
+	require.NoError(t, err)
+	require.Equal(t, beforeEvents, afterEvents, "description updates preserve captured policy snapshots")
+	afterExecutions, err := store.Executions()
+	require.NoError(t, err)
+	require.Equal(t, beforeExecutions, afterExecutions, "description updates preserve existing execution plans")
+
+	envelope.Key.SourceKey = "event-3"
+	require.NoError(t, manager.Process(ctx, envelope))
+	processed = storedEvent(t, store, envelope.Key.SourceKey)
+	require.Equal(t, rackRule.ID, processed.AppliedRuleID)
+	require.Equal(t, rackRule.Actions, processed.EffectivePolicy.Actions)
 }
 
 func storedEvent(

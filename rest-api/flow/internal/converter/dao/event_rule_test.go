@@ -4,6 +4,8 @@
 package dao
 
 import (
+	"errors"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/codec"
 	"testing"
 	"time"
 
@@ -39,11 +41,13 @@ func TestEventRuleRoundTrip(t *testing.T) {
 	require.Equal(t, rule, roundTripped)
 }
 
-func TestEventRuleFromRejectsInvalidModel(t *testing.T) {
+func TestEventRuleFrom(t *testing.T) {
 	tests := map[string]struct {
 		mutate      func(*dbmodel.EventRule)
 		wantMessage string
+		unsupported bool
 	}{
+		"unsupported action version": {mutate: func(rule *dbmodel.EventRule) { rule.Policy = []byte(`{"version":1,"actions":[{"version":3}]}`) }, wantMessage: "unsupported event action version 3", unsupported: true},
 		"invalid aggregate": {
 			mutate: func(rule *dbmodel.EventRule) {
 				rule.Name = ""
@@ -54,7 +58,7 @@ func TestEventRuleFromRejectsInvalidModel(t *testing.T) {
 			mutate: func(rule *dbmodel.EventRule) {
 				rule.Policy = []byte(`{"version": 999}`)
 			},
-			wantMessage: "decode policy",
+			wantMessage: "decode policy", unsupported: true,
 		},
 	}
 
@@ -75,6 +79,8 @@ func TestEventRuleFromRejectsInvalidModel(t *testing.T) {
 			_, err = EventRuleFrom(dbRule)
 			require.ErrorIs(t, err, eventrule.ErrInvalidPersistedRule)
 			require.ErrorContains(t, err, test.wantMessage)
+			var unsupported *codec.UnsupportedVersionError
+			require.Equal(t, test.unsupported, errors.As(err, &unsupported))
 		})
 	}
 }

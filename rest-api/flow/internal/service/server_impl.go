@@ -17,12 +17,14 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/converter/protobuf"
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
 	inventorymanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/manager"
 	inventoryresolver "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/resolver"
@@ -71,11 +73,12 @@ type FlowServerImpl struct {
 //   - taskManager: The Task manager for orchestrating task lifecycle
 //   - taskStore: The task store for task queries
 //   - operationRunManager: The operation-run manager for planning and persisting operation runs
+//   - eventRuleManager: The event-rule manager, which requires inventoryManager when configured
 //   - coreReader: Shared passive Core reader, or nil when the NICo provider is absent
 //
 // Returns:
 //   - *FlowServerImpl: A new server implementation instance
-//   - error: Always nil in current implementation, reserved for future error handling
+//   - error: An event-rule manager was provided without its inventory dependency
 func newServerImplementation(
 	inventoryManager inventorymanager.Manager,
 	taskManager taskmanager.Manager,
@@ -87,6 +90,10 @@ func newServerImplementation(
 	dataCipher *secret.Cipher,
 	coreReader componentDetailsReader,
 ) (*FlowServerImpl, error) {
+	// Event-rule RPCs require inventory to resolve source identities and scopes.
+	if eventRuleManager != nil && inventoryManager == nil {
+		return nil, errors.New("inventory manager is required when event rules are configured")
+	}
 	return &FlowServerImpl{
 		inventoryManager:       inventoryManager,
 		taskManager:            taskManager,
@@ -1175,7 +1182,11 @@ func (rs *FlowServerImpl) ListTasks(
 	req *pb.ListTasksRequest,
 ) (*pb.ListTasksResponse, error) {
 	var rackID uuid.UUID
-	if rawID := req.GetRackId().GetId(); rawID != "" {
+	if req.GetRackId() != nil {
+		rawID := req.GetRackId().GetId()
+		if rawID == "" {
+			return nil, status.Error(codes.InvalidArgument, "rack_id must contain a nonempty ID")
+		}
 		resolved, err := rs.inventoryManager.GetRackByIdentifier(ctx, externalRackIdentifier(rawID), false)
 		if err != nil {
 			return nil, err
@@ -1183,7 +1194,11 @@ func (rs *FlowServerImpl) ListTasks(
 		rackID = resolved.Info.ID
 	}
 	var componentID uuid.UUID
-	if rawID := req.GetComponentId().GetId(); rawID != "" {
+	if req.GetComponentId() != nil {
+		rawID := req.GetComponentId().GetId()
+		if rawID == "" {
+			return nil, status.Error(codes.InvalidArgument, "component_id must contain a nonempty ID")
+		}
 		resolved, err := rs.resolveComponentIdentifier(ctx, rawID)
 		if err != nil {
 			return nil, err
@@ -1197,14 +1212,39 @@ func (rs *FlowServerImpl) ListTasks(
 		ActiveOnly:  req.GetActiveOnly(),
 	}
 
+	filter := req.GetEventFilter()
+	if filter != nil {
+		options.EventFilter = &taskcommon.EventTaskFilter{}
+		if filter.EventType != nil {
+			manager, err := rs.requireEventRuleManager()
+			if err != nil {
+				return nil, err
+			}
+			err = manager.ValidateEventType(eventrule.Type(filter.GetEventType()))
+			if filter.GetEventType() == "" || err != nil {
+				return nil, status.Error(codes.InvalidArgument, "event_type must be a supported, nonempty event type")
+			}
+			options.EventFilter.EventType = filter.GetEventType()
+		}
+		if filter.PolicyId != nil {
+			id, err := requiredEventRuleUUID(filter.PolicyId, "event_filter.policy_id")
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+			options.EventFilter.PolicyID = id
+		}
+	}
+
 	pagination := protobuf.PaginationFrom(req.GetPagination())
-	if err := pagination.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pagination information: %w", err)
+	err := pagination.Validate()
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid pagination information: %v", err)
 	}
 
 	tasks, total, err := rs.taskStore.ListTasks(ctx, options, pagination)
 	if err != nil {
-		return nil, err
+		log.Error().Err(err).Msg("failed to list Tasks")
+		return nil, status.Error(codes.Internal, "Failed to list Tasks")
 	}
 
 	results := make([]*pb.Task, 0, len(tasks))
@@ -1215,7 +1255,13 @@ func (rs *FlowServerImpl) ListTasks(
 		stripTaskReports(results)
 	}
 
-	return &pb.ListTasksResponse{Tasks: results, Total: total}, nil
+	return &pb.ListTasksResponse{
+		Tasks: results,
+		Total: total,
+		AppliedFilters: &pb.TaskListAppliedFilters{
+			RackId: req.GetRackId(), ComponentId: req.GetComponentId(), EventFilter: req.GetEventFilter(),
+		},
+	}, nil
 }
 
 // stripTaskReports clears the report field on each task in place. Used by

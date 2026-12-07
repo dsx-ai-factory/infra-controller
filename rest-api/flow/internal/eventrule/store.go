@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"github.com/google/uuid"
 )
 
@@ -136,6 +137,8 @@ func (c ClaimedExecution) Validate() error {
 
 // RuleFilter limits rules returned by a store.
 type RuleFilter struct {
+	Name      *string
+	Bound     *bool
 	EventType *Type
 	Enabled   *bool
 }
@@ -149,6 +152,12 @@ type RuleListRequest struct {
 
 // Validate checks the offset-pagination contract.
 func (r RuleListRequest) Validate() error {
+	if r.Filter.Name != nil {
+		err := flowvalidation.ValidateEventRuleName(*r.Filter.Name)
+		if err != nil {
+			return err
+		}
+	}
 	if r.Offset < 0 {
 		return fmt.Errorf("event rule list offset must not be negative")
 	}
@@ -168,10 +177,13 @@ type RuleListPage struct {
 
 // Matches reports whether a rule satisfies every configured filter field.
 func (f RuleFilter) Matches(rule *Rule) bool {
-	if rule == nil {
+	if rule == nil || (rule.Origin == RuleOriginBuiltIn && f.Bound != nil && *f.Bound) {
 		return false
 	}
 
+	if f.Name != nil && rule.Name != *f.Name {
+		return false
+	}
 	if f.EventType != nil && rule.EventType != *f.EventType {
 		return false
 	}
@@ -203,25 +215,34 @@ type RuleStore interface {
 	// Create persists a manager-constructed rule and returns the stored rule,
 	// including any persistence-generated timestamps.
 	Create(context.Context, *Rule) (*Rule, error)
-	UpdateMetadata(context.Context, uuid.UUID, RuleMetadata) error
-	ReplaceActions(context.Context, uuid.UUID, []Action) error
-	// Delete atomically deletes a persisted rule and all of its bindings.
-	// Implementations own the transaction that enforces this invariant.
-	Delete(context.Context, uuid.UUID) error
-	// SetEnabled atomically applies the desired state. Repeating the existing
-	// state succeeds without changing UpdatedAt.
-	SetEnabled(context.Context, uuid.UUID, bool) error
+	// Update atomically applies supplied mutable fields and returns its snapshot.
+	// Identity, name, event type, actions, and bindings are preserved. An unchanged
+	// update preserves UpdatedAt; later writes must not alter the returned snapshot.
+	Update(context.Context, uuid.UUID, RuleUpdate) (*Rule, error)
+	// Delete removes a persisted rule only when it has no bindings. Bound rules
+	// return ErrBindingConflict regardless of enabled state, without mutation.
+	// The check and deletion must be atomic with concurrent binding writes.
+	Delete(ctx context.Context, id uuid.UUID) error
 }
 
 // BindingStore manages persisted rule bindings and scope lookup.
 type BindingStore interface {
-	Bind(context.Context, Binding) error
-	// Unbind atomically removes the binding for an event type and scope. It
-	// returns ErrBindingNotFound when that resolution slot has no binding.
-	Unbind(context.Context, Type, Scope) error
+	// Bind creates or replaces one scope assignment atomically, preserving shared policies.
+	// Zero requires an empty slot (creation only). A positive expected revision
+	// requires an existing binding with that revision, including for a no-op.
+	// The boolean is true only when a new binding was created. Errors return nil, false.
+	Bind(context.Context, Binding, int64) (*Binding, bool, error)
+	// Unbind atomically removes the binding. A positive expected revision must match.
+	// A non-zero expected rule UUID requires
+	// that the binding still reference that policy; uuid.Nil leaves the policy unchecked.
+	// It returns ErrBindingNotFound for an empty slot and ErrBindingRuleMismatch
+	// for a different expected policy, preserving that binding.
+	Unbind(context.Context, Type, Scope, uuid.UUID, int64) error
 	// GetForScope returns the binding for an event type and scope. When no
 	// binding exists, implementations must return (nil, nil).
 	GetForScope(context.Context, Type, Scope) (*Binding, error)
+	// ListBindings orders by scope, Rack UUID, event type, and binding UUID before slicing.
+	ListBindings(context.Context, BindingListRequest) ([]Binding, int, error)
 }
 
 // EventPlanStore owns the source-event duplicate fast path and atomic event-plan

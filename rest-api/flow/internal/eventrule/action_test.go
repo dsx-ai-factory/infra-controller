@@ -14,6 +14,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestActionCondition_validate(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		condition ActionCondition
+		bad       bool
+	}{
+		{name: "omitted kinds"},
+		{name: "Rack only", condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindRack}}},
+		{name: "component type", condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindComponent}, ComponentTypes: []flowtypes.ComponentType{flowtypes.ComponentTypeCompute}}},
+		{name: "both kinds and component type", condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindRack, ResourceKindComponent}, ComponentTypes: []flowtypes.ComponentType{flowtypes.ComponentTypeCompute}}},
+		{name: "empty kinds", condition: ActionCondition{ResourceKinds: []ResourceKind{}}, bad: true},
+		{name: "unknown kind", condition: ActionCondition{ResourceKinds: []ResourceKind{"tray"}}, bad: true},
+		{name: "Rack and component type contradict", condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindRack}, ComponentTypes: []flowtypes.ComponentType{flowtypes.ComponentTypeCompute}}, bad: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.condition.validate()
+			if test.bad {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestActionsValidate(t *testing.T) {
 	conditions := []ActionCondition{
 		{},
@@ -25,7 +50,7 @@ func TestActionsValidate(t *testing.T) {
 		},
 	}
 	strategies := []TargetStrategy{
-		TargetStrategyComponent,
+		TargetStrategySource,
 		TargetStrategyRack,
 		TargetStrategyAffectedComponents,
 	}
@@ -144,14 +169,14 @@ func TestActionRejectsInvalidDomainValues(t *testing.T) {
 			Name: "task",
 			Spec: &SubmitTask{
 				Operation:        &operations.PowerControlTaskInfo{},
-				TargetStrategy:   TargetStrategyComponent,
+				TargetStrategy:   TargetStrategySource,
 				ConflictStrategy: ConflictStrategyQueue,
 			},
 		},
 		"missing operation": {
 			Name: "task",
 			Spec: &SubmitTask{
-				TargetStrategy:   TargetStrategyComponent,
+				TargetStrategy:   TargetStrategySource,
 				ConflictStrategy: ConflictStrategyQueue,
 			},
 		},
@@ -159,7 +184,7 @@ func TestActionRejectsInvalidDomainValues(t *testing.T) {
 			Name: "task",
 			Spec: &SubmitTask{
 				Operation:        (*operations.PowerControlTaskInfo)(nil),
-				TargetStrategy:   TargetStrategyComponent,
+				TargetStrategy:   TargetStrategySource,
 				ConflictStrategy: ConflictStrategyQueue,
 			},
 		},
@@ -203,7 +228,8 @@ func TestAction_Clone(t *testing.T) {
 			action := Action{
 				Name: "action",
 				Condition: ActionCondition{
-					Severities: []Severity{SeverityWarning},
+					ResourceKinds: []ResourceKind{ResourceKindRack},
+					Severities:    []Severity{SeverityWarning},
 				},
 				Spec: spec,
 			}
@@ -212,6 +238,8 @@ func TestAction_Clone(t *testing.T) {
 			require.Equal(t, action, cloned)
 			require.NotSame(t, action.Spec, cloned.Spec)
 
+			cloned.Condition.ResourceKinds[0] = ResourceKindComponent
+			require.Equal(t, []ResourceKind{ResourceKindRack}, action.Condition.ResourceKinds)
 			cloned.Condition.Severities[0] = SeverityCritical
 			require.Equal(t, SeverityWarning, action.Condition.Severities[0])
 		})
@@ -278,7 +306,7 @@ func TestTargetStrategy_RequiresResolution(t *testing.T) {
 		want     bool
 	}{
 		"none":                {strategy: TargetStrategyNone},
-		"component":           {strategy: TargetStrategyComponent, want: true},
+		"source":              {strategy: TargetStrategySource, want: true},
 		"rack":                {strategy: TargetStrategyRack, want: true},
 		"affected components": {strategy: TargetStrategyAffectedComponents, want: true},
 	}
@@ -345,6 +373,12 @@ func TestActionConditionAppliesTo(t *testing.T) {
 		resource  ResolvedResource
 		want      bool
 	}{
+		"unrestricted kinds match Rack": {resource: ResolvedResource{Kind: ResourceKindRack}, want: true},
+		"Rack filter matches Rack":      {condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindRack}}, resource: ResolvedResource{Kind: ResourceKindRack}, want: true},
+		"Rack filter rejects component": {condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindRack}}, resource: ResolvedResource{Kind: ResourceKindComponent}},
+		"component filter rejects Rack": {condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindComponent}}, resource: ResolvedResource{Kind: ResourceKindRack}},
+		"multiple kinds use OR":         {condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindRack, ResourceKindComponent}}, resource: ResolvedResource{Kind: ResourceKindComponent}, want: true},
+		"kind and severity use AND":     {condition: ActionCondition{ResourceKinds: []ResourceKind{ResourceKindRack}, Severities: []Severity{SeverityCritical}}, envelope: Envelope{Severity: SeverityWarning}, resource: ResolvedResource{Kind: ResourceKindRack}},
 		"matches severity and component type": {
 			condition: condition,
 			envelope:  Envelope{Severity: SeverityCritical},
