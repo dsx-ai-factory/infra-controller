@@ -201,7 +201,10 @@ async fn only_underlay_segments_can_ignore_unexpected_devices(pool: PgPool) {
         (NetworkSegmentType::Underlay, true),
         (NetworkSegmentType::Admin, false),
     ] {
-        let mut txn = pool.txn_begin().await.expect("begin segment constraint test");
+        let mut txn = pool
+            .txn_begin()
+            .await
+            .expect("begin segment constraint test");
         let result = sqlx::query(
             "INSERT INTO network_segments
                  (name, version, network_segment_type, ignore_unexpected_devices)
@@ -213,7 +216,10 @@ async fn only_underlay_segments_can_ignore_unexpected_devices(pool: PgPool) {
         match result {
             Ok(_) => assert!(accepted, "{segment_type:?} must reject the setting"),
             Err(sqlx::Error::Database(error)) => {
-                assert!(!accepted, "{segment_type:?} must accept the setting: {error}");
+                assert!(
+                    !accepted,
+                    "{segment_type:?} must accept the setting: {error}"
+                );
                 assert_eq!(
                     error.constraint(),
                     Some("network_segments_ignore_unexpected_devices_check")
