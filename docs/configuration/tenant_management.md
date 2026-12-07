@@ -1123,7 +1123,7 @@ nicocli tenant-account update --data '{}' <account-id>
 A compute allocation references an instance type at the site. Confirm that one exists with machines associated to it:
 
 ```bash
-nicocli instance-type list --output table
+nicocli instance-type list --site-id '<site-uuid>' --include-machine-assignment --all --output json
 ```
 
 If the site has no suitable instance type, create one first. The REST API requires `name` and `siteId`:
