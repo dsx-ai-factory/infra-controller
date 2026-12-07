@@ -1128,7 +1128,7 @@ mod tests {
                     topology: "gb200_nvl72r1_c2g4".to_string(),
                     protocol: "NVLINK_V5".to_string(),
                     members: vec![MemberIntent {
-                        cartridge_index: 0,
+                        position: 11,
                         r#type: "Compute".to_string(),
                         manufacturer: "WIWYNN".to_string(),
                         id: "rack-unit-11".to_string(),
@@ -1182,6 +1182,7 @@ mod tests {
         assert_eq!(body["devices"][0]["kind"], "machine");
         assert_eq!(body["dpus"][0]["parentBmcMac"], "02:00:00:00:00:01");
         assert_eq!(body["racks"][0]["group"]["members"][0]["type"], "Compute");
+        assert_eq!(body["racks"][0]["group"]["members"][0]["position"], 11);
         assert_eq!(
             serde_json::from_value::<ExpectedRecordsResponse>(body).unwrap(),
             records
