@@ -445,7 +445,7 @@ A network allocation creates a tenant IP block from a provider-owned site IP blo
 After the Site Agent upgrade, NICo reconciles site IP blocks from the agent’s inventory of configured `site_fabric_prefixes`. NICo can adopt a manually created block whose range and routing type match a fabric prefix. Removing that prefix can move the block to `Deleting` and block new allocations. For details, refer to [Creating Site IP Blocks](/infra-controller/rest-api-reference/getting-started#creating-site-ip-blocks). List the existing blocks first:
 
 ```bash
-nicocli ip-block list --site-id <site-uuid> --output table
+nicocli ip-block list --site-id '<site-uuid>' --all --output table
 ```
 
 Create an IP Block manually only for an additional, non-overlapping range that is not already represented:
