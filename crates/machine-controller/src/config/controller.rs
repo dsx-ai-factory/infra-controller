@@ -182,7 +182,10 @@ pub struct MachineStateControllerConfig {
     pub full_lockdown_recovery_enabled: bool,
     /// Queue ordinary instance reboots for the machine controller. Defaults to false,
     /// preserving synchronous API reboots. Saved requests still reconcile when disabled.
-    /// Enable only after every reader supports `InstanceReboot`,
+    /// Every controller must preserve the full stored `InstanceReboot` owner,
+    /// including both attempt timestamps. Older controllers cannot update a
+    /// retried request when their serialized owner omits its earlier timestamp.
+    /// Enable only after all controllers have been upgraded,
     /// [guarded recovery](https://github.com/dsx-ai-factory/infra-controller/issues/8942) lands,
     /// and [power coordination](https://github.com/dsx-ai-factory/infra-controller/issues/8940)
     /// is implemented and qualified.

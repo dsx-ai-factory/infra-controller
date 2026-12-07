@@ -438,13 +438,10 @@ async fn test_static_assignment_and_domain_update_do_not_deadlock(pool: PgPool) 
     let domain_id = create_domain(&env, "address-update.example").await;
     let (interface_id, _) = create_addressed_interface(&env, domain_id).await;
 
-    // AssignStaticAddress holds the Domain row after its serial bump, before
-    // synchronizing the interface's hostname and existing Domain reference.
+    // Neither AssignStaticAddress nor hostname synchronization may lock the
+    // Domain row, so a concurrent UpdateDomain completes without blocking while
+    // the assignment transaction is still open.
     let mut assignment = env.api.txn_begin().await.unwrap();
-    let assignment_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut assignment)
-        .await
-        .unwrap();
     db::machine_interface_address::assign_static(
         &mut assignment,
         interface_id,
@@ -452,42 +449,28 @@ async fn test_static_assignment_and_domain_update_do_not_deadlock(pool: PgPool) 
     )
     .await
     .unwrap();
-    let update_api = env.api.clone();
-    let update = tokio::spawn(async move {
-        update_api
-            .update_domain(Request::new(UpdateDomainRequest {
-                domain: Some(rpc::protos::dns::Domain {
-                    id: Some(domain_id),
-                    default_ttl: Some(600),
-                    ..Default::default()
-                }),
-            }))
-            .await
-    });
-    wait_for_blocked_query(&env.pool, assignment_pid, "UPDATE domains").await;
-
-    let synchronized = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        db::machine_interface::sync_hostname_after_address_assignment(
-            &mut assignment,
-            interface_id,
-            Some(domain_id),
-        ),
+    db::machine_interface::sync_hostname_after_address_assignment(
+        &mut assignment,
+        interface_id,
+        Some(domain_id),
     )
-    .await;
-    if synchronized.as_ref().is_ok_and(|result| result.is_ok()) {
-        assignment.commit().await.unwrap();
-    } else {
-        assignment.rollback().await.unwrap();
-    }
-    if synchronized.is_err() {
-        update.abort();
-    }
-    let updated = update.await;
-    assert!(matches!(synchronized, Ok(Ok(()))), "{synchronized:?}");
-    let error = updated.unwrap().unwrap_err();
-    assert_eq!(error.code(), Code::FailedPrecondition);
-    assert!(error.message().contains("expected version"), "{error}");
+    .await
+    .unwrap();
+    let updated = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        env.api.update_domain(Request::new(UpdateDomainRequest {
+            domain: Some(rpc::protos::dns::Domain {
+                id: Some(domain_id),
+                default_ttl: Some(600),
+                ..Default::default()
+            }),
+        })),
+    )
+    .await
+    .expect("UpdateDomain must not block on an open static-address transaction")
+    .expect("UpdateDomain succeeds while a static-address transaction is open");
+    assert_eq!(updated.into_inner().default_ttl, Some(600));
+    assignment.commit().await.unwrap();
 
     let snapshot = db::machine_interface::find_one(&env.pool, interface_id)
         .await
@@ -501,9 +484,9 @@ async fn test_static_assignment_and_domain_update_do_not_deadlock(pool: PgPool) 
             .await
             .unwrap()
             .unwrap()
-            .default_ttl,
-        None,
-        "the stale TTL update must not overwrite the serial bump"
+            .default_ttl
+            .map(u32::from),
+        Some(600)
     );
 }
 

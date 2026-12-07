@@ -47,10 +47,8 @@ use libmlx::runner::applier::MlxConfigApplier;
 use libmlx::runner::result_types::{ComparisonResult, SyncResult};
 use libmlx::runner::runner::MlxConfigRunner;
 use rpc::protos::mlx_device as mlx_device_pb;
-use scout::CarbideClientResult;
 
 use crate::cfg::Options;
-use crate::client;
 use crate::metrics::{
     ScoutMlxConfigOperationFailed, ScoutMlxConfigRegistryLookupFailed,
     ScoutMlxDeviceOperationFailed, ScoutMlxFirmwareReceiptFailed, ScoutMlxOperationFailed,
@@ -58,6 +56,7 @@ use crate::metrics::{
     ScoutMlxRegistryLookupFailed, ScoutMlxRequestRejected,
 };
 use crate::mlx_access::{DirectMlxAccess, DirectMlxAccessError};
+use crate::{CarbideClientResult, client};
 
 #[cfg(all(test, target_os = "linux"))]
 mod firmware_update_tests;
@@ -127,7 +126,7 @@ where
 {
     let Some(request) = query
         .await
-        .map_err(scout::CarbideClientError::GenericError)?
+        .map_err(crate::CarbideClientError::GenericError)?
     else {
         return Ok(());
     };
@@ -3551,7 +3550,7 @@ mod tests {
             let result = publish_requested_report(std::future::ready(case.query), |request| {
                 published = Some(request);
                 std::future::ready(if case.publish_fails {
-                    Err(scout::CarbideClientError::GenericError(
+                    Err(crate::CarbideClientError::GenericError(
                         "fixture publication failed".to_string(),
                     ))
                 } else {
@@ -3561,7 +3560,7 @@ mod tests {
             .await;
 
             let result = result.map_err(|error| match error {
-                scout::CarbideClientError::GenericError(message) => message,
+                crate::CarbideClientError::GenericError(message) => message,
                 other => panic!("{}: unexpected error {other:?}", case.scenario),
             });
             assert_eq!(
@@ -3936,7 +3935,7 @@ mod tests {
                             {
                                 Ok(PublishMlxObservationReportResponse::default())
                             } else {
-                                Err(scout::CarbideClientError::GenericError(
+                                Err(crate::CarbideClientError::GenericError(
                                     "fixture Core rejected an empty observation report".into(),
                                 ))
                             };

@@ -142,13 +142,16 @@ kubectl get svc -A -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.
     > pre-upgrade-vips.txt
 ```
 
-On a site with Vault, verify that it is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Skip this check only when no `vault` release is installed:
+On a site with Vault, verify that every Vault pod is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Check each pod, not only `vault-0`: after a failover, the active node can be any pod in the cluster, and `vault-0` may be a standby. Skip this check only when no `vault` release is installed:
 
 ```bash
-kubectl exec -n vault vault-0 -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized"
+for pod in vault-0 vault-1 vault-2; do
+    echo "${pod}:"
+    kubectl exec -n vault "${pod}" -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized|HA Mode"
+done
 ```
 
-Both should show `Initialized true` and `Sealed false`.
+Every pod should show `Initialized true` and `Sealed false`. Exactly one pod shows `HA Mode active`, and the others show `HA Mode standby`. Note which pod is active, because it is not necessarily `vault-0`.
 
 ### Pull the new release
 
@@ -167,6 +170,15 @@ Review the release changelog for breaking changes:
 ### Review values file changes
 
 Check whether the new release added required values fields or changed any default values. If so, update your site values files to include any new required fields before running `setup.sh`.
+
+DPF initialization now defaults to enabled. Before upgrading a site that runs without DPF, ensure the effective Core TOML explicitly disables DPF. For SRE-managed sites, the SRE team owns this configuration change, including updates to externally managed site ConfigMaps. Use this setting in the site TOML.
+
+```toml
+[dpf]
+enabled = false
+```
+
+Core initializes DPF at startup independently of host inventory, so sites without DPUs also need this setting. `setup.sh --skip-dpf` can supply the opt-out in Helm-managed configuration when the supplied configuration omits `dpf.enabled`. For direct Helm upgrades or externally managed site ConfigMaps, verify that the effective Core TOML sets `dpf.enabled` to `false` before deploying.
 
 ```bash
 git diff upstream/release/v2.0..upstream/release/v2.1 -- helm-prereqs/values.yaml \
@@ -273,12 +285,9 @@ If the rotation target is already version 1 or later, the local
 version 0 entry does not become current. If devices still use version 0, keep
 the copied local value unchanged after this ownership migration; later password
 changes must use coordinated BMC rotation so hardware and convergence records
-advance together. Do not stage that rotation while DPF manages any DPU. New
-DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
-a reference to the shared Secret. Devices that still use the shared Secret can
-lose BMC access if that Secret changes before their passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support, and to
+advance together. On DPF sites, meet the
+[shared credential rotation prerequisites](dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target. See
 [Credential Sources](../configuration/credential-sources.md#site-wide-bmc-root-version-0-ownership-policy).
 NICo creates the shared Secret only when it is absent and does not change an
 existing one. During a rolling update, a Core replica older than NICo 2.5
@@ -299,7 +308,8 @@ cannot read.
 Under `--skip-vault`, the Vault-free Core values errors and the legacy
 PSM/NSM marker error described in
 [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault)
-also stop setup with that override.
+also stop setup with that override. With `--skip-dpf`, invalid Core values
+rendering also stops setup before the deployment phases.
 </Warning>
 
 </Steps>
@@ -326,7 +336,7 @@ If a phase fails, `setup.sh` prints `SETUP FAILED` and offers: `Run clean.sh to 
 | `--skip-core` | Skip Phase 6 only. Prerequisites and the REST stack still upgrade; NICo Core is left on its current image. Useful when the Core image did not change. |
 | `--skip-rest` | Skip Phase 7 only. Prerequisites and NICo Core still upgrade; the REST stack is left untouched. |
 | `--skip-rms` | Skip the Rack Management Service upgrade (Phase 5c). RMS installs **by default** (like DPF); `NICO_RMS_IMAGE_TAG` is required unless this flag is passed. Skipping leaves an existing RMS release untouched. |
-| `--skip-dpf` | Use **only** if DPF is not enabled at this site. This is not a pure skip: it clears `INSTALL_DPF`, which drops phase 5b and redeploys NICo Core with the `[dpf]` block disabled — on a DPF-enabled site that is a config change, not a skip. |
+| `--skip-dpf` | Skips DPF operator installation. Use on sites without DPF or sites that manage the operator and Core's DPF permissions separately. Setup preserves an explicit `dpf.enabled` value in the supplied site or base configuration. If neither sets it, setup supplies `false` in Helm-managed Core configuration and retains other DPF settings. For an external site ConfigMap, verify the effective setting. |
 | `--skip-vault` | Use **only** on a site that was installed without Vault, or that has completed the migration off it. This is not a pure skip: it drops the Vault install and unseal phases, removes the Vault resources from the `nico-prereqs` release at the end of the run, after nothing references Vault, and redeploys Core, RMS, Flow, and the site-agent with `site-issuer` certificates and the Core Vault settings disabled — on a Vault site that is a config change that requires the credential migration first, and it never uninstalls Vault. Pass it on every upgrade of such a site, or keep `NICO_SKIP_VAULT=true` set; the choice is not stored. Refer to [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault). |
 | `--install-vault` | Roll a `--skip-vault` site back to Vault, or override `NICO_SKIP_VAULT=true` left in the environment. |
 | `--core-values <file>` | Use a per-site NICo Core values file (same as initial install). |
@@ -579,6 +589,10 @@ NICo 2.5 adds `Drive` components and the `upgradeScript` field to the Host Firmw
 
 Finish upgrading a Site's Core and Site Agent before configuring drive firmware or upgrade scripts for it. Refer to [Drive firmware through the API](../operations/firmware-updates/configuration.md#drive-firmware-through-the-api).
 
+### 2.4 → 2.5: Kea 3.0 LTS
+
+The DHCP runtime and NICo hook move to Kea 3.0 LTS in [issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084). Single IPv4 catch-all deployments whose retained leases use subnet ID `1` can upgrade directly, making that ID explicit; no preparation release or Core database change is required. Follow [Upgrade Kea to 3.0 LTS](../provisioning/kea-lts-upgrade.md) to preserve subnet IDs and replace obsolete hook-path and catch-all-pool overrides. Operator-owned IPv4 raw configurations and external ConfigMaps need those changes plus explicit cache and threading settings. Ship their GitOps source updates with the matching hook and daemon images; Kea 2.x hooks are incompatible. Preserve custom lease filenames where configured and the server identity. The stock IPv4 chart has no lease volume: release tooling must provide lease retention and writer coordination before applying the guide's retained-storage backup and rollback procedure. Exercise upgrade, renewal, and rollback before rollout. An image revert alone does not establish lease-format compatibility.
+
 ### 2.3 → 2.4: Standalone Temporal/Keycloak PostgreSQL deprecated
 
 <Warning>
@@ -724,6 +738,8 @@ The database dumps from the [pre-upgrade checklist](#back-up-the-databases) are 
 
 Re-running `setup.sh` with the prior image tags alone is **not** a complete rollback if the new version's migrations already ran. Restore the database dumps first, then deploy the prior version.
 
+For persistent Kea lease storage, also follow the [Kea recovery procedure](../provisioning/kea-lts-upgrade.md#deployment-and-recovery) before restoring older DHCP images. Database dumps do not include memfiles, and allocations made since the lease backup must be reconciled before restoring it.
+
 If you have upgraded to
 [asynchronous peering deletion](#upgrades-that-introduce-asynchronous-peering-deletion),
 do not return to an API that lacks it, even after restoring the database. Fix
@@ -748,12 +764,16 @@ You can narrow an upgrade to particular components with the `--skip-*` flags. `-
 
 The prerequisite phases therefore run on every invocation. That is by design and is cheap: each one is idempotent, and a phase whose inputs have not changed reconciles to the same state and exits quickly.
 
-To upgrade only the NICo Core release without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. Run from the **repository root**, matching what `setup.sh` itself executes:
+### Core-only Helm upgrade
+
+To upgrade only the NICo Core release without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. Ensure the namespaces for enabled API and PXE aliases exist before running Helm. See [Legacy alias namespaces](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#legacy-alias-namespaces).
+
+Set `CORE_VALUES` to your site's complete Core values file and verify the effective DPF setting in the [pre-upgrade checklist](#review-values-file-changes). Run from the **repository root**:
 
 ```bash
 helm upgrade --install nico ./helm \
     -n nico-system \
-    -f helm-prereqs/values/nico-core.yaml \
+    -f "${CORE_VALUES:?Set CORE_VALUES to the site values file}" \
     --set-string global.image.repository="${NICO_IMAGE_REGISTRY}/${NICO_CORE_IMAGE_NAME:-nico}" \
     --set-string global.image.tag="${NICO_CORE_IMAGE_TAG}" \
     --timeout 600s --wait
@@ -762,8 +782,12 @@ helm upgrade --install nico ./helm \
 <Warning>
 This skips the MetalLB CRD handling, DPF management, the `imagepullsecret` upsert the migration Job depends on, and the other prereq phases. Only do this when you are certain those components do not need updating.
 
-**Do not use this command unchanged on a DPF-enabled site**. It omits the
-rendered `[dpf]` block and `nico-api.dpf.rbacCreate=true` values that `setup.sh`
-adds to the single Core deployment. From the repository root, use
-`helm-prereqs/setup.sh -y --skip-rest` instead.
+On a site without DPF, set `[dpf].enabled = false` in the effective Core TOML.
+
+For a separately managed DPF installation, preserve `[dpf].enabled = true`,
+the existing credential source settings and mounts, and
+`nico-api.dpf.rbacCreate=true` when the Core chart manages the DPF RBAC.
+This Helm upgrade leaves the installed DPF operator release in place.
+The `setup.sh -y --skip-rest` reference workflow still runs phase 5b and
+applies its pinned DPF chart and operator image.
 </Warning>

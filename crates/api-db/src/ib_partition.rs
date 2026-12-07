@@ -1024,6 +1024,7 @@ mod tests {
 
         assert_eq!(
             crate::resource_pool::release_by_recorded_owner(
+                &carbide_instrument::Instrumentation::noop(),
                 &pkey_pool,
                 &mut txn,
                 u16::from(pkey),
@@ -1117,6 +1118,7 @@ mod tests {
                         Some(_) => {
                             assert_eq!(
                                 crate::resource_pool::release(
+                                    &carbide_instrument::Instrumentation::noop(),
                                     &pkey_pool,
                                     &mut txn,
                                     pkey.into(),
@@ -1143,6 +1145,7 @@ mod tests {
 
                     let mut txn = pool.txn_begin().await.unwrap();
                     let result = crate::resource_pool::release_by_recorded_owner(
+                        &carbide_instrument::Instrumentation::noop(),
                         &pkey_pool,
                         &mut txn,
                         u16::from(pkey),
@@ -1221,6 +1224,7 @@ mod tests {
             .await
             .unwrap();
         let error = crate::resource_pool::release_by_recorded_owner(
+            &carbide_instrument::Instrumentation::noop(),
             &pkey_pool,
             &mut txn,
             u16::from(pkey),
@@ -1265,6 +1269,7 @@ mod tests {
 
         let mut txn = pool.txn_begin().await.unwrap();
         let error = crate::resource_pool::release_by_recorded_owner(
+            &carbide_instrument::Instrumentation::noop(),
             &pkey_pool,
             &mut txn,
             u16::from(pkey),

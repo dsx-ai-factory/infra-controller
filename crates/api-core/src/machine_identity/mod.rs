@@ -28,7 +28,7 @@ use std::fmt;
 
 use base64::Engine;
 pub(crate) use crypto::{
-    MachineIdentityStoredSecretDecryptionFailed, ReencryptBlobOutcome,
+    MachineIdentityStoredSecretDecryptionFailed, ReencryptBlobOutcome, ReencryptTarget,
     StoredMachineIdentitySecretKind, decrypt_machine_identity_ciphertext,
     decrypt_token_delegation_encrypted_blob, machine_identity_encryption_secret,
     reencrypt_ciphertext_if_needed, token_delegation_credentials,

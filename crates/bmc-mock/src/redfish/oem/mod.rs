@@ -80,14 +80,6 @@ impl BmcVendor {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum State {
-    NvidiaBluefield(nvidia::bluefield::BluefieldState),
-    DellIdrac(dell::idrac::IdracState),
-    Supermicro(supermicro::manager::SupermicroState),
-    Other,
-}
-
 /// Add the firmware's type discriminator to a generated OEM complex value.
 /// The server generator emits OData metadata only for entity types.
 pub(crate) fn object(
@@ -200,6 +192,17 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let uri = response.headers()["location"].to_str().unwrap();
         let scheduled = get(&router, uri).await;
+        let (prefix, id) = uri.rsplit_once("/JID_").unwrap();
+        let alias = router
+            .clone()
+            .oneshot(
+                Request::get(format!("{prefix}/JID_0{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias.status(), StatusCode::NOT_FOUND);
         assert_eq!(scheduled["JobState"], "Scheduled");
         assert_eq!(scheduled["PercentComplete"], 0);
         assert_eq!(scheduled["JobType"], "DellConfiguration");

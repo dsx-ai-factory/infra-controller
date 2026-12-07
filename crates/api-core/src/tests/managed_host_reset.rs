@@ -18,6 +18,7 @@
 //! Operator-requested managed host reset, as reached through
 //! `managed-host reset set|clear|list`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,6 +84,7 @@ async fn reset_preempts_a_pending_instance_reboot(pool: sqlx::PgPool) {
             machine_id: *host.id,
             instance_id: instance.id,
             bmc: before.status.bmc_info.clone(),
+            first_attempt_at: None,
             last_attempt_at: None,
             reconcile_after: None,
         },
@@ -1208,8 +1210,8 @@ async fn reset_completes_while_the_host_carries_a_failure_record(pool: sqlx::PgP
     );
 }
 
-/// Reset must use the controller's configured registry when a tenant and Admin
-/// share a DPU. Only the tenant grant can be returned after Admin acknowledgment.
+/// Targeted Instance cleanup preserves the DPU's Admin grant. A subsequent
+/// reset returns only the tenant grant through the configured provider.
 #[crate::sqlx_test]
 async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
     database: sqlx::PgPool,
@@ -1238,6 +1240,29 @@ async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
         .expect("Admin VPC");
     let (_, tenant_grant) = fixture.attach_vpc_loopback(dpu, tenant).await?;
     let (admin_ip, admin_grant) = fixture.attach_vpc_loopback(dpu, admin).await?;
+
+    // Present the Admin pair as a removed Instance membership to the shared
+    // cleanup path. Only the Admin segment still needs this grant.
+    let mut txn = env.db_txn().await;
+    db::instance::find_by_id_for_update(&mut txn, instance.id)
+        .await?
+        .expect("live loopback owner");
+    let removed = db::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
+        &mut txn,
+        instance.id,
+        &HashSet::from([(dpu, admin)]),
+        &HashSet::new(),
+    )
+    .await?;
+    carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+        &env.api.instrumentation,
+        &env.api.resource_pool_registry,
+        &env.common_pools,
+        &mut txn,
+        removed,
+    )
+    .await?;
+    txn.commit().await?;
 
     // Resume a saved reset. The first iteration switches to Admin networking.
     let reset = ManagedHostState::Reset {

@@ -69,6 +69,51 @@ assert_log_contains() {
 	fi
 }
 
+echo "serial port probes only write to character devices"
+run_serial_port_tests() (
+	local original_function serial_port_function serial_dir scenario port
+	local working_serial_ports=
+	original_function=$(declare -f get_serial_port)
+	# Called by get_serial_port after rebinding its paths below.
+	# shellcheck disable=SC2329
+	uname() { echo x86_64; }
+	for scenario in missing regular console; do
+		serial_dir="$temp_dir/serial-$scenario"
+		mkdir -p "$serial_dir"
+		printf '%s\n' Supermicro >"$serial_dir/vendor"
+		ln -s /dev/null "$serial_dir/console"
+		if [ "$scenario" != console ]; then
+			ln -s /dev/null "$serial_dir/ttyS0"
+		fi
+		if [ "$scenario" == regular ]; then
+			printf '%s\n' 'keep this file' >"$serial_dir/ttyS1"
+		fi
+		# Rebind device and vendor paths without changing /dev/null redirects.
+		serial_port_function=${original_function//\/dev\/\$test_port/$serial_dir/\$test_port}
+		serial_port_function=${serial_port_function//\/dev\/\$serial_port/$serial_dir/\$serial_port}
+		serial_port_function=${serial_port_function//\/sys\/class\/dmi\/id\/sys_vendor/$serial_dir/vendor}
+		eval "$serial_port_function"
+		get_serial_port >"$serial_dir/output" || exit 1
+		if [ "$scenario" == console ]; then
+			assert_eq "$scenario working ports" "" "$working_serial_ports"
+			assert_eq "$scenario selected port" console "$serial_port"
+		else
+			assert_eq "$scenario working ports" ttyS0 "$working_serial_ports"
+			assert_eq "$scenario selected port" ttyS0 "$serial_port"
+		fi
+		for port in ttyS0 ttyS1 ttyAMA0; do
+			if [ "$scenario" == regular ] && [ "$port" == ttyS1 ]; then
+				assert_eq "regular file is unchanged" 'keep this file' "$(cat "$serial_dir/$port")"
+			elif [ "$scenario" == console ] || [ "$port" != ttyS0 ]; then
+				if [ -e "$serial_dir/$port" ] || [ -L "$serial_dir/$port" ]; then
+					fail "$scenario created $port"
+				fi
+			fi
+		done
+	done
+)
+run_serial_port_tests || exit $?
+
 set_blkid_result() {
 	mock_blkid_status=$1
 	mock_blkid_stdout=$2
@@ -228,6 +273,11 @@ assert_parsed_argument \
 	'ds=nocloud-net;s=https://cloud.example/data?token=c=d' \
 	cloud_init_url \
 	'https://cloud.example/data?token=c=d'
+for argument in \
+	'ds=nocloud;s=https://cloud.example/seed/?token=a=b;h=qa-node;i=qa-instance' \
+	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;'; do
+	assert_parsed_argument "$argument" cloud_init_url 'https://cloud.example/seed/?token=a=b'
+done
 
 forge_test_user=
 forge_test_pass=
@@ -618,6 +668,29 @@ run_tls_policy_tests() (
 )
 run_tls_policy_tests || exit $?
 
+echo "cloud-init document URLs accept seed URLs with or without a trailing slash"
+run_cloud_init_url_tests() (
+	local cloud_init_function
+	cloud_init_function=$(declare -f add_cloud_init)
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-url-root}"
+	curl_download() {
+		printf '%s\n' "$1" >>"$temp_dir/cloud-url-requests"
+	}
+	local seed_url expected_requests
+	expected_requests=$(printf '%s\n' \
+		https://cloud.example/seed/user-data \
+		https://cloud.example/seed/meta-data \
+		https://cloud.example/seed/network-config)
+	for seed_url in https://cloud.example/seed https://cloud.example/seed/; do
+		cloud_init_url=$seed_url
+		: >"$temp_dir/cloud-url-requests"
+		add_cloud_init >/dev/null || exit 1
+		assert_eq "$seed_url document requests" "$expected_requests" \
+			"$(cat "$temp_dir/cloud-url-requests")"
+	done
+)
+run_cloud_init_url_tests || exit $?
+
 # Exercise main's cloud-init failure branch with all disk operations replaced.
 # Keep the real cloud-init downloader and its curl/tee status handling.
 echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
@@ -866,7 +939,7 @@ assert_eq "override source" "override" "$boot_part_source"
 assert_log_contains "Resolved /boot from bootfs_uuid=boot-override to /dev/targetp2"
 bootfs_uuid=
 
-echo "modify_grub_template: preserves ordinary and exported kernel assignments"
+echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
 (
 	grub_root="$temp_dir/grub-root"
 	mkdir -p "$grub_root/etc/default"
@@ -874,16 +947,31 @@ echo "modify_grub_template: preserves ordinary and exported kernel assignments"
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
-	for assignment_prefix in '' 'export '; do
+	grub_marker="$grub_root/substitution-executed"
+	while IFS='|' read -r assignment expected_args; do
 		grub_file="$grub_root/etc/default/grub"
-		printf '%s\n' "${assignment_prefix}GRUB_CMDLINE_LINUX=\"loglevel=3\"" >"$grub_file"
+		printf '%s\n' "$assignment" >"$grub_file"
 		bash -n "$grub_file" || fail "GRUB input is not valid shell"
 		modify_grub_template
-		bash -n "$grub_file" || fail "rewritten ${assignment_prefix}assignment is not valid shell"
-		assert_eq "${assignment_prefix}kernel assignment" \
-			'GRUB_CMDLINE_LINUX="loglevel=3 console=tty0 console=ttyS0,115200"' \
+		bash -n "$grub_file" || fail "rewritten [$assignment] is not valid shell"
+		assert_eq "rewrite of [$assignment]" \
+			"GRUB_CMDLINE_LINUX=\"$expected_args console=tty0 console=ttyS0,115200\"" \
 			"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
-	done
+	done <<-'CASES'
+	GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
+	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
+	GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet"|some_option=\" #suffix\" quiet
+	export GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet" # discard this comment|some_option=\" #suffix\" quiet
+	GRUB_CMDLINE_LINUX="some_option=value\\" # discard this comment|some_option=value\\
+	GRUB_CMDLINE_LINUX="$(printf " #tag") quiet"|$(printf " #tag") quiet
+	export GRUB_CMDLINE_LINUX="$(printf "%s" "$(printf " #tag")") quiet" # discard "this" comment|$(printf "%s" "$(printf " #tag")") quiet
+	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
+	CASES
+	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
@@ -971,6 +1059,57 @@ if get_distro_image >/dev/null 2>&1; then
 	fail "get_distro_image succeeded when the checksum was missing"
 fi
 assert_log_contains "not found in"
+
+for distro_name in ubuntu debian; do
+	case "$distro_name" in
+		ubuntu)
+			distro_version=22.04
+			image_name="ubuntu-22.04-server-cloudimg-$distro_arch.img"
+			digest_tool=sha256sum
+			;;
+		debian)
+			distro_version=12
+			image_name="debian-12-generic-$distro_arch-daily.qcow2"
+			digest_tool=sha512sum
+			;;
+	esac
+	printf 'target image\n' >"$image_name"
+	printf 'old image\n' >"$image_name.old"
+	good_digest=$("$digest_tool" "$image_name")
+	good_digest=${good_digest%% *}
+	bad_digest=$("$digest_tool" "$image_name.old")
+	bad_digest=${bad_digest%% *}
+	for manifest_case in neighbour text binary missing; do
+		echo "get_distro_image: $distro_name checksum $manifest_case"
+		marker='*'
+		if [ "$manifest_case" == text ]; then
+			marker=' '
+		fi
+		curl() {
+			: >shafile
+			if [ "$manifest_case" == neighbour ] || [ "$manifest_case" == missing ]; then
+				printf '%s *%s.old\n' "$bad_digest" "$image_name" >>shafile
+			fi
+			if [ "$manifest_case" != missing ]; then
+				printf '%s %s%s\n' "$good_digest" "$marker" "$image_name" >>shafile
+			fi
+		}
+		if [ "$manifest_case" == missing ]; then
+			if get_distro_image >/dev/null 2>&1; then
+				fail "$distro_name accepted a neighbouring filename without an exact entry"
+			fi
+			assert_eq "$distro_name missing checksum" "" "$image_sha"
+			assert_log_contains "Checksum for $image_name not found in"
+		else
+			get_distro_image >/dev/null 2>&1 || fail "$distro_name checksum lookup failed"
+			assert_eq "$distro_name $manifest_case checksum line" \
+				"$good_digest $marker$image_name" "$image_sha"
+			# Match main's argument splitting of the manifest line.
+			# shellcheck disable=SC2086
+			verify_sha $image_sha >/dev/null 2>&1 || fail "$distro_name image verification failed"
+		fi
+	done
+done
 
 popd >/dev/null || fail "cannot leave $distro_workdir"
 unset -f curl

@@ -275,7 +275,7 @@ pub(super) async fn advance_bios_config_job(
                         retry_count: info.retry_count,
                     }))
                 }
-                OperationStatus::Running => Err(StateHandlerError::GenericError(eyre!(
+                OperationStatus::Running { .. } => Err(StateHandlerError::GenericError(eyre!(
                     "waiting for BIOS job {job_id} to be scheduled; current state: {job_status:?}"
                 ))),
             }
@@ -339,7 +339,7 @@ pub(super) async fn advance_bios_config_job(
                     )?
                     .into())
                 }
-                OperationStatus::Running | OperationStatus::AwaitingReset => {
+                OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
                     Err(StateHandlerError::GenericError(eyre!(
                         "waiting for BIOS job {job_id} to complete; current state: {job_status:?}"
                     )))
