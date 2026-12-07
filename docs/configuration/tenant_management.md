@@ -1131,7 +1131,7 @@ The first instance is easiest via TUI because `interfaces[]` is array-typed:
 ```bash
 nicocli tui
 > instance create
-# VPC -> Machine -> name -> OS (or iPXE script) -> VPC prefix -> SSH key groups (optional)
+# VPC -> Machine -> name -> OS or iPXE script/URL -> VPC prefix -> SSH key groups (optional)
 ```
 
 For automation, use `--data-file` -- see the Launching an Instance section above.
