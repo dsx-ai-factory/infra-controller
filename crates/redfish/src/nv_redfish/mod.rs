@@ -625,6 +625,7 @@ fn build_mutual_client(
         attempt.follow()
     });
     let mut builder = reqwest::Client::builder()
+        .tls_backend_rustls()
         .identity(identity)
         .redirect(redirect_policy)
         .timeout(Duration::from_secs(120))
