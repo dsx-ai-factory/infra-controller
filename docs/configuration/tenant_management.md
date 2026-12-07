@@ -440,9 +440,9 @@ The system validates that enough machines of the specified instance type are ava
 
 ### IP Blocks
 
-A Network Allocation allocates a sub-block from a Site IP Block, the provider-owned parent range at that Site, and creates a Tenant IP Block. The tenant can then use that allocated block for VPC Prefixes or Subnets, depending on the VPC's network virtualization type. The parent Site IP Block must be `Ready` for allocation.
+A network allocation creates a tenant IP block from a provider-owned site IP block. The tenant can use the allocated range for VPC prefixes or subnets, depending on the VPC’s network virtualization type. The parent site IP block must be `Ready`.
 
-NICo automatically creates Site IP Blocks for prefixes listed in the Site's `site_fabric_prefixes` configuration, when the Site reports its configuration. List the existing blocks first:
+After the Site Agent upgrade, NICo reconciles site IP blocks from the agent’s inventory of configured `site_fabric_prefixes`. NICo can adopt a manually created block whose range and routing type match a fabric prefix. Removing that prefix can move the block to `Deleting` and block new allocations. For details, refer to [Creating Site IP Blocks](/infra-controller/rest-api-reference/getting-started#creating-site-ip-blocks). List the existing blocks first:
 
 ```bash
 nicocli ip-block list --site-id <site-uuid> --output table
