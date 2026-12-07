@@ -1205,10 +1205,11 @@ fn build_dpf_init_config(
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|err| {
-        eyre::eyre!(
+        let context = format!(
             "invalid {} DPF initialization configuration: {err}",
             deployment.deployment_name
-        )
+        );
+        eyre::Report::new(err).wrap_err(context)
     })
 }
 
@@ -2403,6 +2404,7 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }
@@ -2514,7 +2516,6 @@ async fn initialize_and_start_controllers<'a>(
                 SpdmStateHandlerServices {
                     instrumentation: api_service.instrumentation.clone(),
                     db_pool: db_pool.clone(),
-                    redfish_client_pool: shared_redfish_pool.clone(),
                     bmc_connector: BmcConnector::new(
                         shared_redfish_pool.clone(),
                         driver_connector.clone(),

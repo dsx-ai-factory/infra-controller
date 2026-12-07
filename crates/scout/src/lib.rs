@@ -81,6 +81,10 @@ pub enum CarbideClientError {
     #[error("registration error: {0}")]
     RegistrationError(#[from] carbide_host_support::registration::RegistrationError),
 
+    /// Core rolled back the quote. Restart registration with a fresh challenge.
+    #[error("attestation quote aborted: {0}")]
+    AttestQuoteAborted(#[source] tonic::Status),
+
     #[error("subprocess failed: {0}")]
     SubprocessError(#[from] CmdError),
 

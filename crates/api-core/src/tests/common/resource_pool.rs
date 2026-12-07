@@ -553,7 +553,7 @@ impl RemotePoolFixture {
             let (result, logs) = capture_logs_async(db::resource_pool::reconcile_pool_defs(
                 &mut txn,
                 &self.definitions,
-                &carbide_instrument::Instrumentation::noop(),
+                &self.env.api.instrumentation,
             ))
             .await;
             result?;
@@ -572,6 +572,7 @@ impl RemotePoolFixture {
                 self.env.api.work_lock_manager_handle.clone(),
             )
             .with_resource_pool_registry(registry)
+            .with_instrumentation(self.env.api.instrumentation.clone())
             .with_endpoint_explorer(self.env.endpoint_explorer.clone())
             .with_runtime_config(self.env.config.clone())
             .build(),

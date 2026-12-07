@@ -18,21 +18,28 @@
 use std::sync::Arc;
 
 use bmc_drivers::CatalogError;
-use bmc_platform::{Attestation, PlatformError};
+use bmc_platform::{Attestation, EvidenceProgress, OperationReference, PlatformError};
 use bmc_runtime::BoundDriver;
 use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::Redfish;
+use libredfish::model::Message as LibredfishTaskMessage;
 use libredfish::model::component_integrity::{
     CaCertificate as LibredfishCaCertificate, ComponentIntegrity as LibredfishComponentIntegrity,
+    Evidence as LibredfishEvidence,
 };
 use libredfish::model::software_inventory::SoftwareInventory as LibredfishSoftwareInventory;
+use libredfish::model::task::{Task as LibredfishTask, TaskState as LibredfishTaskState};
+use nv_redfish::component_integrity::SpdmGetSignedMeasurementsResponse;
 use nv_redfish::schema::certificate::Certificate;
 use nv_redfish::schema::component_integrity::ComponentIntegrity;
+use nv_redfish::schema::message::Message;
 use nv_redfish::schema::software_inventory::SoftwareInventory;
+use nv_redfish::schema::task::TaskState;
 use serde_json::{Value, json};
 
 use crate::BackendBmc;
 use crate::convert::platform_error;
+use crate::status::{redfish_task, redfish_task_id};
 
 impl BackendBmc {
     /// See [`bmc_runtime::ConnectedBmc::attestation`].
@@ -40,6 +47,43 @@ impl BackendBmc {
         match self {
             Self::Libredfish(client) => Ok(BackendAttestation::Libredfish(client.as_ref())),
             Self::Drivers(bmc) => bmc.attestation().map(BackendAttestation::Drivers),
+        }
+    }
+}
+
+/// Task details observed by libredfish when polling a pending evidence Task.
+/// Removed with `bmc-backend`.
+#[derive(Debug, Default)]
+pub struct BackendPendingTask {
+    pub state: Option<TaskState>,
+    pub percent_complete: Option<i64>,
+    pub messages: Vec<Message>,
+}
+
+/// [`EvidenceProgress`] enriched with libredfish's Task details while
+/// `bmc-backend` exists.
+#[derive(Debug)]
+pub enum BackendEvidenceProgress {
+    Ready(SpdmGetSignedMeasurementsResponse),
+    Pending {
+        reference: OperationReference,
+        task: Option<BackendPendingTask>,
+    },
+    Failed {
+        state: TaskState,
+        messages: Vec<Message>,
+    },
+}
+
+impl From<EvidenceProgress> for BackendEvidenceProgress {
+    fn from(progress: EvidenceProgress) -> Self {
+        match progress {
+            EvidenceProgress::Ready(measurements) => Self::Ready(measurements),
+            EvidenceProgress::Pending(reference) => Self::Pending {
+                reference,
+                task: None,
+            },
+            EvidenceProgress::Failed { state, messages } => Self::Failed { state, messages },
         }
     }
 }
@@ -116,6 +160,136 @@ impl BackendAttestation<'_> {
             }
             Self::Drivers(attestation) => attestation.ca_certificate(component_id).await,
         }
+    }
+
+    /// See [`Attestation::request_evidence`].
+    ///
+    /// libredfish posts to `evidence_target`, which discovery recorded;
+    /// drivers resolve the action from `component_id` and ignore
+    /// `evidence_target`.
+    pub async fn request_evidence(
+        &self,
+        component_id: &str,
+        nonce: &[u8],
+        evidence_target: Option<&str>,
+    ) -> Result<BackendEvidenceProgress, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                let Some(url) = evidence_target else {
+                    return Err(PlatformError::Unsupported);
+                };
+                let nonce_hex = hex::encode(nonce);
+                let task = client
+                    .trigger_evidence_collection(url, &nonce_hex)
+                    .await
+                    .map_err(platform_error)?;
+                Ok(BackendEvidenceProgress::Pending {
+                    reference: redfish_task(&task.id),
+                    task: None,
+                })
+            }
+            Self::Drivers(attestation) => attestation
+                .request_evidence(component_id, nonce)
+                .await
+                .map(BackendEvidenceProgress::from),
+        }
+    }
+
+    /// See [`Attestation::poll_evidence`].
+    ///
+    /// libredfish reads the Task and, once completed, fetches the signed
+    /// measurements from `evidence_target`; drivers follow the task's
+    /// recorded result location and ignore `evidence_target`.
+    pub async fn poll_evidence(
+        &self,
+        pending: &OperationReference,
+        evidence_target: Option<&str>,
+    ) -> Result<BackendEvidenceProgress, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                let task_id = redfish_task_id(pending).ok_or(PlatformError::Unsupported)?;
+                let task = client.get_task(&task_id).await.map_err(platform_error)?;
+                if matches!(task.task_state, Some(LibredfishTaskState::Completed)) {
+                    let Some(url) = evidence_target else {
+                        return Err(PlatformError::Unsupported);
+                    };
+                    let evidence = client.get_evidence(url).await.map_err(platform_error)?;
+                    return Ok(BackendEvidenceProgress::Ready(evidence_from_libredfish(
+                        evidence,
+                    )));
+                }
+                Ok(libredfish_task_progress(pending, task))
+            }
+            Self::Drivers(attestation) => attestation
+                .poll_evidence(pending)
+                .await
+                .map(BackendEvidenceProgress::from),
+        }
+    }
+}
+
+fn evidence_from_libredfish(evidence: LibredfishEvidence) -> SpdmGetSignedMeasurementsResponse {
+    SpdmGetSignedMeasurementsResponse {
+        certificate: None,
+        hashing_algorithm: evidence.hashing_algorithm,
+        oem: None,
+        public_key: None,
+        signed_measurements: evidence.signed_measurements,
+        signing_algorithm: evidence.signing_algorithm,
+        version: evidence.version,
+    }
+}
+
+fn task_state_from_libredfish(state: LibredfishTaskState) -> TaskState {
+    match state {
+        LibredfishTaskState::New => TaskState::New,
+        LibredfishTaskState::Starting => TaskState::Starting,
+        LibredfishTaskState::Running => TaskState::Running,
+        LibredfishTaskState::Suspended => TaskState::Suspended,
+        LibredfishTaskState::Interrupted => TaskState::Interrupted,
+        LibredfishTaskState::Pending => TaskState::Pending,
+        LibredfishTaskState::Stopping => TaskState::Stopping,
+        LibredfishTaskState::Completed => TaskState::Completed,
+        LibredfishTaskState::Killed => TaskState::Killed,
+        LibredfishTaskState::Exception => TaskState::Exception,
+        LibredfishTaskState::Service => TaskState::Service,
+        LibredfishTaskState::Cancelling => TaskState::Cancelling,
+        LibredfishTaskState::Cancelled => TaskState::Cancelled,
+    }
+}
+
+fn task_messages_from_libredfish(messages: Vec<LibredfishTaskMessage>) -> Vec<Message> {
+    messages
+        .into_iter()
+        .filter_map(|message| {
+            serde_json::from_value::<Message>(json!({
+                "MessageId": message.message_id,
+                "Message": message.message,
+                "MessageArgs": message.message_args,
+            }))
+            .ok()
+        })
+        .collect()
+}
+
+fn libredfish_task_progress(
+    pending: &OperationReference,
+    task: LibredfishTask,
+) -> BackendEvidenceProgress {
+    let state = task.task_state.map(task_state_from_libredfish);
+    let messages = task_messages_from_libredfish(task.messages);
+    match state {
+        Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => {
+            BackendEvidenceProgress::Failed { state, messages }
+        }
+        other => BackendEvidenceProgress::Pending {
+            reference: pending.clone(),
+            task: Some(BackendPendingTask {
+                state: other,
+                percent_complete: task.percent_complete.map(i64::from),
+                messages,
+            }),
+        },
     }
 }
 
@@ -320,5 +494,70 @@ mod tests {
             converted.version.as_ref().and_then(Option::as_deref),
             Some("96.00.89.00.01")
         );
+    }
+
+    #[test]
+    fn converts_libredfish_evidence_and_task_progress() {
+        let evidence = LibredfishEvidence {
+            hashing_algorithm: "TPM_ALG_SHA_384".to_string(),
+            signed_measurements: "bWVhc3VyZW1lbnRz".to_string(),
+            signing_algorithm: "TPM_ALG_ECDSA_ECC_NIST_P384".to_string(),
+            version: "1.1".to_string(),
+        };
+        let converted = evidence_from_libredfish(evidence);
+        assert_eq!(converted.hashing_algorithm, "TPM_ALG_SHA_384");
+        assert_eq!(converted.signed_measurements, "bWVhc3VyZW1lbnRz");
+        assert_eq!(converted.signing_algorithm, "TPM_ALG_ECDSA_ECC_NIST_P384");
+        assert_eq!(converted.version, "1.1");
+
+        let reference = redfish_task("95");
+        let task = |state: Option<&str>, percent_complete: Option<u32>| {
+            let mut body = json!({
+                "@odata.id": "/redfish/v1/TaskService/Tasks/95",
+                "@odata.type": "#Task.v1_7_0.Task",
+                "Id": "95",
+                "Name": "Task 95",
+                "Messages": [{
+                    "MessageId": "Base.1.0.GeneralError",
+                    "Message": "collection detail",
+                    "MessageArgs": [],
+                }],
+            });
+            if let Some(state) = state {
+                body["TaskState"] = json!(state);
+            }
+            if let Some(percent) = percent_complete {
+                body["PercentComplete"] = json!(percent);
+            }
+            serde_json::from_value::<LibredfishTask>(body).expect("libredfish Task")
+        };
+
+        match libredfish_task_progress(&reference, task(Some("Running"), Some(42))) {
+            BackendEvidenceProgress::Pending {
+                reference: got_ref,
+                task: Some(detail),
+            } => {
+                assert_eq!(got_ref, reference);
+                assert_eq!(detail.state, Some(TaskState::Running));
+                assert_eq!(detail.percent_complete, Some(42));
+                assert_eq!(detail.messages.len(), 1);
+            }
+            other => panic!("expected Pending with task detail, got {other:?}"),
+        }
+
+        match libredfish_task_progress(&reference, task(None, None)) {
+            BackendEvidenceProgress::Pending {
+                task: Some(detail), ..
+            } => assert_eq!(detail.state, None),
+            other => panic!("expected Pending with missing state, got {other:?}"),
+        }
+
+        match libredfish_task_progress(&reference, task(Some("Exception"), None)) {
+            BackendEvidenceProgress::Failed { state, messages } => {
+                assert_eq!(state, TaskState::Exception);
+                assert_eq!(messages.len(), 1);
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }
