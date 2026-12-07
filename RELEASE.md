@@ -328,10 +328,7 @@ regardless of the patch level or the target:
   [What Is Explicitly Not Guaranteed][not-guaranteed]). Crossing minors outside
   the support window carries the highest risk of an incompatible schema.
 
-Support is evaluated against the tier assignments at the time of the upgrade.
-When v2.0 was EOL, v2.0 → v2.1 was a supported move because v2.1 was Maintenance
-or Current. After a newer minor ships, v2.0 is older than EOL and that path is no
-longer covered.
+Support depends on the release tiers in effect when you upgrade.
 
 In this example, if v2.4 becomes Current, each existing minor moves down one tier
 and v2.1 falls out of the support window:
