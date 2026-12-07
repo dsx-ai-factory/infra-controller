@@ -1229,6 +1229,15 @@ pub(super) fn managed_host_ipv4_loopback(
     }
 }
 
+/// Whether DHCP for this config needs an IPv4 PXE address: the managed host has an IPv4
+/// loopback, so the DHCPv4 server config requires one.
+pub(super) fn dhcp_needs_ipv4_pxe(network_config: &rpc::ManagedHostNetworkConfigResponse) -> bool {
+    network_config
+        .managed_host_config
+        .as_ref()
+        .is_some_and(|config| matches!(managed_host_ipv4_loopback(config), Ok(Some(_))))
+}
+
 /// Build the same DHCP options for file and gRPC delivery.
 fn build_dhcp_server_config(
     network_config: &rpc::ManagedHostNetworkConfigResponse,
