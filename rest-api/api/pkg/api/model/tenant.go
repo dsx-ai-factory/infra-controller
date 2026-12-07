@@ -47,7 +47,7 @@ type APITenant struct {
 	// Capabilities is the deprecated tenant-wide compatibility object
 	Capabilities *APITenantCapabilities `json:"capabilities"`
 	// Deprecations is the list of deprecations for the Tenant
-	Deprecations []APIDeprecation `json:"deprecations"`
+	Deprecations []APIDeprecation `json:"deprecations,omitempty"`
 }
 
 // NewAPITenant accepts a DB layer Tenant object and the deprecated tenant-wide
@@ -92,7 +92,7 @@ type APITenantSummary struct {
 	// Capabilities is retained as an empty compatibility object in summaries
 	Capabilities *APITenantCapabilities `json:"capabilities"`
 	// Deprecations is the list of deprecations for the Tenant
-	Deprecations []APIDeprecation `json:"deprecations"`
+	Deprecations []APIDeprecation `json:"deprecations,omitempty"`
 }
 
 // NewAPITenantSummary accepts a DB layer APITenantSummary object returns an API layer object

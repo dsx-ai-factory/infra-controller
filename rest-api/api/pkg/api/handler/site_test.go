@@ -816,7 +816,31 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 			name:    "a Site association does not authorize another provider to renew the registration token",
 			fields:  fields{dbSession: dbSession, cfg: cfg},
 			args:    args{site: st5, org: mOrg, user: mu, reqData: &model.APISiteUpdateRequest{RenewRegistrationToken: cutil.GetPtr(true)}},
-			wantErr: true, wantRespCode: http.StatusForbidden, respMessage: "Only the Site's Infrastructure Provider can renew its registration token",
+			wantErr: true, wantRespCode: http.StatusForbidden, respMessage: "Only the Infrastructure Provider owning the Site may modify Site attributes",
+		},
+		{
+			name:    "a Site association does not authorize another provider to modify Site attributes",
+			fields:  fields{dbSession: dbSession, cfg: cfg},
+			args:    args{site: st5, org: mOrg, user: mu, reqData: &model.APISiteUpdateRequest{Description: cutil.GetPtr("Updated by another provider")}},
+			wantErr: true, wantRespCode: http.StatusForbidden, respMessage: "Only the Infrastructure Provider owning the Site may modify Site attributes",
+		},
+		{
+			name:    "a Tenant with a Site association cannot submit an empty Site update",
+			fields:  fields{dbSession: dbSession, cfg: cfg},
+			args:    args{site: st, org: tnOrg, user: tnu, reqData: &model.APISiteUpdateRequest{}},
+			wantErr: true, wantRespCode: http.StatusForbidden, respMessage: "User does not have Provider role with org",
+		},
+		{
+			name:    "a Tenant with a Site association cannot modify Site contact",
+			fields:  fields{dbSession: dbSession, cfg: cfg},
+			args:    args{site: st, org: tnOrg, user: tnu, reqData: &model.APISiteUpdateRequest{Contact: &model.APISiteContact{Email: "tenant@example.com"}}},
+			wantErr: true, wantRespCode: http.StatusForbidden, respMessage: "User does not have Provider role with org",
+		},
+		{
+			name:    "a Tenant is rejected before a missing Site is looked up",
+			fields:  fields{dbSession: dbSession, cfg: cfg},
+			args:    args{site: &cdbm.Site{ID: uuid.New()}, org: tnOrg, user: tnu, reqData: &model.APISiteUpdateRequest{}},
+			wantErr: true, wantRespCode: http.StatusForbidden, respMessage: "User does not have Provider role with org",
 		},
 		{
 			name:         "missing Site returns not found",
@@ -833,7 +857,7 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 				Capabilities: &model.APISiteCapabilitiesUpdateRequest{TenantSitePrefix: cutil.GetPtr(true)},
 			}},
 			wantErr: true, wantRespCode: http.StatusForbidden,
-			respMessage:        "Only the Site's Infrastructure Provider can modify tenantSitePrefix",
+			respMessage:        "Only the Infrastructure Provider owning the Site may modify Site attributes",
 			verifyTenantPrefix: true,
 		},
 		{
@@ -999,7 +1023,7 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 			wantStatus: cutil.GetPtr(cdbm.SiteStatusRegistered),
 		},
 		{
-			name: "test Site update API endpoint failure by Tenant, configuring serial console SSH keys is no longer supported",
+			name: "test Site update API endpoint failure by Tenant configuring serial console SSH keys",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        &tmocks.Client{},
@@ -1015,10 +1039,12 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 			},
 			csmEnabled:         true,
 			wantErr:            true,
+			wantRespCode:       http.StatusForbidden,
+			respMessage:        "User does not have Provider role with org",
 			verifyChildSpanner: false,
 		},
 		{
-			name: "test Site update API endpoint failure by Tenant, changing Provider specific attributes not allowed",
+			name: "test Site update API endpoint failure by Tenant changing Provider specific attributes",
 			fields: fields{
 				dbSession: dbSession,
 				tc:        &tmocks.Client{},
@@ -1035,6 +1061,8 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 			},
 			csmEnabled:         true,
 			wantErr:            true,
+			wantRespCode:       http.StatusForbidden,
+			respMessage:        "User does not have Provider role with org",
 			verifyChildSpanner: false,
 		},
 		{

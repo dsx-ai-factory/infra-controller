@@ -152,11 +152,7 @@ func (o *FirmwareInventoryEntry) UnmarshalJSON(data []byte) (err error) {
 	// This validates that all required properties are included in the JSON object
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"inventoryId",
-		"component",
-		"error",
-	}
+	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
 
@@ -166,16 +162,19 @@ func (o *FirmwareInventoryEntry) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"inventoryId": {},
-		"component":   {},
-		"error":       {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["inventoryId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "inventoryId")
+	}
+	if _, exists := allProperties["component"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "component")
+	}
+	if _, exists := allProperties["error"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "error")
 	}
 
 	varFirmwareInventoryEntry := _FirmwareInventoryEntry{}

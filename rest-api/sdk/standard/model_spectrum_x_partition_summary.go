@@ -31,7 +31,7 @@ type SpectrumXPartitionSummary struct {
 	// ID of the Site the Partition belongs to
 	SiteId string `json:"siteId"`
 	// VXLAN Network Identifier allocated for the Partition
-	Vni NullableInt32 `json:"vni,omitempty"`
+	Vni NullableInt32 `json:"vni"`
 	// Status of the SpectrumX Partition
 	Status string `json:"status"`
 }
@@ -42,11 +42,12 @@ type _SpectrumXPartitionSummary SpectrumXPartitionSummary
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSpectrumXPartitionSummary(id string, name string, siteId string, status string) *SpectrumXPartitionSummary {
+func NewSpectrumXPartitionSummary(id string, name string, siteId string, vni NullableInt32, status string) *SpectrumXPartitionSummary {
 	this := SpectrumXPartitionSummary{}
 	this.Id = id
 	this.Name = name
 	this.SiteId = siteId
+	this.Vni = vni
 	this.Status = status
 	return &this
 }
@@ -131,16 +132,18 @@ func (o *SpectrumXPartitionSummary) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetVni returns the Vni field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVni returns the Vni field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *SpectrumXPartitionSummary) GetVni() int32 {
-	if o == nil || IsNil(o.Vni.Get()) {
+	if o == nil || o.Vni.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.Vni.Get()
 }
 
-// GetVniOk returns a tuple with the Vni field value if set, nil otherwise
+// GetVniOk returns a tuple with the Vni field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXPartitionSummary) GetVniOk() (*int32, bool) {
@@ -150,28 +153,9 @@ func (o *SpectrumXPartitionSummary) GetVniOk() (*int32, bool) {
 	return o.Vni.Get(), o.Vni.IsSet()
 }
 
-// HasVni returns a boolean if a field has been set.
-func (o *SpectrumXPartitionSummary) HasVni() bool {
-	if o != nil && o.Vni.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVni gets a reference to the given NullableInt32 and assigns it to the Vni field.
+// SetVni sets field value
 func (o *SpectrumXPartitionSummary) SetVni(v int32) {
 	o.Vni.Set(&v)
-}
-
-// SetVniNil sets the value for Vni to be an explicit nil
-func (o *SpectrumXPartitionSummary) SetVniNil() {
-	o.Vni.Set(nil)
-}
-
-// UnsetVni ensures that no value is present for Vni, not even an explicit nil
-func (o *SpectrumXPartitionSummary) UnsetVni() {
-	o.Vni.Unset()
 }
 
 // GetStatus returns the Status field value
@@ -211,9 +195,7 @@ func (o SpectrumXPartitionSummary) ToMap() (map[string]interface{}, error) {
 	toSerialize["id"] = o.Id
 	toSerialize["name"] = o.Name
 	toSerialize["siteId"] = o.SiteId
-	if o.Vni.IsSet() {
-		toSerialize["vni"] = o.Vni.Get()
-	}
+	toSerialize["vni"] = o.Vni.Get()
 	toSerialize["status"] = o.Status
 	return toSerialize, nil
 }
@@ -241,6 +223,9 @@ func (o *SpectrumXPartitionSummary) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["vni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vni")
 	}
 
 	varSpectrumXPartitionSummary := _SpectrumXPartitionSummary{}

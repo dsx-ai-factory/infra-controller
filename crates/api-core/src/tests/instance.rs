@@ -4902,6 +4902,12 @@ async fn test_service_vpc_allocator_persists_both_link_families(
 
 /// Verifies the enabled IPv6 coordinator path persists a /127 endpoint and normalized address,
 /// proving deployment-family admission reaches the transactional service allocator.
+/// Skips a persisted multicast pool ordered before usable capacity so old prefix admission cannot
+/// supply multicast addresses to a new IPv6 service endpoint.
+///
+/// # Arguments
+/// * `_` - Pool options supplied by the harness but unused by this test.
+/// * `options` - Connection settings used to create the retained IPv6 allocation fixture.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
     _: PgPoolOptions,
@@ -4961,6 +4967,39 @@ async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
         .clone()
         .expect("IPv6 coordinator host has an instance");
 
+    // Commit multicast capacity ahead of the usable UUIDv4 prefix in allocation order; direct
+    // persistence isolates selection from prefix admission, and UUIDv4 makes the preceding ID safe.
+    let multicast_prefix_id =
+        uuid::Uuid::from_u128(uuid::Uuid::from(parent_id).as_u128() - 1).into();
+    let mut prefix_creation = env.pool.txn_begin().await?;
+    let vpc_version = db::vpc::find_by(
+        &mut prefix_creation,
+        ObjectColumnFilter::One(db::vpc::IdColumn, &service_vpc_id),
+    )
+    .await?
+    .pop()
+    .expect("service VPC remains stored")
+    .version;
+    db::vpc_prefix::persist(
+        model::vpc_prefix::NewVpcPrefix {
+            id: multicast_prefix_id,
+            site_prefix_id: None,
+            vpc_id: service_vpc_id,
+            overlap_vpc_id: None,
+            config: VpcPrefixConfig {
+                prefix: "ff3e:42::/126".parse()?, // Keep family, width, and canonical form eligible.
+            },
+            metadata: Metadata {
+                name: "persisted multicast service pool".to_string(),
+                ..Default::default()
+            },
+        },
+        vpc_version,
+        &mut prefix_creation,
+    )
+    .await?;
+    prefix_creation.commit().await?;
+
     // Allocate and write through `update_service_network_config`, as complete updates do.
     let mut allocation = env.pool.txn_begin().await?;
     let network =
@@ -5019,6 +5058,13 @@ async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
         .pop()
         .expect("IPv6 service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
+    // Re-read the lower-ID multicast pool to prove successful allocation left its cursor untouched.
+    let multicast_parent =
+        db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[multicast_prefix_id])
+            .await?
+            .pop()
+            .expect("rejected multicast pool remains stored");
+    assert_eq!(multicast_parent.status.last_used_prefix, None);
 
     Ok(())
 }
@@ -9024,9 +9070,9 @@ async fn test_allocate_and_update_network_config_instance(
         rpc::SyncState::Synced
     );
 
-    // Seed one valid attachment, service interface, segment, prefix, and address directly because
-    // the production implementation gate rejects
-    // activation, then move its attachment to the terminating state exercised below.
+    // Seed one valid attachment, service interface, segment, prefix, and address directly to isolate
+    // host-network replacement from service activation, then move its attachment to the terminating
+    // state exercised below.
     create_fixture_tenant(&env, "best_org").await.unwrap();
     let service = create_networked_dpf_service(&env, "pending-host-network-service")
         .await
@@ -12502,8 +12548,14 @@ async fn test_allocate_instance_activates_service_vpc_and_preserves_host_network
     Ok(())
 }
 
-/// Verifies an older client's empty VPC selection cannot bypass the networked-service
-/// implementation gate for IPv6 because the deferred family must leave no committed instance.
+/// Verifies an older client's empty IPv6 VPC selection fails cardinality validation so no
+/// partially configured service attachment can be committed.
+///
+/// # Arguments
+/// * `_` - Pool options supplied by SQLx and intentionally unused because the test creates
+///   its pool from `options`.
+/// * `options` - Connection settings used to create the pool for allocation and committed-Instance
+///   absence checks.
 #[crate::sqlx_test]
 async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
     _: PgPoolOptions,
@@ -12511,11 +12563,9 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Enable DPF registration and prepare a host that must remain unassigned.
     let pool = PgPoolOptions::new().connect_with(options).await?;
-    let mut config = get_config();
-    config.dpf.enabled = true;
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let env = create_service_vpc_coordinator_test_env(pool).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
-    let managed_host = create_managed_host(&env).await;
+    let managed_host = create_service_vpc_test_host(&env).await?;
     let requested_instance_id = InstanceId::new();
 
     // Register a service whose one declared interface requires a VPC selection.
@@ -12535,7 +12585,7 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
         .create_dpu_extension_service(Request::new(rpc::forge::CreateDpuExtensionServiceRequest {
             dpu_target: Some(rpc::forge::DpuExtensionServiceDpuTarget::All as i32),
             service_vpc_interfaces: vec![rpc::forge::ServiceVpcInterfaceRequirement {
-                // Reach the binary support gate for the unsupported family.
+                // Require one IPv6 VPC selection even when the client omits the repeated field.
                 address_family: rpc::forge::ServiceVpcAddressFamily::Ipv6 as i32,
             }],
             service_id: None,
@@ -12551,7 +12601,10 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
         .await?
         .into_inner();
 
-    // The empty repeated field must not bypass the binary's fail-closed implementation guard.
+    // Mark only registration readiness so the request reaches VPC selection validation.
+    mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
+
+    // Reject the incomplete selection before the allocation transaction can commit.
     let error = env
         .api
         .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
@@ -12584,10 +12637,11 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
         }))
         .await
         .expect_err("networked attachment without a VPC must be rejected");
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        error.message(),
-        "service VPC attachment is unavailable until network resource reconciliation is implemented"
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error
+            .message()
+            .contains("requires 1 service VPC selections but received 0")
     );
 
     // Re-read through the public API to prove the rejected transaction committed no instance.
@@ -12603,10 +12657,16 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
     Ok(())
 }
 
-/// Verifies updates reject unsupported IPv6 attachments, including an omitted VPC selection,
-/// because permissive overlap policy must not bypass the independent implementation support gate.
+/// Verifies IPv6 updates reject omitted VPC selection and disabled deployment admission,
+/// preserving the stored Instance and both families' address capacity after either failure.
+///
+/// # Arguments
+/// * `_` - Pool options supplied by SQLx and intentionally unused because the test creates
+///   its pool from `options`.
+/// * `options` - Connection settings used to create the pool for public updates and configuration
+///   and address-capacity reads.
 #[crate::sqlx_test]
-async fn test_update_instance_rejects_unsupported_ipv6_attachment(
+async fn test_update_instance_rejects_incomplete_or_disabled_ipv6_attachment(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -12632,7 +12692,7 @@ async fn test_update_instance_rejects_unsupported_ipv6_attachment(
             flavor_name = "bf3"
             deployment_name = "bf3"
             node_label_key = "example.com/bf3"
-            service_vpc_enabled_address_families = ["ipv4", "ipv6"]
+            service_vpc_enabled_address_families = ["ipv4"]
         "#,
     )?;
     config
@@ -12648,13 +12708,13 @@ async fn test_update_instance_rejects_unsupported_ipv6_attachment(
     );
     assert!(config.dpu_config.allow_service_vpc_tenant_overlap);
     assert!(
-        config
+        !config
             .dpf
             .deployments
             .bf3
             .service_vpc_enabled_address_families
             .iter()
-            .any(|family| { family == model::extension_service::ServiceVpcAddressFamily::Ipv6 })
+            .any(|family| family == model::extension_service::ServiceVpcAddressFamily::Ipv6)
     );
     let env = create_test_env_with_overrides(
         pool,
@@ -12716,16 +12776,28 @@ async fn test_update_instance_rejects_unsupported_ipv6_attachment(
     )
     .await?;
 
-    // Advance the IPv6 registration so each request reaches the implementation support gate.
+    // Advance registration so each request reaches selection or deployment-family admission.
     mark_networked_dpf_service_ready(&env, ipv6_service.service_id.parse()?).await?;
 
     let cases = [
-        // An omitted VPC selection cannot bypass the IPv6 gate through an empty repeated field.
-        ("omitted IPv6 VPC", &ipv6_service, vec![]),
-        // IPv6 remains independently unavailable even though its registration is otherwise Ready.
-        ("selected IPv6 VPC", &ipv6_service, vec![selected_vpc]),
+        // A missing selection fails before allocation regardless of deployment admission.
+        (
+            "omitted IPv6 VPC",
+            &ipv6_service,
+            vec![],
+            tonic::Code::InvalidArgument,
+            "requires 1 service VPC selections but received 0",
+        ),
+        // A Ready registration cannot activate IPv6 on a deployment that admits only IPv4.
+        (
+            "disabled IPv6",
+            &ipv6_service,
+            vec![selected_vpc],
+            tonic::Code::FailedPrecondition,
+            "is disabled for target DPU",
+        ),
     ];
-    for (scenario, service, service_vpc_ids) in cases {
+    for (scenario, service, service_vpc_ids, expected_code, expected_error) in cases {
         // Start from a fresh complete definition so a failed row cannot influence the next one.
         let current = instance.rpc_instance().await.into_inner();
         let mut requested_config = current.config.expect("instance has a config");
@@ -12754,11 +12826,10 @@ async fn test_update_instance_rejects_unsupported_ipv6_attachment(
             }))
             .await
             .expect_err(scenario);
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{scenario}");
-        assert_eq!(
-            error.message(),
-            "service VPC attachment is unavailable until network resource reconciliation is implemented",
-            "{scenario}"
+        assert_eq!(error.code(), expected_code, "{scenario}");
+        assert!(
+            error.message().contains(expected_error),
+            "{scenario}: {error}"
         );
 
         // Fresh public and database reads prove the gate left `config_version`,
@@ -12875,8 +12946,8 @@ async fn test_update_existing_networked_attachment_preserves_service_interfaces(
     create_fixture_tenant(&env, "best_org").await?;
     let service = create_networked_dpf_service(&env, "existing-networked-service").await?;
 
-    // Seed one valid attachment directly because the production implementation gate rejects
-    // activation, isolating compatibility behavior for already persisted endpoints.
+    // Seed one valid attachment directly to isolate compatibility behavior for already persisted
+    // endpoints from service activation.
     let seeded_endpoint = seed_networked_attachment(
         &env,
         instance.id,
