@@ -35,7 +35,6 @@ use model::site_explorer::{
     EndpointExplorationReport, EndpointType, ExploredDpu, ExploredManagedHost,
 };
 use sqlx::{PgConnection, PgPool};
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::boot_interfaces::{initial_selection_source, zero_dpu_primary_mac};
@@ -62,7 +61,7 @@ pub(super) struct HostReconciler {
     common_pools: Arc<CommonPools>,
     pub(super) preparation_cancel_token: CancellationToken,
     #[cfg(feature = "test-support")]
-    pub(super) predicted_host_admission_requested: Notify,
+    pub(super) predicted_host_admission_requested: tokio::sync::Notify,
 }
 
 impl db::TransactionVending for HostReconciler {
@@ -92,7 +91,7 @@ impl HostReconciler {
             common_pools,
             preparation_cancel_token: CancellationToken::new(),
             #[cfg(feature = "test-support")]
-            predicted_host_admission_requested: Notify::new(),
+            predicted_host_admission_requested: tokio::sync::Notify::new(),
         }
     }
 
