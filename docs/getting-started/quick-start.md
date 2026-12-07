@@ -187,7 +187,7 @@ Open `helm-prereqs/values/nico-core.yaml` and update the following values:
   | `sitename` | Short identifier matching `siteName` in `values.yaml` |
   | `initial_domain_name` | Base DNS domain for the site (e.g. `mysite.example.com`) |
   | `dhcp_servers` | List of DHCP server IPs reachable from bare-metal hosts, or `[]` |
-  | `ntp_servers` | List of enterprise NTP server IPs for BMC time setup and DHCP option 42, or `[]` to use the legacy DHCP/DNS fallback |
+  | `ntp_servers` | IPv4 NTP addresses for BMC time setup and DHCP option 42. If this list is empty, Kea DHCPv4 needs at least one reachable IPv4 NTP address in `nico-dhcp.config.kea.hookParameters.ntpServer`. |
   | `site_fabric_prefixes` | CIDRs that are part of the site fabric. Under mutual isolation, ETV uses these CIDRs for its isolation ACL and omitted `site_fabric_null_routes` inherits them for FNN blackholes |
   | `site_fabric_null_routes` | Optional FNN isolation CIDRs. Omit to inherit `site_fabric_prefixes`. Set `[]` to install no null routes |
   | `deny_prefixes` | CIDRs instances must not reach (OOB, control plane, management) |
@@ -211,7 +211,7 @@ address fields. The `[pools.lo-ip]`, `[pools.vlan-id]`, and `[pools.vni]` ranges
 must be non-empty.
 
 <Tip>
-The following fields are safe to leave as empty arrays: `dhcp_servers` and `ntp_servers`. Keep required fields in the TOML block; optional network fields follow the initial network configuration requirements above.
+You can leave `dhcp_servers` empty. For `ntp_servers`, follow the DHCPv4 rule in the table above. Keep required fields in the TOML block; optional network fields follow the initial network configuration requirements above.
 </Tip>
 
 ### 3d. NICo REST source tree
@@ -362,9 +362,14 @@ Review `helm-prereqs/values/nico-site-agent.yaml` together with the defaults in 
 MetalLB provides LoadBalancer IPs for NICo Core services (nico-api, DHCP, DNS, PXE, SSH console). Without it, those services stay in `<pending>` state and the site is unreachable.
 
 <Note>
-NICo includes a built-in NTP service (`nico-ntp`). This is a 3-replica chrony StatefulSet where each replica gets its own MetalLB VIP.
+The bundled `nico-ntp` service runs three chrony replicas by default. To expose them, set `nico-ntp.externalService.enabled: true` and assign one VIP per replica from your internal pool using `nico-ntp.externalService.perPodAnnotations`.
 
-To use the service, set `nico-ntp.externalService.enabled: true`, assign three VIPs from your internal pool via `nico-ntp.externalService.perPodAnnotations`, and set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of those same VIPs so DPUs receive them over DHCP. Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
+Kea DHCPv4 and DPU-local DHCPv4 both advertise the IPv4 addresses in `siteConfig.ntp_servers` through option 42 when that list is populated. If the site list is empty, configure the bundled IPv4 VIPs for each server that should advertise them:
+
+- **Kea DHCPv4:** Set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of the VIPs.
+- **DPU-local DHCPv4:** Point the DNS A records for `carbide-ntp.forge` at those VIPs.
+
+Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
 
 For the DPU-local server to advertise NTP through DHCPv6 option 56, provide reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. Without an AAAA record, the IPv4 NTP path remains available but there is no service-discovered IPv6 NTP fallback.
 </Note>
