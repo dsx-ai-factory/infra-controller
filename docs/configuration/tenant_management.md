@@ -700,7 +700,9 @@ An instance in NICo is a bare-metal machine assigned to a tenant within a VPC. C
 | `--phone-home-enabled` | no | Whether to wait for the OS to phone home for `BootCompleted` |
 | `--network-security-group-id` | no | NSG to apply |
 
-An instance needs a boot definition: provide either an operating system definition (`--operating-system-id`) or an inline iPXE script (`--ipxe-script`). If neither is set, the API returns HTTP 400 with `operatingSystemId: either operatingSystemId or ipxeScript must be specified`. The OS ID references a NICo Operating System definition, while an inline `ipxeScript` supplies the boot instructions directly, so the OS ID can be omitted when a custom iPXE script is provided.
+Provide an operating system ID or a non-empty iPXE script. When you select an iPXE operating system and omit the script, NICo uses the script stored in the definition. A script supplied with that OS ID overrides the stored script. Image-based and templated iPXE operating systems reject a non-empty `--ipxe-script`.
+
+If you omit both inputs, the API returns HTTP 400 with a validation error on `operatingSystemId`.
 
 `interfaces[]` and `sshKeyGroupIds[]` are array-typed and must go through `--data` / `--data-file`.
 
