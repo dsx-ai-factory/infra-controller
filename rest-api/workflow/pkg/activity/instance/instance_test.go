@@ -3663,6 +3663,39 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			},
 		},
 		{
+			name:   "restores a deleted virtual VPC selection as the physical function the Site reports",
+			config: vpcConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				ifc := createInterface(t, ctx, dbSession, f, cdbm.InterfaceCreateInput{
+					VpcID: &f.vpc.ID, VirtualFunctionID: cutil.GetPtr(3), Status: cdbm.InterfaceStatusDeleting,
+				})
+				require.NoError(t, cdbm.NewInterfaceDAO(dbSession).Delete(ctx, nil, ifc.ID))
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Interface)(nil), ifc.ID)
+				return ifc
+			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.True(t, ifc.IsPhysical)
+				assert.Nil(t, ifc.VirtualFunctionID)
+			},
+		},
+		{
+			name: "restores a deleted physical Subnet Interface as the virtual function the Site reports",
+			config: func(f *interfaceRecoveryFixture) *corev1.InstanceInterfaceConfig {
+				config := segmentConfig(f)
+				config.FunctionType = corev1.InterfaceFunctionType_VIRTUAL_FUNCTION
+				return config
+			},
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				ifc := deleteSubnetInterface(t, ctx, dbSession, f)
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Interface)(nil), ifc.ID)
+				return ifc
+			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.False(t, ifc.IsPhysical)
+				assert.Nil(t, ifc.VirtualFunctionID)
+			},
+		},
+		{
 			name:   "defers recently soft-deleted Interface",
 			config: segmentConfig,
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {

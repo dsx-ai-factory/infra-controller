@@ -219,6 +219,7 @@ type InterfaceUpdateInput struct {
 	SecondaryVpcPrefixID *uuid.UUID
 	Device               *string
 	DeviceInstance       *int
+	IsPhysical           *bool
 	VirtualFunctionID    *int
 	RequestedIpAddress   *string
 	InlineRoutingProfile *InterfaceInlineRoutingProfile
@@ -549,6 +550,10 @@ func (ifcd InterfaceSQLDAO) Update(ctx context.Context, tx *db.Tx, input Interfa
 		updatedFields = append(updatedFields, "device_instance")
 	}
 
+	if input.IsPhysical != nil {
+		is.IsPhysical = *input.IsPhysical
+		updatedFields = append(updatedFields, "is_physical")
+	}
 	if input.VirtualFunctionID != nil {
 		is.VirtualFunctionID = input.VirtualFunctionID
 		updatedFields = append(updatedFields, "virtual_function_id")

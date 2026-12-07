@@ -1821,12 +1821,15 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				return nil, fmt.Errorf("unable to recover Interface: failed to undelete Interface, DB error: %w", clearErr)
 			}
 			// Inventory deletes Interfaces from Deleting, which would queue the row for deletion again.
+			// Subnet and device-less VPC selection matches ignore the function type, so write the
+			// reported one.
 			restored, updateErr := interfaceDAO.Update(ctx, tx, cdbm.InterfaceUpdateInput{
 				InterfaceID:          deleted.ID,
 				Status:               cwutil.GetPtr(cdbm.InterfaceStatusPending),
 				VpcIPFamilyMode:      input.VpcIPFamilyMode,
 				Device:               input.Device,
 				DeviceInstance:       input.DeviceInstance,
+				IsPhysical:           &input.IsPhysical,
 				VirtualFunctionID:    input.VirtualFunctionID,
 				RequestedIpAddress:   input.RequestedIpAddress,
 				InlineRoutingProfile: input.InlineRoutingProfile,
