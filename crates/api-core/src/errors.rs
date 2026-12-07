@@ -264,6 +264,9 @@ pub enum CarbideError {
     #[error("attest quote error: {0}")]
     AttestQuoteError(String),
 
+    #[error("{0}")]
+    AttestQuoteAborted(String),
+
     #[error("attest bind key error: {0}")]
     AttestBindKeyError(String),
 
@@ -476,6 +479,9 @@ impl From<DatabaseError> for CarbideError {
                 ExpectedSwitchDuplicateNvosMacAddress(e)
             }
             DatabaseError::FailedPrecondition(e) => FailedPrecondition(e),
+            error @ DatabaseError::UnconfirmedMeasurementProfile { .. } => {
+                FailedPrecondition(error.to_string())
+            }
             DatabaseError::FindOneReturnedManyResultsError(e) => FindOneReturnedManyResultsError(e),
             DatabaseError::FindOneReturnedNoResultsError(e) => FindOneReturnedNoResultsError(e),
             DatabaseError::GenericErrorFromReport(e) => GenericErrorFromReport(e),
@@ -884,6 +890,7 @@ impl From<CarbideError> for tonic::Status {
                 tracing::error!(error = %source, "IPv6 loopback backfill contention");
                 Status::unavailable(error.to_string())
             }
+            CarbideError::AttestQuoteAborted(message) => Status::aborted(message),
             CarbideError::DiscoveryContended(message) => Status::unavailable(message),
             CarbideError::ResourcePoolRegistration(registration) => Status::new(
                 registration_status_code(registration),

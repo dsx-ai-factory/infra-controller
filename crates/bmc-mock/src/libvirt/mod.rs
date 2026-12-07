@@ -17,7 +17,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -53,6 +55,10 @@ use virsh::Virsh;
 
 /// Maximum duration of one virsh attempt, including output collection.
 const VIRSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an AC power cycle waits for the embedding application's tray power
+/// cycle; see [`LibvirtCallbacks::with_tray_power_cycle`]. Redfish clients commonly
+/// give a request 60 seconds, and the forced power-off comes out of the same budget.
+const TRAY_POWER_CYCLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Additional grace period for reaping after a kill request, independent of the command deadline.
 const VIRSH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -106,6 +112,7 @@ impl LibvirtActor {
                 refresh_pending,
                 power_state,
                 initialized: initialization,
+                tray_power: None,
                 _stop: guard,
             },
         )
@@ -195,7 +202,20 @@ pub struct LibvirtCallbacks {
     refresh_pending: Arc<AtomicBool>,
     power_state: Arc<RwLock<PowerObservation>>,
     initialized: watch::Receiver<bool>,
+    tray_power: Option<TrayPower>,
     _stop: DropGuard,
+}
+
+type TrayPowerFuture = Pin<Box<dyn Future<Output = Result<(), ActionError>> + Send>>;
+
+/// Removes power from the rest of the compute tray; see
+/// [`LibvirtCallbacks::with_tray_power_cycle`].
+struct TrayPower(Box<dyn Fn() -> TrayPowerFuture + Send + Sync>);
+
+impl std::fmt::Debug for TrayPower {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrayPower")
+    }
 }
 
 #[derive(Debug)]
@@ -802,6 +822,34 @@ impl ActorCallbacks<LibvirtMessage> for LibvirtBackend {
 }
 
 impl LibvirtCallbacks {
+    /// Lets the backend serve an AC power cycle ([`DeviceEffect::AuxPowerCycle`]).
+    ///
+    /// A libvirt domain is one machine, so the backend alone cannot reach the DPUs
+    /// that share the compute tray's power. `cycle` is the embedding application's
+    /// way to them: the backend forces its own domain off first, then awaits
+    /// `cycle`, which must return only once every other device in the tray is
+    /// powered off, or an error if it could not do that. The BMC reports success
+    /// to its client only when `cycle` does. Without it the backend rejects the
+    /// effect, because powering off the domain alone is not an AC power cycle.
+    ///
+    /// The backend holds a [`LibvirtSession`] from the forced power-off until
+    /// `cycle` returns, so a power command that arrives during the cycle queues
+    /// behind it and the domain is still off when the cycle reports success.
+    /// `cycle` therefore must not await an operation of this backend, such as a
+    /// Redfish request to this BMC. It has 45 seconds: after that the backend
+    /// drops the future and the effect fails with [`ActionError::Internal`].
+    /// Clients repeat a failed AC power cycle, so `cycle` should be safe to run
+    /// again.
+    #[must_use]
+    pub fn with_tray_power_cycle<F, Fut>(mut self, cycle: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ActionError>> + Send + 'static,
+    {
+        self.tray_power = Some(TrayPower(Box::new(move || Box::pin(cycle()))));
+        self
+    }
+
     /// Opens a [`LibvirtSession`] once the backend's earlier operations have finished.
     pub async fn session(&self) -> Result<LibvirtSession, ActionError> {
         let (reply, response) = oneshot::channel();
@@ -867,12 +915,37 @@ impl Callbacks for LibvirtCallbacks {
             .map_err(|err| ActionError::Internal(err.into()))
     }
 
-    /// A factory reset changes only BMC state; other effects are not modeled.
+    /// A factory reset changes only BMC state. An AC power cycle is served only
+    /// with [`LibvirtCallbacks::with_tray_power_cycle`].
     async fn device_effect(&self, effect: DeviceEffect) -> Result<(), ActionError> {
-        let DeviceEffect::ResetBmcToDefaults(update) = effect else {
-            return Err(ActionError::BadRequest(eyre::eyre!(
-                "bmc-mock: backend does not support device effect {effect:?}"
-            )));
+        let update = match effect {
+            DeviceEffect::ResetBmcToDefaults(update) => update,
+            DeviceEffect::AuxPowerCycle => {
+                let Some(tray_power) = &self.tray_power else {
+                    return Err(ActionError::BadRequest(eyre::eyre!(
+                        "bmc-mock: backend does not support device effect {effect:?}"
+                    )));
+                };
+                // The cycle applies whatever the power state is and leaves the
+                // domain off; an unreadable state is treated as not off.
+                let mut session = self.session().await?;
+                if session.power_state().await? != Some(PowerState::Off) {
+                    session
+                        .power(ResourceResetType::ForceOff, SessionBootOrder::Keep)
+                        .await?;
+                }
+                // The session stays open across the tray's cycle: a power command
+                // sent meanwhile waits for it, so it cannot start the domain
+                // before the cycle reports that the tray is off.
+                let cycled = tokio::time::timeout(TRAY_POWER_CYCLE_TIMEOUT, (tray_power.0)()).await;
+                drop(session);
+                return cycled.map_err(|error| {
+                    ActionError::Internal(
+                        eyre::Report::new(error)
+                            .wrap_err("timed out waiting for the tray power cycle"),
+                    )
+                })?;
+            }
         };
         let (reply, response) = oneshot::channel();
         self.mailbox

@@ -245,7 +245,7 @@ pub(crate) async fn delete(
                 // The lookup locked this allocation, so its release must apply. A
                 // rejection rolls back the deletion so a retry can finish both.
                 if let ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) =
-                    allocation.release(txn).await?
+                    allocation.release(&api.instrumentation, txn).await?
                 {
                     return Err(CarbideError::FailedPrecondition(format!(
                         "SPX partition {id} no longer owns VNI `{vni}` in pool `{}`",

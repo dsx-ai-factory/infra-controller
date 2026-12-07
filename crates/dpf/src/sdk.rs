@@ -1994,16 +1994,8 @@ fn resolve_initialization_inventory<'a>(
         DpuDeploymentType::Bf4Astra => (config.max_sf_per_pf, 14),
     };
     let (managed_sf_count, pf_total_sf) = if config.deployment_type == DpuDeploymentType::Bf4Astra {
-        // Slot validation proves exactly one direct DHCP SF per slot; unrelated direct SFs
-        // must not consume Astra's fixed Weave allocation or headroom.
-        if direct_sf_endpoints != config.service_vpc_slots.len() {
-            return Err(DpfError::ConfigError(
-                "BF4 Astra does not support direct SF-NAD consumers outside service chains or fixed service-VPC slots"
-                    .to_string(),
-            ));
-        }
-        // HBN slot SFs are already chained; add only DHCP slot SFs, endpoint reservations,
-        // and independent headroom to the topology-derived Astra commitment.
+        // HBN slot SFs are already chained; add direct SF consumers (including DHCP slot SFs),
+        // endpoint reservations, and independent headroom to the topology-derived Astra commitment.
         let total = calculate_astra_pf_total_sf(interfaces.as_ref())?
             .checked_add(additional_managed_sf)
             .ok_or_else(|| {
@@ -2031,8 +2023,9 @@ fn resolve_initialization_inventory<'a>(
     } else {
         pf_total_sf
     };
-    // Preserve zero-setting Astra and legacy BF3/BF4 pool overrides; GB200 is always fixed.
-    // Astra headroom changes its emitted pool even without slots, so it must also fit the ceiling.
+    // Preserve Astra's legacy ceiling behavior without slots, headroom, or direct SF demand.
+    // BF3/BF4 legacy pool overrides remain valid without slots; GB200 is always fixed.
+    // Astra direct SF consumers and headroom change its pool without slots, so both must fit the ceiling.
     // The BAR calculations and GB200 profile context below only add detail to the error message.
     if (config.deployment_type == DpuDeploymentType::Bf3Gb200
         || !config.service_vpc_slots.is_empty()
@@ -5471,8 +5464,8 @@ mod tests {
     /// Verifies complete slots and endpoint reservations obey independent HBN, SF and platform limits.
     /// Sharing a slot cannot hide endpoint SF demand. GB200 must reject excessive managed
     /// commitment while preserving disabled-service reserve compatibility.
-    /// Astra accepts chained SF consumers and fixed slot DHCP listeners but rejects unrelated direct consumers.
-    /// Namespace qualification cannot bypass local SF rejection or misclassify external attachments.
+    /// Astra counts chained SFs, fixed slot DHCP SFs, and additional direct local SF consumers once.
+    /// Namespace qualification must preserve local SF demand without misclassifying other NAD references.
     #[test]
     fn service_vpc_capacity_validates_complete_inventory() {
         // Keep one complete builder fixture for capacity rows and custom direct-SF consumers.
@@ -5691,27 +5684,35 @@ mod tests {
             }
         }
 
-        // An unrelated direct listener must not become supported merely because fixed slots exist.
-        let mut slot_config =
-            capacity_config((DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 126, false))
+        // Additional direct SF consumers remain supported beside fixed slot DHCP listeners.
+        for (deployment_type, expected_sf_total) in [
+            // Generic BF4 fits its 28 base SFs, two slot SFs, and one direct SF in the legacy pool.
+            (DpuDeploymentType::Bf4Generic, 31),
+            // Astra adds both slot SFs and the direct consumer to its 40-SF base instead of using the generic pool.
+            (DpuDeploymentType::Bf4Astra, 43),
+        ] {
+            let mut slot_config = capacity_config((deployment_type, 1, 0, 0, 31, 126, false))
                 .build()
-                .expect("one complete dormant Astra slot");
-        slot_config
-            .services
-            .iter_mut()
-            .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
-            .expect("slot configuration contains DHCP")
-            .interfaces
-            .push(crate::ServiceInterface {
-                name: "unreserved_listener".to_string(), // Not the canonical fixed-slot DHCP listener.
-                network: "mybrsfc-dhcp".to_string(), // Known local SF NAD without a service chain.
-            });
-        let error = resolve_initialization_inventory(&slot_config, None)
-            .err()
-            .expect("an extra direct listener must remain unsupported");
-        assert!(error.to_string().contains(
-            "does not support direct SF-NAD consumers outside service chains or fixed service-VPC slots"
-        ));
+                .expect("one complete dormant slot");
+            slot_config
+                .services
+                .iter_mut()
+                .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
+                .expect("slot configuration contains DHCP")
+                .interfaces
+                .push(crate::ServiceInterface {
+                    name: "direct_dhcp_if".to_string(), // Distinct from the fixed slot listener.
+                    network: "mybrsfc-dhcp".to_string(), // Known local SF NAD without a service chain.
+                });
+
+            // Check each profile's accepted total after adding the direct consumer.
+            let resolved = resolve_initialization_inventory(&slot_config, None)
+                .expect("an additional direct listener must fit its declared SF capacity");
+            assert_eq!(
+                resolved.pf_total_sf, expected_sf_total,
+                "{deployment_type:?}"
+            );
+        }
 
         // Ordinary Astra DHCP/FMDS SF consumers are already committed by their service chains.
         let astra_input = (DpuDeploymentType::Bf4Astra, 0, 0, 0, 30, 126, false);
@@ -5719,26 +5720,38 @@ mod tests {
             .build()
             .expect("Astra must accept already-chained DHCP and FMDS SF consumers");
 
-        for (network, veth_shadow, expected_network) in [
-            // Logical SF references must reject an endpoint absent from the service chains.
-            ("mybrsfc-dhcp", false, None),
-            // Literal rendered SF references must enforce the same direct SF-consumer boundary.
-            ("mybrsfc-dhcp-bf4astra", false, None),
+        for (network, veth_shadow, expected_network, expected_sf_total) in [
+            // A logical local SF reference adds one consumer outside the service chains.
+            ("mybrsfc-dhcp", false, "mybrsfc-dhcp-bf4astra", 41),
+            // A rendered local SF reference must reserve the same single SF.
+            ("mybrsfc-dhcp-bf4astra", false, "mybrsfc-dhcp-bf4astra", 41),
             // A local Veth logical name takes precedence over another NAD's rendered SF name.
             (
                 "mybrsfc-dhcp-bf4astra",
                 true,
-                Some("mybrsfc-dhcp-bf4astra-bf4astra"),
+                "mybrsfc-dhcp-bf4astra-bf4astra",
+                40,
             ),
-            // An explicit local namespace cannot bypass rejection of the rendered SF attachment.
-            ("test-namespace/mybrsfc-dhcp-bf4astra", false, None),
+            // A qualified local SF reference must reserve capacity in the target namespace.
+            (
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                false,
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                41,
+            ),
             // Qualified references stay literal even when a bare logical Veth name shadows the SF name.
-            ("test-namespace/mybrsfc-dhcp-bf4astra", true, None),
+            (
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                true,
+                "test-namespace/mybrsfc-dhcp-bf4astra",
+                41,
+            ),
             // Another namespace's attachment has no local NAD type and must retain its literal reference.
             (
                 "other-namespace/mybrsfc-dhcp-bf4astra",
                 false,
-                Some("other-namespace/mybrsfc-dhcp-bf4astra"),
+                "other-namespace/mybrsfc-dhcp-bf4astra",
+                40,
             ),
         ] {
             // Clone the complete inventory; the added listener's network is the variable under test.
@@ -5763,46 +5776,33 @@ mod tests {
                 });
             }
             // The builder lacks a namespace; use the same namespace-aware resolver as SDK initialization.
-            let result = capacity_config(astra_input)
+            let config = capacity_config(astra_input)
                 .services(services)
                 .build()
-                .and_then(|config| {
-                    resolve_initialization_inventory(&config, Some(TEST_NAMESPACE))?;
-                    Ok(config)
-                });
+                .expect("direct SF, Veth, and external references are supported");
+            let resolved = resolve_initialization_inventory(&config, Some(TEST_NAMESPACE))
+                .expect("the declared local SF demand must fit");
 
-            // Known local SF attachments reject; accepted Veth or external references keep their rendered network.
-            if let Some(expected_network) = expected_network {
-                let config = result.expect(
-                    "a Veth or external attachment must not consume declared local SF capacity",
-                );
+            // Local SF references add one SF; Veth and unclassified external references add none.
+            assert_eq!(resolved.pf_total_sf, expected_sf_total, "{network}");
 
-                // Accepted capacity must agree with the network actually rendered for this listener.
-                let suffix = deployment_cr_suffix(config.deployment_type);
-                let nad_rename = service_nad_renames(&config.services, suffix);
-                let dhcp = config
-                    .services
-                    .iter()
-                    .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
-                    .expect("complete fixture includes DHCP");
-                let rendered =
-                    build_service_configuration(dhcp, TEST_NAMESPACE, suffix, &nad_rename);
-                let listener = rendered
-                    .spec
-                    .interfaces
-                    .expect("DHCP interfaces exist")
-                    .into_iter()
-                    .find(|interface| interface.name == "direct_dhcp_if")
-                    .expect("direct listener is rendered");
-                assert_eq!(listener.network, expected_network);
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(DpfError::ConfigError(message))
-                        if message
-                            == "BF4 Astra does not support direct SF-NAD consumers outside service chains or fixed service-VPC slots"
-                ));
-            }
+            // Capacity must agree with the network actually rendered for this listener.
+            let suffix = deployment_cr_suffix(config.deployment_type);
+            let nad_rename = service_nad_renames(&config.services, suffix);
+            let dhcp = config
+                .services
+                .iter()
+                .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
+                .expect("complete fixture includes DHCP");
+            let rendered = build_service_configuration(dhcp, TEST_NAMESPACE, suffix, &nad_rename);
+            let listener = rendered
+                .spec
+                .interfaces
+                .expect("DHCP interfaces exist")
+                .into_iter()
+                .find(|interface| interface.name == "direct_dhcp_if")
+                .expect("direct listener is rendered");
+            assert_eq!(listener.network, expected_network, "{network}");
         }
     }
 

@@ -132,7 +132,7 @@ impl HpeProliantDl380aGen11<'_> {
                 chassis: vec![system_id.into()],
                 boot_options: Some(boot_options),
                 bios_mode: redfish::computer_system::BiosMode::Generic,
-                oem: redfish::computer_system::Oem::Generic,
+                oem: redfish::computer_system::Oem::Hpe,
                 log_services: None,
                 storage: None,
                 processors: None,

@@ -1251,6 +1251,8 @@ type ForgeClient interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(ctx context.Context, in *AttestQuoteRequest, opts ...grpc.CallOption) (*AttestQuoteResponse, error)
 	//
 	// InstanceType
@@ -8327,6 +8329,8 @@ type ForgeServer interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(context.Context, *AttestQuoteRequest) (*AttestQuoteResponse, error)
 	//
 	// InstanceType
