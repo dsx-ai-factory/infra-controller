@@ -126,6 +126,9 @@ async fn start_with_config_inner(
         enable_admin_ui = false
         panic_on_early_task_return = true
 
+        [dpf]
+        enabled = false
+
         [observability]
         per_object_metrics_for_classifications = ["Hardware"]
 

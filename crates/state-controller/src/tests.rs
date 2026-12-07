@@ -207,6 +207,7 @@ pub(crate) enum TestObjectControllerState {
     A,
     B,
     C,
+    Deleted,
 }
 
 pub(crate) struct TestStateControllerContextObjects {}
@@ -345,7 +346,7 @@ impl StateControllerIO for TestStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
@@ -400,7 +401,12 @@ impl StateControllerIO for TestStateControllerIO {
             TestObjectControllerState::A => ("a", ""),
             TestObjectControllerState::B => ("b", ""),
             TestObjectControllerState::C => ("c", ""),
+            TestObjectControllerState::Deleted => ("deleted", ""),
         }
+    }
+
+    fn is_terminal_deleted(state: &Self::ControllerState) -> bool {
+        matches!(state, TestObjectControllerState::Deleted)
     }
 
     fn state_sla(
@@ -454,7 +460,7 @@ impl StateControllerIO for PanicInListObjectsStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        _txn: &mut PgConnection,
+        _txn: &mut db::Transaction<'_>,
         _object_id: &Self::ObjectId,
         _old_version: ConfigVersion,
         _new_version: ConfigVersion,
@@ -929,7 +935,9 @@ impl StateHandler for TestTransitionStateHandler {
             TestObjectControllerState::B => Ok(StateHandlerOutcome::transition(
                 TestObjectControllerState::C,
             )),
-            TestObjectControllerState::C => Ok(StateHandlerOutcome::do_nothing()),
+            TestObjectControllerState::C | TestObjectControllerState::Deleted => {
+                Ok(StateHandlerOutcome::do_nothing())
+            }
         }
     }
 }
@@ -960,6 +968,9 @@ impl StateHandler for CyclicTransitionStateHandler {
                 TestObjectControllerState::A,
             )),
             TestObjectControllerState::C => Err(StateHandlerError::InvalidState("C".to_string())),
+            TestObjectControllerState::Deleted => {
+                Err(StateHandlerError::InvalidState("deleted".to_string()))
+            }
         }
     }
 }
@@ -1476,7 +1487,7 @@ impl StateControllerIO for SlaTestStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
@@ -1597,11 +1608,12 @@ async fn test_per_object_state_metrics_sla_and_state_based_intervention(
     Ok(())
 }
 
-/// A state handler that reports the object as deleted on its second
-/// invocation.
+/// Requests deletion after the first observation, either as an outcome or
+/// a retained terminal state.
 #[derive(Debug, Default, Clone)]
 struct TestDeletionStateHandler {
     calls: Arc<AtomicUsize>,
+    terminal_state: Option<TestObjectControllerState>,
 }
 
 #[async_trait::async_trait]
@@ -1615,11 +1627,15 @@ impl StateHandler for TestDeletionStateHandler {
         &self,
         _object_id: &String,
         _state: &mut TestObject,
-        _controller_state: &Self::ControllerState,
+        controller_state: &Self::ControllerState,
         _ctx: &mut StateHandlerContext<Self::ContextObjects>,
     ) -> Result<StateHandlerOutcome<Self::ControllerState>, StateHandlerError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0
+            || self.terminal_state.as_ref() == Some(controller_state)
+        {
             Ok(StateHandlerOutcome::do_nothing())
+        } else if let Some(state) = &self.terminal_state {
+            Ok(StateHandlerOutcome::transition(state.clone()))
         } else {
             Ok(StateHandlerOutcome::deleted())
         }
@@ -1655,6 +1671,78 @@ async fn test_per_object_state_metrics_cleared_on_deletion(pool: sqlx::PgPool) -
         )
         .is_empty()
     );
+
+    Ok(())
+}
+
+#[carbide_macros::sqlx_test]
+async fn test_per_object_state_metrics_cleared_for_retained_deleted_state(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    let (mut controller, prometheus_registry, _join_set) =
+        per_object_test_controller::<TestStateControllerIO>(
+            &pool,
+            Arc::new(TestDeletionStateHandler {
+                terminal_state: Some(TestObjectControllerState::Deleted),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let entered_metric = "carbide_object_state_entered_timestamp_seconds";
+
+    controller.run_single_iteration_ext(false).await;
+    let observed = parsed_prometheus_metrics(&prometheus_registry, entered_metric);
+    assert_eq!(observed.len(), 1);
+
+    // Reject the commit after the state write so an uncommitted Deleted state
+    // cannot clear the previously published series.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_deleted_state_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.controller_state ->> 'state' = 'deleted' THEN
+                    RAISE EXCEPTION 'injected deletion commit failure';
+                END IF;
+                RETURN NEW;
+            END;
+        $$;
+        CREATE CONSTRAINT TRIGGER reject_deleted_state_commit
+            AFTER UPDATE ON test_objects DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION reject_deleted_state_commit();",
+    )
+    .execute(&pool)
+    .await?;
+
+    controller.run_single_iteration_ext(false).await;
+    let state: TestObject = sqlx::query_as("SELECT * FROM test_objects WHERE id = $1")
+        .bind("test-obj-1")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(state.controller_state.value, TestObjectControllerState::A);
+    assert_eq!(
+        parsed_prometheus_metrics(&prometheus_registry, entered_metric),
+        observed,
+    );
+
+    sqlx::query("DROP TRIGGER reject_deleted_state_commit ON test_objects")
+        .execute(&pool)
+        .await?;
+
+    // Check the committing pass itself, without an immediate follow-up pass
+    // hiding a failure to clear the newly committed terminal state.
+    controller.run_single_iteration_ext(false).await;
+    let state: TestObject = sqlx::query_as("SELECT * FROM test_objects WHERE id = $1")
+        .bind("test-obj-1")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        state.controller_state.value,
+        TestObjectControllerState::Deleted,
+    );
+    assert!(parsed_prometheus_metrics(&prometheus_registry, entered_metric).is_empty());
+
+    // The retained row is scanned again, but its metrics must stay absent.
+    controller.run_single_iteration_ext(false).await;
+    assert!(parsed_prometheus_metrics(&prometheus_registry, entered_metric).is_empty());
 
     Ok(())
 }

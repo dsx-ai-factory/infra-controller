@@ -49,6 +49,7 @@ carbide-libmlx-model = { path = "../libmlx-model" }
 carbide-machine-validation-adapters = { path = "../machine-validation-adapters" }
 carbide-measured-boot = { path = "../measured-boot", default-features = false }
 carbide-redfish = { path = "../redfish", default-features = false }
+carbide-resource-pool = { path = "../resource-pool" }
 carbide-secrets = { path = "../secrets" }
 carbide-state-controller-common = { path = "../state-controller-common", default-features = false }
 carbide-uuid = { path = "../uuid", default-features = false }
@@ -69,7 +70,7 @@ lazy_static = { workspace = true }
 libredfish = { workspace = true }
 mac_address = { workspace = true }
 mockall = { workspace = true, optional = true }
-nv-redfish = { workspace = true, features = ["secure-boot"] }
+nv-redfish = { workspace = true, features = ["component-integrity", "secure-boot"] }
 opentelemetry = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
@@ -86,7 +87,6 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 version-compare = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
 arc-swap = { workspace = true }
 axum = { workspace = true }
 bmc-drivers = { path = "../bmc-drivers" }
@@ -106,6 +106,7 @@ carbide-utils = { path = "../utils", default-features = false, features = [
 figment = { workspace = true, features = ["env", "test", "toml"] }
 lazy_static = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
 trace-propagation = { path = "../trace-propagation" }
