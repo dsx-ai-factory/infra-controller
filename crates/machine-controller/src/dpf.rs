@@ -66,7 +66,7 @@ pub const HOST_BMC_IP_LABEL: &str = "carbide.nvidia.com/host-bmc-ip";
 
 /// Label key used by [`CarbideDPFLabeler`] to stamp the carbide `MachineId` of
 /// the host onto its DPUNode. Propagates to the DPU CRs via DPF.
-const HOST_MACHINE_ID_LABEL: &str = "carbide.nvidia.com/host-machine-id";
+pub const HOST_MACHINE_ID_LABEL: &str = "carbide.nvidia.com/host-machine-id";
 
 /// Trait for DPF SDK operations used by Carbide.
 ///
