@@ -1150,13 +1150,9 @@ A network allocation references a Site IP Block. List the IP Blocks at the site 
 nicocli ip-block list --site-id <site-uuid> --output table
 ```
 
-NICo automatically creates Site IP Blocks for the prefixes in the Site's `site_fabric_prefixes` configuration. If the tenant needs an additional, non-overlapping range that is not listed, create it first. See [IP Blocks](#ip-blocks) for the required fields:
+If the required range does not exist, follow [IP Blocks](#ip-blocks) to check how NICo reconciles configured fabric prefixes before creating an additional, non-overlapping block.
 
-```bash
-nicocli ip-block create --data '{"name": "acme-overlay-v4", "siteId": "<site-uuid>", "routingType": "DatacenterOnly", "prefix": "10.64.0.0", "prefixLength": 16, "protocolVersion": "IPv4"}'
-```
-
-Then create the allocation:
+Then create the allocation. When prompted for a description, you can press Enter to skip it:
 
 ```bash
 nicocli tui
