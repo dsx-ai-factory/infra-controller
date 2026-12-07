@@ -200,11 +200,13 @@ spec:
           # The shard is the StatefulSet ordinal at the end of the pod name.
           case "${POD_NAME##*-}" in
             ''|*[!0-9]*)
-              echo "nico-hardware-health: pod name '${POD_NAME}' does not end in -<ordinal>, cannot set NICO_HEALTH__SHARD" >&2
+              echo "nico-hardware-health: pod name '${POD_NAME}' does not end in -<ordinal>, cannot set the shard" >&2
               exit 1
               ;;
           esac
+          # Builds before the NICO_ prefix read only the CARBIDE_ names.
           export NICO_HEALTH__SHARD="${POD_NAME##*-}"
+          export CARBIDE_HEALTH__SHARD="${POD_NAME##*-}"
           {{- end }}
           if [ -x /opt/nico/nico-hw-health ]; then
             exec /opt/nico/nico-hw-health
@@ -218,6 +220,8 @@ spec:
             fieldRef:
               fieldPath: metadata.name
         - name: NICO_HEALTH__SHARDS_COUNT
+          value: {{ $shards | quote }}
+        - name: CARBIDE_HEALTH__SHARDS_COUNT
           value: {{ $shards | quote }}
         {{- end }}
         {{- range $key, $value := .Values.env }}

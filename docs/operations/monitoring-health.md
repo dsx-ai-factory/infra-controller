@@ -141,10 +141,13 @@ the chart renders a StatefulSet with the same name in place of the Deployment:
 
 - The StatefulSet has one pod for each shard, uses the `nico-hardware-health`
   Service as its `serviceName`, and sets `podManagementPolicy` to `Parallel`.
-- The chart sets `NICO_HEALTH__SHARDS_COUNT` to the value of `shards`.
+- The chart sets `NICO_HEALTH__SHARDS_COUNT` and `CARBIDE_HEALTH__SHARDS_COUNT`
+  to the value of `shards`. Both names are set because builds without the
+  `NICO_HEALTH__` prefix, such as release 2.4, read only the `CARBIDE_HEALTH__`
+  names.
 - Each pod takes its shard number from the ordinal at the end of its pod name,
   for example `2` for `nico-hardware-health-2`. The pod starts the service with
-  that number in `NICO_HEALTH__SHARD`. A pod whose name does not end in a
+  that number in `NICO_HEALTH__SHARD` and `CARBIDE_HEALTH__SHARD`. A pod whose name does not end in a
   number exits with an error.
 
 Racks are the unit of placement. The service assigns every endpoint of a rack

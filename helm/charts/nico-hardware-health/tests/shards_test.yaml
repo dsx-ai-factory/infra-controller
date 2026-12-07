@@ -80,11 +80,21 @@ tests:
         template: templates/statefulset.yaml
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: 'cannot set NICO_HEALTH__SHARD" >&2\n\s+exit 1'
+          pattern: 'cannot set the shard" >&2\n\s+exit 1'
         template: templates/statefulset.yaml
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'export NICO_HEALTH__SHARD="\$\{POD_NAME##\*-\}"'
+        template: templates/statefulset.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'export CARBIDE_HEALTH__SHARD="\$\{POD_NAME##\*-\}"'
+        template: templates/statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARDS_COUNT
+            value: "3"
         template: templates/statefulset.yaml
 
   - it: accepts a quoted whole number

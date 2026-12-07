@@ -32,10 +32,9 @@ replicas: 1
 ## Number of pods the BMC endpoints are spread over. The default 1, null, or an
 ## absent key renders the Deployment. A whole number above 1 renders a
 ## StatefulSet with that many pods in its place, and `replicas` must stay 1.
-## The chart then sets POD_NAME, NICO_HEALTH__SHARD, and
-## NICO_HEALTH__SHARDS_COUNT itself, and rendering fails when `env` sets them
-## or CARBIDE_HEALTH__SHARD or CARBIDE_HEALTH__SHARDS_COUNT. Rendering also
-## fails when the value is not a whole number of 1 or more.
+## The chart then sets POD_NAME and the NICO_HEALTH__ and CARBIDE_HEALTH__
+## SHARD and SHARDS_COUNT variables itself, and rendering fails when `env` sets
+## any of them. Rendering also fails when the value is not a whole number of 1 or more.
 ## Changing the number restarts every pod and moves racks between pods. Do not
 ## use `kubectl scale` on the StatefulSet, change this value instead.
 shards: 1
