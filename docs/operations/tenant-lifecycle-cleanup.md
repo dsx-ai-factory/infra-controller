@@ -132,11 +132,12 @@ During release, NICo deletes the instance's row in `instance_addresses`.
 The address stays assigned to the host NIC.
 
 NICo marks network segments generated for the instance from VPC prefixes for
-deletion. The segment controller waits for the IP allocations to drain before
-deleting the segment and releasing its segment VNI, if it has one. The
+deletion. The segment controller starts a drain timer when the segment enters
+deletion, even if the segment is already empty. The
 `network_segment_drain_time` setting in `[network_segment_state_controller]`
 defaults to five minutes. Each time the controller finds allocated IPs, it
-restarts the drain timer.
+restarts the timer. The controller deletes the segment and releases its VNI,
+if it has one, only after all IP allocations are gone and the timer expires.
 The VPC keeps its active VNI when the instance is released.
 
 NICo retains the per-VPC DPU loopback while an Admin segment references that
