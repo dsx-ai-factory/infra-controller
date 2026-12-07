@@ -193,9 +193,9 @@ mod tests {
         let user_env = env_name(&["HOST_REDFISH_FACTORY_DEFAULT_BY_VENDOR", "DELL", "USERNAME"]);
         let pass_env = env_name(&["HOST_REDFISH_FACTORY_DEFAULT_BY_VENDOR", "DELL", "PASSWORD"]);
 
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: `#[serial]` serializes participating tests; this test
+        // removes the variables before it returns. A concurrent test that
+        // mutates the process environment without `#[serial]` can still race.
         unsafe {
             std::env::set_var(&user_env, "root");
             std::env::set_var(&pass_env, "factory_password");
@@ -206,9 +206,7 @@ mod tests {
             .get_credentials(&key)
             .await
             .expect("parse vendor-keyed env credentials");
-        // SAFETY: Initial lint enablement: `#[serial]` serializes participating tests,
-        // but it cannot prove Unix process-wide exclusion from unmarked environment
-        // readers. This needs owner review.
+        // SAFETY: as above.
         unsafe {
             std::env::remove_var(&user_env);
             std::env::remove_var(&pass_env);
