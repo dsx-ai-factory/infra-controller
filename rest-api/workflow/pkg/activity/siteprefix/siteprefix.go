@@ -200,7 +200,8 @@ func (manager ManageSitePrefix) UpdateSitePrefixesInDB(ctx context.Context, site
 				}
 				tenantID = &tenants[0].ID
 			}
-			if block == nil {
+			createdOrRestored := block == nil
+			if createdOrRestored {
 				block, err = manager.createOrUpdateSitePrefixFromSite(ctx, tx, lockedSite, prefix, tenantID)
 				if err != nil {
 					return nil, err
@@ -222,8 +223,10 @@ func (manager ManageSitePrefix) UpdateSitePrefixesInDB(ctx context.Context, site
 
 			// REST owns names and descriptions after creation, including on adopted and
 			// restored roots, and labels on Managed blocks. Tenant blocks send their labels
-			// to Core on create and update, so their labels follow Core.
-			if !block.Managed {
+			// to Core on create and update, so their labels follow Core. A row written since
+			// the Site collected this inventory may hold labels just set through the API, which
+			// this snapshot would revert, so it waits for the next inventory.
+			if !block.Managed && (createdOrRestored || !lockedSite.IsTimeWithinStaleInventoryThreshold(block.Updated)) {
 				block, err = manager.updateIPBlockLabelsFromSitePrefix(ctx, tx, block, prefix)
 				if err != nil {
 					return nil, err

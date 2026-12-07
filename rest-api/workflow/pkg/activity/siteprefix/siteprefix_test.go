@@ -136,6 +136,8 @@ type testExistingIPBlock struct {
 	labels      map[string]string
 	status      string
 	createdAgo  time.Duration
+	// updatedAgo moves the last write back, outside the stale inventory window.
+	updatedAgo time.Duration
 	// public gives the IP Block the Public routing type instead of DatacenterOnly.
 	public bool
 	// sitePrefixID links the IP Block to a Core SitePrefix. Empty leaves it unlinked.
@@ -299,6 +301,11 @@ func (f testFixture) createExistingIPBlocks(t *testing.T, blocks []testExistingI
 		if block.createdAgo > 0 {
 			_, err = f.session.DB.NewUpdate().Model(created).
 				Set("created = ?", time.Now().Add(-block.createdAgo)).WherePK().Exec(ctx)
+			require.NoError(t, err)
+		}
+		if block.updatedAgo > 0 {
+			_, err = f.session.DB.NewUpdate().Model(created).
+				Set("updated = ?", time.Now().Add(-block.updatedAgo)).WherePK().Exec(ctx)
 			require.NoError(t, err)
 		}
 		if !block.retired {
@@ -1892,7 +1899,7 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 		{
 			name: "Tenant prefix replaces existing IP Block labels with Core labels",
 			existingIPBlocks: []testExistingIPBlock{
-				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}},
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}, updatedAgo: time.Hour},
 			},
 			reported: []testSitePrefix{
 				{
@@ -1910,13 +1917,31 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 		{
 			name: "Tenant prefix without Core labels clears existing IP Block labels",
 			existingIPBlocks: []testExistingIPBlock{
-				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}},
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}, updatedAgo: time.Hour},
 			},
 			reported: []testSitePrefix{
 				{id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant"},
 			},
 			wantIPBlocks: []testIPBlockState{
 				{cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true},
+			},
+		},
+		{
+			name: "Tenant IP Block written since the inventory keeps its labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "api"}},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("stale")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "api"},
+					status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true, unchanged: true,
+				},
 			},
 		},
 		{
