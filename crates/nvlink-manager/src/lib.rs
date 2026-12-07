@@ -351,9 +351,57 @@ fn nvlink_gpus_from_hardware_info(hardware_info: &HardwareInfo) -> Vec<NvLinkGpu
         .collect()
 }
 
+/// Maps the discovered GPUs only when every one is identifiable: each has platform info from
+/// the same non-empty chassis, a non-zero module id, and a unique, non-zero fabric GUID.
+/// Otherwise returns `None` and the stored GPU list is kept. A GPU absent from discovery
+/// altogether is not detectable here; discovery writes such a shorter list itself.
+fn trusted_nvlink_gpus_from_hardware_info(hardware_info: &HardwareInfo) -> Option<Vec<NvLinkGpu>> {
+    let platform_infos: Option<Vec<_>> = hardware_info
+        .gpus
+        .iter()
+        .map(|gpu| gpu.platform_info.as_ref())
+        .collect();
+    let platform_infos = platform_infos.filter(|infos| !infos.is_empty())?;
+    let chassis_serial = platform_infos[0].chassis_serial.trim();
+    if chassis_serial.is_empty()
+        || platform_infos
+            .iter()
+            .any(|info| info.chassis_serial.trim() != chassis_serial || info.module_id == 0)
+    {
+        return None;
+    }
+    let gpus = nvlink_gpus_from_hardware_info(hardware_info);
+    let mut guids = HashSet::with_capacity(gpus.len());
+    gpus.iter()
+        .all(|gpu| gpu.guid != 0 && guids.insert(gpu.guid))
+        .then_some(gpus)
+}
+
+/// Compares GPU lists by fabric GUID only. Order and numbering are ignored: records written by
+/// the retired `nvlink-info populate` command number GPUs the way NMX-C does, so the same GPUs
+/// may carry different tray, slot and device ids than discovery reports.
+fn same_nvlink_gpu_guids(a: &[NvLinkGpu], b: &[NvLinkGpu]) -> bool {
+    let sorted = |gpus: &[NvLinkGpu]| {
+        let mut guids: Vec<u64> = gpus.iter().map(|gpu| gpu.guid).collect();
+        guids.sort_unstable();
+        guids
+    };
+    sorted(a) == sorted(b)
+}
+
+/// Why the partition monitor rewrote a machine's `nvlink_info`, for its repair log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvLinkInfoRepairReason {
+    Absent,
+    DomainChanged,
+    ChassisSerialBlank,
+    GpusDeviate,
+}
+
 fn build_machine_nvlink_info_from_nmx_c_hello(
     existing: Option<&MachineNvLinkInfo>,
     snapshot: Option<&ManagedHostStateSnapshot>,
+    hardware_gpus: Option<Vec<NvLinkGpu>>,
     chassis_serial: &str,
     domain_uuid: NvLinkDomainId,
 ) -> MachineNvLinkInfo {
@@ -363,6 +411,10 @@ fn build_machine_nvlink_info_from_nmx_c_hello(
 
         if info.chassis_serial.trim().is_empty() {
             info.chassis_serial = chassis_serial.to_string();
+        }
+        // Keep the stored entries when they already name the discovered GPUs.
+        if let Some(gpus) = hardware_gpus.filter(|gpus| !same_nvlink_gpu_guids(&info.gpus, gpus)) {
+            info.gpus = gpus;
         }
         return info;
     }
@@ -377,14 +429,16 @@ fn build_machine_nvlink_info_from_nmx_c_hello(
             } else {
                 snapshot_info.chassis_serial.clone()
             },
-            gpus: snapshot_info.gpus.clone(),
+            gpus: hardware_gpus.unwrap_or_else(|| snapshot_info.gpus.clone()),
         };
     }
 
-    let gpus = snapshot
-        .and_then(|snapshot| snapshot.host_snapshot.status.hardware_info.as_ref())
-        .map(nvlink_gpus_from_hardware_info)
-        .unwrap_or_default();
+    let gpus = hardware_gpus.unwrap_or_else(|| {
+        snapshot
+            .and_then(|snapshot| snapshot.host_snapshot.status.hardware_info.as_ref())
+            .map(nvlink_gpus_from_hardware_info)
+            .unwrap_or_default()
+    });
 
     MachineNvLinkInfo {
         domain_uuid,
@@ -393,26 +447,43 @@ fn build_machine_nvlink_info_from_nmx_c_hello(
     }
 }
 
-/// Updates missing or stale machine NVLink domains using a validated NMX-C Hello.
+/// Updates missing or stale machine NVLink info using a validated NMX-C Hello: an absent
+/// record, a changed domain, a blank chassis serial, or GPUs whose fabric GUIDs deviate from
+/// a complete discovered inventory.
 fn populate_machine_nvlink_info_if_needed(
     machine_nvlink_info: &mut HashMap<HostMachineId, Option<MachineNvLinkInfo>>,
     managed_host_snapshots: &HashMap<HostMachineId, ManagedHostStateSnapshot>,
     snapshot_chassis_serial: Option<&str>,
     machine_ids: &[HostMachineId],
     domain_uuid: NvLinkDomainId,
-) -> Vec<(HostMachineId, MachineNvLinkInfo)> {
+) -> Vec<(HostMachineId, MachineNvLinkInfo, NvLinkInfoRepairReason)> {
     let mut updates = Vec::new();
     for machine_id in machine_ids {
         let existing = machine_nvlink_info
             .get(machine_id)
             .and_then(|info| info.as_ref());
-        let needs_update = match existing {
-            None => true,
-            Some(info) => info.domain_uuid != domain_uuid || info.chassis_serial.trim().is_empty(),
+        let snapshot = managed_host_snapshots.get(machine_id);
+        // A host being isolated keeps its stored GPUs until the isolation pass has removed
+        // them from their partitions; swapping in new GUIDs first would strand the old ones.
+        let hardware_gpus = snapshot
+            .filter(|snapshot| !is_marked_for_nvlink_isolation(snapshot))
+            .and_then(|snapshot| snapshot.host_snapshot.status.hardware_info.as_ref())
+            .and_then(trusted_nvlink_gpus_from_hardware_info);
+        let reason = match existing {
+            None => NvLinkInfoRepairReason::Absent,
+            Some(info) if info.domain_uuid != domain_uuid => NvLinkInfoRepairReason::DomainChanged,
+            Some(info) if info.chassis_serial.trim().is_empty() => {
+                NvLinkInfoRepairReason::ChassisSerialBlank
+            }
+            Some(info)
+                if hardware_gpus
+                    .as_deref()
+                    .is_some_and(|gpus| !same_nvlink_gpu_guids(&info.gpus, gpus)) =>
+            {
+                NvLinkInfoRepairReason::GpusDeviate
+            }
+            Some(_) => continue,
         };
-        if !needs_update {
-            continue;
-        }
 
         // Fall back to persisted chassis inventory so a missing snapshot serial does
         // not block refreshing the machine's NVLink domain UUID.
@@ -424,15 +495,15 @@ fn populate_machine_nvlink_info_if_needed(
             continue;
         };
 
-        let snapshot = managed_host_snapshots.get(machine_id);
         let updated = build_machine_nvlink_info_from_nmx_c_hello(
             existing,
             snapshot,
+            hardware_gpus,
             chassis_serial,
             domain_uuid,
         );
         machine_nvlink_info.insert(*machine_id, Some(updated.clone()));
-        updates.push((*machine_id, updated));
+        updates.push((*machine_id, updated, reason));
     }
     updates
 }
@@ -2576,6 +2647,7 @@ impl NvlPartitionMonitor {
         let machine_ids_in_domain: HashSet<HostMachineId> =
             managed_host_snapshots_domain.keys().copied().collect();
         let mut nvlink_info_db_updates = Vec::new();
+        let mut nvlink_info_repairs = Vec::new();
         for snapshot in snapshots {
             let machine_id = snapshot.host_snapshot.id;
             let snapshot_chassis_serial = managed_host_chassis_serial(snapshot);
@@ -2592,20 +2664,23 @@ impl NvlPartitionMonitor {
                 );
                 continue;
             }
-            nvlink_info_db_updates.extend(populate_machine_nvlink_info_if_needed(
+            for (machine_id, nvlink_info, reason) in populate_machine_nvlink_info_if_needed(
                 &mut machine_nvlink_info,
                 all_managed_host_snapshots,
                 snapshot_chassis_serial.as_deref(),
                 &[machine_id],
                 domain_uuid,
-            ));
+            ) {
+                nvlink_info_db_updates.push((machine_id, nvlink_info));
+                nvlink_info_repairs.push((machine_id, reason));
+            }
         }
         if !nvlink_info_db_updates.is_empty() {
             tracing::info!(
                 group_id,
                 group_type = group_type_label,
                 %domain_uuid,
-                machine_ids = ?nvlink_info_db_updates.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                repairs = ?nvlink_info_repairs,
                 "Populated machine nvlink_info from NMX-C hello"
             );
             for (machine_id, nvlink_info) in &nvlink_info_db_updates {
@@ -5067,8 +5142,78 @@ mod domain_uuid_observation_tests {
     use carbide_test_support::{Check, check_values, value_scenarios};
     use carbide_uuid::machine::{MachineIdSource, MachineType};
     use libnmxc::nmxc_model::{ServerHeader, ServerHello};
+    use model::hardware_info::{Gpu, GpuPlatformInfo};
+    use model::test_support::machine_snapshot::managed_host_state_snapshot;
 
     use super::*;
+
+    /// A discovered GPU: `Some((module_id, fabric_guid, chassis_serial))`, or `None` for a GPU
+    /// that discovery reported without platform info.
+    type DiscoveredGpu = Option<(u32, &'static str, &'static str)>;
+
+    fn discovered(module_id: u32, fabric_guid: &'static str) -> DiscoveredGpu {
+        Some((module_id, fabric_guid, "CHASSIS-A"))
+    }
+
+    fn hardware_info(gpus: &[DiscoveredGpu]) -> HardwareInfo {
+        let template = managed_host_state_snapshot()
+            .host_snapshot
+            .status
+            .hardware_info
+            .and_then(|info| info.gpus.into_iter().next())
+            .expect("the default snapshot has a GPU");
+        HardwareInfo {
+            gpus: gpus
+                .iter()
+                .map(|gpu| Gpu {
+                    platform_info: gpu.map(|(module_id, fabric_guid, chassis_serial)| {
+                        GpuPlatformInfo {
+                            chassis_serial: chassis_serial.to_string(),
+                            slot_number: 2,
+                            tray_index: 1,
+                            host_id: 1,
+                            module_id,
+                            fabric_guid: fabric_guid.to_string(),
+                        }
+                    }),
+                    ..template.clone()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn nvlink_gpu(device_id: i32, guid: u64) -> NvLinkGpu {
+        NvLinkGpu {
+            tray_index: 1,
+            slot_id: 2,
+            device_id,
+            guid,
+        }
+    }
+
+    #[test]
+    fn hardware_gpus_are_trusted_only_when_every_gpu_is_identifiable() {
+        value_scenarios!(
+            run = |gpus: Vec<DiscoveredGpu>| {
+                trusted_nvlink_gpus_from_hardware_info(&hardware_info(&gpus)).map(|gpus| gpus.len())
+            };
+
+            "trusted" {
+                vec![discovered(1, "0x11"), discovered(2, "0x12")] => Some(2),
+            }
+
+            "rejected" {
+                vec![] => None,
+                vec![discovered(1, "0x11"), None] => None,
+                vec![discovered(1, "0x11"), discovered(2, "not-a-guid")] => None,
+                vec![discovered(1, "0x11"), discovered(2, "0x11")] => None,
+                vec![discovered(0, "0x11")] => None,
+                vec![discovered(1, "0x11"), Some((2, "0x12", "CHASSIS-B"))] => None,
+                vec![Some((1, "0x11", " "))] => None,
+            }
+        );
+    }
 
     #[test]
     fn hello_domain_uuid_accepts_only_valid_non_nil_values() {
@@ -5107,66 +5252,185 @@ mod domain_uuid_observation_tests {
         let old_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
         let observed_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse()?;
 
-        let gpu = NvLinkGpu {
-            tray_index: 1,
-            slot_id: 2,
-            device_id: 3,
-            guid: 4,
-        };
-
-        let old_info = MachineNvLinkInfo {
-            domain_uuid: old_domain,
+        let info = |domain_uuid, gpus: Vec<NvLinkGpu>| MachineNvLinkInfo {
+            domain_uuid,
             chassis_serial: "CHASSIS-A".to_string(),
-            gpus: vec![gpu],
+            gpus,
+        };
+        let old_info = info(old_domain, vec![nvlink_gpu(3, 4)]);
+        let observed_info = info(observed_domain, vec![nvlink_gpu(3, 4)]);
+        let initial_info = info(observed_domain, Vec::new());
+        let blank_chassis_info = MachineNvLinkInfo {
+            chassis_serial: " ".to_string(),
+            ..observed_info.clone()
         };
 
-        let observed_info = MachineNvLinkInfo {
-            domain_uuid: observed_domain,
-            ..old_info.clone()
-        };
+        // A complete GB200 tray as discovered, and the GPU list it maps to.
+        let discovered_tray: Vec<DiscoveredGpu> = vec![
+            discovered(1, "0x11"),
+            discovered(2, "0x12"),
+            discovered(3, "0x13"),
+            discovered(4, "0x14"),
+        ];
+        let four: Vec<NvLinkGpu> = (1..=4).map(|d| nvlink_gpu(d, 0x10 + d as u64)).collect();
+        let three = four[..3].to_vec();
+        let reordered: Vec<NvLinkGpu> = four.iter().rev().cloned().collect();
+        // The removed `nvlink-info populate` CLI numbered GPUs from NMX-C (`gpu_id`, location
+        // slot), so its lists carry the same fabric GUIDs under different numbers.
+        let legacy_numbering: Vec<NvLinkGpu> = four
+            .iter()
+            .map(|gpu| NvLinkGpu {
+                slot_id: 7,
+                device_id: gpu.device_id + 100,
+                ..gpu.clone()
+            })
+            .collect();
+        let mut replaced = four.clone();
+        replaced[3].guid = 0x99;
+        let mut without_platform_info = discovered_tray.clone();
+        without_platform_info[3] = None;
 
-        let initial_info = MachineNvLinkInfo {
-            domain_uuid: observed_domain,
-            chassis_serial: "CHASSIS-A".to_string(),
-            gpus: Vec::new(),
+        struct Observation {
+            existing: Option<MachineNvLinkInfo>,
+            snapshot_chassis_serial: Option<&'static str>,
+            /// The host's discovered GPUs, or `None` for a host without a snapshot.
+            discovered: Option<Vec<DiscoveredGpu>>,
+            isolated: bool,
+        }
+        let observation = |existing: Option<MachineNvLinkInfo>,
+                           discovered: Option<&Vec<DiscoveredGpu>>| {
+            Observation {
+                existing,
+                snapshot_chassis_serial: Some("CHASSIS-A"),
+                discovered: discovered.cloned(),
+                isolated: false,
+            }
         };
+        use NvLinkInfoRepairReason::*;
 
         check_values(
             [
                 Check {
                     scenario: "initial population",
-                    input: (None, Some("CHASSIS-A")),
-                    expect: (1, initial_info),
+                    input: observation(None, None),
+                    expect: (vec![Absent], initial_info),
                 },
                 Check {
                     scenario: "changed UUID",
-                    input: (Some(old_info.clone()), Some("CHASSIS-A")),
-                    expect: (1, observed_info.clone()),
+                    input: observation(Some(old_info.clone()), None),
+                    expect: (vec![DomainChanged], observed_info.clone()),
                 },
                 Check {
                     scenario: "changed UUID with persisted chassis serial only",
-                    input: (Some(old_info), None),
-                    expect: (1, observed_info.clone()),
+                    input: Observation {
+                        snapshot_chassis_serial: None,
+                        ..observation(Some(old_info), None)
+                    },
+                    expect: (vec![DomainChanged], observed_info.clone()),
+                },
+                Check {
+                    scenario: "blank persisted chassis serial",
+                    input: observation(Some(blank_chassis_info), None),
+                    expect: (vec![ChassisSerialBlank], observed_info.clone()),
                 },
                 Check {
                     scenario: "identical persisted UUID after restart",
-                    input: (Some(observed_info.clone()), Some("CHASSIS-A")),
-                    expect: (0, observed_info),
+                    input: observation(Some(observed_info.clone()), None),
+                    expect: (vec![], observed_info),
+                },
+                Check {
+                    scenario: "matching domain and chassis with a GPU missing",
+                    input: observation(
+                        Some(info(observed_domain, three.clone())),
+                        Some(&discovered_tray),
+                    ),
+                    expect: (vec![GpusDeviate], info(observed_domain, four.clone())),
+                },
+                Check {
+                    scenario: "changed UUID rebuilds an incomplete GPU list",
+                    input: observation(
+                        Some(info(old_domain, three.clone())),
+                        Some(&discovered_tray),
+                    ),
+                    expect: (vec![DomainChanged], info(observed_domain, four.clone())),
+                },
+                Check {
+                    scenario: "same GPUs in a different order",
+                    input: observation(
+                        Some(info(observed_domain, reordered.clone())),
+                        Some(&discovered_tray),
+                    ),
+                    expect: (vec![], info(observed_domain, reordered)),
+                },
+                Check {
+                    scenario: "same GPU GUIDs under legacy CLI numbering",
+                    input: observation(
+                        Some(info(observed_domain, legacy_numbering.clone())),
+                        Some(&discovered_tray),
+                    ),
+                    expect: (vec![], info(observed_domain, legacy_numbering)),
+                },
+                Check {
+                    scenario: "incomplete inventory leaves the stored GPUs",
+                    input: observation(
+                        Some(info(observed_domain, three.clone())),
+                        Some(&without_platform_info),
+                    ),
+                    expect: (vec![], info(observed_domain, three.clone())),
+                },
+                Check {
+                    scenario: "host marked for NVLink isolation keeps the stored GPUs",
+                    input: Observation {
+                        isolated: true,
+                        ..observation(
+                            Some(info(observed_domain, three.clone())),
+                            Some(&discovered_tray),
+                        )
+                    },
+                    expect: (vec![], info(observed_domain, three)),
+                },
+                Check {
+                    scenario: "replaced GPU's fabric GUID",
+                    input: observation(
+                        Some(info(observed_domain, replaced)),
+                        Some(&discovered_tray),
+                    ),
+                    expect: (vec![GpusDeviate], info(observed_domain, four)),
                 },
             ],
-            |(existing, snapshot_chassis_serial)| {
-                let mut machine_nvlink_info = HashMap::from([(machine_id, existing)]);
+            |observation| {
+                let mut machine_nvlink_info = HashMap::from([(machine_id, observation.existing)]);
+                let snapshots: HashMap<HostMachineId, ManagedHostStateSnapshot> = observation
+                    .discovered
+                    .map(|gpus| {
+                        let mut snapshot = managed_host_state_snapshot();
+                        snapshot.host_snapshot.id = machine_id;
+                        snapshot.host_snapshot.status.nvlink_info = None;
+                        snapshot.host_snapshot.status.hardware_info = Some(hardware_info(&gpus));
+                        if observation.isolated {
+                            snapshot
+                                .aggregate_health
+                                .alerts
+                                .push(super::machine_group_tests::nvlink_isolation_alert());
+                        }
+                        (machine_id, snapshot)
+                    })
+                    .into_iter()
+                    .collect();
 
                 let updates = populate_machine_nvlink_info_if_needed(
                     &mut machine_nvlink_info,
-                    &HashMap::new(),
-                    snapshot_chassis_serial,
+                    &snapshots,
+                    observation.snapshot_chassis_serial,
                     &[machine_id],
                     observed_domain,
                 );
 
                 (
-                    updates.len(),
+                    updates
+                        .into_iter()
+                        .map(|(_, _, reason)| reason)
+                        .collect::<Vec<_>>(),
                     machine_nvlink_info
                         .remove(&machine_id)
                         .flatten()
@@ -6848,7 +7112,7 @@ mod machine_group_tests {
         use carbide_uuid::instance::InstanceId;
         use carbide_uuid::nvlink::{NvLinkLogicalPartitionId, NvLinkPartitionId};
         use config_version::ConfigVersion;
-        use model::hardware_info::NvLinkGpu;
+        use model::hardware_info::{Gpu, GpuPlatformInfo, HardwareInfo, NvLinkGpu};
         use model::instance::config::InstanceConfig;
         use model::instance::config::nvlink::{InstanceNvLinkConfig, InstanceNvLinkGpuConfig};
         use model::instance::config::tenant_config::TenantConfig;
@@ -6858,6 +7122,7 @@ mod machine_group_tests {
         use model::nvl_logical_partition::{LogicalPartition, LogicalPartitionState};
         use model::nvl_partition::{NvlPartition, NvlPartitionName};
         use model::os::{InlineIpxe, OperatingSystem, OperatingSystemVariant};
+        use model::test_support::machine_snapshot::managed_host_state_snapshot;
 
         struct Spec {
             endpoint: Option<&'static str>,
@@ -6868,6 +7133,8 @@ mod machine_group_tests {
             admin_network: bool,
             isolated: bool,
             gpu_guid: u64,
+            /// Fabric GUID of the one GPU that discovery reported, if any.
+            discovered_gpu_guid: Option<&'static str>,
             domain: NvLinkDomainId,
             partition_in_domain: bool,
             logical_partition_deleted: bool,
@@ -6889,6 +7156,7 @@ mod machine_group_tests {
             admin_network: false,
             isolated: false,
             gpu_guid: 0xdb48_8cb1_7978_0480,
+            discovered_gpu_guid: None,
             domain: domain_a,
             partition_in_domain: true,
             logical_partition_deleted: false,
@@ -6973,6 +7241,28 @@ mod machine_group_tests {
                     }
                     if spec.with_instance {
                         snapshot.instance = Some(instance(spec, snapshot.host_snapshot.id));
+                    }
+                    if let Some(fabric_guid) = spec.discovered_gpu_guid {
+                        let template = managed_host_state_snapshot()
+                            .host_snapshot
+                            .status
+                            .hardware_info
+                            .and_then(|info| info.gpus.into_iter().next())
+                            .expect("the default snapshot has a GPU");
+                        snapshot.host_snapshot.status.hardware_info = Some(HardwareInfo {
+                            gpus: vec![Gpu {
+                                platform_info: Some(GpuPlatformInfo {
+                                    chassis_serial: "CHASSIS-A".to_string(),
+                                    slot_number: 1,
+                                    tray_index: 1,
+                                    host_id: 1,
+                                    module_id: 1,
+                                    fabric_guid: fabric_guid.to_string(),
+                                }),
+                                ..template
+                            }],
+                            ..Default::default()
+                        });
                     }
                     snapshot
                 })
@@ -7099,6 +7389,16 @@ mod machine_group_tests {
                 scenario: "gpu guid changed",
                 input: Box::new(|spec| spec.gpu_guid += 1),
                 expect: false,
+            },
+            Check {
+                scenario: "discovery reported a GPU",
+                input: Box::new(|spec| spec.discovered_gpu_guid = Some("0x42")),
+                expect: false,
+            },
+            Check {
+                scenario: "discovery reported an unidentifiable GPU",
+                input: Box::new(|spec| spec.discovered_gpu_guid = Some("not-a-guid")),
+                expect: true,
             },
             Check {
                 scenario: "domain changed",
@@ -7232,7 +7532,7 @@ mod machine_group_tests {
         Ok(())
     }
 
-    fn nvlink_isolation_alert() -> health_report::HealthProbeAlert {
+    pub(super) fn nvlink_isolation_alert() -> health_report::HealthProbeAlert {
         health_report::HealthProbeAlert {
             id: "Maintenance".parse().unwrap(),
             target: Some("ComputeTrayDueForSwap".to_string()),

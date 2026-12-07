@@ -38,6 +38,7 @@ use model::machine::nvlink::nvlink_config_synced;
 use crate::metrics::NmxcMetrics;
 use crate::{
     ProcessMachineGroupInput, is_marked_for_nvlink_isolation, managed_host_chassis_serial,
+    trusted_nvlink_gpus_from_hardware_info,
 };
 
 /// What the monitor remembers about one machine group between iterations.
@@ -196,6 +197,18 @@ pub(super) fn group_fingerprint(input: &ProcessMachineGroupInput<'_>) -> u64 {
                 domains.insert(info.domain_uuid);
             }
         }
+        // The discovered GPUs decide whether the stored GPU list is repaired, so a new
+        // inventory must end the skip even when nothing else changed.
+        let mut discovered_guids: Vec<u64> = snapshot
+            .host_snapshot
+            .status
+            .hardware_info
+            .as_ref()
+            .and_then(trusted_nvlink_gpus_from_hardware_info)
+            .map(|gpus| gpus.iter().map(|gpu| gpu.guid).collect())
+            .unwrap_or_default();
+        discovered_guids.sort_unstable();
+        discovered_guids.hash(&mut hasher);
     }
 
     let mut partitions: Vec<_> = input

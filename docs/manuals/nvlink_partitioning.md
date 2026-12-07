@@ -450,8 +450,15 @@ deploy a uniform trust posture across the site's NMX-C control plane.
 The machine → NMX-C GPU mapping (`nvlink_info`) needs no operator step.
 Machines discovered after NVLink partitioning is enabled are populated during
 discovery, and the NVLink partition manager populates or repairs the mapping
-for any managed machine whose `nvlink_info` is missing or deviates from what
-NMX-C reports. `nico-admin-cli machine nvlink-info populate` is retained only
+for any managed machine whose `nvlink_info` is missing, records a different
+NVLink domain than NMX-C reports, has a blank chassis serial, or lists a
+different set of GPU fabric GUIDs than the machine's discovered hardware. GPU
+order and numbering are not compared. The partition manager rebuilds the GPU
+list from discovered hardware only when discovery reported platform
+information for every GPU, with one non-blank chassis serial, a non-zero module
+ID, and a unique, non-zero fabric GUID; otherwise it keeps the stored GPU list.
+It also keeps the stored GPU list of a machine marked for NVLink isolation.
+`nico-admin-cli machine nvlink-info populate` is retained only
 as a deprecated compatibility command and always returns an error; inspect the
 stored mapping with `nico-admin-cli machine nvlink-info show <machine-id>`.
 
