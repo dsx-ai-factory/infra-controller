@@ -2757,7 +2757,7 @@ pub struct DpfDeploymentConfig {
     /// BF4 uses 16 MiB per SF per PF; the ceiling declares an envelope, not physical qualification.
     #[serde(default = "default_dpf_max_sf_per_pf")]
     pub max_sf_per_pf: u32,
-    /// Address families whose external DHCP CNI and raw NAD have been installed
+    /// Address families whose CNI runtime and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
     /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
     /// Registration is enabled globally when any supported deployment enables an

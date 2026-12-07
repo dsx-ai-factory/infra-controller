@@ -52,6 +52,31 @@ service AgentLocal {
   // If the agent cannot mint a token, it returns UNAVAILABLE. This method
   // applies no server-side deadline or retry policy; callers choose their own.
   rpc GetNodeToken(GetNodeTokenRequest) returns (GetNodeTokenResponse);
+
+  // Returns the static IPv6 reservation for a registered service interface MAC
+  // from the latest validated DPU-local network configuration. This read does
+  // not allocate addresses or acknowledge HBN application or pod readiness.
+  // Removing an endpoint from the accepted configuration withdraws its reservation.
+  // Returns INVALID_ARGUMENT for a malformed MAC, UNAVAILABLE before a network
+  // configuration is accepted, and NOT_FOUND for an absent or non-IPv6 endpoint.
+  // Callers must bound connection and RPC time; the server performs no external I/O.
+  rpc GetServiceVpcReservation(GetServiceVpcReservationRequest)
+      returns (GetServiceVpcReservationResponse);
+}
+
+// Selects one DPU-local active endpoint through its persisted service interface MAC.
+message GetServiceVpcReservationRequest {
+  // Required registered MAC (case-insensitive hexadecimal); accepts colon-separated,
+  // hyphen-separated, or compact six-octet forms.
+  string mac_address = 1;
+}
+
+// Supplies the exact Core reservation for OVS CNI without changing allocation ownership.
+message GetServiceVpcReservationResponse {
+  // Service-side base+1 address with its /127 prefix length.
+  string address = 1;
+  // Directly connected HBN base+0 peer used by the explicit IPv6 default route.
+  string gateway = 2;
 }
 
 message GetNodeTokenRequest {
