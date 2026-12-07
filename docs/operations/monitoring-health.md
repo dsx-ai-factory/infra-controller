@@ -215,6 +215,11 @@ check that exactly one pod covers each endpoint, use the following signals:
 
 These metric names use the default metric prefix `carbide_hardware_health`.
 
+The gauge `carbide_hardware_health_active_endpoints` has no shard label, so the
+"active endpoints" panel in the site dashboard shows the largest single shard
+when `shards` is above `1`. To get the site total, sum the gauge over the shard
+pods with the pod label that your metrics path provides.
+
 ### Hardware Health Service Configuration
 
 The hardware health service config example,

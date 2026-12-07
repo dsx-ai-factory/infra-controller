@@ -13181,7 +13181,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(${metric_prefix}_hardware_health_active_endpoints{forge_site=~\"$site\", pod=~\".+-[0-9]+\"}) or max(${metric_prefix}_hardware_health_active_endpoints{forge_site=~\"$site\"})",
+          "expr": "max(${metric_prefix}_hardware_health_active_endpoints{forge_site=~\"$site\"})",
           "legendFormat": "active endpoints",
           "range": true,
           "instant": false,
