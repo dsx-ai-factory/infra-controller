@@ -60,9 +60,9 @@ NICo maintains a consistent hardware baseline across the fleet on an ongoing bas
 - **Kubernetes-native**: Deploys on any conformant Kubernetes v1.30+ environment
 - **Broad hardware support**: Supports NVIDIA L40/L40S PCIe, HGX/DGX A100/H100/B200, GB200 NVL72, CPU-only x86, and Grace systems
 
-## GB200 NVL72 and Rack-Scale Capabilities
+## Rack-Scale Capabilities for Supported NVLink Systems
 
-For GB200 NVL72 SuperCluster deployments, NICo extends lifecycle management to the rack level:
+For supported NVLink systems, NICo extends lifecycle management to the rack level:
 
 **NICo Flow** treats racks and NVL domains as first-class management entities rather than collections of individual hosts. It sequences power operations, firmware updates, and maintenance workflows safely across rack components, preventing unsafe actions and ensuring correct ordering across dense, multi-tray systems.
 

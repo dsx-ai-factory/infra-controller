@@ -43,7 +43,7 @@
 <text x="274" y="402" font-size="16" font-weight="normal" fill="#656d76" text-anchor="start" >Go REST API, on site or in the cloud</text>
 <rect x="694" y="340" width="425" height="84" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
 <text x="714" y="372" font-size="18" font-weight="bold" fill="#1f2328" text-anchor="start" >NICo Flow</text>
-<text x="714" y="402" font-size="16" font-weight="normal" fill="#656d76" text-anchor="start" >rack-scale operations for GB200 NVL72</text>
+<text x="714" y="402" font-size="16" font-weight="normal" fill="#656d76" text-anchor="start" >rack-scale operations for supported NVLink systems</text>
 <rect x="1134" y="340" width="425" height="84" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
 <text x="1154" y="372" font-size="18" font-weight="bold" fill="#1f2328" text-anchor="start" >State machines</text>
 <text x="1154" y="402" font-size="16" font-weight="normal" fill="#656d76" text-anchor="start" >hosts, segments, and partitions</text>
