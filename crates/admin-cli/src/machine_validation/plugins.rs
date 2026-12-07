@@ -134,7 +134,8 @@ EXAMPLES:
     Qualify it on a Ready host or a host Failed by Machine Validation (forcibly restarts the host before validation and after success):
 
         $ # The host forcibly restarts before validation and after success.
-        $ nico-admin-cli machine-validation on-demand start --machine 12345678-1234-5678-90ab-cdef01234567 --allowed-tests forge_host-gpu-health --run-unverified-tests
+        $ # Replace <machine_id> with the NICo ID of the target host.
+        $ nico-admin-cli machine-validation on-demand start --machine <machine_id> --allowed-tests forge_host-gpu-health --run-unverified-tests
 
     Wait for completion, inspect results and logs, and confirm the selected revision through the Core run-item RPCs before verifying it:
 
@@ -361,5 +362,23 @@ mod tests {
         assert!(help.contains("plugins approve-full-host --test-id forge_host-gpu-health"));
         assert!(help.contains("plugins enable --test-id forge_host-gpu-health"));
         assert!(help.contains("plugins disable --test-id forge_host-gpu-health"));
+
+        let qualification = help
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("$ nico-admin-cli machine-validation on-demand start ")
+            })
+            .expect("qualification example exists");
+        let qualification = qualification.replace(
+            "<machine_id>",
+            "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg",
+        );
+        crate::cfg::cli_options::CliOptions::try_parse_from(
+            ["nico-admin-cli", "machine-validation", "on-demand", "start"]
+                .into_iter()
+                .chain(qualification.split_whitespace()),
+        )
+        .expect("qualification example accepts a NICo host machine ID");
     }
 }
