@@ -211,8 +211,23 @@ pub(super) fn group_fingerprint(input: &ProcessMachineGroupInput<'_>) -> u64 {
         partition.logical_partition_id.hash(&mut hasher);
         partition.domain_uuid.hash(&mut hasher);
         partition.deleted.is_some().hash(&mut hasher);
+        partition.multicast_groups_limit.hash(&mut hasher);
         referenced_logical_partitions.extend(partition.logical_partition_id);
     }
+
+    // A logical partition turning multicast scaling on or off changes the limit its
+    // physical partitions should hold.
+    let mut scaled_logical_partitions: Vec<_> = input
+        .db_nvl_logical_partitions
+        .iter()
+        .filter(|partition| {
+            referenced_logical_partitions.contains(&partition.id)
+                && partition.scale_multicast_with_gpu_count
+        })
+        .map(|partition| partition.id)
+        .collect();
+    scaled_logical_partitions.sort();
+    scaled_logical_partitions.hash(&mut hasher);
 
     // Only the groups holding a deleted logical partition's physical
     // partitions have work to do for it.

@@ -1300,6 +1300,160 @@ async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_part
     );
 }
 
+/// An opted-in partition whose GPU count changes is deleted and created again at the
+/// limit for its new count. A grow waits while the domain lacks the free multicast
+/// groups it needs, with the partition kept as it is; a shrink applies straight away.
+#[crate::sqlx_test]
+async fn test_partition_monitor_recreates_scaled_partition_when_its_gpu_count_changes(
+    pool: sqlx::PgPool,
+) {
+    let mut config = common::api_fixtures::get_config();
+    if let Some(nvlink_config) = config.nvlink_config.as_mut() {
+        nvlink_config.enabled = true;
+    }
+    let env = common::api_fixtures::create_test_env_with_overrides(
+        pool.clone(),
+        TestEnvOverrides::with_config(config),
+    )
+    .await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+
+    let scaled_id = env
+        .api
+        .create_nv_link_logical_partition(tonic::Request::new(
+            rpc::forge::NvLinkLogicalPartitionCreationRequest {
+                id: None,
+                config: Some(rpc::forge::NvLinkLogicalPartitionConfig {
+                    metadata: Some(rpc::forge::Metadata {
+                        name: "scaled".to_string(),
+                        ..Default::default()
+                    }),
+                    tenant_organization_id: "example".to_string(),
+                    scale_multicast_with_gpu_count: Some(true),
+                }),
+            },
+        ))
+        .await
+        .expect("create scaled logical partition")
+        .into_inner()
+        .id
+        .expect("logical partition id");
+
+    let mh = create_managed_host_with_hardware_info_template(
+        &env,
+        HardwareInfoTemplate::Custom(
+            crate::tests::common::api_fixtures::host::GB200_COMPUTE_TRAY_1_INFO_JSON,
+        ),
+    )
+    .await;
+    let gpus: Vec<Gpu> = mh
+        .host()
+        .rpc_machine()
+        .await
+        .status
+        .unwrap()
+        .discovery_info
+        .unwrap()
+        .gpus
+        .to_vec();
+    let assign_first = |count: u32| rpc::forge::InstanceNvLinkConfig {
+        gpu_configs: gpus
+            .iter()
+            .filter_map(|gpu| gpu.platform_info.as_ref())
+            .map(|platform_info| rpc::forge::InstanceNvLinkGpuConfig {
+                device_instance: platform_info.module_id - 1,
+                logical_partition_id: (platform_info.module_id - 1 < count).then_some(scaled_id),
+            })
+            .collect(),
+    };
+
+    let (_tinstance, instance) =
+        create_instance_with_nvlink_config(&env, &mh, assign_first(0), segment_id).await;
+    let assign = |count: u32| {
+        let pool = pool.clone();
+        let instance_id = instance.id();
+        let config = InstanceNvLinkConfig::try_from(assign_first(count)).unwrap();
+        async move {
+            let mut txn = pool.txn_begin().await.unwrap();
+            update_instance_nvlink_config(&mut txn, &instance_id, &config).await;
+            txn.commit().await.unwrap();
+        }
+    };
+    // The scaled partition's row and the GPUs NMX-C lists in it.
+    let scaled_partition = || {
+        let pool = pool.clone();
+        let sim = env.nmxc_sim_client.clone();
+        async move {
+            let rows: Vec<_> = nvl_physical_partition_rows(&pool)
+                .await
+                .into_iter()
+                .filter(|row| row.logical_partition_id == Some(scaled_id))
+                .collect();
+            assert_eq!(
+                rows.len(),
+                1,
+                "one physical partition for the logical partition"
+            );
+            let gpus = sim
+                .partitions()
+                .into_iter()
+                .find(|(name, _)| name.starts_with(&scaled_id.to_string()))
+                .map(|(_, gpus)| gpus.len())
+                .unwrap_or_default();
+            (rows[0].id, rows[0].multicast_groups_limit, gpus)
+        }
+    };
+    let run_passes = |passes: usize| {
+        let env = &env;
+        async move {
+            for _ in 0..passes {
+                env.run_nvl_partition_monitor_iteration().await;
+            }
+        }
+    };
+
+    assign(2).await;
+    run_passes(2).await;
+    let (first_row, first_limit, first_gpus) = scaled_partition().await;
+    assert_eq!(
+        (first_limit, first_gpus),
+        (Some(28), 2),
+        "created for two GPUs"
+    );
+
+    // Two more GPUs, in a domain that can grant no more groups: they join the partition,
+    // which keeps its limit until the domain has room.
+    env.nmxc_sim_client.set_multicast_groups_budget(Some(28));
+    assign(4).await;
+    run_passes(3).await;
+    let (row, limit, gpus) = scaled_partition().await;
+    assert_eq!(
+        (row, limit, gpus),
+        (first_row, Some(28), 4),
+        "a grow that does not fit leaves the partition as it is"
+    );
+
+    env.nmxc_sim_client.set_multicast_groups_budget(None);
+    run_passes(1).await;
+    let (grown_row, limit, gpus) = scaled_partition().await;
+    assert_ne!(grown_row, first_row, "the partition was recreated");
+    assert_eq!((limit, gpus), (Some(56), 4), "floor(3.55 * 4 GPUs) * 4");
+
+    assign(2).await;
+    run_passes(1).await;
+    let (shrunk_row, limit, gpus) = scaled_partition().await;
+    assert_ne!(shrunk_row, grown_row, "the partition was recreated");
+    assert_eq!(
+        (limit, gpus),
+        (Some(28), 2),
+        "back to the limit for two GPUs"
+    );
+
+    // A pass with no change leaves the partition alone.
+    run_passes(1).await;
+    assert_eq!(scaled_partition().await.0, shrunk_row);
+}
+
 #[crate::sqlx_test]
 async fn test_create_instances_with_nvl_configs_same_logical_partition_different_domains(
     pool: sqlx::PgPool,
