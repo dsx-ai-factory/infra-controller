@@ -64,6 +64,10 @@ const CONTROLLED_DEVICE_LABEL: &str = "carbide.nvidia.com/controlled.device";
 /// IPv4 uses dotted decimal; IPv6 uses eight four-digit hexadecimal groups separated by hyphens.
 pub const HOST_BMC_IP_LABEL: &str = "carbide.nvidia.com/host-bmc-ip";
 
+/// Label key used by [`CarbideDPFLabeler`] to stamp the carbide `MachineId` of
+/// the host onto its DPUNode. Propagates to the DPU CRs via DPF.
+const HOST_MACHINE_ID_LABEL: &str = "carbide.nvidia.com/host-machine-id";
+
 /// Trait for DPF SDK operations used by Carbide.
 ///
 /// The DPF operator owns provisioning; Carbide declares setup (deployment, devices, node),
@@ -542,10 +546,16 @@ impl ResourceLabeler for CarbideDPFLabeler {
     }
 
     fn node_context_labels(&self, info: &DpuNodeInfo) -> BTreeMap<String, String> {
-        BTreeMap::from([(
-            HOST_BMC_IP_LABEL.to_string(),
-            host_bmc_ip_label_value(info.host_bmc_ip),
-        )])
+        BTreeMap::from([
+            (
+                HOST_BMC_IP_LABEL.to_string(),
+                host_bmc_ip_label_value(info.host_bmc_ip),
+            ),
+            (
+                HOST_MACHINE_ID_LABEL.to_string(),
+                info.host_machine_id.clone(),
+            ),
+        ])
     }
 
     fn dpu_label_selector(&self) -> Option<String> {
@@ -2051,6 +2061,7 @@ mod label_tests {
             let node = DpuNodeInfo {
                 node_id: "node-1".to_string(),
                 host_bmc_ip,
+                host_machine_id: "host-machine-1".to_string(),
                 device_ids: vec![device.device_id.clone()],
                 deployment_type: DpuDeploymentType::Bf3,
             };
@@ -2064,5 +2075,21 @@ mod label_tests {
                 host_bmc_ip
             );
         }
+    }
+
+    #[test]
+    fn node_context_labels_identify_host_machine() {
+        let labeler = CarbideDPFLabeler::new("test/deployment".to_string());
+        let node = DpuNodeInfo {
+            node_id: "node-1".to_string(),
+            host_bmc_ip: "192.0.2.10".parse().unwrap(),
+            host_machine_id: "host-machine-1".to_string(),
+            device_ids: vec!["device-1".to_string()],
+            deployment_type: DpuDeploymentType::Bf3,
+        };
+        assert_eq!(
+            labeler.node_context_labels(&node)[HOST_MACHINE_ID_LABEL],
+            "host-machine-1"
+        );
     }
 }

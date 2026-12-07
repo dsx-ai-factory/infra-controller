@@ -436,6 +436,7 @@ async fn create_and_register_dpudevices_and_dpunode(
     let node_info = carbide_dpf::DpuNodeInfo {
         node_id: dpf_id(&state.host_snapshot)?,
         host_bmc_ip: bmc_ip(&state.host_snapshot)?,
+        host_machine_id: state.host_snapshot.id.to_string(),
         device_ids,
         deployment_type,
     };

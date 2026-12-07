@@ -8058,6 +8058,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string(), "dpu-002".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8115,6 +8116,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8442,6 +8444,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8468,6 +8471,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9702,6 +9706,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9742,6 +9747,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -10167,6 +10173,7 @@ mod tests {
                 sdk.register_dpu_node(DpuNodeInfo {
                     node_id: "host-001".to_string(),
                     host_bmc_ip: "10.0.0.1".parse().unwrap(),
+                    host_machine_id: "host-machine-001".to_string(),
                     device_ids: vec!["dpu-001".to_string()],
                     deployment_type: DpuDeploymentType::Bf3,
                 })
