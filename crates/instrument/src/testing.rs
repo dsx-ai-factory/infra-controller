@@ -20,8 +20,8 @@
 //! guarantee is itself testable.
 //!
 //! ```
+//! use carbide_instrument::Event;
 //! use carbide_instrument::testing::{MetricsCapture, capture_logs};
-//! use carbide_instrument::{Event, emit};
 //!
 //! #[derive(Event)]
 //! #[event(event_name = "doc_demo", metric_name = "carbide_doc_demo_total", component = "demo",
@@ -29,8 +29,8 @@
 //!         describe = "Number of demo events fired")]
 //! struct Demo {}
 //!
-//! let metrics = MetricsCapture::start();
-//! let logs = capture_logs(|| emit(Demo {}));
+//! let metrics = MetricsCapture::owned();
+//! let logs = capture_logs(|| metrics.instrumentation().emit(Demo {}));
 //!
 //! assert_eq!(logs.len(), 1);
 //! assert_eq!(logs[0].level, tracing::Level::WARN);
@@ -40,7 +40,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -263,21 +263,8 @@ impl PartialEq for ApproxHistogramSum {
     }
 }
 
-/// A serialized window onto the process-global test meter.
-///
-/// Uses a Prometheus-backed provider installed before tests start. The global
-/// compatibility instrumentation retains its meter and cached instruments,
-/// so captures share one provider. The mutex serializes captures, and deltas
-/// are measured against the snapshot taken at [`MetricsCapture::start`].
-/// Unrelated emitters can still contribute during a capture; this helper does
-/// not isolate them. Independently owned [`crate::Instrumentation`] instances
-/// need their own providers and registries; use [`Self::owned`] to create them
-/// or [`Self::for_registry`] to capture an existing registry without acquiring
-/// the global capture mutex.
-pub struct MetricsCapture {
-    _serialized: MutexGuard<'static, ()>,
-    capture: RegistryMetricsCapture,
-}
+/// Creates metric captures backed by an owned or caller-supplied registry.
+pub struct MetricsCapture;
 
 impl MetricsCapture {
     /// Creates an isolated metric destination and snapshots its empty registry.
@@ -300,18 +287,7 @@ impl MetricsCapture {
         }
     }
 
-    /// Locks the test-metrics window and snapshots current values.
-    pub fn start() -> Self {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        let guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        Self {
-            _serialized: guard,
-            capture: Self::for_registry(test_registry()),
-        }
-    }
-
-    /// Snapshots the supplied registry without installing a provider or taking
-    /// the global capture mutex. Keep its provider alive through the capture.
+    /// Snapshots the supplied registry. Keep its provider alive through the capture.
     /// Other recording tasks using this registry legitimately contribute to it;
     /// finish or synchronize their work before asserting exact values.
     pub fn for_registry(registry: &prometheus::Registry) -> RegistryMetricsCapture {
@@ -319,14 +295,6 @@ impl MetricsCapture {
             registry: registry.clone(),
             baseline: snapshot(registry),
         }
-    }
-}
-
-impl std::ops::Deref for MetricsCapture {
-    type Target = RegistryMetricsCapture;
-
-    fn deref(&self) -> &Self::Target {
-        &self.capture
     }
 }
 
@@ -354,7 +322,7 @@ impl std::ops::Deref for OwnedMetricsCapture {
 }
 
 /// A snapshot window over one supplied registry, created with
-/// [`MetricsCapture::for_registry`]. Holds no global capture mutex and can be
+/// [`MetricsCapture::for_registry`]. Can be
 /// moved into spawned work. The caller retains the registry's meter provider.
 pub struct RegistryMetricsCapture {
     registry: prometheus::Registry,
@@ -455,34 +423,4 @@ fn snapshot(registry: &prometheus::Registry) -> Snapshot {
         }
     }
     Snapshot(values)
-}
-
-/// Installs the test meter at test-binary load, before any test (and so any
-/// `emit()`) runs. The global compatibility instance retains its meter on the
-/// first metric recording, so a test that emits without a `MetricsCapture`
-/// must still find the real provider installed. Otherwise compatibility
-/// recording would retain the no-op meter and later assertions would see zero.
-#[ctor::ctor(unsafe)]
-fn install_test_meter_eagerly() {
-    let _ = test_registry();
-}
-
-/// The process-global test registry, installing the global meter provider on
-/// first use.
-fn test_registry() -> &'static prometheus::Registry {
-    static REGISTRY: OnceLock<prometheus::Registry> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        let registry = prometheus::Registry::new();
-        let exporter = opentelemetry_prometheus::exporter()
-            .with_registry(registry.clone())
-            .without_scope_info()
-            .without_target_info()
-            .build()
-            .expect("test meter provider");
-        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
-            .with_reader(exporter)
-            .build();
-        opentelemetry::global::set_meter_provider(provider);
-        registry
-    })
 }

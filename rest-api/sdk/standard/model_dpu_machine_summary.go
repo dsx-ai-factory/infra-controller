@@ -278,7 +278,7 @@ func (o *DpuMachineSummary) GetInterfaces() []DpuMachineInterface {
 }
 
 // GetInterfacesOk returns a tuple with the Interfaces field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuMachineSummary) GetInterfacesOk() ([]DpuMachineInterface, bool) {
 	if o == nil || IsNil(o.Interfaces) {
 		return nil, false
@@ -303,7 +303,7 @@ func (o *DpuMachineSummary) GetSoftwareComponents() []DpuMachineSoftwareComponen
 }
 
 // GetSoftwareComponentsOk returns a tuple with the SoftwareComponents field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuMachineSummary) GetSoftwareComponentsOk() ([]DpuMachineSoftwareComponent, bool) {
 	if o == nil || IsNil(o.SoftwareComponents) {
 		return nil, false

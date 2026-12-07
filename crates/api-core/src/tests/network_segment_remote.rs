@@ -214,6 +214,7 @@ fn segment_controller(
         .processor_id("remote-segment-test".into())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: fixture.env.api.instrumentation.clone(),
                 db_pool: fixture.env.pool.clone(),
                 resource_pool_registry: Arc::new(fixture.env.api.resource_pool_registry.clone()),
             }

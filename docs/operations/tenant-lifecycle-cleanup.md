@@ -73,9 +73,9 @@ Assigned/SwitchToAdminNetwork
 Assigned/WaitingForNetworkReconfig
 PostAssignedMeasuring/WaitingForMeasurements   (when attestation is enabled)
 WaitingForCleanup/Init
-WaitingForCleanup/SecureEraseBoss              (Dell BOSS platforms)
+WaitingForCleanup/SecureEraseBoss              (Dell BOSS drive count nonzero or not reported)
 WaitingForCleanup/HostCleanup
-WaitingForCleanup/CreateBossVolume             (Dell BOSS platforms)
+WaitingForCleanup/CreateBossVolume             (when BOSS cleanup ran)
 BomValidating/UpdatingInventory
 Ready
 ```
@@ -125,11 +125,12 @@ configuration. The removed configuration includes VPC VRF membership, SVI,
 VNI, tenant prefixes, and any Network Security Group ACLs. The agent also
 reconfigures the DPU-side DHCP server.
 
-**Detach the host from the tenant overlay/VPC.** NICo moves every host
-interface out of the tenant VPC's VRF and into the admin VRF. NICo tears down
-the per-VPC VRF, its link-net/SVI addressing, and the per-VPC DPU loopback used
-as the EVPN next-hop. NICo returns the instance's tenant IPs and the per-VPC DPU
-loopback to their pools.
+**Detach the host from the tenant overlay.** NICo removes the host's tenant
+interface configuration and returns the instance's tenant IPs to their pools.
+NICo retains the per-VPC DPU loopback while an Admin segment references that
+VPC or another host or service interface on the same DPU uses it. Refer to
+[IP Resource Pools](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips)
+for allocation and retention rules.
 
 **Revert the host to the admin or isolated network state.** With
 `use_admin_network` set, the DPU places all host interfaces on the admin
@@ -335,16 +336,19 @@ complete that procedure before returning the host to allocation.
 
 ### Dell BOSS Cleanup
 
-On supported Dell platforms with a BOSS controller, NICo performs additional
-storage cleanup:
+On supported Dell platforms with a BOSS controller whose drive count is nonzero
+or not reported, NICo performs the following additional storage cleanup:
 
-1. Disable iDRAC lockdown for the storage operation.
+1. For reset and deprovision, disable iDRAC lockdown for the storage operation.
 1. Decommission the BOSS storage controller through Redfish.
 1. Wait for the Redfish job to complete.
 1. Run Scout host cleanup.
 1. Recreate the BOSS virtual disk as `VD_0`.
-1. Re-enable host lockdown, unless the host lifecycle profile sets `disable_lockdown`.
+1. For reset and deprovision, re-enable host lockdown, unless the host lifecycle profile sets `disable_lockdown`.
 1. Continue to post-cleanup validation.
+
+When a BOSS controller reports zero drives, NICo skips BOSS secure erase and
+volume creation. Scout host cleanup and post-cleanup validation still run.
 
 If the Redfish job fails, NICo retries the job path and, if required, power-cycles the host as part of the recovery loop.
 
@@ -424,7 +428,7 @@ nico-admin-cli -a <core-api-url> machine health-report show <machine-id>
 | `Assigned/SwitchToAdminNetwork` | NICo is moving the host out of tenant networking. | Check DPU agent status, DPA status, and admin-network config generation. |
 | `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining service VPC memberships on the instance, extension-service termination, and cleanup-related health reports. |
 | `PostAssignedMeasuring/WaitingForMeasurements` | Attestation is enabled and NICo is waiting for measurements. | Check measured boot machine state, trusted profile or bundle status, and site policy for permissive mode. |
-| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
+| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage, or skipping the erase because the controller reports zero drives. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
 | `WaitingForCleanup/HostCleanup` | NICo is waiting for Scout cleanup completion. | Check Scout logs, cleanup report submission, NVMe/HDD cleanup, memory-overwrite result, and InfiniBand cleanup result. |
 | `WaitingForCleanup/CreateBossVolume` | NICo is recreating the Dell BOSS virtual disk. | Check Redfish job status and confirm the recreated volume is `VD_0`. |
 | `BomValidating/UpdatingInventory` | Cleanup completed and NICo is validating inventory. | Check BMC reachability, inventory collection, firmware update status, and blocking health reports. |

@@ -35,7 +35,7 @@ mod selection;
 mod transport;
 
 pub use capabilities::{
-    Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl,
+    Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl, BootController,
     BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, BootProgressTypes, Console,
     ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus, Dpu, DpuStatus,
     EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent, FirmwareUpload, HostPrivilegeLevel,
@@ -55,7 +55,7 @@ pub use matcher::{
 /// The Redfish power types the [`Power`] capability reads and requests.
 pub use nv_redfish::resource::{PowerState, ResetType};
 pub use operation::{
-    DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
+    Cancellation, DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
 };
 pub use quirk::Quirk;
 pub use selection::Capability;

@@ -395,7 +395,7 @@ const TEMPLATE: &[Entry] = &[
         path: &["network", "serviceVips"],
         comment: "the VIP of every LoadBalancer Service setup.sh deploys, inside the service VIP prefix of its family; one per pod for dns and ntp",
         required: true,
-        body: "api: REQUIRED\ndhcp: REQUIRED\ndns: [REQUIRED]\nntp: [REQUIRED]\npxe: REQUIRED\nsshConsole: REQUIRED\nunbound: REQUIRED   # omit only with the resolver decision External DNS; a comment while the decision is open\n# dhcpV6: REQUIRED   # optional: the DHCPv6 relay VIP, when nico-dhcp.v6ExternalService is enabled",
+        body: "api: REQUIRED\ndhcp: REQUIRED\ndns: REQUIRED   # a list, one per nico-dns replica\nntp: REQUIRED   # a list, one per nico-ntp replica\npxe: REQUIRED\nsshConsole: REQUIRED\nunbound: REQUIRED   # omit only with the resolver decision External DNS; a comment while the decision is open\n# dhcpV6: REQUIRED   # optional: the DHCPv6 relay VIP, when nico-dhcp.v6ExternalService is enabled",
         sample: "api: 10.10.126.208\ndhcp: 10.10.126.194\ndns: [10.10.126.195, 10.10.126.196]\nntp: [10.10.126.199, 10.10.126.200, 10.10.126.201]\npxe: 10.10.126.197\nsshConsole: 10.10.126.198\nunbound: 10.10.126.202",
     },
     Text(""),
@@ -507,6 +507,23 @@ pub(crate) fn site_def(
     render(existing, decisions, reg, false)
 }
 
+/// The site's `setup.command` with the file's own `setup.env`, so a reference in it resolves
+/// as the gate resolves it (`NICO_CORE_IMAGE_TAG="$CORE_TAG"`). An unfilled placeholder is no
+/// command: nothing is read from it.
+fn command_setup_of(existing: Option<&Value>) -> Option<crate::sitedef::Setup> {
+    existing
+        .and_then(|v| at(v, &["setup", "command"]))
+        .and_then(Value::as_str)
+        .filter(|c| c.trim() != REQUIRED)
+        .map(|c| crate::sitedef::Setup {
+            command: c.to_string(),
+            env: existing
+                .and_then(|v| at(v, &["setup", "env"]))
+                .and_then(|e| serde_yaml::from_value(e.clone()).ok())
+                .unwrap_or_default(),
+        })
+}
+
 fn render(
     existing: Option<&Value>,
     decisions: &IndexMap<String, DecisionValue>,
@@ -517,20 +534,7 @@ fn render(
     let mut decisions_written = false;
     // A site another tool deploys (its `setup.command` does not run setup.sh) owes no
     // setup.sh variable: `setup.env` is then optional, and what it holds is kept as is.
-    // The command with the file's own `setup.env`, so a reference in it resolves as the
-    // gate resolves it (`NICO_CORE_IMAGE_TAG="$CORE_TAG"`).
-    let command_setup = existing
-        .and_then(|v| at(v, &["setup", "command"]))
-        .and_then(Value::as_str)
-        // An unfilled placeholder is no command: nothing is read from it.
-        .filter(|c| c.trim() != REQUIRED)
-        .map(|c| crate::sitedef::Setup {
-            command: c.to_string(),
-            env: existing
-                .and_then(|v| at(v, &["setup", "env"]))
-                .and_then(|e| serde_yaml::from_value(e.clone()).ok())
-                .unwrap_or_default(),
-        });
+    let command_setup = command_setup_of(existing);
     let parsed_command = command_setup
         .as_ref()
         .map(crate::setup_cmd::SetupCommand::parse);
@@ -808,6 +812,155 @@ fn render(
 /// The value at `path` in a YAML tree, when every step is a mapping that has the key.
 fn at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(v, |cur, key| cur.get(key))
+}
+
+/// The schema's keys, dotted, with whether the template marks each `REQUIRED`.
+fn schema_keys() -> Vec<(String, bool)> {
+    TEMPLATE
+        .iter()
+        .filter_map(|e| match e {
+            Leaf { path, required, .. } | Block { path, required, .. } => {
+                Some((path.join("."), *required))
+            }
+            Preset { path, .. } => Some((path.join("."), false)),
+            Text(_) => None,
+        })
+        .collect()
+}
+
+/// The schema keys and register entries a site definition does not mention at all, live
+/// or commented out: what a file written against an older schema lacks. A key is
+/// mentioned when some line of the text names it (`key:`); the match is by the last
+/// path segment, so a segment repeated under several parents counts as mentioned.
+pub(crate) fn unmentioned(text: &str, existing: &Value, reg: &Register) -> Vec<String> {
+    unmentioned_by(text, existing, reg, None)
+}
+
+/// The part of `unmentioned` a provider has to answer: the `REQUIRED` schema keys and the
+/// stated decisions the rules do not imply. An optional key, a derived decision or an
+/// implied one left out is a default, listed as assumed, so a file missing only those is
+/// complete, not older.
+pub(crate) fn unmentioned_to_ask(
+    text: &str,
+    existing: &Value,
+    decisions: &IndexMap<String, DecisionValue>,
+    reg: &Register,
+) -> Vec<String> {
+    unmentioned_by(text, existing, reg, Some(decisions))
+}
+
+/// `to_ask_only` holds the decisions the file states when only what must be asked is wanted.
+fn unmentioned_by(
+    text: &str,
+    existing: &Value,
+    reg: &Register,
+    to_ask_only: Option<&IndexMap<String, DecisionValue>>,
+) -> Vec<String> {
+    let implied = to_ask_only.map(|d| crate::gate::effective_decisions_from(d, reg).implied_by);
+    let mentions = |name: &str| {
+        text.lines().any(|l| {
+            let code = l.trim_start().trim_start_matches('#').trim_start();
+            code.starts_with(name) && code[name.len()..].starts_with(':')
+        })
+    };
+    // A site another tool deploys owes no `setup.env`, as the renderer reads it.
+    let other_deployer = command_setup_of(Some(existing))
+        .as_ref()
+        .map(crate::setup_cmd::SetupCommand::parse)
+        .is_some_and(|c| !c.runs_setup_sh());
+    let mut out = Vec::new();
+    for (dotted, required) in schema_keys() {
+        let parts: Vec<&str> = dotted.split('.').collect();
+        let owed = required && !(other_deployer && dotted == "setup.env");
+        if (owed || to_ask_only.is_none())
+            && at(existing, &parts).is_none()
+            && !mentions(parts[parts.len() - 1])
+        {
+            out.push(dotted);
+        }
+    }
+    for d in &reg.decisions {
+        let to_ask = match &implied {
+            None => true,
+            Some(implied) => d.stated && !implied.contains_key(&d.id),
+        };
+        if to_ask && !mentions(&d.id) {
+            out.push(format!("decisions.{}", d.id));
+        }
+    }
+    out
+}
+
+/// What a site definition leaves to defaults and rules, not a failure of it: the optional
+/// keys it omits and the stated decisions it leaves to the rules. Derived decisions it
+/// does not pin are not listed: the config step reads them from the files.
+pub(crate) struct Assumed {
+    optional_absent: Vec<String>,
+    /// `(id, implied by)`.
+    implied: Vec<(String, String)>,
+}
+
+pub(crate) fn assumed(
+    existing: &Value,
+    decisions: &IndexMap<String, DecisionValue>,
+    reg: &Register,
+) -> Assumed {
+    let optional_absent = schema_keys()
+        .into_iter()
+        .filter(|(dotted, required)| {
+            let parts: Vec<&str> = dotted.split('.').collect();
+            !required && at(existing, &parts).is_none()
+        })
+        .map(|(dotted, _)| dotted)
+        .collect();
+    let effective = crate::gate::effective_decisions_from(decisions, reg);
+    let implied = reg
+        .stated()
+        .filter(|d| !decisions.contains_key(&d.id))
+        .filter_map(|d| {
+            effective
+                .implied_by
+                .get(&d.id)
+                .map(|by| (d.id.clone(), by.clone()))
+        })
+        .collect();
+    Assumed {
+        optional_absent,
+        implied,
+    }
+}
+
+impl Assumed {
+    /// The summary as printed after a report, each list wrapped to `width`; empty when
+    /// nothing is assumed.
+    pub(crate) fn text(&self, width: usize) -> String {
+        let mut out = String::new();
+        if self.optional_absent.is_empty() && self.implied.is_empty() {
+            return out;
+        }
+        out.push_str("Assumed, not failures:\n");
+        // One section per list: its heading with the count, the names wrapped under it.
+        let mut section = |head: &str, items: &[String]| {
+            if items.is_empty() {
+                return;
+            }
+            let _ = writeln!(out, "\n  {head} ({}):", items.len());
+            for l in crate::report::wrap(&items.join(", "), width.saturating_sub(4).max(20)) {
+                let _ = writeln!(out, "    {l}");
+            }
+        };
+        section(
+            "Optional keys absent, taking their default",
+            &self.optional_absent,
+        );
+        let implied: Vec<String> = self
+            .implied
+            .iter()
+            .map(|(id, by)| format!("{id} (by {by})"))
+            .collect();
+        section("Stated decisions left to the rules", &implied);
+        out
+    }
 }
 
 /// A value as YAML writes it on one line: a scalar as is, a list or table in flow style.
@@ -1341,24 +1494,16 @@ fn is_quoted(value: &str) -> bool {
         && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
 }
 
-/// Whether a value is a flow list of plain values (`[REQUIRED]`, `[10.1.1.1, 10.1.1.2]`),
-/// one answer as a whole, and not a list of flow maps (`[ { start: 1, end: 2 } ]`).
-pub(crate) fn is_plain_list(value: &str) -> bool {
-    let v = value.trim_start();
-    v.strip_prefix('[')
-        .is_some_and(|rest| !rest.trim_start().starts_with('{'))
-}
-
 /// Whether the text before a placeholder leaves a flow map or list open, where a comma
 /// separates entries; outside one, `REQUIRED, pending sign-off` is free text. Brackets
 /// inside a quoted scalar (`"[x"`) are text, not structure.
-fn in_flow(before: &str) -> bool {
+pub(crate) fn in_flow(before: &str) -> bool {
     flow_state(before).0 > 0
 }
 
 /// Whether the text before a candidate leaves a quoted scalar open: the candidate is then
 /// text inside it (`{ description: "Approval: REQUIRED, pending" }`).
-fn in_quotes(before: &str) -> bool {
+pub(crate) fn in_quotes(before: &str) -> bool {
     flow_state(before).1.is_some()
 }
 
@@ -1462,6 +1607,29 @@ fn flow_walk_from(mut open: Vec<Open>, before: &str) -> (Vec<Open>, Option<char>
     (open, quote)
 }
 
+/// Whether the key at `path` takes a whole sequence (`ntpServers: [a, b]`), read from the
+/// template's sample value.
+pub(crate) fn expects_sequence(path: &[&str]) -> bool {
+    TEMPLATE.iter().any(|e| match e {
+        Leaf {
+            path: p, sample, ..
+        } => *p == path && sample.starts_with('['),
+        // A key inside a block: the sample body's line for it shows the shape.
+        Block {
+            path: p, sample, ..
+        } => {
+            path.len() == p.len() + 1
+                && path[..p.len()] == **p
+                && sample.lines().any(|l| {
+                    l.strip_prefix(path[p.len()])
+                        .and_then(|r| r.strip_prefix(':'))
+                        .is_some_and(|v| v.trim_start().starts_with('['))
+                })
+        }
+        _ => false,
+    })
+}
+
 /// Where the trailing comment of `line` starts (the index of the space before its `#`, or
 /// 0 for a line that is a comment), looking past `#` inside a quoted scalar
 /// (`hostSerial: "RACK #01"`).
@@ -1469,7 +1637,8 @@ pub(crate) fn comment_start(line: &str) -> Option<usize> {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut last: Option<char> = None;
-    for (i, c) in line.char_indices() {
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         match quote {
             Some('"') => {
                 if escaped {
@@ -1481,8 +1650,13 @@ pub(crate) fn comment_start(line: &str) -> Option<usize> {
                 }
             }
             Some(_) => {
+                // `''` inside a single-quoted scalar is one apostrophe, not its end.
                 if c == '\'' {
-                    quote = None;
+                    if chars.peek().is_some_and(|(_, n)| *n == '\'') {
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
                 }
             }
             None => match c {
@@ -1504,13 +1678,30 @@ pub(crate) fn comment_start(line: &str) -> Option<usize> {
     None
 }
 
+/// Whether a value is a flow list of plain values (`[REQUIRED]`, `[10.1.1.1, 10.1.1.2]`),
+/// one answer as a whole, and not a list of flow maps (`[ { start: 1, end: 2 } ]`).
+pub(crate) fn is_plain_list(value: &str) -> bool {
+    let v = value.trim_start();
+    v.strip_prefix('[')
+        .is_some_and(|rest| !rest.trim_start().starts_with('{'))
+}
+
 /// Whether the text after `REQUIRED` ends the value: the line, or the flow map or list
 /// around it, where a comma ends an entry. `REQUIRED by the compliance team` is a value,
 /// not a placeholder.
-fn placeholder_ends(after: &str, in_flow: bool) -> bool {
+pub(crate) fn placeholder_ends(after: &str, in_flow: bool) -> bool {
     let rest = after.trim_start();
     // Outside a flow collection a `]` or `}` is text (`description: REQUIRED]`).
     rest.is_empty() || (in_flow && rest.starts_with([',', '}', ']']))
+}
+
+/// Whether the text before `REQUIRED` lets it begin a value: `NOT_REQUIRED` is a value
+/// whose tail happens to spell the word.
+pub(crate) fn placeholder_starts(before: &str) -> bool {
+    !before
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
 /// The key a value belongs to: the last `key:` before it on the line, quoted or plain.
@@ -1611,6 +1802,7 @@ mod tests {
             "network.datacenterAsn",
             "network.forgeServiceVipPrefix",
             "network.segments.admin.prefix",
+            "network.serviceVips.dns",
             "hosts.siteControllers.hostName",
             "setup.env.NICO_IMAGE_REGISTRY",
             "setup.command",
@@ -2101,6 +2293,68 @@ mod tests {
         assert!(found.iter().any(|(_, k)| k == "site.name"), "{found:?}");
     }
 
+    /// A file from an older schema lacks keys and register entries the template has; the
+    /// example mentions every one, and the keys it omits are the optional ones.
+    #[test]
+    fn unmentioned_and_assumed_read_the_example() {
+        let reg = Register::builtin();
+        let text = include_str!("../examples/site-def.yaml");
+        let value: Value = serde_yaml::from_str(text).unwrap();
+        let sd = parse(text).unwrap();
+        let lacking = unmentioned(text, &value, reg);
+        // The example omits some optional keys without a comment and pins or comments only
+        // a few register entries; the rest is what an older file looks like for the
+        // entries added since. Every required key is there.
+        for (dotted, required) in schema_keys() {
+            assert!(
+                !required || !lacking.contains(&dotted),
+                "{dotted} required and unmentioned"
+            );
+        }
+        assert!(
+            lacking.contains(&"network.asnLayout".to_string()),
+            "{lacking:?}"
+        );
+        assert!(lacking.contains(&"decisions.api-listen-mode".to_string()));
+        assert!(
+            unmentioned_to_ask(text, &value, &sd.decisions, reg).is_empty(),
+            "a complete file that omits only optional keys and derived decisions asks nothing"
+        );
+        let fresh = render(None, &IndexMap::new(), reg, false);
+        let fresh_value: Value = serde_yaml::from_str(&fresh.replace("REQUIRED", "x")).unwrap();
+        assert!(
+            unmentioned(&fresh, &fresh_value, reg).is_empty(),
+            "the template mentions everything"
+        );
+        let a = assumed(&value, &sd.decisions, reg);
+        assert_eq!(
+            a.optional_absent,
+            vec![
+                "network.asnLayout".to_string(),
+                "network.forgeServiceVipPrefixV6".to_string(),
+                "network.denyPrefixes".to_string()
+            ],
+            "the example omits these three optional keys"
+        );
+        assert!(!a.optional_absent.iter().any(|k| k == "site.name"));
+        assert!(
+            a.implied
+                .iter()
+                .any(|(id, by)| id == "external-registry-access" && by == "staging-host"),
+            "{:?}",
+            a.implied
+        );
+        let shown = a.text(80);
+        assert!(shown.starts_with("Assumed, not failures:\n"), "{shown}");
+        assert!(shown.lines().all(|l| l.chars().count() <= 80), "{shown}");
+        assert!(
+            shown.contains(
+                "\n  Stated decisions left to the rules (1):\n    external-registry-access (by staging-host)\n"
+            ),
+            "{shown}"
+        );
+    }
+
     /// A multiline string carried into the template reads back as the same value.
     #[test]
     fn multiline_strings_are_carried_on_one_line() {
@@ -2130,8 +2384,9 @@ mod tests {
         assert_eq!(parsed["site"]["description"].as_str(), Some("two\nlines\n"));
     }
 
-    /// Placeholders are read in values and flow maps, not in comments, block-scalar text
-    /// or a value that merely begins with the word; a multibyte key does not break the scan.
+    /// Placeholders are read in values, flow maps and lists, not in comments, block-scalar
+    /// text or a value that merely begins with the word; a multibyte key does not break the
+    /// scan.
     #[test]
     fn unfilled_reads_flow_maps_and_list_items() {
         let text = "a:\n  b: { prefix: REQUIRED, gateway: 1.2.3.4 }\n  c:\n    - name: REQUIRED   # REQUIRED in a comment\n    - { name: x, bmc: REQUIRED }\n  # d: REQUIRED\n  e: REQUIRED_NOT\n  f: REQUIRED by the compliance team\n  g: { h: REQUIRED , i: 1 }\n  j: [REQUIRED, REQUIRED]\n  k: [ { s: REQUIRED, e: REQUIRED } ]\n  l: { m: \"x #1\", n: REQUIRED }\n  h: |\n    Approval: REQUIRED\n\n    second: REQUIRED\n  i: REQUIRED\n  ⚠: REQUIRED\n  m: REQUIRED, pending sign-off\n  p: { q: \"]\", r: REQUIRED, s: 1 }\n";
@@ -2152,6 +2407,16 @@ mod tests {
                 (20, "a.p.r".to_string())
             ]
         );
+    }
+
+    /// `''` inside a single-quoted scalar is an apostrophe, not the closing quote: the `#`
+    /// after it is text, and the scan is outside the scalar for the lines that follow.
+    #[test]
+    fn a_doubled_apostrophe_does_not_close_a_single_quoted_scalar() {
+        assert_eq!(comment_start("hostSerial: 'RACK ''A'' #01'"), None);
+        assert_eq!(comment_start("hostSerial: 'RACK ''A''' # note"), Some(24));
+        let text = "a:\n  s: 'RACK ''A'' #01'\n  t: REQUIRED\n";
+        assert_eq!(unfilled(text), vec![(3, "a.t".to_string())]);
     }
 
     /// Inside a flow collection a plain key is set off by `: `, so `ticket:REQUIRED` is one

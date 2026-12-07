@@ -1282,7 +1282,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             candidate,
             args.host_config.clone(),
             false,
-            &Instrumentation::global(),
+            &Instrumentation::noop(),
         )
         .await?;
         return Ok(());

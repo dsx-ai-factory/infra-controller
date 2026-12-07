@@ -870,7 +870,15 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
 
         let mut txn = env.pool.txn_begin().await?;
         assert_eq!(
-            db::resource_pool::release(&source_pool, &mut txn, 1, owner_type, owner_id).await?,
+            db::resource_pool::release(
+                &env.api.instrumentation,
+                &source_pool,
+                &mut txn,
+                1,
+                owner_type,
+                owner_id
+            )
+            .await?,
             db::ConditionalWrite::Applied(()),
         );
         txn.commit().await?;
@@ -938,7 +946,15 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
         if release_vlan {
             let mut txn = env.pool.txn_begin().await?;
             assert_eq!(
-                db::resource_pool::release(vlan_pool, &mut txn, 1, owner_type, owner_id).await?,
+                db::resource_pool::release(
+                    &env.api.instrumentation,
+                    vlan_pool,
+                    &mut txn,
+                    1,
+                    owner_type,
+                    owner_id
+                )
+                .await?,
                 db::ConditionalWrite::Applied(())
             );
             txn.commit().await?;

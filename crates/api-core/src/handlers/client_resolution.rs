@@ -337,14 +337,22 @@ where
     for<'db> &'db mut DB: DbReader<'db>,
 {
     let interfaces = &instance.config.network.interfaces;
-    let host_interfaces =
+    let needs_host_lookup = |interface: &InstanceInterfaceConfig| {
+        interface.host_inband_mac_address.is_none()
+            && matches!(interface.function_id, InterfaceFunctionId::Physical {})
+    };
+    let host_interfaces = if interfaces.iter().any(needs_host_lookup) {
         db::machine_interface::find_by_machine_ids(&mut *conn, &[instance.machine_id])
             .await?
             .remove(&instance.machine_id)
-            .unwrap_or_default();
-    let dpu_ids_by_device = if interfaces.iter().any(|interface| {
-        interface.host_inband_mac_address.is_none() && interface.device_locator.is_some()
-    }) {
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let dpu_ids_by_device = if interfaces
+        .iter()
+        .any(|interface| needs_host_lookup(interface) && interface.device_locator.is_some())
+    {
         let host = db::machine::find_one(
             &mut *conn,
             &instance.machine_id,

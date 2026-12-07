@@ -26,7 +26,7 @@ repository = "https://github.com/dsx-ai-factory/infra-controller"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-libredfish = { git = "https://github.com/NVIDIA/libredfish.git", tag = "v0.47.36" }
+libredfish = { git = "https://github.com/NVIDIA/libredfish.git", tag = "v0.48.2" }
 librms = { git = "https://github.com/dsx-ai-factory/nv-rms-client.git", tag = "v0.11.0", features = ["server"] }
 ansi-to-html = "0.2.2"
 
@@ -59,12 +59,13 @@ opentelemetry-semantic-conventions = "0.32.1"
 # tracing-opentelemetry 0.33.0 seems to correspond to opentelemetry 0.32, confusingly enough.
 tracing-opentelemetry = "0.33.0"
 
-# NV-Redfish
+# Redfish and telemetry
 nv-redfish = { version = "0.22.2" }
 nv-redfish-dispatcher = { version = "0.22.2" }
 nv-redfish-server-core = { version = "0.22.2" }
 nv-redfish-csdl-compiler = { version = "0.22.2" }
 nv-redfish-schema = { version = "0.22.2" }
+nv-telemetry-redfish = { version = "0.3.0" }
 
 ########
 # MARK: - Pinned packages that we can't upgrade due to conflicts or just bugs
@@ -217,6 +218,7 @@ serde = "1.0.228"
 serde_bytes = "0.11"
 serde_derive = "1"
 serde_json = "1.0"
+serde_path_to_error = "0.1.20"
 serde_regex = "1.1.0"
 serde_urlencoded = "0.7"
 serde_with = "3.12.0"

@@ -66,7 +66,7 @@ helm-prereqs/
 │   ├── nico-core-20k-hosts.yaml   # NICo Core values for the 1,112-rack (20,016-host) machine-a-tron fleet
 │   ├── machine-a-tron*.yaml     # machine-a-tron chart values: Override Mode and the scale profiles
 │   ├── nico-rest.yaml           # NICo REST deployment values (Keycloak config)
-│   ├── nico-site-agent.yaml     # Site-agent deployment values (DB config, gRPC settings)
+│   ├── nico-site-agent.yaml     # Site Agent deployment values (gRPC, Temporal, and bootstrap)
 │   └── metallb-config.yaml     # MetalLB IP pools, BGP peers, and advertisements
 ├── templates/                  # nico-prereqs Helm chart templates (PKI, ESO, PostgreSQL)
 ├── operators/                  # Raw manifests and operator values (local-path, MetalLB, Contour/Envoy, cert-manager, Vault, ESO)
@@ -367,14 +367,14 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 
 ### `values/nico-site-agent.yaml`
 
+The Site Agent requires no direct PostgreSQL connection or database credentials.
+
 | Key | Default | Must change? | Description |
 |-----|---------|-------------|-------------|
-| `envConfig.DB_ADDR` | `"nico-pg-cluster.postgres.svc.cluster.local"` | For prod | PostgreSQL host address |
-| `envConfig.DB_DATABASE` | `"nico_rest"` | For prod | Database name |
 | `envConfig.DEV_MODE` | `"true"` | For prod | Set to `"false"` in production |
-| `envConfig.NICO_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
-| `CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
-| `TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
+| `envConfig.CORE_GRPC_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
+| `envConfig.CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
+| `envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
 
 ### `values/metallb-config.yaml`
 
@@ -881,10 +881,10 @@ under the default `nico-api.credentials.bmcSiteWideRootSource: local_first`.
 Set each password to the value in use, or leave `siteCredentials` disabled and
 keep the credentials where they are.
 
-The DPF bootstrap is unchanged: `NICO_DPF_BMC_ROOT_PASSWORD` still seeds the
-watched version-0 Secret, with the same rules as on a Vault site. Refer to
-[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147) for the
-status of DPF credential rotation support.
+On a Vault-free site, `NICO_DPF_BMC_ROOT_PASSWORD` seeds the watched version-0
+Secret using the same rules as on a Vault-backed site. See
+[DPF BMC credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+for per-DPU Secrets and shared credential retention.
 
 ### Admin CLI credential without Vault
 
@@ -1677,17 +1677,9 @@ higher precedence, `bmc_site_wide_root` is authoritative over the same
 unversioned entry in Vault or Postgres. API add/delete operations for version 0
 are rejected in this mode, and a Vault import excludes that path. Use
 coordinated BMC rotation to advance to version 1 or later in the persistent
-backend. Do not stage that rotation while DPF manages any DPU. New DPUDevices
-use per-DPU credential Secrets, while existing DPUDevices can retain a
-reference to the shared `bmc-shared-password` Secret. Devices that still use
-the shared Secret can lose BMC access if that Secret changes before their
-passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support. NICo creates the shared Secret only when it is
-absent and does not change an existing one. During a rolling update, a Core
-replica older than NICo 2.5
-([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
-still overwrite the Secret with a newly staged target password.
+backend. On DPF sites, follow the
+[shared credential rotation procedure](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,
 for this credential. See
 [Credential Sources](../docs/configuration/credential-sources.md) for precedence
@@ -1700,7 +1692,8 @@ Registration that uses the shared password waits for
 `dpf-operator-system/bmc-shared-password`. On a transient rotation-target read
 failure, a present local v0 permits startup and retry. NICo creates the shared
 Secret once and keeps its value. If the local v0 entry is lost, restore the
-original value.
+original value. For rotation, follow the
+[DPF shared credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret).
 
 Each `setup.sh` run removes the obsolete `dpf-set-bmc-root` Job and its
 `dpf-bmc-root-pw` and `dpf-admincli-cert` Secrets before installing DPF. This
@@ -1872,7 +1865,7 @@ handful of legacy hostnames in the `.forge` zone:
 |---|---|---|---|
 | `carbide-api.forge` | 443 | DPU agents, CLI, PXE, DHCP — gRPC/TLS to NICo API | `nico-api` external VIP |
 | `carbide-pxe.forge` | 80 | DPU agents (hardcoded in agent binary) — HTTP boot artifacts | `nico-pxe` VIP |
-| `carbide-static-pxe.forge` | 80 | Host PXE loader (hardcoded in boot images) | `nico-pxe` VIP |
+| `carbide-static-pxe.forge` | 80 | Scout loader and update checker fallback; refer to [Static Boot Asset Server](../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) | `nico-pxe` VIP |
 | `carbide-ntp.forge` | 123 | DPU agents (hardcoded in agent binary) — NTP/UDP | `nico-ntp` VIPs (one per replica) |
 | `unbound.forge` | 53 | DPUs (distributed via DHCP option 6) — DNS | unbound VIP |
 | `otel-receiver.forge` | 443 | otel-collector sidecars — gRPC/TLS | otel receiver VIP |

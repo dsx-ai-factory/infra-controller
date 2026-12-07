@@ -2401,7 +2401,8 @@ async fn test_waiting_for_scout_upgrade_success_transitions_to_reset_for_new_fir
             exit_code: 0,
             stdout: "ok".to_string(),
             stderr: String::new(),
-            error: String::new(),
+            // A staging cleanup diagnostic still describes a successful script.
+            error: "could not remove staged inputs".into(),
         }),
     )
     .await;
