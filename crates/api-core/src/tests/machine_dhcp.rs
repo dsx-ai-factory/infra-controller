@@ -22,6 +22,7 @@ use std::time::Duration;
 use carbide_network::ip::IpAddressFamily;
 use carbide_uuid::machine::{AsMachineId, MachineIdSubtypeTrait, MachineInterfaceId};
 use carbide_uuid::network::NetworkSegmentId;
+use carbide_uuid::switch::SwitchId;
 use common::api_fixtures::network_segment::{
     FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY, FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY,
     FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY, create_host_inband_network_segment,
@@ -1168,7 +1169,8 @@ async fn test_dhcp_checks_expected_device_against_locked_interface(
 
     // The snapshot still shows the owner that the cleanup removed.
     let mut stale_interface = db::machine_interface::find_one(&pool, interface_id).await?;
-    stale_interface.association_type = Some(InterfaceAssociationType::Machine);
+    stale_interface.association_type = Some(InterfaceAssociationType::Switch);
+    stale_interface.switch_id = Some(SwitchId::from(uuid::Uuid::new_v4()));
 
     let mut txn = pool.txn_begin().await?;
     let segment = db::network_segment::find_by(
