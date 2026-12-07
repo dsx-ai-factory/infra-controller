@@ -279,10 +279,16 @@ track that issue for the latest state.
 
 #### Upgrade Examples
 
-The version numbers in these examples are illustrative. The examples assume v2.3
-is Current, v2.2 is Maintenance, and v2.1 is EOL. Tier assignments change as new
-minor releases ship. Check the [release notes][release-notes] for the current
-assignments before planning an upgrade.
+The version numbers in these examples are illustrative. Assume v2.3 is Current,
+v2.2 is Maintenance, and v2.1 is EOL. To determine the tiers for your upgrade,
+find the newest generally available minor release in [GitHub Releases][github-releases]
+and apply the [support policy](#support-policy). Use final release tags to identify
+the newest minor.
+
+These examples describe which NICo version moves the policy supports. Before
+upgrading, check the target release notes and the
+[upgrade guide](docs/manuals/upgrade.md#version-specific-upgrade-notes) for
+version-specific prerequisites.
 
 **Supported upgrades**
 
