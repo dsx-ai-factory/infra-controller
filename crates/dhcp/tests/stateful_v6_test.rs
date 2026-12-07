@@ -990,6 +990,67 @@ fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Repo
 }
 
 #[test]
+fn reclaimed_duid_on_another_segment_requires_fresh_allocation() -> Result<(), eyre::Report> {
+    const HEADER: &str = "address,duid,valid_lifetime,expire,subnet_id,pref_lifetime,lease_type,iaid,prefix_len,fqdn_fwd,fqdn_rev,hostname,hwaddr,state,user_context,hwtype,hwaddr_source";
+    let idx = 0x47;
+    let address = DHCPv6Factory::mock_addr(idx);
+    let duid = DHCPv6Factory::duid_uuid(idx);
+    let duid_hex = DHCPv6Factory::duid_hex(&duid);
+    let old_segment = "d4420a5d-76d9-4299-8ca6-a57c0431ed5c";
+    let expired = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() - 60;
+    let state = KEA_LEASE_STATE_EXPIRED_RECLAIMED;
+    let row = format!(
+        r#"{address},{duid_hex},600,{expired},1,300,0,{idx},128,0,0,,,{state},{{"nico-duid-lease-segment":"{old_segment}"}},0,0"#
+    );
+    let h = Harness::new_with_leases(
+        Kea6Config {
+            duid_leases_v6: true,
+            ..Default::default()
+        },
+        &format!("{HEADER}\n{row}\n"),
+    );
+    h.api_server.enable_duid_lease(address);
+    let original = h.read_leases()?;
+    let info = send_and_recv_v6(&h.socket, DHCPv6Factory::information_request(idx))?.unwrap();
+    let renew = DHCPv6Factory::renew_with_duid(
+        idx,
+        DHCPv6Factory::server_id(&info),
+        address,
+        duid.clone(),
+        false,
+    );
+    assert!(send_and_recv_v6(&h.socket, renew)?.is_none());
+    assert_eq!(h.read_leases()?, original);
+    assert!(wait_for_v6_drop_metric_at_least(
+        h.kea.metrics_endpoint(),
+        "stale_lease_identity",
+        1.0,
+        METRIC_TIMEOUT,
+    ));
+
+    let offer = send_and_recv_v6(
+        &h.socket,
+        DHCPv6Factory::solicit_with_duid(idx, duid.clone(), false),
+    )?
+    .unwrap();
+    assert_eq!(DHCPv6Factory::ia_addr(&offer), Some(address));
+    assert_eq!(h.read_leases()?, original);
+    let request = DHCPv6Factory::request_with_duid(
+        idx,
+        DHCPv6Factory::server_id(&offer),
+        address,
+        duid,
+        false,
+    );
+    let reply = send_and_recv_v6(&h.socket, request)?.unwrap();
+    assert_eq!(DHCPv6Factory::ia_addr(&reply), Some(address));
+    let owner = h.wait_for_active_lease(address, &duid_hex)?;
+    assert!(owner.row.contains("nico-duid-lease-segment"));
+    assert!(!owner.row.contains(old_segment));
+    Ok(())
+}
+
+#[test]
 fn mac_client_can_reuse_a_reclaimed_duid_only_address() -> Result<(), eyre::Report> {
     let idx = 0x47;
     let address = DHCPv6Factory::mock_addr(idx);
