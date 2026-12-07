@@ -530,6 +530,15 @@ impl MachineId {
         prost_default_machine_id(MachineType::Host)
     }
 
+    /// Whether this is the bogus placeholder value produced by [`Self::default`]
+    /// when prost decodes an empty protobuf message.
+    pub(crate) fn is_placeholder(&self) -> bool {
+        #[allow(deprecated)]
+        {
+            *self == Self::default()
+        }
+    }
+
     pub(crate) fn is_matching_prefix(s: &str) -> bool {
         s.starts_with(MACHINE_ID_PREFIX)
     }

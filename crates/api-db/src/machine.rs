@@ -27,6 +27,7 @@ use std::ops::Deref;
 use std::str::FromStr;
 
 use carbide_instrument::Instrumentation;
+use carbide_uuid::device::DeviceId;
 use carbide_uuid::dpa_interface::DpaInterfaceId;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::instance_type::InstanceTypeId;
@@ -45,6 +46,7 @@ use model::attestation_scheduling::AttestationScheduling;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::expected_machine::ExpectedMachineData;
 use model::extension_service::ExtensionServiceType;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::hardware_info::{
     MachineInventory, MachineNvLinkInfo, mnnvl_gpu_name_sql_like_conditions,
 };
@@ -2450,9 +2452,14 @@ pub async fn force_cleanup(
     let query = r#"call cleanup_machine_by_id($1)"#;
     let _query_result = sqlx::query(query)
         .bind(machine_id)
-        .execute(txn)
+        .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
+    crate::firmware_baseline::delete_assignments(
+        txn,
+        &FirmwareBaselineScope::Device(DeviceId::Machine(*machine_id)),
+    )
+    .await?;
     Ok(())
 }
 

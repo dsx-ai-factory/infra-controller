@@ -427,6 +427,7 @@ const (
 	Forge_GetDesiredFirmwareVersions_FullMethodName                         = "/forge.Forge/GetDesiredFirmwareVersions"
 	Forge_UpsertHostFirmwareConfig_FullMethodName                           = "/forge.Forge/UpsertHostFirmwareConfig"
 	Forge_DeleteHostFirmwareConfig_FullMethodName                           = "/forge.Forge/DeleteHostFirmwareConfig"
+	Forge_SetFirmwareBaseline_FullMethodName                                = "/forge.Forge/SetFirmwareBaseline"
 	Forge_CreateNicFirmwareProfile_FullMethodName                           = "/forge.Forge/CreateNicFirmwareProfile"
 	Forge_FindNicFirmwareProfileIds_FullMethodName                          = "/forge.Forge/FindNicFirmwareProfileIds"
 	Forge_FindNicFirmwareProfilesByIds_FullMethodName                       = "/forge.Forge/FindNicFirmwareProfilesByIds"
@@ -1474,6 +1475,9 @@ type ForgeClient interface {
 	GetDesiredFirmwareVersions(ctx context.Context, in *GetDesiredFirmwareVersionsRequest, opts ...grpc.CallOption) (*GetDesiredFirmwareVersionsResponse, error)
 	UpsertHostFirmwareConfig(ctx context.Context, in *UpsertHostFirmwareConfigRequest, opts ...grpc.CallOption) (*HostFirmwareConfigResponse, error)
 	DeleteHostFirmwareConfig(ctx context.Context, in *DeleteHostFirmwareConfigRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Store a firmware baseline (one SOT milestone) and assign it to a scope,
+	// once for each device type the manifest has a board for.
+	SetFirmwareBaseline(ctx context.Context, in *SetFirmwareBaselineRequest, opts ...grpc.CallOption) (*SetFirmwareBaselineResponse, error)
 	// Operator-only NIC firmware profiles, scoped selections and desired firmware.
 	// These methods do not update devices or change machine readiness.
 	// NIC firmware selections require matching v2.4 Core and client schemas,
@@ -5964,6 +5968,16 @@ func (c *forgeClient) DeleteHostFirmwareConfig(ctx context.Context, in *DeleteHo
 	return out, nil
 }
 
+func (c *forgeClient) SetFirmwareBaseline(ctx context.Context, in *SetFirmwareBaselineRequest, opts ...grpc.CallOption) (*SetFirmwareBaselineResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetFirmwareBaselineResponse)
+	err := c.cc.Invoke(ctx, Forge_SetFirmwareBaseline_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateNicFirmwareProfile(ctx context.Context, in *CreateNicFirmwareProfileRequest, opts ...grpc.CallOption) (*NicFirmwareProfileResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(NicFirmwareProfileResponse)
@@ -8506,6 +8520,9 @@ type ForgeServer interface {
 	GetDesiredFirmwareVersions(context.Context, *GetDesiredFirmwareVersionsRequest) (*GetDesiredFirmwareVersionsResponse, error)
 	UpsertHostFirmwareConfig(context.Context, *UpsertHostFirmwareConfigRequest) (*HostFirmwareConfigResponse, error)
 	DeleteHostFirmwareConfig(context.Context, *DeleteHostFirmwareConfigRequest) (*emptypb.Empty, error)
+	// Store a firmware baseline (one SOT milestone) and assign it to a scope,
+	// once for each device type the manifest has a board for.
+	SetFirmwareBaseline(context.Context, *SetFirmwareBaselineRequest) (*SetFirmwareBaselineResponse, error)
 	// Operator-only NIC firmware profiles, scoped selections and desired firmware.
 	// These methods do not update devices or change machine readiness.
 	// NIC firmware selections require matching v2.4 Core and client schemas,
@@ -10150,6 +10167,9 @@ func (UnimplementedForgeServer) UpsertHostFirmwareConfig(context.Context, *Upser
 }
 func (UnimplementedForgeServer) DeleteHostFirmwareConfig(context.Context, *DeleteHostFirmwareConfigRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteHostFirmwareConfig not implemented")
+}
+func (UnimplementedForgeServer) SetFirmwareBaseline(context.Context, *SetFirmwareBaselineRequest) (*SetFirmwareBaselineResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetFirmwareBaseline not implemented")
 }
 func (UnimplementedForgeServer) CreateNicFirmwareProfile(context.Context, *CreateNicFirmwareProfileRequest) (*NicFirmwareProfileResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateNicFirmwareProfile not implemented")
@@ -17934,6 +17954,24 @@ func _Forge_DeleteHostFirmwareConfig_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_SetFirmwareBaseline_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetFirmwareBaselineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetFirmwareBaseline(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetFirmwareBaseline_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetFirmwareBaseline(ctx, req.(*SetFirmwareBaselineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateNicFirmwareProfile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CreateNicFirmwareProfileRequest)
 	if err := dec(in); err != nil {
@@ -22529,6 +22567,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteHostFirmwareConfig",
 			Handler:    _Forge_DeleteHostFirmwareConfig_Handler,
+		},
+		{
+			MethodName: "SetFirmwareBaseline",
+			Handler:    _Forge_SetFirmwareBaseline_Handler,
 		},
 		{
 			MethodName: "CreateNicFirmwareProfile",

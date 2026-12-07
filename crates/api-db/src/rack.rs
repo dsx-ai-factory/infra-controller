@@ -19,6 +19,7 @@ use carbide_uuid::rack::{RackId, RackProfileId};
 use config_version::ConfigVersion;
 use health_report::{HealthReport, HealthReportApplyMode};
 use model::controller_outcome::PersistentStateHandlerOutcome;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::metadata::Metadata;
 use model::rack::{FirmwareUpgradeJob, NvosUpdateJob, Rack, RackConfig, RackState};
 use sqlx::PgConnection;
@@ -419,8 +420,8 @@ pub async fn update_nvos_update_job(
     Ok(())
 }
 
-/// `final_delete` permanently deletes an active or soft-deleted rack,
-/// retaining its history.
+/// `final_delete` permanently deletes an active or soft-deleted rack and its
+/// firmware baseline assignments, retaining its history.
 ///
 /// Returns `true` if a rack was deleted, or `false` if absent. Does not commit
 /// the caller's transaction.
@@ -428,11 +429,20 @@ pub async fn final_delete(txn: &mut PgConnection, rack_id: &RackId) -> DatabaseR
     let query = "DELETE from racks WHERE id=$1";
     let result = sqlx::query(query)
         .bind(rack_id)
-        .execute(txn)
+        .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
 
-    Ok(result.rows_affected() > 0)
+    if result.rows_affected() > 0 {
+        crate::firmware_baseline::delete_assignments(
+            txn,
+            &FirmwareBaselineScope::Rack(rack_id.clone()),
+        )
+        .await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 pub async fn insert_health_report(

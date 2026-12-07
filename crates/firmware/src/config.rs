@@ -67,14 +67,8 @@ impl FirmwareConfigSnapshot {
             .data
             .get(&key)
             .or_else(|| {
-                if vendor == bmc_vendor::BMCVendor::LenovoAMI {
-                    // LenovoAMI identifies the BMC implementation; firmware bundle
-                    // compatibility is still scoped by the Lenovo hardware model.
-                    self.data
-                        .get(&vendor_model_to_key(bmc_vendor::BMCVendor::Lenovo, &model))
-                } else {
-                    None
-                }
+                let fallback = vendor.firmware_fallback()?;
+                self.data.get(&vendor_model_to_key(fallback, &model))
             })
             .cloned();
         tracing::debug!(

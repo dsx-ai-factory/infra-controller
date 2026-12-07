@@ -1054,6 +1054,10 @@ service Forge {
   rpc UpsertHostFirmwareConfig(UpsertHostFirmwareConfigRequest) returns (HostFirmwareConfigResponse);
   rpc DeleteHostFirmwareConfig(DeleteHostFirmwareConfigRequest) returns (google.protobuf.Empty);
 
+  // Store a firmware baseline (one SOT milestone) and assign it to a scope,
+  // once for each device type the manifest has a board for.
+  rpc SetFirmwareBaseline(SetFirmwareBaselineRequest) returns (SetFirmwareBaselineResponse);
+
   // Operator-only NIC firmware profiles, scoped selections and desired firmware.
   // These methods do not update devices or change machine readiness.
   // NIC firmware selections require matching v2.4 Core and client schemas,
@@ -9818,6 +9822,132 @@ message DesiredFirmwareVersionEntry {
   string vendor = 1;
   string model = 2;
   map<string, string> component_versions = 3;
+}
+
+// The kind of device a firmware baseline assignment covers. COMPUTE also
+// covers host machines outside racks. The server never returns UNSPECIFIED.
+enum RackCapabilityType {
+  // Not a device type.
+  RACK_CAPABILITY_TYPE_UNSPECIFIED = 0;
+  // Host machines, in compute trays or outside racks. DPUs are not included.
+  RACK_CAPABILITY_TYPE_COMPUTE = 1;
+  // Switch trays.
+  RACK_CAPABILITY_TYPE_SWITCH = 2;
+  // Power shelves.
+  RACK_CAPABILITY_TYPE_POWER_SHELF = 3;
+}
+
+// The vendor and model in the BMC report of host machines outside racks.
+message FirmwareBaselineVendorModel {
+  // Required BMC vendor, such as `Dell` or `Lenovo`, matched case-insensitively
+  // and stored in its canonical spelling. A `LenovoAMI` BMC report matches
+  // `Lenovo`. INVALID_ARGUMENT if blank or not a known vendor.
+  string vendor = 1;
+  // Required model, trimmed and matched case-insensitively. INVALID_ARGUMENT
+  // if blank.
+  string model = 2;
+}
+
+// The devices an assignment covers. A device in a rack uses the assignment
+// for the device, else its rack, else its rack's profile. A host machine
+// outside racks uses the assignment for the device, else its vendor and model.
+// A `LenovoAMI` machine uses a `LenovoAMI` assignment for its model before a
+// `Lenovo` one.
+message FirmwareBaselineScope {
+  // Required. INVALID_ARGUMENT if no member is set.
+  oneof scope {
+    // Devices in racks with this profile. Trimmed; INVALID_ARGUMENT if blank,
+    // NOT_FOUND if the site configures no such profile.
+    common.RackProfileId rack_profile_id = 1;
+    // Host machines outside racks. Only the manifest's compute boards are assigned.
+    FirmwareBaselineVendorModel vendor_model = 2;
+    // Devices in this rack. Trimmed; INVALID_ARGUMENT if blank, NOT_FOUND if
+    // there is no such rack or it is deleted. Permanently deleting the rack
+    // removes its assignments.
+    common.RackId rack_id = 3;
+    // One device. Only that device's type is assigned. INVALID_ARGUMENT if
+    // empty, a DPU or a predicted host; NOT_FOUND if there is no such device.
+    // Permanently deleting the device removes its assignment.
+    common.DeviceId device_id = 4;
+  }
+}
+
+// Stores a firmware baseline and assigns it to a scope.
+message SetFirmwareBaselineRequest {
+  // Required SOT JSON with exactly one milestone. It is stored as sent and
+  // later passed to RMS unchanged. INVALID_ARGUMENT if it fails the checks
+  // RMS applies when it adds a manifest, or if it has no board of the device
+  // type a vendor-model or device scope covers that has a version.
+  // ALREADY_EXISTS if a baseline with the same ID and different content is
+  // stored. The same content again is accepted, and the text stored first is
+  // kept even if this one differs in formatting.
+  string manifest = 1;
+  // Required. INVALID_ARGUMENT if missing.
+  FirmwareBaselineScope scope = 2;
+}
+
+// The kind of change a SetFirmwareBaseline call made to one device type's
+// assignment.
+enum FirmwareBaselineAssignmentChange {
+  // Never returned.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_UNSPECIFIED = 0;
+  // The scope had no baseline for this device type.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_SET = 1;
+  // The scope used another baseline for this device type.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_REPLACED = 2;
+  // The scope already used this baseline, so nothing was written.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_UNCHANGED = 3;
+  // The manifest has no board of this type that has a version, so the earlier
+  // baseline stays.
+  FIRMWARE_BASELINE_ASSIGNMENT_CHANGE_KEPT = 4;
+}
+
+// What a SetFirmwareBaseline call did for one device type of the scope.
+message FirmwareBaselineAssignmentResult {
+  // The device type.
+  RackCapabilityType device_type = 1;
+  // What the call did for it.
+  FirmwareBaselineAssignmentChange change = 2;
+  // The baseline the scope uses for this type after the call.
+  common.FirmwareBaselineId baseline_id = 3;
+  // The baseline it used before. Set only for REPLACED.
+  common.FirmwareBaselineId previous_baseline_id = 4;
+}
+
+// The baseline that devices of one type in one scope should run.
+message FirmwareBaselineAssignment {
+  // The devices the assignment covers.
+  FirmwareBaselineScope scope = 1;
+  // The type of device in the scope it covers.
+  RackCapabilityType device_type = 2;
+  // The assigned baseline.
+  common.FirmwareBaselineId baseline_id = 3;
+}
+
+// The stored baseline, what changed per device type, and what still
+// overrides the scope.
+message SetFirmwareBaselineResponse {
+  // The stored baseline.
+  common.FirmwareBaselineId baseline_id = 1;
+  // One entry per device type the scope has a baseline for after the call,
+  // ordered COMPUTE, SWITCH, POWER_SHELF.
+  repeated FirmwareBaselineAssignmentResult assignments = 2;
+  // Narrower assignments that take precedence over this scope for some of
+  // its devices, for the device types this call assigns (SET, REPLACED or
+  // UNCHANGED):
+  // - rack profile: assignments on its racks and on devices in those racks;
+  // - rack: assignments on devices in the rack;
+  // - vendor and model: assignments on matching host machines outside racks,
+  //   and assignments for the same model on a vendor whose BMC reports match
+  //   this one (`LenovoAMI` for `Lenovo`);
+  // - device: always empty.
+  // Rack assignments come first, ordered by rack ID, then vendor and model
+  // assignments, ordered by vendor, then device assignments, ordered by device
+  // ID; each scope's assignments are ordered by device type.
+  repeated FirmwareBaselineAssignment overriding_assignments = 3;
+  // Problems that did not stop the manifest from being stored, as text,
+  // board by board in manifest order.
+  repeated string warnings = 4;
 }
 
 message SkuComponentChassis {

@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
+use carbide_uuid::device::DeviceId;
 use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
@@ -26,6 +27,7 @@ use config_version::{ConfigVersion, Versioned};
 use health_report::{HealthReport, HealthReportApplyMode};
 use mac_address::MacAddress;
 use model::controller_outcome::PersistentStateHandlerOutcome;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::metadata::Metadata;
 use model::rack::RackFirmwareUpgradeStatus;
 use model::switch::{
@@ -181,6 +183,17 @@ pub async fn find_by_name(conn: impl DbReader<'_>, name: &str) -> DatabaseResult
             ),
         ))
     }
+}
+
+/// Lock one active switch until the caller's transaction completes.
+pub async fn lock_for_update(txn: &mut PgConnection, switch_id: &SwitchId) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM switches WHERE id = $1 AND deleted IS NULL FOR UPDATE";
+    sqlx::query_as::<_, (SwitchId,)>(query)
+        .bind(switch_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))
+        .map(|row| row.is_some())
 }
 
 pub async fn find_by_id(conn: impl DbReader<'_>, id: &SwitchId) -> DatabaseResult<Option<Switch>> {
@@ -727,9 +740,14 @@ pub async fn final_delete(switch_id: SwitchId, txn: &mut PgConnection) -> Databa
 
     let switch: SwitchId = query
         .bind(switch_id)
-        .fetch_one(txn)
+        .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::new("final_delete", e))?;
+    crate::firmware_baseline::delete_assignments(
+        txn,
+        &FirmwareBaselineScope::Device(DeviceId::Switch(switch)),
+    )
+    .await?;
 
     Ok(switch)
 }

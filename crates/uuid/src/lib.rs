@@ -237,6 +237,11 @@ mod tests {
             check(rack::RackGroupId::new(text), text);
             check(rack::RackProfileId::new(text), text);
         }
+        check(firmware_baseline::FirmwareBaselineId::default(), "");
+        check(
+            firmware_baseline::FirmwareBaselineId::new("GB200NVL", "α-1"),
+            "GB200NVL_α-1",
+        );
     }
 
     #[cfg(feature = "sqlx")]

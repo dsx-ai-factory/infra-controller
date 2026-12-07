@@ -225,6 +225,16 @@ impl BMCVendor {
     pub fn is_unknown(&self) -> bool {
         *self == Self::Unknown
     }
+
+    /// The vendor whose firmware to use when none is configured for this one.
+    /// LenovoAMI identifies the BMC implementation; firmware bundle
+    /// compatibility is still scoped by the Lenovo hardware model.
+    pub fn firmware_fallback(self) -> Option<Self> {
+        match self {
+            Self::LenovoAMI => Some(Self::Lenovo),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
