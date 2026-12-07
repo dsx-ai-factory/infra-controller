@@ -24,15 +24,15 @@ var _ MappedNullable = &ExploredComputerSystem{}
 
 // ExploredComputerSystem Redfish ComputerSystem reported during exploration.
 type ExploredComputerSystem struct {
-	Id                 string                            `json:"id"`
-	Manufacturer       NullableString                    `json:"manufacturer,omitempty"`
-	Model              NullableString                    `json:"model,omitempty"`
-	SerialNumber       NullableString                    `json:"serialNumber,omitempty"`
-	Attributes         *ExploredComputerSystemAttributes `json:"attributes,omitempty"`
-	EthernetInterfaces []ExploredEthernetInterface       `json:"ethernetInterfaces,omitempty"`
-	PcieDevices        []ExploredPCIeDevice              `json:"pcieDevices,omitempty"`
-	PowerState         string                            `json:"powerState"`
-	BootOrder          *ExploredBootOrder                `json:"bootOrder,omitempty"`
+	Id                 string                                   `json:"id"`
+	Manufacturer       NullableString                           `json:"manufacturer"`
+	Model              NullableString                           `json:"model"`
+	SerialNumber       NullableString                           `json:"serialNumber"`
+	Attributes         NullableExploredComputerSystemAttributes `json:"attributes"`
+	EthernetInterfaces []ExploredEthernetInterface              `json:"ethernetInterfaces"`
+	PcieDevices        []ExploredPCIeDevice                     `json:"pcieDevices"`
+	PowerState         string                                   `json:"powerState"`
+	BootOrder          NullableExploredBootOrder                `json:"bootOrder"`
 }
 
 type _ExploredComputerSystem ExploredComputerSystem
@@ -41,10 +41,17 @@ type _ExploredComputerSystem ExploredComputerSystem
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredComputerSystem(id string, powerState string) *ExploredComputerSystem {
+func NewExploredComputerSystem(id string, manufacturer NullableString, model NullableString, serialNumber NullableString, attributes NullableExploredComputerSystemAttributes, ethernetInterfaces []ExploredEthernetInterface, pcieDevices []ExploredPCIeDevice, powerState string, bootOrder NullableExploredBootOrder) *ExploredComputerSystem {
 	this := ExploredComputerSystem{}
 	this.Id = id
+	this.Manufacturer = manufacturer
+	this.Model = model
+	this.SerialNumber = serialNumber
+	this.Attributes = attributes
+	this.EthernetInterfaces = ethernetInterfaces
+	this.PcieDevices = pcieDevices
 	this.PowerState = powerState
+	this.BootOrder = bootOrder
 	return &this
 }
 
@@ -80,16 +87,18 @@ func (o *ExploredComputerSystem) SetId(v string) {
 	o.Id = v
 }
 
-// GetManufacturer returns the Manufacturer field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetManufacturer returns the Manufacturer field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredComputerSystem) GetManufacturer() string {
-	if o == nil || IsNil(o.Manufacturer.Get()) {
+	if o == nil || o.Manufacturer.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Manufacturer.Get()
 }
 
-// GetManufacturerOk returns a tuple with the Manufacturer field value if set, nil otherwise
+// GetManufacturerOk returns a tuple with the Manufacturer field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredComputerSystem) GetManufacturerOk() (*string, bool) {
@@ -99,40 +108,23 @@ func (o *ExploredComputerSystem) GetManufacturerOk() (*string, bool) {
 	return o.Manufacturer.Get(), o.Manufacturer.IsSet()
 }
 
-// HasManufacturer returns a boolean if a field has been set.
-func (o *ExploredComputerSystem) HasManufacturer() bool {
-	if o != nil && o.Manufacturer.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetManufacturer gets a reference to the given NullableString and assigns it to the Manufacturer field.
+// SetManufacturer sets field value
 func (o *ExploredComputerSystem) SetManufacturer(v string) {
 	o.Manufacturer.Set(&v)
 }
 
-// SetManufacturerNil sets the value for Manufacturer to be an explicit nil
-func (o *ExploredComputerSystem) SetManufacturerNil() {
-	o.Manufacturer.Set(nil)
-}
-
-// UnsetManufacturer ensures that no value is present for Manufacturer, not even an explicit nil
-func (o *ExploredComputerSystem) UnsetManufacturer() {
-	o.Manufacturer.Unset()
-}
-
-// GetModel returns the Model field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetModel returns the Model field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredComputerSystem) GetModel() string {
-	if o == nil || IsNil(o.Model.Get()) {
+	if o == nil || o.Model.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Model.Get()
 }
 
-// GetModelOk returns a tuple with the Model field value if set, nil otherwise
+// GetModelOk returns a tuple with the Model field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredComputerSystem) GetModelOk() (*string, bool) {
@@ -142,40 +134,23 @@ func (o *ExploredComputerSystem) GetModelOk() (*string, bool) {
 	return o.Model.Get(), o.Model.IsSet()
 }
 
-// HasModel returns a boolean if a field has been set.
-func (o *ExploredComputerSystem) HasModel() bool {
-	if o != nil && o.Model.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetModel gets a reference to the given NullableString and assigns it to the Model field.
+// SetModel sets field value
 func (o *ExploredComputerSystem) SetModel(v string) {
 	o.Model.Set(&v)
 }
 
-// SetModelNil sets the value for Model to be an explicit nil
-func (o *ExploredComputerSystem) SetModelNil() {
-	o.Model.Set(nil)
-}
-
-// UnsetModel ensures that no value is present for Model, not even an explicit nil
-func (o *ExploredComputerSystem) UnsetModel() {
-	o.Model.Unset()
-}
-
-// GetSerialNumber returns the SerialNumber field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerialNumber returns the SerialNumber field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredComputerSystem) GetSerialNumber() string {
-	if o == nil || IsNil(o.SerialNumber.Get()) {
+	if o == nil || o.SerialNumber.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SerialNumber.Get()
 }
 
-// GetSerialNumberOk returns a tuple with the SerialNumber field value if set, nil otherwise
+// GetSerialNumberOk returns a tuple with the SerialNumber field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredComputerSystem) GetSerialNumberOk() (*string, bool) {
@@ -185,73 +160,50 @@ func (o *ExploredComputerSystem) GetSerialNumberOk() (*string, bool) {
 	return o.SerialNumber.Get(), o.SerialNumber.IsSet()
 }
 
-// HasSerialNumber returns a boolean if a field has been set.
-func (o *ExploredComputerSystem) HasSerialNumber() bool {
-	if o != nil && o.SerialNumber.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerialNumber gets a reference to the given NullableString and assigns it to the SerialNumber field.
+// SetSerialNumber sets field value
 func (o *ExploredComputerSystem) SetSerialNumber(v string) {
 	o.SerialNumber.Set(&v)
 }
 
-// SetSerialNumberNil sets the value for SerialNumber to be an explicit nil
-func (o *ExploredComputerSystem) SetSerialNumberNil() {
-	o.SerialNumber.Set(nil)
-}
-
-// UnsetSerialNumber ensures that no value is present for SerialNumber, not even an explicit nil
-func (o *ExploredComputerSystem) UnsetSerialNumber() {
-	o.SerialNumber.Unset()
-}
-
-// GetAttributes returns the Attributes field value if set, zero value otherwise.
+// GetAttributes returns the Attributes field value
+// If the value is explicit nil, the zero value for ExploredComputerSystemAttributes will be returned
 func (o *ExploredComputerSystem) GetAttributes() ExploredComputerSystemAttributes {
-	if o == nil || IsNil(o.Attributes) {
+	if o == nil || o.Attributes.Get() == nil {
 		var ret ExploredComputerSystemAttributes
 		return ret
 	}
-	return *o.Attributes
+
+	return *o.Attributes.Get()
 }
 
-// GetAttributesOk returns a tuple with the Attributes field value if set, nil otherwise
+// GetAttributesOk returns a tuple with the Attributes field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredComputerSystem) GetAttributesOk() (*ExploredComputerSystemAttributes, bool) {
-	if o == nil || IsNil(o.Attributes) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Attributes, true
+	return o.Attributes.Get(), o.Attributes.IsSet()
 }
 
-// HasAttributes returns a boolean if a field has been set.
-func (o *ExploredComputerSystem) HasAttributes() bool {
-	if o != nil && !IsNil(o.Attributes) {
-		return true
-	}
-
-	return false
-}
-
-// SetAttributes gets a reference to the given ExploredComputerSystemAttributes and assigns it to the Attributes field.
+// SetAttributes sets field value
 func (o *ExploredComputerSystem) SetAttributes(v ExploredComputerSystemAttributes) {
-	o.Attributes = &v
+	o.Attributes.Set(&v)
 }
 
-// GetEthernetInterfaces returns the EthernetInterfaces field value if set, zero value otherwise.
+// GetEthernetInterfaces returns the EthernetInterfaces field value
+// If the value is explicit nil, the zero value for []ExploredEthernetInterface will be returned
 func (o *ExploredComputerSystem) GetEthernetInterfaces() []ExploredEthernetInterface {
-	if o == nil || IsNil(o.EthernetInterfaces) {
+	if o == nil {
 		var ret []ExploredEthernetInterface
 		return ret
 	}
+
 	return o.EthernetInterfaces
 }
 
-// GetEthernetInterfacesOk returns a tuple with the EthernetInterfaces field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetEthernetInterfacesOk returns a tuple with the EthernetInterfaces field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExploredComputerSystem) GetEthernetInterfacesOk() ([]ExploredEthernetInterface, bool) {
 	if o == nil || IsNil(o.EthernetInterfaces) {
 		return nil, false
@@ -259,31 +211,24 @@ func (o *ExploredComputerSystem) GetEthernetInterfacesOk() ([]ExploredEthernetIn
 	return o.EthernetInterfaces, true
 }
 
-// HasEthernetInterfaces returns a boolean if a field has been set.
-func (o *ExploredComputerSystem) HasEthernetInterfaces() bool {
-	if o != nil && !IsNil(o.EthernetInterfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetEthernetInterfaces gets a reference to the given []ExploredEthernetInterface and assigns it to the EthernetInterfaces field.
+// SetEthernetInterfaces sets field value
 func (o *ExploredComputerSystem) SetEthernetInterfaces(v []ExploredEthernetInterface) {
 	o.EthernetInterfaces = v
 }
 
-// GetPcieDevices returns the PcieDevices field value if set, zero value otherwise.
+// GetPcieDevices returns the PcieDevices field value
+// If the value is explicit nil, the zero value for []ExploredPCIeDevice will be returned
 func (o *ExploredComputerSystem) GetPcieDevices() []ExploredPCIeDevice {
-	if o == nil || IsNil(o.PcieDevices) {
+	if o == nil {
 		var ret []ExploredPCIeDevice
 		return ret
 	}
+
 	return o.PcieDevices
 }
 
-// GetPcieDevicesOk returns a tuple with the PcieDevices field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetPcieDevicesOk returns a tuple with the PcieDevices field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExploredComputerSystem) GetPcieDevicesOk() ([]ExploredPCIeDevice, bool) {
 	if o == nil || IsNil(o.PcieDevices) {
 		return nil, false
@@ -291,16 +236,7 @@ func (o *ExploredComputerSystem) GetPcieDevicesOk() ([]ExploredPCIeDevice, bool)
 	return o.PcieDevices, true
 }
 
-// HasPcieDevices returns a boolean if a field has been set.
-func (o *ExploredComputerSystem) HasPcieDevices() bool {
-	if o != nil && !IsNil(o.PcieDevices) {
-		return true
-	}
-
-	return false
-}
-
-// SetPcieDevices gets a reference to the given []ExploredPCIeDevice and assigns it to the PcieDevices field.
+// SetPcieDevices sets field value
 func (o *ExploredComputerSystem) SetPcieDevices(v []ExploredPCIeDevice) {
 	o.PcieDevices = v
 }
@@ -329,36 +265,30 @@ func (o *ExploredComputerSystem) SetPowerState(v string) {
 	o.PowerState = v
 }
 
-// GetBootOrder returns the BootOrder field value if set, zero value otherwise.
+// GetBootOrder returns the BootOrder field value
+// If the value is explicit nil, the zero value for ExploredBootOrder will be returned
 func (o *ExploredComputerSystem) GetBootOrder() ExploredBootOrder {
-	if o == nil || IsNil(o.BootOrder) {
+	if o == nil || o.BootOrder.Get() == nil {
 		var ret ExploredBootOrder
 		return ret
 	}
-	return *o.BootOrder
+
+	return *o.BootOrder.Get()
 }
 
-// GetBootOrderOk returns a tuple with the BootOrder field value if set, nil otherwise
+// GetBootOrderOk returns a tuple with the BootOrder field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredComputerSystem) GetBootOrderOk() (*ExploredBootOrder, bool) {
-	if o == nil || IsNil(o.BootOrder) {
+	if o == nil {
 		return nil, false
 	}
-	return o.BootOrder, true
+	return o.BootOrder.Get(), o.BootOrder.IsSet()
 }
 
-// HasBootOrder returns a boolean if a field has been set.
-func (o *ExploredComputerSystem) HasBootOrder() bool {
-	if o != nil && !IsNil(o.BootOrder) {
-		return true
-	}
-
-	return false
-}
-
-// SetBootOrder gets a reference to the given ExploredBootOrder and assigns it to the BootOrder field.
+// SetBootOrder sets field value
 func (o *ExploredComputerSystem) SetBootOrder(v ExploredBootOrder) {
-	o.BootOrder = &v
+	o.BootOrder.Set(&v)
 }
 
 func (o ExploredComputerSystem) MarshalJSON() ([]byte, error) {
@@ -372,28 +302,14 @@ func (o ExploredComputerSystem) MarshalJSON() ([]byte, error) {
 func (o ExploredComputerSystem) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
-	if o.Manufacturer.IsSet() {
-		toSerialize["manufacturer"] = o.Manufacturer.Get()
-	}
-	if o.Model.IsSet() {
-		toSerialize["model"] = o.Model.Get()
-	}
-	if o.SerialNumber.IsSet() {
-		toSerialize["serialNumber"] = o.SerialNumber.Get()
-	}
-	if !IsNil(o.Attributes) {
-		toSerialize["attributes"] = o.Attributes
-	}
-	if !IsNil(o.EthernetInterfaces) {
-		toSerialize["ethernetInterfaces"] = o.EthernetInterfaces
-	}
-	if !IsNil(o.PcieDevices) {
-		toSerialize["pcieDevices"] = o.PcieDevices
-	}
+	toSerialize["manufacturer"] = o.Manufacturer.Get()
+	toSerialize["model"] = o.Model.Get()
+	toSerialize["serialNumber"] = o.SerialNumber.Get()
+	toSerialize["attributes"] = o.Attributes.Get()
+	toSerialize["ethernetInterfaces"] = o.EthernetInterfaces
+	toSerialize["pcieDevices"] = o.PcieDevices
 	toSerialize["powerState"] = o.PowerState
-	if !IsNil(o.BootOrder) {
-		toSerialize["bootOrder"] = o.BootOrder
-	}
+	toSerialize["bootOrder"] = o.BootOrder.Get()
 	return toSerialize, nil
 }
 
@@ -418,6 +334,27 @@ func (o *ExploredComputerSystem) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["manufacturer"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "manufacturer")
+	}
+	if _, exists := allProperties["model"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "model")
+	}
+	if _, exists := allProperties["serialNumber"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serialNumber")
+	}
+	if _, exists := allProperties["attributes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "attributes")
+	}
+	if _, exists := allProperties["ethernetInterfaces"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ethernetInterfaces")
+	}
+	if _, exists := allProperties["pcieDevices"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "pcieDevices")
+	}
+	if _, exists := allProperties["bootOrder"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bootOrder")
 	}
 
 	varExploredComputerSystem := _ExploredComputerSystem{}

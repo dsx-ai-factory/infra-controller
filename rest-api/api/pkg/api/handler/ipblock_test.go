@@ -3843,7 +3843,7 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			siteUpdate.SetCapabilities(*capabilities)
 			_, response, err := client.SiteAPI.UpdateSite(context.Background(), f.org, f.site.ID.String()).SiteUpdateRequest(*siteUpdate).Execute()
 			require.Error(t, err)
-			require.Equal(t, http.StatusBadRequest, response.StatusCode)
+			require.Equal(t, http.StatusForbidden, response.StatusCode)
 			tenantUser := f.user
 			f.user = f.providerUser
 			for _, enabled := range []bool{false, true} {

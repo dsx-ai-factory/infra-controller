@@ -81,10 +81,10 @@ func NewInstanceManager(client *Client) InstanceManager {
 
 func toStandardInfiniBandInterface(request InfiniBandInterfaceCreateOrUpdateRequest) standard.InfiniBandInterfaceCreateRequest {
 	apiReq := standard.InfiniBandInterfaceCreateRequest{
-		PartitionId:    &request.PartitionID,
-		Device:         &request.Device,
+		PartitionId:    request.PartitionID,
+		Device:         request.Device,
 		DeviceInstance: standard.PtrInt32(int32(request.DeviceInstance)),
-		IsPhysical:     standard.PtrBool(request.IsPhysical),
+		IsPhysical:     request.IsPhysical,
 	}
 	if request.Vendor != nil {
 		apiReq.Vendor.Set(request.Vendor)
@@ -98,17 +98,17 @@ func toStandardInfiniBandInterface(request InfiniBandInterfaceCreateOrUpdateRequ
 
 func toStandardNVLinkInterface(request NVLinkInterfaceCreateOrUpdateRequest) standard.NVLinkInterfaceCreateOrUpdateRequest {
 	return standard.NVLinkInterfaceCreateOrUpdateRequest{
-		NvLinkLogicalPartitionId: &request.NVLinkLogicalPartitionID,
+		NvLinkLogicalPartitionId: request.NVLinkLogicalPartitionID,
 		DeviceInstance:           standard.PtrInt32(int32(request.DeviceInstance)),
 	}
 }
 
 func toStandardDpuExtensionDeployment(request DpuExtensionServiceDeploymentRequest) standard.DpuExtensionServiceDeploymentRequest {
 	apiReq := standard.DpuExtensionServiceDeploymentRequest{
-		DpuExtensionServiceId: standard.PtrString(request.DpuExtensionServiceID),
+		DpuExtensionServiceId: request.DpuExtensionServiceID,
 	}
 	if request.Version != nil {
-		apiReq.Version = request.Version
+		apiReq.Version = *request.Version
 	}
 	return apiReq
 }
@@ -135,21 +135,23 @@ func toStandardInstanceCreateRequest(request InstanceCreateRequest, sshKeyGroupI
 	}
 	apiReq := standard.InstanceCreateRequest{
 		Name:           request.Name,
-		TenantId:       am.TenantID,
+		MachineId:      *standard.NewNullableString(&request.MachineID),
 		VpcId:          vpcID,
 		Labels:         request.Labels,
 		SshKeyGroupIds: sshKeyGroupIDs,
 		Interfaces:     []standard.InterfaceCreateRequest{defaultIface},
 	}
-	apiReq.MachineId.Set(&request.MachineID)
 	if request.Description != nil {
 		apiReq.Description.Set(request.Description)
 	}
-	if request.IpxeScript != "" {
-		apiReq.IpxeScript.Set(&request.IpxeScript)
-	}
 	if request.UserData != nil {
 		apiReq.UserData.Set(request.UserData)
+	}
+	if am.TenantID != "" {
+		apiReq.SetTenantId(am.TenantID)
+	}
+	if request.IpxeScript != "" {
+		apiReq.SetIpxeScript(request.IpxeScript)
 	}
 	for _, ib := range request.InfinibandInterfaces {
 		apiReq.InfinibandInterfaces = append(apiReq.InfinibandInterfaces, toStandardInfiniBandInterface(ib))
@@ -164,7 +166,9 @@ func toStandardInstanceCreateRequest(request InstanceCreateRequest, sshKeyGroupI
 }
 
 func toStandardInstanceUpdateRequest(request InstanceUpdateRequest) standard.InstanceUpdateRequest {
-	apiReq := standard.InstanceUpdateRequest{Labels: request.Labels}
+	apiReq := standard.InstanceUpdateRequest{
+		Labels: request.Labels,
+	}
 	if request.Name != nil {
 		apiReq.Name.Set(request.Name)
 	}
@@ -213,8 +217,8 @@ func (im InstanceManager) Create(ctx context.Context, request InstanceCreateRequ
 		if apiErr != nil {
 			return nil, apiErr
 		}
-		if skg.Id != nil {
-			sshKeyGroupIDs = []string{*skg.Id}
+		if skg.Id != "" {
+			sshKeyGroupIDs = []string{skg.Id}
 		}
 	}
 	apiReq := toStandardInstanceCreateRequest(request, sshKeyGroupIDs, im.client.apiMetadata)
