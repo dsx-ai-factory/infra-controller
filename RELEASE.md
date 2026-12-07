@@ -290,7 +290,7 @@ upgrading, check the target release notes and the
 [upgrade guide](docs/manuals/upgrade.md#version-specific-upgrade-notes) for
 version-specific prerequisites.
 
-**Supported upgrades**
+##### Supported Upgrades
 
 | From | To | Supported? | Reason |
 | ---- | -- | ---------- | ------ |
