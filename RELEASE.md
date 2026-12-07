@@ -359,8 +359,8 @@ deployment of a Current release and re-ingest hosts.
 #### Scenarios
 
 1. **Planning from EOL:** A site runs v2.1.4, which no longer receives fixes. The
-   shortest supported path is one upgrade directly to the latest Current patch,
-   v2.3.1. A stop at v2.2 is not required. This path is available only while
+   shortest supported path is one upgrade directly to a Current patch, such as
+   v2.3.1. You can use this path while
    v2.1 is EOL. After v2.4 becomes Current, v2.1 is older than EOL and neither
    v2.3.1 nor v2.4.0 is a supported target.
 2. **A Current release introduces a problem:** A site upgrades from v2.2.3 to
