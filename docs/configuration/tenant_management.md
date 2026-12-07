@@ -367,16 +367,7 @@ The detail view for an instance type includes an `allocationStats` section showi
 
 ### Creating and Managing Instance Types (Provider Admin)
 
-Instance Types can be created and managed through the NICo REST API (or `nicocli` where the corresponding command is available). Machine associations are also supported through REST; `nico-admin-cli` provides a gRPC-based management path.
-
-The following `nico-admin-cli` commands create an instance type and associate a machine with it over gRPC:
-
-```bash
-nico-admin-cli -a <core-api-url> instance-type create --name "GB200-NVL72" --gpu-count 72
-nico-admin-cli -a <core-api-url> instance-type associate --instance-type-id <id> --machine-id <machine-id>
-```
-
-See the Quick Start Guide, Step 7 for `nico-admin-cli` access patterns.
+Provider admins can use the NICo REST API or `nicocli` to create instance types and associate machines. Follow [Create Compute Allocation](#step-4-create-compute-allocation-provider-admin) for both commands.
 
 ## Assigning Resources with Allocations
 
