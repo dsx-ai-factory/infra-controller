@@ -736,7 +736,7 @@ nicocli tui
 1. **VPC** -- select the target VPC
 2. **Machine** -- select from machines in `Ready` state at the VPC's site
 3. **Instance name** -- unique name
-4. **Operating system** -- select an OS definition. Required unless the request supplies an `ipxeScript`
+1. **Boot definition.** Select an existing operating system when offered, or enter an iPXE script or absolute HTTP(S) URL when prompted. Start a multiline script with `#!ipxe` and finish it with a line containing only `.`.
 5. **Network resource** -- select a VPC Prefix for `FNN` or a Subnet for
    `ETHERNET_VIRTUALIZER` (loops, can add more). `FLAT` VPCs attach the network
    automatically and skip this prompt.
