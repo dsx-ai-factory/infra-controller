@@ -409,7 +409,7 @@ fn bf4_pf_variable(controller_id: u8, pf_id: u8) -> String {
 /// * `partial_multiplane_enabled` enables maintenance initialization for Cerebro interfaces.
 // The OVS scripts have strict checks to exit on failure. DPF will retry the
 // entire OVS scripts operation on failure. This includes the
-// initialize-sox-maintenance script for the newer cerebro based implementation.
+// initialize-spx-maintenance.sh script for the newer cerebro based implementation.
 fn get_bf4_astra_ovs_defaults(
     topology: Option<&DpfInterceptBridging>,
     service_vpc_slots: ServiceVpcSlots,
@@ -419,7 +419,7 @@ fn get_bf4_astra_ovs_defaults(
     // remain stable, while resolving configured PF identities before the fixed scripts mutate OVS.
     let mut script = String::from("#!/bin/bash\n");
     if topology.is_some() || !service_vpc_slots.is_empty() {
-        // Stop after a required stage fails because later topology setup assumes it completed.
+        // Stop after a required stage fails because later topology or slot setup assumes it completed.
         script.push_str("set -e\n");
     }
     append_pre_ovs_hook(&mut script);
@@ -453,6 +453,7 @@ fn get_bf4_astra_ovs_defaults(
         // Keep topology-free output byte-for-byte stable for immutable flavor hashing.
         script.push_str("/etc/mellanox/ovs-script.sh\n");
     }
+    // OVS telemetry is shared by Weave and xplane; each service still needs to register its counters.
     script.push_str(concat!(
         "\n",
         "# 2. Enable OVS metrics for xplane and Weave\n",
@@ -968,8 +969,8 @@ pub fn flavor_bf4_astra(
 /// Production Astra template builder called by the SDK with the resolved topology, interface
 /// inventory, and site-level partial-multiplane setting. Topology and inventory may be absent.
 ///
-/// Keeping both inputs here ensures the OVS bootstrap and DHCP ACL consume the same PF/VF
-/// projection as the generated ServiceInterfaces and service chains.
+/// Callers must supply SDK-resolved inputs so the OVS bootstrap and DHCP ACL consume the same
+/// PF/VF projection as the generated ServiceInterfaces and service chains.
 /// The DPF operator renders this template for each DPU and creates the resulting DPUFlavor.
 ///
 /// # Arguments
@@ -2042,6 +2043,7 @@ fn ovs_script_raw() -> String {
     .concat()
 }
 
+// This script configures shared OVS telemetry for Weave and xplane; each service still needs to registers its counters.
 fn ovs_cerebro_script_raw() -> &'static str {
     indoc::indoc! {r#"
         #!/bin/bash

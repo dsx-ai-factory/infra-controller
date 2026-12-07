@@ -1961,7 +1961,7 @@ async fn remote_routing_cancellation_drops_final_admission(database: PgPool) -> 
         }
         let pending = receipt(&fixture, id).await?;
         if !deadline {
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::for_registry(fixture.env.test_meter.registry());
             let (competing, logs) = capture_logs_async(fixture.env.api.change_vpc_routing_profile(
                 Request::new(forge::VpcChangeRoutingProfileRequest {
                     id: Some(id),
@@ -2000,7 +2000,6 @@ async fn remote_routing_cancellation_drops_final_admission(database: PgPool) -> 
                 ),
                 0.0
             );
-            drop(metrics);
         }
         let mut blocker = fixture.env.pool.txn_begin().await?;
         sqlx::query("SELECT id FROM vpcs WHERE id = $1 FOR UPDATE")

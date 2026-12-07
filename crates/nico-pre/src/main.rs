@@ -26,6 +26,7 @@ mod check;
 mod checklists;
 mod collaterals;
 mod derived;
+mod derived_values;
 mod fill;
 #[cfg(test)]
 mod fixture;
@@ -73,7 +74,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Step 1: the collaterals against each other and the site definition
-    Config(ChecklistArgs),
+    Config(ConfigArgs),
     /// Step 2a: the build host can produce the ISO and the images
     Build(ChecklistArgs),
     /// Step 2b: the staging host can run setup.sh and reach every site controller and BMC
@@ -99,6 +100,19 @@ enum Command {
     Checks(ChecksArgs),
     /// Print the tool version
     Version,
+}
+
+/// The config checklist's arguments: the common ones, and the flag only it has.
+#[derive(Args, Clone)]
+struct ConfigArgs {
+    #[command(flatten)]
+    common: ChecklistArgs,
+    /// Print what the config checks compute from the site definition alone (each site
+    /// controller's ASN, loopback and control-plane /31, the ASN and loopback pools, every
+    /// segment, every service VIP) instead of running the checks. Needs a site definition
+    /// the gate accepts; `-o json` prints the same values as a map; writes no result file
+    #[arg(long)]
+    show_derived: bool,
 }
 
 #[derive(Args, Clone)]
@@ -235,7 +249,8 @@ fn main() -> std::process::ExitCode {
         }
     };
     let code = match cli.command {
-        Command::Config(a) => run_checklist(Checklist::Config, &a),
+        Command::Config(a) if a.show_derived => show_derived(&a.common),
+        Command::Config(a) => run_checklist(Checklist::Config, &a.common),
         Command::Build(a) => run_checklist(Checklist::Build, &a),
         Command::Stage(a) => run_checklist(Checklist::Stage, &a),
         Command::Host(a) => run_checklist(Checklist::Host, &a),
@@ -478,6 +493,45 @@ fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
 
 /// The site-definition gate on its own: exit 0 when the file is usable by
 /// every checklist, 3 when it is not. Writes no result file.
+/// `config --show-derived`: the gate first, as every checklist; then the derived values in
+/// place of the checks. Nothing is written.
+fn show_derived(args: &ChecklistArgs) -> ExitCode {
+    let reg = Register::builtin();
+    let sd = match sitedef::load(&args.site_def) {
+        Ok(sd) => sd,
+        Err(e) => {
+            eprintln!("nico-pre: {e:#}");
+            return ExitCode::ToolFailure;
+        }
+    };
+    let rows = gate::run(&sd, reg);
+    if check::blocks(&rows) {
+        let result = RunResult::new("config", &sd.site.name, rows).with_exit(ExitCode::ToolFailure);
+        print!(
+            "{}",
+            report::text(&result, &layout(args.width, args.verbose))
+        );
+        return ExitCode::ToolFailure;
+    }
+    let decisions = gate::effective_decisions(&sd, reg);
+    let control_plane_dpu = !decisions
+        .values
+        .get("dpu-in-the-site-controllers")
+        .is_some_and(|v| v.iter().any(|o| o.eq_ignore_ascii_case("no DPU")));
+    let derived = derived_values::derive(&sd, control_plane_dpu);
+    match args.output {
+        Output::Json => match derived_values::json(&derived) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("nico-pre: {e:#}");
+                return ExitCode::ToolFailure;
+            }
+        },
+        Output::Text | Output::Table => print!("{}", derived_values::text(&derived)),
+    }
+    ExitCode::Pass
+}
+
 fn validate(args: &ValidateArgs) -> ExitCode {
     let started = Utc::now();
     let reg = Register::builtin();

@@ -1346,7 +1346,7 @@ async fn test_suppression_acknowledgement_waits_for_in_flight_exploration(
 async fn test_exploration_failure_logs_error_once(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use carbide_instrument::testing::capture_logs;
+    use carbide_instrument::testing::capture_logs_on_current_thread;
     use carbide_test_support::value_scenarios;
     use model::machine_interface_address::MachineInterfaceAssociation;
 
@@ -1402,20 +1402,11 @@ async fn test_exploration_failure_logs_error_once(
         explorer.insert_endpoint_result(machine.ip.parse()?, Err(error.clone()));
     }
 
-    let (result, logs) = tokio::task::spawn_blocking(move || {
-        let mut result = None;
-        // Keep the subscriber active until the exploration runtime has shut down.
-        let logs = capture_logs(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("create site-explorer test runtime");
-            result = Some(runtime.block_on(explorer.run_single_iteration()));
-        });
-        (result.expect("site-explorer iteration ran"), logs)
-    })
-    .await?;
-    result?;
+    // Keep pooled connections on the test runtime for the report reads below.
+    let (guard, read_logs) = capture_logs_on_current_thread();
+    explorer.run_single_iteration().await?;
+    drop(guard);
+    let logs = read_logs();
     for machine in &machines {
         let report = db::explored_endpoints::find_report_by_ip(&env.pool, machine.ip.parse()?)
             .await?

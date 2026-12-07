@@ -51,6 +51,7 @@ pub mod expected_switch;
 pub mod explored_endpoints;
 pub mod explored_managed_host;
 pub mod extension_service;
+pub mod firmware_baseline;
 pub mod hardware_class_attesters;
 pub mod hardware_dispatch;
 pub mod health_history;
@@ -149,6 +150,7 @@ use carbide_instrument::{Event, Instrumentation, LabelValue};
 #[cfg(test)]
 pub(crate) use carbide_macros::sqlx_test;
 use carbide_uuid::machine::{InvalidMachineType, MachineId};
+use carbide_uuid::measured_boot::MeasurementSystemProfileId;
 use mac_address::MacAddress;
 use model::ConfigValidationError;
 use model::hardware_info::HardwareInfoError;
@@ -431,6 +433,17 @@ pub enum DatabaseError {
     ConcurrentModificationError(&'static str, String),
     #[error("{0}")]
     FailedPrecondition(String),
+    /// The report cannot commit against its selected profile and needs a fresh assessment.
+    #[error(
+        "could not confirm measured-boot profile {expected} for machine {machine_id} during report processing ({observed})",
+        observed = current.map_or_else(|| "current profile unavailable".to_owned(), |id| format!("current profile {id}"))
+    )]
+    UnconfirmedMeasurementProfile {
+        machine_id: MachineId,
+        expected: MeasurementSystemProfileId,
+        /// Absent if discovery is writing the topology or it has no matching profile.
+        current: Option<MeasurementSystemProfileId>,
+    },
     #[error("all network segments are not allocated yet")]
     NetworkSegmentNotAllocated,
     #[error("find one returned no results but should return one for uuid - {0}")]
@@ -718,7 +731,8 @@ impl From<DatabaseError> for tonic::Status {
             error @ DatabaseError::ExpectedSwitchDuplicateNvosMacAddress(_) => {
                 Status::failed_precondition(error.to_string())
             }
-            error @ DatabaseError::FailedPrecondition(_) => {
+            error @ (DatabaseError::FailedPrecondition(_)
+            | DatabaseError::UnconfirmedMeasurementProfile { .. }) => {
                 Status::failed_precondition(error.to_string())
             }
             DatabaseError::ResourcePoolError(
