@@ -301,7 +301,7 @@ version-specific prerequisites.
 | v2.2.1 (Maintenance) | v2.2.3 (Maintenance) | Yes | Newer patch in the same minor |
 | v2.1.2 (EOL) | v2.1.4 (EOL) | Yes | Newer patch in the same minor |
 
-**Unsupported moves**
+##### Unsupported Moves
 
 | From | To | Supported? | Reason |
 | ---- | -- | ---------- | ------ |
