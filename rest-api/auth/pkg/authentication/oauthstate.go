@@ -135,8 +135,16 @@ func parseAndVerifyOAuthState(secret, state string) (*oauthStatePayload, error) 
 	return &payload, nil
 }
 
+// oauthStateKeyLabel names the purpose of the state signing key. The key is derived from the
+// client secret, so the credential Keycloak authenticates this client with never signs a state
+// directly. Rotating the client secret still invalidates states issued before the rotation.
+const oauthStateKeyLabel = "nico-oauth-state-v1"
+
 func signOAuthStatePayload(secret string, payload []byte) []byte {
-	mac := hmac.New(sha256.New, []byte(secret))
+	keyMac := hmac.New(sha256.New, []byte(secret))
+	_, _ = keyMac.Write([]byte(oauthStateKeyLabel))
+
+	mac := hmac.New(sha256.New, keyMac.Sum(nil))
 	_, _ = mac.Write(payload)
 	return mac.Sum(nil)
 }

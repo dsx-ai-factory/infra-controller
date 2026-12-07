@@ -4,6 +4,8 @@
 package authentication
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -48,6 +50,16 @@ func TestKeycloakAuthService_OAuthState(t *testing.T) {
 	noChallenge := validPayload
 	noChallenge.CodeChallenge = ""
 
+	// signedWithClientSecret signs a valid payload with the client secret itself instead of the
+	// key derived from it.
+	signedWithClientSecret := func() string {
+		payloadBytes, merr := json.Marshal(validPayload)
+		require.NoError(t, merr)
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write(payloadBytes)
+		return base64.RawURLEncoding.EncodeToString(payloadBytes) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
+
 	tests := []struct {
 		name         string
 		state        string
@@ -66,6 +78,7 @@ func TestKeycloakAuthService_OAuthState(t *testing.T) {
 			codeVerifier: codeVerifier,
 			wantErr:      "state signature mismatch",
 		},
+		{name: "signed with the client secret instead of the derived key", state: signedWithClientSecret(), redirectURI: redirectURI, codeVerifier: codeVerifier, wantErr: "state signature mismatch"},
 		{name: "expired", state: sign(expired), redirectURI: redirectURI, codeVerifier: codeVerifier, wantErr: "state expired"},
 		{name: "no code challenge", state: sign(noChallenge), redirectURI: redirectURI, codeVerifier: codeVerifier, wantErr: "missing state code challenge"},
 		{name: "no separator", state: generatedPayload, redirectURI: redirectURI, codeVerifier: codeVerifier, wantErr: "malformed state"},
