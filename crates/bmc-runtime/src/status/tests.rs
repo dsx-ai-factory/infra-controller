@@ -187,7 +187,7 @@ fn task_polls_read_monitors_and_tasks_alike() {
             message: "refused".to_string(),
         })
     };
-    let cases: [Case; 10] = [
+    let cases: [Case; 11] = [
         ("monitor still running", pending(), running(None)),
         (
             "monitor finished without a body",
@@ -218,6 +218,13 @@ fn task_polls_read_monitors_and_tasks_alike() {
                 json!({"TaskState": "Running"}),
             ))),
             running(None),
+        ),
+        (
+            "a Task missing the fields it requires",
+            Ok(ModificationResponse::Entity(
+                json!({"@odata.type": "#Task.v1_4_3.Task", "TaskState": "Running"}),
+            )),
+            Err(()),
         ),
         (
             "monitor reports the operation rejected",

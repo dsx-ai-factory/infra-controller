@@ -13541,7 +13541,9 @@ impl HostUpgradeState {
                 }
             }
             Err(e) => match e {
-                PlatformError::Bmc { status: 404, .. } => {
+                PlatformError::Bmc {
+                    status: 404 | 410, ..
+                } => {
                     // Dells (maybe others) have been observed to not have report the job any more after completing a host reboot for a UEFI upgrade.  If we get a 404 but see that we're at the right version, we're done with that upgrade.
                     let Some(endpoint) =
                         find_explored_refreshed_endpoint(state, machine_id, ctx).await?

@@ -205,7 +205,8 @@ enum TaskPoll {
 /// response, such as Supermicro's `{"Success": …}`; a 4xx then means the
 /// operation was rejected, except a 404 or 410, which means the monitor is
 /// gone rather than that the work failed, and a 408 or 429, which asks for the
-/// poll to be retried.
+/// poll to be retried. A Task that cannot be read is an invalid response, not
+/// finished work.
 fn task_poll(
     polled: Result<ModificationResponse<Value>, PlatformError>,
 ) -> Result<TaskPoll, PlatformError> {
@@ -216,12 +217,15 @@ fn task_poll(
         Ok(ModificationResponse::Empty | ModificationResponse::Message(_)) => {
             Ok(TaskPoll::Status(OperationStatus::Completed))
         }
-        Ok(ModificationResponse::Entity(body)) => Ok(
+        Ok(ModificationResponse::Entity(body)) => {
             match is_task(&body).then(|| serde_json::from_value::<Task>(body)) {
-                Some(Ok(task)) => TaskPoll::Task(Box::new(task)),
-                _ => TaskPoll::Status(OperationStatus::Completed),
-            },
-        ),
+                Some(Ok(task)) => Ok(TaskPoll::Task(Box::new(task))),
+                Some(Err(error)) => Err(PlatformError::InvalidResponse {
+                    message: format!("unreadable task: {error}"),
+                }),
+                None => Ok(TaskPoll::Status(OperationStatus::Completed)),
+            }
+        }
         Err(PlatformError::Bmc {
             status: status @ 400..=499,
             message,
