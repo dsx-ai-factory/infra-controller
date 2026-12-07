@@ -333,8 +333,8 @@ When v2.0 was EOL, v2.0 → v2.1 was a supported move because v2.1 was Maintenan
 or Current. After a newer minor ships, v2.0 is older than EOL and that path is no
 longer covered.
 
-The same shift applies to the examples on this page. When v2.4 ships and becomes
-Current, every minor moves down one tier, and v2.1 falls out of the window:
+In this example, if v2.4 becomes Current, each existing minor moves down one tier
+and v2.1 falls out of the support window:
 
 | Release | Before v2.4 ships | After v2.4 becomes Current |
 | ------- | ----------------- | -------------------------- |
