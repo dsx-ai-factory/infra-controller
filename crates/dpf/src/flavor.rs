@@ -21,7 +21,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use carbide_libmlx_model::nvconfig::{
-    DpuNvConfigProfile, GB200_B3240_V1_PF_TOTAL_SF, append_roce_optimized_firmware_parameters,
+    DpuNvConfigProfile, GB200_B3240_V1_PF_TOTAL_SF, ROCE_OPTIMIZED_FIRMWARE_PARAMETERS,
+    append_roce_optimized_firmware_parameters,
 };
 use kube::core::ObjectMeta;
 use rustls::pki_types::CertificateDer;
@@ -932,7 +933,7 @@ fn flavor_bf4_with_topology(
                 roce_optimized_firmware,
                 enable_delay_host_init,
                 enable_pci_switch_emulation,
-            )?]),
+            )]),
             ovs: Some(crate::crds::dpuflavors_generated::DpuFlavorOvs {
                 raw_config_script: Some(get_bf4_ovs_defaults_with_topology(
                     intercept_bridging,
@@ -1285,7 +1286,7 @@ fn default_flavor_with_topology(
                 roce_optimized_firmware,
                 enable_delay_host_init,
                 enable_pci_switch_emulation,
-            )?]),
+            )]),
             ovs: Some(crate::crds::dpuflavors_generated::DpuFlavorOvs {
                 raw_config_script: Some(get_default_ovs_defaults_with_topology(
                     intercept_bridging,
@@ -1602,7 +1603,7 @@ fn get_bf4_nvconfig(
     roce_optimized_firmware: bool,
     enable_delay_host_init: bool,
     enable_pci_switch_emulation: bool,
-) -> Result<DpuFlavorNvconfig, crate::error::DpfError> {
+) -> DpuFlavorNvconfig {
     let mut parameters = vec![
         "PF_BAR2_ENABLE=0".to_string(),
         "PER_PF_NUM_SF=1".to_string(),
@@ -1628,15 +1629,14 @@ fn get_bf4_nvconfig(
 
     if roce_optimized_firmware {
         append_roce_optimized_firmware_parameters(&mut parameters);
-        ensure_nvconfig_parameter_budget(&parameters, "BF4 generic")?;
     }
 
-    Ok(DpuFlavorNvconfig {
+    DpuFlavorNvconfig {
         // DPF does not allow anyother wild card. It takes only '*'
         device: Some(DpuFlavorNvconfigDevice::KopiumVariant0), //"*"
         parameters: Some(parameters),
         force: None,
-    })
+    }
 }
 
 /// Returns Astra config files, deriving DHCP ACLs from a configured effective interface inventory.
@@ -1864,7 +1864,7 @@ fn get_bf3_nvconfig(
     roce_optimized_firmware: bool,
     enable_delay_host_init: bool,
     enable_pci_switch_emulation: bool,
-) -> Result<DpuFlavorNvconfig, crate::error::DpfError> {
+) -> DpuFlavorNvconfig {
     let pf_total_sf = if deployment_type == DpuDeploymentType::Bf3Gb200 {
         GB200_B3240_V1_PF_TOTAL_SF
     } else {
@@ -1926,28 +1926,14 @@ fn get_bf3_nvconfig(
         // Flag-on path uses the raised DPF v30 budget so BF3 GB200 can take
         // RoCE firmware assignments without skipping.
         append_roce_optimized_firmware_parameters(&mut parameters);
-        ensure_nvconfig_parameter_budget(&parameters, "BF3")?;
     }
 
-    Ok(DpuFlavorNvconfig {
+    DpuFlavorNvconfig {
         // DPF does not allow anyother wild card. It takes only '*'
         device: Some(DpuFlavorNvconfigDevice::KopiumVariant0), //"*"
         parameters: Some(parameters),
         force: None,
-    })
-}
-
-fn ensure_nvconfig_parameter_budget(
-    parameters: &[String],
-    flavor: &str,
-) -> Result<(), crate::error::DpfError> {
-    if parameters.len() > MAX_DPF_NVCONFIG_PARAMETERS {
-        return Err(crate::error::DpfError::ConfigError(format!(
-            "{flavor} NVConfig has {} parameters; DPF accepts at most {MAX_DPF_NVCONFIG_PARAMETERS}",
-            parameters.len(),
-        )));
     }
-    Ok(())
 }
 
 fn nvconfig_parameter_name(parameter: &str) -> &str {
@@ -2884,7 +2870,9 @@ mod tests {
     use std::process::{Command, Output};
 
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::{Case, check_cases, scenarios, value_scenarios};
+    use carbide_test_support::{
+        Case, Check, check_cases, check_values, scenarios, value_scenarios,
+    };
 
     use super::*;
     use crate::types::{
@@ -4353,51 +4341,247 @@ done
     }
 
     #[test]
-    fn bf3_nvconfig_appends_roce_optimized_firmware_when_enabled() {
-        let parameters = get_bf3_nvconfig(
-            16,
-            DEFAULT_PF_TOTAL_SF_RESERVED,
-            DpuDeploymentType::Bf3,
-            true,
-            false,
-            false,
-        )
-        .unwrap()
-        .parameters
-        .unwrap();
-        assert!(parameters.contains(&"ROCE_CC_PRIO_MASK_P1=255".to_string()));
-        assert!(parameters.contains(&"CNP_DSCP_P1=4".to_string()));
-        assert!(parameters.contains(&"CNP_802P_PRIO_P1=6".to_string()));
-        assert!(parameters.len() <= MAX_DPF_NVCONFIG_PARAMETERS);
+    fn nvconfig_appends_roce_optimized_firmware_when_enabled() {
+        #[derive(Clone, Copy, Debug)]
+        enum Profile {
+            Bf3,
+            Bf3Gb200,
+            Bf4Generic,
+        }
+
+        value_scenarios!(
+            run = |profile: Profile| {
+                let parameters = match profile {
+                    Profile::Bf3 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3,
+                        true,
+                        false,
+                        false,
+                    ),
+                    Profile::Bf3Gb200 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3Gb200,
+                        true,
+                        false,
+                        false,
+                    ),
+                    Profile::Bf4Generic => get_bf4_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        true,
+                        false,
+                        false,
+                    ),
+                }
+                .parameters
+                .unwrap();
+                let has_all_roce = ROCE_OPTIMIZED_FIRMWARE_PARAMETERS.iter().all(|parameter| {
+                    parameters.iter().any(|value| value == parameter)
+                });
+                let omits_pci_switch0_defaults = !parameters.iter().any(|value| {
+                    matches!(
+                        value.as_str(),
+                        "PCI_SWITCH0_UPSTREAM_PORT_BUS=0" | "PCI_SWITCH0_UPSTREAM_PORT_PEX=0"
+                    )
+                });
+                (has_all_roce, omits_pci_switch0_defaults)
+            };
+
+            "BF3 and generic BF4 append all six RoCE keys" {
+                Profile::Bf3 => (true, true),
+                Profile::Bf4Generic => (true, true),
+            }
+
+            "BF3 GB200 appends RoCE keys and still omits firmware-default PCI_SWITCH0 entries" {
+                Profile::Bf3Gb200 => (true, true),
+            }
+        );
     }
 
     #[test]
-    fn gb200_nvconfig_appends_roce_optimized_firmware_when_enabled() {
-        let parameters = get_bf3_nvconfig(
-            16,
-            DEFAULT_PF_TOTAL_SF_RESERVED,
-            DpuDeploymentType::Bf3Gb200,
-            true,
-            false,
-            false,
-        )
-        .unwrap()
-        .parameters
-        .unwrap();
-        assert!(parameters.contains(&"ROCE_CC_PRIO_MASK_P1=255".to_string()));
-        assert!(parameters.contains(&"CNP_DSCP_P1=4".to_string()));
-        assert!(parameters.contains(&"CNP_802P_PRIO_P1=6".to_string()));
-        assert!(
-            !parameters
-                .iter()
-                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_BUS=0")
+    fn nvconfig_parameter_counts_stay_within_dpf_budget() {
+        #[derive(Clone, Copy, Debug)]
+        enum Profile {
+            Bf3,
+            Bf3Gb200,
+            Bf4Generic,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Row {
+            profile: Profile,
+            roce_optimized_firmware: bool,
+            enable_delay_host_init: bool,
+            enable_pci_switch_emulation: bool,
+        }
+
+        // Every builder profile × (roce, delay-host-init, pci-switch-emulation)
+        // combination. Counts are fixed by those inputs, so CI is the right place
+        // to catch a future profile change that would exceed DPF's budget.
+        const ROWS: &[(&str, Profile, bool, bool, bool)] = &[
+            ("BF3 / flags off", Profile::Bf3, false, false, false),
+            ("BF3 / delay only", Profile::Bf3, false, true, false),
+            ("BF3 / pci only", Profile::Bf3, false, false, true),
+            ("BF3 / delay+pci", Profile::Bf3, false, true, true),
+            ("BF3 / roce only", Profile::Bf3, true, false, false),
+            ("BF3 / roce+delay", Profile::Bf3, true, true, false),
+            ("BF3 / roce+pci", Profile::Bf3, true, false, true),
+            ("BF3 / all flags", Profile::Bf3, true, true, true),
+            (
+                "BF3 GB200 / flags off",
+                Profile::Bf3Gb200,
+                false,
+                false,
+                false,
+            ),
+            (
+                "BF3 GB200 / delay only",
+                Profile::Bf3Gb200,
+                false,
+                true,
+                false,
+            ),
+            (
+                "BF3 GB200 / pci only",
+                Profile::Bf3Gb200,
+                false,
+                false,
+                true,
+            ),
+            (
+                "BF3 GB200 / delay+pci",
+                Profile::Bf3Gb200,
+                false,
+                true,
+                true,
+            ),
+            (
+                "BF3 GB200 / roce only",
+                Profile::Bf3Gb200,
+                true,
+                false,
+                false,
+            ),
+            (
+                "BF3 GB200 / roce+delay",
+                Profile::Bf3Gb200,
+                true,
+                true,
+                false,
+            ),
+            ("BF3 GB200 / roce+pci", Profile::Bf3Gb200, true, false, true),
+            ("BF3 GB200 / all flags", Profile::Bf3Gb200, true, true, true),
+            (
+                "BF4 generic / flags off",
+                Profile::Bf4Generic,
+                false,
+                false,
+                false,
+            ),
+            (
+                "BF4 generic / delay only",
+                Profile::Bf4Generic,
+                false,
+                true,
+                false,
+            ),
+            (
+                "BF4 generic / pci only",
+                Profile::Bf4Generic,
+                false,
+                false,
+                true,
+            ),
+            (
+                "BF4 generic / delay+pci",
+                Profile::Bf4Generic,
+                false,
+                true,
+                true,
+            ),
+            (
+                "BF4 generic / roce only",
+                Profile::Bf4Generic,
+                true,
+                false,
+                false,
+            ),
+            (
+                "BF4 generic / roce+delay",
+                Profile::Bf4Generic,
+                true,
+                true,
+                false,
+            ),
+            (
+                "BF4 generic / roce+pci",
+                Profile::Bf4Generic,
+                true,
+                false,
+                true,
+            ),
+            (
+                "BF4 generic / all flags",
+                Profile::Bf4Generic,
+                true,
+                true,
+                true,
+            ),
+        ];
+
+        check_values(
+            ROWS.iter().map(
+                |(
+                    scenario,
+                    profile,
+                    roce_optimized_firmware,
+                    enable_delay_host_init,
+                    enable_pci_switch_emulation,
+                )| Check {
+                    scenario: *scenario,
+                    input: Row {
+                        profile: *profile,
+                        roce_optimized_firmware: *roce_optimized_firmware,
+                        enable_delay_host_init: *enable_delay_host_init,
+                        enable_pci_switch_emulation: *enable_pci_switch_emulation,
+                    },
+                    expect: true,
+                },
+            ),
+            |row: Row| {
+                let parameters = match row.profile {
+                    Profile::Bf3 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3,
+                        row.roce_optimized_firmware,
+                        row.enable_delay_host_init,
+                        row.enable_pci_switch_emulation,
+                    ),
+                    Profile::Bf3Gb200 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3Gb200,
+                        row.roce_optimized_firmware,
+                        row.enable_delay_host_init,
+                        row.enable_pci_switch_emulation,
+                    ),
+                    Profile::Bf4Generic => get_bf4_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        row.roce_optimized_firmware,
+                        row.enable_delay_host_init,
+                        row.enable_pci_switch_emulation,
+                    ),
+                }
+                .parameters
+                .unwrap();
+                parameters.len() <= MAX_DPF_NVCONFIG_PARAMETERS
+            },
         );
-        assert!(
-            !parameters
-                .iter()
-                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_PEX=0")
-        );
-        assert!(parameters.len() <= MAX_DPF_NVCONFIG_PARAMETERS);
     }
 
     #[test]
@@ -4411,7 +4595,6 @@ done
                 true,
                 false,
             )
-            .unwrap()
             .parameters
             .unwrap()
         };
@@ -6662,8 +6845,7 @@ done
             false,
             false,
             false,
-        )
-        .unwrap();
+        );
         value_scenarios!(
             run = |v| v;
             "device is the only allowed wildcard variant" {

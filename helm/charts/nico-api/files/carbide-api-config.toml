@@ -51,6 +51,7 @@ num_of_vfs = 16
 # matching NIC Configuration Operator roceOptimized (ROCE_CC_PRIO_MASK /
 # CNP_DSCP / CNP_802P_PRIO), including BF3 GB200 under DPF v30.0.0's
 # 64-parameter NVConfig limit. Does not apply runtime PFC/trust/ToS.
+# BF4 Astra ignores this flag; only BF3, BF3 GB200, and generic BF4 consume it.
 # Changing this flag (enable or disable) changes BF3/BF3-GB200/generic-BF4
 # NVConfig and the hash-derived DPUFlavor name, which triggers DPU
 # reprovisioning.

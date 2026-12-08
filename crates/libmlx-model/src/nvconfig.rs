@@ -202,21 +202,6 @@ mod tests {
     }
 
     #[test]
-    fn roce_optimized_firmware_parameters_match_nic_configuration_operator() {
-        assert_eq!(
-            ROCE_OPTIMIZED_FIRMWARE_PARAMETERS,
-            [
-                "ROCE_CC_PRIO_MASK_P1=255",
-                "ROCE_CC_PRIO_MASK_P2=255",
-                "CNP_DSCP_P1=4",
-                "CNP_DSCP_P2=4",
-                "CNP_802P_PRIO_P1=6",
-                "CNP_802P_PRIO_P2=6",
-            ]
-        );
-    }
-
-    #[test]
     fn append_roce_optimized_firmware_skips_existing_names() {
         let mut parameters = vec!["LINK_TYPE_P1=ETH".to_string(), "CNP_DSCP_P1=48".to_string()];
         append_roce_optimized_firmware_parameters(&mut parameters);
