@@ -282,6 +282,10 @@ nico-dsx-exchange-consumer:
 nico-hardware-health:
   replicas: 1
 
+  ## Optional: a number above 1 spreads the BMC endpoints over that many pods.
+  ## Keep replicas at 1 with it.
+  shards: 1
+
   serviceMonitor:
     enabled: true
     interval: 30s

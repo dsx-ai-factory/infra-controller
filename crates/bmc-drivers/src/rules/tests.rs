@@ -307,6 +307,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Dpu, driver(NvidiaBlueField2Dpu)),
                 (Power, driver(NvidiaBlueFieldPower)),
+                (Firmware, driver(NvidiaBlueFieldFirmware)),
             ],
         },
         Case {
@@ -315,6 +316,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Dpu, driver(NvidiaBlueField4Dpu)),
                 (Power, driver(NvidiaBlueField4Power)),
+                (Firmware, driver(NvidiaBlueFieldFirmware)),
                 (Bios, driver(NvidiaBlueField4Bios)),
                 (BootOrder, driver(NvidiaBlueFieldBootOrder)),
             ],
