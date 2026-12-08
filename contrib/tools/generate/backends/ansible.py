@@ -5,6 +5,7 @@
 
 from __future__ import absolute_import, division, print_function
 import glob
+import json
 import os
 import re
 import sys
@@ -31,6 +32,58 @@ _PATH_PARAM_RE = re.compile(r'\{(\w+)\}')
 # against: .github/workflows/ansible-ci.yml derives its ansible-core pin
 # from this constant, and `make ansible` names the ignore file from it.
 SANITY_IGNORE_ANSIBLE_VERSION = '2.21'
+
+# galaxy.yml is a build artifact: the generator creates it from this template
+# when missing and updates spec_version in place otherwise. The release
+# workflow stamps the collection version into it before the final generation
+# run so module version_added names the release being built.
+_GALAXY_TEMPLATE = '''# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+namespace: nvidia
+name: infra_controller
+version: 0.0.0  # Set by CI at release time from the git tag
+readme: README.md
+authors:
+  - NVIDIA CORPORATION
+description: Ansible collection for NVIDIA Infra Controller (NICo) — automate GPU bare-metal provisioning, VPCs,
+  networking, and instance lifecycle via the REST API
+license:
+  - Apache-2.0
+tags:
+  - nvidia
+  - infra_controller
+  - infrastructure
+  - nico
+  - gpu
+  - bare_metal
+  - networking
+  - cloud
+  - datacenter
+  - openapi
+  - rest_api
+  - automation
+repository: https://github.com/dsx-ai-factory/infra-controller
+# spec_version: "2.0.0"
+changelog: CHANGELOG.md
+build_ignore:
+  - '*.pyc'
+  - '__pycache__'
+  - 'tests/output'
+  - '.pytest_cache'
+  - '*.tar.gz'
+'''
+
+# runtime.yml is a build artifact: the generator seeds it when missing and
+# regenerates the action_groups.all module list in place otherwise.
+_RUNTIME_SEED = '''# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+requires_ansible: '>=2.14.0'
+
+action_groups:
+    all: []
+'''
 
 
 def tag_to_module_name(tag):
@@ -456,26 +509,6 @@ def _collection_version(root):
         match = re.search(r'^version:\s*["\']?([^"\'\s#]+)', f.read(), re.MULTILINE)
     version = match.group(1) if match else None
     return None if version == '0.0.0' else version
-
-
-def _committed_module_names(root):
-    """Return module names listed in the committed ansible/meta/runtime.yml.
-
-    The action_groups inventory lists every module shipped in an earlier
-    release, so modules absent from it are new in this build — the only ones
-    that should carry ``version_added`` for the current collection version.
-    """
-    if not root:
-        return set()
-    runtime_path = os.path.join(root, 'contrib', 'ansible', 'meta', 'runtime.yml')
-    if not os.path.exists(runtime_path):
-        return set()
-    try:
-        with open(runtime_path) as f:
-            data = yaml.safe_load(f) or {}
-        return set((data.get('action_groups') or {}).get('all') or [])
-    except yaml.YAMLError:
-        return set()
 
 
 def generate_doc_string(module_name, tag, description, arg_spec, is_info=False, is_batch=False, version_added=None,
@@ -1663,7 +1696,7 @@ def update_docs_index_navigation(root, module_names):
 # Main entry point
 # ---------------------------------------------------------------------------
 
-def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwargs):
+def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, released_modules=None, **kwargs):
     """Generate all Ansible modules from the OpenAPI spec.
 
     When ``root`` is provided (the repository root path), spec_version in
@@ -1675,6 +1708,9 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwa
     # Update spec_version in ansible/galaxy.yml only when root is explicitly supplied.
     if root and not dry_run:
         galaxy_path = os.path.join(root, 'contrib', 'ansible', 'galaxy.yml')
+        if not os.path.exists(galaxy_path):
+            with open(galaxy_path, 'w') as f:
+                f.write(_GALAXY_TEMPLATE)
         if os.path.exists(galaxy_path):
             with open(galaxy_path, 'r') as f:
                 galaxy_content = f.read()
@@ -1695,15 +1731,21 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwa
     # before running the generator, so read it from there (None while the
     # version is still the development placeholder 0.0.0).
     collection_version = _collection_version(root)
-    # Modules already listed in the committed runtime.yml shipped in an
-    # earlier release. Only genuinely new modules are stamped with
-    # version_added, so a release does not claim to have added every module.
-    existing_modules = _committed_module_names(root)
+    # Modules already published on Galaxy, mapped to the earliest version
+    # that shipped them (built by release_history.py from the Galaxy
+    # publication record — git history cannot provide this, because final
+    # release tags live on release/vX.Y branches that are never merged
+    # back into main). Released modules keep their original version_added;
+    # only genuinely new modules are stamped with the current version.
+    released = {}
+    if released_modules:
+        with open(released_modules) as f:
+            released = json.load(f)
 
     def version_added_for(name):
-        if collection_version and name not in existing_modules:
-            return collection_version
-        return None
+        if name in released:
+            return released[name]
+        return collection_version
 
     groups = group_paths_by_tag(spec, SKIP_PATHS, SKIP_TAGS, tag_to_module_name)
 
@@ -1919,6 +1961,10 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwa
     # Use text substitution to preserve the SPDX header and all formatting.
     if root and not dry_run:
         runtime_path = os.path.join(root, 'contrib', 'ansible', 'meta', 'runtime.yml')
+        if not os.path.exists(runtime_path):
+            os.makedirs(os.path.dirname(runtime_path), exist_ok=True)
+            with open(runtime_path, 'w') as f:
+                f.write(_RUNTIME_SEED)
         if os.path.exists(runtime_path):
             with open(runtime_path, 'r') as f:
                 content = f.read()
@@ -1956,6 +2002,7 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, **kwa
     # series — bump SANITY_IGNORE_ANSIBLE_VERSION and the CI pin together.
     if root and not dry_run:
         sanity_dir = os.path.join(root, 'contrib', 'ansible', 'tests', 'sanity')
+        os.makedirs(sanity_dir, exist_ok=True)
         ignore_path = os.path.join(sanity_dir, 'ignore-%s.txt' % SANITY_IGNORE_ANSIBLE_VERSION)
         for stale in glob.glob(os.path.join(sanity_dir, 'ignore*.txt')):
             if stale != ignore_path:

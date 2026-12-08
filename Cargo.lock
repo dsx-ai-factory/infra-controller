@@ -851,6 +851,7 @@ dependencies = [
  "bmc-platform",
  "carbide-test-support",
  "carbide-utils",
+ "futures",
  "hex",
  "mac_address",
  "nv-redfish",
@@ -969,8 +970,10 @@ dependencies = [
  "serde_json",
  "strum",
  "strum_macros",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "version-compare 0.2.1",
 ]
 
@@ -1209,6 +1212,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -2308,6 +2312,8 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-tracing",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.0",
  "sqlx",
  "temp-dir",
@@ -3123,11 +3129,14 @@ dependencies = [
  "carbide-instrument",
  "carbide-macros",
  "carbide-sqlx-testing",
+ "carbide-uuid",
+ "chrono",
  "config-version",
  "sqlx",
  "state-controller",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -3679,6 +3688,7 @@ dependencies = [
 name = "carbide-scout"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "carbide-host-support",
  "carbide-instrument",

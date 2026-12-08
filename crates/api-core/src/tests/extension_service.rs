@@ -780,10 +780,11 @@ async fn test_dpf_helm_chart_create_persists_normalized_creating_state_without_d
     Ok(())
 }
 
-/// Verifies enabled but unsupported IPv6 retains its durable MAC while waiting and remains safely
-/// deletable.
-/// This isolates implementation qualification from operator enablement before any DPF parent can
-/// escape.
+/// Verifies disabled IPv6 retains its durable MAC while waiting and remains safely deletable,
+/// preventing DPF resources from appearing before operator qualification.
+///
+/// # Arguments
+/// * `db_pool` - Test database used to retain the disabled registration and MAC through deletion.
 #[crate::sqlx_test]
 async fn test_networked_dpf_registration_waits_then_deletes_before_reconciliation(
     db_pool: sqlx::PgPool,
@@ -802,8 +803,7 @@ async fn test_networked_dpf_registration_waits_then_deletes_before_reconciliatio
         .times(1)
         .returning(|_| Ok(Vec::new()));
     mock.expect_delete_dpu_service().times(0);
-    // Enable IPv6 with one compatible slot; IPv6 implementation support is the behavior-driving
-    // difference.
+    // Keep IPv6 disabled while retaining the fixed slot needed after qualification.
     let mut config = get_config();
     config.dpf.enabled = true;
     config.dpu_config.service_vpc_slot_count = 1;
@@ -812,8 +812,7 @@ async fn test_networked_dpf_registration_waits_then_deletes_before_reconciliatio
         .dpf
         .deployments
         .bf3
-        .service_vpc_enabled_address_families =
-        [ServiceVpcAddressFamily::Ipv6].into_iter().collect();
+        .service_vpc_enabled_address_families = Default::default();
     let env = create_test_env_with_overrides(
         db_pool,
         TestEnvOverrides::with_config(config).with_dpf_sdk(Arc::new(mock)),
@@ -828,7 +827,7 @@ async fn test_networked_dpf_registration_waits_then_deletes_before_reconciliatio
             // Store All as this fixture's placement policy without resolving target DPUs until
             // activation.
             dpu_target: Some(rpc::DpuExtensionServiceDpuTarget::All as i32),
-            // IPv6 reaches the implementation guard because the fixture explicitly enables it.
+            // IPv6 registration persists before its deployment family is enabled.
             service_vpc_interfaces: vec![rpc::ServiceVpcInterfaceRequirement {
                 address_family: rpc::ServiceVpcAddressFamily::Ipv6 as i32,
             }],
@@ -865,7 +864,7 @@ async fn test_networked_dpf_registration_waits_then_deletes_before_reconciliatio
     assert!(matches!(
         record.status.controller_state_outcome,
         Some(PersistentStateHandlerOutcome::Wait { ref reason, .. })
-            if reason.contains("Ipv6") && reason.contains("not implemented")
+            if reason.contains("Ipv6") && reason.contains("disabled")
     ));
     assert_eq!(
         db::extension_service::find_interface_macs(&env.pool, service_id)
@@ -2178,13 +2177,54 @@ async fn test_networked_dpf_registration_rejects_foreign_chain_after_scoped_list
     Ok(())
 }
 
-/// Verifies disabled IPv4 keeps its durable declaration and resumes with the same MAC after
+/// Verifies disabled IPv6 keeps its durable declaration and resumes with the same MAC after
 /// rollout.
 /// This protects retryable admission semantics across process restart without exposing parents
 /// while disabled.
+///
+/// # Arguments
+/// * `db_pool` - Test database shared by the initial and restarted Core fixtures to retain
+///   the registration and MAC.
 #[crate::sqlx_test]
 async fn test_disabled_networked_registration_resumes_after_enabled_restart(
     db_pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    assert_disabled_registration_resumes_after_enabled_restart(
+        db_pool,
+        ServiceVpcAddressFamily::Ipv6,
+        "nico-service-vpc-ipv6",
+    )
+    .await
+}
+
+/// Verifies disabled IPv4 reaches Ready after an enabled restart with the same persisted MAC,
+/// retaining the IPv4 rollout proof alongside the IPv6 scenario.
+///
+/// # Arguments
+/// * `db_pool` - Isolated database retaining the IPv4 registration and MAC across Core restart.
+#[crate::sqlx_test]
+async fn test_disabled_ipv4_registration_resumes_after_enabled_restart(
+    db_pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    assert_disabled_registration_resumes_after_enabled_restart(
+        db_pool,
+        ServiceVpcAddressFamily::Ipv4,
+        "nico-service-vpc-ipv4",
+    )
+    .await
+}
+
+/// Verifies a deferred registration resumes with its persisted MAC and family-specific NAD,
+/// sharing lifecycle assertions while each SQLx test retains an isolated database.
+///
+/// # Arguments
+/// * `db_pool` - Database reused by the initial and restarted Core fixtures to retain registration state.
+/// * `family` - Service interface family declared while disabled and enabled after Core restarts.
+/// * `expected_nad` - Raw NAD name required in the resumed DPUService's Multus network selection.
+async fn assert_disabled_registration_resumes_after_enabled_restart(
+    db_pool: sqlx::PgPool,
+    family: ServiceVpcAddressFamily,
+    expected_nad: &'static str,
 ) -> Result<(), eyre::Report> {
     // Start with the deployment family omitted so the first controller has no admitted DPF work.
     let service_id = ExtensionServiceId::new();
@@ -2198,7 +2238,7 @@ async fn test_disabled_networked_registration_resumes_after_enabled_restart(
             deployment_type: 0,
             dpu_target: Some(rpc::DpuExtensionServiceDpuTarget::All as i32),
             service_vpc_interfaces: vec![rpc::ServiceVpcInterfaceRequirement {
-                address_family: rpc::ServiceVpcAddressFamily::Ipv4 as i32,
+                address_family: rpc::ServiceVpcAddressFamily::from(family) as i32,
             }],
             service_id: Some(service_id.to_string()),
             service_name: "disabled-networked-service".to_string(),
@@ -2231,7 +2271,7 @@ async fn test_disabled_networked_registration_resumes_after_enabled_restart(
             if reason.contains("disabled")
     ));
 
-    // Restart Core with IPv4 and one slot enabled; the same durable row now creates its parents.
+    // Restart Core with the declared family and one slot enabled so the retained row can create its parents.
     let restart_pool = initial_env.pool.clone();
     drop(initial_env);
     let mut mock = MockDpfOperations::new();
@@ -2256,10 +2296,22 @@ async fn test_disabled_networked_registration_resumes_after_enabled_restart(
     mock.expect_create_detached_dpu_service_chain()
         .times(1)
         .returning(|chain| Ok(service_chain_observation(chain)));
+    // Require the declared family's NAD so resumed Pods use the intended address-delivery path.
     mock.expect_create_dpu_service()
         .times(1)
-        .returning(|service| Ok(dpu_service_observation(service)));
-    // Admit IPv4 with one compatible slot so the retained Creating row can resume.
+        .returning(move |service| {
+            let networks = service
+                .service_daemon_set
+                .as_ref()
+                .and_then(|daemon_set| daemon_set.annotations.as_ref())
+                .and_then(|annotations| annotations.get("k8s.v1.cni.cncf.io/networks"))
+                .expect("networked DPUService carries its Multus selection");
+            let networks: serde_json::Value =
+                serde_json::from_str(networks).expect("Multus selection is valid JSON");
+            assert_eq!(networks[0]["name"], expected_nad);
+            Ok(dpu_service_observation(service))
+        });
+    // Admit the declared family with one compatible slot so the retained Creating row can resume.
     let mut config = get_config();
     config.dpf.enabled = true;
     config.dpu_config.service_vpc_slot_count = 1;
@@ -2268,8 +2320,7 @@ async fn test_disabled_networked_registration_resumes_after_enabled_restart(
         .dpf
         .deployments
         .bf3
-        .service_vpc_enabled_address_families =
-        [ServiceVpcAddressFamily::Ipv4].into_iter().collect();
+        .service_vpc_enabled_address_families = [family].into_iter().collect();
     let mut overrides = TestEnvOverrides::with_config(config).with_dpf_sdk(Arc::new(mock));
     // Reuse the persisted network fixtures instead of recreating them during restart.
     overrides.create_network_segments = Some(false);
@@ -4290,8 +4341,11 @@ async fn test_topology_replacement_refuses_placement_drift_without_deleting(
 }
 
 /// Verifies an unreferenced IPv4-to-IPv6 update retires the old family graph before waiting.
-/// Unsupported IPv6 must not leak new parents, while the durable MAC survives the incomplete
+/// Disabled IPv6 must not leak new parents, while the durable MAC survives the incomplete
 /// replacement.
+///
+/// # Arguments
+/// * `db_pool` - Test database that retains the registration and MAC while its IPv4 graph is retired.
 #[crate::sqlx_test]
 async fn test_ipv4_to_ipv6_replacement_finalizes_old_graph_without_creating_ipv6(
     db_pool: sqlx::PgPool,
@@ -4422,8 +4476,7 @@ async fn test_ipv4_to_ipv6_replacement_finalizes_old_graph_without_creating_ipv6
         .api
         .update_dpu_extension_service(Request::new(rpc::UpdateDpuExtensionServiceRequest {
             service_vpc_interfaces: Some(rpc::ServiceVpcInterfaceRequirements {
-                // IPv6 changes immutable attachment identity but remains intentionally
-                // unimplemented.
+                // IPv6 changes the family-specific graph while its deployment admission is disabled.
                 interfaces: vec![rpc::ServiceVpcInterfaceRequirement {
                     address_family: rpc::ServiceVpcAddressFamily::Ipv6 as i32,
                 }],
@@ -4449,12 +4502,11 @@ async fn test_ipv4_to_ipv6_replacement_finalizes_old_graph_without_creating_ipv6
         );
     }
 
-    // The family-neutral patch remains reusable, while IPv6 waits before creating any replacement
-    // parent.
+    // Preserve the family-neutral service interface while disabled IPv6 waits for rollout.
     let waiting = db::extension_service::find_by_ids(&env.pool, &[service_id], false)
         .await?
         .pop()
-        .expect("IPv6 replacement remains durable while implementation is deferred");
+        .expect("IPv6 replacement remains durable while admission is disabled");
     assert_eq!(
         waiting.status.controller_state.value,
         ExtensionServiceLifecycleState::Updating
@@ -4462,7 +4514,7 @@ async fn test_ipv4_to_ipv6_replacement_finalizes_old_graph_without_creating_ipv6
     assert!(matches!(
         waiting.status.controller_state_outcome,
         Some(PersistentStateHandlerOutcome::Wait { ref reason, .. })
-            if reason.contains("Ipv6") && reason.contains("not implemented")
+            if reason.contains("Ipv6") && reason.contains("disabled")
     ));
     assert!(live_service.lock().unwrap().is_none());
     assert!(live_chains.lock().unwrap().is_empty());
