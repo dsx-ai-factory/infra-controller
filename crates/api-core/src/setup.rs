@@ -1097,6 +1097,15 @@ fn scoped_service_interface_names(
 ///
 /// Keeping both results behind this seam prevents API service endpoints from drifting from the
 /// interface inventory validated by the DPF SDK.
+/// Returns whether the deployment uses the topology-free static VF inventory, the only inventory
+/// `dhcp_on_all_static_vfs` and `static_vfs_through_vf15` change.
+fn uses_static_vf_inventory(
+    deployment_type: DpuDeploymentType,
+    intercept_bridging: Option<&DpfInterceptBridging>,
+) -> bool {
+    intercept_bridging.is_none() && deployment_type != DpuDeploymentType::Bf4Astra
+}
+
 fn build_dpf_interfaces_and_services(
     carbide_config: &CarbideConfig,
     deployment: &DpfDeploymentConfig,
@@ -1114,8 +1123,7 @@ fn build_dpf_interfaces_and_services(
     );
     // Opt-in: give every static VF a DHCP endpoint. Intercept topologies already chain DHCP on
     // every selected VF, and Astra keeps its own fixed inventory.
-    let static_inventory =
-        intercept_bridging.is_none() && deployment_type != DpuDeploymentType::Bf4Astra;
+    let static_inventory = uses_static_vf_inventory(deployment_type, intercept_bridging);
     let interfaces = if carbide_config.dpf.dhcp_on_all_static_vfs && static_inventory {
         carbide_dpf::with_dhcp_on_all_static_vfs(interfaces)
     } else {
@@ -1180,8 +1188,11 @@ fn build_dpf_init_config(
     intercept_bridging: Option<&DpfInterceptBridging>,
 ) -> eyre::Result<carbide_dpf::InitDpfResourcesConfig> {
     // VF14 and VF15 would otherwise be the only VFs above VF7 with DHCP, so require the setting
-    // that gives every static VF a DHCP endpoint.
-    if carbide_config.dpf.static_vfs_through_vf15 && !carbide_config.dpf.dhcp_on_all_static_vfs {
+    // that gives every static VF a DHCP endpoint. Inventories the setting ignores are not checked.
+    if carbide_config.dpf.static_vfs_through_vf15
+        && !carbide_config.dpf.dhcp_on_all_static_vfs
+        && uses_static_vf_inventory(deployment_type, intercept_bridging)
+    {
         return Err(eyre::eyre!(
             "dpf.static_vfs_through_vf15 requires dpf.dhcp_on_all_static_vfs = true"
         ));
@@ -3074,6 +3085,55 @@ mod tests {
             );
         }
         build(true, 48).expect("the documented 48-SF pool must be accepted");
+
+        // The setting is ignored with intercept bridging and for BF4 Astra, so its DHCP
+        // requirement must not reject those inventories. Only the guard is under test here, so
+        // other startup errors are allowed and the BF3 deployment settings are reused for Astra.
+        let mut config = minimal_carbide_config();
+        config.dpf.static_vfs_through_vf15 = true;
+        config.dpf.dhcp_on_all_static_vfs = false;
+        let topology = carbide_dpf::DpfInterceptBridging::new(
+            vec![carbide_dpf::DpfInterceptBridge::new(
+                carbide_dpf::DpfInterfaceIdentity {
+                    controller_id: 1,
+                    pf_id: 0,
+                    vf_id: None,
+                },
+                "br-xplane",
+                "p-pf",
+            )],
+            config.dpu_config.num_of_vfs,
+        )
+        .expect("the deployment-independent topology must be valid");
+        for (deployment, deployment_type, intercept_bridging) in [
+            (
+                &config.dpf.deployments.bf3,
+                DpuDeploymentType::Bf3,
+                Some(&topology),
+            ),
+            (
+                &config.dpf.deployments.bf3,
+                DpuDeploymentType::Bf4Astra,
+                None,
+            ),
+        ] {
+            let result = build_dpf_init_config(
+                &config,
+                deployment,
+                deployment_type,
+                None,
+                ServiceVpcSlots::default(),
+                intercept_bridging,
+            );
+            if let Err(error) = result {
+                assert!(
+                    !error
+                        .to_string()
+                        .contains("dpf.static_vfs_through_vf15 requires"),
+                    "{deployment_type:?} ignores the setting but was rejected: {error}"
+                );
+            }
+        }
     }
 
     #[test]
