@@ -984,16 +984,16 @@ async fn reset_ib_devices() -> Result<(), CarbideClientError> {
     .await
 }
 
-/// Recognize a settled rejection of P1 itself so cards without the setting can finish cleanup.
+/// Recognize an explicit, settled rejection of P1 so cards without the setting can finish cleanup.
 fn p1_is_unsupported(error: &MlxRunnerError) -> bool {
-    const UNSUPPORTED_PARAMETER: &str = "doesn't support";
+    const UNSUPPORTED_PARAMETER: &str = "doesn't support KEEP_IB_LINK_UP_P1 parameter";
 
     let MlxRunnerError::CommandExecution { stdout, stderr, .. } = error else {
         return false;
     };
-    [stdout, stderr].into_iter().any(|output| {
-        output.contains(UNSUPPORTED_PARAMETER) && output.contains("KEEP_IB_LINK_UP_P1")
-    })
+    [stdout, stderr]
+        .into_iter()
+        .any(|output| output.contains(UNSUPPORTED_PARAMETER))
 }
 
 /// Keep exclusion across discovery and both configuration passes. The injected
@@ -1485,12 +1485,13 @@ mod tests {
                 expected_error: None,
                 expected_command_count: 6,
             },
-            // A diagnostic about another parameter must not be combined with a P1 mention.
+            // Unrelated messages in one stream must not count as an unsupported P1 rejection.
             Case {
-                scenario: "different P1 failure",
+                scenario: "unrelated P1 mention in the same stream",
                 failed_args: &["set", "KEEP_IB_LINK_UP_P1=1"],
-                stdout: "-E- The Device doesn't support ANOTHER_SETTING parameter",
-                stderr: "write failed for KEEP_IB_LINK_UP_P1",
+                stdout: "-E- The Device doesn't support ANOTHER_SETTING parameter\n\
+                         failed while applying KEEP_IB_LINK_UP_P1",
+                stderr: "",
                 expected_error: Some("failed to set KEEP_IB_LINK_UP_P1 on IB device"),
                 expected_command_count: 3,
             },
