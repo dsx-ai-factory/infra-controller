@@ -11,7 +11,7 @@ use nv_redfish::update_service::{
 };
 
 use crate::firmware::standard::StandardFirmware;
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 
 /// Lenovo XCC: the image picks its own target, and the update is forced and
 /// applies at once.
@@ -28,8 +28,7 @@ impl<B: Bmc> Firmware<B> for XccFirmware {
         cx: &OpCx<'_, B>,
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         let parameters = MultipartUpdateParametersWithApplyTime {
             parameters: MultipartUpdateParameters::builder()
                 .with_targets(Vec::new())

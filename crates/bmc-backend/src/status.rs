@@ -170,11 +170,13 @@ fn task_status(task: Task) -> Result<OperationStatus, PlatformError> {
         Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => {
             OperationStatus::Failed {
                 state: format!("{state:?}"),
-                message: task
-                    .messages
-                    .into_iter()
-                    .next()
-                    .map(|message| message.message),
+                message: (!task.messages.is_empty()).then(|| {
+                    task.messages
+                        .iter()
+                        .map(|message| message.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }),
             }
         }
     })
@@ -298,6 +300,29 @@ mod tests {
                     message: None,
                 }),
             }
+        );
+    }
+
+    #[test]
+    fn a_failed_task_reports_every_message() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "@odata.id": "/redfish/v1/TaskService/Tasks/7",
+            "@odata.type": "#Task.v1_4_3.Task",
+            "Id": "7",
+            "TaskState": "Exception",
+            "Messages": [
+                {"MessageId": "Update.1.0.UpdateInProgress", "Message": "flashing"},
+                {"MessageId": "Base.1.0.GeneralError", "Message": "flash failed"},
+            ],
+        }))
+        .expect("failed task");
+
+        assert_eq!(
+            task_status(task),
+            Ok(OperationStatus::Failed {
+                state: "Exception".to_string(),
+                message: Some("flashing; flash failed".to_string()),
+            })
         );
     }
 }
