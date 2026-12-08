@@ -533,12 +533,15 @@ impl MachineStateHandler {
         });
         MachineStateHandler {
             dpu_up_threshold: builder.dpu_up_threshold,
-            host_handler: HostMachineStateHandler::new(HostHandlerParams {
-                attestation_enabled: builder.attestation_enabled,
-                reachability_params: builder.reachability_params,
-                machine_validation_config: builder.machine_validation_config,
-                bom_validation: builder.bom_validation,
-            }),
+            host_handler: HostMachineStateHandler::new(
+                HostHandlerParams {
+                    attestation_enabled: builder.attestation_enabled,
+                    reachability_params: builder.reachability_params,
+                    machine_validation_config: builder.machine_validation_config,
+                    bom_validation: builder.bom_validation,
+                },
+                builder.dpf_sdk.clone(),
+            ),
             dpu_handler: DpuMachineStateHandler::new(
                 builder.dpu_nic_firmware_initial_update_enabled,
                 builder.hardware_models.clone().unwrap_or_default(),
@@ -7237,12 +7240,17 @@ fn current_cleanup_context(
 #[derive(Debug, Clone)]
 pub struct HostMachineStateHandler {
     host_handler_params: HostHandlerParams,
+    dpf_sdk: Option<Arc<dyn DpfOperations>>,
 }
 
 impl HostMachineStateHandler {
-    pub fn new(host_handler_params: HostHandlerParams) -> Self {
+    pub fn new(
+        host_handler_params: HostHandlerParams,
+        dpf_sdk: Option<Arc<dyn DpfOperations>>,
+    ) -> Self {
         Self {
             host_handler_params,
+            dpf_sdk,
         }
     }
 }
@@ -9582,6 +9590,13 @@ impl StateHandler for HostMachineStateHandler {
                         )
                         .await?;
                         return Ok(StateHandlerOutcome::wait(status.status));
+                    }
+
+                    // DPF registration can label the DPUNode with the predicted host ID.
+                    if mh_snapshot.host_snapshot.config.dpf.used_for_ingestion
+                        && let Some(dpf_sdk) = self.dpf_sdk.as_deref()
+                    {
+                        dpf::set_dpu_node_host_machine_id(mh_snapshot, dpf_sdk).await?;
                     }
 
                     Ok(StateHandlerOutcome::transition(

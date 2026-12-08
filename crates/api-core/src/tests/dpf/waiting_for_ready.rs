@@ -68,6 +68,8 @@ fn dpf_left_operator_provisioning_substates(host: &ManagedHostState) -> bool {
 fn expect_provisioning(mock: &mut MockDpfOperations) {
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_deployment_type_for_dpu()
         .returning(move |__, _| Ok(DpuDeploymentType::Bf3));

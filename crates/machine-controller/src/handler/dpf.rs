@@ -578,6 +578,22 @@ fn dpf_deployment_migration_failed(
     ))
 }
 
+/// Replaces a predicted host ID label on the host's DPUNode with the stable ID
+/// committed by discovery. A missing DPUNode has nothing to label.
+pub(super) async fn set_dpu_node_host_machine_id(
+    state: &ManagedHostStateSnapshot,
+    dpf_sdk: &dyn DpfOperations,
+) -> Result<(), StateHandlerError> {
+    let node_name = dpu_node_cr_name(&dpf_id(&state.host_snapshot)?);
+    match dpf_sdk
+        .set_dpu_node_host_machine_id(&node_name, &state.host_snapshot.id.to_string())
+        .await
+    {
+        Err(error) if !error.is_not_found() => Err(dpf_error(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Handle DpfState::Provisioning: register all DPU devices and the node, then
 /// transition all DPUs to WaitingForReady.
 async fn handle_dpf_provisioning(

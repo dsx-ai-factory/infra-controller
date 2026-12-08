@@ -3848,6 +3848,17 @@ impl<R: DpuNodeRepository, L: ResourceLabeler> DpfSdk<R, L> {
         DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
     }
 
+    /// Adds or replaces labels on an existing DPUNode; other labels are preserved.
+    /// A missing DPUNode returns a not-found error.
+    pub async fn merge_dpu_node_labels(
+        &self,
+        node_name: &str,
+        labels: BTreeMap<String, String>,
+    ) -> Result<(), DpfError> {
+        let patch = json!({ "metadata": { "labels": labels } });
+        DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
+    }
+
     /// Check if reboot is required for a DPU node.
     pub async fn is_reboot_required(&self, node_name: &str) -> Result<bool, DpfError> {
         let node = DpuNodeRepository::get(&*self.repo, node_name, &self.namespace).await?;
@@ -8186,6 +8197,30 @@ mod tests {
                 (deployment_label.to_string(), "true".to_string()),
             ]))
         }
+    }
+
+    /// Merging DPUNode labels sends a merge patch naming only the given labels,
+    /// so Kubernetes keeps every other label on the node.
+    #[tokio::test]
+    async fn merge_dpu_node_labels_patches_only_given_labels() {
+        let mock = SdkMock::new();
+        let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
+            .with_labeler(TestLabeler)
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        sdk.merge_dpu_node_labels(
+            "node-host-001",
+            BTreeMap::from([("test/host".to_string(), "stable".to_string())]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *mock.node_patches.read().unwrap(),
+            vec![json!({ "metadata": { "labels": { "test/host": "stable" } } })]
+        );
     }
 
     /// Builds the existing DPUNode used to exercise a deployment label
