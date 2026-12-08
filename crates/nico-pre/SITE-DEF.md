@@ -49,7 +49,9 @@ answer so far saved. A key whose value is a list of plain values, such as the DN
 list at one prompt, written `10.10.126.195, 10.10.126.196` or in brackets. Values inside other
 lists and flow maps (the hosts, the pools) are answered one placeholder at a time; adding or
 removing repeated host or pool records is done by hand in the file, outside `--fill`. A
-file that does not exist yet is written from the template first; a file written against an older
+file that does not exist yet is written from the template first, after the question `Create it from
+the template? [y/N]` (anything but `y` or `yes` writes nothing and exits 3, so a mistyped name stops
+there); a file written against an older
 schema, one that never mentions a required key or a stated decision the rules do not imply, is
 re-templated in place first, its values kept, so the keys and decisions it never mentioned appear
 and newly required ones are asked. Its comments and layout become the template's, and the

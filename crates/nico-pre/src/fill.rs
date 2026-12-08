@@ -935,7 +935,7 @@ pub(crate) fn assumed_summary(text: &str, reg: &Register, width: usize) -> Optio
 }
 
 /// The whole `--fill` pass on a file: the template written first when the file does not
-/// exist, an older file refreshed, the prompt loop, and the assumed summary. The file is
+/// exist and the provider says to create it, an older file refreshed, the prompt loop, and the assumed summary. The file is
 /// saved after every answer. Validation is a separate step: `nico-pre validate`.
 pub(crate) fn run(
     path: &Path,
@@ -949,6 +949,20 @@ pub(crate) fn run(
             .wrap_err_with(|| format!("reading {}", path.display()))?;
         refresh(path, text, reg, width, out)?
     } else {
+        // A path that does not exist is most often a typo or the wrong directory: ask before
+        // starting a blank file, and write nothing unless the answer is yes.
+        write!(
+            out,
+            "{} does not exist. Create it from the template? [y/N] ",
+            path.display()
+        )?;
+        out.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            writeln!(out, "nothing written")?;
+            return Ok(ExitCode::ToolFailure);
+        }
         let fresh = crate::sitedef_template::site_def(None, &IndexMap::new(), reg);
         write_atomically(path, &fresh)?;
         writeln!(out, "wrote the template to {}", path.display())?;
@@ -1934,13 +1948,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("site-def.yaml");
         let reg = Register::builtin();
-        let mut input = Cursor::new("site1\nq\n");
+        let mut input = Cursor::new("y\nsite1\nq\n");
         let mut out = Vec::new();
         let code = run(&path, reg, 100, &mut input, &mut out).unwrap();
         let printed = String::from_utf8(out).unwrap();
         assert_eq!(code, ExitCode::Pass, "{printed}");
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("  name: site1   #"), "{saved}");
+        assert!(
+            printed.contains("site-def.yaml does not exist. Create it from the template? [y/N]"),
+            "{printed}"
+        );
         assert!(printed.contains("wrote the template"), "{printed}");
         // Saves go through a sibling file renamed into place: none is left behind.
         let siblings: Vec<String> = std::fs::read_dir(dir.path())
@@ -1954,5 +1972,39 @@ mod tests {
             printed.contains("next: nico-pre validate --site-def"),
             "{printed}"
         );
+    }
+
+    /// A path that does not exist is a file the provider may have mistyped: unless the answer
+    /// is yes, nothing is written and the exit is a tool failure; `y` and `yes`, in any case,
+    /// go on to write the template.
+    #[test]
+    fn a_missing_file_is_created_only_when_asked_for() {
+        let reg = Register::builtin();
+        for (answer, creates) in [
+            ("", false),
+            ("\n", false),
+            ("n\n", false),
+            ("no\n", false),
+            ("maybe\n", false),
+            ("y\n", true),
+            ("Y\n", true),
+            ("yes\n", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("site-def.yaml");
+            let mut input = Cursor::new(format!("{answer}q\n"));
+            let mut out = Vec::new();
+            let code = run(&path, reg, 100, &mut input, &mut out).unwrap();
+            let printed = String::from_utf8(out).unwrap();
+            assert_eq!(path.exists(), creates, "{answer:?}: {printed}");
+            if creates {
+                assert_eq!(code, ExitCode::Pass, "{answer:?}: {printed}");
+            } else {
+                assert_eq!(code, ExitCode::ToolFailure, "{answer:?}: {printed}");
+                assert!(printed.contains("nothing written"), "{answer:?}: {printed}");
+                let left = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(left, 0, "{answer:?}: the directory must stay empty");
+            }
+        }
     }
 }
