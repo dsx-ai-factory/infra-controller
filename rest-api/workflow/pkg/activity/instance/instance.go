@@ -70,40 +70,34 @@ func siteInterfaceKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
 	if interfaceConfig == nil {
 		return ""
 	}
+	var vpcPrefixID, vpcID string
+	switch networkDetails := interfaceConfig.NetworkDetails.(type) {
+	case nil:
+		return interfaceConfig.GetNetworkSegmentId().GetValue()
+	case *corev1.InstanceInterfaceConfig_SegmentId:
+		return networkDetails.SegmentId.GetValue()
+	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
+		vpcPrefixID = networkDetails.VpcPrefixId.GetValue()
+	case *corev1.InstanceInterfaceConfig_Vpc:
+		vpcID = networkDetails.Vpc.GetVpcId().GetValue()
+	default:
+		return ""
+	}
+
 	isPhysical := interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
 	var virtualFunctionID *int
 	if interfaceConfig.VirtualFunctionId != nil {
 		virtualFunctionID = cwutil.GetPtr(int(*interfaceConfig.VirtualFunctionId))
 	}
-	deviceInstanceId := ""
-	if interfaceConfig.Device != nil {
-		// Core allocates a virtual function ID the config omits.
-		deviceInstanceId = getDevicelessInterfaceKey(fmt.Sprintf("%s-%d", *interfaceConfig.Device, interfaceConfig.DeviceInstance), isPhysical, virtualFunctionID)
-	}
-
-	switch networkDetails := interfaceConfig.NetworkDetails.(type) {
-	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
-		if interfaceConfig.Device != nil {
-			// Multi DPU interface
-			return deviceInstanceId
-		}
+	switch {
+	case interfaceConfig.Device != nil:
+		// Multi DPU interface. Core allocates a virtual function ID the config omits.
+		return getDevicelessInterfaceKey(fmt.Sprintf("%s-%d", *interfaceConfig.Device, interfaceConfig.DeviceInstance), isPhysical, virtualFunctionID)
+	case vpcPrefixID != "":
 		// Device-less FNN interface
-		vpcPrefixID := networkDetails.VpcPrefixId.GetValue()
-		if vpcPrefixID == "" {
-			return ""
-		}
 		return getDevicelessInterfaceKey(vpcPrefixID, isPhysical, virtualFunctionID)
-	case *corev1.InstanceInterfaceConfig_SegmentId:
-		return networkDetails.SegmentId.GetValue()
-	case *corev1.InstanceInterfaceConfig_Vpc:
-		if interfaceConfig.Device != nil {
-			return deviceInstanceId
-		}
-		if vpcID := networkDetails.Vpc.GetVpcId().GetValue(); vpcID != "" {
-			return "vpc-" + vpcID
-		}
-	case nil:
-		return interfaceConfig.GetNetworkSegmentId().GetValue()
+	case vpcID != "":
+		return "vpc-" + vpcID
 	}
 	return ""
 }
@@ -506,7 +500,8 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					return
 				}
 				key := getDevicelessInterfaceKey(networkResourceID, false, nil)
-				if _, taken := interfaceMap[key]; !taken && siteInterfaceKeyCounts[key] == 1 {
+				_, taken := interfaceMap[key]
+				if !taken && siteInterfaceKeyCounts[key] == 1 {
 					interfaceMap[key] = ifc
 				}
 			}
@@ -1697,14 +1692,6 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 			return nil, nil
 		}
 
-		interfaceDAO := cdbm.NewInterfaceDAO(mi.dbSession)
-		interfaces, _, serr := interfaceDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{
-			InstanceIDs:    []uuid.UUID{instance.ID},
-			IncludeDeleted: true,
-		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if serr != nil {
-			return nil, fmt.Errorf("unable to recover Interface: failed to retrieve Interfaces, DB error: %w", serr)
-		}
 		switch {
 		case segmentID != nil:
 			subnets, _, rerr := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
@@ -1753,6 +1740,17 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				return nil, nil
 			}
 			input.VpcID = &vpcs[0].ID
+		}
+
+		// Subnet Interfaces match by Subnet alone, so only those rows are loaded for them.
+		interfaceDAO := cdbm.NewInterfaceDAO(mi.dbSession)
+		interfaces, _, serr := interfaceDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{
+			InstanceIDs:    []uuid.UUID{instance.ID},
+			SubnetID:       input.SubnetID,
+			IncludeDeleted: true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover Interface: failed to retrieve Interfaces, DB error: %w", serr)
 		}
 
 		// Like siteInterfaceKey, identify Subnet and device-less VPC selection Interfaces by their
