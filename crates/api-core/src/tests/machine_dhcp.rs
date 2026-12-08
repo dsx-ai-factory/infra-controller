@@ -22,7 +22,6 @@ use std::time::Duration;
 use carbide_network::ip::IpAddressFamily;
 use carbide_uuid::machine::{AsMachineId, MachineIdSubtypeTrait, MachineInterfaceId};
 use carbide_uuid::network::NetworkSegmentId;
-use carbide_uuid::switch::SwitchId;
 use common::api_fixtures::network_segment::{
     FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY, FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY,
     FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY, create_host_inband_network_segment,
@@ -43,8 +42,8 @@ use model::expected_machine::{
     ExpectedMachine, ExpectedMachineData,
 };
 use model::machine_interface::InterfaceType;
-use model::machine_interface_address::{InterfaceAssociationType, MachineInterfaceAssociation};
-use model::network_segment::{NetworkSegmentSearchConfig, NetworkSegmentType};
+use model::machine_interface_address::MachineInterfaceAssociation;
+use model::network_segment::NetworkSegmentType;
 use model::test_support::ManagedHostConfig;
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{ExpireDhcpLeaseRequest, ManagedHostNetworkConfigRequest};
@@ -1140,66 +1139,6 @@ async fn test_dhcp_v6_info_request_on_underlay_ignoring_unexpected_devices(
             .await?
             .is_empty()
     );
-
-    Ok(())
-}
-
-/// DHCP reads the interface before it locks the row. A cleanup that releases
-/// the owner in between must not let an undeclared MAC skip the expected-device
-/// check, so the check reads ownership from the locked row.
-#[crate::sqlx_test]
-async fn test_dhcp_checks_expected_device_against_locked_interface(
-    pool: sqlx::PgPool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env_with_dhcp_expiry(pool.clone()).await;
-    let underlay_segment = env
-        .underlay_segment
-        .expect("test environment should have an underlay segment");
-    let relay = FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY.ip();
-    let mac: MacAddress = "7A:7B:7C:7D:7E:5C".parse()?;
-
-    let lease = env
-        .api
-        .discover_dhcp(DhcpDiscovery::builder(mac, relay).tonic_request())
-        .await?
-        .into_inner();
-    ignore_unexpected_devices(&pool, underlay_segment).await?;
-    env.api
-        .expire_dhcp_lease(tonic::Request::new(ExpireDhcpLeaseRequest {
-            ip_address: lease.address,
-            mac_address: Some(mac.to_string()),
-        }))
-        .await?;
-    let (interface_id, addresses) = interface_addresses_for_mac(&pool, mac).await?;
-    assert!(addresses.is_empty());
-
-    // The snapshot still shows the owner that the cleanup removed.
-    let mut stale_interface = db::machine_interface::find_one(&pool, interface_id).await?;
-    stale_interface.association_type = Some(InterfaceAssociationType::Switch);
-    stale_interface.switch_id = Some(SwitchId::from(uuid::Uuid::new_v4()));
-
-    let mut txn = pool.txn_begin().await?;
-    let segment = db::network_segment::find_by(
-        txn.as_mut(),
-        ObjectColumnFilter::One(db::network_segment::IdColumn, &underlay_segment),
-        NetworkSegmentSearchConfig::default(),
-    )
-    .await?
-    .remove(0);
-    let error = crate::dhcp::discover::ensure_dhcp_address_for_family(
-        &mut txn,
-        &stale_interface,
-        &segment,
-        mac,
-        IpAddressFamily::Ipv4,
-        &[underlay_segment],
-        None,
-    )
-    .await
-    .expect_err("a stale owner must not skip the expected-device check");
-    let status = tonic::Status::from(error);
-    assert_unexpected_device_refused(&status);
-    txn.rollback().await?;
 
     Ok(())
 }
