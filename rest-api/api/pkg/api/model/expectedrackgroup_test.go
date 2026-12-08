@@ -7,13 +7,52 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	validation "github.com/go-ozzo/ozzo-validation/v4"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
 const rackGroupTestSiteID = "550e8400-e29b-41d4-a716-446655440000"
+
+func TestNewAPIExpectedRackGroup(t *testing.T) {
+	site := &cdbm.Site{
+		ID:                          uuid.MustParse(rackGroupTestSiteID),
+		Name:                        "test-site",
+		InfrastructureProviderID:    uuid.New(),
+		Status:                      cdbm.SiteStatusRegistered,
+		RegistrationToken:           cutil.GetPtr("test-registration-token"),
+		RegistrationTokenExpiration: cutil.GetPtr(time.Now()),
+	}
+
+	for _, tc := range []struct {
+		name string
+		site *cdbm.Site
+	}{
+		{name: "unexpanded Site is omitted"},
+		{name: "expanded Site summary omits registration credentials", site: site},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := NewAPIExpectedRackGroup(&cdbm.ExpectedRackGroup{SiteID: site.ID, Site: tc.site})
+			raw, err := json.Marshal(response)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &fields))
+			if tc.site == nil {
+				require.NotContains(t, fields, "site")
+				return
+			}
+			var summary map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(fields["site"], &summary))
+			require.JSONEq(t, `"`+site.ID.String()+`"`, string(summary["id"]))
+			require.NotContains(t, summary, "registrationToken")
+			require.NotContains(t, summary, "registrationTokenExpiration")
+		})
+	}
+}
 
 func TestAPIExpectedRackGroupMember_ToDBModel(t *testing.T) {
 	for _, tc := range []struct {
