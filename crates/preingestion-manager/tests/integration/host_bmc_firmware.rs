@@ -35,6 +35,7 @@ use model::firmware::{
 };
 use model::site_explorer::{InitialResetPhase, PowerDrainState, PreingestionState};
 use rpc::forge::DhcpDiscovery;
+use tokio::io::AsyncWriteExt;
 
 use crate::common;
 
@@ -1653,7 +1654,7 @@ async fn test_preingestion_upgrade_script(
     let underlay_segment = nc.create_underlay_segment(&domain).await;
     let mut config = default_config::get();
 
-    let (_tmpdir, host_models) = script_setup();
+    let (script, host_models) = script_setup();
     config.host_models = host_models;
 
     let mgr = PreingestionManager::new(
@@ -1699,20 +1700,32 @@ async fn test_preingestion_upgrade_script(
         }
     }
 
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-    mgr.run_single_iteration().await?;
-
-    let endpoints = db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
-    assert!(endpoints.len() == 1);
-    let endpoint = endpoints.first().unwrap();
-    match &endpoint.preingestion_state {
-        // We expect it to be have gone back to rechecking versions, we won't bother testing that here
-        PreingestionState::RecheckVersions => {}
-        _ => {
-            panic!("Bad preingestion state: {endpoint:?}");
+    let mut script_connection = script
+        .wait_until_started()
+        .await
+        .expect("wait for firmware script to validate its BMC IP and connect");
+    tokio::time::timeout(Duration::from_secs(30), script_connection.write_all(b"\n"))
+        .await
+        .expect("firmware script release timed out")
+        .expect("release firmware script");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            mgr.run_single_iteration().await?;
+            let endpoints =
+                db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
+            assert_eq!(endpoints.len(), 1);
+            let endpoint = endpoints.first().unwrap();
+            match &endpoint.preingestion_state {
+                PreingestionState::ScriptRunning => {}
+                PreingestionState::RecheckVersions => {
+                    return Ok::<(), Box<dyn std::error::Error>>(());
+                }
+                _ => panic!("unexpected state while waiting for script completion: {endpoint:?}"),
+            }
         }
-    }
+    })
+    .await
+    .expect("preingestion script did not reach RecheckVersions within 30 seconds")?;
 
     Ok(())
 }
