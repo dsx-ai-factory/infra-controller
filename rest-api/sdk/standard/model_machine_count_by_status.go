@@ -339,9 +339,21 @@ func (o MachineCountByStatus) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineCountByStatus) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varMachineCountByStatus := _MachineCountByStatus{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineCountByStatus)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineCountByStatus(varMachineCountByStatus)
+
+	return err
+}
+
+func (o *MachineCountByStatus) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"total",
 		"initializing",
@@ -356,11 +368,12 @@ func (o *MachineCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineCountByStatus")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -370,17 +383,13 @@ func (o *MachineCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varMachineCountByStatus := _MachineCountByStatus{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineCountByStatus)
-
+	err = newStrictDecoder(data).Decode(&varMachineCountByStatus)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineCountByStatus(varMachineCountByStatus)
-
-	return err
+	return nil
 }
 
 type NullableMachineCountByStatus struct {

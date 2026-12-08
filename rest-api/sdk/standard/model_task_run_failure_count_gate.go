@@ -128,27 +128,6 @@ func (o TaskRunFailureCountGate) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *TaskRunFailureCountGate) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"thresholdCount",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTaskRunFailureCountGate := _TaskRunFailureCountGate{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -161,6 +140,36 @@ func (o *TaskRunFailureCountGate) UnmarshalJSON(data []byte) (err error) {
 	*o = TaskRunFailureCountGate(varTaskRunFailureCountGate)
 
 	return err
+}
+
+func (o *TaskRunFailureCountGate) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"thresholdCount",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TaskRunFailureCountGate")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varTaskRunFailureCountGate := _TaskRunFailureCountGate{}
+	err = newStrictDecoder(data).Decode(&varTaskRunFailureCountGate)
+	if err != nil {
+		return err
+	}
+
+	*o = TaskRunFailureCountGate(varTaskRunFailureCountGate)
+	return nil
 }
 
 type NullableTaskRunFailureCountGate struct {

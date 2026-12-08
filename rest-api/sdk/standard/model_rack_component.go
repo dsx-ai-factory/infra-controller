@@ -55,8 +55,8 @@ type RackComponent struct {
 	// Flow-derived operability phase of the component
 	OperationStatus string `json:"operationStatus"`
 	// Whether the component is considered leaking coolant
-	LeakStatus         string             `json:"leakStatus"`
-	LeakHandlingStatus LeakHandlingStatus `json:"leakHandlingStatus"`
+	LeakStatus         string              `json:"leakStatus"`
+	LeakHandlingStatus *LeakHandlingStatus `json:"leakHandlingStatus,omitempty"`
 	// Latest Core aggregate health snapshot synchronized by Flow. Null when Core reports no aggregate health, including before the first successful inventory sync.
 	Health NullableAggregateHealth `json:"health"`
 }
@@ -67,7 +67,7 @@ type _RackComponent RackComponent
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewRackComponent(id string, rackId string, type_ string, name string, serialNumber string, manufacturer string, model string, description string, firmwareVersion string, slotId int32, trayIdx int32, hostId int32, bmcs []BMCInfo, powerState string, operationStatus string, leakStatus string, leakHandlingStatus LeakHandlingStatus, health NullableAggregateHealth) *RackComponent {
+func NewRackComponent(id string, rackId string, type_ string, name string, serialNumber string, manufacturer string, model string, description string, firmwareVersion string, slotId int32, trayIdx int32, hostId int32, bmcs []BMCInfo, powerState string, operationStatus string, leakStatus string, health NullableAggregateHealth) *RackComponent {
 	this := RackComponent{}
 	this.Id = id
 	this.RackId = rackId
@@ -85,7 +85,6 @@ func NewRackComponent(id string, rackId string, type_ string, name string, seria
 	this.PowerState = powerState
 	this.OperationStatus = operationStatus
 	this.LeakStatus = leakStatus
-	this.LeakHandlingStatus = leakHandlingStatus
 	this.Health = health
 	return &this
 }
@@ -483,28 +482,36 @@ func (o *RackComponent) SetLeakStatus(v string) {
 	o.LeakStatus = v
 }
 
-// GetLeakHandlingStatus returns the LeakHandlingStatus field value
+// GetLeakHandlingStatus returns the LeakHandlingStatus field value if set, zero value otherwise.
 func (o *RackComponent) GetLeakHandlingStatus() LeakHandlingStatus {
-	if o == nil {
+	if o == nil || IsNil(o.LeakHandlingStatus) {
 		var ret LeakHandlingStatus
 		return ret
 	}
-
-	return o.LeakHandlingStatus
+	return *o.LeakHandlingStatus
 }
 
-// GetLeakHandlingStatusOk returns a tuple with the LeakHandlingStatus field value
+// GetLeakHandlingStatusOk returns a tuple with the LeakHandlingStatus field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *RackComponent) GetLeakHandlingStatusOk() (*LeakHandlingStatus, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.LeakHandlingStatus) {
 		return nil, false
 	}
-	return &o.LeakHandlingStatus, true
+	return o.LeakHandlingStatus, true
 }
 
-// SetLeakHandlingStatus sets field value
+// HasLeakHandlingStatus returns a boolean if a field has been set.
+func (o *RackComponent) HasLeakHandlingStatus() bool {
+	if o != nil && !IsNil(o.LeakHandlingStatus) {
+		return true
+	}
+
+	return false
+}
+
+// SetLeakHandlingStatus gets a reference to the given LeakHandlingStatus and assigns it to the LeakHandlingStatus field.
 func (o *RackComponent) SetLeakHandlingStatus(v LeakHandlingStatus) {
-	o.LeakHandlingStatus = v
+	o.LeakHandlingStatus = &v
 }
 
 // GetHealth returns the Health field value
@@ -559,15 +566,29 @@ func (o RackComponent) ToMap() (map[string]interface{}, error) {
 	toSerialize["powerState"] = o.PowerState
 	toSerialize["operationStatus"] = o.OperationStatus
 	toSerialize["leakStatus"] = o.LeakStatus
-	toSerialize["leakHandlingStatus"] = o.LeakHandlingStatus
+	if !IsNil(o.LeakHandlingStatus) {
+		toSerialize["leakHandlingStatus"] = o.LeakHandlingStatus
+	}
 	toSerialize["health"] = o.Health.Get()
 	return toSerialize, nil
 }
 
 func (o *RackComponent) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varRackComponent := _RackComponent{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varRackComponent)
+
+	if err != nil {
+		return err
+	}
+
+	*o = RackComponent(varRackComponent)
+
+	return err
+}
+
+func (o *RackComponent) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"rackId",
@@ -584,15 +605,15 @@ func (o *RackComponent) UnmarshalJSON(data []byte) (err error) {
 		"powerState",
 		"operationStatus",
 		"leakStatus",
-		"leakHandlingStatus",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into RackComponent")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -608,17 +629,13 @@ func (o *RackComponent) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varRackComponent := _RackComponent{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varRackComponent)
-
+	err = newStrictDecoder(data).Decode(&varRackComponent)
 	if err != nil {
 		return err
 	}
 
 	*o = RackComponent(varRackComponent)
-
-	return err
+	return nil
 }
 
 type NullableRackComponent struct {

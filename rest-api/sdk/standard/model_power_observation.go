@@ -179,17 +179,30 @@ func (o PowerObservation) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *PowerObservation) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varPowerObservation := _PowerObservation{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varPowerObservation)
 
 	if err != nil {
 		return err
+	}
+
+	*o = PowerObservation(varPowerObservation)
+
+	return err
+}
+
+func (o *PowerObservation) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into PowerObservation")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -211,17 +224,13 @@ func (o *PowerObservation) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varPowerObservation := _PowerObservation{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varPowerObservation)
-
+	err = newStrictDecoder(data).Decode(&varPowerObservation)
 	if err != nil {
 		return err
 	}
 
 	*o = PowerObservation(varPowerObservation)
-
-	return err
+	return nil
 }
 
 type NullablePowerObservation struct {

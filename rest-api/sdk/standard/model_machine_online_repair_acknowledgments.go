@@ -143,29 +143,6 @@ func (o MachineOnlineRepairAcknowledgments) ToMap() (map[string]interface{}, err
 }
 
 func (o *MachineOnlineRepairAcknowledgments) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"acceptDataCorruptionRisk",
-		"acceptRepairTeamAccess",
-		"acceptInstanceDeletionRisk",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineOnlineRepairAcknowledgments := _MachineOnlineRepairAcknowledgments{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -178,6 +155,38 @@ func (o *MachineOnlineRepairAcknowledgments) UnmarshalJSON(data []byte) (err err
 	*o = MachineOnlineRepairAcknowledgments(varMachineOnlineRepairAcknowledgments)
 
 	return err
+}
+
+func (o *MachineOnlineRepairAcknowledgments) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"acceptDataCorruptionRisk",
+		"acceptRepairTeamAccess",
+		"acceptInstanceDeletionRisk",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineOnlineRepairAcknowledgments")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMachineOnlineRepairAcknowledgments := _MachineOnlineRepairAcknowledgments{}
+	err = newStrictDecoder(data).Decode(&varMachineOnlineRepairAcknowledgments)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineOnlineRepairAcknowledgments(varMachineOnlineRepairAcknowledgments)
+	return nil
 }
 
 type NullableMachineOnlineRepairAcknowledgments struct {

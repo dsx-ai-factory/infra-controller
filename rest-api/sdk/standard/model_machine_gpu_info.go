@@ -41,7 +41,7 @@ type MachineGPUInfo struct {
 	// PCI BusId of the Machine's GPU
 	PciBusId NullableString `json:"pciBusId"`
 	// PCI device ID of the Machine's GPU
-	DeviceId NullableString `json:"deviceId"`
+	DeviceId NullableString `json:"deviceId,omitempty"`
 	// SKU ID of the Machine's GPU, exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with `HGX_GPU_` and whose serial number matches the GPU's serial number, for example `0x6C070000`. Null when the host BMC does not report a SKU, when no such GPU chassis matches the GPU's serial number, or when the matching GPU chassis report different SKUs.
 	Sku NullableString `json:"sku,omitempty"`
 }
@@ -52,7 +52,7 @@ type _MachineGPUInfo MachineGPUInfo
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineGPUInfo(name NullableString, serial NullableString, driverVersion NullableString, vbiosVersion NullableString, inforomVersion NullableString, totalMemory NullableString, frequency NullableString, pciBusId NullableString, deviceId NullableString) *MachineGPUInfo {
+func NewMachineGPUInfo(name NullableString, serial NullableString, driverVersion NullableString, vbiosVersion NullableString, inforomVersion NullableString, totalMemory NullableString, frequency NullableString, pciBusId NullableString) *MachineGPUInfo {
 	this := MachineGPUInfo{}
 	this.Name = name
 	this.Serial = serial
@@ -62,7 +62,6 @@ func NewMachineGPUInfo(name NullableString, serial NullableString, driverVersion
 	this.TotalMemory = totalMemory
 	this.Frequency = frequency
 	this.PciBusId = pciBusId
-	this.DeviceId = deviceId
 	return &this
 }
 
@@ -282,18 +281,16 @@ func (o *MachineGPUInfo) SetPciBusId(v string) {
 	o.PciBusId.Set(&v)
 }
 
-// GetDeviceId returns the DeviceId field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetDeviceId returns the DeviceId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineGPUInfo) GetDeviceId() string {
-	if o == nil || o.DeviceId.Get() == nil {
+	if o == nil || IsNil(o.DeviceId.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.DeviceId.Get()
 }
 
-// GetDeviceIdOk returns a tuple with the DeviceId field value
+// GetDeviceIdOk returns a tuple with the DeviceId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetDeviceIdOk() (*string, bool) {
@@ -303,9 +300,28 @@ func (o *MachineGPUInfo) GetDeviceIdOk() (*string, bool) {
 	return o.DeviceId.Get(), o.DeviceId.IsSet()
 }
 
-// SetDeviceId sets field value
+// HasDeviceId returns a boolean if a field has been set.
+func (o *MachineGPUInfo) HasDeviceId() bool {
+	if o != nil && o.DeviceId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDeviceId gets a reference to the given NullableString and assigns it to the DeviceId field.
 func (o *MachineGPUInfo) SetDeviceId(v string) {
 	o.DeviceId.Set(&v)
+}
+
+// SetDeviceIdNil sets the value for DeviceId to be an explicit nil
+func (o *MachineGPUInfo) SetDeviceIdNil() {
+	o.DeviceId.Set(nil)
+}
+
+// UnsetDeviceId ensures that no value is present for DeviceId, not even an explicit nil
+func (o *MachineGPUInfo) UnsetDeviceId() {
+	o.DeviceId.Unset()
 }
 
 // GetSku returns the Sku field value if set, zero value otherwise (both if not set or set to explicit null).
@@ -369,7 +385,9 @@ func (o MachineGPUInfo) ToMap() (map[string]interface{}, error) {
 	toSerialize["totalMemory"] = o.TotalMemory.Get()
 	toSerialize["frequency"] = o.Frequency.Get()
 	toSerialize["pciBusId"] = o.PciBusId.Get()
-	toSerialize["deviceId"] = o.DeviceId.Get()
+	if o.DeviceId.IsSet() {
+		toSerialize["deviceId"] = o.DeviceId.Get()
+	}
 	if o.Sku.IsSet() {
 		toSerialize["sku"] = o.Sku.Get()
 	}
@@ -377,17 +395,30 @@ func (o MachineGPUInfo) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineGPUInfo) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varMachineGPUInfo := _MachineGPUInfo{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineGPUInfo)
 
 	if err != nil {
 		return err
+	}
+
+	*o = MachineGPUInfo(varMachineGPUInfo)
+
+	return err
+}
+
+func (o *MachineGPUInfo) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineGPUInfo")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -419,22 +450,15 @@ func (o *MachineGPUInfo) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["pciBusId"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "pciBusId")
 	}
-	if _, exists := allProperties["deviceId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "deviceId")
-	}
 
 	varMachineGPUInfo := _MachineGPUInfo{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineGPUInfo)
-
+	err = newStrictDecoder(data).Decode(&varMachineGPUInfo)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineGPUInfo(varMachineGPUInfo)
-
-	return err
+	return nil
 }
 
 type NullableMachineGPUInfo struct {

@@ -37,9 +37,9 @@ type SiteCapabilities struct {
 	// Whether the Site supports image-based operating system provisioning
 	ImageBasedOperatingSystem bool `json:"imageBasedOperatingSystem"`
 	// Whether the latest successfully stored Site configuration inventory reports that Core supports VPCs with SLAAC enabled. False also represents a missing Site configuration or an inventory report that omits the capability. This value is managed by Site configuration inventory and cannot be updated through the Site API.
-	VpcSlaac bool `json:"vpcSlaac"`
+	VpcSlaac *bool `json:"vpcSlaac,omitempty"`
 	// Whether this Site accepts non-empty power resource groups and power profiles for DPS power management. When false, omission and explicit clearing remain allowed.
-	DpsPowerManagement bool `json:"dpsPowerManagement"`
+	DpsPowerManagement *bool `json:"dpsPowerManagement,omitempty"`
 }
 
 type _SiteCapabilities SiteCapabilities
@@ -48,7 +48,7 @@ type _SiteCapabilities SiteCapabilities
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSiteCapabilities(nativeNetworking bool, networkSecurityGroup bool, nvLinkPartition bool, flow bool, imageBasedOperatingSystem bool, vpcSlaac bool, dpsPowerManagement bool) *SiteCapabilities {
+func NewSiteCapabilities(nativeNetworking bool, networkSecurityGroup bool, nvLinkPartition bool, flow bool, imageBasedOperatingSystem bool) *SiteCapabilities {
 	this := SiteCapabilities{}
 	var tenantSitePrefix bool = false
 	this.TenantSitePrefix = &tenantSitePrefix
@@ -57,8 +57,8 @@ func NewSiteCapabilities(nativeNetworking bool, networkSecurityGroup bool, nvLin
 	this.NvLinkPartition = nvLinkPartition
 	this.Flow = flow
 	this.ImageBasedOperatingSystem = imageBasedOperatingSystem
-	this.VpcSlaac = vpcSlaac
-	this.DpsPowerManagement = dpsPowerManagement
+	var dpsPowerManagement bool = false
+	this.DpsPowerManagement = &dpsPowerManagement
 	return &this
 }
 
@@ -70,7 +70,7 @@ func NewSiteCapabilitiesWithDefaults() *SiteCapabilities {
 	var tenantSitePrefix bool = false
 	this.TenantSitePrefix = &tenantSitePrefix
 	var dpsPowerManagement bool = false
-	this.DpsPowerManagement = dpsPowerManagement
+	this.DpsPowerManagement = &dpsPowerManagement
 	return &this
 }
 
@@ -226,52 +226,68 @@ func (o *SiteCapabilities) SetImageBasedOperatingSystem(v bool) {
 	o.ImageBasedOperatingSystem = v
 }
 
-// GetVpcSlaac returns the VpcSlaac field value
+// GetVpcSlaac returns the VpcSlaac field value if set, zero value otherwise.
 func (o *SiteCapabilities) GetVpcSlaac() bool {
-	if o == nil {
+	if o == nil || IsNil(o.VpcSlaac) {
 		var ret bool
 		return ret
 	}
-
-	return o.VpcSlaac
+	return *o.VpcSlaac
 }
 
-// GetVpcSlaacOk returns a tuple with the VpcSlaac field value
+// GetVpcSlaacOk returns a tuple with the VpcSlaac field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *SiteCapabilities) GetVpcSlaacOk() (*bool, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.VpcSlaac) {
 		return nil, false
 	}
-	return &o.VpcSlaac, true
+	return o.VpcSlaac, true
 }
 
-// SetVpcSlaac sets field value
+// HasVpcSlaac returns a boolean if a field has been set.
+func (o *SiteCapabilities) HasVpcSlaac() bool {
+	if o != nil && !IsNil(o.VpcSlaac) {
+		return true
+	}
+
+	return false
+}
+
+// SetVpcSlaac gets a reference to the given bool and assigns it to the VpcSlaac field.
 func (o *SiteCapabilities) SetVpcSlaac(v bool) {
-	o.VpcSlaac = v
+	o.VpcSlaac = &v
 }
 
-// GetDpsPowerManagement returns the DpsPowerManagement field value
+// GetDpsPowerManagement returns the DpsPowerManagement field value if set, zero value otherwise.
 func (o *SiteCapabilities) GetDpsPowerManagement() bool {
-	if o == nil {
+	if o == nil || IsNil(o.DpsPowerManagement) {
 		var ret bool
 		return ret
 	}
-
-	return o.DpsPowerManagement
+	return *o.DpsPowerManagement
 }
 
-// GetDpsPowerManagementOk returns a tuple with the DpsPowerManagement field value
+// GetDpsPowerManagementOk returns a tuple with the DpsPowerManagement field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *SiteCapabilities) GetDpsPowerManagementOk() (*bool, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.DpsPowerManagement) {
 		return nil, false
 	}
-	return &o.DpsPowerManagement, true
+	return o.DpsPowerManagement, true
 }
 
-// SetDpsPowerManagement sets field value
+// HasDpsPowerManagement returns a boolean if a field has been set.
+func (o *SiteCapabilities) HasDpsPowerManagement() bool {
+	if o != nil && !IsNil(o.DpsPowerManagement) {
+		return true
+	}
+
+	return false
+}
+
+// SetDpsPowerManagement gets a reference to the given bool and assigns it to the DpsPowerManagement field.
 func (o *SiteCapabilities) SetDpsPowerManagement(v bool) {
-	o.DpsPowerManagement = v
+	o.DpsPowerManagement = &v
 }
 
 func (o SiteCapabilities) MarshalJSON() ([]byte, error) {
@@ -292,39 +308,16 @@ func (o SiteCapabilities) ToMap() (map[string]interface{}, error) {
 	toSerialize["nvLinkPartition"] = o.NvLinkPartition
 	toSerialize["flow"] = o.Flow
 	toSerialize["imageBasedOperatingSystem"] = o.ImageBasedOperatingSystem
-	toSerialize["vpcSlaac"] = o.VpcSlaac
-	toSerialize["dpsPowerManagement"] = o.DpsPowerManagement
+	if !IsNil(o.VpcSlaac) {
+		toSerialize["vpcSlaac"] = o.VpcSlaac
+	}
+	if !IsNil(o.DpsPowerManagement) {
+		toSerialize["dpsPowerManagement"] = o.DpsPowerManagement
+	}
 	return toSerialize, nil
 }
 
 func (o *SiteCapabilities) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"nativeNetworking",
-		"networkSecurityGroup",
-		"nvLinkPartition",
-		"flow",
-		"imageBasedOperatingSystem",
-		"vpcSlaac",
-		"dpsPowerManagement",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varSiteCapabilities := _SiteCapabilities{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -337,6 +330,40 @@ func (o *SiteCapabilities) UnmarshalJSON(data []byte) (err error) {
 	*o = SiteCapabilities(varSiteCapabilities)
 
 	return err
+}
+
+func (o *SiteCapabilities) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"nativeNetworking",
+		"networkSecurityGroup",
+		"nvLinkPartition",
+		"flow",
+		"imageBasedOperatingSystem",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into SiteCapabilities")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varSiteCapabilities := _SiteCapabilities{}
+	err = newStrictDecoder(data).Decode(&varSiteCapabilities)
+	if err != nil {
+		return err
+	}
+
+	*o = SiteCapabilities(varSiteCapabilities)
+	return nil
 }
 
 type NullableSiteCapabilities struct {

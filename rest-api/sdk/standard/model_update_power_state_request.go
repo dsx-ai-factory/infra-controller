@@ -233,28 +233,6 @@ func (o UpdatePowerStateRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *UpdatePowerStateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"state",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varUpdatePowerStateRequest := _UpdatePowerStateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -267,6 +245,37 @@ func (o *UpdatePowerStateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = UpdatePowerStateRequest(varUpdatePowerStateRequest)
 
 	return err
+}
+
+func (o *UpdatePowerStateRequest) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"siteId",
+		"state",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into UpdatePowerStateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varUpdatePowerStateRequest := _UpdatePowerStateRequest{}
+	err = newStrictDecoder(data).Decode(&varUpdatePowerStateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = UpdatePowerStateRequest(varUpdatePowerStateRequest)
+	return nil
 }
 
 type NullableUpdatePowerStateRequest struct {

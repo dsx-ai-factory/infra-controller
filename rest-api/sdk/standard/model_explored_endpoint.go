@@ -340,9 +340,21 @@ func (o ExploredEndpoint) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExploredEndpoint) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varExploredEndpoint := _ExploredEndpoint{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredEndpoint)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredEndpoint(varExploredEndpoint)
+
+	return err
+}
+
+func (o *ExploredEndpoint) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"address",
 		"reportVersion",
@@ -356,11 +368,12 @@ func (o *ExploredEndpoint) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredEndpoint")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -373,17 +386,13 @@ func (o *ExploredEndpoint) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varExploredEndpoint := _ExploredEndpoint{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExploredEndpoint)
-
+	err = newStrictDecoder(data).Decode(&varExploredEndpoint)
 	if err != nil {
 		return err
 	}
 
 	*o = ExploredEndpoint(varExploredEndpoint)
-
-	return err
+	return nil
 }
 
 type NullableExploredEndpoint struct {

@@ -45,8 +45,8 @@ type Tray struct {
 	// Flow-derived operability phase of the tray
 	OperationStatus string `json:"operationStatus"`
 	// Whether the tray is considered leaking coolant
-	LeakStatus         string             `json:"leakStatus"`
-	LeakHandlingStatus LeakHandlingStatus `json:"leakHandlingStatus"`
+	LeakStatus         string              `json:"leakStatus"`
+	LeakHandlingStatus *LeakHandlingStatus `json:"leakHandlingStatus,omitempty"`
 	// Position of the Tray within the Rack
 	Position NullableTrayPosition `json:"position"`
 	// BMC (Baseboard Management Controller) entries for the tray
@@ -68,7 +68,7 @@ type _Tray Tray
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTray(id string, type_ string, name string, manufacturer string, model string, serialNumber string, description string, firmwareVersion string, powerState string, operationStatus string, leakStatus string, leakHandlingStatus LeakHandlingStatus, position NullableTrayPosition, bmcs []BMCInfo, nvosPorts []SwitchNvosPortInfo, rackId string, nvLinkDomainId NullableString, taskStats TaskStats, health NullableAggregateHealth) *Tray {
+func NewTray(id string, type_ string, name string, manufacturer string, model string, serialNumber string, description string, firmwareVersion string, powerState string, operationStatus string, leakStatus string, position NullableTrayPosition, bmcs []BMCInfo, nvosPorts []SwitchNvosPortInfo, rackId string, nvLinkDomainId NullableString, taskStats TaskStats, health NullableAggregateHealth) *Tray {
 	this := Tray{}
 	this.Id = id
 	this.Type = type_
@@ -81,7 +81,6 @@ func NewTray(id string, type_ string, name string, manufacturer string, model st
 	this.PowerState = powerState
 	this.OperationStatus = operationStatus
 	this.LeakStatus = leakStatus
-	this.LeakHandlingStatus = leakHandlingStatus
 	this.Position = position
 	this.Bmcs = bmcs
 	this.NvosPorts = nvosPorts
@@ -364,28 +363,36 @@ func (o *Tray) SetLeakStatus(v string) {
 	o.LeakStatus = v
 }
 
-// GetLeakHandlingStatus returns the LeakHandlingStatus field value
+// GetLeakHandlingStatus returns the LeakHandlingStatus field value if set, zero value otherwise.
 func (o *Tray) GetLeakHandlingStatus() LeakHandlingStatus {
-	if o == nil {
+	if o == nil || IsNil(o.LeakHandlingStatus) {
 		var ret LeakHandlingStatus
 		return ret
 	}
-
-	return o.LeakHandlingStatus
+	return *o.LeakHandlingStatus
 }
 
-// GetLeakHandlingStatusOk returns a tuple with the LeakHandlingStatus field value
+// GetLeakHandlingStatusOk returns a tuple with the LeakHandlingStatus field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Tray) GetLeakHandlingStatusOk() (*LeakHandlingStatus, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.LeakHandlingStatus) {
 		return nil, false
 	}
-	return &o.LeakHandlingStatus, true
+	return o.LeakHandlingStatus, true
 }
 
-// SetLeakHandlingStatus sets field value
+// HasLeakHandlingStatus returns a boolean if a field has been set.
+func (o *Tray) HasLeakHandlingStatus() bool {
+	if o != nil && !IsNil(o.LeakHandlingStatus) {
+		return true
+	}
+
+	return false
+}
+
+// SetLeakHandlingStatus gets a reference to the given LeakHandlingStatus and assigns it to the LeakHandlingStatus field.
 func (o *Tray) SetLeakHandlingStatus(v LeakHandlingStatus) {
-	o.LeakHandlingStatus = v
+	o.LeakHandlingStatus = &v
 }
 
 // GetPosition returns the Position field value
@@ -585,7 +592,9 @@ func (o Tray) ToMap() (map[string]interface{}, error) {
 	toSerialize["powerState"] = o.PowerState
 	toSerialize["operationStatus"] = o.OperationStatus
 	toSerialize["leakStatus"] = o.LeakStatus
-	toSerialize["leakHandlingStatus"] = o.LeakHandlingStatus
+	if !IsNil(o.LeakHandlingStatus) {
+		toSerialize["leakHandlingStatus"] = o.LeakHandlingStatus
+	}
 	toSerialize["position"] = o.Position.Get()
 	toSerialize["bmcs"] = o.Bmcs
 	toSerialize["nvosPorts"] = o.NvosPorts
@@ -597,9 +606,21 @@ func (o Tray) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *Tray) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varTray := _Tray{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varTray)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Tray(varTray)
+
+	return err
+}
+
+func (o *Tray) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"type",
@@ -612,17 +633,17 @@ func (o *Tray) UnmarshalJSON(data []byte) (err error) {
 		"powerState",
 		"operationStatus",
 		"leakStatus",
-		"leakHandlingStatus",
 		"rackId",
 		"taskStats",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Tray")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -647,17 +668,13 @@ func (o *Tray) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varTray := _Tray{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varTray)
-
+	err = newStrictDecoder(data).Decode(&varTray)
 	if err != nil {
 		return err
 	}
 
 	*o = Tray(varTray)
-
-	return err
+	return nil
 }
 
 type NullableTray struct {

@@ -145,31 +145,6 @@ func (o VpcPeeringTenantSummary) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VpcPeeringTenantSummary) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"org",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["orgDisplayName"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "orgDisplayName")
-	}
-
 	varVpcPeeringTenantSummary := _VpcPeeringTenantSummary{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -182,6 +157,40 @@ func (o *VpcPeeringTenantSummary) UnmarshalJSON(data []byte) (err error) {
 	*o = VpcPeeringTenantSummary(varVpcPeeringTenantSummary)
 
 	return err
+}
+
+func (o *VpcPeeringTenantSummary) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"id",
+		"org",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcPeeringTenantSummary")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["orgDisplayName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "orgDisplayName")
+	}
+
+	varVpcPeeringTenantSummary := _VpcPeeringTenantSummary{}
+	err = newStrictDecoder(data).Decode(&varVpcPeeringTenantSummary)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcPeeringTenantSummary(varVpcPeeringTenantSummary)
+	return nil
 }
 
 type NullableVpcPeeringTenantSummary struct {

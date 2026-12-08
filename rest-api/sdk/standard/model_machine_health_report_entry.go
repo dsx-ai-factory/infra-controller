@@ -234,20 +234,33 @@ func (o MachineHealthReportEntry) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineHealthReportEntry) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varMachineHealthReportEntry := _MachineHealthReportEntry{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineHealthReportEntry)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineHealthReportEntry(varMachineHealthReportEntry)
+
+	return err
+}
+
+func (o *MachineHealthReportEntry) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"source",
 		"mode",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineHealthReportEntry")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -269,17 +282,13 @@ func (o *MachineHealthReportEntry) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varMachineHealthReportEntry := _MachineHealthReportEntry{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineHealthReportEntry)
-
+	err = newStrictDecoder(data).Decode(&varMachineHealthReportEntry)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineHealthReportEntry(varMachineHealthReportEntry)
-
-	return err
+	return nil
 }
 
 type NullableMachineHealthReportEntry struct {

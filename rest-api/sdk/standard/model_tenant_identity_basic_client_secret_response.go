@@ -115,28 +115,6 @@ func (o TenantIdentityBasicClientSecretResponse) ToMap() (map[string]interface{}
 }
 
 func (o *TenantIdentityBasicClientSecretResponse) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"clientId",
-		"clientSecretHash",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTenantIdentityBasicClientSecretResponse := _TenantIdentityBasicClientSecretResponse{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *TenantIdentityBasicClientSecretResponse) UnmarshalJSON(data []byte) (er
 	*o = TenantIdentityBasicClientSecretResponse(varTenantIdentityBasicClientSecretResponse)
 
 	return err
+}
+
+func (o *TenantIdentityBasicClientSecretResponse) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"clientId",
+		"clientSecretHash",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TenantIdentityBasicClientSecretResponse")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varTenantIdentityBasicClientSecretResponse := _TenantIdentityBasicClientSecretResponse{}
+	err = newStrictDecoder(data).Decode(&varTenantIdentityBasicClientSecretResponse)
+	if err != nil {
+		return err
+	}
+
+	*o = TenantIdentityBasicClientSecretResponse(varTenantIdentityBasicClientSecretResponse)
+	return nil
 }
 
 type NullableTenantIdentityBasicClientSecretResponse struct {

@@ -179,17 +179,30 @@ func (o FirmwareActionReadErrors) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareActionReadErrors) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varFirmwareActionReadErrors := _FirmwareActionReadErrors{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varFirmwareActionReadErrors)
 
 	if err != nil {
 		return err
+	}
+
+	*o = FirmwareActionReadErrors(varFirmwareActionReadErrors)
+
+	return err
+}
+
+func (o *FirmwareActionReadErrors) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareActionReadErrors")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -211,17 +224,13 @@ func (o *FirmwareActionReadErrors) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varFirmwareActionReadErrors := _FirmwareActionReadErrors{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varFirmwareActionReadErrors)
-
+	err = newStrictDecoder(data).Decode(&varFirmwareActionReadErrors)
 	if err != nil {
 		return err
 	}
 
 	*o = FirmwareActionReadErrors(varFirmwareActionReadErrors)
-
-	return err
+	return nil
 }
 
 type NullableFirmwareActionReadErrors struct {

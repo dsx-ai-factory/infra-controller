@@ -200,33 +200,6 @@ func (o IpBlockUsageStats) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *IpBlockUsageStats) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"availableIPs",
-		"acquiredIPs",
-		"availableSmallestPrefixes",
-		"acquiredPrefixes",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["availablePrefixes"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "availablePrefixes")
-	}
-
 	varIpBlockUsageStats := _IpBlockUsageStats{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -239,6 +212,42 @@ func (o *IpBlockUsageStats) UnmarshalJSON(data []byte) (err error) {
 	*o = IpBlockUsageStats(varIpBlockUsageStats)
 
 	return err
+}
+
+func (o *IpBlockUsageStats) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"availableIPs",
+		"acquiredIPs",
+		"availableSmallestPrefixes",
+		"acquiredPrefixes",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into IpBlockUsageStats")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["availablePrefixes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "availablePrefixes")
+	}
+
+	varIpBlockUsageStats := _IpBlockUsageStats{}
+	err = newStrictDecoder(data).Decode(&varIpBlockUsageStats)
+	if err != nil {
+		return err
+	}
+
+	*o = IpBlockUsageStats(varIpBlockUsageStats)
+	return nil
 }
 
 type NullableIpBlockUsageStats struct {

@@ -62,7 +62,7 @@ type Machine struct {
 	// If the Machine is in maintenance mode, this message will typically describe the reason and how long it is expected to be in maintenance
 	MaintenanceMessage NullableString `json:"maintenanceMessage"`
 	// Scout version reported by the Machine, if known
-	ScoutVersion NullableString `json:"scoutVersion"`
+	ScoutVersion NullableString `json:"scoutVersion,omitempty"`
 	// Health information about the machine
 	Health NullableMachineHealth `json:"health"`
 	// Only available to Providers. Returned if the `includeMetadata` query parameter is specified. Otherwise attribute is omitted from response.
@@ -86,7 +86,7 @@ type _Machine Machine
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachine(id string, infrastructureProviderId string, siteId string, instanceTypeId NullableString, instanceId NullableString, tenantId NullableString, controllerMachineId string, controllerMachineType NullableString, hwSkuDeviceType NullableString, vendor NullableString, productName NullableString, serialNumber NullableString, hostname NullableString, machineCapabilities []MachineCapability, machineInterfaces []MachineInterface, associatedDpuMachineIds []string, placementInRack NullablePlacementInRack, maintenanceMessage NullableString, scoutVersion NullableString, health NullableMachineHealth, labels map[string]string, status MachineStatus, isUsableByTenant bool, statusHistory []StatusDetail, created time.Time, updated time.Time) *Machine {
+func NewMachine(id string, infrastructureProviderId string, siteId string, instanceTypeId NullableString, instanceId NullableString, tenantId NullableString, controllerMachineId string, controllerMachineType NullableString, hwSkuDeviceType NullableString, vendor NullableString, productName NullableString, serialNumber NullableString, hostname NullableString, machineCapabilities []MachineCapability, machineInterfaces []MachineInterface, associatedDpuMachineIds []string, placementInRack NullablePlacementInRack, maintenanceMessage NullableString, health NullableMachineHealth, labels map[string]string, status MachineStatus, isUsableByTenant bool, statusHistory []StatusDetail, created time.Time, updated time.Time) *Machine {
 	this := Machine{}
 	this.Id = id
 	this.InfrastructureProviderId = infrastructureProviderId
@@ -106,7 +106,6 @@ func NewMachine(id string, infrastructureProviderId string, siteId string, insta
 	this.AssociatedDpuMachineIds = associatedDpuMachineIds
 	this.PlacementInRack = placementInRack
 	this.MaintenanceMessage = maintenanceMessage
-	this.ScoutVersion = scoutVersion
 	this.Health = health
 	this.Labels = labels
 	this.Status = status
@@ -579,18 +578,16 @@ func (o *Machine) SetMaintenanceMessage(v string) {
 	o.MaintenanceMessage.Set(&v)
 }
 
-// GetScoutVersion returns the ScoutVersion field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetScoutVersion returns the ScoutVersion field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Machine) GetScoutVersion() string {
-	if o == nil || o.ScoutVersion.Get() == nil {
+	if o == nil || IsNil(o.ScoutVersion.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.ScoutVersion.Get()
 }
 
-// GetScoutVersionOk returns a tuple with the ScoutVersion field value
+// GetScoutVersionOk returns a tuple with the ScoutVersion field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Machine) GetScoutVersionOk() (*string, bool) {
@@ -600,9 +597,28 @@ func (o *Machine) GetScoutVersionOk() (*string, bool) {
 	return o.ScoutVersion.Get(), o.ScoutVersion.IsSet()
 }
 
-// SetScoutVersion sets field value
+// HasScoutVersion returns a boolean if a field has been set.
+func (o *Machine) HasScoutVersion() bool {
+	if o != nil && o.ScoutVersion.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetScoutVersion gets a reference to the given NullableString and assigns it to the ScoutVersion field.
 func (o *Machine) SetScoutVersion(v string) {
 	o.ScoutVersion.Set(&v)
+}
+
+// SetScoutVersionNil sets the value for ScoutVersion to be an explicit nil
+func (o *Machine) SetScoutVersionNil() {
+	o.ScoutVersion.Set(nil)
+}
+
+// UnsetScoutVersion ensures that no value is present for ScoutVersion, not even an explicit nil
+func (o *Machine) UnsetScoutVersion() {
+	o.ScoutVersion.Unset()
 }
 
 // GetHealth returns the Health field value
@@ -664,6 +680,7 @@ func (o *Machine) SetMetadata(v MachineMetadata) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *Machine) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -674,9 +691,9 @@ func (o *Machine) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *Machine) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -835,7 +852,9 @@ func (o Machine) ToMap() (map[string]interface{}, error) {
 	toSerialize["associatedDpuMachineIds"] = o.AssociatedDpuMachineIds
 	toSerialize["placementInRack"] = o.PlacementInRack.Get()
 	toSerialize["maintenanceMessage"] = o.MaintenanceMessage.Get()
-	toSerialize["scoutVersion"] = o.ScoutVersion.Get()
+	if o.ScoutVersion.IsSet() {
+		toSerialize["scoutVersion"] = o.ScoutVersion.Get()
+	}
 	toSerialize["health"] = o.Health.Get()
 	if !IsNil(o.Metadata) {
 		toSerialize["metadata"] = o.Metadata
@@ -850,9 +869,21 @@ func (o Machine) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *Machine) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varMachine := _Machine{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachine)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Machine(varMachine)
+
+	return err
+}
+
+func (o *Machine) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"infrastructureProviderId",
@@ -861,7 +892,6 @@ func (o *Machine) UnmarshalJSON(data []byte) (err error) {
 		"machineCapabilities",
 		"machineInterfaces",
 		"associatedDpuMachineIds",
-		"labels",
 		"status",
 		"isUsableByTenant",
 		"statusHistory",
@@ -870,11 +900,12 @@ func (o *Machine) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Machine")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -915,25 +946,21 @@ func (o *Machine) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["maintenanceMessage"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "maintenanceMessage")
 	}
-	if _, exists := allProperties["scoutVersion"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "scoutVersion")
-	}
 	if _, exists := allProperties["health"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "health")
 	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
 
 	varMachine := _Machine{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachine)
-
+	err = newStrictDecoder(data).Decode(&varMachine)
 	if err != nil {
 		return err
 	}
 
 	*o = Machine(varMachine)
-
-	return err
+	return nil
 }
 
 type NullableMachine struct {

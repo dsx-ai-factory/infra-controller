@@ -143,29 +143,6 @@ func (o UEFICredentialRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *UEFICredentialRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"kind",
-		"password",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varUEFICredentialRequest := _UEFICredentialRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -178,6 +155,38 @@ func (o *UEFICredentialRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = UEFICredentialRequest(varUEFICredentialRequest)
 
 	return err
+}
+
+func (o *UEFICredentialRequest) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"siteId",
+		"kind",
+		"password",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into UEFICredentialRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varUEFICredentialRequest := _UEFICredentialRequest{}
+	err = newStrictDecoder(data).Decode(&varUEFICredentialRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = UEFICredentialRequest(varUEFICredentialRequest)
+	return nil
 }
 
 type NullableUEFICredentialRequest struct {

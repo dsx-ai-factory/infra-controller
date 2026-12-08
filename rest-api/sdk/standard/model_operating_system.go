@@ -54,11 +54,11 @@ type OperatingSystem struct {
 	// iPXE script or URL, only applicable for iPXE-based Operating System
 	IpxeScript NullableString `json:"ipxeScript"`
 	// ID of the iPXE template used, only present for Templated iPXE Operating System
-	IpxeTemplateId NullableString `json:"ipxeTemplateId"`
+	IpxeTemplateId NullableString `json:"ipxeTemplateId,omitempty"`
 	// Parameters passed to the iPXE template (Templated iPXE only)
-	IpxeTemplateParameters []OperatingSystemIpxeParameter `json:"ipxeTemplateParameters"`
+	IpxeTemplateParameters []OperatingSystemIpxeParameter `json:"ipxeTemplateParameters,omitempty"`
 	// Artifacts for the iPXE OS definition (Templated iPXE only). authToken is redacted.
-	IpxeTemplateArtifacts []OperatingSystemIpxeArtifact `json:"ipxeTemplateArtifacts"`
+	IpxeTemplateArtifacts []OperatingSystemIpxeArtifact `json:"ipxeTemplateArtifacts,omitempty"`
 	// User data for the Operating System
 	UserData NullableString `json:"userData"`
 	// Whether the Operating System is cloud-init based; true if there is non-empty `userData`, false otherwise.
@@ -89,7 +89,7 @@ type _OperatingSystem OperatingSystem
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewOperatingSystem(id string, name string, description NullableString, infrastructureProviderId NullableString, tenantId NullableString, type_ string, imageUrl NullableString, imageSha NullableString, imageAuthType NullableString, imageAuthToken NullableString, imageDisk NullableString, rootFsId NullableString, rootFsLabel NullableString, ipxeScript NullableString, ipxeTemplateId NullableString, ipxeTemplateParameters []OperatingSystemIpxeParameter, ipxeTemplateArtifacts []OperatingSystemIpxeArtifact, userData NullableString, isCloudInit bool, phoneHomeEnabled bool, isActive bool, deactivationNote NullableString, allowOverride bool, siteAssociations []OperatingSystemSiteAssociation, status OperatingSystemStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *OperatingSystem {
+func NewOperatingSystem(id string, name string, description NullableString, infrastructureProviderId NullableString, tenantId NullableString, type_ string, imageUrl NullableString, imageSha NullableString, imageAuthType NullableString, imageAuthToken NullableString, imageDisk NullableString, rootFsId NullableString, rootFsLabel NullableString, ipxeScript NullableString, userData NullableString, isCloudInit bool, phoneHomeEnabled bool, isActive bool, deactivationNote NullableString, allowOverride bool, siteAssociations []OperatingSystemSiteAssociation, status OperatingSystemStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *OperatingSystem {
 	this := OperatingSystem{}
 	this.Id = id
 	this.Name = name
@@ -105,9 +105,6 @@ func NewOperatingSystem(id string, name string, description NullableString, infr
 	this.RootFsId = rootFsId
 	this.RootFsLabel = rootFsLabel
 	this.IpxeScript = ipxeScript
-	this.IpxeTemplateId = ipxeTemplateId
-	this.IpxeTemplateParameters = ipxeTemplateParameters
-	this.IpxeTemplateArtifacts = ipxeTemplateArtifacts
 	this.UserData = userData
 	this.IsCloudInit = isCloudInit
 	this.PhoneHomeEnabled = phoneHomeEnabled
@@ -488,18 +485,16 @@ func (o *OperatingSystem) SetIpxeScript(v string) {
 	o.IpxeScript.Set(&v)
 }
 
-// GetIpxeTemplateId returns the IpxeTemplateId field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetIpxeTemplateId returns the IpxeTemplateId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *OperatingSystem) GetIpxeTemplateId() string {
-	if o == nil || o.IpxeTemplateId.Get() == nil {
+	if o == nil || IsNil(o.IpxeTemplateId.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.IpxeTemplateId.Get()
 }
 
-// GetIpxeTemplateIdOk returns a tuple with the IpxeTemplateId field value
+// GetIpxeTemplateIdOk returns a tuple with the IpxeTemplateId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *OperatingSystem) GetIpxeTemplateIdOk() (*string, bool) {
@@ -509,24 +504,41 @@ func (o *OperatingSystem) GetIpxeTemplateIdOk() (*string, bool) {
 	return o.IpxeTemplateId.Get(), o.IpxeTemplateId.IsSet()
 }
 
-// SetIpxeTemplateId sets field value
+// HasIpxeTemplateId returns a boolean if a field has been set.
+func (o *OperatingSystem) HasIpxeTemplateId() bool {
+	if o != nil && o.IpxeTemplateId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetIpxeTemplateId gets a reference to the given NullableString and assigns it to the IpxeTemplateId field.
 func (o *OperatingSystem) SetIpxeTemplateId(v string) {
 	o.IpxeTemplateId.Set(&v)
 }
 
-// GetIpxeTemplateParameters returns the IpxeTemplateParameters field value
-// If the value is explicit nil, the zero value for []OperatingSystemIpxeParameter will be returned
+// SetIpxeTemplateIdNil sets the value for IpxeTemplateId to be an explicit nil
+func (o *OperatingSystem) SetIpxeTemplateIdNil() {
+	o.IpxeTemplateId.Set(nil)
+}
+
+// UnsetIpxeTemplateId ensures that no value is present for IpxeTemplateId, not even an explicit nil
+func (o *OperatingSystem) UnsetIpxeTemplateId() {
+	o.IpxeTemplateId.Unset()
+}
+
+// GetIpxeTemplateParameters returns the IpxeTemplateParameters field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *OperatingSystem) GetIpxeTemplateParameters() []OperatingSystemIpxeParameter {
 	if o == nil {
 		var ret []OperatingSystemIpxeParameter
 		return ret
 	}
-
 	return o.IpxeTemplateParameters
 }
 
-// GetIpxeTemplateParametersOk returns a tuple with the IpxeTemplateParameters field value
-// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
+// GetIpxeTemplateParametersOk returns a tuple with the IpxeTemplateParameters field value if set, nil otherwise
+// and a boolean to check if the value has been set.
 func (o *OperatingSystem) GetIpxeTemplateParametersOk() ([]OperatingSystemIpxeParameter, bool) {
 	if o == nil || IsNil(o.IpxeTemplateParameters) {
 		return nil, false
@@ -534,24 +546,31 @@ func (o *OperatingSystem) GetIpxeTemplateParametersOk() ([]OperatingSystemIpxePa
 	return o.IpxeTemplateParameters, true
 }
 
-// SetIpxeTemplateParameters sets field value
+// HasIpxeTemplateParameters returns a boolean if a field has been set.
+func (o *OperatingSystem) HasIpxeTemplateParameters() bool {
+	if o != nil && !IsNil(o.IpxeTemplateParameters) {
+		return true
+	}
+
+	return false
+}
+
+// SetIpxeTemplateParameters gets a reference to the given []OperatingSystemIpxeParameter and assigns it to the IpxeTemplateParameters field.
 func (o *OperatingSystem) SetIpxeTemplateParameters(v []OperatingSystemIpxeParameter) {
 	o.IpxeTemplateParameters = v
 }
 
-// GetIpxeTemplateArtifacts returns the IpxeTemplateArtifacts field value
-// If the value is explicit nil, the zero value for []OperatingSystemIpxeArtifact will be returned
+// GetIpxeTemplateArtifacts returns the IpxeTemplateArtifacts field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *OperatingSystem) GetIpxeTemplateArtifacts() []OperatingSystemIpxeArtifact {
 	if o == nil {
 		var ret []OperatingSystemIpxeArtifact
 		return ret
 	}
-
 	return o.IpxeTemplateArtifacts
 }
 
-// GetIpxeTemplateArtifactsOk returns a tuple with the IpxeTemplateArtifacts field value
-// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
+// GetIpxeTemplateArtifactsOk returns a tuple with the IpxeTemplateArtifacts field value if set, nil otherwise
+// and a boolean to check if the value has been set.
 func (o *OperatingSystem) GetIpxeTemplateArtifactsOk() ([]OperatingSystemIpxeArtifact, bool) {
 	if o == nil || IsNil(o.IpxeTemplateArtifacts) {
 		return nil, false
@@ -559,7 +578,16 @@ func (o *OperatingSystem) GetIpxeTemplateArtifactsOk() ([]OperatingSystemIpxeArt
 	return o.IpxeTemplateArtifacts, true
 }
 
-// SetIpxeTemplateArtifacts sets field value
+// HasIpxeTemplateArtifacts returns a boolean if a field has been set.
+func (o *OperatingSystem) HasIpxeTemplateArtifacts() bool {
+	if o != nil && !IsNil(o.IpxeTemplateArtifacts) {
+		return true
+	}
+
+	return false
+}
+
+// SetIpxeTemplateArtifacts gets a reference to the given []OperatingSystemIpxeArtifact and assigns it to the IpxeTemplateArtifacts field.
 func (o *OperatingSystem) SetIpxeTemplateArtifacts(v []OperatingSystemIpxeArtifact) {
 	o.IpxeTemplateArtifacts = v
 }
@@ -856,9 +884,15 @@ func (o OperatingSystem) ToMap() (map[string]interface{}, error) {
 	toSerialize["rootFsId"] = o.RootFsId.Get()
 	toSerialize["rootFsLabel"] = o.RootFsLabel.Get()
 	toSerialize["ipxeScript"] = o.IpxeScript.Get()
-	toSerialize["ipxeTemplateId"] = o.IpxeTemplateId.Get()
-	toSerialize["ipxeTemplateParameters"] = o.IpxeTemplateParameters
-	toSerialize["ipxeTemplateArtifacts"] = o.IpxeTemplateArtifacts
+	if o.IpxeTemplateId.IsSet() {
+		toSerialize["ipxeTemplateId"] = o.IpxeTemplateId.Get()
+	}
+	if o.IpxeTemplateParameters != nil {
+		toSerialize["ipxeTemplateParameters"] = o.IpxeTemplateParameters
+	}
+	if o.IpxeTemplateArtifacts != nil {
+		toSerialize["ipxeTemplateArtifacts"] = o.IpxeTemplateArtifacts
+	}
 	toSerialize["userData"] = o.UserData.Get()
 	toSerialize["isCloudInit"] = o.IsCloudInit
 	toSerialize["phoneHomeEnabled"] = o.PhoneHomeEnabled
@@ -874,9 +908,21 @@ func (o OperatingSystem) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *OperatingSystem) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varOperatingSystem := _OperatingSystem{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varOperatingSystem)
+
+	if err != nil {
+		return err
+	}
+
+	*o = OperatingSystem(varOperatingSystem)
+
+	return err
+}
+
+func (o *OperatingSystem) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -893,11 +939,12 @@ func (o *OperatingSystem) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into OperatingSystem")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -938,15 +985,6 @@ func (o *OperatingSystem) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["ipxeScript"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "ipxeScript")
 	}
-	if _, exists := allProperties["ipxeTemplateId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "ipxeTemplateId")
-	}
-	if _, exists := allProperties["ipxeTemplateParameters"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "ipxeTemplateParameters")
-	}
-	if _, exists := allProperties["ipxeTemplateArtifacts"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "ipxeTemplateArtifacts")
-	}
 	if _, exists := allProperties["userData"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "userData")
 	}
@@ -955,17 +993,13 @@ func (o *OperatingSystem) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varOperatingSystem := _OperatingSystem{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varOperatingSystem)
-
+	err = newStrictDecoder(data).Decode(&varOperatingSystem)
 	if err != nil {
 		return err
 	}
 
 	*o = OperatingSystem(varOperatingSystem)
-
-	return err
+	return nil
 }
 
 type NullableOperatingSystem struct {

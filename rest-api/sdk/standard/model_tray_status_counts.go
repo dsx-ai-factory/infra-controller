@@ -227,32 +227,6 @@ func (o TrayStatusCounts) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *TrayStatusCounts) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"ready",
-		"inUse",
-		"initializing",
-		"error",
-		"deleting",
-		"unknown",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTrayStatusCounts := _TrayStatusCounts{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -265,6 +239,41 @@ func (o *TrayStatusCounts) UnmarshalJSON(data []byte) (err error) {
 	*o = TrayStatusCounts(varTrayStatusCounts)
 
 	return err
+}
+
+func (o *TrayStatusCounts) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"ready",
+		"inUse",
+		"initializing",
+		"error",
+		"deleting",
+		"unknown",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TrayStatusCounts")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varTrayStatusCounts := _TrayStatusCounts{}
+	err = newStrictDecoder(data).Decode(&varTrayStatusCounts)
+	if err != nil {
+		return err
+	}
+
+	*o = TrayStatusCounts(varTrayStatusCounts)
+	return nil
 }
 
 type NullableTrayStatusCounts struct {

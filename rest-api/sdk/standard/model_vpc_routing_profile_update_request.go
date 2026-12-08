@@ -135,27 +135,6 @@ func (o VpcRoutingProfileUpdateRequest) ToMap() (map[string]interface{}, error) 
 }
 
 func (o *VpcRoutingProfileUpdateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"routingProfile",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varVpcRoutingProfileUpdateRequest := _VpcRoutingProfileUpdateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -168,6 +147,36 @@ func (o *VpcRoutingProfileUpdateRequest) UnmarshalJSON(data []byte) (err error) 
 	*o = VpcRoutingProfileUpdateRequest(varVpcRoutingProfileUpdateRequest)
 
 	return err
+}
+
+func (o *VpcRoutingProfileUpdateRequest) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"routingProfile",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcRoutingProfileUpdateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varVpcRoutingProfileUpdateRequest := _VpcRoutingProfileUpdateRequest{}
+	err = newStrictDecoder(data).Decode(&varVpcRoutingProfileUpdateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcRoutingProfileUpdateRequest(varVpcRoutingProfileUpdateRequest)
+	return nil
 }
 
 type NullableVpcRoutingProfileUpdateRequest struct {

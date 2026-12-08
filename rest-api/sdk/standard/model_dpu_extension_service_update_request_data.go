@@ -49,7 +49,7 @@ func (dst *DpuExtensionServiceUpdateRequestData) UnmarshalJSON(data []byte) erro
 
 	match := 0
 	// try to unmarshal data into DpuExtensionServiceDpfHelmChartData
-	err = newStrictDecoder(data).Decode(&dst.DpuExtensionServiceDpfHelmChartData)
+	err = decodeOneOfVariant(data, &dst.DpuExtensionServiceDpfHelmChartData)
 	if err == nil {
 		jsonDpuExtensionServiceDpfHelmChartData, _ := json.Marshal(dst.DpuExtensionServiceDpfHelmChartData)
 		if string(jsonDpuExtensionServiceDpfHelmChartData) == "{}" { // empty struct
@@ -66,7 +66,7 @@ func (dst *DpuExtensionServiceUpdateRequestData) UnmarshalJSON(data []byte) erro
 	}
 
 	// try to unmarshal data into String
-	err = newStrictDecoder(data).Decode(&dst.String)
+	err = decodeOneOfVariant(data, &dst.String)
 	if err == nil {
 		jsonString, _ := json.Marshal(dst.String)
 		if string(jsonString) == "{}" { // empty struct

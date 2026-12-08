@@ -114,30 +114,6 @@ func (o ExploredService) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExploredService) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["inventories"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "inventories")
-	}
-
 	varExploredService := _ExploredService{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -150,6 +126,39 @@ func (o *ExploredService) UnmarshalJSON(data []byte) (err error) {
 	*o = ExploredService(varExploredService)
 
 	return err
+}
+
+func (o *ExploredService) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"id",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredService")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["inventories"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "inventories")
+	}
+
+	varExploredService := _ExploredService{}
+	err = newStrictDecoder(data).Decode(&varExploredService)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredService(varExploredService)
+	return nil
 }
 
 type NullableExploredService struct {

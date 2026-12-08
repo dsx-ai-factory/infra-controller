@@ -295,9 +295,21 @@ func (o CredentialRotationStatus) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *CredentialRotationStatus) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varCredentialRotationStatus := _CredentialRotationStatus{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varCredentialRotationStatus)
+
+	if err != nil {
+		return err
+	}
+
+	*o = CredentialRotationStatus(varCredentialRotationStatus)
+
+	return err
+}
+
+func (o *CredentialRotationStatus) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"targetVersion",
 		"converged",
@@ -307,11 +319,12 @@ func (o *CredentialRotationStatus) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into CredentialRotationStatus")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -327,17 +340,13 @@ func (o *CredentialRotationStatus) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varCredentialRotationStatus := _CredentialRotationStatus{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varCredentialRotationStatus)
-
+	err = newStrictDecoder(data).Decode(&varCredentialRotationStatus)
 	if err != nil {
 		return err
 	}
 
 	*o = CredentialRotationStatus(varCredentialRotationStatus)
-
-	return err
+	return nil
 }
 
 type NullableCredentialRotationStatus struct {

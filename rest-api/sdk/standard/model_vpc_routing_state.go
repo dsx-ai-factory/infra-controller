@@ -203,9 +203,21 @@ func (o VpcRoutingState) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varVpcRoutingState := _VpcRoutingState{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varVpcRoutingState)
+
+	if err != nil {
+		return err
+	}
+
+	*o = VpcRoutingState(varVpcRoutingState)
+
+	return err
+}
+
+func (o *VpcRoutingState) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"vpcId",
 		"version",
@@ -213,11 +225,12 @@ func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcRoutingState")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -233,17 +246,13 @@ func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varVpcRoutingState := _VpcRoutingState{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varVpcRoutingState)
-
+	err = newStrictDecoder(data).Decode(&varVpcRoutingState)
 	if err != nil {
 		return err
 	}
 
 	*o = VpcRoutingState(varVpcRoutingState)
-
-	return err
+	return nil
 }
 
 type NullableVpcRoutingState struct {

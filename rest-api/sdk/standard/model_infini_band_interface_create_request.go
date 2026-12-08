@@ -276,29 +276,6 @@ func (o InfiniBandInterfaceCreateRequest) ToMap() (map[string]interface{}, error
 }
 
 func (o *InfiniBandInterfaceCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"partitionId",
-		"device",
-		"isPhysical",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varInfiniBandInterfaceCreateRequest := _InfiniBandInterfaceCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -311,6 +288,38 @@ func (o *InfiniBandInterfaceCreateRequest) UnmarshalJSON(data []byte) (err error
 	*o = InfiniBandInterfaceCreateRequest(varInfiniBandInterfaceCreateRequest)
 
 	return err
+}
+
+func (o *InfiniBandInterfaceCreateRequest) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"partitionId",
+		"device",
+		"isPhysical",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InfiniBandInterfaceCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varInfiniBandInterfaceCreateRequest := _InfiniBandInterfaceCreateRequest{}
+	err = newStrictDecoder(data).Decode(&varInfiniBandInterfaceCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandInterfaceCreateRequest(varInfiniBandInterfaceCreateRequest)
+	return nil
 }
 
 type NullableInfiniBandInterfaceCreateRequest struct {

@@ -172,32 +172,6 @@ func (o TenantInstanceTypeStats) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *TenantInstanceTypeStats) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"org",
-		"orgDisplayName",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["instanceTypes"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "instanceTypes")
-	}
-
 	varTenantInstanceTypeStats := _TenantInstanceTypeStats{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -210,6 +184,41 @@ func (o *TenantInstanceTypeStats) UnmarshalJSON(data []byte) (err error) {
 	*o = TenantInstanceTypeStats(varTenantInstanceTypeStats)
 
 	return err
+}
+
+func (o *TenantInstanceTypeStats) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"id",
+		"org",
+		"orgDisplayName",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TenantInstanceTypeStats")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["instanceTypes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "instanceTypes")
+	}
+
+	varTenantInstanceTypeStats := _TenantInstanceTypeStats{}
+	err = newStrictDecoder(data).Decode(&varTenantInstanceTypeStats)
+	if err != nil {
+		return err
+	}
+
+	*o = TenantInstanceTypeStats(varTenantInstanceTypeStats)
+	return nil
 }
 
 type NullableTenantInstanceTypeStats struct {

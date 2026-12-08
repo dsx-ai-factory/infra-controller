@@ -189,28 +189,6 @@ func (o BMCCredential) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *BMCCredential) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"kind",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varBMCCredential := _BMCCredential{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -223,6 +201,37 @@ func (o *BMCCredential) UnmarshalJSON(data []byte) (err error) {
 	*o = BMCCredential(varBMCCredential)
 
 	return err
+}
+
+func (o *BMCCredential) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"siteId",
+		"kind",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into BMCCredential")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varBMCCredential := _BMCCredential{}
+	err = newStrictDecoder(data).Decode(&varBMCCredential)
+	if err != nil {
+		return err
+	}
+
+	*o = BMCCredential(varBMCCredential)
+	return nil
 }
 
 type NullableBMCCredential struct {

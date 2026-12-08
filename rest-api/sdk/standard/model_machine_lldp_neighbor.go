@@ -341,9 +341,21 @@ func (o MachineLldpNeighbor) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineLldpNeighbor) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varMachineLldpNeighbor := _MachineLldpNeighbor{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineLldpNeighbor)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineLldpNeighbor(varMachineLldpNeighbor)
+
+	return err
+}
+
+func (o *MachineLldpNeighbor) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"macAddress",
 		"localPort",
@@ -357,11 +369,12 @@ func (o *MachineLldpNeighbor) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineLldpNeighbor")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -374,17 +387,13 @@ func (o *MachineLldpNeighbor) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varMachineLldpNeighbor := _MachineLldpNeighbor{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineLldpNeighbor)
-
+	err = newStrictDecoder(data).Decode(&varMachineLldpNeighbor)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineLldpNeighbor(varMachineLldpNeighbor)
-
-	return err
+	return nil
 }
 
 type NullableMachineLldpNeighbor struct {

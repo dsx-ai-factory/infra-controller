@@ -402,6 +402,7 @@ func (o *InfiniBandPartition) SetEnableSharp(v bool) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *InfiniBandPartition) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -412,9 +413,9 @@ func (o *InfiniBandPartition) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *InfiniBandPartition) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -552,15 +553,26 @@ func (o InfiniBandPartition) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *InfiniBandPartition) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varInfiniBandPartition := _InfiniBandPartition{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varInfiniBandPartition)
+
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandPartition(varInfiniBandPartition)
+
+	return err
+}
+
+func (o *InfiniBandPartition) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"name",
 		"siteId",
 		"tenantId",
-		"labels",
 		"status",
 		"statusHistory",
 		"created",
@@ -568,11 +580,12 @@ func (o *InfiniBandPartition) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InfiniBandPartition")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -604,19 +617,18 @@ func (o *InfiniBandPartition) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["enableSharp"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "enableSharp")
 	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
 
 	varInfiniBandPartition := _InfiniBandPartition{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varInfiniBandPartition)
-
+	err = newStrictDecoder(data).Decode(&varInfiniBandPartition)
 	if err != nil {
 		return err
 	}
 
 	*o = InfiniBandPartition(varInfiniBandPartition)
-
-	return err
+	return nil
 }
 
 type NullableInfiniBandPartition struct {

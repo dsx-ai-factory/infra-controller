@@ -270,28 +270,6 @@ func (o BatchUpdateRackPowerStateRequest) ToMap() (map[string]interface{}, error
 }
 
 func (o *BatchUpdateRackPowerStateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"state",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varBatchUpdateRackPowerStateRequest := _BatchUpdateRackPowerStateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -304,6 +282,37 @@ func (o *BatchUpdateRackPowerStateRequest) UnmarshalJSON(data []byte) (err error
 	*o = BatchUpdateRackPowerStateRequest(varBatchUpdateRackPowerStateRequest)
 
 	return err
+}
+
+func (o *BatchUpdateRackPowerStateRequest) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"siteId",
+		"state",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into BatchUpdateRackPowerStateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varBatchUpdateRackPowerStateRequest := _BatchUpdateRackPowerStateRequest{}
+	err = newStrictDecoder(data).Decode(&varBatchUpdateRackPowerStateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = BatchUpdateRackPowerStateRequest(varBatchUpdateRackPowerStateRequest)
+	return nil
 }
 
 type NullableBatchUpdateRackPowerStateRequest struct {

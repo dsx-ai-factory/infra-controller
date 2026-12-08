@@ -209,17 +209,30 @@ func (o ExpectedFirmware) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedFirmware) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varExpectedFirmware := _ExpectedFirmware{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExpectedFirmware)
 
 	if err != nil {
 		return err
+	}
+
+	*o = ExpectedFirmware(varExpectedFirmware)
+
+	return err
+}
+
+func (o *ExpectedFirmware) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedFirmware")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -244,17 +257,13 @@ func (o *ExpectedFirmware) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varExpectedFirmware := _ExpectedFirmware{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExpectedFirmware)
-
+	err = newStrictDecoder(data).Decode(&varExpectedFirmware)
 	if err != nil {
 		return err
 	}
 
 	*o = ExpectedFirmware(varExpectedFirmware)
-
-	return err
+	return nil
 }
 
 type NullableExpectedFirmware struct {

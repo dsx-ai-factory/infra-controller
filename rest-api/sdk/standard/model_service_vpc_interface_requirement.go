@@ -87,27 +87,6 @@ func (o ServiceVpcInterfaceRequirement) ToMap() (map[string]interface{}, error) 
 }
 
 func (o *ServiceVpcInterfaceRequirement) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"addressFamily",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varServiceVpcInterfaceRequirement := _ServiceVpcInterfaceRequirement{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -120,6 +99,36 @@ func (o *ServiceVpcInterfaceRequirement) UnmarshalJSON(data []byte) (err error) 
 	*o = ServiceVpcInterfaceRequirement(varServiceVpcInterfaceRequirement)
 
 	return err
+}
+
+func (o *ServiceVpcInterfaceRequirement) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"addressFamily",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ServiceVpcInterfaceRequirement")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varServiceVpcInterfaceRequirement := _ServiceVpcInterfaceRequirement{}
+	err = newStrictDecoder(data).Decode(&varServiceVpcInterfaceRequirement)
+	if err != nil {
+		return err
+	}
+
+	*o = ServiceVpcInterfaceRequirement(varServiceVpcInterfaceRequirement)
+	return nil
 }
 
 type NullableServiceVpcInterfaceRequirement struct {

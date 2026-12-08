@@ -202,19 +202,32 @@ func (o ExploredNetworkAdapter) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExploredNetworkAdapter) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varExploredNetworkAdapter := _ExploredNetworkAdapter{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredNetworkAdapter)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredNetworkAdapter(varExploredNetworkAdapter)
+
+	return err
+}
+
+func (o *ExploredNetworkAdapter) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredNetworkAdapter")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -236,17 +249,13 @@ func (o *ExploredNetworkAdapter) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varExploredNetworkAdapter := _ExploredNetworkAdapter{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExploredNetworkAdapter)
-
+	err = newStrictDecoder(data).Decode(&varExploredNetworkAdapter)
 	if err != nil {
 		return err
 	}
 
 	*o = ExploredNetworkAdapter(varExploredNetworkAdapter)
-
-	return err
+	return nil
 }
 
 type NullableExploredNetworkAdapter struct {

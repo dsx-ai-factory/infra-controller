@@ -175,20 +175,33 @@ func (o RackComponentPowerOperations) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *RackComponentPowerOperations) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varRackComponentPowerOperations := _RackComponentPowerOperations{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varRackComponentPowerOperations)
+
+	if err != nil {
+		return err
+	}
+
+	*o = RackComponentPowerOperations(varRackComponentPowerOperations)
+
+	return err
+}
+
+func (o *RackComponentPowerOperations) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"actions",
 		"tasks",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into RackComponentPowerOperations")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -204,17 +217,13 @@ func (o *RackComponentPowerOperations) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varRackComponentPowerOperations := _RackComponentPowerOperations{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varRackComponentPowerOperations)
-
+	err = newStrictDecoder(data).Decode(&varRackComponentPowerOperations)
 	if err != nil {
 		return err
 	}
 
 	*o = RackComponentPowerOperations(varRackComponentPowerOperations)
-
-	return err
+	return nil
 }
 
 type NullableRackComponentPowerOperations struct {

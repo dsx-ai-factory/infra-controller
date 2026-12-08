@@ -117,17 +117,30 @@ func (o ExploredMachineBootInterfaceTarget) ToMap() (map[string]interface{}, err
 }
 
 func (o *ExploredMachineBootInterfaceTarget) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varExploredMachineBootInterfaceTarget := _ExploredMachineBootInterfaceTarget{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredMachineBootInterfaceTarget)
 
 	if err != nil {
 		return err
+	}
+
+	*o = ExploredMachineBootInterfaceTarget(varExploredMachineBootInterfaceTarget)
+
+	return err
+}
+
+func (o *ExploredMachineBootInterfaceTarget) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredMachineBootInterfaceTarget")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -143,17 +156,13 @@ func (o *ExploredMachineBootInterfaceTarget) UnmarshalJSON(data []byte) (err err
 	}
 
 	varExploredMachineBootInterfaceTarget := _ExploredMachineBootInterfaceTarget{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExploredMachineBootInterfaceTarget)
-
+	err = newStrictDecoder(data).Decode(&varExploredMachineBootInterfaceTarget)
 	if err != nil {
 		return err
 	}
 
 	*o = ExploredMachineBootInterfaceTarget(varExploredMachineBootInterfaceTarget)
-
-	return err
+	return nil
 }
 
 type NullableExploredMachineBootInterfaceTarget struct {

@@ -44,7 +44,7 @@ func (dst *HostFirmwareOrderingEntry) UnmarshalJSON(data []byte) error {
 	var err error
 	match := 0
 	// try to unmarshal data into HostFirmwareComponentRef
-	err = newStrictDecoder(data).Decode(&dst.HostFirmwareComponentRef)
+	err = decodeOneOfVariant(data, &dst.HostFirmwareComponentRef)
 	if err == nil {
 		jsonHostFirmwareComponentRef, _ := json.Marshal(dst.HostFirmwareComponentRef)
 		if string(jsonHostFirmwareComponentRef) == "{}" { // empty struct
@@ -61,7 +61,7 @@ func (dst *HostFirmwareOrderingEntry) UnmarshalJSON(data []byte) error {
 	}
 
 	// try to unmarshal data into HostFirmwareComponentType
-	err = newStrictDecoder(data).Decode(&dst.HostFirmwareComponentType)
+	err = decodeOneOfVariant(data, &dst.HostFirmwareComponentType)
 	if err == nil {
 		jsonHostFirmwareComponentType, _ := json.Marshal(dst.HostFirmwareComponentType)
 		if string(jsonHostFirmwareComponentType) == "{}" { // empty struct

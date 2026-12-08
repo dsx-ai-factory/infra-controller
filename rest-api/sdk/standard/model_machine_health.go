@@ -173,32 +173,6 @@ func (o MachineHealth) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineHealth) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"source",
-		"successes",
-		"alerts",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["observedAt"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "observedAt")
-	}
-
 	varMachineHealth := _MachineHealth{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -211,6 +185,41 @@ func (o *MachineHealth) UnmarshalJSON(data []byte) (err error) {
 	*o = MachineHealth(varMachineHealth)
 
 	return err
+}
+
+func (o *MachineHealth) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"source",
+		"successes",
+		"alerts",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineHealth")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["observedAt"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observedAt")
+	}
+
+	varMachineHealth := _MachineHealth{}
+	err = newStrictDecoder(data).Decode(&varMachineHealth)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineHealth(varMachineHealth)
+	return nil
 }
 
 type NullableMachineHealth struct {

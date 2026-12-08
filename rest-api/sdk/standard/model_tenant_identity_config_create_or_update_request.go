@@ -44,7 +44,7 @@ func (dst *TenantIdentityConfigCreateOrUpdateRequest) UnmarshalJSON(data []byte)
 	var err error
 	match := 0
 	// try to unmarshal data into TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation
-	err = newStrictDecoder(data).Decode(&dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation)
+	err = decodeOneOfVariant(data, &dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation)
 	if err == nil {
 		jsonTenantIdentityConfigCreateOrUpdateRequestWithKeyRotation, _ := json.Marshal(dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation)
 		if string(jsonTenantIdentityConfigCreateOrUpdateRequestWithKeyRotation) == "{}" { // empty struct
@@ -61,7 +61,7 @@ func (dst *TenantIdentityConfigCreateOrUpdateRequest) UnmarshalJSON(data []byte)
 	}
 
 	// try to unmarshal data into TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation
-	err = newStrictDecoder(data).Decode(&dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
+	err = decodeOneOfVariant(data, &dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
 	if err == nil {
 		jsonTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation, _ := json.Marshal(dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
 		if string(jsonTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation) == "{}" { // empty struct

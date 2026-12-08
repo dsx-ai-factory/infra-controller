@@ -409,9 +409,21 @@ func (o MachineInterface) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineInterface) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varMachineInterface := _MachineInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineInterface(varMachineInterface)
+
+	return err
+}
+
+func (o *MachineInterface) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"machineId",
@@ -421,11 +433,12 @@ func (o *MachineInterface) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineInterface")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -456,17 +469,13 @@ func (o *MachineInterface) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varMachineInterface := _MachineInterface{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineInterface)
-
+	err = newStrictDecoder(data).Decode(&varMachineInterface)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineInterface(varMachineInterface)
-
-	return err
+	return nil
 }
 
 type NullableMachineInterface struct {

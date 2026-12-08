@@ -39,7 +39,7 @@ type MachineInfiniBandInterface struct {
 	// Slot number of the Machine's InfiniBandInterface
 	Slot NullableString `json:"slot"`
 	// PCI device ID of the Machine's InfiniBandInterface
-	DeviceId NullableString `json:"deviceId"`
+	DeviceId NullableString `json:"deviceId,omitempty"`
 }
 
 type _MachineInfiniBandInterface MachineInfiniBandInterface
@@ -48,7 +48,7 @@ type _MachineInfiniBandInterface MachineInfiniBandInterface
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineInfiniBandInterface(guid NullableString, vendor NullableString, device NullableString, path NullableString, numaNode NullableInt32, description NullableString, slot NullableString, deviceId NullableString) *MachineInfiniBandInterface {
+func NewMachineInfiniBandInterface(guid NullableString, vendor NullableString, device NullableString, path NullableString, numaNode NullableInt32, description NullableString, slot NullableString) *MachineInfiniBandInterface {
 	this := MachineInfiniBandInterface{}
 	this.Guid = guid
 	this.Vendor = vendor
@@ -57,7 +57,6 @@ func NewMachineInfiniBandInterface(guid NullableString, vendor NullableString, d
 	this.NumaNode = numaNode
 	this.Description = description
 	this.Slot = slot
-	this.DeviceId = deviceId
 	return &this
 }
 
@@ -251,18 +250,16 @@ func (o *MachineInfiniBandInterface) SetSlot(v string) {
 	o.Slot.Set(&v)
 }
 
-// GetDeviceId returns the DeviceId field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetDeviceId returns the DeviceId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineInfiniBandInterface) GetDeviceId() string {
-	if o == nil || o.DeviceId.Get() == nil {
+	if o == nil || IsNil(o.DeviceId.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.DeviceId.Get()
 }
 
-// GetDeviceIdOk returns a tuple with the DeviceId field value
+// GetDeviceIdOk returns a tuple with the DeviceId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetDeviceIdOk() (*string, bool) {
@@ -272,9 +269,28 @@ func (o *MachineInfiniBandInterface) GetDeviceIdOk() (*string, bool) {
 	return o.DeviceId.Get(), o.DeviceId.IsSet()
 }
 
-// SetDeviceId sets field value
+// HasDeviceId returns a boolean if a field has been set.
+func (o *MachineInfiniBandInterface) HasDeviceId() bool {
+	if o != nil && o.DeviceId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDeviceId gets a reference to the given NullableString and assigns it to the DeviceId field.
 func (o *MachineInfiniBandInterface) SetDeviceId(v string) {
 	o.DeviceId.Set(&v)
+}
+
+// SetDeviceIdNil sets the value for DeviceId to be an explicit nil
+func (o *MachineInfiniBandInterface) SetDeviceIdNil() {
+	o.DeviceId.Set(nil)
+}
+
+// UnsetDeviceId ensures that no value is present for DeviceId, not even an explicit nil
+func (o *MachineInfiniBandInterface) UnsetDeviceId() {
+	o.DeviceId.Unset()
 }
 
 func (o MachineInfiniBandInterface) MarshalJSON() ([]byte, error) {
@@ -294,22 +310,37 @@ func (o MachineInfiniBandInterface) ToMap() (map[string]interface{}, error) {
 	toSerialize["numaNode"] = o.NumaNode.Get()
 	toSerialize["description"] = o.Description.Get()
 	toSerialize["slot"] = o.Slot.Get()
-	toSerialize["deviceId"] = o.DeviceId.Get()
+	if o.DeviceId.IsSet() {
+		toSerialize["deviceId"] = o.DeviceId.Get()
+	}
 	return toSerialize, nil
 }
 
 func (o *MachineInfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varMachineInfiniBandInterface := _MachineInfiniBandInterface{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineInfiniBandInterface)
 
 	if err != nil {
 		return err
+	}
+
+	*o = MachineInfiniBandInterface(varMachineInfiniBandInterface)
+
+	return err
+}
+
+func (o *MachineInfiniBandInterface) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineInfiniBandInterface")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -338,22 +369,15 @@ func (o *MachineInfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["slot"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "slot")
 	}
-	if _, exists := allProperties["deviceId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "deviceId")
-	}
 
 	varMachineInfiniBandInterface := _MachineInfiniBandInterface{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineInfiniBandInterface)
-
+	err = newStrictDecoder(data).Decode(&varMachineInfiniBandInterface)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineInfiniBandInterface(varMachineInfiniBandInterface)
-
-	return err
+	return nil
 }
 
 type NullableMachineInfiniBandInterface struct {

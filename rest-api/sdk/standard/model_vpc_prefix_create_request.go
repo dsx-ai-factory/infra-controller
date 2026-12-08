@@ -44,7 +44,7 @@ func (dst *VpcPrefixCreateRequest) UnmarshalJSON(data []byte) error {
 	var err error
 	match := 0
 	// try to unmarshal data into VpcPrefixAutomaticCreateRequest
-	err = newStrictDecoder(data).Decode(&dst.VpcPrefixAutomaticCreateRequest)
+	err = decodeOneOfVariant(data, &dst.VpcPrefixAutomaticCreateRequest)
 	if err == nil {
 		jsonVpcPrefixAutomaticCreateRequest, _ := json.Marshal(dst.VpcPrefixAutomaticCreateRequest)
 		if string(jsonVpcPrefixAutomaticCreateRequest) == "{}" { // empty struct
@@ -61,7 +61,7 @@ func (dst *VpcPrefixCreateRequest) UnmarshalJSON(data []byte) error {
 	}
 
 	// try to unmarshal data into VpcPrefixExplicitCreateRequest
-	err = newStrictDecoder(data).Decode(&dst.VpcPrefixExplicitCreateRequest)
+	err = decodeOneOfVariant(data, &dst.VpcPrefixExplicitCreateRequest)
 	if err == nil {
 		jsonVpcPrefixExplicitCreateRequest, _ := json.Marshal(dst.VpcPrefixExplicitCreateRequest)
 		if string(jsonVpcPrefixExplicitCreateRequest) == "{}" { // empty struct

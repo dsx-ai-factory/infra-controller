@@ -407,9 +407,21 @@ func (o ExpectedRackGroup) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedRackGroup) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varExpectedRackGroup := _ExpectedRackGroup{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExpectedRackGroup)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedRackGroup(varExpectedRackGroup)
+
+	return err
+}
+
+func (o *ExpectedRackGroup) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"rackGroupId",
@@ -424,11 +436,12 @@ func (o *ExpectedRackGroup) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedRackGroup")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -441,17 +454,13 @@ func (o *ExpectedRackGroup) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varExpectedRackGroup := _ExpectedRackGroup{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExpectedRackGroup)
-
+	err = newStrictDecoder(data).Decode(&varExpectedRackGroup)
 	if err != nil {
 		return err
 	}
 
 	*o = ExpectedRackGroup(varExpectedRackGroup)
-
-	return err
+	return nil
 }
 
 type NullableExpectedRackGroup struct {

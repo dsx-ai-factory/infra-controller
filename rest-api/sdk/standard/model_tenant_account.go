@@ -50,7 +50,7 @@ type TenantAccount struct {
 	// Date/time when the Tenant Account was last updated
 	Updated time.Time `json:"updated"`
 	// Provider-scoped `targetedInstanceCreation` and `crossTenantInterfaceCreation` settings for this Tenant Account. `targetedInstanceCreation` replaces the deprecated tenant-level `capabilities.targetedInstanceCreation` attribute.  The response always begins with one account-default entry whose `siteIds` is empty. Each following entry contains sorted Site IDs whose effective value differs from the account default. A non-null Tenant Site override takes precedence over the account default; a missing override inherits that default.
-	SiteCapabilities []TenantAccountSiteCapability `json:"siteCapabilities"`
+	SiteCapabilities []TenantAccountSiteCapability `json:"siteCapabilities,omitempty"`
 }
 
 type _TenantAccount TenantAccount
@@ -59,7 +59,7 @@ type _TenantAccount TenantAccount
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTenantAccount(id string, infrastructureProviderId string, infrastructureProviderOrg string, tenantId NullableString, tenantOrg string, tenantContact NullableUser, allocationCount int32, status TenantAccountStatus, statusHistory []StatusDetail, created time.Time, updated time.Time, siteCapabilities []TenantAccountSiteCapability) *TenantAccount {
+func NewTenantAccount(id string, infrastructureProviderId string, infrastructureProviderOrg string, tenantId NullableString, tenantOrg string, tenantContact NullableUser, allocationCount int32, status TenantAccountStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *TenantAccount {
 	this := TenantAccount{}
 	this.Id = id
 	this.InfrastructureProviderId = infrastructureProviderId
@@ -72,7 +72,6 @@ func NewTenantAccount(id string, infrastructureProviderId string, infrastructure
 	this.StatusHistory = statusHistory
 	this.Created = created
 	this.Updated = updated
-	this.SiteCapabilities = siteCapabilities
 	return &this
 }
 
@@ -384,26 +383,34 @@ func (o *TenantAccount) SetUpdated(v time.Time) {
 	o.Updated = v
 }
 
-// GetSiteCapabilities returns the SiteCapabilities field value
+// GetSiteCapabilities returns the SiteCapabilities field value if set, zero value otherwise.
 func (o *TenantAccount) GetSiteCapabilities() []TenantAccountSiteCapability {
-	if o == nil {
+	if o == nil || IsNil(o.SiteCapabilities) {
 		var ret []TenantAccountSiteCapability
 		return ret
 	}
-
 	return o.SiteCapabilities
 }
 
-// GetSiteCapabilitiesOk returns a tuple with the SiteCapabilities field value
+// GetSiteCapabilitiesOk returns a tuple with the SiteCapabilities field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *TenantAccount) GetSiteCapabilitiesOk() ([]TenantAccountSiteCapability, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.SiteCapabilities) {
 		return nil, false
 	}
 	return o.SiteCapabilities, true
 }
 
-// SetSiteCapabilities sets field value
+// HasSiteCapabilities returns a boolean if a field has been set.
+func (o *TenantAccount) HasSiteCapabilities() bool {
+	if o != nil && !IsNil(o.SiteCapabilities) {
+		return true
+	}
+
+	return false
+}
+
+// SetSiteCapabilities gets a reference to the given []TenantAccountSiteCapability and assigns it to the SiteCapabilities field.
 func (o *TenantAccount) SetSiteCapabilities(v []TenantAccountSiteCapability) {
 	o.SiteCapabilities = v
 }
@@ -432,14 +439,28 @@ func (o TenantAccount) ToMap() (map[string]interface{}, error) {
 	}
 	toSerialize["created"] = o.Created
 	toSerialize["updated"] = o.Updated
-	toSerialize["siteCapabilities"] = o.SiteCapabilities
+	if !IsNil(o.SiteCapabilities) {
+		toSerialize["siteCapabilities"] = o.SiteCapabilities
+	}
 	return toSerialize, nil
 }
 
 func (o *TenantAccount) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varTenantAccount := _TenantAccount{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varTenantAccount)
+
+	if err != nil {
+		return err
+	}
+
+	*o = TenantAccount(varTenantAccount)
+
+	return err
+}
+
+func (o *TenantAccount) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"infrastructureProviderId",
@@ -450,15 +471,15 @@ func (o *TenantAccount) UnmarshalJSON(data []byte) (err error) {
 		"statusHistory",
 		"created",
 		"updated",
-		"siteCapabilities",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TenantAccount")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -474,17 +495,13 @@ func (o *TenantAccount) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varTenantAccount := _TenantAccount{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varTenantAccount)
-
+	err = newStrictDecoder(data).Decode(&varTenantAccount)
 	if err != nil {
 		return err
 	}
 
 	*o = TenantAccount(varTenantAccount)
-
-	return err
+	return nil
 }
 
 type NullableTenantAccount struct {

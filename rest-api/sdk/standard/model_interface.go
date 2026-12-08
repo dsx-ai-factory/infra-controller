@@ -54,7 +54,7 @@ type Interface struct {
 	// A list of IPv4 or IPv6 addresses
 	IpAddresses []string `json:"ipAddresses"`
 	// Reported IPv4 or IPv6 prefixes in CIDR notation, ordered IPv4 before IPv6. This list is independent of `ipAddresses`; SLAAC can report an IPv6 prefix without a fixed host address. Match prefixes and addresses by address family, not list position. Empty when no prefixes are available.
-	IpPrefixes []string `json:"ipPrefixes"`
+	IpPrefixes []string `json:"ipPrefixes,omitempty"`
 	// Explicitly requested IP address for the interface. This is only used with an explicit `vpcPrefixId` and is not valid with `subnetId` or VPC-selected interfaces. The least-significant host bit must be 1.
 	RequestedIpAddress NullableString `json:"requestedIpAddress"`
 	// Inline interface-local routing profile options. Only valid for VPC-backed interfaces.
@@ -73,7 +73,7 @@ type _Interface Interface
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewInterface(id string, instanceId string, instanceTenantId NullableString, vpcTenantId NullableString, subnetId NullableString, vpcPrefixId NullableString, isPhysical bool, device NullableString, deviceInstance NullableInt32, virtualFunctionId NullableInt32, macAddress NullableString, ipAddresses []string, ipPrefixes []string, requestedIpAddress NullableString, inlineRoutingProfile NullableInterfaceInlineRoutingProfile, status InterfaceStatus, created time.Time, updated time.Time) *Interface {
+func NewInterface(id string, instanceId string, instanceTenantId NullableString, vpcTenantId NullableString, subnetId NullableString, vpcPrefixId NullableString, isPhysical bool, device NullableString, deviceInstance NullableInt32, virtualFunctionId NullableInt32, macAddress NullableString, ipAddresses []string, requestedIpAddress NullableString, inlineRoutingProfile NullableInterfaceInlineRoutingProfile, status InterfaceStatus, created time.Time, updated time.Time) *Interface {
 	this := Interface{}
 	this.Id = id
 	this.InstanceId = instanceId
@@ -87,7 +87,6 @@ func NewInterface(id string, instanceId string, instanceTenantId NullableString,
 	this.VirtualFunctionId = virtualFunctionId
 	this.MacAddress = macAddress
 	this.IpAddresses = ipAddresses
-	this.IpPrefixes = ipPrefixes
 	this.RequestedIpAddress = requestedIpAddress
 	this.InlineRoutingProfile = inlineRoutingProfile
 	this.Status = status
@@ -449,6 +448,7 @@ func (o *Interface) SetMacAddress(v string) {
 }
 
 // GetIpAddresses returns the IpAddresses field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *Interface) GetIpAddresses() []string {
 	if o == nil {
 		var ret []string
@@ -459,9 +459,9 @@ func (o *Interface) GetIpAddresses() []string {
 }
 
 // GetIpAddressesOk returns a tuple with the IpAddresses field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *Interface) GetIpAddressesOk() ([]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.IpAddresses) {
 		return nil, false
 	}
 	return o.IpAddresses, true
@@ -472,26 +472,34 @@ func (o *Interface) SetIpAddresses(v []string) {
 	o.IpAddresses = v
 }
 
-// GetIpPrefixes returns the IpPrefixes field value
+// GetIpPrefixes returns the IpPrefixes field value if set, zero value otherwise.
 func (o *Interface) GetIpPrefixes() []string {
-	if o == nil {
+	if o == nil || IsNil(o.IpPrefixes) {
 		var ret []string
 		return ret
 	}
-
 	return o.IpPrefixes
 }
 
-// GetIpPrefixesOk returns a tuple with the IpPrefixes field value
+// GetIpPrefixesOk returns a tuple with the IpPrefixes field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Interface) GetIpPrefixesOk() ([]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.IpPrefixes) {
 		return nil, false
 	}
 	return o.IpPrefixes, true
 }
 
-// SetIpPrefixes sets field value
+// HasIpPrefixes returns a boolean if a field has been set.
+func (o *Interface) HasIpPrefixes() bool {
+	if o != nil && !IsNil(o.IpPrefixes) {
+		return true
+	}
+
+	return false
+}
+
+// SetIpPrefixes gets a reference to the given []string and assigns it to the IpPrefixes field.
 func (o *Interface) SetIpPrefixes(v []string) {
 	o.IpPrefixes = v
 }
@@ -648,7 +656,9 @@ func (o Interface) ToMap() (map[string]interface{}, error) {
 	toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
 	toSerialize["macAddress"] = o.MacAddress.Get()
 	toSerialize["ipAddresses"] = o.IpAddresses
-	toSerialize["ipPrefixes"] = o.IpPrefixes
+	if !IsNil(o.IpPrefixes) {
+		toSerialize["ipPrefixes"] = o.IpPrefixes
+	}
 	toSerialize["requestedIpAddress"] = o.RequestedIpAddress.Get()
 	toSerialize["inlineRoutingProfile"] = o.InlineRoutingProfile.Get()
 	toSerialize["status"] = o.Status
@@ -658,26 +668,37 @@ func (o Interface) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *Interface) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varInterface := _Interface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Interface(varInterface)
+
+	return err
+}
+
+func (o *Interface) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"id",
 		"instanceId",
 		"isPhysical",
-		"ipAddresses",
-		"ipPrefixes",
 		"status",
 		"created",
 		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Interface")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -709,6 +730,9 @@ func (o *Interface) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["macAddress"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "macAddress")
 	}
+	if _, exists := allProperties["ipAddresses"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ipAddresses")
+	}
 	if _, exists := allProperties["requestedIpAddress"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "requestedIpAddress")
 	}
@@ -717,17 +741,13 @@ func (o *Interface) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varInterface := _Interface{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varInterface)
-
+	err = newStrictDecoder(data).Decode(&varInterface)
 	if err != nil {
 		return err
 	}
 
 	*o = Interface(varInterface)
-
-	return err
+	return nil
 }
 
 type NullableInterface struct {

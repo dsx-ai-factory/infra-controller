@@ -140,29 +140,6 @@ func (o TrayStatusCountsByType) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *TrayStatusCountsByType) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"compute",
-		"nvSwitch",
-		"powerShelf",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTrayStatusCountsByType := _TrayStatusCountsByType{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -175,6 +152,38 @@ func (o *TrayStatusCountsByType) UnmarshalJSON(data []byte) (err error) {
 	*o = TrayStatusCountsByType(varTrayStatusCountsByType)
 
 	return err
+}
+
+func (o *TrayStatusCountsByType) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"compute",
+		"nvSwitch",
+		"powerShelf",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TrayStatusCountsByType")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varTrayStatusCountsByType := _TrayStatusCountsByType{}
+	err = newStrictDecoder(data).Decode(&varTrayStatusCountsByType)
+	if err != nil {
+		return err
+	}
+
+	*o = TrayStatusCountsByType(varTrayStatusCountsByType)
+	return nil
 }
 
 type NullableTrayStatusCountsByType struct {

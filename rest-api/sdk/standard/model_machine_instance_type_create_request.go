@@ -87,27 +87,6 @@ func (o MachineInstanceTypeCreateRequest) ToMap() (map[string]interface{}, error
 }
 
 func (o *MachineInstanceTypeCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"machineIds",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineInstanceTypeCreateRequest := _MachineInstanceTypeCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -120,6 +99,36 @@ func (o *MachineInstanceTypeCreateRequest) UnmarshalJSON(data []byte) (err error
 	*o = MachineInstanceTypeCreateRequest(varMachineInstanceTypeCreateRequest)
 
 	return err
+}
+
+func (o *MachineInstanceTypeCreateRequest) decodeOneOfVariant(data []byte) error {
+	requiredProperties := []string{
+		"machineIds",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineInstanceTypeCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMachineInstanceTypeCreateRequest := _MachineInstanceTypeCreateRequest{}
+	err = newStrictDecoder(data).Decode(&varMachineInstanceTypeCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineInstanceTypeCreateRequest(varMachineInstanceTypeCreateRequest)
+	return nil
 }
 
 type NullableMachineInstanceTypeCreateRequest struct {

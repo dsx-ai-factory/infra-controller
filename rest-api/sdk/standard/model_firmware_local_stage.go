@@ -176,20 +176,33 @@ func (o FirmwareLocalStage) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareLocalStage) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varFirmwareLocalStage := _FirmwareLocalStage{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varFirmwareLocalStage)
+
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareLocalStage(varFirmwareLocalStage)
+
+	return err
+}
+
+func (o *FirmwareLocalStage) decodeOneOfVariant(data []byte) error {
 	requiredProperties := []string{
 		"state",
 		"systemImageJobId",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareLocalStage")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -205,17 +218,13 @@ func (o *FirmwareLocalStage) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varFirmwareLocalStage := _FirmwareLocalStage{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varFirmwareLocalStage)
-
+	err = newStrictDecoder(data).Decode(&varFirmwareLocalStage)
 	if err != nil {
 		return err
 	}
 
 	*o = FirmwareLocalStage(varFirmwareLocalStage)
-
-	return err
+	return nil
 }
 
 type NullableFirmwareLocalStage struct {
