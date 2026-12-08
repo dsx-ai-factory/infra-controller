@@ -227,7 +227,7 @@ The accept request can fail for these other reasons:
 |-------|-------|------------|
 | `404 Org does not have tenant` | The org in the request has no tenant | Confirm that the request targets the invited org. Check `api.org` in the config file and any `NICO_ORG` or `--org` override. Use that org's config and credentials to run `nicocli tenant current`, then retry acceptance |
 | `400 Tenant in org does not match tenant in TenantAccount` | The request reached a tenant that does not match the invitation | Accept with the invited tenant's config file, or pass `--org "<tenant-org>"` before `tenant-account` using an identity with `TENANT_ADMIN` in that org |
-| `403 User does not have Tenant Admin role with org` | The token carries no `TENANT_ADMIN` role for the org in the request path | Grant the role in the identity provider, then log in again |
+| `403 User does not have Tenant Admin role with org` or `403 User does not have Provider Admin or Tenant Admin role with org` | The caller lacks `TENANT_ADMIN` in the request org | Confirm the request targets the invited org. Grant `TENANT_ADMIN` in that org if needed, then log in again |
 
 ### Granting Targeted Instance Creation
 
