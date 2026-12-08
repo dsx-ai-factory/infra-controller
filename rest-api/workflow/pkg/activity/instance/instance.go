@@ -67,6 +67,16 @@ func getDevicelessInterfaceKey(networkResourceID string, isPhysical bool, virtua
 // siteInterfaceKey returns the key that matches a Site Interface config to its REST
 // Interface during inventory reconciliation, or "" if the config selects no network.
 func siteInterfaceKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
+	var virtualFunctionID *int
+	if interfaceConfig != nil && interfaceConfig.VirtualFunctionId != nil {
+		virtualFunctionID = cwutil.GetPtr(int(*interfaceConfig.VirtualFunctionId))
+	}
+	return siteInterfaceKeyWithFunction(interfaceConfig, virtualFunctionID)
+}
+
+// siteInterfaceKeyWithFunction returns siteInterfaceKey with the given virtual function ID in
+// place of the one the config reports.
+func siteInterfaceKeyWithFunction(interfaceConfig *corev1.InstanceInterfaceConfig, virtualFunctionID *int) string {
 	if interfaceConfig == nil {
 		return ""
 	}
@@ -85,10 +95,6 @@ func siteInterfaceKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
 	}
 
 	isPhysical := interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
-	var virtualFunctionID *int
-	if interfaceConfig.VirtualFunctionId != nil {
-		virtualFunctionID = cwutil.GetPtr(int(*interfaceConfig.VirtualFunctionId))
-	}
 	switch {
 	case interfaceConfig.Device != nil:
 		// Multi DPU interface. Core allocates a virtual function ID the config omits.
@@ -100,6 +106,21 @@ func siteInterfaceKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
 		return "vpc-" + vpcID
 	}
 	return ""
+}
+
+// siteUnassignedFunctionKey returns the key a virtual function config would have without its
+// virtual function ID, or "" if the config is not a virtual function with an ID on a device
+// or VPC Prefix. REST stores a device-less virtual function without the ID Core allocates.
+func siteUnassignedFunctionKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
+	if interfaceConfig == nil || interfaceConfig.VirtualFunctionId == nil || interfaceConfig.FunctionType != corev1.InterfaceFunctionType_VIRTUAL_FUNCTION {
+		return ""
+	}
+	key := siteInterfaceKeyWithFunction(interfaceConfig, nil)
+	// A device-less VPC selection key does not include the virtual function.
+	if key == siteInterfaceKey(interfaceConfig) {
+		return ""
+	}
+	return key
 }
 
 func dpuExtensionServiceDeploymentStatusFromSite(status corev1.DpuExtensionServiceDeploymentStatus) (string, bool) {
@@ -491,12 +512,18 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 			// Build a lookup map from persisted interface intent.
 			interfaceMap := map[string]*cdbm.Interface{}
+			// unassignedKeyCounts counts the virtual functions stored without an ID on each key.
+			unassignedKeyCounts := map[string]int{}
 			// registerFunctionKeys maps an Interface by its function on a device or VPC Prefix.
 			// Core allocates a virtual function ID the config omits, so a stored ID also maps
 			// the key without it, unless more than one Site config uses that key.
 			registerFunctionKeys := func(networkResourceID string, ifc *cdbm.Interface) {
 				interfaceMap[getDevicelessInterfaceKey(networkResourceID, ifc.IsPhysical, ifc.VirtualFunctionID)] = ifc
-				if ifc.IsPhysical || ifc.VirtualFunctionID == nil {
+				if ifc.IsPhysical {
+					return
+				}
+				if ifc.VirtualFunctionID == nil {
+					unassignedKeyCounts[getDevicelessInterfaceKey(networkResourceID, false, nil)]++
 					return
 				}
 				key := getDevicelessInterfaceKey(networkResourceID, false, nil)
@@ -551,6 +578,16 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 			}
 
+			// REST stores a device-less virtual function without the ID Core allocates. Count the
+			// virtual function configs no Interface matches by ID on each device or VPC Prefix.
+			siteUnmatchedFunctionCounts := map[string]int{}
+			for _, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
+				unassignedKey := siteUnassignedFunctionKey(interfaceConfig)
+				if _, ok := interfaceMap[siteInterfaceKey(interfaceConfig)]; !ok && unassignedKey != "" {
+					siteUnmatchedFunctionCounts[unassignedKey]++
+				}
+			}
+
 			// Update DB cache for each Interface based on the Interface Config and Status
 			for idx, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
 				if interfaceConfig == nil {
@@ -561,6 +598,16 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				// Match the controller config to its persisted REST interface intent.
 				key := siteInterfaceKey(interfaceConfig)
 				ifc, ok := interfaceMap[key]
+				// Match an Interface stored without a virtual function ID only when it and this
+				// config are the only unmatched virtual functions on their device or VPC Prefix,
+				// and leave an ambiguous pair for a later inventory.
+				unassignedKey := siteUnassignedFunctionKey(interfaceConfig)
+				if !ok && unassignedKeyCounts[unassignedKey] > 0 {
+					if unassignedKeyCounts[unassignedKey] > 1 || siteUnmatchedFunctionCounts[unassignedKey] > 1 {
+						continue
+					}
+					ifc, ok = interfaceMap[unassignedKey]
+				}
 				if !ok {
 					// Recovery needs a key that identifies this Interface alone. Device-less
 					// Interfaces selecting the same VPC share one.
@@ -1757,6 +1804,8 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		// network alone. Inventory also stores the device and virtual function ID the Site reports,
 		// so compare those only when the Site config sets them.
 		var active, deleted *cdbm.Interface
+		// REST stores a device-less virtual function without the ID Core allocates.
+		var unassigned []*cdbm.Interface
 		for i := range interfaces {
 			ifc := &interfaces[i]
 			if !util.PtrsEqual(ifc.SubnetID, input.SubnetID) || !util.PtrsEqual(ifc.VpcID, input.VpcID) {
@@ -1771,7 +1820,13 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				if input.Device != nil && (!util.PtrsEqual(ifc.Device, input.Device) || !util.PtrsEqual(ifc.DeviceInstance, input.DeviceInstance)) {
 					continue
 				}
-				if ifc.IsPhysical != input.IsPhysical || (input.VirtualFunctionID != nil && !util.PtrsEqual(ifc.VirtualFunctionID, input.VirtualFunctionID)) {
+				if ifc.IsPhysical != input.IsPhysical {
+					continue
+				}
+				if input.VirtualFunctionID != nil && !util.PtrsEqual(ifc.VirtualFunctionID, input.VirtualFunctionID) {
+					if ifc.VirtualFunctionID == nil && ifc.Deleted == nil {
+						unassigned = append(unassigned, ifc)
+					}
 					continue
 				}
 			}
@@ -1794,6 +1849,26 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				return nil, nil
 			}
 			return active, nil
+		}
+		reusable := slices.DeleteFunc(slices.Clone(unassigned), func(ifc *cdbm.Interface) bool {
+			return ifc.Status == cdbm.InterfaceStatusDeleting
+		})
+		switch {
+		case len(reusable) > 1:
+			logger.Warn().Msg("unable to recover Interface: more than one Interface without a virtual function ID could be this one")
+			return nil, nil
+		case len(reusable) == 1:
+			updated, updateErr := interfaceDAO.Update(ctx, tx, cdbm.InterfaceUpdateInput{
+				InterfaceID:       reusable[0].ID,
+				VirtualFunctionID: input.VirtualFunctionID,
+			})
+			if updateErr != nil {
+				return nil, fmt.Errorf("unable to recover Interface: failed to set virtual function ID, DB error: %w", updateErr)
+			}
+			return updated, nil
+		case len(unassigned) > 0:
+			logger.Info().Str("Interface ID", unassigned[0].ID.String()).Msg("not recovering Interface because an Instance update is removing it")
+			return nil, nil
 		}
 		if deleted != nil {
 			if site.IsTimeWithinStaleInventoryThreshold(*deleted.Deleted) {

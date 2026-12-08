@@ -2550,6 +2550,31 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		DeviceInstance: cutil.GetPtr(0), Status: cdbm.InterfaceStatusPending, CreatedBy: ifcRecovery.user.ID,
 	})
 	require.NoError(t, err)
+	// Device-less VPC Prefix Interfaces REST stores without the virtual function ID Core allocates.
+	addUnassignedVf := func(instance *cdbm.Instance) *cdbm.Interface {
+		ifc, cerr := ifcDAO.Create(ctx, nil, cdbm.InterfaceCreateInput{
+			InstanceID: instance.ID, VpcPrefixID: &ifcRecovery.vpcPrefix.ID, Status: cdbm.InterfaceStatusPending, CreatedBy: ifcRecovery.user.ID,
+		})
+		require.NoError(t, cerr)
+		return ifc
+	}
+	ifcUnassignedVfInst := ifcRecovery.addInstance(t, ctx, dbSession, "test-instance-unassigned-vf")
+	ifcUnassignedVfPhysical, err := ifcDAO.Create(ctx, nil, cdbm.InterfaceCreateInput{
+		InstanceID: ifcUnassignedVfInst.ID, VpcPrefixID: &ifcRecovery.vpcPrefix.ID, IsPhysical: true, Status: cdbm.InterfaceStatusPending, CreatedBy: ifcRecovery.user.ID,
+	})
+	require.NoError(t, err)
+	ifcUnassignedVf := addUnassignedVf(ifcUnassignedVfInst)
+	// Two such Interfaces have no reported ID that identifies either alone.
+	ifcAmbiguousVfInst := ifcRecovery.addInstance(t, ctx, dbSession, "test-instance-ambiguous-vf")
+	addUnassignedVf(ifcAmbiguousVfInst)
+	addUnassignedVf(ifcAmbiguousVfInst)
+	vpcPrefixFunctionConfig := func(functionType corev1.InterfaceFunctionType, virtualFunctionID *uint32) *corev1.InstanceInterfaceConfig {
+		return &corev1.InstanceInterfaceConfig{
+			FunctionType:      functionType,
+			NetworkDetails:    &corev1.InstanceInterfaceConfig_VpcPrefixId{VpcPrefixId: &corev1.VpcPrefixId{Value: ifcRecovery.vpcPrefix.ID.String()}},
+			VirtualFunctionId: virtualFunctionID,
+		}
+	}
 	_, err = dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE site_id = ?", time.Now().Add(-2*cutil.DefaultInventoryReceiptInterval), ifcRecovery.site.ID)
 	require.NoError(t, err)
 
@@ -2579,6 +2604,21 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		recoveryInstance(ifcObservedDeviceInst,
 			[]*corev1.InstanceInterfaceConfig{vpcPrefixConfigWithoutRecovery(corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, nil)},
 			[]*corev1.InstanceInterfaceStatus{{MacAddress: &recoveryMac, Device: cutil.GetPtr("BlueField")}}),
+		recoveryInstance(ifcUnassignedVfInst,
+			[]*corev1.InstanceInterfaceConfig{
+				vpcPrefixFunctionConfig(corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, nil),
+				vpcPrefixFunctionConfig(corev1.InterfaceFunctionType_VIRTUAL_FUNCTION, cutil.GetPtr(uint32(0))),
+			},
+			[]*corev1.InstanceInterfaceStatus{{MacAddress: &recoveryMac}, {MacAddress: &recoveryMac, VirtualFunctionId: cutil.GetPtr(uint32(0))}}),
+		recoveryInstance(ifcAmbiguousVfInst,
+			[]*corev1.InstanceInterfaceConfig{
+				vpcPrefixFunctionConfig(corev1.InterfaceFunctionType_VIRTUAL_FUNCTION, cutil.GetPtr(uint32(0))),
+				vpcPrefixFunctionConfig(corev1.InterfaceFunctionType_VIRTUAL_FUNCTION, cutil.GetPtr(uint32(1))),
+			},
+			[]*corev1.InstanceInterfaceStatus{
+				{MacAddress: &recoveryMac, VirtualFunctionId: cutil.GetPtr(uint32(0))},
+				{MacAddress: &recoveryMac, VirtualFunctionId: cutil.GetPtr(uint32(1))},
+			}),
 	}}
 	// reconciledToReady checks that the Site's status reached the Interface.
 	reconciledToReady := func(want *cdbm.Interface) func(*testing.T, []cdbm.Interface) {
@@ -2836,6 +2876,24 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				},
 				ifcCoreAllocatedVfInst.ID: reconciledToReady(ifcCoreAllocatedVf),
 				ifcObservedDeviceInst.ID:  reconciledToReady(ifcObservedDevice),
+				ifcUnassignedVfInst.ID: func(t *testing.T, interfaces []cdbm.Interface) {
+					require.Len(t, interfaces, 2)
+					for _, ifc := range interfaces {
+						assert.Equal(t, cdbm.InterfaceStatusReady, ifc.Status)
+						if ifc.ID == ifcUnassignedVf.ID {
+							assert.Equal(t, cutil.GetPtr(0), ifc.VirtualFunctionID)
+						} else {
+							assert.Equal(t, ifcUnassignedVfPhysical.ID, ifc.ID)
+						}
+					}
+				},
+				ifcAmbiguousVfInst.ID: func(t *testing.T, interfaces []cdbm.Interface) {
+					require.Len(t, interfaces, 2)
+					for _, ifc := range interfaces {
+						assert.Equal(t, cdbm.InterfaceStatusPending, ifc.Status)
+						assert.Nil(t, ifc.VirtualFunctionID)
+					}
+				},
 			},
 		},
 	}
@@ -3861,6 +3919,35 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			},
 			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
 				assert.Equal(t, &f.vpcPrefix.ID, ifc.VpcPrefixID)
+			},
+		},
+		{
+			name: "sets the virtual function ID Core allocated on the Interface REST stores without one",
+			config: func(f *interfaceRecoveryFixture) *corev1.InstanceInterfaceConfig {
+				ifc := vpcPrefixConfig(f)
+				ifc.FunctionType = corev1.InterfaceFunctionType_VIRTUAL_FUNCTION
+				ifc.VirtualFunctionId = cutil.GetPtr(uint32(0))
+				return ifc
+			},
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				return createInterface(t, ctx, dbSession, f, cdbm.InterfaceCreateInput{VpcPrefixID: &f.vpcPrefix.ID})
+			},
+			want: func(t *testing.T, f *interfaceRecoveryFixture, ifc *cdbm.Interface) {
+				assert.Equal(t, cutil.GetPtr(0), ifc.VirtualFunctionID)
+			},
+		},
+		{
+			name: "skips when more than one Interface without a virtual function ID could match",
+			config: func(f *interfaceRecoveryFixture) *corev1.InstanceInterfaceConfig {
+				ifc := vpcPrefixConfig(f)
+				ifc.FunctionType = corev1.InterfaceFunctionType_VIRTUAL_FUNCTION
+				ifc.VirtualFunctionId = cutil.GetPtr(uint32(0))
+				return ifc
+			},
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
+				createInterface(t, ctx, dbSession, f, cdbm.InterfaceCreateInput{VpcPrefixID: &f.vpcPrefix.ID})
+				createInterface(t, ctx, dbSession, f, cdbm.InterfaceCreateInput{VpcPrefixID: &f.vpcPrefix.ID})
+				return nil
 			},
 		},
 		{
