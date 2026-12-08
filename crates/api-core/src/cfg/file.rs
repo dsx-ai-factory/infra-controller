@@ -4706,6 +4706,9 @@ pub struct DpuConfig {
     /// BF3 GB200 under DPF v30.0.0's 64-parameter NVConfig limit. Runtime
     /// PFC/trust/ToS are not applied here. Default is false.
     ///
+    /// BF4 Astra flavors (`flavor_bf4_astra*`) ignore this flag; only BF3,
+    /// BF3 GB200, and generic BF4 DPUFlavor builders consume it.
+    ///
     /// Changing this flag (enable or disable) on an existing BF3, BF3 GB200,
     /// or generic-BF4 site changes NVConfig and the hash-derived DPUFlavor
     /// name, which triggers DPU reprovisioning.
