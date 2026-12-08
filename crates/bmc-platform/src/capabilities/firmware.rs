@@ -65,6 +65,11 @@ pub struct FirmwareUpload {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageUpdate {
     pub image_uri: String,
+    /// What the image updates. The standard driver sends only
+    /// [`FirmwareComponent::Unknown`], leaving the target to the image; a
+    /// BlueField also sends [`FirmwareComponent::DpuOs`] over HTTP to its
+    /// `DPU_OS` target. A driver refuses any other component with
+    /// [`PlatformError::Unsupported`] before sending a request.
     pub component: FirmwareComponent,
 }
 
@@ -127,6 +132,8 @@ pub trait Firmware<B: Bmc>: Send + Sync {
         self.standard().multipart_update(cx, upload).await
     }
 
+    /// Has the BMC fetch and install `update`, returning the Task it started.
+    /// See [`ImageUpdate::component`] for the components a driver accepts.
     async fn simple_update(
         &self,
         cx: &OpCx<'_, B>,

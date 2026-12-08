@@ -49,8 +49,9 @@ pub enum BackendFirmware<'a> {
 impl BackendFirmware<'_> {
     /// See [`Firmware::multipart_update`]. libredfish returns the id of the
     /// Task it started. libredfish has no multipart upload for a Lenovo GB300,
-    /// so as its firmware driver does, a BMC image goes to the `HttpPushUri`;
-    /// libredfish posts to a fixed URI, so only to a BMC that advertises it.
+    /// so as its firmware driver does, a BMC image or one that names its own
+    /// target goes to the `HttpPushUri`; libredfish posts to a fixed URI, so
+    /// only to a BMC that advertises it.
     pub async fn multipart_update(
         &self,
         file: &FirmwareFile,
@@ -87,8 +88,10 @@ impl BackendFirmware<'_> {
             .await
         {
             Err(RedfishError::NotSupported(_))
-                if file.component == FirmwareComponent::Bmc
-                    && client.std_redfish().vendor == Some(RedfishVendor::LenovoGB300) =>
+                if matches!(
+                    file.component,
+                    FirmwareComponent::Bmc | FirmwareComponent::Unknown
+                ) && client.std_redfish().vendor == Some(RedfishVendor::LenovoGB300) =>
             {
                 let service = client.get_update_service().await.map_err(platform_error)?;
                 if service.http_push_uri != "/redfish/v1/UpdateService" {
