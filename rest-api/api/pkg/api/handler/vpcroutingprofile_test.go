@@ -177,24 +177,6 @@ func TestGetVPCRoutingProfileHandler_Handle(t *testing.T) {
 }
 
 func TestUpdateVPCRoutingProfileHandler_Handle(t *testing.T) {
-	for _, rejected := range []bool{false, true} {
-		t.Run(map[bool]string{false: "Pending creation blocks profile mutation", true: "rejected creation blocks profile mutation"}[rejected], func(t *testing.T) {
-			f := newVPCRoutingProfileHandlerFixture(t)
-			dao := cdbm.NewVpcDAO(f.dbSession)
-			_, err := dao.Update(context.Background(), nil, cdbm.VpcUpdateInput{VpcID: f.vpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusPending)})
-			require.NoError(t, err)
-			message := "creation is pending"
-			if rejected {
-				_, err = dao.RejectCreation(context.Background(), f.vpc.ID)
-				require.NoError(t, err)
-				message = "creation has stopped"
-			}
-			response := f.request(t, context.Background(), http.MethodPatch, `{"ifVersionMatch":"V8-T1761856992374053","routingProfile":"EXTERNAL"}`)
-			assert.Equal(t, http.StatusConflict, response.Code)
-			assert.Contains(t, response.Body.String(), message)
-			assert.Empty(t, f.proxiedReqs)
-		})
-	}
 	cases := []struct {
 		name        string
 		body        string
@@ -325,24 +307,6 @@ func TestUpdateVPCRoutingProfileHandler_Handle(t *testing.T) {
 }
 
 func TestReleaseVPCInactiveVniHandler_Handle(t *testing.T) {
-	for _, rejected := range []bool{false, true} {
-		t.Run(map[bool]string{false: "Pending creation blocks release", true: "rejected creation blocks release"}[rejected], func(t *testing.T) {
-			f := newVPCRoutingProfileHandlerFixture(t)
-			dao := cdbm.NewVpcDAO(f.dbSession)
-			_, err := dao.Update(context.Background(), nil, cdbm.VpcUpdateInput{VpcID: f.vpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusPending)})
-			require.NoError(t, err)
-			message := "creation is pending"
-			if rejected {
-				_, err = dao.RejectCreation(context.Background(), f.vpc.ID)
-				require.NoError(t, err)
-				message = "creation has stopped"
-			}
-			response := f.request(t, context.Background(), http.MethodPost, `{"ifVersionMatch":"V8-T1761856992374053","expectedInactiveVni":10100}`)
-			assert.Equal(t, http.StatusConflict, response.Code)
-			assert.Contains(t, response.Body.String(), message)
-			assert.Empty(t, f.proxiedReqs)
-		})
-	}
 	t.Run("lost release reply preserves original retry and pending inspection", func(t *testing.T) {
 		f := newVPCRoutingProfileHandlerFixture(t)
 		body := `{"ifVersionMatch":"V8-T1761856992374053","expectedInactiveVni":10100}`

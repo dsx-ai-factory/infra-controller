@@ -636,8 +636,8 @@ type ForgeClient interface {
 	FindDomainLegacy(ctx context.Context, in *DomainSearchQueryLegacy, opts ...grpc.CallOption) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(ctx context.Context, in *VpcCreationRequest, opts ...grpc.CallOption) (*Vpc, error)
-	// Returns the committed VPC, or prevents this ID from being created and waits
-	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	// Deprecated: Do not use.
+	// DEPRECATED: VPC creation no longer persists cancellation tracking state.
 	CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error)
 	UpdateVpc(ctx context.Context, in *VpcUpdateRequest, opts ...grpc.CallOption) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old
@@ -2030,6 +2030,7 @@ func (c *forgeClient) CreateVpc(ctx context.Context, in *VpcCreationRequest, opt
 	return out, nil
 }
 
+// Deprecated: Do not use.
 func (c *forgeClient) CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CancelVpcCreationResponse)
@@ -7647,8 +7648,8 @@ type ForgeServer interface {
 	FindDomainLegacy(context.Context, *DomainSearchQueryLegacy) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(context.Context, *VpcCreationRequest) (*Vpc, error)
-	// Returns the committed VPC, or prevents this ID from being created and waits
-	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	// Deprecated: Do not use.
+	// DEPRECATED: VPC creation no longer persists cancellation tracking state.
 	CancelVpcCreation(context.Context, *CancelVpcCreationRequest) (*CancelVpcCreationResponse, error)
 	UpdateVpc(context.Context, *VpcUpdateRequest) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old

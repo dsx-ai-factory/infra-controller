@@ -337,6 +337,7 @@ impl TryFrom<rpc::forge::VpcCreationRequest> for NewVpc {
                 .map_err(|e: NetworkSecurityGroupIdParseError| {
                     RpcDataConversionError::InvalidNetworkSecurityGroupId(e.value())
                 })?,
+            default_nvlink_logical_partition_id: value.default_nvlink_logical_partition_id,
             routing_profile_type: None,
             routing_profile_overrides: value
                 .routing_profile_overrides
@@ -392,6 +393,7 @@ impl TryFrom<rpc::forge::VpcUpdateRequest> for UpdateVpc {
                 .map_err(|e: NetworkSecurityGroupIdParseError| {
                     RpcDataConversionError::InvalidNetworkSecurityGroupId(e.value())
                 })?,
+            default_nvlink_logical_partition_id: value.default_nvlink_logical_partition_id,
             routing_profile_overrides: value
                 .routing_profile_overrides
                 .map(TryInto::try_into)

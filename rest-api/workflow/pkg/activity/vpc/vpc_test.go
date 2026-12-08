@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
@@ -27,7 +26,6 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/extra/bundebug"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -898,7 +896,6 @@ func TestManageVpc_UpdateVpcsInDB(t *testing.T) {
 			}
 		})
 	}
-	t.Run("pending creation recovery", testManageVpcPendingCreation)
 }
 
 func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
@@ -953,6 +950,20 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 				tenantUser,
 				cdbm.VpcStatusReady,
 			)
+			nvllp, err := cdbm.NewNVLinkLogicalPartitionDAO(dbSession).Create(ctx, nil, cdbm.NVLinkLogicalPartitionCreateInput{
+				Name:      "test-nvllp",
+				TenantOrg: tenantOrg,
+				SiteID:    site.ID,
+				TenantID:  tenant.ID,
+				Status:    cdbm.NVLinkLogicalPartitionStatusReady,
+				CreatedBy: tenantUser.ID,
+			})
+			require.NoError(t, err)
+			vpc, err = cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
+				VpcID:                    vpc.ID,
+				NVLinkLogicalPartitionID: &nvllp.ID,
+			})
+			require.NoError(t, err)
 
 			var expectedNetworkSecurityGroupID *string
 			if tt.databaseHasReplacement {
@@ -965,7 +976,6 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 					cdbm.NetworkSecurityGroupStatusReady,
 					tenantUser,
 				)
-				var err error
 				vpc, err = cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
 					VpcID:                  vpc.ID,
 					NetworkSecurityGroupID: cutil.GetPtr(replacementNetworkSecurityGroup.ID),
@@ -999,10 +1009,12 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 			}).Return(workflowRun, nil).Once()
 
 			manager := ManageVpc{dbSession: dbSession}
-			err := manager.UpdateVpcMetadata(ctx, site.ID, temporalClient, vpc.ID, staleControllerVpc)
+			err = manager.UpdateVpcMetadata(ctx, site.ID, temporalClient, vpc.ID, staleControllerVpc)
 			require.NoError(t, err)
 			require.NotNil(t, capturedRequest)
 			assert.Equal(t, expectedNetworkSecurityGroupID, capturedRequest.NetworkSecurityGroupId)
+			require.NotNil(t, capturedRequest.DefaultNvlinkLogicalPartitionId)
+			assert.Equal(t, nvllp.ID.String(), capturedRequest.DefaultNvlinkLogicalPartitionId.Value)
 			temporalClient.AssertExpectations(t)
 			workflowRun.AssertExpectations(t)
 		})
@@ -1036,15 +1048,27 @@ func TestManageVpc_UpdateVpcsInDB_AutoCreatesAndRestores(t *testing.T) {
 	activeVni := uint32(202)
 	resolvedRouteTargetVni := uint32(4_001)
 	routingProfile := "INTERNAL"
+	powerResourceGroup := "recovered-power-group"
+	nvllp, err := cdbm.NewNVLinkLogicalPartitionDAO(dbSession).Create(ctx, nil, cdbm.NVLinkLogicalPartitionCreateInput{
+		Name:      "site-vpc-nvllp",
+		TenantOrg: tenantOrg,
+		SiteID:    site.ID,
+		TenantID:  tenant.ID,
+		Status:    cdbm.NVLinkLogicalPartitionStatusReady,
+		CreatedBy: tenantUser.ID,
+	})
+	require.NoError(t, err)
 
 	// Exercise symbolic desired state and concrete effective state; remaining fields provide recoverable inventory.
 	controllerVpc := &corev1.Vpc{
 		Id: &corev1.VpcId{Value: controllerVpcID.String()},
 		Config: &corev1.VpcConfig{
-			TenantOrganizationId:      tenantOrg,
-			NetworkVirtualizationType: &networkVirtualizationType,
-			SlaacEnabled:              cutil.GetPtr(true),
-			RoutingProfileType:        &routingProfile,
+			TenantOrganizationId:            tenantOrg,
+			NetworkVirtualizationType:       &networkVirtualizationType,
+			SlaacEnabled:                    cutil.GetPtr(true),
+			RoutingProfileType:              &routingProfile,
+			PowerResourceGroup:              &powerResourceGroup,
+			DefaultNvlinkLogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: nvllp.ID.String()},
 			RoutingProfileOverrides: &corev1.VpcRoutingProfileOverrides{
 				RouteTargetImports: &corev1.RouteTargets{
 					Values: []*corev1.RouteTarget{{Asn: 64_512, VniSelf: true}},
@@ -1124,6 +1148,10 @@ func TestManageVpc_UpdateVpcsInDB_AutoCreatesAndRestores(t *testing.T) {
 		assert.True(t, createdVpc.SlaacEnabled)
 		require.NotNil(t, createdVpc.RoutingProfile)
 		assert.Equal(t, "INTERNAL", *createdVpc.RoutingProfile)
+		require.NotNil(t, createdVpc.PowerResourceGroup)
+		assert.Equal(t, powerResourceGroup, *createdVpc.PowerResourceGroup)
+		require.NotNil(t, createdVpc.NVLinkLogicalPartitionID)
+		assert.Equal(t, nvllp.ID, *createdVpc.NVLinkLogicalPartitionID)
 		require.NotNil(t, createdVpc.Vni)
 		assert.Equal(t, 101, *createdVpc.Vni)
 		require.NotNil(t, createdVpc.ActiveVni)
@@ -1682,212 +1710,4 @@ func Test_VpcMetrics_Delete_NoDeleting(t *testing.T) {
 
 	// Verify NO metric was emitted (no deleting status found)
 	util.TestAssertMetricExistsTimes(t, reg, "nico_rest_workflow_vpc_operation_latency_seconds", 0, nil, 0)
-}
-
-// testManageVpcPendingCreation uses inventory to find candidates and a fresh Core
-// read to complete the original REST record, without reading creation history.
-func testManageVpcPendingCreation(t *testing.T) {
-	ctx := context.Background()
-	dbSession := testVPCInitDB(t)
-	defer dbSession.Close()
-	testVPCSetupSchema(t, dbSession)
-	providerUser := testVPCBuildUser(t, dbSession, uuid.NewString(), "provider-org", []string{"FORGE_PROVIDER_ADMIN"})
-	provider := testVPCSiteBuildInfrastructureProvider(t, dbSession, "provider", "provider-org", providerUser)
-	creator := testVPCBuildUser(t, dbSession, uuid.NewString(), "tenant-org", []string{"FORGE_TENANT_ADMIN"})
-	tenant := testVPCBuildTenant(t, dbSession, "tenant", "tenant-org", creator)
-	site := testVPCBuildSite(t, dbSession, provider, "site", providerUser)
-	cases := []struct {
-		name       string
-		inventory  string
-		current    string
-		rejected   bool
-		wantStatus string
-	}{
-		// A nonfinal page can recover creation, using the current Core result.
-		{name: "current Core match completes the original request", inventory: "matching", current: "matching", wantStatus: cdbm.VpcStatusReady},
-		// An old matching snapshot cannot authorize adoption after Core changed.
-		{name: "matching old inventory cannot adopt changed Core VPC", inventory: "matching", current: "changed", wantStatus: cdbm.VpcStatusPending},
-		// A stale mismatch is just a candidate too; only the fresh reply matters.
-		{name: "changed old inventory can recover a current match", inventory: "changed", current: "matching", wantStatus: cdbm.VpcStatusReady},
-		// Disappearance after the snapshot is not proof of creation or cancellation.
-		{name: "missing current Core VPC preserves Pending", inventory: "matching", current: "missing", wantStatus: cdbm.VpcStatusPending},
-		// A transport failure leaves the request available for a later pass.
-		{name: "failed Core refresh preserves Pending", inventory: "matching", current: "unavailable", wantStatus: cdbm.VpcStatusPending},
-		// A slow read must leave time to remove an unrelated absent Deleting VPC.
-		{name: "refresh timeout permits deletion reconciliation", inventory: "matching", current: "timeout", wantStatus: cdbm.VpcStatusPending},
-		// An unreadable reply must not fall back to the old inventory snapshot.
-		{name: "malformed Core refresh preserves Pending", inventory: "matching", current: "malformed", wantStatus: cdbm.VpcStatusPending},
-		// Absence is inconclusive even when the saved request is old.
-		{name: "absent inventory preserves Pending intent", wantStatus: cdbm.VpcStatusPending},
-		// The same UUID does not authorize adopting different creation inputs.
-		{name: "changed inventory preserves Pending intent", inventory: "changed", current: "changed", wantStatus: cdbm.VpcStatusPending},
-		// A known rejection must not adopt or modify another tenant's Core VPC.
-		{name: "rejected request cannot adopt an unrelated Core VPC", inventory: "unrelated", rejected: true, wantStatus: cdbm.VpcStatusError},
-		// Ordinary missing-inventory cleanup must retain the saved rejection.
-		{name: "aged absent rejected request keeps its proof and history", rejected: true, wantStatus: cdbm.VpcStatusError},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			id := uuid.New()
-			dao := cdbm.NewVpcDAO(dbSession)
-			saved, err := dao.Create(ctx, nil, cdbm.VpcCreateInput{
-				ID: &id, ControllerVpcID: &id, Name: tc.name, Org: tenant.Org,
-				TenantID: tenant.ID, SiteID: site.ID, InfrastructureProviderID: provider.ID,
-				Status: cdbm.VpcStatusPending, CreatedBy: *creator, Labels: map[string]string{"origin": "caller"},
-			})
-			require.NoError(t, err)
-			// Age the intent past ordinary inventory cleanup so time alone cannot
-			// erase the caller's record or turn absence into a failed creation.
-			_, err = dbSession.DB.NewUpdate().Model(saved).Set("created = ?", time.Now().Add(-24*time.Hour)).WherePK().Exec(ctx)
-			require.NoError(t, err)
-			if tc.rejected {
-				saved, err = dao.RejectCreation(ctx, id)
-				require.NoError(t, err)
-				require.NotNil(t, saved.CreationRejectedAt)
-			}
-			// Rejection updates this timestamp. Age it too so the ordinary stale-row
-			// grace period cannot hide an erroneous inventory cleanup or adoption.
-			_, err = dbSession.DB.NewUpdate().Model(saved).Set("updated = ?", time.Now().Add(-24*time.Hour)).WherePK().Exec(ctx)
-			require.NoError(t, err)
-
-			inventory := &corev1.VPCInventory{}
-			if tc.inventory != "" {
-				reported := saved.ToProto()
-				reported.Status = &corev1.VpcStatus{Vni: cutil.GetPtr(uint32(50001))}
-				switch tc.inventory {
-				case "matching":
-					inventory.InventoryPage = &corev1.InventoryPage{CurrentPage: 1, TotalPages: 2, TotalItems: 1, ItemIds: []string{id.String()}}
-				case "changed":
-					reported.Metadata.Name = "changed after Core commit"
-				case "unrelated":
-					reported.Config.TenantOrganizationId = "unrelated-tenant"
-				}
-				inventory.Vpcs = []*corev1.Vpc{reported}
-			}
-			var deletingID uuid.UUID
-			if tc.current == "timeout" {
-				deletingID = uuid.New()
-				_, err = dao.Create(ctx, nil, cdbm.VpcCreateInput{
-					ID: &deletingID, ControllerVpcID: &deletingID, Name: "unrelated deletion", Org: tenant.Org,
-					TenantID: tenant.ID, SiteID: site.ID, InfrastructureProviderID: provider.ID,
-					Status: cdbm.VpcStatusDeleting, CreatedBy: *creator,
-				})
-				require.NoError(t, err)
-				inventory.InventoryPage.TotalPages = 1
-			}
-			stc := &tmocks.Client{}
-			if tc.current != "" {
-				// The fresh read has a different VNI so even a matching inventory
-				// snapshot cannot accidentally supply the completed allocation.
-				current := saved.ToProto()
-				current.Status = &corev1.VpcStatus{Vni: cutil.GetPtr(uint32(50002))}
-				if tc.current == "changed" {
-					current.Metadata.Name = "replacement"
-				}
-				vpcs := &corev1.VpcList{Vpcs: []*corev1.Vpc{current}}
-				if tc.current == "missing" {
-					vpcs.Vpcs = nil
-				}
-				encoded, err := protojson.Marshal(vpcs)
-				require.NoError(t, err)
-				if tc.current == "malformed" {
-					encoded = []byte("not JSON")
-				}
-				var lookupErr error
-				switch tc.current {
-				case "unavailable":
-					lookupErr = fmt.Errorf("Core unavailable")
-				case "timeout":
-					lookupErr = context.DeadlineExceeded
-				}
-				run := &tmocks.WorkflowRun{}
-				stc.On("ExecuteWorkflow", mock.Anything, mock.MatchedBy(func(options client.StartWorkflowOptions) bool {
-					return options.TaskQueue == queue.SiteTaskQueue && options.WorkflowExecutionTimeout == 5*time.Second
-				}), grpcproxy.Core.WorkflowName, mock.MatchedBy(func(request grpcproxy.Request) bool {
-					var decoded corev1.VpcsByIdsRequest
-					err := protojson.Unmarshal(request.RequestJSON, &decoded)
-					return err == nil && request.FullMethod == corev1.Forge_FindVpcsByIds_FullMethodName &&
-						len(decoded.VpcIds) == 1 && decoded.VpcIds[0].Value == id.String()
-				})).Return(run, nil).Once()
-				run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-					refreshCtx := args.Get(0).(context.Context)
-					deadline, bounded := refreshCtx.Deadline()
-					require.True(t, bounded, "inventory refresh must have a deadline")
-					require.LessOrEqual(t, time.Until(deadline), 5*time.Second)
-					if tc.current == "timeout" {
-						<-refreshCtx.Done()
-					}
-					args.Get(1).(*grpcproxy.Response).ResponseJSON = encoded
-				}).Return(lookupErr).Once()
-				t.Cleanup(func() { run.AssertExpectations(t) })
-			}
-			pool := testTemporalSiteClientPool(t)
-			pool.IDClientMap[site.ID.String()] = stc
-			manager := NewManageVpc(dbSession, pool, nil)
-			_, err = manager.UpdateVpcsInDB(ctx, site.ID, inventory)
-			require.NoError(t, err)
-
-			if tc.current == "timeout" {
-				// The refresh deadline must not expire the context used for cleanup.
-				_, readErr := dao.GetByID(ctx, nil, deletingID, nil)
-				require.ErrorIs(t, readErr, cdb.ErrDoesNotExist)
-			}
-
-			// Reload the original row: its status may change, but its caller and
-			// request metadata must survive inventory recovery unchanged.
-			actual, err := dao.GetByID(ctx, nil, id, nil)
-			require.NoError(t, err)
-			assert.Equal(t, saved.CreatedBy, actual.CreatedBy)
-			assert.Equal(t, saved.Name, actual.Name)
-			assert.Equal(t, saved.Labels, actual.Labels)
-			assert.Equal(t, tc.wantStatus, actual.Status)
-			assert.Equal(t, saved.CreationRejectedAt, actual.CreationRejectedAt)
-			assert.False(t, actual.IsMissingOnSite)
-			details, _, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{id.String()}}, cdbp.PageInput{})
-			require.NoError(t, err)
-			if tc.wantStatus == cdbm.VpcStatusReady {
-				require.NotNil(t, actual.ActiveVni)
-				assert.Equal(t, 50002, *actual.ActiveVni)
-				require.Len(t, details, 1)
-				assert.Equal(t, cdbm.VpcStatusReady, details[0].Status)
-			} else {
-				assert.Nil(t, actual.ActiveVni)
-				if tc.rejected {
-					require.Len(t, details, 1)
-					assert.Equal(t, "VPC creation has stopped", *details[0].Message)
-				} else {
-					assert.Empty(t, details)
-				}
-			}
-
-			if tc.inventory == "unrelated" {
-				// Rejection also prevents outbound metadata correction or restoration
-				// of this REST row from another tenant's Core object.
-				unrelated := proto.Clone(inventory.Vpcs[0]).(*corev1.Vpc)
-				require.NoError(t, manager.UpdateVpcMetadata(ctx, site.ID, stc, id, inventory.Vpcs[0]))
-				assert.True(t, proto.Equal(unrelated, inventory.Vpcs[0]))
-			}
-			// Refresh uses a new read workflow, never the creation's retained history.
-			stc.AssertNotCalled(t, "DescribeWorkflowExecution", mock.Anything, mock.Anything, mock.Anything)
-			stc.AssertNotCalled(t, "GetWorkflowHistory", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-			stc.AssertExpectations(t)
-			if tc.current == "" {
-				assert.Empty(t, stc.Calls)
-			}
-			require.NoError(t, dao.DeleteByID(ctx, nil, id))
-			if tc.inventory == "unrelated" {
-				inventory.Vpcs[0].Config.TenantOrganizationId = saved.Org
-				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Vpc)(nil), id)
-				_, err = manager.UpdateVpcsInDB(ctx, site.ID, inventory)
-				require.NoError(t, err)
-				rows, _, err := dao.GetAll(ctx, nil, cdbm.VpcFilterInput{VpcIDs: []uuid.UUID{id}, IncludeDeleted: true}, cdbp.PageInput{}, nil)
-				require.NoError(t, err)
-				require.Len(t, rows, 1)
-				assert.NotNil(t, rows[0].Deleted)
-				assert.Equal(t, saved.CreationRejectedAt, rows[0].CreationRejectedAt)
-				assert.Equal(t, saved.Name, rows[0].Name)
-				assert.Empty(t, stc.Calls)
-			}
-		})
-	}
 }

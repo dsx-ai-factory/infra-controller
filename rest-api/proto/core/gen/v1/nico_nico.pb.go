@@ -14146,8 +14146,6 @@ type VpcCreationRequest struct {
 	// An existing ID found during admission fails ALREADY_EXISTS before
 	// allocation preparation. Concurrent insertion remains subject to uniqueness
 	// enforcement when the VPC is persisted.
-	// CancelVpcCreation also reserves cancelled IDs. Reusing one returns
-	// FAILED_PRECONDITION before allocation preparation; choose a new ID.
 	Id       *VpcId    `protobuf:"bytes,6,opt,name=id,proto3,oneof" json:"id,omitempty"`
 	Metadata *Metadata `protobuf:"bytes,12,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	// The desired NSG ID and version for a VPC
@@ -91971,7 +91969,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	" ComponentFirmwareLocalStageState\x124\n" +
 	"0COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_UNSPECIFIED\x10\x00\x12/\n" +
 	"+COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_QUEUED\x10\x01\x123\n" +
-	"/COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_SUBMITTING\x10\x022\xe4\xa2\x03\n" +
+	"/COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_SUBMITTING\x10\x022\xe9\xa2\x03\n" +
 	"\x05Forge\x122\n" +
 	"\aVersion\x12\x15.forge.VersionRequest\x1a\x10.forge.BuildInfo\x12J\n" +
 	"\rGetRmsVersion\x12\x1b.forge.GetRmsVersionRequest\x1a\x1c.forge.GetRmsVersionResponse\x12P\n" +
@@ -91987,8 +91985,8 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x12DeleteDomainLegacy\x12\x1b.forge.DomainDeletionLegacy\x1a!.forge.DomainDeletionResultLegacy\"\x03\x88\x02\x01\x12P\n" +
 	"\x10FindDomainLegacy\x12\x1e.forge.DomainSearchQueryLegacy\x1a\x17.forge.DomainListLegacy\"\x03\x88\x02\x01\x122\n" +
 	"\tCreateVpc\x12\x19.forge.VpcCreationRequest\x1a\n" +
-	".forge.Vpc\x12V\n" +
-	"\x11CancelVpcCreation\x12\x1f.forge.CancelVpcCreationRequest\x1a .forge.CancelVpcCreationResponse\x12<\n" +
+	".forge.Vpc\x12[\n" +
+	"\x11CancelVpcCreation\x12\x1f.forge.CancelVpcCreationRequest\x1a .forge.CancelVpcCreationResponse\"\x03\x88\x02\x01\x12<\n" +
 	"\tUpdateVpc\x12\x17.forge.VpcUpdateRequest\x1a\x16.forge.VpcUpdateResult\x12X\n" +
 	"\x17ChangeVpcRoutingProfile\x12%.forge.VpcChangeRoutingProfileRequest\x1a\x16.forge.VpcRoutingState\x12`\n" +
 	"\x15ReleaseVpcInactiveVni\x12#.forge.VpcReleaseInactiveVniRequest\x1a\".forge.VpcReleaseInactiveVniResult\x12f\n" +
