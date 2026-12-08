@@ -19801,7 +19801,7 @@ type ExpectedRackGroupMember struct {
 	Manufacturer string `protobuf:"bytes,2,opt,name=manufacturer,proto3" json:"manufacturer,omitempty"`
 	// Non-blank external inventory identifier.
 	Id string `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
-	// Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+	// Optional rack-unit (U) position. Zero is valid.
 	Position      *uint32 `protobuf:"varint,5,opt,name=position,proto3,oneof" json:"position,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
