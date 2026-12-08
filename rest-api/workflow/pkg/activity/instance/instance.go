@@ -1620,14 +1620,6 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 			return nil, nil
 		}
 
-		nvlifcDAO := cdbm.NewNVLinkInterfaceDAO(mi.dbSession)
-		nvlifcs, _, serr := nvlifcDAO.GetAll(ctx, tx, cdbm.NVLinkInterfaceFilterInput{
-			InstanceIDs:    []uuid.UUID{instance.ID},
-			IncludeDeleted: true,
-		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if serr != nil {
-			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to retrieve NVLink Interfaces, DB error: %w", serr)
-		}
 		partition, perr := cdbm.NewNVLinkLogicalPartitionDAO(mi.dbSession).GetByID(ctx, tx, partitionID, nil)
 		if perr != nil {
 			if perr == cdb.ErrDoesNotExist {
@@ -1640,13 +1632,21 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 			logger.Warn().Msg("unable to recover NVLink Interface: NVLink Logical Partition ownership or Site differs from Instance")
 			return nil, nil
 		}
+
+		nvlifcDAO := cdbm.NewNVLinkInterfaceDAO(mi.dbSession)
+		nvlifcs, _, serr := nvlifcDAO.GetAll(ctx, tx, cdbm.NVLinkInterfaceFilterInput{
+			InstanceIDs:               []uuid.UUID{instance.ID},
+			NVLinkLogicalPartitionIDs: []uuid.UUID{partitionID},
+			DeviceInstances:           []int{deviceInstance},
+			IncludeDeleted:            true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to retrieve NVLink Interfaces, DB error: %w", serr)
+		}
 		// A non-Deleting active row takes precedence over a Deleting duplicate of the same binding.
 		var active, deleted *cdbm.NVLinkInterface
 		for i := range nvlifcs {
 			nvlifc := &nvlifcs[i]
-			if nvlifc.NVLinkLogicalPartitionID != partitionID || nvlifc.DeviceInstance != deviceInstance {
-				continue
-			}
 			if nvlifc.Deleted == nil {
 				if active == nil || active.Status == cdbm.NVLinkInterfaceStatusDeleting {
 					active = nvlifc
