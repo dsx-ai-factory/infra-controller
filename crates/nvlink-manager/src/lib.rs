@@ -190,22 +190,23 @@ impl MulticastResize {
 }
 
 /// Splits resizes into those that fit the domain's free multicast groups and those
-/// that do not. Shrinks are taken first: each releases the difference between its old
-/// and new limit. A grow fits when its new limit is no more than what is free plus the
-/// limit it releases by being deleted; a partition whose current limit is unknown is
-/// assumed to release nothing.
+/// that do not. `available` is what NMX-C reports free less what this pass's other
+/// creates will take, and can be negative when those creates already need more.
+///
+/// A resize fits when its new limit is no more than what is free plus the limit its
+/// own partition gives up by being deleted; a partition whose current limit is
+/// unknown is assumed to give up nothing. Groups a shrink gives up are never counted
+/// for another resize: they are only free once that shrink's delete succeeds, which
+/// the plan cannot know, so a grow that needs them waits for the next pass.
 fn resizes_within_budget(
-    mut resizes: Vec<MulticastResize>,
-    available: u32,
+    resizes: Vec<MulticastResize>,
+    mut available: i64,
 ) -> (Vec<MulticastResize>, Vec<MulticastResize>) {
-    resizes.sort_by_key(|resize| resize.direction() != MulticastResizeDirection::Shrink);
-    let mut available = u64::from(available);
     let (mut fit, mut refused) = (Vec::new(), Vec::new());
     for resize in resizes {
-        let released = u64::from(resize.granted.unwrap_or(0));
-        let needed = u64::from(resize.allowed);
-        if needed <= available + released {
-            available = available + released - needed;
+        let extra = i64::from(resize.allowed) - i64::from(resize.granted.unwrap_or(0));
+        if extra <= available {
+            available -= extra.max(0);
             fit.push(resize);
         } else {
             refused.push(resize);
@@ -641,7 +642,9 @@ struct NmxcPartitionOperation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReplacedPartition {
-    nmx_c_partition_id: u32,
+    /// The partition deleted to make way for this create. `None` when resuming a
+    /// resize whose creates all failed on an earlier pass, after the delete.
+    nmx_c_partition_id: Option<u32>,
     /// The limit the replaced partition held; 0 when it was not known.
     multicast_groups_limit: u32,
 }
@@ -1296,20 +1299,14 @@ impl PartitionProcessingContext {
         resizes
     }
 
-    /// Replaces the operations queued for the resized partition with a delete and a
-    /// create of the same GPUs at the new limit.
+    /// Queues a delete of the resized partition and a create of the same GPUs at the
+    /// new limit. A membership update already queued for the partition stays: it is
+    /// skipped if the delete succeeds, and runs at the old limit if NMX-C refuses it.
     fn queue_multicast_resize(&mut self, resize: &MulticastResize) {
         let operations = self
             .nmx_c_operations
             .entry(resize.logical_partition_id)
             .or_default();
-        operations.retain(|operation| {
-            !matches!(
-                operation.operation_type,
-                NmxcPartitionOperationType::Update(id) | NmxcPartitionOperationType::Remove(id)
-                    if id == resize.nmx_c_partition_id
-            )
-        });
         operations.push(NmxcPartitionOperation {
             domain_uuid: Some(resize.domain_uuid),
             operation_type: NmxcPartitionOperationType::Remove(resize.nmx_c_partition_id),
@@ -1330,7 +1327,7 @@ impl PartitionProcessingContext {
             ),
             db_partition_id: None,
             replaces: Some(ReplacedPartition {
-                nmx_c_partition_id: resize.nmx_c_partition_id,
+                nmx_c_partition_id: Some(resize.nmx_c_partition_id),
                 multicast_groups_limit: resize.granted.unwrap_or(0),
             }),
             multicast_groups_limit: Some(resize.allowed),
@@ -1855,6 +1852,11 @@ pub struct NvlPartitionMonitor {
     /// Consecutive checked passes each physical partition row was missing
     /// from NMX-C, for the debounced removal of stale rows.
     stale_partitions: Mutex<StalePartitionTracker>,
+    /// Resizes whose partition was deleted but every create after it failed, by domain
+    /// and logical partition, with the limit the deleted partition held. A later pass
+    /// creating the partition again falls back to that limit, then to no multicast
+    /// groups, as the resize would have. Kept per process, like `stale_partitions`.
+    interrupted_resizes: Mutex<HashMap<(NvLinkDomainId, NvLinkLogicalPartitionId), u32>>,
 }
 
 pub struct NvLinkManager {
@@ -2074,6 +2076,7 @@ impl NvlPartitionMonitor {
             group_states: Mutex::new(HashMap::new()),
             rack_unreachable: Mutex::new(RackUnreachableTracker::default()),
             stale_partitions: Mutex::new(StalePartitionTracker::default()),
+            interrupted_resizes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -3493,6 +3496,7 @@ impl NvlPartitionMonitor {
             managed_host_snapshots,
             metrics,
         )?;
+        self.resume_interrupted_resizes(&mut partition_processing_context, domain_uuid);
         let resize_deferred = self
             .queue_multicast_resizes(
                 nmxc_client,
@@ -4507,6 +4511,40 @@ impl NvlPartitionMonitor {
         Ok(())
     }
 
+    /// Gives this pass's creates of partitions whose resize was interrupted the old
+    /// limit as a fallback, so the GPUs get a partition even when the new limit still
+    /// does not fit.
+    fn resume_interrupted_resizes(
+        &self,
+        partition_ctx: &mut PartitionProcessingContext,
+        domain_uuid: NvLinkDomainId,
+    ) {
+        let interrupted = self
+            .interrupted_resizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if interrupted.is_empty() {
+            return;
+        }
+        for (logical_partition_id, operations) in &mut partition_ctx.nmx_c_operations {
+            let Some(&multicast_groups_limit) =
+                interrupted.get(&(domain_uuid, *logical_partition_id))
+            else {
+                continue;
+            };
+            for operation in operations.iter_mut().filter(|operation| {
+                matches!(operation.operation_type, NmxcPartitionOperationType::Create)
+                    && operation.replaces.is_none()
+                    && operation.domain_uuid == Some(domain_uuid)
+            }) {
+                operation.replaces = Some(ReplacedPartition {
+                    nmx_c_partition_id: None,
+                    multicast_groups_limit,
+                });
+            }
+        }
+    }
+
     /// Recreates the domain's opted-in partitions whose multicast groups limit no longer
     /// matches their GPU count, as far as the domain's free multicast groups allow.
     /// Returns whether a partition was left as it is for lack of free groups, so the
@@ -4537,10 +4575,10 @@ impl NvlPartitionMonitor {
             .await
         {
             Ok(state) => {
-                // Creates already queued this pass draw on the same free groups.
-                let available = state
-                    .available_multicast_groups
-                    .saturating_sub(partition_ctx.multicast_groups_of_queued_creates());
+                // Creates already queued this pass draw on the same free groups; a
+                // shortfall is kept, so no resize can take groups they need.
+                let available = i64::from(state.available_multicast_groups)
+                    - i64::from(partition_ctx.multicast_groups_of_queued_creates());
                 let (fit, refused) = resizes_within_budget(resizes, available);
                 (fit, refused, MulticastResizeOutcome::NoBudget)
             }
@@ -4595,14 +4633,23 @@ impl NvlPartitionMonitor {
         // Partitions deleted this pass, so a resize's create runs only after its delete.
         let mut deleted_partitions: HashSet<u32> = HashSet::new();
         for (logical_partition_id, mut operation) in ordered_nmx_c_operations(nmx_c_operations) {
-            if let Some(replaced) = operation.replaces
-                && !deleted_partitions.contains(&replaced.nmx_c_partition_id)
+            if let Some(ReplacedPartition {
+                nmx_c_partition_id: Some(replaced_id),
+                ..
+            }) = operation.replaces
+                && !deleted_partitions.contains(&replaced_id)
             {
                 tracing::warn!(
                     nvlink_logical_partition_id = %logical_partition_id,
-                    nmx_c_partition_id = replaced.nmx_c_partition_id,
+                    nmx_c_partition_id = replaced_id,
                     "Not recreating NVLink partition at its new multicast groups limit: its delete did not succeed",
                 );
+                continue;
+            }
+            // A resize deleted this partition and recreates it with the updated GPUs.
+            if let NmxcPartitionOperationType::Update(nmx_c_partition_id) = operation.operation_type
+                && deleted_partitions.contains(&nmx_c_partition_id)
+            {
                 continue;
             }
             {
@@ -4710,6 +4757,17 @@ impl NvlPartitionMonitor {
                                         granted_multicast_groups_limit = Some(fallback);
                                         restored = Ok(());
                                     }
+                                }
+                                if restored.is_err()
+                                    && let Some(domain_uuid) = operation.domain_uuid
+                                {
+                                    self.interrupted_resizes
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(
+                                            (domain_uuid, logical_partition_id),
+                                            replaced.multicast_groups_limit,
+                                        );
                                 }
                                 restored
                             }
@@ -4858,6 +4916,14 @@ impl NvlPartitionMonitor {
                         operation.operation_type
                     {
                         deleted_partitions.insert(nmx_c_partition_id);
+                    }
+                    if matches!(operation.operation_type, NmxcPartitionOperationType::Create)
+                        && let Some(domain_uuid) = operation.domain_uuid
+                    {
+                        self.interrupted_resizes
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&(domain_uuid, logical_partition_id));
                     }
                     if matches!(operation.operation_type, NmxcPartitionOperationType::Create) {
                         operation.multicast_groups_limit = granted_multicast_groups_limit;
@@ -6002,9 +6068,19 @@ mod scaled_multicast_limit_tests {
                     expect: (vec![], vec![1]),
                 },
                 Check {
-                    scenario: "a shrink frees groups for a grow planned before it",
+                    scenario: "a grow cannot use the groups a shrink in the same pass gives up",
                     input: (vec![resize(Some(28), 56, 1), resize(Some(908), 452, 2)], 0),
-                    expect: (vec![2, 1], vec![]),
+                    expect: (vec![2], vec![1]),
+                },
+                Check {
+                    scenario: "a shortfall of other creates is kept: a shrink covering it fits, a grow does not",
+                    input: (vec![resize(Some(56), 28, 1), resize(Some(28), 56, 2)], -28),
+                    expect: (vec![1], vec![2]),
+                },
+                Check {
+                    scenario: "a shrink that does not cover the shortfall is refused",
+                    input: (vec![resize(Some(56), 28, 1)], -40),
+                    expect: (vec![], vec![1]),
                 },
                 Check {
                     scenario: "a partition of unknown limit is assumed to free nothing",
@@ -6277,6 +6353,7 @@ mod scaled_multicast_limit_tests {
         assert_eq!(
             queued,
             vec![
+                ("Update(7)".to_string(), vec![1, 2], None, None),
                 (
                     "Remove(7)".to_string(),
                     vec![],
@@ -6537,7 +6614,7 @@ mod multicast_resize_execution_tests {
         // Room for the old limit only.
         nmxc.set_multicast_groups_budget(Some(28));
         let replaced = ReplacedPartition {
-            nmx_c_partition_id: old_id,
+            nmx_c_partition_id: Some(old_id),
             multicast_groups_limit: 28,
         };
         let mut metrics = NvlPartitionMonitorMetrics::new();
@@ -6590,7 +6667,7 @@ mod multicast_resize_execution_tests {
                         vec![1, 2],
                         Some(56),
                         Some(ReplacedPartition {
-                            nmx_c_partition_id: 4242,
+                            nmx_c_partition_id: Some(4242),
                             multicast_groups_limit: 28,
                         }),
                     )],
@@ -6601,6 +6678,156 @@ mod multicast_resize_execution_tests {
             .unwrap();
         assert!(skipped.is_empty());
         assert_eq!(nmxc.partitions().len(), 1);
+        join_set.shutdown().await;
+    }
+
+    async fn create_listed(nmxc: &mut NmxcSimClient, name: &str, gpus: &[u64], limit: u32) -> u32 {
+        nmxc.create_partition(nmx_c_create_partition_request(
+            name.to_string(),
+            gpus,
+            limit,
+        ))
+        .await
+        .unwrap();
+        nmxc.get_partition_info_list(GetPartitionInfoListRequest {
+            context: None,
+            partition_id_list: vec![],
+            partition_name_list: vec![name.to_string()],
+            gateway_id: NMX_C_GATEWAY_ID.into(),
+        })
+        .await
+        .unwrap()
+        .partition_info_list[0]
+            .partition_id
+            .unwrap()
+            .partition_id
+    }
+
+    /// When a resize's delete succeeds, the partition's membership update queued in
+    /// the same pass is not sent: the create carries the updated GPUs.
+    #[carbide_macros::sqlx_test]
+    async fn an_update_of_a_deleted_partition_is_skipped(pool: sqlx::PgPool) {
+        let (monitor, mut join_set) = monitor(&pool).await;
+        let logical_partition_id = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xa));
+        let mut nmxc = NmxcSimClient::default();
+        let old_id = create_listed(&mut nmxc, "old", &[1, 2], 28).await;
+        let mut metrics = NvlPartitionMonitorMetrics::new();
+
+        let completed = monitor
+            .execute_nmx_c_operations(
+                &mut nmxc,
+                HashMap::from([(
+                    logical_partition_id,
+                    vec![
+                        operation(
+                            NmxcPartitionOperationType::Update(old_id),
+                            "old",
+                            vec![1, 2, 3],
+                            None,
+                            None,
+                        ),
+                        operation(
+                            NmxcPartitionOperationType::Remove(old_id),
+                            "old",
+                            vec![],
+                            None,
+                            None,
+                        ),
+                        operation(
+                            NmxcPartitionOperationType::Create,
+                            "new",
+                            vec![1, 2, 3],
+                            Some(40),
+                            Some(ReplacedPartition {
+                                nmx_c_partition_id: Some(old_id),
+                                multicast_groups_limit: 28,
+                            }),
+                        ),
+                    ],
+                )]),
+                &mut metrics,
+            )
+            .await
+            .unwrap();
+
+        let ran: Vec<String> = completed[&logical_partition_id]
+            .iter()
+            .map(|op| format!("{:?}", op.operation_type))
+            .collect();
+        assert_eq!(ran, vec![format!("Remove({old_id})"), "Create".to_string()]);
+        assert_eq!(nmxc.partitions().len(), 1);
+        assert_eq!(nmxc.partitions()[0].1, vec![1, 2, 3]);
+        join_set.shutdown().await;
+    }
+
+    /// A resize whose creates all fail after its delete is resumed on a later pass:
+    /// that pass's create of the partition falls back to the old limit.
+    #[carbide_macros::sqlx_test]
+    async fn an_interrupted_resize_resumes_at_the_old_limit(pool: sqlx::PgPool) {
+        let (monitor, mut join_set) = monitor(&pool).await;
+        let logical_partition_id = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xa));
+        let domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        // Every create after the setup one fails.
+        let mut nmxc = NmxcSimClient::with_fail_after_n_creates(1);
+        let old_id = create_listed(&mut nmxc, "old", &[1, 2], 28).await;
+        let resize_create = |replaces| NmxcPartitionOperation {
+            domain_uuid: Some(domain),
+            ..operation(
+                NmxcPartitionOperationType::Create,
+                "new",
+                vec![1, 2],
+                Some(56),
+                replaces,
+            )
+        };
+        let mut metrics = NvlPartitionMonitorMetrics::new();
+
+        monitor
+            .execute_nmx_c_operations(
+                &mut nmxc,
+                HashMap::from([(
+                    logical_partition_id,
+                    vec![
+                        operation(
+                            NmxcPartitionOperationType::Remove(old_id),
+                            "old",
+                            vec![],
+                            None,
+                            None,
+                        ),
+                        resize_create(Some(ReplacedPartition {
+                            nmx_c_partition_id: Some(old_id),
+                            multicast_groups_limit: 28,
+                        })),
+                    ],
+                )]),
+                &mut metrics,
+            )
+            .await
+            .unwrap();
+        assert!(nmxc.partitions().is_empty(), "every create failed");
+
+        // A later pass queues a plain scaled create; room for the old limit only.
+        let mut nmxc = NmxcSimClient::default();
+        nmxc.set_multicast_groups_budget(Some(28));
+        let mut ctx = PartitionProcessingContext::new(Vec::new(), &[], Vec::new(), HashMap::new());
+        ctx.nmx_c_operations
+            .insert(logical_partition_id, vec![resize_create(None)]);
+        monitor.resume_interrupted_resizes(&mut ctx, domain);
+        let completed = monitor
+            .execute_nmx_c_operations(&mut nmxc, ctx.nmx_c_operations, &mut metrics)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            completed[&logical_partition_id][0].multicast_groups_limit,
+            Some(28)
+        );
+        assert_eq!(nmxc.partitions()[0].1, vec![1, 2]);
+        assert!(
+            monitor.interrupted_resizes.lock().unwrap().is_empty(),
+            "a successful create ends the recovery"
+        );
         join_set.shutdown().await;
     }
 }

@@ -471,7 +471,7 @@ pub(super) enum MulticastResizeOutcome {
     log = dynamic,
     metric = counter,
     message = dynamic,
-    describe = "Number of times a partition monitor pass found an opted-in NVLink partition whose multicast groups limit no longer matched its GPU count, by direction and outcome; a partition that is not resized is counted again on each pass that checks it"
+    describe = "Number of resize decisions the partition monitor made for opted-in NVLink partitions whose multicast groups limit no longer matched their GPU count, by direction and outcome (queued, no_budget, budget_unknown); queued means a delete and a create were queued, which can still fail, and a partition not resized is counted again on each pass that checks it"
 )]
 pub(super) struct NvlPartitionMulticastResize {
     #[label]
