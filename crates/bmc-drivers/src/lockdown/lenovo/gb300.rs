@@ -39,7 +39,7 @@ const HOST: &[LockedAttribute] = &[LockedAttribute {
 
 #[async_trait]
 impl<B: Bmc> Lockdown<B> for Gb300Lockdown {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new(
             HOST.iter()
                 .map(|attribute| BiosAttributePattern::Exact(attribute.key)),

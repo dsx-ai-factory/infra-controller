@@ -119,11 +119,7 @@ fn expected_settings(
             .attributes
             .insert(BOOT_MODE.to_string(), json!("Uefi"));
     }
-    let mut profile = profile.clone();
-    for key in [BOOT_MODE, SET_BOOT_ORDER_ENABLED, SET_BOOT_ORDER_DISABLED] {
-        profile.attributes.remove(key);
-    }
-    with_profile(expected, &profile)
+    with_profile(expected, profile, &reserved())
 }
 
 /// Whether `BootMode` must be written: only when reported as something other
@@ -151,16 +147,20 @@ fn staged_settings(
     expected: &BiosSettings,
     nic_slot: &str,
 ) -> BiosSettings {
-    let mut writes = settings([
-        (SET_BOOT_ORDER_ENABLED, json!(nic_slot)),
-        (SET_BOOT_ORDER_DISABLED, json!("")),
-    ]);
+    let mut writes = expected.clone();
+    writes.attributes.extend(
+        settings([
+            (SET_BOOT_ORDER_ENABLED, json!(nic_slot)),
+            (SET_BOOT_ORDER_DISABLED, json!("")),
+        ])
+        .attributes,
+    );
     if needs_uefi_boot_mode(current) {
         writes
             .attributes
             .insert(BOOT_MODE.to_string(), json!("Uefi"));
     }
-    with_profile(writes, expected)
+    writes
 }
 
 /// Changes the UEFI password inside a configuration job, which iDRAC requires
@@ -179,6 +179,22 @@ where
     dell::create_bios_config_job(cx).await
 }
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        exact(ATTRIBUTES).chain(
+            [
+                OLDER_SERIAL_COMM.name,
+                OLDER_SERIAL_PORT_ADDRESS.name,
+                HTTP_DEVICE_INTERFACE,
+                SET_BOOT_ORDER_ENABLED,
+                SET_BOOT_ORDER_DISABLED,
+                BOOT_MODE,
+            ]
+            .map(BiosAttributePattern::Exact),
+        ),
+    )
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for IdracBios
 where
@@ -188,20 +204,8 @@ where
         &StandardBios
     }
 
-    fn fixed_settings(&self) -> FixedBiosSettings {
-        FixedBiosSettings::new(
-            exact(ATTRIBUTES).chain(
-                [
-                    OLDER_SERIAL_COMM.name,
-                    OLDER_SERIAL_PORT_ADDRESS.name,
-                    HTTP_DEVICE_INTERFACE,
-                    SET_BOOT_ORDER_ENABLED,
-                    SET_BOOT_ORDER_DISABLED,
-                    BOOT_MODE,
-                ]
-                .map(BiosAttributePattern::Exact),
-            ),
-        )
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     /// Stages every setting as one configuration job, unless all are
@@ -517,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_settings_win_over_the_profile() {
+    fn reserved_attributes_win_over_the_profile() {
         let current = BiosSettings::default();
         let profile: BiosSettings = serde_json::from_value(json!({"attributes": {
             "SriovGlobalEnable": "Disabled",

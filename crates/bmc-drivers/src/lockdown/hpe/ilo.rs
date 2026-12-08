@@ -93,7 +93,7 @@ async fn set_bmc<B: Bmc>(cx: &OpCx<'_, B>, enabled: bool) -> Result<DriverOutcom
 
 #[async_trait]
 impl<B: Bmc> Lockdown<B> for IloLockdown {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new([BiosAttributePattern::Exact(USB_BOOT)])
     }
 

@@ -30,7 +30,7 @@ pub(in crate::console) const ATTRS: &[AttrExpectation] = &[
 
 #[async_trait]
 impl<B: Bmc> Console<B> for MegaRacConsole {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         fixed_settings(ATTRS)
     }
 

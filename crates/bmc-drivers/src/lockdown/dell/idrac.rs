@@ -145,7 +145,7 @@ impl<B: Bmc> Lockdown<B> for IdracLockdown
 where
     B::Error: ActionError,
 {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new(
             [IN_BAND_MANAGEABILITY, UEFI_VARIABLE_ACCESS].map(BiosAttributePattern::Exact),
         )

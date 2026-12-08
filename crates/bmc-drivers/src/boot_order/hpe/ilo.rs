@@ -34,7 +34,7 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
         &StandardBootOrder
     }
 
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new([URL_BOOT_FILE, PRE_BOOT_NETWORK].map(BiosAttributePattern::Exact))
     }
 

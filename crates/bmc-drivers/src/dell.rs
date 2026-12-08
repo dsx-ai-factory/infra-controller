@@ -576,7 +576,9 @@ mod tests {
 
         use bmc_platform::ResetType;
 
-        use crate::test_support::{RecordingIpmi, path, power_with_restart_quirk};
+        use crate::test_support::{
+            RecordingIpmi, assert_bios_writes_covered, path, power_with_restart_quirk,
+        };
 
         const SYSTEM: &str = "/redfish/v1/Systems/System.Embedded.1";
         const SETTINGS: &str = "/redfish/v1/Systems/System.Embedded.1/Bios/Settings";
@@ -623,6 +625,7 @@ mod tests {
                 body(&writes[1])["Attributes"]["PowerCycleRequest"],
                 "FullPowerCycle"
             );
+            assert_bios_writes_covered(&bmc, &power.reserved_bios_attributes(), state);
         }
     }
 }

@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings, without_keys};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings};
 use crate::resources::RedfishResourcesExt as _;
 
 /// AMI MegaRAC BIOS, including Lenovo HS350x-class systems.
@@ -47,6 +47,12 @@ fn tpm_clear() -> BiosSettings {
 /// The BIOS attribute that resets NVRAM on the next boot.
 const NVRAM_RESET: &str = "RECV000";
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        exact(ATTRIBUTES).chain([TPM_OPERATION, NVRAM_RESET].map(BiosAttributePattern::Exact)),
+    )
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for MegaRacBios
 where
@@ -56,10 +62,8 @@ where
         &StandardBios
     }
 
-    fn fixed_settings(&self) -> FixedBiosSettings {
-        FixedBiosSettings::new(
-            exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]),
-        )
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     async fn apply(
@@ -69,7 +73,7 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.reported_bios_settings().await?;
-        let mut settings = expected(ATTRIBUTES, &current, profile);
+        let mut settings = expected(ATTRIBUTES, &current, profile, &reserved());
         settings.attributes.extend(tpm_clear().attributes);
         cx.stage_bios_attributes(&settings.attributes).await
     }
@@ -83,7 +87,7 @@ where
         let current = cx.reported_bios_settings().await?;
         Ok(compare(
             &current,
-            &without_keys(expected(ATTRIBUTES, &current, profile), &tpm_clear()),
+            &expected(ATTRIBUTES, &current, profile, &reserved()),
         ))
     }
 
