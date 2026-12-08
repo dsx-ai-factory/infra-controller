@@ -187,7 +187,7 @@ fn task_polls_read_monitors_and_tasks_alike() {
             message: "refused".to_string(),
         })
     };
-    let cases: [Case; 8] = [
+    let cases: [Case; 11] = [
         ("monitor still running", pending(), running(None)),
         (
             "monitor finished without a body",
@@ -220,6 +220,13 @@ fn task_polls_read_monitors_and_tasks_alike() {
             running(None),
         ),
         (
+            "a Task missing the fields it requires",
+            Ok(ModificationResponse::Entity(
+                json!({"@odata.type": "#Task.v1_4_3.Task", "TaskState": "Running"}),
+            )),
+            Err(()),
+        ),
+        (
             "monitor reports the operation rejected",
             bmc_error(400),
             Ok(OperationStatus::Failed {
@@ -229,6 +236,8 @@ fn task_polls_read_monitors_and_tasks_alike() {
         ),
         ("monitor gone", bmc_error(404), Err(())),
         ("monitor removed", bmc_error(410), Err(())),
+        ("poll timed out", bmc_error(408), Err(())),
+        ("poll throttled", bmc_error(429), Err(())),
     ];
     for (scenario, polled, expected) in cases {
         assert_eq!(status(polled).map_err(drop), expected, "{scenario}");
@@ -237,20 +246,25 @@ fn task_polls_read_monitors_and_tasks_alike() {
 
 #[test]
 fn a_task_that_transitioned_to_a_job_names_that_job() {
-    let transitioned = task(json!({
-        "TaskState": "Running",
-        "Messages": [{
-            "MessageId": TRANSITIONED_TO_JOB,
-            "MessageArgs": ["/redfish/v1/JobService/Jobs/3"],
-        }],
-    }));
-    assert_eq!(
-        transitioned_job(&transitioned),
-        Some(ODataId::from("/redfish/v1/JobService/Jobs/3".to_string()))
-    );
-    assert_eq!(
-        transitioned_job(&task(json!({"TaskState": "Running"}))),
-        None
+    let transitioned = |message_id: &str| {
+        task(json!({
+            "TaskState": "Running",
+            "Messages": [{
+                "MessageId": message_id,
+                "MessageArgs": ["/redfish/v1/JobService/Jobs/3"],
+            }],
+        }))
+    };
+    let job = Some(ODataId::from("/redfish/v1/JobService/Jobs/3".to_string()));
+    value_scenarios!(run = |task: Task| transitioned_job(&task);
+        "any Update registry version" {
+            transitioned("Update.1.0.OperationTransitionedToJob") => job.clone(),
+            transitioned("Update.1.0.1.OperationTransitionedToJob") => job,
+        }
+        "no handover" {
+            transitioned("Base.1.0.OperationTransitionedToJob") => None,
+            task(json!({"TaskState": "Running"})) => None,
+        }
     );
 }
 

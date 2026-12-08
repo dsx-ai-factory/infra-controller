@@ -365,6 +365,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Lockdown, driver(LenovoGb300Lockdown)),
                 (Bios, driver(LenovoGb300Bios)),
+                (Firmware, driver(LenovoGb300Firmware)),
                 (Attestation, driver(NvidiaHgxAttestation)),
             ],
         },

@@ -851,6 +851,7 @@ dependencies = [
  "bmc-platform",
  "carbide-test-support",
  "carbide-utils",
+ "futures",
  "hex",
  "mac_address",
  "nv-redfish",
@@ -969,8 +970,10 @@ dependencies = [
  "serde_json",
  "strum",
  "strum_macros",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "version-compare 0.2.1",
 ]
 
