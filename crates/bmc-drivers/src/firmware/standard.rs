@@ -14,7 +14,7 @@ use nv_redfish::schema::software_inventory::SoftwareInventory;
 use nv_redfish::schema::update_service::UpdateServiceSimpleUpdateAction;
 use nv_redfish::update_service::MultipartUpdateParameters;
 
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 
 /// Standard Redfish inventory, SimpleUpdate, and multipart upload.
 pub(crate) struct StandardFirmware;
@@ -49,8 +49,7 @@ impl<B: Bmc> Firmware<B> for StandardFirmware {
         cx: &OpCx<'_, B>,
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         cx.multipart_upload(
             &service,
             upload,

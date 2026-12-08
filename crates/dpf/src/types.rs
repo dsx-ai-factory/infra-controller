@@ -1273,6 +1273,9 @@ pub struct DpuNodeInfo {
     pub node_id: String,
     /// BMC IP of the host.
     pub host_bmc_ip: IpAddr,
+    /// Caller-defined identifier for the host machine.
+    /// Passed through to the labeler for resource labels.
+    pub host_machine_id: String,
     /// Identifiers of each device attached to this node.
     pub device_ids: Vec<String>,
     /// Deployment type for the DPUs on this node — used to look up deployment-specific labels.
