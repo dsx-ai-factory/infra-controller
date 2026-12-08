@@ -9,10 +9,11 @@
 # references Vault, without re-running the vault-pki-config Job and with the
 # live AppRole credentials carried across the sync (read with tracing off, and
 # released at the end of the run after nothing references Vault, without
-# failing the run); the RMS, Core, Flow, and site-agent Helm commands switch
-# their issuer to site-issuer and disable nico-api's Vault client. The default
-# (Vault) path is asserted beside the skip cases, so a regression there fails
-# here too.
+# failing the run); the Core, Flow, and site-agent Helm commands switch their
+# issuer to site-issuer and disable nico-api's Vault client, and the RMS
+# command is the same in both modes because values/rms.yaml names site-issuer.
+# The default (Vault) path is asserted beside the skip cases, so a regression
+# there fails here too.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -543,9 +544,10 @@ grep -Fq 'fail "vaultroottoken in namespace vault holds an empty token' <<< "${g
 # 3. Helm command building for RMS (5c), Core (6), Flow (7h), and the
 #    site-agent (7i): the issuer and Vault --set values appear only under
 #    --skip-vault, and the manual Core command (printed when the operator
-#    declines the deployment prompt with DPF off) shows them.
+#    declines the deployment prompt with DPF off) shows them. The RMS command
+#    carries no issuer in either mode.
 # ---------------------------------------------------------------------------
-rms_block="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    fi')" || fail "could not extract the RMS command block"
+rms_block="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    )')" || fail "could not extract the RMS command block"
 core_block="$(extract_section "${SETUP_SH}" '    NICO_CORE_CMD=(' '    done')" || fail "could not extract the Core command block"
 flow_block="$(extract_section "${SETUP_SH}" 'NICO_FLOW_ARGS=(' 'fi')" || fail "could not extract the Flow arguments block"
 agent_block="$(extract_section "${SETUP_SH}" 'NICO_SITE_AGENT_ARGS=(' 'fi')" || fail "could not extract the site-agent arguments block"
@@ -581,8 +583,18 @@ issuer_sets="--set global.certificate.issuerRef.name=site-issuer --set global.ce
 vault_free_core_sets="${issuer_sets} --set global.certificate.useCertManager=true --set global.certificate.useCertManagerUfm=true --set nico-api.vault.enabled=false"
 expect_command "RMS default" "${rms_block}" NICO_RMS_CMD true \
     "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0" >/dev/null
-expect_command "RMS --skip-vault" "${rms_block}" NICO_RMS_CMD false \
-    "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0 --set certificates.issuerRef.name=site-issuer --set certificates.issuerRef.kind=ClusterIssuer --set certificates.issuerRef.group=cert-manager.io" >/dev/null
+# No mode adds a certificates value on the command line, where it would
+# override values/rms.yaml.
+rms_install="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    "${NICO_RMS_CMD[@]}"')" || fail "could not extract the RMS install block"
+! grep -Fq 'certificates.' <<< "${rms_install}" || fail "setup.sh sets RMS certificate values on the command line; values/rms.yaml owns them" "${rms_install}"
+# values/rms.yaml issues the RMS certificate from site-issuer and leaves
+# renewBefore empty: the Vault PKI role caps lifetimes at 720h, and a fixed
+# renewBefore at a capped lifetime re-issues the certificate without pause.
+rms_values="$(grep -v '^[[:space:]]*#' "${SCRIPT_DIR}/../values/rms.yaml")"
+grep -Fxq '    name: site-issuer' <<< "${rms_values}" || fail "values/rms.yaml must issue the RMS certificate from site-issuer"
+! grep -Fq 'vault-nico-issuer' <<< "${rms_values}" || fail "values/rms.yaml names vault-nico-issuer, whose PKI role caps the lifetime at 720h"
+[[ "$(grep -E '^[[:space:]]*renewBefore:' <<< "${rms_values}")" == '  renewBefore: ""' ]] \
+    || fail "values/rms.yaml must leave certificates.renewBefore empty and set it at no other scope"
 core_default="$(expect_command "Core default" "${core_block}" NICO_CORE_CMD true \
     "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nico --set-string global.image.tag=core-tag --timeout 600s --wait --set nico-api.dpf.rbacCreate=true")"
 ! grep -Fq "site-issuer" <<< "${core_default}" || fail "Core default: the manual command names site-issuer" "${core_default}"

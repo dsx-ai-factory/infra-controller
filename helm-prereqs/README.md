@@ -141,9 +141,8 @@ config it edits.
    Phase 5c installs the rack-manager chart from the `helm-prereqs/nv-rms` git
    submodule (pinned to a reviewed
    [nv-rms](https://github.com/dsx-ai-factory/nv-rms) commit; initialized
-   automatically) with mTLS issued from the site issuer (`vault-nico-issuer`,
-   or `site-issuer` with `--skip-vault`), and provisions the `rms` database on
-   `nico-pg-cluster`.
+   automatically) with mTLS issued from the `site-issuer` ClusterIssuer, and
+   provisions the `rms` database on `nico-pg-cluster`.
 
    Air-gapped sites clone nv-rms out-of-band and set
    `NICO_RMS_CHART=<clone>/helm` instead. Refer to *Building the RMS image*
@@ -245,7 +244,7 @@ The tables below summarize the keys that must be set per site.
 | `siteName` | `"TMP_SITE"` | **Yes** | Site identifier, injected into postgres pods as `TMP_SITE` |
 | `imagePullSecrets.ngcNicoPull` | `""` | No (auto) | Pull secret for NICo Core images. Set automatically by `setup.sh` from `REGISTRY_PULL_SECRET` when provided. |
 | `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
-| `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates and, with `--skip-vault`, the Core, RMS, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` must exist before the Core release. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
+| `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates, the RMS certificate on every site, and, with `--skip-vault`, the Core, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` that signs with the `site-root` CA must exist before the RMS and Core releases. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
 | `vault.nicoCliClientRole.enabled` | `true` | No | Create the Vault PKI role for short-lived NICo CLI client certificates. This only defines the certificate profile; issuance access must be granted separately. |
 | `vault.nicoCliClientRole.name` | `"nico-cli-client"` | No | Vault role name, and the certificate `SubjectOU` when `ou` is empty. |
 | `vault.nicoCliClientRole.ou` | `""` | No | Certificate `SubjectOU` stamped on issued CLI client certs; empty means use `name`. nico-api maps the OU to the ExternalUser group, but admin-CLI authorization is gated by the issuer CN (`auth.additionalIssuerCns`), not the OU value. Do not set `"Invalid"`. |
@@ -593,7 +592,7 @@ Vault normally provides five things, and each has a Vault-free replacement:
 | Vault provides | Without Vault |
 | --- | --- |
 | The credential store behind `nico-api` | The Postgres credential store, configured through `[secrets]` in the site config with an `integrated` or `kmip` KEK provider. Refer to [Day 0 Credential Store](../docs/getting-started/installation-options/day0-credential-store.md) and [Secrets Storage](../docs/configuration/secrets-storage.md). |
-| PKI behind the `vault-nico-issuer` ClusterIssuer, which signs the Core, RMS, Flow, and site-agent service certificates | The `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret. The installer points Core, RMS, Flow, and the site-agent at it. |
+| PKI behind the `vault-nico-issuer` ClusterIssuer, which signs the Core, Flow, and site-agent service certificates | The `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret. The installer points Core, Flow, and the site-agent at it. It issues the RMS certificate on every site. |
 | The machine and UFM certificates that `nico-api` requests through Vault PKI | cert-manager `CertificateRequest` resources against `site-issuer`, selected by `use_cert_manager = true` and `use_cert_manager_ufm = true` in `[certificates]`. The installer sets both through the chart. |
 | KV seeds (`vault.kvSeeds`) for the site-wide and factory-default credentials | None. The `siteCredentials` block renders the site-wide BMC root and UEFI defaults, and the admin CLI adds the factory defaults after Core is up. Refer to [Credentials without Vault](#credentials-without-vault). |
 | The `nico-cli-client` PKI role for admin CLI client certificates | A client certificate from your own PKI, or a cert-manager `Certificate` issued by `site-issuer`. Refer to [Admin CLI credential without Vault](#admin-cli-credential-without-vault). |
@@ -678,9 +677,8 @@ With `--skip-vault`:
   instead of being read as "no consumers". Whether the resources are removed
   is decided at the end of the run; refer to the last bullet below and to
   [Moving an existing Vault site](#moving-an-existing-vault-site).
-- Phase 5c passes `--set certificates.issuerRef.name=site-issuer`,
-  `--set certificates.issuerRef.kind=ClusterIssuer`, and
-  `--set certificates.issuerRef.group=cert-manager.io` to the RMS chart.
+- Phase 5c needs no issuer change: `values/rms.yaml` issues the RMS
+  certificate from `site-issuer` on every site.
 - Phase 6 appends these to the Core command. They are also part of the manual
   command that setup prints when you decline the `Deploy NICo Core now? [Y/n]`
   prompt with DPF off; `--skip-core` prints only a skip line:
@@ -735,9 +733,11 @@ With `--skip-vault`:
   (`NICO_DPF_BMC_ROOT_PASSWORD`) are unchanged; they never used Vault.
 
 Helm `--set` wins over the values files, so a `vault-nico-issuer` left at the
-top level of the Core values, in `values/rms.yaml`, or in
-`values/nico-site-agent.yaml` is overridden. Issuer references nested elsewhere
-in the Core values are not, and preflight checks for them.
+top level of the Core values or in `values/nico-site-agent.yaml` is overridden.
+Setup passes no issuer to the RMS chart, so `values/rms.yaml` is applied as
+written, and a site copy of it must name `site-issuer`. Preflight does not
+read that file. Issuer references nested elsewhere in the Core values are not
+overridden, and preflight checks for them.
 
 ### Core values contract
 

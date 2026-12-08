@@ -59,8 +59,10 @@ RMS runs as its own Deployment in its own namespace, alongside NICo rather than 
   `/etc/rms/config.toml`.
 - **Persistence** uses a database and user separate from NICo's on the same PostgreSQL cluster,
   which keeps RMS migrations, permissions, and restore decisions independent of NICo's.
-- **Certificates** come from the same cert-manager issuer that signs NICo's own certificate,
-  which is what lets the two services complete mutual TLS without extra configuration.
+- **Certificates** are issued by cert-manager from the same certificate authority that signs
+  NICo's own certificate, which is what lets the two services complete mutual TLS without
+  extra configuration. The reference installation issues the RMS certificate from the
+  `site-issuer` ClusterIssuer, with or without Vault.
 
 ### Transport and Trust
 
@@ -80,8 +82,8 @@ differs by hop:
 
 NICo does not need a dedicated RMS client certificate. The RMS client library discovers
 NICo's own SPIFFE certificate mount and presents it to RMS, and because the RMS server
-certificate is minted from the same issuer, both directions verify. Supplying explicit
-certificate paths is an override for sites that want different material.
+certificate is signed by the same certificate authority, both directions verify. Supplying
+explicit certificate paths is an override for sites that want different material.
 
 ### RMS APIs NICo Calls
 

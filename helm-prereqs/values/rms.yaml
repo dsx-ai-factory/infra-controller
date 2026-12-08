@@ -20,16 +20,22 @@
 namespace: rack-manager
 createNamespace: false   # setup.sh creates and labels it for the ESO sync
 
-# mTLS via cert-manager, issued from the same CA that signs nico-api's SPIFFE
-# cert. RMS validates client certificates against this Secret's ca.crt, which
-# is what admits nico-api with zero extra configuration.
+# mTLS via cert-manager, issued by site-issuer from the site-root CA. The Vault
+# PKI mount imports the same CA, so nico-api's SPIFFE cert chains to it with or
+# without Vault. RMS validates client certificates against this Secret's
+# ca.crt, which is what admits nico-api with zero extra configuration.
 certificates:
   enabled: true
   issuerRef:
-    name: vault-nico-issuer
+    name: site-issuer
     kind: ClusterIssuer
-  duration: 8760h0m0s     # 1 year — RMS does not reload TLS material on renewal
-  renewBefore: 720h0m0s   # 30 days: leaves a wide window to restart the pod
+    group: cert-manager.io
+  # 1 year: RMS does not reload TLS material on renewal. Not vault-nico-issuer,
+  # whose PKI role caps every lifetime at 720h.
+  duration: 8760h0m0s
+  # Empty: cert-manager renews at 2/3 of the issued lifetime. A fixed value at
+  # a lifetime the issuer capped is due the moment the certificate is issued.
+  renewBefore: ""
 
 apiServer:
   tls:
