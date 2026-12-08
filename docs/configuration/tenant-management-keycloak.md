@@ -780,8 +780,8 @@ Session settings determine whether refresh succeeds. The remaining maximum sessi
 time can also cap the lifetime of a newly issued access token. Changing these settings
 leaves tokens already issued valid until their expiration.
 
-Client credentials automation has no refresh token or session. The application requests a
-new token with its client credentials after the current one expires.
+By default, Keycloak issues no refresh token for client credentials. The application
+requests a new token with its client credentials after the current one expires.
 
 ### Make the Change Permanent
 
