@@ -140,15 +140,17 @@ selector:
 {{- define "nico-hardware-health.shards" -}}
 {{- if kindIs "invalid" .Values.shards -}}
 1
+{{- else if and (kindIs "float64" .Values.shards) (eq .Values.shards (floor .Values.shards)) -}}
+{{- printf "%.0f" .Values.shards -}}
 {{- else -}}
 {{- .Values.shards -}}
 {{- end -}}
 {{- end -}}
 
 {{/*
-Fail unless shards is a whole number from 1 through 2147483647. Above 1, also
-fail unless replicas is 1 and env leaves POD_NAME and the shard variables unset
-in any letter case.
+Require a whole shard count from 1 through 2147483647. Above 1, require replicas
+to be 1. Reject the exact env key POD_NAME and any case variant of the four
+application shard keys.
 */}}
 {{- define "nico-hardware-health.validateShards" -}}
 {{- $shards := include "nico-hardware-health.shards" . -}}

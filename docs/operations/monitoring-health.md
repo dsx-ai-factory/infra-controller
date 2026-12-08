@@ -198,7 +198,7 @@ per pod. The examples use `site-a` and the `nico-hardware-health` job. Replace
 those labels with the values from your targets. On a site-local Prometheus
 that lacks the external `forge_site` label, omit that matcher.
 
-To check that exactly one pod covers each endpoint, use the following signals:
+Use these signals to check shard assignment and detect duplicate sensor collection.
 
 - At startup, each pod logs `Started carbide-hw-health`. Check `shard` and
   `shards_count` in the `config` field. All pods must report the configured
