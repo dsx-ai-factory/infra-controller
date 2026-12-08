@@ -190,7 +190,10 @@ was not isolated; the candidates are the periodic controllers that re-verify
 every `ready` machine, hardware-health collection from 78,952 BMCs through
 nico-api, the DNS zone serial updates, and the partition monitor over 20,016
 NVLink members. Whatever its source, the resting load of a fleet, not its
-ingestion peak, is the figure to size for.
+ingestion peak, is the figure to size for. The nico-hardware-health figures on
+this page are for one pod, and
+[Hardware Health Shards](../operations/monitoring-health.md#hardware-health-shards)
+describes how to run the service as shards.
 
 The BMC network is a sizing input too: every endpoint needs one address, so a
 250-rack GB200 site needs 17,750 BMC addresses, a 556-rack site needs
