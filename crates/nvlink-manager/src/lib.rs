@@ -99,6 +99,10 @@ const NMX_C_PARTITION_MULTICAST_GROUPS_LIMIT: u32 = 56;
 /// multiple of 4.
 const TRAY_PARTITION_MULTICAST_GROUPS_LIMIT: u32 = 16;
 
+/// How long a pass waits for NMX-C's free multicast groups before giving up on
+/// resizing for that pass. The group's other operations wait for this call.
+const DOMAIN_STATE_INFO_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Multicast groups limit for a tenant partition whose logical partition scales its limit
 /// with GPU count: `floor(3.55 * gpus) * 4`, the allocation NVIDIA documents for GB200 and
 /// GB300 partitions. The result is always a multiple of 4, and the limits of all partitions
@@ -193,11 +197,12 @@ impl MulticastResize {
 /// that do not. `available` is what NMX-C reports free less what this pass's other
 /// creates will take, and can be negative when those creates already need more.
 ///
-/// A resize fits when its new limit is no more than what is free plus the limit its
-/// own partition gives up by being deleted; a partition whose current limit is
-/// unknown is assumed to give up nothing. Groups a shrink gives up are never counted
-/// for another resize: they are only free once that shrink's delete succeeds, which
-/// the plan cannot know, so a grow that needs them waits for the next pass.
+/// A shrink always fits: its create runs right after the deletes and before any other
+/// create, so the groups its own delete frees cover it. A grow, or a resize of a
+/// partition whose current limit is unknown (assumed to give up nothing), fits when
+/// the extra groups it needs are free after this pass's other creates. Groups a
+/// shrink gives up are never counted for a grow: they are only free once that
+/// shrink's delete succeeds, which the plan cannot know, so the grow waits a pass.
 fn resizes_within_budget(
     resizes: Vec<MulticastResize>,
     mut available: i64,
@@ -205,8 +210,10 @@ fn resizes_within_budget(
     let (mut fit, mut refused) = (Vec::new(), Vec::new());
     for resize in resizes {
         let extra = i64::from(resize.allowed) - i64::from(resize.granted.unwrap_or(0));
-        if extra <= available {
-            available -= extra.max(0);
+        if extra <= 0 {
+            fit.push(resize);
+        } else if extra <= available {
+            available -= extra;
             fit.push(resize);
         } else {
             refused.push(resize);
@@ -216,18 +223,31 @@ fn resizes_within_budget(
 }
 
 /// The order NMX-C operations run in within one pass: the NMX-C default partition's
-/// delete, every other removal, then membership updates, then creates. Budget released by a removal or a shrink is then
+/// delete, every other removal, membership updates, the creates of resizes (shrinks
+/// first), then every other create. Budget released by a removal or a shrink is then
 /// free for a create in the same pass, and a GPU leaves its old partition before it is
 /// put in a new one.
-fn nmx_c_operation_phase(operation_type: &NmxcPartitionOperationType) -> u8 {
-    match operation_type {
+fn nmx_c_operation_phase(operation: &NmxcPartitionOperation) -> u8 {
+    match operation.operation_type {
         // Its failure ends the pass, so it runs before anything that must be followed
         // through, such as the delete of a resize.
         NmxcPartitionOperationType::RemoveDefaultPartition(_) => 0,
         NmxcPartitionOperationType::Remove(_)
         | NmxcPartitionOperationType::RemoveUnknownPartition(_) => 1,
         NmxcPartitionOperationType::Update(_) => 2,
-        NmxcPartitionOperationType::Create => 3,
+        // A resize's create runs before other creates so that the groups its delete
+        // freed are still free: a shrink's first, then the rest.
+        NmxcPartitionOperationType::Create => match operation.replaces {
+            Some(replaced)
+                if operation
+                    .multicast_groups_limit
+                    .is_some_and(|limit| limit <= replaced.multicast_groups_limit) =>
+            {
+                3
+            }
+            Some(_) => 4,
+            None => 5,
+        },
     }
 }
 
@@ -244,7 +264,7 @@ fn ordered_nmx_c_operations(
                 .map(move |operation| (logical_partition_id, operation))
         })
         .collect();
-    ordered.sort_by_key(|(_, operation)| nmx_c_operation_phase(&operation.operation_type));
+    ordered.sort_by_key(|(_, operation)| nmx_c_operation_phase(operation));
     ordered
 }
 
@@ -4570,10 +4590,14 @@ impl NvlPartitionMonitor {
         if resizes.is_empty() {
             return false;
         }
-        let (fit, refused, refused_outcome) = match nmxc_client
-            .get_domain_state_info(None, NMX_C_GATEWAY_ID)
-            .await
-        {
+        let domain_state = tokio::time::timeout(
+            DOMAIN_STATE_INFO_TIMEOUT,
+            nmxc_client.get_domain_state_info(None, NMX_C_GATEWAY_ID),
+        )
+        .await
+        .map_err(|_| format!("no reply within {DOMAIN_STATE_INFO_TIMEOUT:?}"))
+        .and_then(|reply| reply.map_err(|error| error.to_string()));
+        let (fit, refused, refused_outcome) = match domain_state {
             Ok(state) => {
                 // Creates already queued this pass draw on the same free groups; a
                 // shortfall is kept, so no resize can take groups they need.
@@ -6078,9 +6102,9 @@ mod scaled_multicast_limit_tests {
                     expect: (vec![1], vec![2]),
                 },
                 Check {
-                    scenario: "a shrink that does not cover the shortfall is refused",
-                    input: (vec![resize(Some(56), 28, 1)], -40),
-                    expect: (vec![], vec![1]),
+                    scenario: "shrinks fit whatever the shortfall, since each runs on its own release",
+                    input: (vec![resize(Some(56), 28, 1), resize(Some(56), 28, 2)], -56),
+                    expect: (vec![1, 2], vec![]),
                 },
                 Check {
                     scenario: "a partition of unknown limit is assumed to free nothing",
@@ -6107,11 +6131,21 @@ mod scaled_multicast_limit_tests {
         };
         let a = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xa));
         let b = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xb));
+        let resize_create = |name: &str, old: u32, new: u32| NmxcPartitionOperation {
+            multicast_groups_limit: Some(new),
+            replaces: Some(ReplacedPartition {
+                nmx_c_partition_id: Some(9),
+                multicast_groups_limit: old,
+            }),
+            ..operation(NmxcPartitionOperationType::Create, name)
+        };
         let ordered = ordered_nmx_c_operations(HashMap::from([
             (
                 a,
                 vec![
                     operation(NmxcPartitionOperationType::Create, "a-create"),
+                    resize_create("a-resize-grow", 28, 56),
+                    resize_create("a-resize-shrink", 56, 28),
                     operation(NmxcPartitionOperationType::Update(1), "a-update"),
                     operation(NmxcPartitionOperationType::Remove(2), "a-remove"),
                     operation(NmxcPartitionOperationType::Create, "a-create-2"),
@@ -6140,9 +6174,17 @@ mod scaled_multicast_limit_tests {
         );
         assert!(phase_of("a-remove") < phase_of("a-update"));
         assert!(phase_of("b-remove-unknown") < phase_of("a-update"));
-        assert!(phase_of("a-update") < phase_of("a-create"));
+        assert!(phase_of("a-update") < phase_of("a-resize-shrink"));
+        assert!(
+            phase_of("a-resize-shrink") < phase_of("a-resize-grow"),
+            "a shrink's create runs before a grow's"
+        );
+        assert!(
+            phase_of("a-resize-grow") < phase_of("a-create"),
+            "resize creates run before other creates"
+        );
         assert!(phase_of("a-create") < phase_of("a-create-2"));
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 8);
     }
 
     /// Which partition, if any, needs a new limit after this pass's other changes.
