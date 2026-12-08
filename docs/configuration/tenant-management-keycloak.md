@@ -786,18 +786,19 @@ leaves tokens already issued valid until their expiration.
 By default, Keycloak issues no refresh token for client credentials. The application
 requests a new token with its client credentials after the current one expires.
 
-### Make the Change Permanent
+### Record the Settings for Future Installs
 
-The attributes above live in Keycloak's database, so a rebuilt realm loses them. To keep
-them, add the client and its attributes to `helm-prereqs/keycloak/realm-configmap.yaml`
-using the same `attributes` block as the bundled `ncx-service` client, then follow
-[Making Realm Changes Permanent](#making-realm-changes-permanent):
+Keycloak stores live client updates in its database, and they survive pod restarts.
+For a fresh bundled realm, include the client and its settings in
+`helm-prereqs/keycloak/realm-configmap.yaml`. Editing this file changes the
+provisioning baseline. Continue to use the Admin CLI to update an existing realm.
+
+For example, add these attributes to the client definition:
 
 ```json
 "attributes": {
   "access.token.lifespan": "1800",
-  "client.session.idle.timeout": "3600",
-  "client.session.max.lifespan": "28800"
+  "client.session.idle.timeout": "1800"
 }
 ```
 
