@@ -117,16 +117,28 @@ pub(super) async fn set_host_interfaces<B: Bmc>(
     enabled: bool,
 ) -> Result<DriverOutcome, PlatformError> {
     let mut outcome = DriverOutcome::complete();
+    let mut interfaces = cx.host_interfaces().await?;
     if !enabled {
-        for interface in cx.host_interfaces().await? {
-            if credential_bootstrapping(&interface) == Some(true) {
-                outcome = outcome.merge(disable_credential_bootstrapping(cx, &interface).await?);
+        let mut disabled_bootstrapping = false;
+        for interface in &interfaces {
+            if credential_bootstrapping(interface) == Some(true) {
+                outcome = outcome.merge(disable_credential_bootstrapping(cx, interface).await?);
+                disabled_bootstrapping = true;
             }
         }
+        // Re-read after bootstrapping writes so each subsequent update uses
+        // the refreshed ETag.
+        if disabled_bootstrapping {
+            interfaces = cx.host_interfaces().await?;
+        }
     }
-    // Read again: each update is conditioned on the ETag a write changes.
-    for interface in cx.host_interfaces().await? {
-        outcome = outcome.merge(cx.set_host_interface(&interface, enabled).await?);
+    for interface in &interfaces {
+        // Supermicro BMCs reject a no-op PATCH disabling an already-disabled
+        // HostInterface with HTTP 400 (Base.1.10.GeneralError).
+        if interface.interface_enabled() == Some(enabled) {
+            continue;
+        }
+        outcome = outcome.merge(cx.set_host_interface(interface, enabled).await?);
     }
     Ok(outcome)
 }
@@ -243,7 +255,9 @@ mod tests {
     const HOST_INTERFACE: &str = "/redfish/v1/Managers/1/HostInterfaces/1";
 
     /// The BMC refuses to disable a host interface while its credential
-    /// bootstrapping is on; unlocking leaves bootstrapping off.
+    /// bootstrapping is on; unlocking leaves bootstrapping off. No-op
+    /// `InterfaceEnabled` PATCHes are skipped because Supermicro BMCs reject
+    /// disabling an already-disabled interface with HTTP 400.
     #[tokio::test]
     async fn credential_bootstrapping_is_turned_off_before_the_host_interface() {
         let disable_bootstrapping = json!({"CredentialBootstrapping": {"Enabled": false}});
@@ -251,23 +265,40 @@ mod tests {
             (
                 "locking with bootstrapping on",
                 true,
+                true,
                 LockdownDesiredState::Enabled,
                 vec![disable_bootstrapping, json!({"InterfaceEnabled": false})],
             ),
             (
                 "locking with bootstrapping off",
+                true,
                 false,
                 LockdownDesiredState::Enabled,
                 vec![json!({"InterfaceEnabled": false})],
             ),
             (
+                "locking when interface already disabled",
+                false,
+                false,
+                LockdownDesiredState::Enabled,
+                vec![],
+            ),
+            (
                 "unlocking",
+                false,
                 false,
                 LockdownDesiredState::Disabled,
                 vec![json!({"InterfaceEnabled": true})],
             ),
+            (
+                "unlocking when interface already enabled",
+                true,
+                false,
+                LockdownDesiredState::Disabled,
+                vec![],
+            ),
         ];
-        for (scenario, bootstrapping, desired, expected) in cases {
+        for (scenario, initially_enabled, bootstrapping, desired, expected) in cases {
             let bmc = Fixture::new("Supermicro", "", "1", "1")
                 .document(
                     MANAGER,
@@ -293,7 +324,7 @@ mod tests {
                         "@odata.id": HOST_INTERFACE,
                         "Id": "1",
                         "Name": "Host Interface",
-                        "InterfaceEnabled": desired == LockdownDesiredState::Enabled,
+                        "InterfaceEnabled": initially_enabled,
                         "CredentialBootstrapping": {"Enabled": bootstrapping, "EnableAfterReset": true},
                     }),
                 )

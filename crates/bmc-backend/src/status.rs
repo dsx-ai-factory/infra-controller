@@ -134,7 +134,9 @@ pub fn redfish_task_id(reference: &OperationReference) -> Option<String> {
 fn job_status(state: JobState) -> OperationStatus {
     match state {
         JobState::Scheduled => OperationStatus::AwaitingReset,
-        JobState::Running | JobState::Unknown => OperationStatus::Running,
+        JobState::Running | JobState::Unknown => OperationStatus::Running {
+            percent_complete: None,
+        },
         JobState::Completed => OperationStatus::Completed,
         JobState::ScheduledWithErrors | JobState::CompletedWithErrors | JobState::Failed => {
             OperationStatus::Failed {
@@ -161,16 +163,20 @@ fn task_status(task: Task) -> Result<OperationStatus, PlatformError> {
             | TaskState::Stopping
             | TaskState::Service
             | TaskState::Cancelling,
-        ) => OperationStatus::Running,
+        ) => OperationStatus::Running {
+            percent_complete: task.percent_complete,
+        },
         Some(TaskState::Completed) => OperationStatus::Completed,
         Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => {
             OperationStatus::Failed {
                 state: format!("{state:?}"),
-                message: task
-                    .messages
-                    .into_iter()
-                    .next()
-                    .map(|message| message.message),
+                message: (!task.messages.is_empty()).then(|| {
+                    task.messages
+                        .iter()
+                        .map(|message| message.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }),
             }
         }
     })
@@ -193,8 +199,8 @@ mod tests {
                 JobState::Scheduled => OperationStatus::AwaitingReset,
             }
             "running, including states libredfish does not recognize" {
-                JobState::Running => OperationStatus::Running,
-                JobState::Unknown => OperationStatus::Running,
+                JobState::Running => OperationStatus::Running { percent_complete: None },
+                JobState::Unknown => OperationStatus::Running { percent_complete: None },
             }
             "completed" {
                 JobState::Completed => OperationStatus::Completed,
@@ -255,8 +261,9 @@ mod tests {
 
     #[test]
     fn task_states_map_to_operation_statuses() {
-        let task = |task_state| Task {
+        let task = |task_state, percent_complete| Task {
             task_state,
+            percent_complete,
             ..serde_json::from_value(serde_json::json!({
                 "@odata.id": "/redfish/v1/TaskService/Tasks/7",
                 "@odata.type": "#Task.v1_4_3.Task",
@@ -264,32 +271,58 @@ mod tests {
             }))
             .expect("minimal task")
         };
-        value_scenarios!(run = |task_state: Option<TaskState>| task_status(task(task_state));
+        value_scenarios!(run = |(task_state, percent_complete)| task_status(task(task_state, percent_complete));
             "running, including non-terminal and omitted states" {
-                None => Ok(OperationStatus::Running),
-                Some(TaskState::New) => Ok(OperationStatus::Running),
-                Some(TaskState::Pending) => Ok(OperationStatus::Running),
-                Some(TaskState::Suspended) => Ok(OperationStatus::Running),
-                Some(TaskState::Stopping) => Ok(OperationStatus::Running),
-                Some(TaskState::Cancelling) => Ok(OperationStatus::Running),
+                (None, None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::New), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Pending), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Suspended), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Stopping), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Cancelling), None) => Ok(OperationStatus::Running { percent_complete: None }),
+            }
+            "running, with the progress it reports" {
+                (Some(TaskState::Running), Some(45)) => Ok(OperationStatus::Running { percent_complete: Some(45) }),
             }
             "completed" {
-                Some(TaskState::Completed) => Ok(OperationStatus::Completed),
+                (Some(TaskState::Completed), None) => Ok(OperationStatus::Completed),
             }
             "ended without completing" {
-                Some(TaskState::Killed) => Ok(OperationStatus::Failed {
+                (Some(TaskState::Killed), None) => Ok(OperationStatus::Failed {
                     state: "Killed".to_string(),
                     message: None,
                 }),
-                Some(TaskState::Exception) => Ok(OperationStatus::Failed {
+                (Some(TaskState::Exception), None) => Ok(OperationStatus::Failed {
                     state: "Exception".to_string(),
                     message: None,
                 }),
-                Some(TaskState::Cancelled) => Ok(OperationStatus::Failed {
+                (Some(TaskState::Cancelled), None) => Ok(OperationStatus::Failed {
                     state: "Cancelled".to_string(),
                     message: None,
                 }),
             }
+        );
+    }
+
+    #[test]
+    fn a_failed_task_reports_every_message() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "@odata.id": "/redfish/v1/TaskService/Tasks/7",
+            "@odata.type": "#Task.v1_4_3.Task",
+            "Id": "7",
+            "TaskState": "Exception",
+            "Messages": [
+                {"MessageId": "Update.1.0.UpdateInProgress", "Message": "flashing"},
+                {"MessageId": "Base.1.0.GeneralError", "Message": "flash failed"},
+            ],
+        }))
+        .expect("failed task");
+
+        assert_eq!(
+            task_status(task),
+            Ok(OperationStatus::Failed {
+                state: "Exception".to_string(),
+                message: Some("flashing; flash failed".to_string()),
+            })
         );
     }
 }

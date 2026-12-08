@@ -64,7 +64,7 @@ pub fn stored_expected_rack_group(
     convert(value, ConversionMode::Stored)
 }
 
-/// Convert an update; the database validates indexes when membership changes.
+/// Convert an update; the database validates positions when membership changes.
 pub fn updated_expected_rack_group(
     value: rpc::forge::ExpectedRackGroup,
 ) -> Result<ExpectedRackGroup, RpcDataConversionError> {
@@ -110,8 +110,8 @@ fn convert(
         }
         let mut devices = Vec::with_capacity(rack.members.len());
         for member in rack.members {
-            if declaration && member.cartridge_index.is_none() {
-                return Err(invalid("member cartridge_index is required"));
+            if declaration && member.position.is_none() {
+                return Err(invalid("member position is required"));
             }
             if member.manufacturer.trim().is_empty() || member.id.trim().is_empty() {
                 return Err(invalid("member manufacturer and id must not be blank"));
@@ -128,7 +128,7 @@ fn convert(
                 return Err(invalid("duplicate device member across racks"));
             }
             devices.push(ExpectedRackGroupMember {
-                cartridge_index: member.cartridge_index,
+                position: member.position,
                 device_type,
                 manufacturer: member.manufacturer,
                 id: member.id,
@@ -160,7 +160,7 @@ impl From<ExpectedRackGroupRack> for rpc::forge::ExpectedRackGroupRack {
                 .members
                 .into_iter()
                 .map(|m| rpc::forge::ExpectedRackGroupMember {
-                    cartridge_index: m.cartridge_index,
+                    position: m.position,
                     r#type: m.device_type.to_string(),
                     manufacturer: m.manufacturer,
                     id: m.id,
@@ -185,7 +185,7 @@ mod tests {
                 rpc::forge::ExpectedRackGroupRack {
                     rack_id: Some(RackId::new("rack-02")),
                     members: vec![rpc::forge::ExpectedRackGroupMember {
-                        cartridge_index: Some(0),
+                        position: Some(0),
                         r#type: "Compute".to_string(),
                         manufacturer: "NVIDIA".to_string(),
                         id: "device-01".to_string(),
@@ -299,13 +299,13 @@ mod tests {
     }
 
     #[test]
-    fn cartridge_index_round_trip() {
-        for index in [None, Some(0), Some(7), Some(u32::MAX)] {
+    fn position_round_trip() {
+        for position in [None, Some(0), Some(7), Some(u32::MAX)] {
             let mut input = wire();
-            input.racks[0].members[0].cartridge_index = index;
+            input.racks[0].members[0].position = position;
             assert_eq!(
                 ExpectedRackGroup::try_from(input.clone()).is_ok(),
-                index.is_some()
+                position.is_some()
             );
             let mut group = stored_expected_rack_group(input.clone()).unwrap();
             let stored = serde_json::to_value(&group.racks).unwrap();
@@ -313,10 +313,11 @@ mod tests {
             let output: rpc::forge::ExpectedRackGroup = group.into();
             assert_eq!(output.racks, input.racks);
         }
-        let member: ExpectedRackGroupMember =
-            serde_json::from_str(r#"{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01"}"#)
-                .unwrap();
-        assert_eq!(member.cartridge_index, None);
+        let member: ExpectedRackGroupMember = serde_json::from_str(
+            r#"{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","cartridge_index":7}"#,
+        )
+        .unwrap();
+        assert_eq!(member.position, None);
     }
 
     #[test]

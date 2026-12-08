@@ -76,6 +76,9 @@ data:
           "standardFlowEnabled": true,
           "implicitFlowEnabled": false,
           "fullScopeAllowed": true,
+          "attributes": {
+            "pkce.code.challenge.method": "S256"
+          },
           "defaultClientScopes": [
             "web-origins",
             "acr",

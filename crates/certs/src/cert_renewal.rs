@@ -23,7 +23,7 @@ use ::rpc::carbide_tls_client::{self, ApiConfig, CarbideClientConfig};
 use ::rpc::forge as rpc;
 use carbide_host_support::registration;
 use carbide_instrument::{Event, Outcome};
-use carbide_tls::client_config::{ClientCert, MAX_CERT_RENEWAL_TIME_SECS};
+use carbide_tls::client_config::MAX_CERT_RENEWAL_TIME_SECS;
 use eyre::Context;
 use rand::RngExt;
 
@@ -94,13 +94,10 @@ impl ClientCertRenewer {
     }
 
     /// Renews Client certificates once a certain timeframe has elapsed
-    pub async fn renew_certificates_if_necessary(
-        &mut self,
-        override_client_cert: Option<&ClientCert>,
-    ) {
+    pub async fn renew_certificates_if_necessary(&mut self) {
         let now = std::time::Instant::now();
         if now > self.cert_renewal_time {
-            let result = self.renew_certificates(override_client_cert).await;
+            let result = self.renew_certificates().await;
             let cert_renewal_period = match &result {
                 Ok(()) => {
                     rand::rng().random_range(MIN_CERT_RENEWAL_TIME_SECS..MAX_CERT_RENEWAL_TIME_SECS)
@@ -127,10 +124,7 @@ impl ClientCertRenewer {
         self.cert_renewal_time = std::time::Instant::now();
     }
 
-    async fn renew_certificates(
-        &mut self,
-        override_client_cert: Option<&ClientCert>,
-    ) -> Result<(), eyre::Report> {
+    async fn renew_certificates(&self) -> Result<(), eyre::Report> {
         tracing::info!("Trying to renew TLS client certificates");
         let mut client = carbide_tls_client::CarbideTlsClient::retry_build(&ApiConfig::new(
             &self.forge_api_server,
@@ -149,7 +143,7 @@ impl ClientCertRenewer {
         tracing::info!("Received new machine certificate. Attempting to write to disk.");
         registration::write_certs(
             machine_certificate_result.machine_certificate,
-            override_client_cert,
+            self.client_config.client_cert.as_ref(),
         )
         .await
         .wrap_err("renew_certificates: failed to write certs to disk")?;
@@ -249,7 +243,7 @@ mod tests {
             .build()
             .expect("current-thread runtime");
         let logs = capture_logs(|| {
-            runtime.block_on(renewer.renew_certificates_if_necessary(None));
+            runtime.block_on(renewer.renew_certificates_if_necessary());
         });
 
         assert!(logs.is_empty(), "a skipped renewal must not log: {logs:?}");

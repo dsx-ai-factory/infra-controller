@@ -1429,7 +1429,9 @@ async fn release_inactive_vpc_vni(
         })?;
     let cleanup = inactive_allocation.cleanup();
     // Inspection holds this assignment locked through release and commit.
-    let released = inactive_allocation.release(txn).await?;
+    let released = inactive_allocation
+        .release(&api.instrumentation, txn)
+        .await?;
     match released {
         ConditionalWrite::Applied(()) => {}
         ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {
@@ -1776,7 +1778,7 @@ pub(crate) async fn delete(
         if let Some((pool, allocation)) = owned_allocation {
             let vni = *allocation.value();
             let released = allocation
-                .release(&mut txn)
+                .release(&api.instrumentation, &mut txn)
                 .await
                 .map_err(CarbideError::from)?;
             if let ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) = released {

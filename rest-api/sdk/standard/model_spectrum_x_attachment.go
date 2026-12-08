@@ -40,21 +40,21 @@ type SpectrumXAttachment struct {
 	// Type of SpectrumX attachment. `Virtual` is not currently supported and is rejected
 	AttachmentType string `json:"attachmentType"`
 	// Virtual function the attachment uses. Not currently supported
-	VirtualFunctionId NullableInt32 `json:"virtualFunctionId,omitempty"`
+	VirtualFunctionId NullableInt32 `json:"virtualFunctionId"`
 	// OVS bridge the attachment uses. Set only for an `OVS` attachment
-	BridgeName NullableString `json:"bridgeName,omitempty"`
+	BridgeName NullableString `json:"bridgeName"`
 	// OVN network the OVS attachment maps onto. Set only for an `OVS` attachment, and optional even then
-	OvnNetworkName NullableString `json:"ovnNetworkName,omitempty"`
+	OvnNetworkName NullableString `json:"ovnNetworkName"`
 	// MAC address the Site allocated for the attachment
-	MacAddress NullableString `json:"macAddress,omitempty"`
+	MacAddress NullableString `json:"macAddress"`
 	// IP address the Site allocated for the attachment
-	IpAddress NullableString `json:"ipAddress,omitempty"`
+	IpAddress NullableString `json:"ipAddress"`
 	// Status of the SpectrumX Attachment
 	Status string `json:"status"`
 	// ISO datetime string for when the SpectrumX Attachment was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// ISO datetime string for when the SpectrumX Attachment was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
 
 type _SpectrumXAttachment SpectrumXAttachment
@@ -63,7 +63,7 @@ type _SpectrumXAttachment SpectrumXAttachment
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSpectrumXAttachment(id string, instanceId string, spectrumXPartitionId string, device string, deviceInstance int32, attachmentType string, status string) *SpectrumXAttachment {
+func NewSpectrumXAttachment(id string, instanceId string, spectrumXPartitionId string, device string, deviceInstance int32, attachmentType string, virtualFunctionId NullableInt32, bridgeName NullableString, ovnNetworkName NullableString, macAddress NullableString, ipAddress NullableString, status string, created time.Time, updated time.Time) *SpectrumXAttachment {
 	this := SpectrumXAttachment{}
 	this.Id = id
 	this.InstanceId = instanceId
@@ -71,7 +71,14 @@ func NewSpectrumXAttachment(id string, instanceId string, spectrumXPartitionId s
 	this.Device = device
 	this.DeviceInstance = deviceInstance
 	this.AttachmentType = attachmentType
+	this.VirtualFunctionId = virtualFunctionId
+	this.BridgeName = bridgeName
+	this.OvnNetworkName = ovnNetworkName
+	this.MacAddress = macAddress
+	this.IpAddress = ipAddress
 	this.Status = status
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -259,16 +266,18 @@ func (o *SpectrumXAttachment) SetAttachmentType(v string) {
 	o.AttachmentType = v
 }
 
-// GetVirtualFunctionId returns the VirtualFunctionId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVirtualFunctionId returns the VirtualFunctionId field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *SpectrumXAttachment) GetVirtualFunctionId() int32 {
-	if o == nil || IsNil(o.VirtualFunctionId.Get()) {
+	if o == nil || o.VirtualFunctionId.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.VirtualFunctionId.Get()
 }
 
-// GetVirtualFunctionIdOk returns a tuple with the VirtualFunctionId field value if set, nil otherwise
+// GetVirtualFunctionIdOk returns a tuple with the VirtualFunctionId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXAttachment) GetVirtualFunctionIdOk() (*int32, bool) {
@@ -278,40 +287,23 @@ func (o *SpectrumXAttachment) GetVirtualFunctionIdOk() (*int32, bool) {
 	return o.VirtualFunctionId.Get(), o.VirtualFunctionId.IsSet()
 }
 
-// HasVirtualFunctionId returns a boolean if a field has been set.
-func (o *SpectrumXAttachment) HasVirtualFunctionId() bool {
-	if o != nil && o.VirtualFunctionId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVirtualFunctionId gets a reference to the given NullableInt32 and assigns it to the VirtualFunctionId field.
+// SetVirtualFunctionId sets field value
 func (o *SpectrumXAttachment) SetVirtualFunctionId(v int32) {
 	o.VirtualFunctionId.Set(&v)
 }
 
-// SetVirtualFunctionIdNil sets the value for VirtualFunctionId to be an explicit nil
-func (o *SpectrumXAttachment) SetVirtualFunctionIdNil() {
-	o.VirtualFunctionId.Set(nil)
-}
-
-// UnsetVirtualFunctionId ensures that no value is present for VirtualFunctionId, not even an explicit nil
-func (o *SpectrumXAttachment) UnsetVirtualFunctionId() {
-	o.VirtualFunctionId.Unset()
-}
-
-// GetBridgeName returns the BridgeName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBridgeName returns the BridgeName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *SpectrumXAttachment) GetBridgeName() string {
-	if o == nil || IsNil(o.BridgeName.Get()) {
+	if o == nil || o.BridgeName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BridgeName.Get()
 }
 
-// GetBridgeNameOk returns a tuple with the BridgeName field value if set, nil otherwise
+// GetBridgeNameOk returns a tuple with the BridgeName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXAttachment) GetBridgeNameOk() (*string, bool) {
@@ -321,40 +313,23 @@ func (o *SpectrumXAttachment) GetBridgeNameOk() (*string, bool) {
 	return o.BridgeName.Get(), o.BridgeName.IsSet()
 }
 
-// HasBridgeName returns a boolean if a field has been set.
-func (o *SpectrumXAttachment) HasBridgeName() bool {
-	if o != nil && o.BridgeName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBridgeName gets a reference to the given NullableString and assigns it to the BridgeName field.
+// SetBridgeName sets field value
 func (o *SpectrumXAttachment) SetBridgeName(v string) {
 	o.BridgeName.Set(&v)
 }
 
-// SetBridgeNameNil sets the value for BridgeName to be an explicit nil
-func (o *SpectrumXAttachment) SetBridgeNameNil() {
-	o.BridgeName.Set(nil)
-}
-
-// UnsetBridgeName ensures that no value is present for BridgeName, not even an explicit nil
-func (o *SpectrumXAttachment) UnsetBridgeName() {
-	o.BridgeName.Unset()
-}
-
-// GetOvnNetworkName returns the OvnNetworkName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetOvnNetworkName returns the OvnNetworkName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *SpectrumXAttachment) GetOvnNetworkName() string {
-	if o == nil || IsNil(o.OvnNetworkName.Get()) {
+	if o == nil || o.OvnNetworkName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.OvnNetworkName.Get()
 }
 
-// GetOvnNetworkNameOk returns a tuple with the OvnNetworkName field value if set, nil otherwise
+// GetOvnNetworkNameOk returns a tuple with the OvnNetworkName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXAttachment) GetOvnNetworkNameOk() (*string, bool) {
@@ -364,40 +339,23 @@ func (o *SpectrumXAttachment) GetOvnNetworkNameOk() (*string, bool) {
 	return o.OvnNetworkName.Get(), o.OvnNetworkName.IsSet()
 }
 
-// HasOvnNetworkName returns a boolean if a field has been set.
-func (o *SpectrumXAttachment) HasOvnNetworkName() bool {
-	if o != nil && o.OvnNetworkName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetOvnNetworkName gets a reference to the given NullableString and assigns it to the OvnNetworkName field.
+// SetOvnNetworkName sets field value
 func (o *SpectrumXAttachment) SetOvnNetworkName(v string) {
 	o.OvnNetworkName.Set(&v)
 }
 
-// SetOvnNetworkNameNil sets the value for OvnNetworkName to be an explicit nil
-func (o *SpectrumXAttachment) SetOvnNetworkNameNil() {
-	o.OvnNetworkName.Set(nil)
-}
-
-// UnsetOvnNetworkName ensures that no value is present for OvnNetworkName, not even an explicit nil
-func (o *SpectrumXAttachment) UnsetOvnNetworkName() {
-	o.OvnNetworkName.Unset()
-}
-
-// GetMacAddress returns the MacAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMacAddress returns the MacAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *SpectrumXAttachment) GetMacAddress() string {
-	if o == nil || IsNil(o.MacAddress.Get()) {
+	if o == nil || o.MacAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MacAddress.Get()
 }
 
-// GetMacAddressOk returns a tuple with the MacAddress field value if set, nil otherwise
+// GetMacAddressOk returns a tuple with the MacAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXAttachment) GetMacAddressOk() (*string, bool) {
@@ -407,40 +365,23 @@ func (o *SpectrumXAttachment) GetMacAddressOk() (*string, bool) {
 	return o.MacAddress.Get(), o.MacAddress.IsSet()
 }
 
-// HasMacAddress returns a boolean if a field has been set.
-func (o *SpectrumXAttachment) HasMacAddress() bool {
-	if o != nil && o.MacAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMacAddress gets a reference to the given NullableString and assigns it to the MacAddress field.
+// SetMacAddress sets field value
 func (o *SpectrumXAttachment) SetMacAddress(v string) {
 	o.MacAddress.Set(&v)
 }
 
-// SetMacAddressNil sets the value for MacAddress to be an explicit nil
-func (o *SpectrumXAttachment) SetMacAddressNil() {
-	o.MacAddress.Set(nil)
-}
-
-// UnsetMacAddress ensures that no value is present for MacAddress, not even an explicit nil
-func (o *SpectrumXAttachment) UnsetMacAddress() {
-	o.MacAddress.Unset()
-}
-
-// GetIpAddress returns the IpAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetIpAddress returns the IpAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *SpectrumXAttachment) GetIpAddress() string {
-	if o == nil || IsNil(o.IpAddress.Get()) {
+	if o == nil || o.IpAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.IpAddress.Get()
 }
 
-// GetIpAddressOk returns a tuple with the IpAddress field value if set, nil otherwise
+// GetIpAddressOk returns a tuple with the IpAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SpectrumXAttachment) GetIpAddressOk() (*string, bool) {
@@ -450,28 +391,9 @@ func (o *SpectrumXAttachment) GetIpAddressOk() (*string, bool) {
 	return o.IpAddress.Get(), o.IpAddress.IsSet()
 }
 
-// HasIpAddress returns a boolean if a field has been set.
-func (o *SpectrumXAttachment) HasIpAddress() bool {
-	if o != nil && o.IpAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetIpAddress gets a reference to the given NullableString and assigns it to the IpAddress field.
+// SetIpAddress sets field value
 func (o *SpectrumXAttachment) SetIpAddress(v string) {
 	o.IpAddress.Set(&v)
-}
-
-// SetIpAddressNil sets the value for IpAddress to be an explicit nil
-func (o *SpectrumXAttachment) SetIpAddressNil() {
-	o.IpAddress.Set(nil)
-}
-
-// UnsetIpAddress ensures that no value is present for IpAddress, not even an explicit nil
-func (o *SpectrumXAttachment) UnsetIpAddress() {
-	o.IpAddress.Unset()
 }
 
 // GetStatus returns the Status field value
@@ -498,68 +420,52 @@ func (o *SpectrumXAttachment) SetStatus(v string) {
 	o.Status = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *SpectrumXAttachment) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *SpectrumXAttachment) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *SpectrumXAttachment) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *SpectrumXAttachment) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *SpectrumXAttachment) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *SpectrumXAttachment) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *SpectrumXAttachment) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *SpectrumXAttachment) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o SpectrumXAttachment) MarshalJSON() ([]byte, error) {
@@ -581,28 +487,14 @@ func (o SpectrumXAttachment) ToMap() (map[string]interface{}, error) {
 	toSerialize["device"] = o.Device
 	toSerialize["deviceInstance"] = o.DeviceInstance
 	toSerialize["attachmentType"] = o.AttachmentType
-	if o.VirtualFunctionId.IsSet() {
-		toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
-	}
-	if o.BridgeName.IsSet() {
-		toSerialize["bridgeName"] = o.BridgeName.Get()
-	}
-	if o.OvnNetworkName.IsSet() {
-		toSerialize["ovnNetworkName"] = o.OvnNetworkName.Get()
-	}
-	if o.MacAddress.IsSet() {
-		toSerialize["macAddress"] = o.MacAddress.Get()
-	}
-	if o.IpAddress.IsSet() {
-		toSerialize["ipAddress"] = o.IpAddress.Get()
-	}
+	toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
+	toSerialize["bridgeName"] = o.BridgeName.Get()
+	toSerialize["ovnNetworkName"] = o.OvnNetworkName.Get()
+	toSerialize["macAddress"] = o.MacAddress.Get()
+	toSerialize["ipAddress"] = o.IpAddress.Get()
 	toSerialize["status"] = o.Status
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
 }
 
@@ -618,6 +510,8 @@ func (o *SpectrumXAttachment) UnmarshalJSON(data []byte) (err error) {
 		"deviceInstance",
 		"attachmentType",
 		"status",
+		"created",
+		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -632,6 +526,21 @@ func (o *SpectrumXAttachment) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["virtualFunctionId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "virtualFunctionId")
+	}
+	if _, exists := allProperties["bridgeName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bridgeName")
+	}
+	if _, exists := allProperties["ovnNetworkName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ovnNetworkName")
+	}
+	if _, exists := allProperties["macAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "macAddress")
+	}
+	if _, exists := allProperties["ipAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ipAddress")
 	}
 
 	varSpectrumXAttachment := _SpectrumXAttachment{}

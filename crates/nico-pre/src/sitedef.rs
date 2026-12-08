@@ -737,6 +737,10 @@ pub(crate) fn parse(text: &str) -> Result<SiteDef> {
             }
         );
     }
+    // Read as a tree first: the typed read keeps the last of two equal keys in a map (the
+    // decisions, `setup.env`, the route targets), where the tree refuses them naming the key
+    // and the place. A key written twice is a file its author did not mean.
+    serde_yaml::from_str::<serde_yaml::Value>(text)?;
     let sd: SiteDef = serde_yaml::from_str(text)?;
     eyre::ensure!(
         sd.schema_version == SCHEMA_VERSION,
@@ -786,6 +790,39 @@ mod tests {
                     "{text}: {got:?}"
                 ),
             }
+        }
+    }
+
+    /// A key written twice is refused, naming the key: in the decisions, `setup.env` and the
+    /// route targets, the maps the typed read would have settled by keeping the last one.
+    /// The same text with the repeat removed still parses.
+    #[test]
+    fn a_repeated_key_is_refused_naming_it() {
+        for (original, repeated, key) in [
+            (
+                "  staging-host: Air-gapped with a transfer path\n",
+                "  staging-host: Air-gapped with a transfer path\n  staging-host: Connected\n",
+                "staging-host",
+            ),
+            (
+                "    NICO_CORE_IMAGE_TAG: v2026.10.15\n",
+                "    NICO_CORE_IMAGE_TAG: v2026.10.15\n    NICO_CORE_IMAGE_TAG: v1\n",
+                "NICO_CORE_IMAGE_TAG",
+            ),
+            (
+                "routeTargets: { managedNodeBmc: 900,",
+                "routeTargets: { managedNodeBmc: 900, managedNodeBmc: 901,",
+                "managedNodeBmc",
+            ),
+        ] {
+            assert!(SAMPLE.contains(original), "{original}");
+            let text = SAMPLE.replacen(original, repeated, 1);
+            let err = format!("{:#}", parse(&text).unwrap_err());
+            assert!(
+                err.contains(&format!("duplicate entry with key \"{key}\"")),
+                "{key}: {err}"
+            );
+            assert!(parse(SAMPLE).is_ok());
         }
     }
 

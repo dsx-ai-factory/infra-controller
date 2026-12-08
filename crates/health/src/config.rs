@@ -20,14 +20,17 @@ use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use figment::providers::{Env, Format, Serialized, Toml};
 use figment::value::{Dict, Map, Value};
 use figment::{Error as FigmentError, Figment, Metadata, Profile, Provider};
+use glob::Pattern;
 use mac_address::MacAddress;
 use rustls_pki_types::DnsName;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_with::{DisplayFromStr, serde_as};
 use tokio::sync::Semaphore;
 use url::Url;
 
@@ -1451,6 +1454,7 @@ impl Default for RackLeakProcessorConfig {
     }
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SensorCollectorConfig {
@@ -1460,6 +1464,11 @@ pub struct SensorCollectorConfig {
 
     /// Include sensor thresholds in the metrics attributes.
     pub include_sensor_thresholds: bool,
+
+    /// Case-sensitive globs for full Redfish sensor resource IDs. An empty list
+    /// selects all discovered sensors. A nonempty list selects only matches.
+    #[serde_as(as = "Arc<Vec<DisplayFromStr>>")]
+    pub(crate) include_sensor_paths: Arc<Vec<Pattern>>,
 }
 
 impl Default for SensorCollectorConfig {
@@ -1467,6 +1476,7 @@ impl Default for SensorCollectorConfig {
         Self {
             sensor_fetch_interval: Duration::from_secs(60),
             include_sensor_thresholds: true,
+            include_sensor_paths: Arc::default(),
         }
     }
 }
@@ -2661,7 +2671,9 @@ impl Default for NvueRestConfig {
 
 /// Supported NVUE REST API paths.
 /// - system_health_enabled: Poll `/nvue_v1/system/health`.
-/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`.
+/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`. When a
+///   log sink is enabled, also read `/nvue_v1/system` once per reported `gentime`
+///   for the switch time zone, which converts `gentime` to RFC 3339.
 /// - cluster_apps_enabled: Poll `/nvue_v1/cluster/apps`.
 /// - sdn_partitions_enabled: Poll `/nvue_v1/sdn/partition` (including per-partition details)
 /// - interfaces_enabled: Poll `/nvue_v1/interface`.
@@ -5582,6 +5594,76 @@ interface_paths = [["state", "oper-status"], ["phy-diag", "state", "raw-ber"]]
 
             assert!(error.contains(expected), "{description}: {error}");
         }
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn sensor_path_filter_config() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+
+            for (contents, expected) in [
+                ("[collectors.sensors]", &[][..]),
+                ("[collectors.sensors]\ninclude_sensor_paths = []", &[]),
+                (
+                    r#"[collectors.sensors]
+include_sensor_paths = ["/redfish/v1/Chassis/*/Sensors/*Power*"]"#,
+                    &["/redfish/v1/Chassis/*/Sensors/*Power*"],
+                ),
+            ] {
+                jail.create_file("health.toml", contents)?;
+
+                let config = Config::load(Some(Path::new("health.toml"))).expect("valid config");
+
+                let sensors = config
+                    .collectors
+                    .sensors
+                    .as_option()
+                    .expect("enabled sensors");
+
+                let paths: Vec<_> = sensors
+                    .include_sensor_paths
+                    .iter()
+                    .map(Pattern::as_str)
+                    .collect();
+
+                assert_eq!(paths, expected);
+            }
+
+            jail.create_file(
+                "health.toml",
+                r#"[collectors.sensors]
+include_sensor_paths = ["/redfish/v1/Chassis/1/Sensors/Power", "/redfish/v1/["]"#,
+            )?;
+
+            let error = Config::load(Some(Path::new("health.toml")))
+                .expect_err("invalid glob should fail startup");
+
+            assert!(error.contains("collectors.sensors"), "{error}");
+            assert!(error.contains("include_sensor_paths.1"), "{error}");
+
+            jail.set_env(
+                "NICO_HEALTH__COLLECTORS__SENSORS__INCLUDE_SENSOR_PATHS",
+                r#"["/redfish/v1/Chassis/*/Sensors/*Power*"]"#,
+            );
+
+            let config = Config::load(Some(Path::new("health.toml"))).expect("valid env override");
+
+            let sensors = config
+                .collectors
+                .sensors
+                .as_option()
+                .expect("enabled sensors");
+
+            assert_eq!(
+                sensors.include_sensor_paths.as_slice(),
+                ["/redfish/v1/Chassis/*/Sensors/*Power*"
+                    .parse::<Pattern>()
+                    .expect("valid glob")]
+            );
+
+            Ok(())
+        });
     }
 
     #[test]

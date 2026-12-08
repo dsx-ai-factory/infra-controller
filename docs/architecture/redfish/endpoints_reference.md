@@ -3,6 +3,7 @@
 This page documents all Redfish endpoints used by NVIDIA Infra Controller (NICo), organized by resource group. Each section includes endpoint tables, required response fields with their importance to NICo, and vendor-specific notes.
 
 Field importance levels:
+
 - **Critical** — NICo cannot function correctly without this field. Pairing, identification, or core workflows fail.
 - **Required** — Expected by NICo and used in normal operation. Missing values cause degraded behavior.
 - **Recommended** — Used when available, with graceful fallback if absent.
@@ -393,13 +394,19 @@ Field importance levels:
 
 ## Sensors and Thermal (Health Monitoring)
 
-**Code**: `monitor.rs` in health crate; `get_thermal_metrics()`, `get_power_metrics()` in libredfish
+Chassis sensor discovery runs in `crates/health/src/collectors/discovery.rs`.
+Member reads run in `crates/health/src/collectors/sensors.rs` and
+`crates/health/src/collectors/sensors/source.rs`.
 
-All endpoints below are polled at the configured `sensor_fetch_interval` (default 60 seconds).
+The sensor collector polls discovered sensor readings at `sensor_fetch_interval`
+(default 60 seconds). Use
+[sensor selection](../redfish_workflow.md#sensor-collection) to limit which
+readings the collector fetches.
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
-| `/redfish/v1/Chassis/{id}/Sensors` | GET | Environmental sensors |
+| `/redfish/v1/Chassis/{id}/Sensors` | GET | Discover chassis sensor links |
+| `/redfish/v1/Chassis/{id}/Sensors/{sensor_id}` | GET | Read a chassis sensor |
 | `/redfish/v1/Chassis/{id}/Thermal` | GET | Temperature/fan readings |
 | `/redfish/v1/Chassis/{id}/Power` | GET | Power consumption/PSU |
 | `/redfish/v1/Chassis/{id}/PowerSupplies` | GET | Power supply collection |
@@ -416,13 +423,22 @@ All endpoints below are polled at the configured `sensor_fetch_interval` (defaul
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `Reading` / `ReadingCelsius` | Required | Sensor value for Prometheus metrics |
-| `ReadingUnits` / `ReadingType` | Required | Sensor classification: Cel, RPM, W, A |
-| `Name` | Required | Sensor identification in Prometheus labels |
-| `Status.Health` | Required | Health state: Ok, Warning, Critical |
-| `Thresholds.UpperCritical` | Optional | Alert thresholds (configurable via `include_sensor_thresholds`) |
-| `Thresholds.LowerCritical` | Optional | Alert thresholds |
-| `ReadingRangeMax` / `ReadingRangeMin` | Optional | Valid reading range |
+| `@odata.id` | Required | For chassis sensor member reads, NICo uses the resource URI as the metric key. |
+| `@odata.type` | Required | For chassis sensor reads through `nv-telemetry-redfish`, identifies the versioned Sensor schema, for example `#Sensor.v1_2_0.Sensor`. |
+| `Reading` | Required | Chassis Sensor value for Prometheus metrics. |
+| `ReadingCelsius` | Required | Temperature value for Prometheus metrics in legacy Thermal payloads. |
+| `ReadingType` | Required | Chassis Sensor reading category, for example `Power`. |
+| `ReadingUnits` | Required | Nonempty unit for a chassis Sensor reading, for example `W`. |
+| `Id` | Required | Chassis sensor identifier in the Prometheus `sensor_name` label and health report target. |
+| `Name` | Required | Redfish display name. |
+| `Status.Health` | Required | Reported health state, for example `OK`, `Warning`, or `Critical`. |
+| `Thresholds.UpperCritical` | Optional | Upper critical alert threshold. |
+| `Thresholds.LowerCritical` | Optional | Lower critical alert threshold. |
+| `ReadingRangeMax` / `ReadingRangeMin` | Optional | Valid reading range. |
+
+The collector uses thresholds reported by the BMC to evaluate sensor health.
+`include_sensor_thresholds` controls whether metrics include critical-threshold
+attributes and reading-range series.
 
 ---
 

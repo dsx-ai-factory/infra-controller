@@ -150,7 +150,12 @@ impl NodeTokenProvider for SocketTokenSource {
     }
 }
 
-async fn connect_uds(socket_path: &str) -> Result<Channel, tonic::transport::Error> {
+/// Connects to AgentLocal over a Unix socket so local clients reuse its transport.
+/// Callers must apply a deadline covering connection and their RPC.
+///
+/// # Arguments
+/// * `socket_path` - Protected agent socket to connect to on the local DPU.
+pub async fn connect_uds(socket_path: &str) -> Result<Channel, tonic::transport::Error> {
     let socket_path = socket_path.to_owned();
     // The URI is required by the Endpoint API but unused for UDS connections.
     Endpoint::try_from("http://[::]:50051")?
@@ -238,6 +243,19 @@ mod tests {
 
     #[tonic::async_trait]
     impl AgentLocal for FixedToken {
+        /// Rejects reservation lookups so this fixture serves only node-token tests.
+        ///
+        /// # Arguments
+        /// * `self` - Fixed token service whose credential is unused by this RPC.
+        /// * `_request` - Reservation request rejected without inspecting its MAC address.
+        async fn get_service_vpc_reservation(
+            &self,
+            _request: Request<crate::agent_local::GetServiceVpcReservationRequest>,
+        ) -> Result<Response<crate::agent_local::GetServiceVpcReservationResponse>, Status>
+        {
+            Err(Status::unimplemented("token-only test service"))
+        }
+
         async fn get_node_token(
             &self,
             _request: Request<GetNodeTokenRequest>,
@@ -312,6 +330,8 @@ mod tests {
         );
     }
 
+    /// Rejects a token after the socket fetch caches it so an empty startup cache cannot mask
+    /// acceptance of an expired credential.
     #[tokio::test]
     async fn expired_cached_token_is_not_served() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -319,11 +339,29 @@ mod tests {
         // The agent hands out a token that is already (nearly) expired.
         serve(&socket, "stale.token", unix_now().expect("clock"));
 
+        // Observe the completed fetch through the cache because current() intentionally hides
+        // expired tokens.
         let source = SocketTokenSource::spawn(socket.to_string_lossy().into_owned());
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if source
+                    .cached
+                    .read()
+                    .expect("token cache readable")
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expired token fetch completed");
+
+        // Reject the fetched credential even though the cache now contains it.
         assert!(
             source.current().is_none(),
-            "a token inside the refresh margin must not be presented"
+            "an expired cached token must not be presented"
         );
     }
 

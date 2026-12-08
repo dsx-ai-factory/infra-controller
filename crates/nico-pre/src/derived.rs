@@ -1033,9 +1033,12 @@ const READERS: &[(&str, Reader)] = &[
     }),
     ("rack-profiles", |s| {
         // Rack profiles place hosts in racks with or without RMS. A site `[rack_profiles]`
-        // table is a site-specific profile; without one the files cannot tell the chart's
-        // built-ins from a site with no rack-scale systems.
-        if s.toml_path("rack_profiles").is_some() {
+        // table with a profile in it is a site-specific profile; without one (an empty table
+        // is none) the files cannot tell the chart's built-ins from a site with no rack-scale
+        // systems.
+        if s.toml_path("rack_profiles")
+            .is_some_and(|t| t.as_table().is_none_or(|t| !t.is_empty()))
+        {
             one("Site-specific profile")
         } else {
             ambiguous(&["Built-in profiles", "Not applicable"])
@@ -1814,6 +1817,68 @@ mod tests {
             .expect("derived");
         // The components pin leaves RMS out and Core names an external one: External RMS.
         assert_eq!(rms, one("External RMS"));
+    }
+
+    /// Another deployer's site that ticks RMS and points Core at an external one installs no
+    /// RMS chart: the chart source is open between its two readings and `Not applicable`,
+    /// not forced to either, so a pinned `Not applicable` is not contradicted.
+    #[test]
+    fn an_external_rms_beside_a_ticked_components_pin_leaves_the_chart_source_open() {
+        let ex = crate::fixture::Example::new();
+        ex.splice(
+            "site-def.yaml",
+            "command: ./setup.sh -y --core-values values/nico-core.yaml --metallb-config values/metallb-config.yaml --skip-rms",
+            "command: python3 tools/deploy.py --site dc1",
+        );
+        ex.splice(
+            "site-def.yaml",
+            "  optional-components: [REST group]",
+            "  optional-components: [REST group, RMS]",
+        );
+        ex.splice(
+            "helm-prereqs/values/nico-core.yaml",
+            "nico-api:\n",
+            "nico-api:\n  rms:\n    apiUrl: https://rms.example.net\n",
+        );
+        let values = ex.derive();
+        let got = values
+            .iter()
+            .find(|(i, _)| i == "rms-chart-source")
+            .map(|(_, d)| d.clone())
+            .expect("derived");
+        assert!(matches!(got, Derived::IfInstalled { .. }), "{got:?}");
+    }
+
+    /// `[rack_profiles]` names a site-specific profile only when it holds one: an empty table
+    /// reads as an omitted one, so it contradicts neither `Built-in profiles` nor
+    /// `Not applicable`.
+    #[test]
+    fn an_empty_rack_profiles_table_reads_as_omitted() {
+        for (table, want) in [
+            ("", ambiguous(&["Built-in profiles", "Not applicable"])),
+            (
+                "      [rack_profiles]\n\n",
+                ambiguous(&["Built-in profiles", "Not applicable"]),
+            ),
+            (
+                "      [rack_profiles.site]\n      name = \"x\"\n\n",
+                one("Site-specific profile"),
+            ),
+        ] {
+            let ex = crate::fixture::Example::new();
+            ex.splice(
+                "helm-prereqs/values/nico-core.yaml",
+                "      [secrets]\n",
+                &format!("{table}      [secrets]\n"),
+            );
+            let got = ex
+                .derive()
+                .into_iter()
+                .find(|(i, _)| i == "rack-profiles")
+                .map(|(_, d)| d)
+                .expect("derived");
+            assert_eq!(got, want, "{table:?}");
+        }
     }
 
     /// With another deployer and nothing pinning the REST group, the prerequisites say

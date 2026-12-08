@@ -605,6 +605,21 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 				}, resp.Ordering)
 			},
 		},
+		{
+			name: "empty firmware list initializes to empty slice",
+			proto: &corev1.HostFirmwareConfigResponse{
+				Vendor: "Nvidia",
+				Model:  "DGXH100",
+				Components: []*corev1.HostFirmwareComponentConfigResponse{
+					{Type: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_UEFI},
+				},
+			},
+			check: func(t *testing.T, resp *APIHostFirmwareConfig) {
+				assert.Equal(t, []APIHostFirmwareComponentRef{}, resp.Ordering)
+				require.Len(t, resp.Components, 1)
+				assert.Equal(t, []APIHostFirmwareVersionConfig{}, resp.Components[0].Firmware)
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -615,4 +630,10 @@ func TestAPIHostFirmwareConfig_FromProto(t *testing.T) {
 			assertFirmwareSchemaAndSDK[standard.HostFirmwareConfig](t, schema, resp)
 		})
 	}
+
+	t.Run("defensive empty version artifacts initialize to empty slice", func(t *testing.T) {
+		var version APIHostFirmwareVersionConfig
+		version.FromProto(&corev1.HostFirmwareVersionConfig{Version: "1.0"})
+		assert.Equal(t, []APIHostFirmwareArtifact{}, version.Artifacts)
+	})
 }

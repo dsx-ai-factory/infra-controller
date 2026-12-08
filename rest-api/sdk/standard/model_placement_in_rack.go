@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the PlacementInRack type satisfies the MappedNullable interface at compile time
@@ -23,17 +25,21 @@ var _ MappedNullable = &PlacementInRack{}
 // PlacementInRack Physical placement of a Machine within its Rack
 type PlacementInRack struct {
 	// Rack slot the Machine occupies
-	SlotNumber NullableInt32 `json:"slotNumber,omitempty"`
+	SlotNumber NullableInt32 `json:"slotNumber"`
 	// Index of the Machine's tray within its slot
-	TrayIndex NullableInt32 `json:"trayIndex,omitempty"`
+	TrayIndex NullableInt32 `json:"trayIndex"`
 }
+
+type _PlacementInRack PlacementInRack
 
 // NewPlacementInRack instantiates a new PlacementInRack object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewPlacementInRack() *PlacementInRack {
+func NewPlacementInRack(slotNumber NullableInt32, trayIndex NullableInt32) *PlacementInRack {
 	this := PlacementInRack{}
+	this.SlotNumber = slotNumber
+	this.TrayIndex = trayIndex
 	return &this
 }
 
@@ -45,16 +51,18 @@ func NewPlacementInRackWithDefaults() *PlacementInRack {
 	return &this
 }
 
-// GetSlotNumber returns the SlotNumber field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSlotNumber returns the SlotNumber field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *PlacementInRack) GetSlotNumber() int32 {
-	if o == nil || IsNil(o.SlotNumber.Get()) {
+	if o == nil || o.SlotNumber.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.SlotNumber.Get()
 }
 
-// GetSlotNumberOk returns a tuple with the SlotNumber field value if set, nil otherwise
+// GetSlotNumberOk returns a tuple with the SlotNumber field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *PlacementInRack) GetSlotNumberOk() (*int32, bool) {
@@ -64,40 +72,23 @@ func (o *PlacementInRack) GetSlotNumberOk() (*int32, bool) {
 	return o.SlotNumber.Get(), o.SlotNumber.IsSet()
 }
 
-// HasSlotNumber returns a boolean if a field has been set.
-func (o *PlacementInRack) HasSlotNumber() bool {
-	if o != nil && o.SlotNumber.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSlotNumber gets a reference to the given NullableInt32 and assigns it to the SlotNumber field.
+// SetSlotNumber sets field value
 func (o *PlacementInRack) SetSlotNumber(v int32) {
 	o.SlotNumber.Set(&v)
 }
 
-// SetSlotNumberNil sets the value for SlotNumber to be an explicit nil
-func (o *PlacementInRack) SetSlotNumberNil() {
-	o.SlotNumber.Set(nil)
-}
-
-// UnsetSlotNumber ensures that no value is present for SlotNumber, not even an explicit nil
-func (o *PlacementInRack) UnsetSlotNumber() {
-	o.SlotNumber.Unset()
-}
-
-// GetTrayIndex returns the TrayIndex field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTrayIndex returns the TrayIndex field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *PlacementInRack) GetTrayIndex() int32 {
-	if o == nil || IsNil(o.TrayIndex.Get()) {
+	if o == nil || o.TrayIndex.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.TrayIndex.Get()
 }
 
-// GetTrayIndexOk returns a tuple with the TrayIndex field value if set, nil otherwise
+// GetTrayIndexOk returns a tuple with the TrayIndex field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *PlacementInRack) GetTrayIndexOk() (*int32, bool) {
@@ -107,28 +98,9 @@ func (o *PlacementInRack) GetTrayIndexOk() (*int32, bool) {
 	return o.TrayIndex.Get(), o.TrayIndex.IsSet()
 }
 
-// HasTrayIndex returns a boolean if a field has been set.
-func (o *PlacementInRack) HasTrayIndex() bool {
-	if o != nil && o.TrayIndex.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTrayIndex gets a reference to the given NullableInt32 and assigns it to the TrayIndex field.
+// SetTrayIndex sets field value
 func (o *PlacementInRack) SetTrayIndex(v int32) {
 	o.TrayIndex.Set(&v)
-}
-
-// SetTrayIndexNil sets the value for TrayIndex to be an explicit nil
-func (o *PlacementInRack) SetTrayIndexNil() {
-	o.TrayIndex.Set(nil)
-}
-
-// UnsetTrayIndex ensures that no value is present for TrayIndex, not even an explicit nil
-func (o *PlacementInRack) UnsetTrayIndex() {
-	o.TrayIndex.Unset()
 }
 
 func (o PlacementInRack) MarshalJSON() ([]byte, error) {
@@ -141,13 +113,49 @@ func (o PlacementInRack) MarshalJSON() ([]byte, error) {
 
 func (o PlacementInRack) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.SlotNumber.IsSet() {
-		toSerialize["slotNumber"] = o.SlotNumber.Get()
-	}
-	if o.TrayIndex.IsSet() {
-		toSerialize["trayIndex"] = o.TrayIndex.Get()
-	}
+	toSerialize["slotNumber"] = o.SlotNumber.Get()
+	toSerialize["trayIndex"] = o.TrayIndex.Get()
 	return toSerialize, nil
+}
+
+func (o *PlacementInRack) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["slotNumber"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "slotNumber")
+	}
+	if _, exists := allProperties["trayIndex"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "trayIndex")
+	}
+
+	varPlacementInRack := _PlacementInRack{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varPlacementInRack)
+
+	if err != nil {
+		return err
+	}
+
+	*o = PlacementInRack(varPlacementInRack)
+
+	return err
 }
 
 type NullablePlacementInRack struct {
