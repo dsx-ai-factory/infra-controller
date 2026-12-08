@@ -1,0 +1,6 @@
+dependencies:
+- name: nico-helm-common
+  repository: file://../nico-helm-common
+  version: 0.1.0
+digest: sha256:21c51ffde08a16c6fc5e6110052c42b524abbeb3e49d80560b61707b86b8a449
+generated: "2026-11-30T14:45:43.963737-07:00"

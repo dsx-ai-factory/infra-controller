@@ -687,7 +687,7 @@ async fn expected_switch_skips_compute_firmware(
     seed_expected_rack(txn.as_mut(), &rack_id).await?;
 
     db::expected_switch::create(
-        txn.as_mut(),
+        &mut txn,
         ExpectedSwitch {
             bmc_mac_address: bmc_mac,
             serial_number: "switch-1".to_string(),

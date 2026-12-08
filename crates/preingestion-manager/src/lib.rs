@@ -970,7 +970,7 @@ impl PreingestionManagerStatic {
                 None => {
                     tracing::debug!(
                         bmc_ip_address = %endpoint.address,
-                        firmware_type = ?fw_type,
+                        firmware_type = %fw_type,
                         "Firmware upgrade not needed"
                     );
                     Ok((false, false))
@@ -983,7 +983,9 @@ impl PreingestionManagerStatic {
                     let Ok(_active) = self.upload_limiter.try_acquire() else {
                         tracing::debug!(
                             bmc_ip_address = %endpoint.address,
-                            ?to_install,
+                            firmware_type = %fw_type,
+                            final_version = %to_install.version,
+                            firmware_number = 0,
                             "Deferring firmware installation because too many uploads are active"
                         );
                         return Ok((true, true)); // Don't check others
@@ -996,7 +998,9 @@ impl PreingestionManagerStatic {
 
                     tracing::info!(
                         bmc_ip_address = %endpoint.address,
-                        ?to_install,
+                        firmware_type = %fw_type,
+                        final_version = %to_install.version,
+                        firmware_number = 0,
                         "Installing firmware"
                     );
 
@@ -1083,7 +1087,8 @@ impl PreingestionManagerStatic {
                             }) {
                                 tracing::info!(
                                     bmc_ip_address = %endpoint.address,
-                                    ?selected_firmware,
+                                    firmware_type = %upgrade_type,
+                                    final_version = %selected_firmware.version,
                                     firmware_number,
                                     "Installing firmware chain step"
                                 );
@@ -1268,7 +1273,7 @@ impl PreingestionManagerStatic {
                 _ => {
                     tracing::warn!(
                         bmc_ip_address = %endpoint.address,
-                        error = %e,
+                        error = %firmware_redfish_error(&e),
                         "Getting Redfish task failed"
                     );
                 }
@@ -1748,8 +1753,13 @@ impl PreingestionManagerStatic {
                 // This path should only happen if something strange happened with the version definitions
                 tracing::error!(
                     bmc_ip_address = %endpoint.address,
-                    firmware_info = ?fw_info,
-                    ?upgrade_type,
+                    vendor = %fw_info.vendor,
+                    model = %fw_info.model,
+                    final_version,
+                    firmware_type = %upgrade_type,
+                    current_version_reported_as = fw_info.components.get(upgrade_type)
+                        .and_then(|component| component.current_version_reported_as.as_ref())
+                        .map(|regex| regex.as_str()),
                     "Could not find current version while waiting for firmware upgrade"
                 );
                 // Make sure we wait for the new version
@@ -3002,10 +3012,8 @@ impl PreingestionManagerStatic {
     /// Returns true if this endpoint's BMC IP already maps to an ingested/paired
     /// fleet machine.
     ///
-    /// This reuses the same managed-host predicate site-explorer uses to refuse
-    /// remediation on ingested hosts (see
-    /// `site_explorer::managed_host::is_endpoint_in_managed_host`); both resolve
-    /// to `db::machine_topology::find_machine_id_by_bmc_ip`. We intentionally do
+    /// This checks persisted machine ownership of the BMC interface/address,
+    /// the machine-specific part of site-explorer's ingested-device check. We intentionally do
     /// NOT use `endpoint.report.machine_id`, which is derived from DMI during
     /// exploration and is present even for fresh, un-ingested hosts.
     ///
@@ -3015,7 +3023,7 @@ impl PreingestionManagerStatic {
     async fn is_ingested_host(&self, endpoint: &ExploredEndpoint) -> bool {
         match db::machine_topology::find_machine_id_by_bmc_ip(
             &self.database_connection,
-            &endpoint.address.to_string(),
+            endpoint.address,
         )
         .await
         {
@@ -3875,7 +3883,11 @@ impl PreingestionManagerStatic {
             }
             tracing::debug!(
                 bmc_ip_address = %endpoint_clone.address,
-                image_uri = artifact.bfb_image_uri.as_str(),
+                %firmware_type,
+                final_version = %to_install.version,
+                firmware_number,
+                filename = artifact.local_path.file_name().and_then(|name| name.to_str())
+                    .filter(|name| !name.contains([':', '@', '?', '#'])),
                 "Using simple update for firmware upload"
             );
             match redfish_client
@@ -3897,7 +3909,7 @@ impl PreingestionManagerStatic {
                     self.instrumentation
                         .emit(FirmwareUploadFinished::SimpleUpdateFailed {
                             bmc_ip_address: endpoint_clone.address,
-                            error: e.to_string(),
+                            error: firmware_redfish_error(&e),
                         });
                     return Ok(false);
                 }
@@ -4051,6 +4063,20 @@ fn legacy_artifact_remote_url(to_install: &FirmwareEntry) -> Option<&str> {
 
 fn legacy_bfb_image_uri(to_install: &FirmwareEntry, local_path: &Path) -> String {
     format!("{}/{}", to_install.get_url(), local_path.display())
+}
+
+/// Both upload and task lookup errors can include a signed ImageURI from the BMC.
+fn firmware_redfish_error(error: &RedfishError) -> String {
+    match error {
+        RedfishError::HTTPErrorCode { status_code, .. } => {
+            format!("Redfish HTTP {}", status_code.as_u16())
+        }
+        RedfishError::NetworkError { .. } | RedfishError::ReqwestError(_) => {
+            "Redfish connection failed".into()
+        }
+        RedfishError::NotSupported(_) => "Redfish request unsupported".into(),
+        _ => "Redfish request failed".into(),
+    }
 }
 
 fn is_bfb_artifact(path: &Path) -> bool {
@@ -4272,6 +4298,28 @@ mod tests {
                 sha256: "abc123".to_string(),
             }
         );
+    }
+
+    /// Both structured HTTP failures and unstructured BMC errors can echo the request URI.
+    #[test]
+    fn firmware_redfish_error_omits_reflected_image_uri() {
+        let uri = "https://firmware.invalid/dpu.bfb?sig=private-query";
+        for (error, expected) in [
+            (
+                RedfishError::HTTPErrorCode {
+                    status_code: "400".parse().unwrap(),
+                    url: uri.into(),
+                    response_body: format!("invalid ImageURI {uri}"),
+                },
+                "Redfish HTTP 400",
+            ),
+            (
+                RedfishError::GenericError { error: uri.into() },
+                "Redfish request failed",
+            ),
+        ] {
+            assert_eq!(firmware_redfish_error(&error), expected);
+        }
     }
 
     #[test]

@@ -105,6 +105,7 @@ images:
         - .dockerignore
         - Cargo.toml
         - Cargo.lock
+        - helm-prereqs/dpf-versions.toml
         - rust-toolchain.toml
         - .cargo
         - crates
@@ -112,6 +113,9 @@ images:
         - dev/docker/Dockerfile.build-container-x86_64
         - dev/docker/Dockerfile.build-container-aarch64
         - dev/docker/kea.version
+        - dev/docker/setup-kea-repository.sh
+        - dev/docker/configure-kea-runtime.sh
+        - dev/docker/isc-kea-3-0.asc
         - dev/deployment/devspace/Dockerfile.core-artifacts
         - dev/deployment/devspace/Dockerfile.core-artifacts.dockerignore
         - dev/deployment/devspace/Dockerfile.api
@@ -127,12 +131,16 @@ images:
         - .dockerignore
         - Cargo.toml
         - Cargo.lock
+        - helm-prereqs/dpf-versions.toml
         - rust-toolchain.toml
         - .cargo
         - crates
         - dev/docker/Dockerfile.build-container-x86_64
         - dev/docker/Dockerfile.build-container-aarch64
         - dev/docker/kea.version
+        - dev/docker/setup-kea-repository.sh
+        - dev/docker/configure-kea-runtime.sh
+        - dev/docker/isc-kea-3-0.asc
         - dev/deployment/devspace/Dockerfile.core-artifacts
         - dev/deployment/devspace/Dockerfile.core-artifacts.dockerignore
         - dev/deployment/devspace/Dockerfile.bmc-proxy
@@ -146,6 +154,7 @@ images:
         - .dockerignore
         - Cargo.toml
         - Cargo.lock
+        - helm-prereqs/dpf-versions.toml
         - rust-toolchain.toml
         - .cargo
         - crates
@@ -153,6 +162,9 @@ images:
         - dev/docker/Dockerfile.build-container-x86_64
         - dev/docker/Dockerfile.build-container-aarch64
         - dev/docker/kea.version
+        - dev/docker/setup-kea-repository.sh
+        - dev/docker/configure-kea-runtime.sh
+        - dev/docker/isc-kea-3-0.asc
         - dev/deployment/devspace/Dockerfile.core-artifacts
         - dev/deployment/devspace/Dockerfile.core-artifacts.dockerignore
         - dev/deployment/devspace/Dockerfile.machine-a-tron
@@ -533,6 +545,7 @@ profiles:
               - .dockerignore
               - Cargo.toml
               - Cargo.lock
+              - helm-prereqs/dpf-versions.toml
               - rust-toolchain.toml
               - .cargo
               - crates

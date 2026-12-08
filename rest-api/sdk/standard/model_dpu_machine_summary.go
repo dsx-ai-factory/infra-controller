@@ -39,9 +39,9 @@ type DpuMachineSummary struct {
 	BmcInfo NullableMachineBMCInfo `json:"bmcInfo"`
 	// DMI (Desktop Management Interface) data reported for the DPU
 	DmiData NullableMachineDMIData `json:"dmiData"`
-	// Interfaces reported on the DPU
+	// Interfaces reported on the DPU.
 	Interfaces []DpuMachineInterface `json:"interfaces"`
-	// Software components reported on the DPU
+	// Software components reported on the DPU.
 	SoftwareComponents []DpuMachineSoftwareComponent `json:"softwareComponents"`
 	// Health information for the DPU
 	Health NullableMachineHealth `json:"health"`
@@ -278,7 +278,7 @@ func (o *DpuMachineSummary) GetInterfaces() []DpuMachineInterface {
 }
 
 // GetInterfacesOk returns a tuple with the Interfaces field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuMachineSummary) GetInterfacesOk() ([]DpuMachineInterface, bool) {
 	if o == nil || IsNil(o.Interfaces) {
 		return nil, false
@@ -303,7 +303,7 @@ func (o *DpuMachineSummary) GetSoftwareComponents() []DpuMachineSoftwareComponen
 }
 
 // GetSoftwareComponentsOk returns a tuple with the SoftwareComponents field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuMachineSummary) GetSoftwareComponentsOk() ([]DpuMachineSoftwareComponent, bool) {
 	if o == nil || IsNil(o.SoftwareComponents) {
 		return nil, false
@@ -531,16 +531,8 @@ func (o *DpuMachineSummary) UnmarshalJSON(data []byte) (err error) {
 		"siteId",
 		"hostMachineId",
 		"dpuAgentVersion",
-		"bmcInfo",
-		"dmiData",
-		"interfaces",
-		"softwareComponents",
-		"health",
 		"labels",
 		"state",
-		"dpuNetworkConfig",
-		"lastRebooted",
-		"placementInRack",
 		"lldpNeighbors",
 	}
 
@@ -552,22 +544,34 @@ func (o *DpuMachineSummary) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"bmcInfo":            {},
-		"dmiData":            {},
-		"interfaces":         {},
-		"softwareComponents": {},
-		"health":             {},
-		"labels":             {},
-		"dpuNetworkConfig":   {},
-		"lastRebooted":       {},
-		"placementInRack":    {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["bmcInfo"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bmcInfo")
+	}
+	if _, exists := allProperties["dmiData"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "dmiData")
+	}
+	if _, exists := allProperties["interfaces"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "interfaces")
+	}
+	if _, exists := allProperties["softwareComponents"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "softwareComponents")
+	}
+	if _, exists := allProperties["health"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "health")
+	}
+	if _, exists := allProperties["dpuNetworkConfig"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "dpuNetworkConfig")
+	}
+	if _, exists := allProperties["lastRebooted"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lastRebooted")
+	}
+	if _, exists := allProperties["placementInRack"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "placementInRack")
 	}
 
 	varDpuMachineSummary := _DpuMachineSummary{}

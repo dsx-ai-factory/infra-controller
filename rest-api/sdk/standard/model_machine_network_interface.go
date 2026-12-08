@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineNetworkInterface type satisfies the MappedNullable interface at compile time
@@ -23,27 +25,39 @@ var _ MappedNullable = &MachineNetworkInterface{}
 // MachineNetworkInterface Describes information about an Ethernet Interface of a Machine
 type MachineNetworkInterface struct {
 	// Name of the Machine's NetworkInterface
-	MacAddress NullableString `json:"macAddress,omitempty"`
+	MacAddress NullableString `json:"macAddress"`
 	// Serial number of the Machine's NetworkInterface
-	Vendor NullableString `json:"vendor,omitempty"`
+	Vendor NullableString `json:"vendor"`
 	// Device number of the Machine's NetworkInterface
-	Device NullableString `json:"device,omitempty"`
+	Device NullableString `json:"device"`
 	// Bios path of the Machine's NetworkInterface
-	Path NullableString `json:"path,omitempty"`
+	Path NullableString `json:"path"`
 	// Info of numa node Machine's NetworkInterface
-	NumaNode *int32 `json:"numaNode,omitempty"`
+	NumaNode NullableInt32 `json:"numaNode"`
 	// Description the Machine's NetworkInterface
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// Slot number of the Machine's NetworkInterface
-	Slot NullableString `json:"slot,omitempty"`
+	Slot NullableString `json:"slot"`
+	// PCI device ID of the Machine's NetworkInterface
+	DeviceId NullableString `json:"deviceId"`
 }
+
+type _MachineNetworkInterface MachineNetworkInterface
 
 // NewMachineNetworkInterface instantiates a new MachineNetworkInterface object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineNetworkInterface() *MachineNetworkInterface {
+func NewMachineNetworkInterface(macAddress NullableString, vendor NullableString, device NullableString, path NullableString, numaNode NullableInt32, description NullableString, slot NullableString, deviceId NullableString) *MachineNetworkInterface {
 	this := MachineNetworkInterface{}
+	this.MacAddress = macAddress
+	this.Vendor = vendor
+	this.Device = device
+	this.Path = path
+	this.NumaNode = numaNode
+	this.Description = description
+	this.Slot = slot
+	this.DeviceId = deviceId
 	return &this
 }
 
@@ -55,16 +69,18 @@ func NewMachineNetworkInterfaceWithDefaults() *MachineNetworkInterface {
 	return &this
 }
 
-// GetMacAddress returns the MacAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMacAddress returns the MacAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineNetworkInterface) GetMacAddress() string {
-	if o == nil || IsNil(o.MacAddress.Get()) {
+	if o == nil || o.MacAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MacAddress.Get()
 }
 
-// GetMacAddressOk returns a tuple with the MacAddress field value if set, nil otherwise
+// GetMacAddressOk returns a tuple with the MacAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineNetworkInterface) GetMacAddressOk() (*string, bool) {
@@ -74,40 +90,23 @@ func (o *MachineNetworkInterface) GetMacAddressOk() (*string, bool) {
 	return o.MacAddress.Get(), o.MacAddress.IsSet()
 }
 
-// HasMacAddress returns a boolean if a field has been set.
-func (o *MachineNetworkInterface) HasMacAddress() bool {
-	if o != nil && o.MacAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMacAddress gets a reference to the given NullableString and assigns it to the MacAddress field.
+// SetMacAddress sets field value
 func (o *MachineNetworkInterface) SetMacAddress(v string) {
 	o.MacAddress.Set(&v)
 }
 
-// SetMacAddressNil sets the value for MacAddress to be an explicit nil
-func (o *MachineNetworkInterface) SetMacAddressNil() {
-	o.MacAddress.Set(nil)
-}
-
-// UnsetMacAddress ensures that no value is present for MacAddress, not even an explicit nil
-func (o *MachineNetworkInterface) UnsetMacAddress() {
-	o.MacAddress.Unset()
-}
-
-// GetVendor returns the Vendor field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVendor returns the Vendor field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineNetworkInterface) GetVendor() string {
-	if o == nil || IsNil(o.Vendor.Get()) {
+	if o == nil || o.Vendor.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Vendor.Get()
 }
 
-// GetVendorOk returns a tuple with the Vendor field value if set, nil otherwise
+// GetVendorOk returns a tuple with the Vendor field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineNetworkInterface) GetVendorOk() (*string, bool) {
@@ -117,40 +116,23 @@ func (o *MachineNetworkInterface) GetVendorOk() (*string, bool) {
 	return o.Vendor.Get(), o.Vendor.IsSet()
 }
 
-// HasVendor returns a boolean if a field has been set.
-func (o *MachineNetworkInterface) HasVendor() bool {
-	if o != nil && o.Vendor.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVendor gets a reference to the given NullableString and assigns it to the Vendor field.
+// SetVendor sets field value
 func (o *MachineNetworkInterface) SetVendor(v string) {
 	o.Vendor.Set(&v)
 }
 
-// SetVendorNil sets the value for Vendor to be an explicit nil
-func (o *MachineNetworkInterface) SetVendorNil() {
-	o.Vendor.Set(nil)
-}
-
-// UnsetVendor ensures that no value is present for Vendor, not even an explicit nil
-func (o *MachineNetworkInterface) UnsetVendor() {
-	o.Vendor.Unset()
-}
-
-// GetDevice returns the Device field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDevice returns the Device field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineNetworkInterface) GetDevice() string {
-	if o == nil || IsNil(o.Device.Get()) {
+	if o == nil || o.Device.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Device.Get()
 }
 
-// GetDeviceOk returns a tuple with the Device field value if set, nil otherwise
+// GetDeviceOk returns a tuple with the Device field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineNetworkInterface) GetDeviceOk() (*string, bool) {
@@ -160,40 +142,23 @@ func (o *MachineNetworkInterface) GetDeviceOk() (*string, bool) {
 	return o.Device.Get(), o.Device.IsSet()
 }
 
-// HasDevice returns a boolean if a field has been set.
-func (o *MachineNetworkInterface) HasDevice() bool {
-	if o != nil && o.Device.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDevice gets a reference to the given NullableString and assigns it to the Device field.
+// SetDevice sets field value
 func (o *MachineNetworkInterface) SetDevice(v string) {
 	o.Device.Set(&v)
 }
 
-// SetDeviceNil sets the value for Device to be an explicit nil
-func (o *MachineNetworkInterface) SetDeviceNil() {
-	o.Device.Set(nil)
-}
-
-// UnsetDevice ensures that no value is present for Device, not even an explicit nil
-func (o *MachineNetworkInterface) UnsetDevice() {
-	o.Device.Unset()
-}
-
-// GetPath returns the Path field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPath returns the Path field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineNetworkInterface) GetPath() string {
-	if o == nil || IsNil(o.Path.Get()) {
+	if o == nil || o.Path.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Path.Get()
 }
 
-// GetPathOk returns a tuple with the Path field value if set, nil otherwise
+// GetPathOk returns a tuple with the Path field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineNetworkInterface) GetPathOk() (*string, bool) {
@@ -203,72 +168,49 @@ func (o *MachineNetworkInterface) GetPathOk() (*string, bool) {
 	return o.Path.Get(), o.Path.IsSet()
 }
 
-// HasPath returns a boolean if a field has been set.
-func (o *MachineNetworkInterface) HasPath() bool {
-	if o != nil && o.Path.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPath gets a reference to the given NullableString and assigns it to the Path field.
+// SetPath sets field value
 func (o *MachineNetworkInterface) SetPath(v string) {
 	o.Path.Set(&v)
 }
 
-// SetPathNil sets the value for Path to be an explicit nil
-func (o *MachineNetworkInterface) SetPathNil() {
-	o.Path.Set(nil)
-}
-
-// UnsetPath ensures that no value is present for Path, not even an explicit nil
-func (o *MachineNetworkInterface) UnsetPath() {
-	o.Path.Unset()
-}
-
-// GetNumaNode returns the NumaNode field value if set, zero value otherwise.
+// GetNumaNode returns the NumaNode field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *MachineNetworkInterface) GetNumaNode() int32 {
-	if o == nil || IsNil(o.NumaNode) {
+	if o == nil || o.NumaNode.Get() == nil {
 		var ret int32
 		return ret
 	}
-	return *o.NumaNode
+
+	return *o.NumaNode.Get()
 }
 
-// GetNumaNodeOk returns a tuple with the NumaNode field value if set, nil otherwise
+// GetNumaNodeOk returns a tuple with the NumaNode field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineNetworkInterface) GetNumaNodeOk() (*int32, bool) {
-	if o == nil || IsNil(o.NumaNode) {
+	if o == nil {
 		return nil, false
 	}
-	return o.NumaNode, true
+	return o.NumaNode.Get(), o.NumaNode.IsSet()
 }
 
-// HasNumaNode returns a boolean if a field has been set.
-func (o *MachineNetworkInterface) HasNumaNode() bool {
-	if o != nil && !IsNil(o.NumaNode) {
-		return true
-	}
-
-	return false
-}
-
-// SetNumaNode gets a reference to the given int32 and assigns it to the NumaNode field.
+// SetNumaNode sets field value
 func (o *MachineNetworkInterface) SetNumaNode(v int32) {
-	o.NumaNode = &v
+	o.NumaNode.Set(&v)
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineNetworkInterface) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineNetworkInterface) GetDescriptionOk() (*string, bool) {
@@ -278,40 +220,23 @@ func (o *MachineNetworkInterface) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *MachineNetworkInterface) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *MachineNetworkInterface) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *MachineNetworkInterface) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *MachineNetworkInterface) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetSlot returns the Slot field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSlot returns the Slot field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineNetworkInterface) GetSlot() string {
-	if o == nil || IsNil(o.Slot.Get()) {
+	if o == nil || o.Slot.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Slot.Get()
 }
 
-// GetSlotOk returns a tuple with the Slot field value if set, nil otherwise
+// GetSlotOk returns a tuple with the Slot field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineNetworkInterface) GetSlotOk() (*string, bool) {
@@ -321,28 +246,35 @@ func (o *MachineNetworkInterface) GetSlotOk() (*string, bool) {
 	return o.Slot.Get(), o.Slot.IsSet()
 }
 
-// HasSlot returns a boolean if a field has been set.
-func (o *MachineNetworkInterface) HasSlot() bool {
-	if o != nil && o.Slot.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSlot gets a reference to the given NullableString and assigns it to the Slot field.
+// SetSlot sets field value
 func (o *MachineNetworkInterface) SetSlot(v string) {
 	o.Slot.Set(&v)
 }
 
-// SetSlotNil sets the value for Slot to be an explicit nil
-func (o *MachineNetworkInterface) SetSlotNil() {
-	o.Slot.Set(nil)
+// GetDeviceId returns the DeviceId field value
+// If the value is explicit nil, the zero value for string will be returned
+func (o *MachineNetworkInterface) GetDeviceId() string {
+	if o == nil || o.DeviceId.Get() == nil {
+		var ret string
+		return ret
+	}
+
+	return *o.DeviceId.Get()
 }
 
-// UnsetSlot ensures that no value is present for Slot, not even an explicit nil
-func (o *MachineNetworkInterface) UnsetSlot() {
-	o.Slot.Unset()
+// GetDeviceIdOk returns a tuple with the DeviceId field value
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *MachineNetworkInterface) GetDeviceIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DeviceId.Get(), o.DeviceId.IsSet()
+}
+
+// SetDeviceId sets field value
+func (o *MachineNetworkInterface) SetDeviceId(v string) {
+	o.DeviceId.Set(&v)
 }
 
 func (o MachineNetworkInterface) MarshalJSON() ([]byte, error) {
@@ -355,28 +287,73 @@ func (o MachineNetworkInterface) MarshalJSON() ([]byte, error) {
 
 func (o MachineNetworkInterface) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.MacAddress.IsSet() {
-		toSerialize["macAddress"] = o.MacAddress.Get()
-	}
-	if o.Vendor.IsSet() {
-		toSerialize["vendor"] = o.Vendor.Get()
-	}
-	if o.Device.IsSet() {
-		toSerialize["device"] = o.Device.Get()
-	}
-	if o.Path.IsSet() {
-		toSerialize["path"] = o.Path.Get()
-	}
-	if !IsNil(o.NumaNode) {
-		toSerialize["numaNode"] = o.NumaNode
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.Slot.IsSet() {
-		toSerialize["slot"] = o.Slot.Get()
-	}
+	toSerialize["macAddress"] = o.MacAddress.Get()
+	toSerialize["vendor"] = o.Vendor.Get()
+	toSerialize["device"] = o.Device.Get()
+	toSerialize["path"] = o.Path.Get()
+	toSerialize["numaNode"] = o.NumaNode.Get()
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["slot"] = o.Slot.Get()
+	toSerialize["deviceId"] = o.DeviceId.Get()
 	return toSerialize, nil
+}
+
+func (o *MachineNetworkInterface) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["macAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "macAddress")
+	}
+	if _, exists := allProperties["vendor"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vendor")
+	}
+	if _, exists := allProperties["device"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "device")
+	}
+	if _, exists := allProperties["path"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "path")
+	}
+	if _, exists := allProperties["numaNode"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "numaNode")
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["slot"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "slot")
+	}
+	if _, exists := allProperties["deviceId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "deviceId")
+	}
+
+	varMachineNetworkInterface := _MachineNetworkInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineNetworkInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineNetworkInterface(varMachineNetworkInterface)
+
+	return err
 }
 
 type NullableMachineNetworkInterface struct {

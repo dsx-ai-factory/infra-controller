@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,25 +26,33 @@ var _ MappedNullable = &User{}
 // User Details of the user collected from authentication tokens
 type User struct {
 	// Unique identifier for the given user.
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// Email used by the user to register with NGC
-	Email NullableString `json:"email,omitempty"`
+	Email NullableString `json:"email"`
 	// First name of the user
-	FirstName NullableString `json:"firstName,omitempty"`
+	FirstName NullableString `json:"firstName"`
 	// Surname of the user
-	LastName NullableString `json:"lastName,omitempty"`
+	LastName NullableString `json:"lastName"`
 	// The date that the user was created.
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when the user was last updated in NICo
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
+
+type _User User
 
 // NewUser instantiates a new User object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewUser() *User {
+func NewUser(id string, email NullableString, firstName NullableString, lastName NullableString, created time.Time, updated time.Time) *User {
 	this := User{}
+	this.Id = id
+	this.Email = email
+	this.FirstName = firstName
+	this.LastName = lastName
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -54,48 +64,42 @@ func NewUserWithDefaults() *User {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *User) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *User) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *User) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *User) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetEmail returns the Email field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetEmail returns the Email field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *User) GetEmail() string {
-	if o == nil || IsNil(o.Email.Get()) {
+	if o == nil || o.Email.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Email.Get()
 }
 
-// GetEmailOk returns a tuple with the Email field value if set, nil otherwise
+// GetEmailOk returns a tuple with the Email field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *User) GetEmailOk() (*string, bool) {
@@ -105,40 +109,23 @@ func (o *User) GetEmailOk() (*string, bool) {
 	return o.Email.Get(), o.Email.IsSet()
 }
 
-// HasEmail returns a boolean if a field has been set.
-func (o *User) HasEmail() bool {
-	if o != nil && o.Email.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetEmail gets a reference to the given NullableString and assigns it to the Email field.
+// SetEmail sets field value
 func (o *User) SetEmail(v string) {
 	o.Email.Set(&v)
 }
 
-// SetEmailNil sets the value for Email to be an explicit nil
-func (o *User) SetEmailNil() {
-	o.Email.Set(nil)
-}
-
-// UnsetEmail ensures that no value is present for Email, not even an explicit nil
-func (o *User) UnsetEmail() {
-	o.Email.Unset()
-}
-
-// GetFirstName returns the FirstName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetFirstName returns the FirstName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *User) GetFirstName() string {
-	if o == nil || IsNil(o.FirstName.Get()) {
+	if o == nil || o.FirstName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.FirstName.Get()
 }
 
-// GetFirstNameOk returns a tuple with the FirstName field value if set, nil otherwise
+// GetFirstNameOk returns a tuple with the FirstName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *User) GetFirstNameOk() (*string, bool) {
@@ -148,40 +135,23 @@ func (o *User) GetFirstNameOk() (*string, bool) {
 	return o.FirstName.Get(), o.FirstName.IsSet()
 }
 
-// HasFirstName returns a boolean if a field has been set.
-func (o *User) HasFirstName() bool {
-	if o != nil && o.FirstName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetFirstName gets a reference to the given NullableString and assigns it to the FirstName field.
+// SetFirstName sets field value
 func (o *User) SetFirstName(v string) {
 	o.FirstName.Set(&v)
 }
 
-// SetFirstNameNil sets the value for FirstName to be an explicit nil
-func (o *User) SetFirstNameNil() {
-	o.FirstName.Set(nil)
-}
-
-// UnsetFirstName ensures that no value is present for FirstName, not even an explicit nil
-func (o *User) UnsetFirstName() {
-	o.FirstName.Unset()
-}
-
-// GetLastName returns the LastName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetLastName returns the LastName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *User) GetLastName() string {
-	if o == nil || IsNil(o.LastName.Get()) {
+	if o == nil || o.LastName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.LastName.Get()
 }
 
-// GetLastNameOk returns a tuple with the LastName field value if set, nil otherwise
+// GetLastNameOk returns a tuple with the LastName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *User) GetLastNameOk() (*string, bool) {
@@ -191,92 +161,57 @@ func (o *User) GetLastNameOk() (*string, bool) {
 	return o.LastName.Get(), o.LastName.IsSet()
 }
 
-// HasLastName returns a boolean if a field has been set.
-func (o *User) HasLastName() bool {
-	if o != nil && o.LastName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetLastName gets a reference to the given NullableString and assigns it to the LastName field.
+// SetLastName sets field value
 func (o *User) SetLastName(v string) {
 	o.LastName.Set(&v)
 }
 
-// SetLastNameNil sets the value for LastName to be an explicit nil
-func (o *User) SetLastNameNil() {
-	o.LastName.Set(nil)
-}
-
-// UnsetLastName ensures that no value is present for LastName, not even an explicit nil
-func (o *User) UnsetLastName() {
-	o.LastName.Unset()
-}
-
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *User) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *User) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *User) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *User) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *User) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *User) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *User) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *User) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o User) MarshalJSON() ([]byte, error) {
@@ -289,25 +224,60 @@ func (o User) MarshalJSON() ([]byte, error) {
 
 func (o User) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if o.Email.IsSet() {
-		toSerialize["email"] = o.Email.Get()
-	}
-	if o.FirstName.IsSet() {
-		toSerialize["firstName"] = o.FirstName.Get()
-	}
-	if o.LastName.IsSet() {
-		toSerialize["lastName"] = o.LastName.Get()
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["email"] = o.Email.Get()
+	toSerialize["firstName"] = o.FirstName.Get()
+	toSerialize["lastName"] = o.LastName.Get()
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
+}
+
+func (o *User) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{
+		"id",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["email"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "email")
+	}
+	if _, exists := allProperties["firstName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "firstName")
+	}
+	if _, exists := allProperties["lastName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lastName")
+	}
+
+	varUser := _User{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varUser)
+
+	if err != nil {
+		return err
+	}
+
+	*o = User(varUser)
+
+	return err
 }
 
 type NullableUser struct {

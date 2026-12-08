@@ -22,7 +22,7 @@ use model::resource_pool::common::{
 use model::resource_pool::{Range, ResourcePoolDef, ResourcePoolType};
 use tokio_util::sync::CancellationToken;
 
-use crate::tests::common::resource_pool::IPV6_BACKFILL_GATE;
+use crate::tests::common::resource_pool::RESOURCE_POOL_SQL_STALL_GATE;
 
 /// Gives each fixture a distinct DPU or host ID without relying on discovery.
 fn machine_id(seed: u8, ty: MachineType) -> MachineId {
@@ -220,7 +220,7 @@ async fn ipv6_loopback_backfill_reloads_each_dpu_and_is_idempotent(
 async fn ipv6_loopback_backfill_skips_force_deleting_dpus(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     let common_pools = common_pools(&pool, Some("2001:db8:5::1/128")).await?;
@@ -291,7 +291,7 @@ async fn ipv6_loopback_backfill_skips_force_deleting_dpus(
              WHERE pool_name = $1 AND owner_id = $2",
         )
         .bind(LOOPBACK_IP_V6)
-        .bind(deleting_id.to_string())
+        .bind(deleting_id)
         .fetch_one(&pool)
         .await?;
         Ok::<_, Box<dyn std::error::Error>>((
@@ -350,7 +350,7 @@ async fn ipv6_loopback_backfill_skips_force_deleting_dpus(
 async fn ipv6_loopback_backfill_releases_reservation_after_late_force_deletion(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     use db::test_support::postgres::wait_for_blocked_query;
@@ -476,7 +476,7 @@ async fn ipv6_loopback_backfill_releases_reservation_after_late_force_deletion(
          WHERE pool_name = $1 AND owner_type = 'machine' AND owner_id = $2",
     )
     .bind(LOOPBACK_IP_V6)
-    .bind(deleting_id.to_string())
+    .bind(deleting_id)
     .fetch_one(&pool)
     .await?;
     assert_eq!(deleting_allocations, 0);
@@ -504,7 +504,7 @@ async fn ipv6_loopback_backfill_releases_reservation_after_late_force_deletion(
 async fn ipv6_loopback_backfill_preserves_same_version_replacement(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     let common_pools = common_pools(&pool, Some("2001:db8:6::1/128")).await?;
@@ -522,6 +522,7 @@ async fn ipv6_loopback_backfill_preserves_same_version_replacement(
     .await?;
     let reserved = machine::allocate_loopback_ip_v6(
         &common_pools,
+        &instrumentation,
         &mut txn,
         &dpu_machine_id.to_string(),
         None,
@@ -587,6 +588,7 @@ async fn ipv6_loopback_backfill_preserves_same_version_replacement(
     // allocate it, but its configuration write must reject and roll back.
     assert_eq!(
         db::resource_pool::release(
+            &instrumentation,
             &common_pools.ethernet.pool_loopback_ip_v6,
             &mut gate,
             reserved,
@@ -629,7 +631,7 @@ async fn ipv6_loopback_backfill_preserves_same_version_replacement(
 async fn ipv6_loopback_backfill_rolls_back_busy_groups_and_retries_a_later_pass(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     const DROP_ATTEMPT_COUNTER: &str =
@@ -724,19 +726,21 @@ async fn ipv6_loopback_backfill_rolls_back_busy_groups_and_retries_a_later_pass(
         ));
         let reconciled =
             tokio::time::timeout(std::time::Duration::from_secs(10), &mut backfill).await;
+        let busy_owner_count = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM resource_pool_allocations
+                 WHERE pool_name = $1 AND owner_id = $2",
+            )
+            .bind(LOOPBACK_IP_V6)
+            .bind(busy_id)
+            .fetch_one(&pool)
+        };
         let at_gate = async {
             let host = machine::get_network_config(&pool, &host_id).await?;
             let dpu = machine::get_network_config(&pool, &busy_id).await?;
             let later = machine::get_network_config(&pool, &later_id).await?;
             let stats = db::resource_pool::stats(&pool, LOOPBACK_IP_V6).await?;
-            let busy_allocations: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM resource_pool_allocations
-                 WHERE pool_name = $1 AND owner_id = $2",
-            )
-            .bind(LOOPBACK_IP_V6)
-            .bind(busy_id.to_string())
-            .fetch_one(&pool)
-            .await?;
+            let busy_allocations = busy_owner_count().await?;
             let attempts: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(pg_sequence_last_value('busy_backfill_attempts'), 0)",
             )
@@ -872,6 +876,7 @@ async fn ipv6_loopback_backfill_rolls_back_busy_groups_and_retries_a_later_pass(
         let stats = db::resource_pool::stats(&pool, LOOPBACK_IP_V6).await?;
         assert_eq!(stats.used, pool_before.used + 2, "{scenario}");
         assert_eq!(stats.free, pool_before.free - 2, "{scenario}");
+        assert_eq!(busy_owner_count().await?, 1, "{scenario}");
     }
     Ok(())
 }
@@ -1043,9 +1048,15 @@ async fn ipv6_backfill_retries_with_owned_native_value(pool: sqlx::PgPool) -> ey
     let dpu = machine_id(120, MachineType::Dpu);
     let mut txn = pool.txn_begin().await?;
     machine::create(&mut txn, None, &dpu, ManagedHostState::Ready, None, 2).await?;
-    let reserved = machine::allocate_loopback_ip_v6(&pools, &mut txn, &dpu.to_string(), None)
-        .await?
-        .expect("owned singleton");
+    let reserved = machine::allocate_loopback_ip_v6(
+        &pools,
+        &instrumentation,
+        &mut txn,
+        &dpu.to_string(),
+        None,
+    )
+    .await?
+    .expect("owned singleton");
     txn.commit().await?;
     // A sequence survives rollback, so only the first conditional write is
     // rejected. This forces a fresh attachment transaction within the same pass.

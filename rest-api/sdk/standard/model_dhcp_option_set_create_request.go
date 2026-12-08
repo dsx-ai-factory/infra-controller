@@ -22,7 +22,7 @@ import (
 // checks if the DhcpOptionSetCreateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &DhcpOptionSetCreateRequest{}
 
-// DhcpOptionSetCreateRequest Request data to create a DHCP Option Set. At least one boot URL or DNS server must be specified
+// DhcpOptionSetCreateRequest Request data to create a DHCP Option Set. An IPv4 or IPv6 boot URL must be specified
 type DhcpOptionSetCreateRequest struct {
 	// Name of the DHCP Option Set, unique for the Tenant on the Site
 	Name string `json:"name"`
