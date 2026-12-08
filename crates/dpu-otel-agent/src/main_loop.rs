@@ -22,7 +22,6 @@ use ::rpc::carbide_tls_client::CarbideClientConfig;
 use carbide_certs::cert_renewal::ClientCertRenewer;
 use carbide_host_support::agent_config::AgentConfig;
 use carbide_systemd::systemd;
-use carbide_tls::client_config::ClientCert;
 use humantime::format_duration as dt;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::sleep;
@@ -79,13 +78,8 @@ impl MainLoop {
     async fn run(mut self) -> Result<(), eyre::Report> {
         let mut term_signal = signal(SignalKind::terminate())?;
 
-        let certs = ClientCert {
-            cert_path: self.agent_config.forge_system.client_cert.clone(),
-            key_path: self.agent_config.forge_system.client_key.clone(),
-        };
-
         loop {
-            let result = self.run_single_iteration(&certs).await?;
+            let result = self.run_single_iteration().await?;
             if result.stop {
                 return Ok(());
             }
@@ -103,16 +97,13 @@ impl MainLoop {
     }
 
     /// Runs a single iteration of the main loop
-    async fn run_single_iteration(
-        &mut self,
-        certs: &ClientCert,
-    ) -> Result<IterationResult, eyre::Report> {
+    async fn run_single_iteration(&mut self) -> Result<IterationResult, eyre::Report> {
         let iteration_start = Instant::now();
 
         notify_watchdog().await;
 
         self.client_cert_renewer
-            .renew_certificates_if_necessary(Some(certs))
+            .renew_certificates_if_necessary()
             .await;
 
         let loop_period = Duration::from_secs(self.agent_config.period.main_loop_idle_secs);
