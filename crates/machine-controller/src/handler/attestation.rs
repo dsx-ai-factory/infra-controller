@@ -348,15 +348,13 @@ async fn schedule(
     // need reporting finish here with no job and so no later result to report
     // from. The devices this call scheduled have not finished, so they change
     // nothing the report says yet.
-    let health_report = db::attestation::health::build_health_report(&mut txn, machine_id).await?;
-    db::machine::update_attestation_health_report(&mut txn, machine_id, &health_report).await?;
-    db::attestation::message::record(
+    db::attestation::health::update_and_record(
         &mut txn,
         machine_id,
-        WhatChanged::DecisionRecorded {
-            job_id: result.job_id,
-        },
-        health_report.alerts,
+        Some(match result.job_id {
+            Some(job_id) => WhatChanged::JobStarted { job_id },
+            None => WhatChanged::NotScheduled,
+        }),
     )
     .await?;
 

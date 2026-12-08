@@ -212,12 +212,7 @@ async fn republish_attestation_alerts(
     what_changed: Option<WhatChanged>,
 ) -> Result<(), db::DatabaseError> {
     for machine_id in machine_ids {
-        let report = db::attestation::health::build_health_report(txn, machine_id).await?;
-        db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
-        if let Some(what_changed) = &what_changed {
-            db::attestation::message::record(txn, machine_id, what_changed.clone(), report.alerts)
-                .await?;
-        }
+        db::attestation::health::update_and_record(txn, machine_id, what_changed.clone()).await?;
     }
     Ok(())
 }

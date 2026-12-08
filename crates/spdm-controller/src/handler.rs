@@ -545,7 +545,7 @@ impl StateHandler for SpdmAttestationStateHandler {
                         release_lock_and_transition(
                             object_id,
                             SpdmAttestationState::Failed(SpdmFailure::new(
-                                SpdmFailureReason::EvidenceCollectionFailed,
+                                SpdmFailureReason::EvidenceLinkMissing,
                                 "BMC does not support SPDM evidence collection for this component",
                             )),
                             ctx,
@@ -605,7 +605,7 @@ impl StateHandler for SpdmAttestationStateHandler {
                         return release_lock_and_transition(
                             object_id,
                             SpdmAttestationState::Failed(SpdmFailure::new(
-                                SpdmFailureReason::EvidenceCollectionFailed,
+                                SpdmFailureReason::EvidenceLinkMissing,
                                 "BMC does not support SPDM evidence collection for this component",
                             )),
                             ctx,

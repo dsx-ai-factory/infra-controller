@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use carbide_uuid::machine::MachineId;
 use health_report::{HealthProbeAlert, HealthReport};
 use model::attestation::profile::{ProfileResolution, SelectionOutcome};
-use model::attestation_message::WhatChanged;
+use model::attestation_message::{NotAttestedReason, WhatChanged};
 use model::attestation_scheduling::AttestationScheduling;
 use sqlx::PgConnection;
 
@@ -56,8 +56,30 @@ pub async fn build_health_report(
     txn: &mut Transaction<'_>,
     machine_id: &MachineId,
 ) -> Result<HealthReport, DatabaseError> {
-    let mut report = HealthReport::empty(HealthReport::ATTESTATION_SOURCE.to_string());
+    lock_machine(txn, machine_id).await?;
+    let decision = current_decision(txn, machine_id).await?;
+    report_for(txn, machine_id, decision.as_ref()).await
+}
 
+/// Rebuilds and stores the machine's `attestation` health report and, with
+/// `what_changed`, records its message from the stored alerts. Both use one
+/// read of the decision and its selection, so they cannot disagree.
+pub async fn update_and_record(
+    txn: &mut Transaction<'_>,
+    machine_id: &MachineId,
+    what_changed: Option<WhatChanged>,
+) -> Result<(), DatabaseError> {
+    lock_machine(txn, machine_id).await?;
+    let decision = current_decision(txn, machine_id).await?;
+    let report = report_for(txn, machine_id, decision.as_ref()).await?;
+    let alerts = crate::machine::update_attestation_health_report(txn, machine_id, &report).await?;
+    if let Some(what_changed) = what_changed {
+        message::record_decided(txn, machine_id, what_changed, alerts, decision).await?;
+    }
+    Ok(())
+}
+
+async fn lock_machine(txn: &mut PgConnection, machine_id: &MachineId) -> Result<(), DatabaseError> {
     // Serialize rebuilds per machine. The reads below take no lock of their own,
     // so under READ COMMITTED two devices finishing at once would each build a
     // list from a snapshot missing the other's result, and the second store
@@ -77,16 +99,65 @@ pub async fn build_health_report(
         .fetch_optional(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(lock, e))?;
+    Ok(())
+}
 
-    // A machine that has never been scheduled has nothing to report.
+/// The machine's latest scheduling decision and what it selects now.
+pub(crate) struct Decision {
+    pub scheduling: AttestationScheduling,
+    pub selection: Selection,
+}
+
+/// What a decision selects now.
+pub(crate) enum Selection {
+    Attesters(HashSet<String>),
+    /// The current profile selects no attester, for this reason.
+    Nothing(NotAttestedReason),
+}
+
+impl Selection {
+    fn contains(&self, attester_id: &str) -> bool {
+        match self {
+            Self::Attesters(attesters) => attesters.contains(attester_id),
+            Self::Nothing(_) => false,
+        }
+    }
+}
+
+/// `None` when the machine has never been scheduled.
+pub(crate) async fn current_decision(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+) -> Result<Option<Decision>, DatabaseError> {
     let Some(scheduling) =
         crate::machine::get_attestation_scheduling(&mut *txn, machine_id).await?
+    else {
+        return Ok(None);
+    };
+    let selection = selected_attesters(&mut *txn, machine_id, &scheduling).await?;
+    Ok(Some(Decision {
+        scheduling,
+        selection,
+    }))
+}
+
+async fn report_for(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    decision: Option<&Decision>,
+) -> Result<HealthReport, DatabaseError> {
+    let mut report = HealthReport::empty(HealthReport::ATTESTATION_SOURCE.to_string());
+
+    // A machine that has never been scheduled has nothing to report.
+    let Some(Decision {
+        scheduling,
+        selection: selected,
+    }) = decision
     else {
         return Ok(report);
     };
     report.alerts.extend(scheduling.coverage_alert());
 
-    let selected = selected_attesters(&mut *txn, machine_id, &scheduling).await?;
     let waiver = crate::machine::get_attestation_standing_waiver(&mut *txn, machine_id).await?;
     let newest = spdm::get_newest_finished_attestations_for_machine_id(txn, machine_id).await?;
     report.alerts.extend(newest.iter().filter_map(|details| {
@@ -119,26 +190,32 @@ pub async fn build_health_report(
 /// the BMC reported last, whatever the stored outcome. An attester the BMC
 /// stops reporting keeps its failure, so a BMC that reports nothing cannot
 /// reopen allocation.
-pub(crate) async fn selected_attesters(
+async fn selected_attesters(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     scheduling: &AttestationScheduling,
-) -> Result<HashSet<String>, DatabaseError> {
+) -> Result<Selection, DatabaseError> {
     // An override replaced the profile for the attempt that recorded it, so
     // what it selected stays in scope until a later decision replaces the
     // record, exactly as a profile's selection does. Only an override that
     // selected something is recorded, so there is no empty one to ignore.
     if let Some(overridden) = &scheduling.attester_override {
-        return Ok(overridden.iter().cloned().collect());
+        return Ok(Selection::Attesters(overridden.iter().cloned().collect()));
     }
 
-    let ProfileResolution::Resolved { profile, .. } = crate::attestation_profile::resolve(
+    let profile = match crate::attestation_profile::resolve(
         &mut *txn,
         scheduling.decision.hardware_class.as_deref(),
     )
     .await?
-    else {
-        return Ok(HashSet::new());
+    {
+        ProfileResolution::Resolved { profile, .. } => profile,
+        ProfileResolution::ClassNotRecorded => {
+            return Ok(Selection::Nothing(NotAttestedReason::ClassNotRecorded));
+        }
+        ProfileResolution::NoProfile => {
+            return Ok(Selection::Nothing(NotAttestedReason::NoProfile));
+        }
     };
 
     let device_ids = spdm::list_device_ids_for_machine_id(txn, machine_id).await?;
@@ -147,11 +224,17 @@ pub(crate) async fn selected_attesters(
         match profile.policy_document.selection.evaluate(&eligible) {
             SelectionOutcome::Scheduled(selected)
             | SelectionOutcome::PartiallySatisfied { selected, .. } => {
-                selected.into_iter().collect()
+                Selection::Attesters(selected.into_iter().collect())
             }
-            SelectionOutcome::AttestationDisabled
-            | SelectionOutcome::NoAttestersFound
-            | SelectionOutcome::PolicyMatchedNothing(_) => HashSet::new(),
+            SelectionOutcome::AttestationDisabled => {
+                Selection::Nothing(NotAttestedReason::AttestationDisabled)
+            }
+            SelectionOutcome::NoAttestersFound => {
+                Selection::Nothing(NotAttestedReason::NoAttestersFound)
+            }
+            SelectionOutcome::PolicyMatchedNothing(_) => {
+                Selection::Nothing(NotAttestedReason::PolicyMatchedNothing)
+            }
         },
     )
 }

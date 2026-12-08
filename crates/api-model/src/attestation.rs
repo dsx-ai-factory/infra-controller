@@ -191,9 +191,8 @@ pub mod spdm {
         }
     }
 
-    /// Fixed list, so a consumer can handle every value. Declared in the order
-    /// status reasons list them.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    /// Fixed list, so a consumer can handle every value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SpdmFailureCategory {
         /// The BMC or device gave nothing usable to attest.
         Attester,
@@ -225,7 +224,7 @@ pub mod spdm {
     )]
     pub enum SpdmFailureReason {
         CertificateLinkMissing,
-        EvidenceTargetMissing,
+        EvidenceLinkMissing,
         FirmwareVersionUnavailable,
         EvidenceCollectionFailed,
         RedfishRetriesExhausted,
@@ -244,7 +243,7 @@ pub mod spdm {
         pub fn category(self) -> SpdmFailureCategory {
             match self {
                 Self::CertificateLinkMissing
-                | Self::EvidenceTargetMissing
+                | Self::EvidenceLinkMissing
                 | Self::FirmwareVersionUnavailable
                 | Self::EvidenceCollectionFailed
                 | Self::RedfishRetriesExhausted => SpdmFailureCategory::Attester,

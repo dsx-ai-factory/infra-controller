@@ -3187,10 +3187,7 @@ pub(in crate::tests) mod tests {
                 .job_id
                 .expect("scheduled attestation has a job ID"),
         )?;
-        expect_next(WhatChanged::DecisionRecorded {
-            job_id: Some(job_id),
-        })
-        .await?;
+        expect_next(WhatChanged::JobStarted { job_id }).await?;
 
         for _ in 0..10 {
             env.run_spdm_controller_iteration().await;
