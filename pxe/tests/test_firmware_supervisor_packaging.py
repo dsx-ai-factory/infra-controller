@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 from string import Template
 import subprocess
@@ -77,12 +78,13 @@ class FirmwareSupervisorPackagingTest(unittest.TestCase):
             "pkg_args": "",
         }
 
-    def run_task_script(self, path, name, **env):
+    def run_task_script(self, path, name, *, umask=-1, **env):
         """Run one task body with fixture-owned paths, without task dependencies."""
         return subprocess.run(
             ["bash", "-c", task(path, name)["script"]],
             cwd=self.directory,
             env={**self.env, **env},
+            umask=umask,
             capture_output=True,
             text=True,
             timeout=20,
@@ -178,17 +180,29 @@ class FirmwareSupervisorPackagingTest(unittest.TestCase):
         """Inspect the built archive, not merely the copy command's argument list."""
         release = self.stage_package_inputs()
         self.assertNotEqual((release / "forge-scout").read_bytes(), (release / SUPERVISOR).read_bytes())
-        result = self.run_task_script("Makefile-package.toml", "package-component")
+        misc = self.directory / "crates/scout/misc"
+        control_dir = misc / "DEBIAN"
+        control_dir.chmod(0o700)
+        postinst = control_dir / "postinst"
+        shutil.copyfile(REPO_ROOT / "crates/scout/misc/DEBIAN/postinst", postinst)
+        postinst.chmod(0o700)
+        result = self.run_task_script("Makefile-package.toml", "package-component", umask=0o077)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         package = self.directory / "target/debs/forge-scout_1.0.0_amd64.deb"
         extracted = self.directory / "extracted"
-        subprocess.run(["dpkg-deb", "--extract", str(package), str(extracted)], check=True, timeout=20)
+        subprocess.run(["dpkg-deb", "--raw-extract", str(package), str(extracted)], check=True, timeout=20)
         for name in ("forge-scout", SUPERVISOR):
             installed = extracted / "opt/forge" / name
             self.assertEqual(installed.read_bytes(), (release / name).read_bytes())
-            self.assertTrue(os.access(installed, os.X_OK), name)
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755, name)
         service = extracted / "lib/systemd/system/forge-scout.service"
         self.assertEqual(service.read_bytes(), (REPO_ROOT / "crates/scout/misc/forge-scout.service").read_bytes())
+        for path in (service, extracted / "DEBIAN/control"):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644, path)
+        for path in (extracted / "DEBIAN/postinst", extracted / "opt/forge", service.parent):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755, path)
+        self.assertEqual(stat.S_IMODE(control_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(postinst.stat().st_mode), 0o700)
         settings = service.read_text().splitlines()
         scope = "Environment=MLX_FIRMWARE_SUPERVISOR_LAUNCH=systemd-scope"
         overrides = "EnvironmentFile=-/opt/forge/forge-scout.env"
