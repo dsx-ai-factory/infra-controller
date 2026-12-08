@@ -1691,6 +1691,13 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 			logger.Warn().Msg("unable to recover Interface: Instance uses an automatic network, which REST stores without Interfaces")
 			return nil, nil
 		}
+		// An Instance update that committed after the freshness check may have replaced this
+		// Interface. It cannot mark an Interface REST does not have as Deleting, so recovering it
+		// from the older inventory would keep it after the update.
+		if site.IsTimeWithinStaleInventoryThreshold(lockedInstance.Updated) {
+			logger.Warn().Msg("unable to recover Interface: Instance was updated after the inventory was received, deferring recovery")
+			return nil, nil
+		}
 
 		switch {
 		case segmentID != nil:
