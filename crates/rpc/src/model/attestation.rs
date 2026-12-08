@@ -236,7 +236,7 @@ pub mod spdm {
         fn from(value: SpdmFailureReason) -> Self {
             match value {
                 SpdmFailureReason::CertificateLinkMissing => Self::CertificateLinkMissing,
-                SpdmFailureReason::EvidenceTargetMissing => Self::EvidenceTargetMissing,
+                SpdmFailureReason::EvidenceLinkMissing => Self::EvidenceLinkMissing,
                 SpdmFailureReason::FirmwareVersionUnavailable => Self::FirmwareVersionUnavailable,
                 SpdmFailureReason::EvidenceCollectionFailed => Self::EvidenceCollectionFailed,
                 SpdmFailureReason::RedfishRetriesExhausted => Self::RedfishRetriesExhausted,
@@ -356,17 +356,14 @@ pub mod spdm {
 pub mod message {
     use model::attestation::profile::UnsatisfiedRequirement;
     use model::attestation_message::{
-        AttestationMessage, AttesterEntry, AttesterOutcome, MachineAttestationState, StatusReason,
-        WhatChanged,
+        AttestationMessage, AttesterEntry, AttesterOutcome, MachineAttestationState,
+        NotAttestedReason, WhatChanged,
     };
     use model::attestation_scheduling::{AttestationScheduling, SchedulingOutcome};
     use uuid::Uuid;
 
     use crate as rpc;
-    use crate::forge::{
-        AttestationChangeKind, AttestationStatusReasonKind, attestation_scheduling_decision,
-        attestation_status_reason,
-    };
+    use crate::forge::{AttestationChangeKind, attestation_scheduling_decision};
 
     fn uuid(value: Uuid) -> rpc::common::Uuid {
         rpc::common::Uuid {
@@ -397,9 +394,10 @@ pub mod message {
     impl From<WhatChanged> for rpc::forge::AttestationChange {
         fn from(value: WhatChanged) -> Self {
             let (kind, job_id) = match value {
-                WhatChanged::DecisionRecorded { job_id } => {
-                    (AttestationChangeKind::DecisionRecorded, job_id)
+                WhatChanged::JobStarted { job_id } => {
+                    (AttestationChangeKind::JobStarted, Some(job_id))
                 }
+                WhatChanged::NotScheduled => (AttestationChangeKind::NotScheduled, None),
                 WhatChanged::JobFinished { job_id } => {
                     (AttestationChangeKind::JobFinished, Some(job_id))
                 }
@@ -424,25 +422,18 @@ pub mod message {
         }
     }
 
-    impl From<StatusReason> for rpc::forge::AttestationStatusReason {
-        fn from(value: StatusReason) -> Self {
-            use attestation_status_reason::Reason;
-            let kind = |kind: AttestationStatusReasonKind| Reason::Kind(kind.into());
-            let reason = match value {
-                StatusReason::StandingWaiver => kind(AttestationStatusReasonKind::StandingWaiver),
-                StatusReason::JobWaiver => kind(AttestationStatusReasonKind::JobWaiver),
-                StatusReason::MachineRemoved => kind(AttestationStatusReasonKind::MachineRemoved),
-                StatusReason::NoDecision => kind(AttestationStatusReasonKind::NoDecision),
-                StatusReason::NoResult => kind(AttestationStatusReasonKind::NoResult),
-                StatusReason::Failure(category) => {
-                    Reason::FailureCategory(rpc::forge::SpdmFailureCategory::from(category).into())
-                }
-                StatusReason::Scheduling(outcome) => Reason::SchedulingOutcome(
-                    rpc::forge::SpdmSchedulingOutcome::from(outcome).into(),
-                ),
-            };
-            Self {
-                reason: Some(reason),
+    impl From<NotAttestedReason> for rpc::forge::AttestationNotAttestedReason {
+        fn from(value: NotAttestedReason) -> Self {
+            match value {
+                NotAttestedReason::MachineRemoved => Self::MachineRemoved,
+                NotAttestedReason::NoDecision => Self::NoDecision,
+                NotAttestedReason::NoProfile => Self::NoProfile,
+                NotAttestedReason::ClassNotRecorded => Self::ClassNotRecorded,
+                NotAttestedReason::AttestationDisabled => Self::AttestationDisabled,
+                NotAttestedReason::NoAttestersFound => Self::NoAttestersFound,
+                NotAttestedReason::PolicyMatchedNothing => Self::PolicyMatchedNothing,
+                NotAttestedReason::PartiallySatisfied => Self::PartiallySatisfied,
+                NotAttestedReason::NoResult => Self::NoResult,
             }
         }
     }
@@ -519,7 +510,9 @@ pub mod message {
         fn from(value: MachineAttestationState) -> Self {
             Self {
                 status: rpc::forge::SpdmAttestationStatus::from(value.status).into(),
-                status_reason: value.status_reason.into_iter().map(Into::into).collect(),
+                not_attested_reason: value
+                    .not_attested_reason
+                    .map(|reason| rpc::forge::AttestationNotAttestedReason::from(reason).into()),
                 standing_waiver: value.standing_waiver.map(Into::into),
                 scheduling_decision: value.scheduling_decision.map(Into::into),
                 health_alerts: value.health_alerts.into_iter().map(Into::into).collect(),

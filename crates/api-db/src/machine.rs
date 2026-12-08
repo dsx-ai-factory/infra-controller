@@ -38,7 +38,7 @@ use carbide_uuid::machine_validation::MachineValidationId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
-use health_report::{HealthReport, HealthReportApplyMode};
+use health_report::{HealthProbeAlert, HealthReport, HealthReportApplyMode};
 use lazy_static::lazy_static;
 use mac_address::MacAddress;
 use model::attestation::spdm::AttestationStandingWaiver;
@@ -2264,21 +2264,23 @@ pub async fn update_sku_validation_health_report(
 
 /// Stores the complete `attestation` alert list, replacing whatever the source
 /// held before. A caller builds the whole list every time, so an empty one
-/// means the machine has nothing to report and the source is deleted.
+/// means the machine has nothing to report and the source is deleted. Returns
+/// the stored alerts, which keep each continuing alert's `in_alert_since`.
 pub async fn update_attestation_health_report(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     health_report: &HealthReport,
-) -> Result<(), DatabaseError> {
+) -> Result<Vec<HealthProbeAlert>, DatabaseError> {
     if health_report.alerts.is_empty() {
-        return crate::health_report::remove_health_report(
+        crate::health_report::remove_health_report(
             txn,
             "machines",
             machine_id,
             HealthReportApplyMode::Merge,
             HealthReport::ATTESTATION_SOURCE,
         )
-        .await;
+        .await?;
+        return Ok(Vec::new());
     }
 
     // The stored report is the only place an alert's original `in_alert_since`
@@ -2302,7 +2304,8 @@ pub async fn update_attestation_health_report(
         HealthReportApplyMode::Merge,
         &health_report,
     )
-    .await
+    .await?;
+    Ok(health_report.alerts)
 }
 
 /// Returns the latest attestation scheduling decision, or `None` when the

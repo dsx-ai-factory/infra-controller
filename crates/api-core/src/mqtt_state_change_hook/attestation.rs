@@ -328,7 +328,7 @@ mod tests {
             what_changed: WhatChanged::SpdmEnabled,
             state: MachineAttestationState {
                 status: SpdmAttestationStatus::Failed,
-                status_reason: Vec::new(),
+                not_attested_reason: None,
                 standing_waiver: None,
                 scheduling_decision: None,
                 health_alerts: Vec::new(),

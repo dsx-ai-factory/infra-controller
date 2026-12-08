@@ -1676,7 +1676,7 @@ enum SpdmFailureReason {
   SPDM_FAILURE_REASON_UNSPECIFIED = 0;
   // Attester
   SPDM_FAILURE_REASON_CERTIFICATE_LINK_MISSING = 1;
-  SPDM_FAILURE_REASON_EVIDENCE_TARGET_MISSING = 2;
+  SPDM_FAILURE_REASON_EVIDENCE_LINK_MISSING = 2;
   SPDM_FAILURE_REASON_FIRMWARE_VERSION_UNAVAILABLE = 3;
   SPDM_FAILURE_REASON_EVIDENCE_COLLECTION_FAILED = 4;
   SPDM_FAILURE_REASON_REDFISH_RETRIES_EXHAUSTED = 5;
@@ -1727,8 +1727,11 @@ message MachineAttestationState {
   optional google.protobuf.Timestamp updated_at = 4;
   // Absent with revision 0.
   optional AttestationChange what_changed = 5;
+  reserved 7;
+  reserved "status_reason";
   SpdmAttestationStatus status = 6;
-  repeated AttestationStatusReason status_reason = 7;
+  // Present only when status is NOT_ATTESTED.
+  optional AttestationNotAttestedReason not_attested_reason = 12;
   optional AttestationStandingWaiver standing_waiver = 8;
   optional AttestationSchedulingDecision scheduling_decision = 9;
   // The machine's attestation health alerts.
@@ -1746,7 +1749,7 @@ message AttestationChange {
 
 enum AttestationChangeKind {
   ATTESTATION_CHANGE_KIND_UNSPECIFIED = 0;
-  ATTESTATION_CHANGE_KIND_DECISION_RECORDED = 1;
+  ATTESTATION_CHANGE_KIND_JOB_STARTED = 1;
   ATTESTATION_CHANGE_KIND_JOB_FINISHED = 2;
   ATTESTATION_CHANGE_KIND_JOB_WAIVED = 3;
   ATTESTATION_CHANGE_KIND_OPERATOR_FAILED = 4;
@@ -1755,24 +1758,22 @@ enum AttestationChangeKind {
   ATTESTATION_CHANGE_KIND_SPDM_DISABLED = 7;
   ATTESTATION_CHANGE_KIND_SPDM_ENABLED = 8;
   ATTESTATION_CHANGE_KIND_MACHINE_REMOVED = 9;
+  ATTESTATION_CHANGE_KIND_NOT_SCHEDULED = 10;
 }
 
-// Why a machine has its status.
-message AttestationStatusReason {
-  oneof reason {
-    AttestationStatusReasonKind kind = 1;
-    SpdmFailureCategory failure_category = 2;
-    SpdmSchedulingOutcome scheduling_outcome = 3;
-  }
-}
-
-enum AttestationStatusReasonKind {
-  ATTESTATION_STATUS_REASON_KIND_UNSPECIFIED = 0;
-  ATTESTATION_STATUS_REASON_KIND_STANDING_WAIVER = 1;
-  ATTESTATION_STATUS_REASON_KIND_JOB_WAIVER = 2;
-  ATTESTATION_STATUS_REASON_KIND_MACHINE_REMOVED = 3;
-  ATTESTATION_STATUS_REASON_KIND_NO_DECISION = 4;
-  ATTESTATION_STATUS_REASON_KIND_NO_RESULT = 5;
+// Why a machine is not attested. The list can grow.
+enum AttestationNotAttestedReason {
+  ATTESTATION_NOT_ATTESTED_REASON_UNSPECIFIED = 0;
+  ATTESTATION_NOT_ATTESTED_REASON_MACHINE_REMOVED = 1;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_DECISION = 2;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_PROFILE = 3;
+  ATTESTATION_NOT_ATTESTED_REASON_CLASS_NOT_RECORDED = 4;
+  ATTESTATION_NOT_ATTESTED_REASON_ATTESTATION_DISABLED = 5;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_ATTESTERS_FOUND = 6;
+  ATTESTATION_NOT_ATTESTED_REASON_POLICY_MATCHED_NOTHING = 7;
+  ATTESTATION_NOT_ATTESTED_REASON_PARTIALLY_SATISFIED = 8;
+  // A selected attester has no result.
+  ATTESTATION_NOT_ATTESTED_REASON_NO_RESULT = 9;
 }
 
 // The machine's latest scheduling decision.

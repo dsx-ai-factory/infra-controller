@@ -17,7 +17,7 @@
 
 //! Builds and stores each machine's last attestation event message.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, Utc};
@@ -29,11 +29,11 @@ use model::attestation_message::{
     AttestationMessage, AttesterEntry, AttesterFailure, AttesterOutcome, AttesterResult,
     MachineAttestationState, StatusInputs, UnfinishedJob, WhatChanged,
 };
-use model::attestation_scheduling::AttestationScheduling;
 use sqlx::PgConnection;
 
 use crate::DatabaseError;
-use crate::attestation::{health, spdm};
+use crate::attestation::health::{self, Decision, Selection};
+use crate::attestation::spdm;
 use crate::db_read::DbReader;
 
 /// Builds the machine's message from what is stored about it, and stores it as
@@ -49,13 +49,63 @@ pub async fn record(
     what_changed: WhatChanged,
     health_alerts: Vec<HealthProbeAlert>,
 ) -> Result<AttestationMessage, DatabaseError> {
+    let machine_created_at = lock_machine(txn, machine_id).await?;
+    let decision = if what_changed == WhatChanged::MachineRemoved {
+        None
+    } else {
+        health::current_decision(txn, machine_id).await?
+    };
+    store(
+        txn,
+        machine_id,
+        machine_created_at,
+        what_changed,
+        health_alerts,
+        decision,
+    )
+    .await
+}
+
+/// [`record`], with the decision the caller already read under the machine lock.
+pub(crate) async fn record_decided(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    what_changed: WhatChanged,
+    health_alerts: Vec<HealthProbeAlert>,
+    decision: Option<Decision>,
+) -> Result<AttestationMessage, DatabaseError> {
+    let machine_created_at = lock_machine(txn, machine_id).await?;
+    store(
+        txn,
+        machine_id,
+        machine_created_at,
+        what_changed,
+        health_alerts,
+        decision,
+    )
+    .await
+}
+
+async fn lock_machine(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+) -> Result<DateTime<Utc>, DatabaseError> {
     let query = "SELECT created FROM machines WHERE id = $1 FOR NO KEY UPDATE";
-    let machine_created_at: DateTime<Utc> = sqlx::query_scalar(query)
+    sqlx::query_scalar(query)
         .bind(machine_id)
         .fetch_one(&mut *txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
+        .map_err(|e| DatabaseError::query(query, e))
+}
 
+async fn store(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    machine_created_at: DateTime<Utc>,
+    what_changed: WhatChanged,
+    health_alerts: Vec<HealthProbeAlert>,
+    decision: Option<Decision>,
+) -> Result<AttestationMessage, DatabaseError> {
     let query = "SELECT revision FROM attestation_last_messages \
                  WHERE machine_id = $1 AND machine_created_at = $2";
     let last_revision: Option<i64> = sqlx::query_scalar(query)
@@ -72,6 +122,7 @@ pub async fn record(
         what_changed != WhatChanged::SpdmDisabled,
         what_changed == WhatChanged::MachineRemoved,
         health_alerts,
+        decision,
     )
     .await?;
     let message = AttestationMessage {
@@ -105,35 +156,43 @@ async fn build_state(
     spdm_enabled: bool,
     machine_removed: bool,
     health_alerts: Vec<HealthProbeAlert>,
+    decision: Option<Decision>,
 ) -> Result<MachineAttestationState, DatabaseError> {
-    let (standing_waiver, scheduling_decision, attesters) = if machine_removed {
-        (None, None, Vec::new())
+    let standing_waiver = if spdm_enabled && !machine_removed {
+        crate::machine::get_attestation_standing_waiver(&mut *txn, machine_id).await?
     } else {
-        let scheduling = crate::machine::get_attestation_scheduling(&mut *txn, machine_id).await?;
-        let standing_waiver = if spdm_enabled {
-            crate::machine::get_attestation_standing_waiver(&mut *txn, machine_id).await?
-        } else {
-            None
-        };
-        let attesters = match &scheduling {
-            Some(scheduling) => attester_entries(txn, machine_id, scheduling).await?,
-            None => Vec::new(),
-        };
-        (standing_waiver, scheduling, attesters)
+        None
     };
+    let (scheduling_decision, empty_selection, attesters) =
+        match decision.filter(|_| !machine_removed) {
+            None => (None, None, Vec::new()),
+            Some(Decision {
+                scheduling,
+                selection: Selection::Attesters(selected),
+            }) => (
+                Some(scheduling),
+                None,
+                attester_entries(txn, machine_id, selected).await?,
+            ),
+            Some(Decision {
+                scheduling,
+                selection: Selection::Nothing(reason),
+            }) => (Some(scheduling), Some(reason), Vec::new()),
+        };
 
-    let (status, status_reason) = StatusInputs {
+    let (status, not_attested_reason) = StatusInputs {
         spdm_enabled,
         machine_removed,
         standing_waiver: standing_waiver.is_some(),
         decision: scheduling_decision.as_ref().map(|s| s.decision.outcome),
+        empty_selection,
         attesters: &attesters,
     }
     .status();
 
     Ok(MachineAttestationState {
         status,
-        status_reason,
+        not_attested_reason,
         standing_waiver,
         scheduling_decision,
         health_alerts,
@@ -295,7 +354,16 @@ pub async fn current_state(
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
     let health_alerts = report.map(|report| report.0.alerts).unwrap_or_default();
-    build_state(txn, machine_id, spdm_enabled, false, health_alerts).await
+    let decision = health::current_decision(txn, machine_id).await?;
+    build_state(
+        txn,
+        machine_id,
+        spdm_enabled,
+        false,
+        health_alerts,
+        decision,
+    )
+    .await
 }
 
 /// Held by the startup checks with SPDM off and on, so API replicas that start
@@ -318,12 +386,9 @@ const FINISHED: &str = r#"(NOT evidence_collection_locked
 async fn attester_entries(
     txn: &mut PgConnection,
     machine_id: &MachineId,
-    scheduling: &AttestationScheduling,
+    selected: HashSet<String>,
 ) -> Result<Vec<AttesterEntry>, DatabaseError> {
-    let mut selected: Vec<String> = health::selected_attesters(&mut *txn, machine_id, scheduling)
-        .await?
-        .into_iter()
-        .collect();
+    let mut selected: Vec<String> = selected.into_iter().collect();
     selected.sort();
 
     let mut results: HashMap<String, AttesterResult> =
@@ -417,8 +482,10 @@ mod tests {
     use model::attestation::spdm::{
         SpdmAttestationStatus, SpdmFailure, SpdmFailureCategory, SpdmFailureReason,
     };
-    use model::attestation_message::StatusReason;
-    use model::attestation_scheduling::{SchedulingDecision, SchedulingOutcome};
+    use model::attestation_message::NotAttestedReason;
+    use model::attestation_scheduling::{
+        AttestationScheduling, SchedulingDecision, SchedulingOutcome,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -546,7 +613,7 @@ mod tests {
         .await?;
         schedule_override(txn.as_mut(), &machine_id, &["GPU_1", "GPU_0"]).await?;
 
-        let what_changed = WhatChanged::DecisionRecorded { job_id: None };
+        let what_changed = WhatChanged::NotScheduled;
         let message = record(txn.as_mut(), &machine_id, what_changed.clone(), Vec::new()).await?;
 
         let result = |job_id, outcome| AttesterResult {
@@ -590,6 +657,100 @@ mod tests {
 
         let next = record(txn.as_mut(), &machine_id, what_changed, Vec::new()).await?;
         assert_eq!(next.revision, 2, "the stored revision goes up by one");
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_scheduled_decision_whose_profile_is_gone_is_not_attested(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        insert_job(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            SpdmAttestationState::Passed,
+            at(0),
+            "1.0",
+        )
+        .await?;
+        crate::machine::set_attestation_scheduling(
+            txn.as_mut(),
+            &machine_id,
+            &AttestationScheduling {
+                decision: SchedulingDecision {
+                    outcome: SchedulingOutcome::Scheduled,
+                    hardware_class: Some("nvidia_dgx-h100".to_string()),
+                    used_any_fallback: false,
+                    profile_version: None,
+                },
+                unsatisfied: None,
+                attester_override: None,
+                job_id: None,
+            },
+        )
+        .await?;
+
+        let message = record(
+            txn.as_mut(),
+            &machine_id,
+            WhatChanged::StandingWaiverCleared,
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(
+            (
+                message.state.status,
+                message.state.not_attested_reason,
+                message.state.attesters
+            ),
+            (
+                SpdmAttestationStatus::NotAttested,
+                Some(NotAttestedReason::NoProfile),
+                Vec::new()
+            ),
+            "no profile selects GPU_0 any more, so its pass does not count"
+        );
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_continuing_alert_keeps_its_start_time_in_messages(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        insert_job(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            failed("bad"),
+            at(0),
+            "1.0",
+        )
+        .await?;
+        schedule_override(txn.as_mut(), &machine_id, &["GPU_0"]).await?;
+
+        let mut started = Vec::new();
+        for what_changed in [
+            WhatChanged::NotScheduled,
+            WhatChanged::StandingWaiverCleared,
+        ] {
+            health::update_and_record(&mut txn, &machine_id, Some(what_changed)).await?;
+            let (_, message) = find_last(txn.as_mut(), &machine_id).await?.unwrap();
+            let alerts = message.unwrap().state.health_alerts;
+            assert_eq!(alerts.len(), 1);
+            started.push(alerts[0].in_alert_since);
+        }
+        assert_eq!(
+            started[0], started[1],
+            "the second message keeps the first start time"
+        );
 
         txn.rollback().await?;
         Ok(())
@@ -719,13 +880,13 @@ mod tests {
                 enabled.revision,
                 enabled.what_changed,
                 enabled.state.status,
-                enabled.state.status_reason
+                enabled.state.not_attested_reason
             ),
             (
                 2,
                 WhatChanged::SpdmEnabled,
                 SpdmAttestationStatus::NotAttested,
-                vec![StatusReason::NoDecision]
+                Some(NotAttestedReason::NoDecision)
             )
         );
         assert!(record_when_spdm_enabled(txn.as_mut()).await?.is_empty());
@@ -763,26 +924,26 @@ mod tests {
             (
                 WhatChanged::StandingWaiverSet,
                 SpdmAttestationStatus::Waived,
-                vec![StatusReason::StandingWaiver],
+                None,
                 true,
                 true,
             ),
             (
                 WhatChanged::SpdmDisabled,
                 SpdmAttestationStatus::SpdmDisabled,
-                vec![],
+                None,
                 false,
                 true,
             ),
             (
                 WhatChanged::MachineRemoved,
                 SpdmAttestationStatus::NotAttested,
-                vec![StatusReason::MachineRemoved],
+                Some(NotAttestedReason::MachineRemoved),
                 false,
                 false,
             ),
         ];
-        for (revision, (what_changed, status, status_reason, has_waiver, has_results)) in
+        for (revision, (what_changed, status, not_attested_reason, has_waiver, has_results)) in
             (1..).zip(cases)
         {
             let message =
@@ -791,7 +952,7 @@ mod tests {
                 (
                     message.revision,
                     message.state.status,
-                    message.state.status_reason,
+                    message.state.not_attested_reason,
                     message.state.standing_waiver.is_some(),
                     message.state.scheduling_decision.is_some(),
                     message.state.attesters.len(),
@@ -799,7 +960,7 @@ mod tests {
                 (
                     revision,
                     status,
-                    status_reason,
+                    not_attested_reason,
                     has_waiver,
                     has_results,
                     usize::from(has_results)
