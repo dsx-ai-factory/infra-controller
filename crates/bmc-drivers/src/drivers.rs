@@ -306,19 +306,30 @@ drivers! {
 }
 
 impl<B: Bmc + 'static> SelectedDrivers<B> {
-    /// The union of the fixed BIOS attributes of the BIOS, lockdown, console
-    /// and boot order drivers. An unsupported capability adds nothing; one
-    /// whose driver cannot be resolved is an error.
-    pub fn fixed_bios_attributes(&self) -> Result<FixedBiosSettings, UnresolvedCapabilities> {
+    /// The union of the BIOS attributes the BIOS, lockdown, console, boot
+    /// order and power drivers write themselves, which a profile never sets.
+    /// An unsupported capability adds nothing; one whose driver cannot be
+    /// resolved is an error.
+    ///
+    /// Every capability whose driver writes BIOS attributes must be listed
+    /// here: nothing else keeps a profile from overriding them.
+    pub fn reserved_bios_attributes(&self) -> Result<FixedBiosSettings, UnresolvedCapabilities> {
         let parts = [
-            self.bios.as_ref().map(|driver| driver.fixed_settings()),
+            self.bios
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
             self.lockdown
                 .as_ref()
-                .map(|driver| driver.bios_attributes()),
-            self.console.as_ref().map(|driver| driver.bios_attributes()),
+                .map(|driver| driver.reserved_bios_attributes()),
+            self.console
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
             self.boot_order
                 .as_ref()
-                .map(|driver| driver.bios_attributes()),
+                .map(|driver| driver.reserved_bios_attributes()),
+            self.power
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
         ];
         let mut fixed = FixedBiosSettings::default();
         let mut unresolved = Vec::new();
@@ -586,30 +597,44 @@ mod tests {
     }
 
     #[test]
-    fn fixed_bios_attributes_unite_every_capability_writing_bios_attributes() {
+    fn reserved_bios_attributes_unite_every_capability_writing_bios_attributes() {
         let select = |driver| CapabilitySelection::Driver(driver);
         let drivers = SelectedDrivers::<TestBmc>::resolve(
             &DriverMap::filled(CapabilitySelection::Unsupported)
                 .with(Capability::Bios, select(Driver::DellIdracBios))
                 .with(Capability::Lockdown, select(Driver::DellIdracLockdown))
                 .with(Capability::Console, select(Driver::DellIdracConsole))
-                .with(Capability::BootOrder, select(Driver::DellIdracBootOrder)),
+                .with(Capability::BootOrder, select(Driver::DellIdracBootOrder))
+                .with(Capability::Power, select(Driver::DellIdracPower)),
         );
         let fixed = drivers
-            .fixed_bios_attributes()
+            .reserved_bios_attributes()
             .expect("every driver resolves");
-        let bios = drivers.bios().expect("BIOS").fixed_settings();
-        let console = drivers.console().expect("console").bios_attributes();
+        let bios = drivers.bios().expect("BIOS").reserved_bios_attributes();
+        let console = drivers
+            .console()
+            .expect("console")
+            .reserved_bios_attributes();
         for (capability, part) in [
             ("BIOS", &bios),
             (
                 "lockdown",
-                &drivers.lockdown().expect("lockdown").bios_attributes(),
+                &drivers
+                    .lockdown()
+                    .expect("lockdown")
+                    .reserved_bios_attributes(),
             ),
             ("console", &console),
             (
                 "boot order",
-                &drivers.boot_order().expect("boot order").bios_attributes(),
+                &drivers
+                    .boot_order()
+                    .expect("boot order")
+                    .reserved_bios_attributes(),
+            ),
+            (
+                "power",
+                &drivers.power().expect("power").reserved_bios_attributes(),
             ),
         ] {
             assert!(!part.is_empty(), "{capability}");
@@ -632,6 +657,7 @@ mod tests {
             "SerialComm",
             "SetBootOrderEn",
             "HttpDev1Uri",
+            "PowerCycleRequest",
         ] {
             assert!(fixed.covers(name), "{name}");
         }
@@ -639,9 +665,9 @@ mod tests {
     }
 
     #[test]
-    fn fixed_bios_attributes_skip_unsupported_capabilities() {
+    fn reserved_bios_attributes_skip_unsupported_capabilities() {
         assert_eq!(
-            SelectedDrivers::<TestBmc>::unsupported().fixed_bios_attributes(),
+            SelectedDrivers::<TestBmc>::unsupported().reserved_bios_attributes(),
             Ok(FixedBiosSettings::default())
         );
         let lockdown_only = SelectedDrivers::<TestBmc>::resolve(
@@ -651,16 +677,16 @@ mod tests {
             ),
         );
         assert_eq!(
-            lockdown_only.fixed_bios_attributes(),
+            lockdown_only.reserved_bios_attributes(),
             Ok(lockdown_only
                 .lockdown()
                 .expect("lockdown")
-                .bios_attributes())
+                .reserved_bios_attributes())
         );
     }
 
     #[test]
-    fn fixed_bios_attributes_name_every_unresolved_capability() {
+    fn reserved_bios_attributes_name_every_unresolved_capability() {
         let plugin =
             |id: &str| CapabilitySelection::Driver(Driver::Plugin(id.parse().expect("id")));
         let drivers = SelectedDrivers::<TestBmc>::resolve(
@@ -677,15 +703,16 @@ mod tests {
                 .with(Capability::Power, plugin("site-power")),
         );
         let unresolved = drivers
-            .fixed_bios_attributes()
-            .expect_err("BIOS and console are unresolved");
+            .reserved_bios_attributes()
+            .expect_err("BIOS, console and power are unresolved");
         assert_eq!(
             unresolved.capabilities().collect::<Vec<_>>(),
-            [Capability::Bios, Capability::Console]
+            [Capability::Bios, Capability::Console, Capability::Power]
         );
         assert_eq!(
             unresolved.to_string(),
-            "dell-idrac-power is not a bios driver; unknown console driver site-console"
+            "dell-idrac-power is not a bios driver; unknown console driver site-console; \
+             unknown power driver site-power"
         );
     }
 }

@@ -19,7 +19,7 @@ pub(crate) struct LenovoAmiConsole;
 
 #[async_trait]
 impl<B: Bmc> Console<B> for LenovoAmiConsole {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         fixed_settings(MEGARAC_ATTRS)
     }
 

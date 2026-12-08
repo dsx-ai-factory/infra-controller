@@ -115,7 +115,7 @@ where
         &StandardBootOrder
     }
 
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new(
             [
                 HTTP_DEVICE_URI,

@@ -44,7 +44,7 @@ fn hpe_spec() -> Result<ConsoleSpec, PlatformError> {
 
 #[async_trait]
 impl<B: Bmc> Console<B> for IloConsole {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         fixed_settings(ATTRS)
     }
 

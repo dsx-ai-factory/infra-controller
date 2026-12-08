@@ -45,7 +45,7 @@ const HOST: &[LockedAttribute] = &[
 
 #[async_trait]
 impl<B: Bmc> Lockdown<B> for MegaRacLockdown {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new(
             HOST.iter()
                 .map(|attribute| BiosAttributePattern::Exact(attribute.key)),

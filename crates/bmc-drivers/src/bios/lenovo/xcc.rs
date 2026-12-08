@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::lenovo::ensure_bios_settings_unlocked;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings, without_keys};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings};
 use crate::boot_order::lenovo::{NETWORK, first_group, network_group_first};
 use crate::resources::RedfishResourcesExt as _;
 
@@ -80,11 +80,15 @@ fn expected_settings(
     profile: &BiosSettings,
 ) -> Result<BiosSettings, PlatformError> {
     require_virtualization_attribute(current)?;
-    Ok(expected(ATTRIBUTES, current, profile))
+    Ok(expected(ATTRIBUTES, current, profile, &reserved()))
 }
 
 /// The status difference reporting which device group boots first.
 const FIRST_BOOT_GROUP: &str = "boot_first_type";
+
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]))
+}
 
 #[async_trait]
 impl<B: Bmc> Bios<B> for XccBios
@@ -95,10 +99,8 @@ where
         &StandardBios
     }
 
-    fn fixed_settings(&self) -> FixedBiosSettings {
-        FixedBiosSettings::new(
-            exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]),
-        )
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     /// Also puts the network device group first so boot order setup, after
@@ -124,10 +126,7 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        let mut status = compare(
-            &current,
-            &without_keys(expected_settings(&current, profile)?, &tpm_clear()),
-        );
+        let mut status = compare(&current, &expected_settings(&current, profile)?);
         let group = first_group(cx).await?;
         if group.as_deref() != Some(NETWORK) {
             status.differences.push(BiosDiff {

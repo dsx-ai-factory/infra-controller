@@ -337,7 +337,7 @@ async fn class_fixed_settings(
             .map_err(|error| (vec![selection_capability(&error)], error.to_string()))
             .and_then(|selection| {
                 SelectedDrivers::<RedfishBmc>::resolve(&selection.drivers)
-                    .fixed_bios_attributes()
+                    .reserved_bios_attributes()
                     .map_err(|unresolved| {
                         (unresolved.capabilities().collect(), unresolved.to_string())
                     })

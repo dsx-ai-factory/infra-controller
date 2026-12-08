@@ -238,8 +238,15 @@ pub(crate) fn assert_bios_writes_covered(
     fixed: &FixedBiosSettings,
     scenario: &str,
 ) {
-    let written: BTreeSet<String> = bmc
-        .writes()
+    assert_writes_covered(&bmc.writes(), fixed, scenario);
+}
+
+pub(crate) fn assert_writes_covered(
+    writes: &[RecordedRequest],
+    fixed: &FixedBiosSettings,
+    scenario: &str,
+) {
+    let written: BTreeSet<String> = writes
         .iter()
         .filter(|request| path(request).contains("/Bios"))
         .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())

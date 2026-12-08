@@ -229,7 +229,7 @@ pub enum ConsoleSpecError {
 #[async_trait]
 pub trait Console<B: Bmc>: Send + Sync {
     /// The BIOS attributes this driver writes itself; the default is empty.
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::default()
     }
 
