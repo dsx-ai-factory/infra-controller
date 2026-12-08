@@ -1153,7 +1153,10 @@ impl PreingestionManagerStatic {
                     ) => {
                         let task_message =
                             task_info.messages.last().map_or("", |m| m.message.as_str());
-                        let failed_pushes = endpoint
+                        // The stored count plus the push that failed now. This is
+                        // the number of failed pushes so far, and the value to
+                        // store if a retry remains.
+                        let retry_count = endpoint
                             .preingestion_state
                             .failed_firmware_pushes()
                             .saturating_add(1);
@@ -1165,7 +1168,7 @@ impl PreingestionManagerStatic {
                             endpoint.address,
                             upgrade_type,
                             final_version,
-                            failed_pushes,
+                            retry_count,
                             max_attempts,
                             state,
                             task_message,
@@ -1173,7 +1176,8 @@ impl PreingestionManagerStatic {
 
                         self.with_txn(|txn| {
                             async move {
-                                if failed_pushes >= max_attempts {
+                                // True when the last allowed attempt failed.
+                                if retry_count >= max_attempts {
                                     // Terminal until an operator clears the
                                     // error, which moves it back to `Initial`.
                                     return db::explored_endpoints::set_preingestion_failed(
@@ -1187,7 +1191,7 @@ impl PreingestionManagerStatic {
                                 db::explored_endpoints::set_preingestion_recheck_versions_reason(
                                     endpoint.address,
                                     msg,
-                                    failed_pushes,
+                                    retry_count,
                                     *upgrade_type,
                                     final_version,
                                     txn,

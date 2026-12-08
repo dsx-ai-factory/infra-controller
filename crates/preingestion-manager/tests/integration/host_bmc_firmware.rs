@@ -754,10 +754,7 @@ async fn test_preingestion_failed_firmware_push_stops_after_limit(
     assert!(
         matches!(
             last_state,
-            Some(PreingestionState::RecheckVersionsAfterFailure {
-                failed_pushes: 1,
-                ..
-            })
+            Some(PreingestionState::RecheckVersionsAfterFailure { retry_count: 1, .. })
         ),
         "last state: {last_state:?}"
     );
@@ -889,8 +886,8 @@ async fn test_preingestion_failed_push_count_starts_at_zero_for_another_componen
     for _ in 0..20 {
         if matches!(
             state,
-            PreingestionState::RecheckVersionsAfterFailure { failed_pushes, .. }
-                if failed_pushes == MAX_RETRIES
+            PreingestionState::RecheckVersionsAfterFailure { retry_count, .. }
+                if retry_count == MAX_RETRIES
         ) {
             break;
         }
@@ -900,7 +897,7 @@ async fn test_preingestion_failed_push_count_starts_at_zero_for_another_componen
         matches!(
             state,
             PreingestionState::RecheckVersionsAfterFailure {
-                failed_pushes: MAX_RETRIES,
+                retry_count: MAX_RETRIES,
                 upgrade_type: Some(FirmwareComponentType::Uefi),
                 ..
             }
@@ -937,7 +934,7 @@ async fn test_preingestion_failed_push_count_starts_at_zero_for_another_componen
         matches!(
             state,
             PreingestionState::UpgradeFirmwareWait {
-                failed_pushes: 0,
+                retry_count: 0,
                 upgrade_type: FirmwareComponentType::Bmc,
                 ..
             }

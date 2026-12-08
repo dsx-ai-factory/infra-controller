@@ -739,11 +739,12 @@ pub enum PreingestionState {
         upgrade_type: FirmwareComponentType,
         power_drains_needed: Option<u32>,
         firmware_number: Option<u32>,
-        /// Failed firmware pushes to this endpoint in the current firmware update
-        /// of a component. Defaults to 0 so states serialized before this field
-        /// existed still deserialize.
+        /// Number of failed pushes before the push that this state waits for,
+        /// in the current firmware update of a component. It is 0 for the
+        /// first push, and N for retry number N. Defaults to 0 so states
+        /// serialized before this field existed still deserialize.
         #[serde(default)]
-        failed_pushes: u32,
+        retry_count: u32,
     },
     ResetForNewFirmware {
         final_version: String,
@@ -759,12 +760,11 @@ pub enum PreingestionState {
     },
     RecheckVersionsAfterFailure {
         reason: String,
-        /// Failed firmware pushes in the current firmware update of a
-        /// component, including the one that led to this state. Rows stored
-        /// before this field existed read as 0.
+        /// Number of failed pushes in the current firmware update of a
+        /// component, including the push that led to this state.
         #[serde(default)]
-        failed_pushes: u32,
-        /// Component of the failed push. `failed_pushes` counts only for a
+        retry_count: u32,
+        /// Component of the failed push. `retry_count` counts only for a
         /// retry of the same component and `final_version`. `None` in rows
         /// stored before this field existed.
         #[serde(default)]
@@ -797,8 +797,8 @@ impl PreingestionState {
     /// of a component.
     pub fn failed_firmware_pushes(&self) -> u32 {
         match self {
-            Self::UpgradeFirmwareWait { failed_pushes, .. }
-            | Self::RecheckVersionsAfterFailure { failed_pushes, .. } => *failed_pushes,
+            Self::UpgradeFirmwareWait { retry_count, .. }
+            | Self::RecheckVersionsAfterFailure { retry_count, .. } => *retry_count,
             _ => 0,
         }
     }
@@ -814,21 +814,17 @@ impl PreingestionState {
     ) -> u32 {
         match self {
             Self::UpgradeFirmwareWait {
-                failed_pushes,
+                retry_count,
                 upgrade_type: counted_type,
                 final_version: counted_version,
                 ..
-            } if *counted_type == upgrade_type && counted_version == final_version => {
-                *failed_pushes
-            }
+            } if *counted_type == upgrade_type && counted_version == final_version => *retry_count,
             Self::RecheckVersionsAfterFailure {
-                failed_pushes,
+                retry_count,
                 upgrade_type: Some(counted_type),
                 final_version: Some(counted_version),
                 ..
-            } if *counted_type == upgrade_type && counted_version == final_version => {
-                *failed_pushes
-            }
+            } if *counted_type == upgrade_type && counted_version == final_version => *retry_count,
             _ => 0,
         }
     }
@@ -3272,7 +3268,7 @@ mod tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             let legacy: PreingestionState = serde_json::from_value(stored.clone()).unwrap();
-            stored["failed_pushes"] = serde_json::json!(3);
+            stored["retry_count"] = serde_json::json!(3);
             let counted: PreingestionState = serde_json::from_value(stored).unwrap();
             let restored: PreingestionState =
                 serde_json::from_str(&serde_json::to_string(&counted).unwrap()).unwrap();

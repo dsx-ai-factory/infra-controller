@@ -4220,7 +4220,7 @@ mod tests {
                         "10.0.0.3",
                         PreingestionState::RecheckVersionsAfterFailure {
                             reason: "job failed".to_string(),
-                            failed_pushes: 1,
+                            retry_count: 1,
                             upgrade_type: None,
                             final_version: None,
                         },
