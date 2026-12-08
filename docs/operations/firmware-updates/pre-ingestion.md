@@ -137,12 +137,20 @@ flowchart TD
     C1 -- "No: no entry, no version, or a version that does not compare" --> A1
     D -- No --> J
     D -- Yes --> E["Select next mismatched component in ordering"]
-    E --> F["Run upgrade script or upload artifacts through Redfish"]
+    E --> P{"Firmware entry has a script?"}
+    P -- Yes --> FS["Run upgrade script"]
+    FS -- "Script succeeds" --> I
+    FS -- "Script fails" --> X["Failed until an operator clears the error"]
+    P -- No --> F["Upload artifacts through Redfish"]
     F --> G["Wait for installation and perform activation resets"]
-    G --> H{"Fresh inventory reports the target?"}
+    G -- "Redfish task completes" --> H{"Fresh inventory reports the target?"}
+    G -- "Redfish task fails" --> U{"Retries remain for this component and target version?"}
+    U -- No --> X
+    U -- Yes --> W["Wait for refreshed inventory"]
+    W --> I
     H -- No --> K["Wait for inventory or retry activation"]
     K --> H
-    H -- Yes --> I{"Another ordered component needs an update?"}
+    H -- Yes --> I{"An ordered component still needs an update?"}
     I -- Yes --> E
     I -- No --> J
 ```
