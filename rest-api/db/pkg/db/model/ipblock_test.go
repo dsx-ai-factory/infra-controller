@@ -421,6 +421,15 @@ func TestIPBlockSQLDAO_Create(t *testing.T) {
 			verifyChildSpanner: true,
 		},
 		{
+			desc: "create one with labels",
+			its: []IPBlock{
+				{
+					Name: "labeled", SiteID: site.ID, InfrastructureProviderID: ip.ID, TenantID: &tenant.ID, PrefixLength: 32, Prefix: "10.0.4.0", Labels: Labels{"owner": "networking"}, Status: IPBlockStatusPending, CreatedBy: &user.ID,
+				},
+			},
+			expectError: false,
+		},
+		{
 			desc: "create multiple, some with nullable site field",
 			its: []IPBlock{
 				{
@@ -449,6 +458,7 @@ func TestIPBlockSQLDAO_Create(t *testing.T) {
 						InfrastructureProviderID: ip.ID,
 						TenantID:                 &tenant.ID,
 						SitePrefixID:             i.SitePrefixID,
+						Labels:                   i.Labels,
 						RoutingType:              IPBlockRoutingTypePublic,
 						Prefix:                   i.Prefix,
 						PrefixLength:             i.PrefixLength,
@@ -462,6 +472,16 @@ func TestIPBlockSQLDAO_Create(t *testing.T) {
 				if !tc.expectError {
 					require.NotNil(t, it)
 					assert.Equal(t, i.SitePrefixID, it.SitePrefixID)
+
+					// Omitted labels are stored as an empty object.
+					wantLabels := i.Labels
+					if wantLabels == nil {
+						wantLabels = Labels{}
+					}
+					assert.Equal(t, wantLabels, it.Labels)
+					stored, getErr := ipsd.GetByID(ctx, nil, it.ID, nil)
+					require.NoError(t, getErr)
+					assert.Equal(t, wantLabels, stored.Labels)
 				}
 			}
 
@@ -931,10 +951,15 @@ func TestIPBlockSQLDAO_GetAll(t *testing.T) {
 			)
 			assert.NoError(t, err)
 		} else {
+			var labels map[string]string
+			if i == 0 {
+				labels = map[string]string{"owner": "search-target"}
+			}
 			ipb, err := ipbsd.Create(
 				ctx, nil, IPBlockCreateInput{
 					Name:                     fmt.Sprintf("test-%v", i),
 					Description:              cutil.GetPtr("description"),
+					Labels:                   labels,
 					SiteID:                   site2.ID,
 					InfrastructureProviderID: ip.ID,
 					TenantID:                 &tenant.ID,
@@ -1213,6 +1238,13 @@ func TestIPBlockSQLDAO_GetAll(t *testing.T) {
 			expectedError:             false,
 		},
 		{
+			desc:          "GetAll with label value search query returns objects",
+			searchQuery:   cutil.GetPtr("search-target"),
+			firstEntry:    &site2ipbs[0],
+			expectedCount: 1,
+			expectedTotal: cutil.GetPtr(1),
+		},
+		{
 			desc:                      "GetAll with empty search query returns objects",
 			siteIDs:                   nil,
 			infrastructureProviderIDs: nil,
@@ -1488,6 +1520,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 		paramProtocolVersion          *string
 		paramFullGrant                *bool
 		paramStatus                   *string
+		paramLabels                   map[string]string
 
 		expectedName                     *string
 		expectedDescription              *string
@@ -1500,6 +1533,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 		expectedProtocolVersion          *string
 		expectedFullGrant                *bool
 		expectedStatus                   *string
+		expectedLabels                   Labels
 		verifyChildSpanner               bool
 	}{
 		{
@@ -1517,6 +1551,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			paramProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			paramFullGrant:                cutil.GetPtr(true),
 			paramStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			paramLabels:                   map[string]string{"owner": "networking", "environment": "production"},
 
 			expectedName:                     cutil.GetPtr("updatedName"),
 			expectedDescription:              cutil.GetPtr("updatedDescription"),
@@ -1529,6 +1564,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			expectedFullGrant:                cutil.GetPtr(true),
 			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{"owner": "networking", "environment": "production"},
 			verifyChildSpanner:               true,
 		},
 		{
@@ -1556,6 +1592,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedBlockSize:                &ipb.PrefixLength,
 			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{"owner": "networking", "environment": "production"},
 		},
 		{
 			desc: "can update int fields: blocksize",
@@ -1571,6 +1608,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			paramBlockSize:                &newBlockSize,
 			paramProtocolVersion:          nil,
 			paramStatus:                   nil,
+			paramLabels:                   map[string]string{"environment": "staging"},
 
 			expectedName:                     cutil.GetPtr("updatedName"),
 			expectedDescription:              cutil.GetPtr("updatedDescription"),
@@ -1582,6 +1620,26 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedBlockSize:                &newBlockSize,
 			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{"environment": "staging"},
+		},
+		{
+			desc: "can clear labels with an empty map",
+			ipb:  ipb,
+
+			paramName:   cutil.GetPtr("clearedLabels"),
+			paramLabels: map[string]string{},
+
+			expectedName:                     cutil.GetPtr("clearedLabels"),
+			expectedDescription:              cutil.GetPtr("updatedDescription"),
+			expectedSiteID:                   &site2.ID,
+			expectedInfrastructureProviderID: &ip2.ID,
+			expectedTenantID:                 &tenant2.ID,
+			expectedRoutingType:              cutil.GetPtr("updatedRoutingType"),
+			expectedPrefix:                   cutil.GetPtr("updatedPrefix"),
+			expectedBlockSize:                &newBlockSize,
+			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
+			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{},
 		},
 	}
 	for _, tc := range tests {
@@ -1605,6 +1663,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 					ProtocolVersion:          tc.paramProtocolVersion,
 					FullGrant:                tc.paramFullGrant,
 					Status:                   tc.paramStatus,
+					Labels:                   tc.paramLabels,
 				},
 			)
 			assert.Nil(t, err)
@@ -1627,6 +1686,10 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			assert.Equal(t, *tc.expectedBlockSize, got.PrefixLength)
 			assert.Equal(t, *tc.expectedProtocolVersion, got.ProtocolVersion)
 			assert.Equal(t, *tc.expectedStatus, got.Status)
+			assert.Equal(t, tc.expectedLabels, got.Labels)
+			stored, getErr := ipbsd.GetByID(ctx, nil, tc.ipb.ID, nil)
+			require.NoError(t, getErr)
+			assert.Equal(t, tc.expectedLabels, stored.Labels)
 
 			if tc.paramFullGrant != nil {
 				assert.Equal(t, *tc.expectedFullGrant, got.FullGrant)
@@ -1640,84 +1703,6 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestIPBlockSQLDAO_Labels(t *testing.T) {
-	ctx := context.Background()
-	dbSession := testIPBlockInitDB(t)
-	defer dbSession.Close()
-	testIPBlockSetupSchema(t, dbSession)
-	ip := testIPBlockBuildInfrastructureProvider(t, dbSession, "testIP")
-	site := testIPBlockBuildSite(t, dbSession, ip, "testSite")
-	user := testInstanceBuildUser(t, dbSession, "testUser")
-	ipbsd := NewIPBlockDAO(dbSession)
-
-	tests := []struct {
-		desc         string
-		createLabels map[string]string
-		// update applies updateLabels with a name change, so a nil map shows omission keeps labels.
-		update       bool
-		updateLabels map[string]string
-		want         Labels
-	}{
-		{desc: "create without labels stores an empty object", want: Labels{}},
-		{desc: "create stores labels", createLabels: map[string]string{"owner": "networking"}, want: Labels{"owner": "networking"}},
-		{desc: "update replaces labels", createLabels: map[string]string{"owner": "networking", "environment": "production"}, update: true, updateLabels: map[string]string{"environment": "staging"}, want: Labels{"environment": "staging"}},
-		{desc: "update with an empty map clears labels", createLabels: map[string]string{"owner": "networking"}, update: true, updateLabels: map[string]string{}, want: Labels{}},
-		{desc: "update without labels keeps them", createLabels: map[string]string{"owner": "networking"}, update: true, want: Labels{"owner": "networking"}},
-	}
-	for i, tc := range tests {
-		t.Run(tc.desc, func(t *testing.T) {
-			ipb, err := ipbsd.Create(ctx, nil, IPBlockCreateInput{
-				Name:                     fmt.Sprintf("labels-%d", i),
-				SiteID:                   site.ID,
-				InfrastructureProviderID: ip.ID,
-				Labels:                   tc.createLabels,
-				RoutingType:              IPBlockRoutingTypeDatacenterOnly,
-				Prefix:                   fmt.Sprintf("10.%d.0.0", i),
-				PrefixLength:             16,
-				ProtocolVersion:          IPBlockProtocolVersionV4,
-				Status:                   IPBlockStatusReady,
-				CreatedBy:                &user.ID,
-			})
-			require.NoError(t, err)
-			if tc.update {
-				ipb, err = ipbsd.Update(ctx, nil, IPBlockUpdateInput{IPBlockID: ipb.ID, Name: cutil.GetPtr(fmt.Sprintf("labels-%d-updated", i)), Labels: tc.updateLabels})
-				require.NoError(t, err)
-			}
-			assert.Equal(t, tc.want, ipb.Labels)
-
-			stored, err := ipbsd.GetByID(ctx, nil, ipb.ID, nil)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, stored.Labels)
-		})
-	}
-
-	// Creates its own rows so it also passes when run on its own.
-	t.Run("search matches label values", func(t *testing.T) {
-		for i, labels := range []map[string]string{{"owner": "search-target"}, nil} {
-			_, err := ipbsd.Create(ctx, nil, IPBlockCreateInput{
-				Name:                     fmt.Sprintf("search-%d", i),
-				SiteID:                   site.ID,
-				InfrastructureProviderID: ip.ID,
-				Labels:                   labels,
-				RoutingType:              IPBlockRoutingTypeDatacenterOnly,
-				Prefix:                   fmt.Sprintf("10.%d.0.0", 100+i),
-				PrefixLength:             16,
-				ProtocolVersion:          IPBlockProtocolVersionV4,
-				Status:                   IPBlockStatusReady,
-				CreatedBy:                &user.ID,
-			})
-			require.NoError(t, err)
-		}
-		got, _, err := ipbsd.GetAll(ctx, nil, IPBlockFilterInput{SearchQuery: cutil.GetPtr("search-target")}, paginator.PageInput{Limit: cutil.GetPtr(paginator.TotalLimit)}, nil)
-		require.NoError(t, err)
-		names := []string{}
-		for _, ipb := range got {
-			names = append(names, ipb.Name)
-		}
-		assert.Equal(t, []string{"search-0"}, names)
-	})
 }
 
 func TestIPBlockSQLDAO_Clear(t *testing.T) {

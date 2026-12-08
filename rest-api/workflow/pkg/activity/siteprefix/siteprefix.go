@@ -431,8 +431,9 @@ func (manager ManageSitePrefix) deleteSiteFabricIPBlockIfUnallocated(ctx context
 // createOrUpdateSitePrefixFromSite creates, adopts, or restores the IP Block for
 // a validated SitePrefix whose ID had no active IP Block in the inventory snapshot.
 // It returns a nil block without an error when it skips the SitePrefix, and reports
-// whether it wrote the row, which is false for an active row another writer created. The caller must hold the Site
-// fabric and Site row locks, and applies lifecycle changes in the same transaction.
+// whether it wrote the row, which is false for an active row another writer created.
+// The caller must hold the Site fabric and Site row locks, and applies lifecycle
+// changes in the same transaction.
 //
 // Adoption links an existing unlinked root with the same CIDR, keeping its REST
 // ID, IPAM entry, and Allocations. Restoration undeletes the same IP Block and
