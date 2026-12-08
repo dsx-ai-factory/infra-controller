@@ -2,7 +2,7 @@
 
 **Implements:** [dsx-ai-factory/infra-controller#7706](https://github.com/dsx-ai-factory/infra-controller/issues/7706)
 
-**Status:** Proposed
+**Status:** Implemented, except the verifier result checks (§3.2) and retry limits (§3.3)
 
 ## Revision History
 
@@ -11,10 +11,11 @@
 | 0.1     | November 23, 2026 | Binu Ramakrishnan | Initial version |
 | 0.2     | November 25, 2026 | Binu Ramakrishnan | Review feedback: reuse `SpdmAttestationStatus`, typed failures for old results, and clear the standing waiver when SPDM is disabled |
 | 0.3     | December 1, 2026  | Binu Ramakrishnan | No standing waiver or SPDM disabled alert, and a startup with SPDM off deletes the attestation results |
+| 0.4     | December 7, 2026  | Binu Ramakrishnan | Implementation: published messages, text truncation, `JobStarted` and `NotScheduled`, and a simpler §5 |
 
 ## 1 Purpose
 
-A consumer (for example, Maestro) needs to act on attestation results: quarantine a host whose evidence is rejected, update firmware, wait out a verifier outage, and release a host once it passes. Today the results stay inside NICo. Health alerts list problems as text, but never say that a machine passed.
+A consumer (for example, Maestro) needs to act on attestation results: quarantine a host whose evidence is rejected, update firmware, wait out a verifier outage, and release a host once it passes. Before this design, the results stayed inside NICo. Health alerts list problems as text, but never say that a machine passed.
 
 This design:
 
@@ -24,7 +25,28 @@ This design:
 
 NICo reports results and blocks allocation of a machine with a failure. The consumer decides everything else ([attestation health alerts](attestation-health-alerts.md) §1.1). NICo never evicts a tenant because of attestation.
 
-## 2 What exists
+### 1.1 Terms
+
+| Term | Meaning |
+| --- | --- |
+| Attester | A device component that NICo attests through the BMC, such as `HGX_IRoT_GPU_0` |
+| Evidence | The signed measurements an attester gives through the BMC |
+| Verifier | The service that checks evidence and returns a signed result. NICo uses NRAS |
+| Job | One attestation attempt on a machine, with a job ID. It covers the selected attesters |
+| Result | How a job ended for one attester: `Passed`, `Failed`, or `Waived` |
+| Attestation profile | Which attesters to attest, for one hardware class. The `any` profile covers classes with no profile of their own |
+| Scheduling decision | What scheduling decided for the machine's latest attempt, and its outcome. A machine has at most one |
+| Attester-override | The attesters an operator names on one `TriggerMachineAttestation` call, in place of the profile's selection |
+| Selected attesters | The attesters the attester-override in the latest scheduling decision picked. Without an attester-override, the attesters the machine's current profile selects |
+| Failure category, failure reason | What kind of failure an attester had, and why (§3.1) |
+| Health alert | An entry in the machine's `attestation` health source. An alert with `PreventAllocations` blocks allocation |
+| Job waiver | `WaiveAttestation`: an operator waives one job's results |
+| Standing waiver | An operator waives a machine's failures until the waiver is cleared (§4.2) |
+| Status | The machine's overall attestation state (§5.2) |
+| Revision | A counter on a machine's messages: 1 for its first message, and one more for each change. A consumer ignores a message with a lower revision than the one it holds (§7) |
+| Quarantine | A consumer's own decision to keep a host from work. NICo does not store it |
+
+## 2 Before this design
 
 - **Health alerts.** The `attestation` health source is rebuilt when scheduling records a decision, when an attester finishes, and when `FailAttestation` or `WaiveAttestation` changes a finished result ([attestation health alerts](attestation-health-alerts.md) §5.1).
 - **Managed-host events.** NICo publishes `ManagedHostState` to `{prefix}/{machineId}/state`, at most once, with a periodic republish. Nothing publishes attestation.
@@ -51,10 +73,10 @@ A failure carries a category, a reason, and the existing text. `SpdmAttestationS
 | `Operator` | An operator failed the job |
 | `Unknown` | No reason is known, only the text: the failure was stored before this change or by an older NICo version, or its reason is one this version does not know |
 
-| Reason | Category | Comes from | Today | Typical consumer action |
+| Reason | Category | Comes from | Before this design | Typical consumer action |
 | --- | --- | --- | --- | --- |
 | `CertificateLinkMissing` | `Attester` | The BMC gave no certificate link | Fails: `BMC does not provide a CA certificate for this component` | Update the BMC firmware, then attest again |
-| `EvidenceTargetMissing` | `Attester` | The BMC gave no evidence link | Fails: `Could not get evidence_target from DB` | Update the BMC firmware, then attest again |
+| `EvidenceLinkMissing` | `Attester` | The BMC gave no evidence link | Fails: `BMC does not support SPDM evidence collection for this component` | Update the BMC firmware, then attest again |
 | `FirmwareVersionUnavailable` | `Attester` | NICo's Redfish driver answers `NotSupported` for the firmware version (§3.4) | Records `Passed` | Check NICo's support for this BMC, or update the BMC firmware, then attest again |
 | `EvidenceCollectionFailed` | `Attester` | The BMC's evidence collection task failed too many times, or did not stop in time when cancelled | Fails: `Too many retries triggering evidence collection`, or `Timed out waiting for BMC evidence collection to stop` | Reset or repair the BMC, then attest again |
 | `RedfishRetriesExhausted` | `Attester` | Redfish errors passed the retry limit (§3.3) | Fails only when starting evidence collection; other steps retry forever | Reset or repair the BMC, then attest again |
@@ -68,7 +90,7 @@ A failure carries a category, a reason, and the existing text. `SpdmAttestationS
 | `ResultMalformed` | `AttestationResult` | The result lacks the overall result, the device list, or a device's result | Retries forever | Same |
 | `FailedByOperator` | `Operator` | `FailAttestation` on an attester that passed or was waived. An attester that already failed keeps its own category and reason | Fails: `Failed by operator` | Follow the admin's reason |
 
-A pass has no reason. It shows as status `Passed` (§5.1).
+A pass has no reason. It shows as status `Passed` (§5.2).
 
 For `VerifierRejectedEvidence`, NICo forwards the reasons NRAS reports. NRAS gives no detailed reasons until [the NRAS interface upgrade](https://github.com/dsx-ai-factory/infra-controller/issues/7116).
 
@@ -86,6 +108,8 @@ The verifier (NRAS) returns signed tokens (JWTs): one for the overall result and
 | Issuer | Require the issuer set in the NRAS config | `ResultIssuerMismatch` |
 
 The algorithm and issuer are new fields in `nras::Config`. Every token is checked: the overall token and each device token.
+
+These checks are not in place yet (§9 step 1).
 
 A bad signature also gives `ResultSignatureInvalid`, and a malformed result gives `ResultMalformed`. Each fails the attester at once. The nonce field depends on [the NRAS interface upgrade](https://github.com/dsx-ai-factory/infra-controller/issues/7116).
 
@@ -113,9 +137,9 @@ Every failure blocks allocation the same way, whatever its category. Stored resu
 
 ### 4.2 Standing waiver
 
-A standing waiver differs from `WaiveAttestation`, which waives the results of one job (`JobWaiver`); the next job can fail again.
+A standing waiver differs from `WaiveAttestation`, which waives the results of one job; the next job can fail again.
 
-An admin sets a standing waiver on a machine, with a reason, and clears it later. It is not part of attestation profiles, because a profile covers a whole hardware class and a waiver covers one machine. It has no expiry, and it stays through profile changes. Disabling SPDM clears it (§4.3). While SPDM is off, setting or clearing it is refused.
+An admin sets a standing waiver on a machine, with a reason, and clears it later. It is not part of attestation profiles, because a profile covers a whole hardware class and a waiver covers one machine. It has no expiry, and it stays through profile changes. Disabling SPDM clears it (§4.3).
 
 While it is set:
 
@@ -132,101 +156,28 @@ At startup with SPDM off, NICo sends each machine's final event message (`SpdmDi
 
 Only a machine with something to clear gets a final message, so a later startup with SPDM off sends nothing.
 
-At startup with SPDM on, each machine whose last message is `SpdmDisabled` gets an `SpdmEnabled` message, with status `NotAttested` and `["NoDecision"]`.
+At startup with SPDM on, each machine whose last message is `SpdmDisabled` gets an `SpdmEnabled` message, with status `NotAttested` and `not_attested_reason` `NoDecision`.
 
 Both checks hold a database lock, so API replicas that start together do not both run them.
+
+The checks run only at startup. During a rolling change of the SPDM setting, a replica still on the old setting can undo them. After every replica has the new setting, restart the API once more.
 
 ## 5 The event message
 
 This section describes the current attestation event contract. The versioned AsyncAPI contract (§8) is its authoritative form.
 
-Each message carries the machine's full attestation state, with a typed status, what changed, and a revision. A consumer acts on the typed fields only. The failure text and alert messages are for people.
+Each message carries the machine's full attestation state, with a typed status, what changed, and a revision. A consumer acts on the typed fields only. The failure text and alert messages are for people. `GetMachineAttestationState` returns the same fields (§7).
 
-### 5.1 Status
+| Section | Covers | Fields |
+| --- | --- | --- |
+| §5.1 | What a message looks like | All fields |
+| §5.2 | The machine's state | `status`, `not_attested_reason` |
+| §5.3 | Why the message was sent | `what_changed` |
+| §5.4 | One example for each status | |
 
-The status uses the machine's selected attesters, the same ones its health alerts use. If the latest decision has an attester override, these are the attesters the override picked. Otherwise they are the attesters the profile selects.
+### 5.1 The message
 
-The status reuses `SpdmAttestationStatus` (`InProgress`, `Waived`, `Passed`, `Failed`) and adds `NotAttested` and `SpdmDisabled`. Existing APIs never return the two new values. The first rule that matches wins:
-
-| # | Status | When | Status reason |
-| --- | --- | --- | --- |
-| 1 | `SpdmDisabled` | SPDM is off (§4.3), and the machine was not removed | Empty |
-| 2 | `InProgress` | A selected attester has an unfinished attempt | Empty |
-| 3 | `Failed` | A selected attester has a failure, and no standing waiver is set | The failure categories, each once, in §3.1 order, such as `["Evidence"]` |
-| 4 | `Waived` | A selected attester has a failure and a standing waiver is set, or a selected attester's result is waived | `["StandingWaiver"]`, `["JobWaiver"]`, or both |
-| 5 | `NotAttested` | One of the cases below | The case's reason |
-| 6 | `Passed` | The verifier passed every selected attester | Empty |
-
-`NotAttested` cases, checked in this order:
-
-| Case | Status reason |
-| --- | --- |
-| The machine was removed | `["MachineRemoved"]` |
-| The machine has no scheduling decision | `["NoDecision"]` |
-| The latest decision's outcome is not `Scheduled` or `AttesterOverrideScheduled` | That outcome, such as `["PartiallySatisfied"]` |
-| A selected attester has no result | `["NoResult"]` |
-
-A standing waiver shows as `Waived` only when it covers a failure. On a machine with no failure, the status does not change; the standing waiver field still shows it.
-
-The status reason is always a list. Allocation follows the health alerts (§4), not the status.
-
-When no job is running, the status matches the health alerts the message carries ([attestation health alerts](attestation-health-alerts.md) §5.2):
-
-- `Failed` exactly when there is a `SpdmAttestationFailed` alert with `PreventAllocations`
-- `Waived` with `StandingWaiver` exactly when there is a `SpdmAttestationFailed` alert without `PreventAllocations`
-- `NotAttested` with `NoAttestersFound` when there is `AttestationNoAttesters`, and with `PolicyMatchedNothing` or `PartiallySatisfied` when there is `AttestationPolicyUnsatisfied`
-
-### 5.2 Fields
-
-The message has fields for the whole machine, and one entry for each selected attester. The API returns the same fields.
-
-| Field | Meaning |
-| --- | --- |
-| Machine ID | A host or a DPU |
-| Machine created at | When NICo created the machine's record. A machine that is removed and found again gets a new value, and its revision starts over |
-| Revision | Goes up by one with each message for the machine |
-| Updated at | When NICo built this message |
-| What changed | The change behind this message, and its job ID if it is about a job (§5.3) |
-| Status, Status reason | §5.1 |
-| Standing waiver | Who set it, when, and why. Absent if none |
-| Scheduling decision | The stored decision, as in [attestation health alerts](attestation-health-alerts.md) §5.4. Absent if none |
-| Health alerts | The machine's `attestation` health alerts. A cut alert message ends with `[truncated]` (§7) |
-| Attesters | One entry for each selected attester |
-
-Each attester entry has:
-
-- the attester ID and its firmware version
-- the job of its newest result that counts, the start and finish times, and the result: `Passed`, `Failed`, or `Waived`
-- for a failure: the category, the reason, the text, and `text_truncated`, which is true when the text was cut (§7)
-- the operator's waive or fail request on that job, if any
-- any newer unfinished job, and its start time
-
-An attester that leaves the selection is left out of the next message.
-
-**Left out:** the BMC address and credentials, the nonce, certificates, evidence, and the raw verifier response.
-
-### 5.3 What changed
-
-NICo sends a message when a job starts, when a job finishes, and for changes not tied to a job. It does not send one when a single attester finishes.
-
-| What changed | When |
-| --- | --- |
-| `DecisionRecorded` | Scheduling records a decision, from the machine's lifecycle or `TriggerMachineAttestation`, even one that creates no job |
-| `JobFinished` | Every attester in the job has finished |
-| `JobWaived` | `WaiveAttestation` waives a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
-| `OperatorFailed` | `FailAttestation` fails a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
-| `StandingWaiverSet`, `StandingWaiverCleared` | An admin sets or clears a standing waiver (§4.2) |
-| `SpdmDisabled` | A startup with SPDM off clears the machine's results, standing waiver, scheduling decision, or `attestation` health alerts (§4.3). If this clears a standing waiver, no separate `StandingWaiverCleared` is sent |
-| `SpdmEnabled` | A startup with SPDM on, for a machine whose last message is `SpdmDisabled` (§4.3) |
-| `MachineRemoved` | `AdminForceDeleteMachine` removes the machine |
-
-A `MachineRemoved` message is the machine's last: it has the next revision, no other state, and status `NotAttested` with `["MachineRemoved"]`.
-
-### 5.4 Examples
-
-Field names are illustrative; the AsyncAPI contract defines them (§8). An absent value is `null`.
-
-**A failure.** Revision 42 from §6.3. The job finished: `HGX_IRoT_GPU_0` failed and `HGX_IRoT_GPU_1` passed:
+A machine's job finished: `HGX_IRoT_GPU_0` failed and `HGX_IRoT_GPU_1` passed. Revision numbers in the examples are arbitrary:
 
 ```json
 {
@@ -236,7 +187,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "updated_at": "2026-11-23T18:05:10Z",
   "what_changed": { "kind": "JobFinished", "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10" },
   "status": "Failed",
-  "status_reason": ["Evidence"],
+  "not_attested_reason": null,
   "standing_waiver": null,
   "scheduling_decision": {
     "outcome": "Scheduled",
@@ -292,7 +243,130 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
 }
 ```
 
-**A pass.** Revision 44 from §6.3, after the new job passed both attesters:
+| Field | Meaning |
+| --- | --- |
+| `machine_id` | A host or a DPU |
+| `machine_created_at` | When NICo created the machine's record. A machine that is removed and found again gets a new value, and its revision starts over |
+| `revision` | Goes up by one with each change for the machine (§7) |
+| `updated_at` | When NICo built the message |
+| `what_changed` | The change behind the message, with its job ID when it is about a job (§5.3) |
+| `status`, `not_attested_reason` | §5.2 |
+| `standing_waiver` | Who set it, when, and why. `null` if none |
+| `scheduling_decision` | The stored decision ([attestation health alerts](attestation-health-alerts.md) §5.4). `null` if none |
+| `health_alerts` | The machine's `attestation` health alerts |
+| `attesters` | One entry for each selected attester. An attester that leaves the selection is left out of the next message |
+| `attesters[].result` | The attester's newest result that counts: its job, start and finish times, `outcome`, and the operator's waive or fail request on that job. `null` if none |
+| `attesters[].result.outcome` | `"Passed"`, `"Waived"`, or `{"Failed": {...}}` with the failure's `category`, `reason` (`null` when unknown), `text`, and `text_truncated` (§7) |
+| `attesters[].unfinished_job` | A newer job that has not finished this attester, and its start time. `null` if none |
+
+**Left out:** the BMC address and credentials, the nonce, certificates, evidence, and the raw verifier response.
+
+### 5.2 Status
+
+The status covers the selected attesters. The first rule that matches wins:
+
+| # | Status | When |
+| --- | --- | --- |
+| 1 | `SpdmDisabled` | SPDM is off (§4.3), and the machine was not removed |
+| 2 | `InProgress` | A selected attester has an unfinished job |
+| 3 | `Failed` | A selected attester failed, and no standing waiver is set. Each failure's category and reason are in its attester entry |
+| 4 | `Waived` | A selected attester failed and a standing waiver is set, or a selected attester's result is waived by a job waiver |
+| 5 | `NotAttested` | One of the cases below |
+| 6 | `Passed` | The verifier passed every selected attester |
+
+For `NotAttested`, `not_attested_reason` names the first case that matches. For every other status, it is `null`:
+
+| `not_attested_reason` | When |
+| --- | --- |
+| `MachineRemoved` | The machine was removed |
+| `NoDecision` | The machine has no scheduling decision |
+| `NoProfile` | The latest decision found no profile for the machine's hardware class, and no `any` profile |
+| `ClassNotRecorded` | The latest decision found no hardware class for the machine's BMC, and no `any` profile |
+| `AttestationDisabled` | The profile's mode is `NONE` |
+| `NoAttestersFound` | The BMC reported no attesters to attest |
+| `PolicyMatchedNothing` | The profile's requirements matched no attester, so nothing was attested |
+| `PartiallySatisfied` | Some attesters were attested, but a profile requirement matched no attester |
+| `NoResult` | A selected attester has no result |
+
+`NoProfile` to `PartiallySatisfied` are the outcome of the latest scheduling decision. If the machine's current profile now selects no attester, for example because the profile was deleted, `NoProfile` to `PolicyMatchedNothing` say why instead. `not_attested_reason` can gain values. Treat an unknown value like `NoResult`: the machine is not attested, so keep any quarantine.
+
+`NotAttested` and `SpdmDisabled` are new status values. Existing APIs never return them. Allocation follows the health alerts (§4), not the status.
+
+### 5.3 What changed
+
+Each message is sent because something changed for the machine. `what_changed` (§5.1) names that change. `status` (§5.2) is the machine's state after it. NICo sends a message when a job starts and when it finishes, not each time an attester finishes.
+
+| What changed | When |
+| --- | --- |
+| `JobStarted` | Scheduling creates a job, from the machine's lifecycle or `TriggerMachineAttestation` |
+| `NotScheduled` | Scheduling creates no job. `scheduling_decision.outcome` says why, such as `NoProfile`. Not sent for an attester-override that matches nothing |
+| `JobFinished` | Every attester in the job has finished |
+| `JobWaived` | `WaiveAttestation` waives a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
+| `OperatorFailed` | `FailAttestation` fails a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
+| `StandingWaiverSet`, `StandingWaiverCleared` | An admin sets or clears a standing waiver (§4.2) |
+| `SpdmDisabled` | A startup with SPDM off clears the machine's results, standing waiver, scheduling decision, or `attestation` health alerts (§4.3). If this clears a standing waiver, no separate `StandingWaiverCleared` is sent |
+| `SpdmEnabled` | A startup with SPDM on, for a machine whose last message is `SpdmDisabled` (§4.3) |
+| `MachineRemoved` | `AdminForceDeleteMachine` removes the machine |
+
+A `MachineRemoved` message is the machine's last: it has the next revision, no other state, and status `NotAttested` with `not_attested_reason` `MachineRemoved`.
+
+### 5.4 Examples
+
+One example for each status. `Failed` is in §5.1. The short examples show only the fields that differ from the §5.1 message.
+
+**`InProgress`.** After the failure in §5.1, the consumer attests the machine again. The new job has not finished, so each attester keeps its last result and shows the new job as unfinished. The failure still blocks allocation:
+
+```json
+{
+  "revision": 43,
+  "what_changed": { "kind": "JobStarted", "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84" },
+  "status": "InProgress",
+  "scheduling_decision": {
+    "outcome": "Scheduled",
+    "hardware_class": "nvidia_dgx-h100",
+    "used_any_fallback": false,
+    "profile_version": "V7-T1760631000000000",
+    "unsatisfied": null,
+    "attester_override": null,
+    "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84"
+  },
+  "attesters": [
+    {
+      "attester_id": "HGX_IRoT_GPU_0",
+      "firmware_version": "96.00.5E.00.01",
+      "result": {
+        "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
+        "started_at": "2026-11-23T18:01:07Z",
+        "completed_at": "2026-11-23T18:03:52Z",
+        "outcome": {
+          "Failed": {
+            "category": "Evidence",
+            "reason": "VerifierRejectedEvidence",
+            "text": "Failed NRAS: ...",
+            "text_truncated": false
+          }
+        },
+        "operator_request": null
+      },
+      "unfinished_job": { "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84", "started_at": "2026-11-24T09:10:02Z" }
+    },
+    {
+      "attester_id": "HGX_IRoT_GPU_1",
+      "firmware_version": "96.00.5E.00.01",
+      "result": {
+        "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
+        "started_at": "2026-11-23T18:01:07Z",
+        "completed_at": "2026-11-23T18:05:10Z",
+        "outcome": "Passed",
+        "operator_request": null
+      },
+      "unfinished_job": { "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84", "started_at": "2026-11-24T09:10:02Z" }
+    }
+  ]
+}
+```
+
+**`Passed`.** The new job passed both attesters:
 
 ```json
 {
@@ -302,7 +376,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "updated_at": "2026-11-24T09:12:40Z",
   "what_changed": { "kind": "JobFinished", "job_id": "3e9d41c7-8a52-4b0f-a6c3-2f7e1d9b5a84" },
   "status": "Passed",
-  "status_reason": [],
+  "not_attested_reason": null,
   "standing_waiver": null,
   "scheduling_decision": {
     "outcome": "Scheduled",
@@ -343,7 +417,68 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
 }
 ```
 
-**Less attested than the profile asks for.** The machine from [attestation health alerts](attestation-health-alerts.md) §5.4, whose profile requires `HGX_ERoT_GPU_7`, which the BMC did not report. The attesters that matched were scheduled and passed:
+**`Waived` by a standing waiver.** After the failure in §5.1, an admin sets a standing waiver instead of attesting again. The failure stays visible, but no longer blocks allocation:
+
+```json
+{
+  "revision": 43,
+  "what_changed": { "kind": "StandingWaiverSet" },
+  "status": "Waived",
+  "standing_waiver": {
+    "set_by": "admin@example.com",
+    "set_at": "2026-11-23T19:30:00Z",
+    "reason": "Known GPU firmware issue, update scheduled"
+  },
+  "health_alerts": [
+    {
+      "id": "SpdmAttestationFailed",
+      "target": "HGX_IRoT_GPU_0",
+      "in_alert_since": "2026-11-23T18:03:52Z",
+      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence). Waived by admin@example.com at 2026-11-23T19:30:00Z: Known GPU firmware issue, update scheduled",
+      "classifications": []
+    }
+  ]
+}
+```
+
+**`Waived` by a job waiver.** After the failure in §5.1, an admin calls `WaiveAttestation` on the job. The job's results become `Waived`, and its failure alert is cleared:
+
+```json
+{
+  "revision": 43,
+  "what_changed": { "kind": "JobWaived", "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10" },
+  "status": "Waived",
+  "health_alerts": [],
+  "attesters": [
+    {
+      "attester_id": "HGX_IRoT_GPU_0",
+      "firmware_version": "96.00.5E.00.01",
+      "result": {
+        "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
+        "started_at": "2026-11-23T18:01:07Z",
+        "completed_at": "2026-11-23T18:03:52Z",
+        "outcome": "Waived",
+        "operator_request": "waive"
+      },
+      "unfinished_job": null
+    },
+    {
+      "attester_id": "HGX_IRoT_GPU_1",
+      "firmware_version": "96.00.5E.00.01",
+      "result": {
+        "job_id": "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10",
+        "started_at": "2026-11-23T18:01:07Z",
+        "completed_at": "2026-11-23T18:05:10Z",
+        "outcome": "Waived",
+        "operator_request": "waive"
+      },
+      "unfinished_job": null
+    }
+  ]
+}
+```
+
+**`NotAttested`.** The machine from [attestation health alerts](attestation-health-alerts.md) §5.4, whose profile requires `HGX_ERoT_GPU_7`, which the BMC did not report. The attesters that matched were scheduled and passed:
 
 ```json
 {
@@ -353,7 +488,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "updated_at": "2026-11-10T18:15:02Z",
   "what_changed": { "kind": "JobFinished", "job_id": "7c3f1f0e-1d2a-4f7b-9a21-0b5e3c8d41a6" },
   "status": "NotAttested",
-  "status_reason": ["PartiallySatisfied"],
+  "not_attested_reason": "PartiallySatisfied",
   "standing_waiver": null,
   "scheduling_decision": {
     "outcome": "PartiallySatisfied",
@@ -390,32 +525,18 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
 }
 ```
 
-**A standing waiver.** The other path from revision 42 in §6.3: instead of attesting again, an admin sets a standing waiver. Only the fields that differ from revision 42 are shown. The failure stays visible, but no longer blocks allocation:
+**`SpdmDisabled`.** After the failure in §5.1, NICo starts with SPDM off (§4.3). The message keeps the attesters' last results and the scheduling decision, with no health alerts:
 
 ```json
 {
   "revision": 43,
-  "what_changed": { "kind": "StandingWaiverSet" },
-  "status": "Waived",
-  "status_reason": ["StandingWaiver"],
-  "standing_waiver": {
-    "set_by": "admin@example.com",
-    "set_at": "2026-11-23T19:30:00Z",
-    "reason": "Known GPU firmware issue, update scheduled"
-  },
-  "health_alerts": [
-    {
-      "id": "SpdmAttestationFailed",
-      "target": "HGX_IRoT_GPU_0",
-      "in_alert_since": "2026-11-23T18:03:52Z",
-      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence). Waived by admin@example.com at 2026-11-23T19:30:00Z: Known GPU firmware issue, update scheduled",
-      "classifications": []
-    }
-  ]
+  "what_changed": { "kind": "SpdmDisabled" },
+  "status": "SpdmDisabled",
+  "health_alerts": []
 }
 ```
 
-**A removal.** The machine from §6.3, removed after revision 44:
+**`NotAttested` after a removal.** An admin removes the machine (§5.3):
 
 ```json
 {
@@ -425,7 +546,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "updated_at": "2026-11-25T08:00:00Z",
   "what_changed": { "kind": "MachineRemoved" },
   "status": "NotAttested",
-  "status_reason": ["MachineRemoved"],
+  "not_attested_reason": "MachineRemoved",
   "standing_waiver": null,
   "scheduling_decision": null,
   "health_alerts": [],
@@ -437,60 +558,57 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
 
 A consumer acts on the current state, not only on the change, so a repeated or merged message is safe.
 
-### 6.1 `Failed`
+### 6.1 Status and action
 
-Use the action for each reason in §3.1. For an unknown reason, act on its category. For category `Unknown`, read the failure text. With several categories, handle each one.
+Only `Passed` releases a quarantine:
 
-### 6.2 Other statuses
-
-For every status other than `Failed`, the consumer acts on the status and its status reason (§5.1). Only `Passed` releases a quarantine:
-
-| Status | Status reason | Typical consumer action |
+| Status | `not_attested_reason` | Typical consumer action |
 | --- | --- | --- |
-| `InProgress` | Empty | Wait for the job, and keep any quarantine. An earlier failure still blocks allocation |
-| `Waived` | `StandingWaiver`, `JobWaiver` | Keep it away from work that requires a pass. Record it for audit |
-| `SpdmDisabled` | Empty | Wait. Once SPDM is on, the next message says `NotAttested` |
+| `Failed` | `null` | For each failed attester, use the action for its reason in §3.1. For a reason the consumer does not know, act on the category. For category `Unknown`, read the failure text |
+| `InProgress` | `null` | Wait for the job, and keep any quarantine. An earlier failure still blocks allocation |
+| `Waived` | `null` | Keep it away from work that requires a pass. Record it for audit, with the standing waiver or the job's operator request |
+| `SpdmDisabled` | `null` | Wait. Once SPDM is on, the next message says `NotAttested` |
 | `NotAttested` | `MachineRemoved` | Drop the machine |
-| `NotAttested` | `NoResult` | Attest again (§6.5) |
+| `NotAttested` | `NoResult` | Attest again (§6.4) |
 | `NotAttested` | `NoAttestersFound` | Check the hardware and BMC, then attest again |
 | `NotAttested` | `PolicyMatchedNothing`, `PartiallySatisfied` | Fix the profile or the hardware, then attest again |
 | `NotAttested` | `NoProfile`, `ClassNotRecorded` | Add a profile if the machine must be attested |
-| `NotAttested` | `NoDecision` | Attest it (§6.5) if the work requires a pass |
+| `NotAttested` | `NoDecision` | Attest it (§6.4) if the work requires a pass |
 | `NotAttested` | `AttestationDisabled` | None, unless the work requires a pass |
-| `Passed` | Empty | Release any quarantine, and allocate |
+| `Passed` | `null` | Release any quarantine, and allocate |
 
-### 6.3 Quarantine and release
+### 6.2 Quarantine and release
 
 A host about to be assigned to a tenant reaches `ManagedHostState::PreAssignedMeasuring`. Its profile selects `HGX_IRoT_GPU_0` and `HGX_IRoT_GPU_1`:
 
-| Revision | What changed | Status | Status reason |
-| --- | --- | --- | --- |
-| 41 | `DecisionRecorded` | `InProgress` | `[]` |
-| 42 | `JobFinished` | `Failed` | `["Evidence"]` |
+| Revision | What changed | Status |
+| --- | --- | --- |
+| 41 | `JobStarted` | `InProgress` |
+| 42 | `JobFinished` | `Failed`, with `HGX_IRoT_GPU_0` failed in category `Evidence` |
 
-At revision 42 the consumer quarantines the host in its records; NICo already blocked allocation when `HGX_IRoT_GPU_0` failed. The host stops in `ManagedHostState::Failed`. After the fix, the consumer attests again (§6.5):
+At revision 42 the consumer quarantines the host in its records; NICo already blocked allocation when `HGX_IRoT_GPU_0` failed. The host stops in `ManagedHostState::Failed`. After the fix, the consumer attests again (§6.4):
 
-| Revision | What changed | Status | Status reason |
-| --- | --- | --- | --- |
-| 43 | `DecisionRecorded` | `InProgress` | `[]` |
-| 44 | `JobFinished` | `Passed` | `[]` |
+| Revision | What changed | Status |
+| --- | --- | --- |
+| 43 | `JobStarted` | `InProgress` |
+| 44 | `JobFinished` | `Passed` |
 
 The consumer keeps the quarantine while the status is `InProgress`, and releases the host at revision 44.
 
-### 6.4 Verifier outage
+### 6.3 Verifier outage
 
-Many machines fail at once with `["Verifier"]`. The consumer does not quarantine them. It raises an alert for the verifier, and attests the machines again once the verifier is back (§6.5).
+Many machines fail at once, with failures in category `Verifier`. The consumer does not quarantine them. It raises an alert for the verifier, and attests the machines again once the verifier is back (§6.4).
 
-### 6.5 Attesting again, or periodically
+### 6.4 Attesting again, or periodically
 
 A consumer can attest a machine at any time, in any machine state:
 
 1. Call `TriggerMachineAttestation` and keep the job ID. A response without a job ID scheduled nothing; its outcome says why. With SPDM off, the call is refused.
-2. Wait for the `JobFinished` message with that job ID, or `OperatorFailed` or `JobWaived` if an admin ended the job. Stop waiting on `SpdmDisabled`.
+2. Wait for the `JobFinished` message with that job ID, or `OperatorFailed` or `JobWaived` if an admin ended the job. Stop waiting on `SpdmDisabled` or `MachineRemoved`.
 3. If a later message shows a different job in the scheduling decision, a newer job replaced yours, from another trigger or the machine's lifecycle. Follow the newer job.
 4. Act on the status.
 
-### 6.6 `InProgress` for too long
+### 6.5 `InProgress` for too long
 
 A job with many attesters can still take minutes. If no `JobFinished`, `JobWaived`, or `OperatorFailed` arrives well past the normal time, measured from the job's start time:
 
@@ -508,7 +626,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 **Size.** When publishing, failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`, and `text_truncated` is set; the full text is in `GetMachineAttestationState` and `GetAttestation`. If a message is still larger than the MQTT client's packet limit, NICo drops it with a log.
 
-**Reading it back.** `GetMachineAttestationState` returns the machine's last message, from the database only. A machine with no message yet returns its state built from what is stored, with revision 0 and no `what_changed`. An unknown machine returns `NotFound`. A consumer reads it at startup, and from time to time to catch up on lost messages.
+**Reading it back.** `GetMachineAttestationState` returns the machine's last message, from the database only. A machine with no message yet returns its state built from what is stored, with revision 0 and no `updated_at` or `what_changed`. An unknown machine returns `NotFound`. A consumer reads it at startup, and from time to time to catch up on lost messages.
 
 **Order.** A consumer keeps the state with the newest machine created at, then the highest revision, and ignores older messages:
 
@@ -543,7 +661,7 @@ Failure handling comes first. Events build on it.
 | 11 | Public guide for consumers, from §5 to §7, registered in `docs/index.yml` | `docs` | 10 |
 
 - In step 3, the lifecycle's SPDM poll and failed-recovery handlers treat a failure under a standing waiver as `Waived`.
-- Step 4 also refuses `WaiveAttestation` and `FailAttestation` while SPDM is off, which today they allow, and updates [attestation health alerts](attestation-health-alerts.md) to match.
+- Step 4 also refuses `WaiveAttestation` and `FailAttestation` while SPDM is off, which they allowed before, and updates [attestation health alerts](attestation-health-alerts.md) to match.
 - Step 7 covers the points steps 3 and 4 add: setting or clearing a standing waiver, the startup check with SPDM off, which builds the final message before deleting the results, and the `SpdmEnabled` message at startup with SPDM on.
 - Step 10 needs no hooks at the change points: they only store the message. It reuses the event bus MQTT client, the work lock, the managed-host republish settings, and the publish counter with two new `PublishComponent` values. It adds no settings.
 
