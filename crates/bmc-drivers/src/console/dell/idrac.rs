@@ -123,7 +123,7 @@ impl<B: Bmc> Console<B> for IdracConsole
 where
     B::Error: ActionError,
 {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         fixed_settings(BIOS_ATTRS)
     }
 

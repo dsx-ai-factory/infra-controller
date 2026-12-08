@@ -71,7 +71,7 @@ pub trait BootOrder<B: Bmc>: Send + Sync {
     fn standard(&self) -> &dyn BootOrder<B>;
 
     /// The BIOS attributes this driver writes itself; the default is empty.
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::default()
     }
 

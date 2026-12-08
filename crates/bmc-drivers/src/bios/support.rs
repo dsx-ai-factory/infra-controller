@@ -10,7 +10,8 @@
 //! [`RedfishResourcesExt::stage_bios_attributes`].
 
 use bmc_platform::{
-    BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus, DriverOutcome, OpCx, PlatformError,
+    BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus, DriverOutcome, FixedBiosSettings,
+    OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::Value;
@@ -19,31 +20,31 @@ use crate::bios::attributes::{BiosAttribute, desired_settings};
 use crate::resources::{RedfishResourcesExt, attribute_map};
 
 /// The settings `attributes` call for on a BIOS reporting `current`, with the
-/// caller's `profile` for every other attribute.
+/// caller's `profile` for every attribute the driver does not reserve.
 pub(super) fn expected(
     attributes: &[BiosAttribute],
     current: &BiosSettings,
     profile: &BiosSettings,
+    reserved: &FixedBiosSettings,
 ) -> BiosSettings {
-    with_profile(desired_settings(attributes, current), profile)
+    with_profile(desired_settings(attributes, current), profile, reserved)
 }
 
 /// `settings` with every entry of the caller's `profile` for an attribute
-/// `settings` does not already hold.
-pub(super) fn with_profile(mut settings: BiosSettings, profile: &BiosSettings) -> BiosSettings {
+/// `settings` does not already hold and the driver does not reserve.
+pub(super) fn with_profile(
+    mut settings: BiosSettings,
+    profile: &BiosSettings,
+    reserved: &FixedBiosSettings,
+) -> BiosSettings {
     for (key, value) in &profile.attributes {
-        settings
-            .attributes
-            .entry(key.clone())
-            .or_insert_with(|| value.clone());
+        if !reserved.covers(key) {
+            settings
+                .attributes
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
     }
-    settings
-}
-
-pub(super) fn without_keys(mut settings: BiosSettings, fixed: &BiosSettings) -> BiosSettings {
-    settings
-        .attributes
-        .retain(|key, _| !fixed.attributes.contains_key(key));
     settings
 }
 
@@ -186,6 +187,7 @@ pub(super) async fn assert_apply_requests_tpm_clear(
     let mut current = with_profile(
         desired_settings(attributes, &BiosSettings::default()),
         &profile,
+        &FixedBiosSettings::default(),
     )
     .attributes;
     current.extend(serde_json::from_value::<BTreeMap<String, Value>>(idle).expect("an object"));
@@ -274,8 +276,24 @@ mod tests {
             )
     }
 
+    fn with_nvram_clear(fixture: Fixture) -> Fixture {
+        const UPDATE_SERVICE: &str = "/redfish/v1/UpdateService";
+        fixture.document(
+            UPDATE_SERVICE,
+            json!({
+                "@odata.id": UPDATE_SERVICE,
+                "Id": "UpdateService",
+                "Name": "Update Service",
+                "FirmwareInventory": {"@odata.id": "/redfish/v1/UpdateService/FirmwareInventory"},
+                "Actions": {"Oem": {"#NvidiaUpdateService.ClearNVRAM": {
+                    "target": "/redfish/v1/UpdateService/Actions/Oem/NvidiaUpdateService.ClearNVRAM"
+                }}},
+            }),
+        )
+    }
+
     #[tokio::test]
-    async fn apply_and_tpm_clear_write_only_fixed_settings() {
+    async fn every_bios_write_is_a_reserved_attribute() {
         let option_roms = json!({
             "Socket0Pcie6DisableOptionROM": true,
             "Socket1Pcie6DisableOptionROM": true,
@@ -355,7 +373,7 @@ mod tests {
             (
                 "NVIDIA Viking",
                 &VikingBios,
-                host(json!({
+                with_nvram_clear(host(json!({
                     "SriovSupport": "Disabled",
                     "SRIOVEnable": "Disable",
                     "VTdSupport": "Disable",
@@ -365,7 +383,7 @@ mod tests {
                     "Ipv6Pxe": "Enabled",
                     "NvidiaInfiniteboot": "Disable",
                     "Unrelated": "x",
-                })),
+                }))),
             ),
             (
                 "Supermicro GB300",
@@ -404,11 +422,17 @@ mod tests {
                 .apply(&cx, &BiosSettings::default(), None)
                 .await
                 .unwrap_or_else(|error| panic!("{scenario}: {error}"));
-            match driver.clear_tpm(&cx).await {
-                Ok(_) | Err(PlatformError::Unsupported) => {}
-                Err(error) => panic!("{scenario}: {error}"),
+            for (operation, result) in [
+                ("TPM clear", driver.clear_tpm(&cx).await),
+                ("reset", driver.reset(&cx).await),
+                ("NVRAM clear", driver.clear_nvram(&cx).await),
+            ] {
+                match result {
+                    Ok(_) | Err(PlatformError::Unsupported) => {}
+                    Err(error) => panic!("{scenario}: {operation}: {error}"),
+                }
             }
-            assert_bios_writes_covered(&bmc, &driver.fixed_settings(), scenario);
+            assert_bios_writes_covered(&bmc, &driver.reserved_bios_attributes(), scenario);
         }
     }
 
@@ -422,7 +446,7 @@ mod tests {
             &SwitchBios,
         ];
         for driver in drivers {
-            assert!(driver.fixed_settings().is_empty());
+            assert!(driver.reserved_bios_attributes().is_empty());
         }
     }
 
@@ -431,13 +455,18 @@ mod tests {
     }
 
     #[test]
-    fn platform_expectations_win_over_the_profile() {
+    fn platform_expectations_and_reserved_attributes_win_over_the_profile() {
         let table = [BiosAttribute::string("Virtualization", "Enabled")];
         assert_eq!(
             expected(
                 &table,
                 &from_json(json!({"Virtualization": "Disabled", "Other": "x"})),
-                &from_json(json!({"Virtualization": "Profile", "PowerProfile": "Performance"})),
+                &from_json(json!({
+                    "Virtualization": "Profile",
+                    "PowerProfile": "Performance",
+                    "TpmOperation": "Clear",
+                })),
+                &FixedBiosSettings::new([BiosAttributePattern::Exact("TpmOperation")]),
             ),
             from_json(json!({
                 "Virtualization": "Enabled",

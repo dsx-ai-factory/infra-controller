@@ -78,7 +78,7 @@ use model::site_explorer::{
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::ODataId;
 use nv_redfish::oem::ami::config_bmc::{
-    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState, LockoutHostControlState,
+    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState,
 };
 use nv_redfish::oem::lenovo::computer_system::{FpMode, PortSwitchingTo};
 use nv_redfish::oem::lenovo::manager::KcsState;
@@ -1006,12 +1006,6 @@ fn lenovo_ami_lockdown_status(
 ) -> LockdownStatus {
     let descr = [
         (
-            "LockoutHostControl",
-            attrs
-                .lockout_host_control
-                .map(|v| v == LockoutHostControlState::Enable),
-        ),
-        (
             "LockdownBiosSettingsChange",
             attrs
                 .lockdown_bios_settings_change
@@ -1641,7 +1635,7 @@ mod tests {
         ] {
             let attrs = serde_json::from_value(serde_json::json!({
                 "@odata.id": "/redfish/v1/Managers/Self/Oem/ConfigBMC",
-                "LockoutHostControl": value,
+                "LockoutHostControl": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockoutBiosVariableWriteMode": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockdownBiosSettingsChange": value,
                 "LockdownBiosUpgradeDowngrade": value,

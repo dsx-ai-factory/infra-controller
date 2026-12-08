@@ -43,7 +43,7 @@ const BLUEFIELD_DEVICE_IDS: &[&str] = &["A2DF", "A2D9", "A2DC", "A2D2", "A2D6"];
 /// The expected settings, with BlueField DPUs dropped from the reported
 /// `OpRomDisabledDevices`.
 fn expected_settings(current: &BiosSettings, profile: &BiosSettings) -> BiosSettings {
-    let mut settings = expected(ATTRIBUTES, current, profile);
+    let mut settings = expected(ATTRIBUTES, current, profile, &reserved());
     if let Some(Value::String(disabled)) = current.attributes.get(OP_ROM_DISABLED_DEVICES) {
         settings.attributes.insert(
             OP_ROM_DISABLED_DEVICES.to_string(),
@@ -70,6 +70,12 @@ fn is_bluefield(device: &str) -> bool {
         .is_some_and(|id| BLUEFIELD_DEVICE_IDS.contains(&id))
 }
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(OP_ROM_DISABLED_DEVICES)]),
+    )
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for VeraRubinBios
 where
@@ -79,10 +85,8 @@ where
         &StandardBios
     }
 
-    fn fixed_settings(&self) -> FixedBiosSettings {
-        FixedBiosSettings::new(
-            exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(OP_ROM_DISABLED_DEVICES)]),
-        )
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     async fn apply(

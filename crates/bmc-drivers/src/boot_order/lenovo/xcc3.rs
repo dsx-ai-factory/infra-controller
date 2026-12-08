@@ -62,7 +62,7 @@ impl<B: Bmc> BootOrder<B> for Xcc3BootOrder {
         &StandardBootOrder
     }
 
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new([BiosAttributePattern::Prefix(NETWORK_PRIORITY)])
     }
 

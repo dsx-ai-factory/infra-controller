@@ -84,7 +84,7 @@ impl PlatformConfig {
     ) -> Self {
         let (site_profile, manager_profile) =
             legacy::profiles(site_config, bmc.endpoint().identity());
-        let fixed = bmc.fixed_bios_attributes();
+        let fixed = bmc.reserved_bios_attributes();
         let (bios_profile, baseline_keys) =
             overlay_baseline(site_profile, baseline, fixed.as_ref().ok());
         let unresolved_drivers = baseline.and(fixed.err()).map(|unresolved| {
