@@ -852,8 +852,8 @@ authentication inactive, so confirm Keycloak is ready first.
 | `400 Tenant Account status is not Invited` | The account is already `Ready` | No action needed, the invitation was already accepted |
 | A role added in Keycloak has no effect | Org data cached on the user record | Retry after one minute |
 | Realm edits to `realm-configmap.yaml` do not appear | `--import-realm` skips an existing realm | Apply with `kcadm.sh`, or re-import from clean |
-| Token `expires_in` is still `300` after raising a Tenant's lifespan | The token was issued before the change, or the request used a different client such as the shared `nico-rest` | Request a new token with the Tenant's own client and read `expires_in`. Check `azp` and `client_id` in the payload, and confirm the attribute with `kcadm.sh get clients/<uuid> -r nico --fields 'clientId,attributes(*)'`. See [Setting a Tenant's Token Lifetime](#setting-a-tenants-token-lifetime) |
-| Users must sign in again after the session window although the access-token lifespan was raised | The client session idle or max setting, or the realm SSO session, ended the session so `nicocli` can no longer refresh | Compare the client's `client.session.idle.timeout` and `client.session.max.lifespan` with the realm's `ssoSessionIdleTimeout` and `ssoSessionMaxLifespan`. See [Keep Users Signed In Longer](#keep-users-signed-in-longer) |
+| A new token reports a shorter lifetime than configured | The request used another client, the override is missing, or the remaining maximum session is shorter | Check `azp` in the token to confirm the client. Check `access.token.lifespan` and the effective session maximum. See [Setting a Tenant's Token Lifetime](#setting-a-tenants-token-lifetime) |
+| The `nicocli` TUI cannot refresh the access token | The client or realm SSO session might have ended | Check the session timeouts. If sign-in is required, exit the TUI, run the tenant sign-in command with `login --username`, and reopen the TUI. See [Keep Users Signed In Longer](#keep-users-signed-in-longer) |
 
 ## Related Documentation
 
