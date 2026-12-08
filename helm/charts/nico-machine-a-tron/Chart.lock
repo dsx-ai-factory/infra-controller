@@ -1,0 +1,9 @@
+dependencies:
+- name: mat-k8s-controller
+  repository: ""
+  version: 0.1.0
+- name: nico-site-health-probe
+  repository: ""
+  version: 0.1.0
+digest: sha256:edaf90e62c803332c65eaec6c4847e9bb8b77e12b6f0a862bb87e0cabef8a883
+generated: "2026-11-30T15:45:07.493053-07:00"

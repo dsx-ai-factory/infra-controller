@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{delete, get};
 use bmc_mock::test_support::TestBmc;
 use bmc_mock::test_support::axum_http_client::AxumRouterHttpClient;
 use carbide_test_support::value_scenarios;
@@ -70,6 +70,10 @@ fn failed_with(state: &str, message: &str) -> Result<OperationStatus, ()> {
     })
 }
 
+fn running(percent_complete: Option<u32>) -> Result<OperationStatus, ()> {
+    Ok(OperationStatus::Running { percent_complete })
+}
+
 fn needs_intervention(state: &str) -> Result<OperationStatus, ()> {
     Ok(OperationStatus::NeedsIntervention {
         state: state.to_string(),
@@ -80,9 +84,12 @@ fn needs_intervention(state: &str) -> Result<OperationStatus, ()> {
 fn task_states_classify_by_whether_the_work_can_still_finish() {
     value_scenarios!(run = |fields: Value| task_status(&task(fields)).map_err(drop);
         "still running" {
-            json!({}) => Ok(OperationStatus::Running),
-            json!({"TaskState": "Running"}) => Ok(OperationStatus::Running),
-            json!({"TaskState": "Interrupted"}) => Ok(OperationStatus::Running),
+            json!({}) => running(None),
+            json!({"TaskState": "Running"}) => running(None),
+            json!({"TaskState": "Interrupted"}) => running(None),
+        }
+        "running with the progress it reports" {
+            json!({"TaskState": "Running", "PercentComplete": 45}) => running(Some(45)),
         }
         "terminal" {
             json!({"TaskState": "Completed"}) => Ok(OperationStatus::Completed),
@@ -104,7 +111,8 @@ fn task_states_classify_by_whether_the_work_can_still_finish() {
 fn job_states_separate_operator_waits_from_failures() {
     value_scenarios!(run = |fields: Value| job_status(&job(fields)).map_err(drop);
         "still running" {
-            json!({"JobState": "Interrupted"}) => Ok(OperationStatus::Running),
+            json!({"JobState": "Interrupted"}) => running(None),
+            json!({"JobState": "Running", "PercentComplete": 30}) => running(Some(30)),
         }
         "terminal" {
             json!({"JobState": "Completed"}) => Ok(OperationStatus::Completed),
@@ -129,7 +137,8 @@ fn dell_job_states_report_jobs_that_wait_for_a_host_reset() {
             json!({"JobState": "PendingActivation"}) => Ok(OperationStatus::AwaitingReset),
         }
         "still running" {
-            json!({"JobState": "Running"}) => Ok(OperationStatus::Running),
+            json!({"JobState": "Running"}) => running(None),
+            json!({"JobState": "Running", "PercentComplete": 60}) => running(Some(60)),
         }
         "terminal" {
             json!({"JobState": "RebootCompleted"}) => Ok(OperationStatus::Completed),
@@ -178,12 +187,8 @@ fn task_polls_read_monitors_and_tasks_alike() {
             message: "refused".to_string(),
         })
     };
-    let cases: [Case; 8] = [
-        (
-            "monitor still running",
-            pending(),
-            Ok(OperationStatus::Running),
-        ),
+    let cases: [Case; 11] = [
+        ("monitor still running", pending(), running(None)),
         (
             "monitor finished without a body",
             Ok(ModificationResponse::Empty),
@@ -212,7 +217,14 @@ fn task_polls_read_monitors_and_tasks_alike() {
                 "7",
                 json!({"TaskState": "Running"}),
             ))),
-            Ok(OperationStatus::Running),
+            running(None),
+        ),
+        (
+            "a Task missing the fields it requires",
+            Ok(ModificationResponse::Entity(
+                json!({"@odata.type": "#Task.v1_4_3.Task", "TaskState": "Running"}),
+            )),
+            Err(()),
         ),
         (
             "monitor reports the operation rejected",
@@ -224,6 +236,8 @@ fn task_polls_read_monitors_and_tasks_alike() {
         ),
         ("monitor gone", bmc_error(404), Err(())),
         ("monitor removed", bmc_error(410), Err(())),
+        ("poll timed out", bmc_error(408), Err(())),
+        ("poll throttled", bmc_error(429), Err(())),
     ];
     for (scenario, polled, expected) in cases {
         assert_eq!(status(polled).map_err(drop), expected, "{scenario}");
@@ -232,49 +246,61 @@ fn task_polls_read_monitors_and_tasks_alike() {
 
 #[test]
 fn a_task_that_transitioned_to_a_job_names_that_job() {
-    let transitioned = task(json!({
-        "TaskState": "Running",
-        "Messages": [{
-            "MessageId": TRANSITIONED_TO_JOB,
-            "MessageArgs": ["/redfish/v1/JobService/Jobs/3"],
-        }],
-    }));
-    assert_eq!(
-        transitioned_job(&transitioned),
-        Some(ODataId::from("/redfish/v1/JobService/Jobs/3".to_string()))
-    );
-    assert_eq!(
-        transitioned_job(&task(json!({"TaskState": "Running"}))),
-        None
+    let transitioned = |message_id: &str| {
+        task(json!({
+            "TaskState": "Running",
+            "Messages": [{
+                "MessageId": message_id,
+                "MessageArgs": ["/redfish/v1/JobService/Jobs/3"],
+            }],
+        }))
+    };
+    let job = Some(ODataId::from("/redfish/v1/JobService/Jobs/3".to_string()));
+    value_scenarios!(run = |task: Task| transitioned_job(&task);
+        "any Update registry version" {
+            transitioned("Update.1.0.OperationTransitionedToJob") => job.clone(),
+            transitioned("Update.1.0.1.OperationTransitionedToJob") => job,
+        }
+        "no handover" {
+            transitioned("Base.1.0.OperationTransitionedToJob") => None,
+            task(json!({"TaskState": "Running"})) => None,
+        }
     );
 }
 
 /// A BMC whose task 2 finished: its monitor is gone and the task remains.
 async fn finished_task_bmc() -> ConnectedBmc<TestBmc> {
-    let router = Router::new()
-        .route(
-            "/redfish/v1",
-            get(|| async {
-                axum::Json(json!({
-                    "@odata.id": "/redfish/v1", "Id": "RootService", "Name": "Root Service",
-                    "Links": {"Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"}},
-                }))
-            }),
-        )
-        .route(
-            "/redfish/v1/TaskService/TaskMonitors/2",
-            get(|| async { StatusCode::NOT_FOUND }),
-        )
-        .route(
-            "/redfish/v1/TaskService/Tasks/2",
-            get(|| async {
-                axum::Json(with_envelope(
-                    "/redfish/v1/TaskService/Tasks/2",
-                    "2",
-                    json!({"TaskState": "Completed", "TaskStatus": "OK"}),
-                ))
-            }),
-        );
+    serving(
+        Router::new()
+            .route(
+                "/redfish/v1/TaskService/TaskMonitors/2",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/2",
+                get(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/2",
+                        "2",
+                        json!({"TaskState": "Completed", "TaskStatus": "OK"}),
+                    ))
+                }),
+            ),
+    )
+    .await
+}
+
+/// A BMC that serves `routes` beside its service root.
+async fn serving(routes: Router) -> ConnectedBmc<TestBmc> {
+    let router = routes.route(
+        "/redfish/v1",
+        get(|| async {
+            axum::Json(json!({
+                "@odata.id": "/redfish/v1", "Id": "RootService", "Name": "Root Service",
+                "Links": {"Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"}},
+            }))
+        }),
+    );
     let bmc = Arc::new(HttpBmc::new(
         AxumRouterHttpClient::new(router),
         Url::parse("https://bmc.test").expect("valid URL"),
@@ -314,6 +340,153 @@ async fn a_removed_monitor_reads_the_task_its_202_named() {
     for (scenario, reference, expected) in cases {
         assert_eq!(
             bmc.operation_status(&reference).await.map_err(drop),
+            expected,
+            "{scenario}"
+        );
+    }
+}
+
+/// Deleting a task cancels it: the BMC either stopped it, no longer has it,
+/// or is stopping it, including through a 202 that names nothing to poll. A
+/// removed monitor is cancelled through the Task its 202 named.
+#[tokio::test]
+async fn cancelling_a_task_reports_whether_it_stopped() {
+    let task = |id: &str| OperationReference::RedfishTask {
+        uri: ODataId::from(format!("/redfish/v1/TaskService/Tasks/{id}")),
+        retry_after_seconds: None,
+        task: None,
+    };
+    let bmc = serving(
+        Router::new()
+            .route(
+                "/redfish/v1/TaskService/Tasks/1",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/2",
+                delete(|| async { StatusCode::ACCEPTED }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/3",
+                delete(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(with_envelope(
+                            "/redfish/v1/TaskService/Tasks/3",
+                            "3",
+                            json!({"TaskState": "Cancelling"}),
+                        )),
+                    )
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/4",
+                delete(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/5",
+                delete(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/6",
+                delete(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/7",
+                delete(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/7",
+                        "7",
+                        json!({"TaskState": "Cancelling"}),
+                    ))
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/8",
+                delete(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/8",
+                        "8",
+                        json!({"TaskState": "Cancelled"}),
+                    ))
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/TaskMonitors/2",
+                delete(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/redfish/v1/TaskService/TaskMonitors/8",
+                delete(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            ),
+    )
+    .await;
+    let cases = [
+        ("stopped", task("1"), Ok(Cancellation::Stopped)),
+        (
+            "stopping, naming nothing to poll",
+            task("2"),
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "stopping, naming its Task",
+            task("3"),
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "200 OK with non-terminal Task",
+            task("7"),
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "200 OK with terminal Task",
+            task("8"),
+            Ok(Cancellation::Stopped),
+        ),
+        ("no longer known", task("4"), Ok(Cancellation::Stopped)),
+        (
+            "a removed monitor, through the Task its 202 named",
+            OperationReference::RedfishTask {
+                uri: ODataId::from("/redfish/v1/TaskService/TaskMonitors/2".to_string()),
+                retry_after_seconds: None,
+                task: Some(ODataId::from("/redfish/v1/TaskService/Tasks/2".to_string())),
+            },
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "a GET-only monitor, through the Task its 202 named",
+            OperationReference::RedfishTask {
+                uri: ODataId::from("/redfish/v1/TaskService/TaskMonitors/8".to_string()),
+                retry_after_seconds: None,
+                task: Some(ODataId::from("/redfish/v1/TaskService/Tasks/8".to_string())),
+            },
+            Ok(Cancellation::Stopped),
+        ),
+        (
+            "cannot be cancelled",
+            task("5"),
+            Err(PlatformError::Unsupported),
+        ),
+        (
+            "rejected",
+            task("6"),
+            Err(PlatformError::from_http_response(500, "")),
+        ),
+        (
+            "a vendor job",
+            OperationReference::VendorJob {
+                uri: ODataId::from(
+                    "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_42".to_string(),
+                ),
+                job_id: "JID_42".parse().expect("nonempty"),
+                retry_after_seconds: None,
+            },
+            Err(PlatformError::Unsupported),
+        ),
+    ];
+    for (scenario, reference, expected) in cases {
+        assert_eq!(
+            bmc.cancel_operation(&reference).await,
             expected,
             "{scenario}"
         );

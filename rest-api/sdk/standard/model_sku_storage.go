@@ -269,9 +269,9 @@ func (o *SkuStorage) UnsetMaxSizeMiB() {
 	o.MaxSizeMiB.Unset()
 }
 
-// GetPciPatterns returns the PciPatterns field value if set, zero value otherwise.
+// GetPciPatterns returns the PciPatterns field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuStorage) GetPciPatterns() []string {
-	if o == nil || IsNil(o.PciPatterns) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
@@ -329,7 +329,7 @@ func (o SkuStorage) ToMap() (map[string]interface{}, error) {
 	if o.MaxSizeMiB.IsSet() {
 		toSerialize["maxSizeMiB"] = o.MaxSizeMiB.Get()
 	}
-	if !IsNil(o.PciPatterns) {
+	if o.PciPatterns != nil {
 		toSerialize["pciPatterns"] = o.PciPatterns
 	}
 	return toSerialize, nil

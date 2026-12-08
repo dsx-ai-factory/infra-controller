@@ -28,7 +28,7 @@ impl<B: Bmc> Console<B> for BlueFieldConsole {
         })
     }
 
-    async fn spec(&self, _cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError> {
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
         Ok(ConsoleSpec::SshDirect { port: DPU_SSH_PORT })
     }
 }

@@ -2,7 +2,7 @@ suite: bootstrap CA configuration
 templates:
   - daemonset.yaml
 tests:
-  - it: preserves the historical bare init-container invocation by default
+  - it: omits bootstrap CA options while installing service-VPC IPAM by default
     set:
       image:
         repository: test
@@ -12,14 +12,17 @@ tests:
           path: spec.template.spec.initContainers[0].args
           value:
             - init-container
+            - --service-vpc-cni-bin-dir=/host-cni-bin
       - notContains:
           path: spec.template.spec.initContainers[0].volumeMounts
           content:
             name: bootstrap-ca-source
+          any: true
       - notContains:
           path: spec.template.spec.volumes
           content:
             name: bootstrap-ca-source
+          any: true
 
   - it: passes a custom URL only for legacy download mode
     set:
@@ -34,15 +37,18 @@ tests:
           path: spec.template.spec.initContainers[0].args
           value:
             - init-container
+            - --service-vpc-cni-bin-dir=/host-cni-bin
             - --bootstrap-ca-url=http://pxe.example.test/custom/ca.pem
       - notContains:
           path: spec.template.spec.initContainers[0].volumeMounts
           content:
             name: bootstrap-ca-source
+          any: true
       - notContains:
           path: spec.template.spec.volumes
           content:
             name: bootstrap-ca-source
+          any: true
 
   - it: safely quotes a custom URL containing YAML-sensitive characters
     set:
@@ -57,6 +63,7 @@ tests:
           path: spec.template.spec.initContainers[0].args
           value:
             - init-container
+            - --service-vpc-cni-bin-dir=/host-cni-bin
             - '--bootstrap-ca-url=https://pxe.example.test/custom/ca.pem?site="east"&path=trust\anchors'
 
   - it: projects a Secret CA read-only at the fixed mounted-source path
@@ -75,6 +82,7 @@ tests:
           path: spec.template.spec.initContainers[0].args
           value:
             - init-container
+            - --service-vpc-cni-bin-dir=/host-cni-bin
             - --bootstrap-ca-source=mounted
       - contains:
           path: spec.template.spec.initContainers[0].volumeMounts
@@ -107,6 +115,7 @@ tests:
           path: spec.template.spec.initContainers[0].args
           value:
             - init-container
+            - --service-vpc-cni-bin-dir=/host-cni-bin
             - --bootstrap-ca-source=mounted
       - contains:
           path: spec.template.spec.initContainers[0].volumeMounts
@@ -137,6 +146,7 @@ tests:
           path: spec.template.spec.initContainers[0].args
           value:
             - init-container
+            - --service-vpc-cni-bin-dir=/host-cni-bin
             - --bootstrap-ca-source=mounted
       - contains:
           path: spec.template.spec.initContainers[0].volumeMounts

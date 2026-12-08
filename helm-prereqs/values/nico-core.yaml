@@ -7,9 +7,10 @@
 ## EXAMPLE/placeholder tokens.
 ##
 ## Image registry and tag are injected at install time via --set flags:
-##   --set global.image.repository=<your-registry>/nvmetal-carbide
+##   --set global.image.repository=<your-registry>/<core-image-name>
 ##   --set global.image.tag=<tag>
-## In setup.sh these come from NICO_IMAGE_REGISTRY and NICO_CORE_IMAGE_TAG.
+## In setup.sh these come from NICO_IMAGE_REGISTRY, NICO_CORE_IMAGE_NAME
+## (default: nico), and NICO_CORE_IMAGE_TAG.
 ## =============================================================================
 
 global:
@@ -416,14 +417,20 @@ nico-dhcp:
   ##
   ## Kea's libdhcp hook writes these IPs into the DHCP response that DPUs
   ## and bare-metal hosts receive on boot. They MUST be reachable on the
-  ## PXE / management network the DPU comes up on, and they MUST match
-  ## the externalService VIPs assigned to nico-dns / nico-ntp / nico-pxe.
+  ## PXE / management network the DPU comes up on. Use recursive resolver
+  ## addresses for DNS, reachable site NTP addresses or bundled nico-ntp
+  ## VIPs for NTP, and the nico-pxe externalService VIP for provisioning.
   ##
-  ## Leaving the chart defaults (127.0.0.1) causes DPU pre-ingestion failures:
-  ## clock divergence (no NTP) and unreachable API endpoint (no DNS).
+  ## Replace the chart's REPLACE_WITH_... placeholders or these empty site
+  ## values with the addresses your DHCP clients use. You can leave ntpServer
+  ## empty when siteConfig.ntp_servers supplies IPv4 NTP addresses. Otherwise,
+  ## set ntpServer to one or more reachable IPv4 NTP addresses for Kea DHCPv4.
   ##
-  ## Cross-check: each value below should equal the corresponding
-  ## externalService loadBalancerIPs annotation in this file.
+  ## Cross-check bundled service addresses against their loadBalancerIPs
+  ## annotations. Preflight warns if a site NTP address is outside every
+  ## configured MetalLB pool. Warnings alone allow setup to continue after
+  ## acknowledgement (automatically with -y). Verify that clients can
+  ## reach site NTP addresses on UDP port 123.
   ##
   ## DUAL-DEPLOYMENT NOTE (PR #2062): if the NICo API is installed under
   ## the legacy `carbide-api` name on this site, ALSO set
@@ -436,7 +443,7 @@ nico-dhcp:
         # nico-dns is authoritative-only and does NOT serve .forge, so hand DPUs
         # the unbound VIP (must equal unbound.externalService VIP below).
         nameservers: ""           # REQUIRED: unbound VIP (must serve .forge)
-        ntpServer: ""             # REQUIRED: nico-ntp per-pod VIPs, comma-separated
+        ntpServer: ""             # REQUIRED for Kea DHCPv4 if siteConfig.ntp_servers is empty
         provisioningServer: ""    # REQUIRED: nico-pxe VIP
 
 nico-dns:
@@ -458,7 +465,7 @@ nico-pxe:
   ## Boot artifacts (ipxe.efi, BFB, OS images) — REQUIRED or DPU/host HTTP boot 404s and
   ## falls back to the local OS (never re-images). These init containers populate the
   ## /boot-artifacts/blobs/internal volume that nico-pxe serves at /public/blobs/internal.
-  ## Pin the images to the same build/registry as nvmetal-carbide.
+  ## Pin the images to the same build/registry as the NICo Core image.
   ## NOTE: the aarch64 image ships /aarch64 + /apt (NOT /firmware) — copying a missing dir crash-loops the init.
   bootArtifactContainers: []
   # bootArtifactContainers:
@@ -490,10 +497,11 @@ nico-ssh-console-rs:
 ## ---------------------------------------------------------------------------
 ## nico-ntp - chrony NTP servers
 ##
-## Deploys a 3-replica chrony StatefulSet plus per-pod LoadBalancer Services.
-## Each replica gets a stable MetalLB VIP that DPUs and bare-metal hosts sync
-## against (advertised to them via nico-dhcp.config.kea.hookParameters.ntpServer
-## above). Enabled by default — DPU pre-ingestion fails on clock divergence.
+## The bundled service is enabled by default, with three chrony replicas.
+## Its external Services default to disabled in the chart; these site values
+## enable them. Assign one MetalLB VIP per replica. Clients must be able
+## to reach the assigned VIPs on UDP port 123. Alternatively, use reachable
+## site NTP servers in nico-dhcp.config.kea.hookParameters.ntpServer above.
 ## ---------------------------------------------------------------------------
 nico-ntp:
   externalService:
@@ -518,12 +526,14 @@ nico-dsx-exchange-consumer:
 ## look up `carbide-pxe.forge`, `carbide-ntp.forge`, `carbide-api.forge`, etc.
 ## Those names will not exist in cluster DNS, so they must be resolved by an
 ## authoritative DNS server reachable from the OOB management network. This
-## chart deploys unbound with a `nico_forge_zone.conf` local-data block that
-## maps each legacy hostname to the corresponding MetalLB VIP assigned above.
+## chart deploys unbound with local-data records that map service hostnames
+## to their corresponding MetalLB VIPs. NTP records may instead point to
+## reachable site NTP addresses.
 ##
-## If you point your own external DNS at the same VIPs and serve the .forge
-## records there, you can leave this disabled. Otherwise enable it and fill
-## the VIPs to match the externalService.annotations entries above.
+## If your external DNS serves these .forge records, you can leave this
+## disabled. Otherwise enable it and configure the records below. Match VIPs
+## to externalService.annotations only for bundled services; site NTP records
+## use the site NTP addresses.
 ## ---------------------------------------------------------------------------
 unbound:
   enabled: true
@@ -553,9 +563,11 @@ unbound:
           name: .
           forward-addr:       # REQUIRED: your upstream DNS resolver IP
 
-  ## DPU-compatibility .forge zone. Each entry becomes a `local-data ... IN A`
-  ## line. Serve both legacy carbide-* and new nico-* names under the same VIPs
-  ## (dual naming). Set every address to the matching service VIP above.
+  ## DPU-compatibility .forge zone. Serve both legacy carbide-* and new
+  ## nico-* names under the same VIPs (dual naming). Use the matching service
+  ## VIPs, or reachable site NTP
+  ## addresses for the NTP records. IPv4 addresses render as A records;
+  ## IPv6 addresses render as AAAA records.
   localData:
     - name: carbide-api.forge
       addresses: []          # REQUIRED: [nico-api VIP]
@@ -568,8 +580,8 @@ unbound:
     - name: carbide-static-pxe.forge
       addresses: []          # REQUIRED: [nico-pxe VIP]
     - name: carbide-ntp.forge
-      addresses: []          # REQUIRED: [nico-ntp VIPs]
+      addresses: []          # REQUIRED: site NTP addresses or nico-ntp VIPs (IPv4/IPv6 as needed)
     - name: nico-ntp.forge
-      addresses: []          # REQUIRED: [nico-ntp VIPs]
+      addresses: []          # Reachable site NTP addresses or nico-ntp VIPs (IPv4/IPv6 as needed)
     - name: unbound.forge
       addresses: []          # REQUIRED: [unbound VIP]

@@ -132,6 +132,7 @@ func (o *HostFirmwareVersionConfig) SetDefault(v bool) {
 }
 
 // GetArtifacts returns the Artifacts field value
+// If the value is explicit nil, the zero value for []HostFirmwareArtifact will be returned
 func (o *HostFirmwareVersionConfig) GetArtifacts() []HostFirmwareArtifact {
 	if o == nil {
 		var ret []HostFirmwareArtifact
@@ -142,9 +143,9 @@ func (o *HostFirmwareVersionConfig) GetArtifacts() []HostFirmwareArtifact {
 }
 
 // GetArtifactsOk returns a tuple with the Artifacts field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *HostFirmwareVersionConfig) GetArtifactsOk() ([]HostFirmwareArtifact, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Artifacts) {
 		return nil, false
 	}
 	return o.Artifacts, true
@@ -365,7 +366,6 @@ func (o *HostFirmwareVersionConfig) UnmarshalJSON(data []byte) (err error) {
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
 		"version",
-		"artifacts",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -380,6 +380,9 @@ func (o *HostFirmwareVersionConfig) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["artifacts"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "artifacts")
 	}
 
 	varHostFirmwareVersionConfig := _HostFirmwareVersionConfig{}

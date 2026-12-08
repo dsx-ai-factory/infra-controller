@@ -983,7 +983,9 @@ async fn startup_joins_shared_recovery_and_cleanup_sampler(database: PgPool) -> 
         .await?
         .expect("owner's attached allocation");
     assert!(matches!(
-        owned.release(&mut txn).await?,
+        owned
+            .release(&fixture.env.api.instrumentation, &mut txn)
+            .await?,
         ConditionalWrite::Applied(())
     ));
     txn.commit().await?;

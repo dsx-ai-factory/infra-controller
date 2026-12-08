@@ -31,6 +31,10 @@ name = "forge-dpu-agent"
 path = "src/main.rs"
 
 [[bin]]
+name = "nico-service-vpc-ipam"
+path = "src/bin/nico-service-vpc-ipam.rs"
+
+[[bin]]
 name = "xplane-maintenance-mock"
 path = "src/bin/xplane-maintenance-mock.rs"
 required-features = ["xplane-maintenance-mock"]
@@ -154,6 +158,7 @@ prost = { workspace = true }
 rcgen = { workspace = true }
 rustls-pki-types = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+toml = { workspace = true }
 
 [lints]
 workspace = true

@@ -27,39 +27,39 @@ type DpuNetworkConfig struct {
 	// Autonomous System Number for BGP routing
 	Asn uint32 `json:"asn"`
 	// List of DHCP server IP addresses
-	DhcpServers []string `json:"dhcpServers,omitempty"`
+	DhcpServers []string `json:"dhcpServers"`
 	// VNI device name
 	VniDevice string `json:"vniDevice"`
 	// Network configuration applied to the managed host
-	ManagedHostConfig *ManagedHostNetworkConfig `json:"managedHostConfig,omitempty"`
+	ManagedHostConfig NullableManagedHostNetworkConfig `json:"managedHostConfig"`
 	// Version of the managed host configuration
 	ManagedHostConfigVersion string `json:"managedHostConfigVersion"`
 	// Whether to use the admin network
 	UseAdminNetwork bool `json:"useAdminNetwork"`
 	// Admin network interface configuration for the DPU
-	AdminInterface *DpuInterfaceConfig `json:"adminInterface,omitempty"`
+	AdminInterface NullableDpuInterfaceConfig `json:"adminInterface"`
 	// List of tenant interface configurations
-	TenantInterfaces []DpuInterfaceConfig `json:"tenantInterfaces,omitempty"`
+	TenantInterfaces []DpuInterfaceConfig `json:"tenantInterfaces"`
 	// Version of the instance network configuration
-	InstanceNetworkConfigVersion NullableString `json:"instanceNetworkConfigVersion,omitempty"`
+	InstanceNetworkConfigVersion NullableString `json:"instanceNetworkConfigVersion"`
 	// ID of the associated instance
-	InstanceId NullableString `json:"instanceId,omitempty"`
+	InstanceId NullableString `json:"instanceId"`
 	// Type of network virtualization
-	NetworkVirtualizationType NullableString `json:"networkVirtualizationType,omitempty"`
+	NetworkVirtualizationType NullableString `json:"networkVirtualizationType"`
 	// VPC VNI identifier
-	VpcVni NullableUint32 `json:"vpcVni,omitempty"`
+	VpcVni NullableUint32 `json:"vpcVni"`
 	// List of route server IP addresses
-	RouteServers []string `json:"routeServers,omitempty"`
+	RouteServers []string `json:"routeServers"`
 	// Remote identifier for the managed host
 	RemoteId string `json:"remoteId"`
 	// Deprecated list of denied IP prefixes
-	DeprecatedDenyPrefixes []string `json:"deprecatedDenyPrefixes,omitempty"`
+	DeprecatedDenyPrefixes []string `json:"deprecatedDenyPrefixes"`
 	// Type of network pinger to use
-	DpuNetworkPingerType NullableString `json:"dpuNetworkPingerType,omitempty"`
+	DpuNetworkPingerType NullableString `json:"dpuNetworkPingerType"`
 	// List of denied IP prefixes
-	DenyPrefixes []string `json:"denyPrefixes,omitempty"`
+	DenyPrefixes []string `json:"denyPrefixes"`
 	// List of site fabric IP prefixes
-	SiteFabricPrefixes []string `json:"siteFabricPrefixes,omitempty"`
+	SiteFabricPrefixes []string `json:"siteFabricPrefixes"`
 	// VPC isolation behavior setting
 	VpcIsolationBehavior string `json:"vpcIsolationBehavior"`
 	// Whether stateful ACLs are enabled
@@ -67,21 +67,21 @@ type DpuNetworkConfig struct {
 	// Whether DHCP is enabled
 	EnableDhcp bool `json:"enableDhcp"`
 	// ID of the host interface
-	HostInterfaceId NullableString `json:"hostInterfaceId,omitempty"`
+	HostInterfaceId NullableString `json:"hostInterfaceId"`
 	// Minimum number of functioning DPU links required
-	MinDpuFunctioningLinks NullableUint32 `json:"minDpuFunctioningLinks,omitempty"`
+	MinDpuFunctioningLinks NullableUint32 `json:"minDpuFunctioningLinks"`
 	// Whether this is the primary DPU
 	IsPrimaryDpu bool `json:"isPrimaryDpu"`
 	// Layer 3 VNI used for internet access
-	InternetL3Vni NullableUint32 `json:"internetL3Vni,omitempty"`
+	InternetL3Vni NullableUint32 `json:"internetL3Vni"`
 	// Datacenter Autonomous System Number
 	DatacenterAsn uint32 `json:"datacenterAsn"`
 	// List of anycast site IP prefixes
-	AnycastSitePrefixes []string `json:"anycastSitePrefixes,omitempty"`
+	AnycastSitePrefixes []string `json:"anycastSitePrefixes"`
 	// Autonomous System Number for the tenant host
-	TenantHostAsn NullableUint32 `json:"tenantHostAsn,omitempty"`
+	TenantHostAsn NullableUint32 `json:"tenantHostAsn"`
 	// Site-global VPC VNI identifier
-	SiteGlobalVpcVni NullableUint32 `json:"siteGlobalVpcVni,omitempty"`
+	SiteGlobalVpcVni NullableUint32 `json:"siteGlobalVpcVni"`
 }
 
 type _DpuNetworkConfig DpuNetworkConfig
@@ -90,18 +90,37 @@ type _DpuNetworkConfig DpuNetworkConfig
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewDpuNetworkConfig(asn uint32, vniDevice string, managedHostConfigVersion string, useAdminNetwork bool, remoteId string, vpcIsolationBehavior string, statefulAclsEnabled bool, enableDhcp bool, isPrimaryDpu bool, datacenterAsn uint32) *DpuNetworkConfig {
+func NewDpuNetworkConfig(asn uint32, dhcpServers []string, vniDevice string, managedHostConfig NullableManagedHostNetworkConfig, managedHostConfigVersion string, useAdminNetwork bool, adminInterface NullableDpuInterfaceConfig, tenantInterfaces []DpuInterfaceConfig, instanceNetworkConfigVersion NullableString, instanceId NullableString, networkVirtualizationType NullableString, vpcVni NullableUint32, routeServers []string, remoteId string, deprecatedDenyPrefixes []string, dpuNetworkPingerType NullableString, denyPrefixes []string, siteFabricPrefixes []string, vpcIsolationBehavior string, statefulAclsEnabled bool, enableDhcp bool, hostInterfaceId NullableString, minDpuFunctioningLinks NullableUint32, isPrimaryDpu bool, internetL3Vni NullableUint32, datacenterAsn uint32, anycastSitePrefixes []string, tenantHostAsn NullableUint32, siteGlobalVpcVni NullableUint32) *DpuNetworkConfig {
 	this := DpuNetworkConfig{}
 	this.Asn = asn
+	this.DhcpServers = dhcpServers
 	this.VniDevice = vniDevice
+	this.ManagedHostConfig = managedHostConfig
 	this.ManagedHostConfigVersion = managedHostConfigVersion
 	this.UseAdminNetwork = useAdminNetwork
+	this.AdminInterface = adminInterface
+	this.TenantInterfaces = tenantInterfaces
+	this.InstanceNetworkConfigVersion = instanceNetworkConfigVersion
+	this.InstanceId = instanceId
+	this.NetworkVirtualizationType = networkVirtualizationType
+	this.VpcVni = vpcVni
+	this.RouteServers = routeServers
 	this.RemoteId = remoteId
+	this.DeprecatedDenyPrefixes = deprecatedDenyPrefixes
+	this.DpuNetworkPingerType = dpuNetworkPingerType
+	this.DenyPrefixes = denyPrefixes
+	this.SiteFabricPrefixes = siteFabricPrefixes
 	this.VpcIsolationBehavior = vpcIsolationBehavior
 	this.StatefulAclsEnabled = statefulAclsEnabled
 	this.EnableDhcp = enableDhcp
+	this.HostInterfaceId = hostInterfaceId
+	this.MinDpuFunctioningLinks = minDpuFunctioningLinks
 	this.IsPrimaryDpu = isPrimaryDpu
+	this.InternetL3Vni = internetL3Vni
 	this.DatacenterAsn = datacenterAsn
+	this.AnycastSitePrefixes = anycastSitePrefixes
+	this.TenantHostAsn = tenantHostAsn
+	this.SiteGlobalVpcVni = siteGlobalVpcVni
 	return &this
 }
 
@@ -137,17 +156,19 @@ func (o *DpuNetworkConfig) SetAsn(v uint32) {
 	o.Asn = v
 }
 
-// GetDhcpServers returns the DhcpServers field value if set, zero value otherwise.
+// GetDhcpServers returns the DhcpServers field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuNetworkConfig) GetDhcpServers() []string {
-	if o == nil || IsNil(o.DhcpServers) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.DhcpServers
 }
 
-// GetDhcpServersOk returns a tuple with the DhcpServers field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetDhcpServersOk returns a tuple with the DhcpServers field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuNetworkConfig) GetDhcpServersOk() ([]string, bool) {
 	if o == nil || IsNil(o.DhcpServers) {
 		return nil, false
@@ -155,16 +176,7 @@ func (o *DpuNetworkConfig) GetDhcpServersOk() ([]string, bool) {
 	return o.DhcpServers, true
 }
 
-// HasDhcpServers returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasDhcpServers() bool {
-	if o != nil && !IsNil(o.DhcpServers) {
-		return true
-	}
-
-	return false
-}
-
-// SetDhcpServers gets a reference to the given []string and assigns it to the DhcpServers field.
+// SetDhcpServers sets field value
 func (o *DpuNetworkConfig) SetDhcpServers(v []string) {
 	o.DhcpServers = v
 }
@@ -193,36 +205,30 @@ func (o *DpuNetworkConfig) SetVniDevice(v string) {
 	o.VniDevice = v
 }
 
-// GetManagedHostConfig returns the ManagedHostConfig field value if set, zero value otherwise.
+// GetManagedHostConfig returns the ManagedHostConfig field value
+// If the value is explicit nil, the zero value for ManagedHostNetworkConfig will be returned
 func (o *DpuNetworkConfig) GetManagedHostConfig() ManagedHostNetworkConfig {
-	if o == nil || IsNil(o.ManagedHostConfig) {
+	if o == nil || o.ManagedHostConfig.Get() == nil {
 		var ret ManagedHostNetworkConfig
 		return ret
 	}
-	return *o.ManagedHostConfig
+
+	return *o.ManagedHostConfig.Get()
 }
 
-// GetManagedHostConfigOk returns a tuple with the ManagedHostConfig field value if set, nil otherwise
+// GetManagedHostConfigOk returns a tuple with the ManagedHostConfig field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetManagedHostConfigOk() (*ManagedHostNetworkConfig, bool) {
-	if o == nil || IsNil(o.ManagedHostConfig) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ManagedHostConfig, true
+	return o.ManagedHostConfig.Get(), o.ManagedHostConfig.IsSet()
 }
 
-// HasManagedHostConfig returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasManagedHostConfig() bool {
-	if o != nil && !IsNil(o.ManagedHostConfig) {
-		return true
-	}
-
-	return false
-}
-
-// SetManagedHostConfig gets a reference to the given ManagedHostNetworkConfig and assigns it to the ManagedHostConfig field.
+// SetManagedHostConfig sets field value
 func (o *DpuNetworkConfig) SetManagedHostConfig(v ManagedHostNetworkConfig) {
-	o.ManagedHostConfig = &v
+	o.ManagedHostConfig.Set(&v)
 }
 
 // GetManagedHostConfigVersion returns the ManagedHostConfigVersion field value
@@ -273,49 +279,45 @@ func (o *DpuNetworkConfig) SetUseAdminNetwork(v bool) {
 	o.UseAdminNetwork = v
 }
 
-// GetAdminInterface returns the AdminInterface field value if set, zero value otherwise.
+// GetAdminInterface returns the AdminInterface field value
+// If the value is explicit nil, the zero value for DpuInterfaceConfig will be returned
 func (o *DpuNetworkConfig) GetAdminInterface() DpuInterfaceConfig {
-	if o == nil || IsNil(o.AdminInterface) {
+	if o == nil || o.AdminInterface.Get() == nil {
 		var ret DpuInterfaceConfig
 		return ret
 	}
-	return *o.AdminInterface
+
+	return *o.AdminInterface.Get()
 }
 
-// GetAdminInterfaceOk returns a tuple with the AdminInterface field value if set, nil otherwise
+// GetAdminInterfaceOk returns a tuple with the AdminInterface field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetAdminInterfaceOk() (*DpuInterfaceConfig, bool) {
-	if o == nil || IsNil(o.AdminInterface) {
+	if o == nil {
 		return nil, false
 	}
-	return o.AdminInterface, true
+	return o.AdminInterface.Get(), o.AdminInterface.IsSet()
 }
 
-// HasAdminInterface returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasAdminInterface() bool {
-	if o != nil && !IsNil(o.AdminInterface) {
-		return true
-	}
-
-	return false
-}
-
-// SetAdminInterface gets a reference to the given DpuInterfaceConfig and assigns it to the AdminInterface field.
+// SetAdminInterface sets field value
 func (o *DpuNetworkConfig) SetAdminInterface(v DpuInterfaceConfig) {
-	o.AdminInterface = &v
+	o.AdminInterface.Set(&v)
 }
 
-// GetTenantInterfaces returns the TenantInterfaces field value if set, zero value otherwise.
+// GetTenantInterfaces returns the TenantInterfaces field value
+// If the value is explicit nil, the zero value for []DpuInterfaceConfig will be returned
 func (o *DpuNetworkConfig) GetTenantInterfaces() []DpuInterfaceConfig {
-	if o == nil || IsNil(o.TenantInterfaces) {
+	if o == nil {
 		var ret []DpuInterfaceConfig
 		return ret
 	}
+
 	return o.TenantInterfaces
 }
 
-// GetTenantInterfacesOk returns a tuple with the TenantInterfaces field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetTenantInterfacesOk returns a tuple with the TenantInterfaces field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuNetworkConfig) GetTenantInterfacesOk() ([]DpuInterfaceConfig, bool) {
 	if o == nil || IsNil(o.TenantInterfaces) {
 		return nil, false
@@ -323,30 +325,23 @@ func (o *DpuNetworkConfig) GetTenantInterfacesOk() ([]DpuInterfaceConfig, bool) 
 	return o.TenantInterfaces, true
 }
 
-// HasTenantInterfaces returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasTenantInterfaces() bool {
-	if o != nil && !IsNil(o.TenantInterfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetTenantInterfaces gets a reference to the given []DpuInterfaceConfig and assigns it to the TenantInterfaces field.
+// SetTenantInterfaces sets field value
 func (o *DpuNetworkConfig) SetTenantInterfaces(v []DpuInterfaceConfig) {
 	o.TenantInterfaces = v
 }
 
-// GetInstanceNetworkConfigVersion returns the InstanceNetworkConfigVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetInstanceNetworkConfigVersion returns the InstanceNetworkConfigVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuNetworkConfig) GetInstanceNetworkConfigVersion() string {
-	if o == nil || IsNil(o.InstanceNetworkConfigVersion.Get()) {
+	if o == nil || o.InstanceNetworkConfigVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.InstanceNetworkConfigVersion.Get()
 }
 
-// GetInstanceNetworkConfigVersionOk returns a tuple with the InstanceNetworkConfigVersion field value if set, nil otherwise
+// GetInstanceNetworkConfigVersionOk returns a tuple with the InstanceNetworkConfigVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetInstanceNetworkConfigVersionOk() (*string, bool) {
@@ -356,40 +351,23 @@ func (o *DpuNetworkConfig) GetInstanceNetworkConfigVersionOk() (*string, bool) {
 	return o.InstanceNetworkConfigVersion.Get(), o.InstanceNetworkConfigVersion.IsSet()
 }
 
-// HasInstanceNetworkConfigVersion returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasInstanceNetworkConfigVersion() bool {
-	if o != nil && o.InstanceNetworkConfigVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetInstanceNetworkConfigVersion gets a reference to the given NullableString and assigns it to the InstanceNetworkConfigVersion field.
+// SetInstanceNetworkConfigVersion sets field value
 func (o *DpuNetworkConfig) SetInstanceNetworkConfigVersion(v string) {
 	o.InstanceNetworkConfigVersion.Set(&v)
 }
 
-// SetInstanceNetworkConfigVersionNil sets the value for InstanceNetworkConfigVersion to be an explicit nil
-func (o *DpuNetworkConfig) SetInstanceNetworkConfigVersionNil() {
-	o.InstanceNetworkConfigVersion.Set(nil)
-}
-
-// UnsetInstanceNetworkConfigVersion ensures that no value is present for InstanceNetworkConfigVersion, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetInstanceNetworkConfigVersion() {
-	o.InstanceNetworkConfigVersion.Unset()
-}
-
-// GetInstanceId returns the InstanceId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetInstanceId returns the InstanceId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuNetworkConfig) GetInstanceId() string {
-	if o == nil || IsNil(o.InstanceId.Get()) {
+	if o == nil || o.InstanceId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.InstanceId.Get()
 }
 
-// GetInstanceIdOk returns a tuple with the InstanceId field value if set, nil otherwise
+// GetInstanceIdOk returns a tuple with the InstanceId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetInstanceIdOk() (*string, bool) {
@@ -399,40 +377,23 @@ func (o *DpuNetworkConfig) GetInstanceIdOk() (*string, bool) {
 	return o.InstanceId.Get(), o.InstanceId.IsSet()
 }
 
-// HasInstanceId returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasInstanceId() bool {
-	if o != nil && o.InstanceId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetInstanceId gets a reference to the given NullableString and assigns it to the InstanceId field.
+// SetInstanceId sets field value
 func (o *DpuNetworkConfig) SetInstanceId(v string) {
 	o.InstanceId.Set(&v)
 }
 
-// SetInstanceIdNil sets the value for InstanceId to be an explicit nil
-func (o *DpuNetworkConfig) SetInstanceIdNil() {
-	o.InstanceId.Set(nil)
-}
-
-// UnsetInstanceId ensures that no value is present for InstanceId, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetInstanceId() {
-	o.InstanceId.Unset()
-}
-
-// GetNetworkVirtualizationType returns the NetworkVirtualizationType field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetNetworkVirtualizationType returns the NetworkVirtualizationType field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuNetworkConfig) GetNetworkVirtualizationType() string {
-	if o == nil || IsNil(o.NetworkVirtualizationType.Get()) {
+	if o == nil || o.NetworkVirtualizationType.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.NetworkVirtualizationType.Get()
 }
 
-// GetNetworkVirtualizationTypeOk returns a tuple with the NetworkVirtualizationType field value if set, nil otherwise
+// GetNetworkVirtualizationTypeOk returns a tuple with the NetworkVirtualizationType field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetNetworkVirtualizationTypeOk() (*string, bool) {
@@ -442,40 +403,23 @@ func (o *DpuNetworkConfig) GetNetworkVirtualizationTypeOk() (*string, bool) {
 	return o.NetworkVirtualizationType.Get(), o.NetworkVirtualizationType.IsSet()
 }
 
-// HasNetworkVirtualizationType returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasNetworkVirtualizationType() bool {
-	if o != nil && o.NetworkVirtualizationType.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkVirtualizationType gets a reference to the given NullableString and assigns it to the NetworkVirtualizationType field.
+// SetNetworkVirtualizationType sets field value
 func (o *DpuNetworkConfig) SetNetworkVirtualizationType(v string) {
 	o.NetworkVirtualizationType.Set(&v)
 }
 
-// SetNetworkVirtualizationTypeNil sets the value for NetworkVirtualizationType to be an explicit nil
-func (o *DpuNetworkConfig) SetNetworkVirtualizationTypeNil() {
-	o.NetworkVirtualizationType.Set(nil)
-}
-
-// UnsetNetworkVirtualizationType ensures that no value is present for NetworkVirtualizationType, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetNetworkVirtualizationType() {
-	o.NetworkVirtualizationType.Unset()
-}
-
-// GetVpcVni returns the VpcVni field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVpcVni returns the VpcVni field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DpuNetworkConfig) GetVpcVni() uint32 {
-	if o == nil || IsNil(o.VpcVni.Get()) {
+	if o == nil || o.VpcVni.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.VpcVni.Get()
 }
 
-// GetVpcVniOk returns a tuple with the VpcVni field value if set, nil otherwise
+// GetVpcVniOk returns a tuple with the VpcVni field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetVpcVniOk() (*uint32, bool) {
@@ -485,41 +429,24 @@ func (o *DpuNetworkConfig) GetVpcVniOk() (*uint32, bool) {
 	return o.VpcVni.Get(), o.VpcVni.IsSet()
 }
 
-// HasVpcVni returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasVpcVni() bool {
-	if o != nil && o.VpcVni.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVpcVni gets a reference to the given NullableUint32 and assigns it to the VpcVni field.
+// SetVpcVni sets field value
 func (o *DpuNetworkConfig) SetVpcVni(v uint32) {
 	o.VpcVni.Set(&v)
 }
 
-// SetVpcVniNil sets the value for VpcVni to be an explicit nil
-func (o *DpuNetworkConfig) SetVpcVniNil() {
-	o.VpcVni.Set(nil)
-}
-
-// UnsetVpcVni ensures that no value is present for VpcVni, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetVpcVni() {
-	o.VpcVni.Unset()
-}
-
-// GetRouteServers returns the RouteServers field value if set, zero value otherwise.
+// GetRouteServers returns the RouteServers field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuNetworkConfig) GetRouteServers() []string {
-	if o == nil || IsNil(o.RouteServers) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.RouteServers
 }
 
-// GetRouteServersOk returns a tuple with the RouteServers field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetRouteServersOk returns a tuple with the RouteServers field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuNetworkConfig) GetRouteServersOk() ([]string, bool) {
 	if o == nil || IsNil(o.RouteServers) {
 		return nil, false
@@ -527,16 +454,7 @@ func (o *DpuNetworkConfig) GetRouteServersOk() ([]string, bool) {
 	return o.RouteServers, true
 }
 
-// HasRouteServers returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasRouteServers() bool {
-	if o != nil && !IsNil(o.RouteServers) {
-		return true
-	}
-
-	return false
-}
-
-// SetRouteServers gets a reference to the given []string and assigns it to the RouteServers field.
+// SetRouteServers sets field value
 func (o *DpuNetworkConfig) SetRouteServers(v []string) {
 	o.RouteServers = v
 }
@@ -565,17 +483,19 @@ func (o *DpuNetworkConfig) SetRemoteId(v string) {
 	o.RemoteId = v
 }
 
-// GetDeprecatedDenyPrefixes returns the DeprecatedDenyPrefixes field value if set, zero value otherwise.
+// GetDeprecatedDenyPrefixes returns the DeprecatedDenyPrefixes field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuNetworkConfig) GetDeprecatedDenyPrefixes() []string {
-	if o == nil || IsNil(o.DeprecatedDenyPrefixes) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.DeprecatedDenyPrefixes
 }
 
-// GetDeprecatedDenyPrefixesOk returns a tuple with the DeprecatedDenyPrefixes field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetDeprecatedDenyPrefixesOk returns a tuple with the DeprecatedDenyPrefixes field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuNetworkConfig) GetDeprecatedDenyPrefixesOk() ([]string, bool) {
 	if o == nil || IsNil(o.DeprecatedDenyPrefixes) {
 		return nil, false
@@ -583,30 +503,23 @@ func (o *DpuNetworkConfig) GetDeprecatedDenyPrefixesOk() ([]string, bool) {
 	return o.DeprecatedDenyPrefixes, true
 }
 
-// HasDeprecatedDenyPrefixes returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasDeprecatedDenyPrefixes() bool {
-	if o != nil && !IsNil(o.DeprecatedDenyPrefixes) {
-		return true
-	}
-
-	return false
-}
-
-// SetDeprecatedDenyPrefixes gets a reference to the given []string and assigns it to the DeprecatedDenyPrefixes field.
+// SetDeprecatedDenyPrefixes sets field value
 func (o *DpuNetworkConfig) SetDeprecatedDenyPrefixes(v []string) {
 	o.DeprecatedDenyPrefixes = v
 }
 
-// GetDpuNetworkPingerType returns the DpuNetworkPingerType field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDpuNetworkPingerType returns the DpuNetworkPingerType field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuNetworkConfig) GetDpuNetworkPingerType() string {
-	if o == nil || IsNil(o.DpuNetworkPingerType.Get()) {
+	if o == nil || o.DpuNetworkPingerType.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.DpuNetworkPingerType.Get()
 }
 
-// GetDpuNetworkPingerTypeOk returns a tuple with the DpuNetworkPingerType field value if set, nil otherwise
+// GetDpuNetworkPingerTypeOk returns a tuple with the DpuNetworkPingerType field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetDpuNetworkPingerTypeOk() (*string, bool) {
@@ -616,41 +529,24 @@ func (o *DpuNetworkConfig) GetDpuNetworkPingerTypeOk() (*string, bool) {
 	return o.DpuNetworkPingerType.Get(), o.DpuNetworkPingerType.IsSet()
 }
 
-// HasDpuNetworkPingerType returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasDpuNetworkPingerType() bool {
-	if o != nil && o.DpuNetworkPingerType.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDpuNetworkPingerType gets a reference to the given NullableString and assigns it to the DpuNetworkPingerType field.
+// SetDpuNetworkPingerType sets field value
 func (o *DpuNetworkConfig) SetDpuNetworkPingerType(v string) {
 	o.DpuNetworkPingerType.Set(&v)
 }
 
-// SetDpuNetworkPingerTypeNil sets the value for DpuNetworkPingerType to be an explicit nil
-func (o *DpuNetworkConfig) SetDpuNetworkPingerTypeNil() {
-	o.DpuNetworkPingerType.Set(nil)
-}
-
-// UnsetDpuNetworkPingerType ensures that no value is present for DpuNetworkPingerType, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetDpuNetworkPingerType() {
-	o.DpuNetworkPingerType.Unset()
-}
-
-// GetDenyPrefixes returns the DenyPrefixes field value if set, zero value otherwise.
+// GetDenyPrefixes returns the DenyPrefixes field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuNetworkConfig) GetDenyPrefixes() []string {
-	if o == nil || IsNil(o.DenyPrefixes) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.DenyPrefixes
 }
 
-// GetDenyPrefixesOk returns a tuple with the DenyPrefixes field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetDenyPrefixesOk returns a tuple with the DenyPrefixes field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuNetworkConfig) GetDenyPrefixesOk() ([]string, bool) {
 	if o == nil || IsNil(o.DenyPrefixes) {
 		return nil, false
@@ -658,31 +554,24 @@ func (o *DpuNetworkConfig) GetDenyPrefixesOk() ([]string, bool) {
 	return o.DenyPrefixes, true
 }
 
-// HasDenyPrefixes returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasDenyPrefixes() bool {
-	if o != nil && !IsNil(o.DenyPrefixes) {
-		return true
-	}
-
-	return false
-}
-
-// SetDenyPrefixes gets a reference to the given []string and assigns it to the DenyPrefixes field.
+// SetDenyPrefixes sets field value
 func (o *DpuNetworkConfig) SetDenyPrefixes(v []string) {
 	o.DenyPrefixes = v
 }
 
-// GetSiteFabricPrefixes returns the SiteFabricPrefixes field value if set, zero value otherwise.
+// GetSiteFabricPrefixes returns the SiteFabricPrefixes field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuNetworkConfig) GetSiteFabricPrefixes() []string {
-	if o == nil || IsNil(o.SiteFabricPrefixes) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.SiteFabricPrefixes
 }
 
-// GetSiteFabricPrefixesOk returns a tuple with the SiteFabricPrefixes field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetSiteFabricPrefixesOk returns a tuple with the SiteFabricPrefixes field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuNetworkConfig) GetSiteFabricPrefixesOk() ([]string, bool) {
 	if o == nil || IsNil(o.SiteFabricPrefixes) {
 		return nil, false
@@ -690,16 +579,7 @@ func (o *DpuNetworkConfig) GetSiteFabricPrefixesOk() ([]string, bool) {
 	return o.SiteFabricPrefixes, true
 }
 
-// HasSiteFabricPrefixes returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasSiteFabricPrefixes() bool {
-	if o != nil && !IsNil(o.SiteFabricPrefixes) {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteFabricPrefixes gets a reference to the given []string and assigns it to the SiteFabricPrefixes field.
+// SetSiteFabricPrefixes sets field value
 func (o *DpuNetworkConfig) SetSiteFabricPrefixes(v []string) {
 	o.SiteFabricPrefixes = v
 }
@@ -776,16 +656,18 @@ func (o *DpuNetworkConfig) SetEnableDhcp(v bool) {
 	o.EnableDhcp = v
 }
 
-// GetHostInterfaceId returns the HostInterfaceId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetHostInterfaceId returns the HostInterfaceId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuNetworkConfig) GetHostInterfaceId() string {
-	if o == nil || IsNil(o.HostInterfaceId.Get()) {
+	if o == nil || o.HostInterfaceId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.HostInterfaceId.Get()
 }
 
-// GetHostInterfaceIdOk returns a tuple with the HostInterfaceId field value if set, nil otherwise
+// GetHostInterfaceIdOk returns a tuple with the HostInterfaceId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetHostInterfaceIdOk() (*string, bool) {
@@ -795,40 +677,23 @@ func (o *DpuNetworkConfig) GetHostInterfaceIdOk() (*string, bool) {
 	return o.HostInterfaceId.Get(), o.HostInterfaceId.IsSet()
 }
 
-// HasHostInterfaceId returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasHostInterfaceId() bool {
-	if o != nil && o.HostInterfaceId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetHostInterfaceId gets a reference to the given NullableString and assigns it to the HostInterfaceId field.
+// SetHostInterfaceId sets field value
 func (o *DpuNetworkConfig) SetHostInterfaceId(v string) {
 	o.HostInterfaceId.Set(&v)
 }
 
-// SetHostInterfaceIdNil sets the value for HostInterfaceId to be an explicit nil
-func (o *DpuNetworkConfig) SetHostInterfaceIdNil() {
-	o.HostInterfaceId.Set(nil)
-}
-
-// UnsetHostInterfaceId ensures that no value is present for HostInterfaceId, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetHostInterfaceId() {
-	o.HostInterfaceId.Unset()
-}
-
-// GetMinDpuFunctioningLinks returns the MinDpuFunctioningLinks field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMinDpuFunctioningLinks returns the MinDpuFunctioningLinks field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DpuNetworkConfig) GetMinDpuFunctioningLinks() uint32 {
-	if o == nil || IsNil(o.MinDpuFunctioningLinks.Get()) {
+	if o == nil || o.MinDpuFunctioningLinks.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.MinDpuFunctioningLinks.Get()
 }
 
-// GetMinDpuFunctioningLinksOk returns a tuple with the MinDpuFunctioningLinks field value if set, nil otherwise
+// GetMinDpuFunctioningLinksOk returns a tuple with the MinDpuFunctioningLinks field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetMinDpuFunctioningLinksOk() (*uint32, bool) {
@@ -838,28 +703,9 @@ func (o *DpuNetworkConfig) GetMinDpuFunctioningLinksOk() (*uint32, bool) {
 	return o.MinDpuFunctioningLinks.Get(), o.MinDpuFunctioningLinks.IsSet()
 }
 
-// HasMinDpuFunctioningLinks returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasMinDpuFunctioningLinks() bool {
-	if o != nil && o.MinDpuFunctioningLinks.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMinDpuFunctioningLinks gets a reference to the given NullableUint32 and assigns it to the MinDpuFunctioningLinks field.
+// SetMinDpuFunctioningLinks sets field value
 func (o *DpuNetworkConfig) SetMinDpuFunctioningLinks(v uint32) {
 	o.MinDpuFunctioningLinks.Set(&v)
-}
-
-// SetMinDpuFunctioningLinksNil sets the value for MinDpuFunctioningLinks to be an explicit nil
-func (o *DpuNetworkConfig) SetMinDpuFunctioningLinksNil() {
-	o.MinDpuFunctioningLinks.Set(nil)
-}
-
-// UnsetMinDpuFunctioningLinks ensures that no value is present for MinDpuFunctioningLinks, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetMinDpuFunctioningLinks() {
-	o.MinDpuFunctioningLinks.Unset()
 }
 
 // GetIsPrimaryDpu returns the IsPrimaryDpu field value
@@ -886,16 +732,18 @@ func (o *DpuNetworkConfig) SetIsPrimaryDpu(v bool) {
 	o.IsPrimaryDpu = v
 }
 
-// GetInternetL3Vni returns the InternetL3Vni field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetInternetL3Vni returns the InternetL3Vni field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DpuNetworkConfig) GetInternetL3Vni() uint32 {
-	if o == nil || IsNil(o.InternetL3Vni.Get()) {
+	if o == nil || o.InternetL3Vni.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.InternetL3Vni.Get()
 }
 
-// GetInternetL3VniOk returns a tuple with the InternetL3Vni field value if set, nil otherwise
+// GetInternetL3VniOk returns a tuple with the InternetL3Vni field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetInternetL3VniOk() (*uint32, bool) {
@@ -905,28 +753,9 @@ func (o *DpuNetworkConfig) GetInternetL3VniOk() (*uint32, bool) {
 	return o.InternetL3Vni.Get(), o.InternetL3Vni.IsSet()
 }
 
-// HasInternetL3Vni returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasInternetL3Vni() bool {
-	if o != nil && o.InternetL3Vni.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetInternetL3Vni gets a reference to the given NullableUint32 and assigns it to the InternetL3Vni field.
+// SetInternetL3Vni sets field value
 func (o *DpuNetworkConfig) SetInternetL3Vni(v uint32) {
 	o.InternetL3Vni.Set(&v)
-}
-
-// SetInternetL3VniNil sets the value for InternetL3Vni to be an explicit nil
-func (o *DpuNetworkConfig) SetInternetL3VniNil() {
-	o.InternetL3Vni.Set(nil)
-}
-
-// UnsetInternetL3Vni ensures that no value is present for InternetL3Vni, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetInternetL3Vni() {
-	o.InternetL3Vni.Unset()
 }
 
 // GetDatacenterAsn returns the DatacenterAsn field value
@@ -953,17 +782,19 @@ func (o *DpuNetworkConfig) SetDatacenterAsn(v uint32) {
 	o.DatacenterAsn = v
 }
 
-// GetAnycastSitePrefixes returns the AnycastSitePrefixes field value if set, zero value otherwise.
+// GetAnycastSitePrefixes returns the AnycastSitePrefixes field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuNetworkConfig) GetAnycastSitePrefixes() []string {
-	if o == nil || IsNil(o.AnycastSitePrefixes) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.AnycastSitePrefixes
 }
 
-// GetAnycastSitePrefixesOk returns a tuple with the AnycastSitePrefixes field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetAnycastSitePrefixesOk returns a tuple with the AnycastSitePrefixes field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuNetworkConfig) GetAnycastSitePrefixesOk() ([]string, bool) {
 	if o == nil || IsNil(o.AnycastSitePrefixes) {
 		return nil, false
@@ -971,30 +802,23 @@ func (o *DpuNetworkConfig) GetAnycastSitePrefixesOk() ([]string, bool) {
 	return o.AnycastSitePrefixes, true
 }
 
-// HasAnycastSitePrefixes returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasAnycastSitePrefixes() bool {
-	if o != nil && !IsNil(o.AnycastSitePrefixes) {
-		return true
-	}
-
-	return false
-}
-
-// SetAnycastSitePrefixes gets a reference to the given []string and assigns it to the AnycastSitePrefixes field.
+// SetAnycastSitePrefixes sets field value
 func (o *DpuNetworkConfig) SetAnycastSitePrefixes(v []string) {
 	o.AnycastSitePrefixes = v
 }
 
-// GetTenantHostAsn returns the TenantHostAsn field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTenantHostAsn returns the TenantHostAsn field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DpuNetworkConfig) GetTenantHostAsn() uint32 {
-	if o == nil || IsNil(o.TenantHostAsn.Get()) {
+	if o == nil || o.TenantHostAsn.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.TenantHostAsn.Get()
 }
 
-// GetTenantHostAsnOk returns a tuple with the TenantHostAsn field value if set, nil otherwise
+// GetTenantHostAsnOk returns a tuple with the TenantHostAsn field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetTenantHostAsnOk() (*uint32, bool) {
@@ -1004,40 +828,23 @@ func (o *DpuNetworkConfig) GetTenantHostAsnOk() (*uint32, bool) {
 	return o.TenantHostAsn.Get(), o.TenantHostAsn.IsSet()
 }
 
-// HasTenantHostAsn returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasTenantHostAsn() bool {
-	if o != nil && o.TenantHostAsn.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTenantHostAsn gets a reference to the given NullableUint32 and assigns it to the TenantHostAsn field.
+// SetTenantHostAsn sets field value
 func (o *DpuNetworkConfig) SetTenantHostAsn(v uint32) {
 	o.TenantHostAsn.Set(&v)
 }
 
-// SetTenantHostAsnNil sets the value for TenantHostAsn to be an explicit nil
-func (o *DpuNetworkConfig) SetTenantHostAsnNil() {
-	o.TenantHostAsn.Set(nil)
-}
-
-// UnsetTenantHostAsn ensures that no value is present for TenantHostAsn, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetTenantHostAsn() {
-	o.TenantHostAsn.Unset()
-}
-
-// GetSiteGlobalVpcVni returns the SiteGlobalVpcVni field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSiteGlobalVpcVni returns the SiteGlobalVpcVni field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DpuNetworkConfig) GetSiteGlobalVpcVni() uint32 {
-	if o == nil || IsNil(o.SiteGlobalVpcVni.Get()) {
+	if o == nil || o.SiteGlobalVpcVni.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.SiteGlobalVpcVni.Get()
 }
 
-// GetSiteGlobalVpcVniOk returns a tuple with the SiteGlobalVpcVni field value if set, nil otherwise
+// GetSiteGlobalVpcVniOk returns a tuple with the SiteGlobalVpcVni field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuNetworkConfig) GetSiteGlobalVpcVniOk() (*uint32, bool) {
@@ -1047,28 +854,9 @@ func (o *DpuNetworkConfig) GetSiteGlobalVpcVniOk() (*uint32, bool) {
 	return o.SiteGlobalVpcVni.Get(), o.SiteGlobalVpcVni.IsSet()
 }
 
-// HasSiteGlobalVpcVni returns a boolean if a field has been set.
-func (o *DpuNetworkConfig) HasSiteGlobalVpcVni() bool {
-	if o != nil && o.SiteGlobalVpcVni.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteGlobalVpcVni gets a reference to the given NullableUint32 and assigns it to the SiteGlobalVpcVni field.
+// SetSiteGlobalVpcVni sets field value
 func (o *DpuNetworkConfig) SetSiteGlobalVpcVni(v uint32) {
 	o.SiteGlobalVpcVni.Set(&v)
-}
-
-// SetSiteGlobalVpcVniNil sets the value for SiteGlobalVpcVni to be an explicit nil
-func (o *DpuNetworkConfig) SetSiteGlobalVpcVniNil() {
-	o.SiteGlobalVpcVni.Set(nil)
-}
-
-// UnsetSiteGlobalVpcVni ensures that no value is present for SiteGlobalVpcVni, not even an explicit nil
-func (o *DpuNetworkConfig) UnsetSiteGlobalVpcVni() {
-	o.SiteGlobalVpcVni.Unset()
 }
 
 func (o DpuNetworkConfig) MarshalJSON() ([]byte, error) {
@@ -1082,72 +870,34 @@ func (o DpuNetworkConfig) MarshalJSON() ([]byte, error) {
 func (o DpuNetworkConfig) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["asn"] = o.Asn
-	if !IsNil(o.DhcpServers) {
-		toSerialize["dhcpServers"] = o.DhcpServers
-	}
+	toSerialize["dhcpServers"] = o.DhcpServers
 	toSerialize["vniDevice"] = o.VniDevice
-	if !IsNil(o.ManagedHostConfig) {
-		toSerialize["managedHostConfig"] = o.ManagedHostConfig
-	}
+	toSerialize["managedHostConfig"] = o.ManagedHostConfig.Get()
 	toSerialize["managedHostConfigVersion"] = o.ManagedHostConfigVersion
 	toSerialize["useAdminNetwork"] = o.UseAdminNetwork
-	if !IsNil(o.AdminInterface) {
-		toSerialize["adminInterface"] = o.AdminInterface
-	}
-	if !IsNil(o.TenantInterfaces) {
-		toSerialize["tenantInterfaces"] = o.TenantInterfaces
-	}
-	if o.InstanceNetworkConfigVersion.IsSet() {
-		toSerialize["instanceNetworkConfigVersion"] = o.InstanceNetworkConfigVersion.Get()
-	}
-	if o.InstanceId.IsSet() {
-		toSerialize["instanceId"] = o.InstanceId.Get()
-	}
-	if o.NetworkVirtualizationType.IsSet() {
-		toSerialize["networkVirtualizationType"] = o.NetworkVirtualizationType.Get()
-	}
-	if o.VpcVni.IsSet() {
-		toSerialize["vpcVni"] = o.VpcVni.Get()
-	}
-	if !IsNil(o.RouteServers) {
-		toSerialize["routeServers"] = o.RouteServers
-	}
+	toSerialize["adminInterface"] = o.AdminInterface.Get()
+	toSerialize["tenantInterfaces"] = o.TenantInterfaces
+	toSerialize["instanceNetworkConfigVersion"] = o.InstanceNetworkConfigVersion.Get()
+	toSerialize["instanceId"] = o.InstanceId.Get()
+	toSerialize["networkVirtualizationType"] = o.NetworkVirtualizationType.Get()
+	toSerialize["vpcVni"] = o.VpcVni.Get()
+	toSerialize["routeServers"] = o.RouteServers
 	toSerialize["remoteId"] = o.RemoteId
-	if !IsNil(o.DeprecatedDenyPrefixes) {
-		toSerialize["deprecatedDenyPrefixes"] = o.DeprecatedDenyPrefixes
-	}
-	if o.DpuNetworkPingerType.IsSet() {
-		toSerialize["dpuNetworkPingerType"] = o.DpuNetworkPingerType.Get()
-	}
-	if !IsNil(o.DenyPrefixes) {
-		toSerialize["denyPrefixes"] = o.DenyPrefixes
-	}
-	if !IsNil(o.SiteFabricPrefixes) {
-		toSerialize["siteFabricPrefixes"] = o.SiteFabricPrefixes
-	}
+	toSerialize["deprecatedDenyPrefixes"] = o.DeprecatedDenyPrefixes
+	toSerialize["dpuNetworkPingerType"] = o.DpuNetworkPingerType.Get()
+	toSerialize["denyPrefixes"] = o.DenyPrefixes
+	toSerialize["siteFabricPrefixes"] = o.SiteFabricPrefixes
 	toSerialize["vpcIsolationBehavior"] = o.VpcIsolationBehavior
 	toSerialize["statefulAclsEnabled"] = o.StatefulAclsEnabled
 	toSerialize["enableDhcp"] = o.EnableDhcp
-	if o.HostInterfaceId.IsSet() {
-		toSerialize["hostInterfaceId"] = o.HostInterfaceId.Get()
-	}
-	if o.MinDpuFunctioningLinks.IsSet() {
-		toSerialize["minDpuFunctioningLinks"] = o.MinDpuFunctioningLinks.Get()
-	}
+	toSerialize["hostInterfaceId"] = o.HostInterfaceId.Get()
+	toSerialize["minDpuFunctioningLinks"] = o.MinDpuFunctioningLinks.Get()
 	toSerialize["isPrimaryDpu"] = o.IsPrimaryDpu
-	if o.InternetL3Vni.IsSet() {
-		toSerialize["internetL3Vni"] = o.InternetL3Vni.Get()
-	}
+	toSerialize["internetL3Vni"] = o.InternetL3Vni.Get()
 	toSerialize["datacenterAsn"] = o.DatacenterAsn
-	if !IsNil(o.AnycastSitePrefixes) {
-		toSerialize["anycastSitePrefixes"] = o.AnycastSitePrefixes
-	}
-	if o.TenantHostAsn.IsSet() {
-		toSerialize["tenantHostAsn"] = o.TenantHostAsn.Get()
-	}
-	if o.SiteGlobalVpcVni.IsSet() {
-		toSerialize["siteGlobalVpcVni"] = o.SiteGlobalVpcVni.Get()
-	}
+	toSerialize["anycastSitePrefixes"] = o.AnycastSitePrefixes
+	toSerialize["tenantHostAsn"] = o.TenantHostAsn.Get()
+	toSerialize["siteGlobalVpcVni"] = o.SiteGlobalVpcVni.Get()
 	return toSerialize, nil
 }
 
@@ -1180,6 +930,63 @@ func (o *DpuNetworkConfig) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["dhcpServers"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "dhcpServers")
+	}
+	if _, exists := allProperties["managedHostConfig"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "managedHostConfig")
+	}
+	if _, exists := allProperties["adminInterface"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "adminInterface")
+	}
+	if _, exists := allProperties["tenantInterfaces"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "tenantInterfaces")
+	}
+	if _, exists := allProperties["instanceNetworkConfigVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "instanceNetworkConfigVersion")
+	}
+	if _, exists := allProperties["instanceId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "instanceId")
+	}
+	if _, exists := allProperties["networkVirtualizationType"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkVirtualizationType")
+	}
+	if _, exists := allProperties["vpcVni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vpcVni")
+	}
+	if _, exists := allProperties["routeServers"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "routeServers")
+	}
+	if _, exists := allProperties["deprecatedDenyPrefixes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "deprecatedDenyPrefixes")
+	}
+	if _, exists := allProperties["dpuNetworkPingerType"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "dpuNetworkPingerType")
+	}
+	if _, exists := allProperties["denyPrefixes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "denyPrefixes")
+	}
+	if _, exists := allProperties["siteFabricPrefixes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "siteFabricPrefixes")
+	}
+	if _, exists := allProperties["hostInterfaceId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "hostInterfaceId")
+	}
+	if _, exists := allProperties["minDpuFunctioningLinks"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "minDpuFunctioningLinks")
+	}
+	if _, exists := allProperties["internetL3Vni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "internetL3Vni")
+	}
+	if _, exists := allProperties["anycastSitePrefixes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "anycastSitePrefixes")
+	}
+	if _, exists := allProperties["tenantHostAsn"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "tenantHostAsn")
+	}
+	if _, exists := allProperties["siteGlobalVpcVni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "siteGlobalVpcVni")
 	}
 
 	varDpuNetworkConfig := _DpuNetworkConfig{}

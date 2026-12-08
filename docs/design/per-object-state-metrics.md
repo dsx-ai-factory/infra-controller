@@ -54,8 +54,8 @@ object_types = ["machine", "switch", "power_shelf", "rack"]  # default: all
 
 `object_types` deserializes into an enum, so a mistyped token fails config
 parsing instead of silently emitting nothing. Every state controller feeds
-the endpoint, so `network_segment`, `vpc_prefix`, `spdm_attestation`, and
-`ib_partition` and `nvlink_domain` are also valid.
+the endpoint, so `network_segment`, `vpc_prefix`, `spdm_attestation`,
+`ib_partition`, `nvlink_domain`, and `extension_service` are also valid.
 
 This lets operators scrape it slower (60–120s — the series change only on
 state transitions), route it to a different tenant/retention, or skip it —
@@ -320,7 +320,9 @@ controller per-object metrics with zero per-controller code (the only
 per-controller code is the optional `manual_intervention_reason` state hook).
 A committed transition is published by the committing iteration, including
 the new state's re-resolved SLA. Objects the handler deletes have their
-series removed by that same iteration; objects deleted out-of-band are
+series removed by that same iteration. Controllers can also mark a retained
+lifecycle state as deleted; entering or observing that state clears its series.
+Objects deleted out-of-band are
 cleared by the enqueuer's next sweep, which diffs consecutive live sets
 (hold-period eviction remains the backstop). Wiring mirrors [#2168](https://github.com/dsx-ai-factory/infra-controller/pull/2168): constructed in `setup.rs`, registered on the per-object
 Prometheus registry, threaded via the controller builder.

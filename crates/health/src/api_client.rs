@@ -41,7 +41,7 @@ use crate::bmc::{
 use crate::endpoint::{
     BmcAddr, BmcCredentials, BmcEndpoint, ComponentInventory, EndpointMetadata, EndpointSnapshot,
     EndpointSource, InventorySnapshot, MachineData, PowerShelfData, RackInventory,
-    SharedSystemUuid, SwitchData, SwitchEndpointRole,
+    SharedSystemUuid, SwitchData, SwitchEndpointRole, SwitchLogCheckpointIdentity,
 };
 
 /// [`ApiEndpointSource`].
@@ -301,7 +301,10 @@ fn switch_data(
     nmxt_enabled: bool,
 ) -> SwitchData {
     SwitchData {
-        log_checkpoint_identity: switch.config.as_ref().map(|config| config.name.clone()),
+        log_checkpoint_identity: switch
+            .config
+            .as_ref()
+            .map(|config| SwitchLogCheckpointIdentity::ApiName(config.name.clone())),
         id: switch.id,
         serial: switch
             .status

@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineLldpMedInventory type satisfies the MappedNullable interface at compile time
@@ -23,19 +25,24 @@ var _ MappedNullable = &MachineLldpMedInventory{}
 // MachineLldpMedInventory LLDP-MED inventory advertised by an LLDP neighbor (e.g. a BlueField DPU)
 type MachineLldpMedInventory struct {
 	// Serial number advertised by the neighbor
-	Serial NullableString `json:"serial,omitempty"`
+	Serial NullableString `json:"serial"`
 	// Manufacturer advertised by the neighbor
-	Manufacturer NullableString `json:"manufacturer,omitempty"`
+	Manufacturer NullableString `json:"manufacturer"`
 	// Model advertised by the neighbor
-	Model NullableString `json:"model,omitempty"`
+	Model NullableString `json:"model"`
 }
+
+type _MachineLldpMedInventory MachineLldpMedInventory
 
 // NewMachineLldpMedInventory instantiates a new MachineLldpMedInventory object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineLldpMedInventory() *MachineLldpMedInventory {
+func NewMachineLldpMedInventory(serial NullableString, manufacturer NullableString, model NullableString) *MachineLldpMedInventory {
 	this := MachineLldpMedInventory{}
+	this.Serial = serial
+	this.Manufacturer = manufacturer
+	this.Model = model
 	return &this
 }
 
@@ -47,16 +54,18 @@ func NewMachineLldpMedInventoryWithDefaults() *MachineLldpMedInventory {
 	return &this
 }
 
-// GetSerial returns the Serial field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerial returns the Serial field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineLldpMedInventory) GetSerial() string {
-	if o == nil || IsNil(o.Serial.Get()) {
+	if o == nil || o.Serial.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Serial.Get()
 }
 
-// GetSerialOk returns a tuple with the Serial field value if set, nil otherwise
+// GetSerialOk returns a tuple with the Serial field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineLldpMedInventory) GetSerialOk() (*string, bool) {
@@ -66,40 +75,23 @@ func (o *MachineLldpMedInventory) GetSerialOk() (*string, bool) {
 	return o.Serial.Get(), o.Serial.IsSet()
 }
 
-// HasSerial returns a boolean if a field has been set.
-func (o *MachineLldpMedInventory) HasSerial() bool {
-	if o != nil && o.Serial.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerial gets a reference to the given NullableString and assigns it to the Serial field.
+// SetSerial sets field value
 func (o *MachineLldpMedInventory) SetSerial(v string) {
 	o.Serial.Set(&v)
 }
 
-// SetSerialNil sets the value for Serial to be an explicit nil
-func (o *MachineLldpMedInventory) SetSerialNil() {
-	o.Serial.Set(nil)
-}
-
-// UnsetSerial ensures that no value is present for Serial, not even an explicit nil
-func (o *MachineLldpMedInventory) UnsetSerial() {
-	o.Serial.Unset()
-}
-
-// GetManufacturer returns the Manufacturer field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetManufacturer returns the Manufacturer field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineLldpMedInventory) GetManufacturer() string {
-	if o == nil || IsNil(o.Manufacturer.Get()) {
+	if o == nil || o.Manufacturer.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Manufacturer.Get()
 }
 
-// GetManufacturerOk returns a tuple with the Manufacturer field value if set, nil otherwise
+// GetManufacturerOk returns a tuple with the Manufacturer field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineLldpMedInventory) GetManufacturerOk() (*string, bool) {
@@ -109,40 +101,23 @@ func (o *MachineLldpMedInventory) GetManufacturerOk() (*string, bool) {
 	return o.Manufacturer.Get(), o.Manufacturer.IsSet()
 }
 
-// HasManufacturer returns a boolean if a field has been set.
-func (o *MachineLldpMedInventory) HasManufacturer() bool {
-	if o != nil && o.Manufacturer.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetManufacturer gets a reference to the given NullableString and assigns it to the Manufacturer field.
+// SetManufacturer sets field value
 func (o *MachineLldpMedInventory) SetManufacturer(v string) {
 	o.Manufacturer.Set(&v)
 }
 
-// SetManufacturerNil sets the value for Manufacturer to be an explicit nil
-func (o *MachineLldpMedInventory) SetManufacturerNil() {
-	o.Manufacturer.Set(nil)
-}
-
-// UnsetManufacturer ensures that no value is present for Manufacturer, not even an explicit nil
-func (o *MachineLldpMedInventory) UnsetManufacturer() {
-	o.Manufacturer.Unset()
-}
-
-// GetModel returns the Model field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetModel returns the Model field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineLldpMedInventory) GetModel() string {
-	if o == nil || IsNil(o.Model.Get()) {
+	if o == nil || o.Model.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Model.Get()
 }
 
-// GetModelOk returns a tuple with the Model field value if set, nil otherwise
+// GetModelOk returns a tuple with the Model field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineLldpMedInventory) GetModelOk() (*string, bool) {
@@ -152,28 +127,9 @@ func (o *MachineLldpMedInventory) GetModelOk() (*string, bool) {
 	return o.Model.Get(), o.Model.IsSet()
 }
 
-// HasModel returns a boolean if a field has been set.
-func (o *MachineLldpMedInventory) HasModel() bool {
-	if o != nil && o.Model.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetModel gets a reference to the given NullableString and assigns it to the Model field.
+// SetModel sets field value
 func (o *MachineLldpMedInventory) SetModel(v string) {
 	o.Model.Set(&v)
-}
-
-// SetModelNil sets the value for Model to be an explicit nil
-func (o *MachineLldpMedInventory) SetModelNil() {
-	o.Model.Set(nil)
-}
-
-// UnsetModel ensures that no value is present for Model, not even an explicit nil
-func (o *MachineLldpMedInventory) UnsetModel() {
-	o.Model.Unset()
 }
 
 func (o MachineLldpMedInventory) MarshalJSON() ([]byte, error) {
@@ -186,16 +142,53 @@ func (o MachineLldpMedInventory) MarshalJSON() ([]byte, error) {
 
 func (o MachineLldpMedInventory) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.Serial.IsSet() {
-		toSerialize["serial"] = o.Serial.Get()
-	}
-	if o.Manufacturer.IsSet() {
-		toSerialize["manufacturer"] = o.Manufacturer.Get()
-	}
-	if o.Model.IsSet() {
-		toSerialize["model"] = o.Model.Get()
-	}
+	toSerialize["serial"] = o.Serial.Get()
+	toSerialize["manufacturer"] = o.Manufacturer.Get()
+	toSerialize["model"] = o.Model.Get()
 	return toSerialize, nil
+}
+
+func (o *MachineLldpMedInventory) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["serial"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serial")
+	}
+	if _, exists := allProperties["manufacturer"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "manufacturer")
+	}
+	if _, exists := allProperties["model"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "model")
+	}
+
+	varMachineLldpMedInventory := _MachineLldpMedInventory{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineLldpMedInventory)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineLldpMedInventory(varMachineLldpMedInventory)
+
+	return err
 }
 
 type NullableMachineLldpMedInventory struct {
