@@ -1648,14 +1648,6 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 			return nil, nil
 		}
 
-		ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(mi.dbSession)
-		ibifcs, _, serr := ibifcDAO.GetAll(ctx, tx, cdbm.InfiniBandInterfaceFilterInput{
-			InstanceIDs:    []uuid.UUID{instance.ID},
-			IncludeDeleted: true,
-		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if serr != nil {
-			return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to retrieve InfiniBand Interfaces, DB error: %w", serr)
-		}
 		partitions, _, perr := cdbm.NewInfiniBandPartitionDAO(mi.dbSession).GetAll(ctx, tx, cdbm.InfiniBandPartitionFilterInput{
 			ControllerIBPartitionIDs: []uuid.UUID{controllerPartitionID},
 			SiteIDs:                  []uuid.UUID{site.ID},
@@ -1675,12 +1667,24 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 		}
 		input.InfiniBandPartitionID = partition.ID
 
+		ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(mi.dbSession)
+		ibifcs, _, serr := ibifcDAO.GetAll(ctx, tx, cdbm.InfiniBandInterfaceFilterInput{
+			InstanceIDs:            []uuid.UUID{instance.ID},
+			InfiniBandPartitionIDs: []uuid.UUID{input.InfiniBandPartitionID},
+			Devices:                []string{input.Device},
+			IsPhysical:             &input.IsPhysical,
+			IncludeDeleted:         true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to retrieve InfiniBand Interfaces, DB error: %w", serr)
+		}
+
 		// A non-Deleting active row takes precedence over a Deleting duplicate of the same identity.
 		var active, deleted *cdbm.InfiniBandInterface
 		for i := range ibifcs {
 			ibifc := &ibifcs[i]
-			if ibifc.InfiniBandPartitionID != input.InfiniBandPartitionID || ibifc.Device != input.Device ||
-				ibifc.DeviceInstance != input.DeviceInstance || ibifc.IsPhysical != input.IsPhysical {
+			// The filter has no device instance, so compare it here.
+			if ibifc.DeviceInstance != input.DeviceInstance {
 				continue
 			}
 			// Core reports no virtual function ID, while REST-created virtual Interfaces store one,
