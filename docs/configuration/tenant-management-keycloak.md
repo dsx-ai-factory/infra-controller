@@ -623,25 +623,22 @@ An unmodified realm reports Keycloak's defaults: `accessTokenLifespan` of `300`,
    before the change keep their original expiration. As in
    [Verify the Token Maps to the Org](#verify-the-token-maps-to-the-org), the request goes
    through a pod inside the cluster, and the secret travels on stdin so it never becomes a
-   process argument. This form sends the secret without URL-encoding it, so use it only
-   when the secret contains none of `&`, `=`, `+`, or `%`. Keycloak-generated secrets are
-   alphanumeric.
+   process argument. Let `curl` form-encode the secret from stdin so this works for
+   both Keycloak-generated and custom secrets.
 
    ```bash
    CLIENT_SECRET_FILE=/path/to/client-secret
 
-   RESPONSE=$(
-     printf 'data = "grant_type=client_credentials&client_id=acme-corp-service&client_secret=%s"\n' \
-       "$(cat "$CLIENT_SECRET_FILE")" \
+   printf '%s' "$(cat "$CLIENT_SECRET_FILE")" \
      | kubectl run -i --rm --restart=Never --image=curlimages/curl "curl-lifetime-$$" \
          -n nico-rest --quiet -- \
-         -sf -K - "http://keycloak.nico-rest:8082/realms/nico/protocol/openid-connect/token"
-   )
-
-   printf '%s\n' "$RESPONSE" | grep -o '"expires_in":[0-9]*'
+         -fsS --data 'grant_type=client_credentials' \
+         --data 'client_id=acme-corp-service' --data-urlencode 'client_secret@-' \
+         "http://keycloak.nico-rest:8082/realms/nico/protocol/openid-connect/token" \
+     | python3 -c 'import json, sys; print(json.load(sys.stdin)["expires_in"])'
    ```
 
-   The output is `"expires_in":1800`.
+   A newly issued token reports a lifetime of about `1800` seconds.
 
 Repeat the steps for each client the Tenant uses. A Tenant that has both an automation
 client and a human client needs the change on both.
