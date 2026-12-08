@@ -2573,6 +2573,25 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, details, 1, "delayed Ready must not add a status detail")
 		}},
+		{name: "tenant-created IP Block written after the page snapshot keeps its labels", check: func(t *testing.T, f testFixture) {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			prefix := testSitePrefix{
+				id: uuid.NewString(), cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+				labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("stale")}},
+			}
+			inventory := testSitePrefixInventory([]testSitePrefix{prefix})
+			var written cdbm.IPBlock
+			f.session.DB.AddQueryHook(&testLockAttemptHook{lockID: cdbm.SitePrefixIPBlockLockID(uuid.MustParse(prefix.id)), beforeFirstAttempt: func() {
+				newer := prefix
+				newer.labels = []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("api")}}
+				require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, testSitePrefixInventory([]testSitePrefix{newer})))
+				written = f.blocks(t)[0]
+				require.Equal(t, cdbm.Labels{"owner": "api"}, written.Labels)
+			}})
+			require.NoError(t, f.manager.UpdateSitePrefixesInDB(ctx, f.site.ID, inventory))
+			require.Equal(t, written, f.blocks(t)[0], "the older snapshot must not revert labels written after it")
+		}},
 
 		{
 			name: "foreign tenant mutation does not block misreported inventory",

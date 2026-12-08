@@ -38828,7 +38828,7 @@ components:
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
         labels:
           $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified
+          description: String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys
         siteId:
           type: string
           description: 'ID of the site'
@@ -38861,7 +38861,7 @@ components:
     IpBlockUpdateRequest:
       title: IpBlockUpdateRequest
       type: object
-      description: Request data for editing IP Block metadata. For tenant-created blocks, names require printable ASCII; omitted or null fields preserve the value; an empty description clears it. Omitting `labels` preserves the stored labels. Only name, description and labels can be updated.
+      description: Request data for editing IP Block metadata. For tenant-created blocks, names require printable ASCII; omitted or null fields preserve the value; an empty description clears it. Omitting `labels` preserves the labels; for tenant-created blocks these are the labels the Site holds, which the response then reflects. Only name, description and labels can be updated.
       examples:
         - name: Public Network Overlay for Site SJC4
           description: This is the primary IP overlay for SJC4. All IPs are publicly routable
@@ -38883,7 +38883,7 @@ components:
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
         labels:
           $ref: '#/components/schemas/Labels'
-          description: Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
+          description: Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them. Tenant requests require ASCII label keys
     NetworkSecurityGroup:
       type: object
       examples:

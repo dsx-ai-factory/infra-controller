@@ -1693,14 +1693,30 @@ func TestIPBlockSQLDAO_Labels(t *testing.T) {
 		})
 	}
 
+	// Creates its own rows so it also passes when run on its own.
 	t.Run("search matches label values", func(t *testing.T) {
-		got, _, err := ipbsd.GetAll(ctx, nil, IPBlockFilterInput{SearchQuery: cutil.GetPtr("networking")}, paginator.PageInput{Limit: cutil.GetPtr(paginator.TotalLimit)}, nil)
+		for i, labels := range []map[string]string{{"owner": "search-target"}, nil} {
+			_, err := ipbsd.Create(ctx, nil, IPBlockCreateInput{
+				Name:                     fmt.Sprintf("search-%d", i),
+				SiteID:                   site.ID,
+				InfrastructureProviderID: ip.ID,
+				Labels:                   labels,
+				RoutingType:              IPBlockRoutingTypeDatacenterOnly,
+				Prefix:                   fmt.Sprintf("10.%d.0.0", 100+i),
+				PrefixLength:             16,
+				ProtocolVersion:          IPBlockProtocolVersionV4,
+				Status:                   IPBlockStatusReady,
+				CreatedBy:                &user.ID,
+			})
+			require.NoError(t, err)
+		}
+		got, _, err := ipbsd.GetAll(ctx, nil, IPBlockFilterInput{SearchQuery: cutil.GetPtr("search-target")}, paginator.PageInput{Limit: cutil.GetPtr(paginator.TotalLimit)}, nil)
 		require.NoError(t, err)
 		names := []string{}
 		for _, ipb := range got {
 			names = append(names, ipb.Name)
 		}
-		assert.ElementsMatch(t, []string{"labels-1", "labels-4-updated"}, names)
+		assert.Equal(t, []string{"search-0"}, names)
 	})
 }
 

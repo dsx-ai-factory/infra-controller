@@ -367,6 +367,19 @@ func unmarshalTenantIPBlockFields(data []byte, fields any) error {
 	return decoder.Decode(fields)
 }
 
+// validateTenantIPBlockLabelKeys rejects label keys Core would refuse. Core metadata
+// permits Unicode label values, but requires ASCII label keys.
+func validateTenantIPBlockLabelKeys(value interface{}) error {
+	labels, _ := value.(map[string]string)
+	for key := range labels {
+		err := validationis.ASCII.Validate(key)
+		if err != nil {
+			return fmt.Errorf("key %q %w", key, err)
+		}
+	}
+	return nil
+}
+
 // ValidateTenant restricts tenant-created roots to Core's private IPv4 contract.
 func (r *APIIPBlockCreateRequest) ValidateTenant() error {
 	err := r.Validate()
@@ -383,6 +396,7 @@ func (r *APIIPBlockCreateRequest) ValidateTenant() error {
 	return validation.ValidateStruct(r,
 		validation.Field(&r.Name, validationis.PrintableASCII),
 		validation.Field(&r.Description, validation.Length(0, 1024), validation.Match(tenantIPBlockDescriptionRegexp).Error("must not contain NUL")),
+		validation.Field(&r.Labels, validation.By(validateTenantIPBlockLabelKeys)),
 	)
 }
 
@@ -395,6 +409,7 @@ func (r APIIPBlockUpdateRequest) ValidateTenant() error {
 	return validation.ValidateStruct(&r,
 		validation.Field(&r.Name, validationis.PrintableASCII),
 		validation.Field(&r.Description, validation.Length(0, 1024), validation.Match(tenantIPBlockDescriptionRegexp).Error("must not contain NUL")),
+		validation.Field(&r.Labels, validation.By(validateTenantIPBlockLabelKeys)),
 	)
 }
 

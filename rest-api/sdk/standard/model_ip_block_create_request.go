@@ -28,7 +28,7 @@ type IpBlockCreateRequest struct {
 	Name string `json:"name"`
 	// Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.
 	Description NullableString `json:"description,omitempty"`
-	// String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified
+	// String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys
 	Labels map[string]string `json:"labels,omitempty"`
 	// ID of the site
 	SiteId string `json:"siteId"`

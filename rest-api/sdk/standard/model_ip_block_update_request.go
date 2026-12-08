@@ -20,13 +20,13 @@ import (
 // checks if the IpBlockUpdateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &IpBlockUpdateRequest{}
 
-// IpBlockUpdateRequest Request data for editing IP Block metadata. For tenant-created blocks, names require printable ASCII; omitted or null fields preserve the value; an empty description clears it. Omitting `labels` preserves the stored labels. Only name, description and labels can be updated.
+// IpBlockUpdateRequest Request data for editing IP Block metadata. For tenant-created blocks, names require printable ASCII; omitted or null fields preserve the value; an empty description clears it. Omitting `labels` preserves the labels; for tenant-created blocks these are the labels the Site holds, which the response then reflects. Only name, description and labels can be updated.
 type IpBlockUpdateRequest struct {
 	// Name of the IP Block
 	Name NullableString `json:"name,omitempty"`
 	// Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.
 	Description NullableString `json:"description,omitempty"`
-	// Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
+	// Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them. Tenant requests require ASCII label keys
 	Labels map[string]string `json:"labels,omitempty"`
 }
 

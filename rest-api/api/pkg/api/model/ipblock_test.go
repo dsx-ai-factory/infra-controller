@@ -444,7 +444,12 @@ func TestAPIIPBlockCreateRequest_ValidateTenant(t *testing.T) {
 			require.Contains(t, err.Error(), "name")
 		})
 	}
-
+	t.Run("non ASCII label key", func(t *testing.T) {
+		request := APIIPBlockCreateRequest{Name: "private-root", SiteID: uuid.NewString(), Prefix: "10.0.0.0", PrefixLength: 24, RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, ProtocolVersion: cdbm.IPBlockProtocolVersionV4, Labels: map[string]string{"équipe": "networking"}}
+		err := request.ValidateTenant()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "labels")
+	})
 }
 
 func TestAPIIPBlockUpdateRequest_ValidateTenant(t *testing.T) {
@@ -461,6 +466,8 @@ func TestAPIIPBlockUpdateRequest_ValidateTenant(t *testing.T) {
 		{"empty description", APIIPBlockUpdateRequest{Description: cutil.GetPtr("")}, true},
 		{"NUL description", APIIPBlockUpdateRequest{Description: cutil.GetPtr("a\x00b")}, false},
 		{"description byte limit", APIIPBlockUpdateRequest{Description: cutil.GetPtr(strings.Repeat("é", 513))}, false},
+		{"Unicode label value", APIIPBlockUpdateRequest{Labels: map[string]string{"team": "réseau"}}, true},
+		{"non ASCII label key", APIIPBlockUpdateRequest{Labels: map[string]string{"équipe": "networking"}}, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			assert.Equal(t, row.valid, row.request.ValidateTenant() == nil)
