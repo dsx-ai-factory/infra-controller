@@ -832,6 +832,18 @@ pub struct Transaction<'a> {
     instrumentation: Option<Instrumentation>,
 }
 
+/// A busy host can retry on the next Scout poll. Preserve a shorter site timeout.
+pub async fn limit_scout_lock_wait(conn: &mut sqlx::PgConnection) -> Result<(), DatabaseError> {
+    let query =
+        "SELECT set_config('lock_timeout', LEAST(NULLIF(setting::bigint, 0), 100)::text, true)
+                 FROM pg_settings WHERE name = 'lock_timeout'";
+    sqlx::query(query)
+        .execute(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
+}
+
 impl AsMut<sqlx::PgConnection> for Transaction<'_> {
     #[inline]
     fn as_mut(&mut self) -> &mut sqlx::PgConnection {
