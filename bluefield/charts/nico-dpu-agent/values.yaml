@@ -20,6 +20,8 @@ exposedPorts:
   ports: {}
 
 ### Cert directory on the host (also used as the container mountPath).
+# ## With bootstrapCa.source=legacy_download, /host-sys and its subdirectories are rejected after
+# lexical path cleanup for all DPU generations because the agent mounts host sysfs there.
 ### /host-cni-bin is reserved for the init container's host CNI directory mount.
 certsDir: /opt/forge
 

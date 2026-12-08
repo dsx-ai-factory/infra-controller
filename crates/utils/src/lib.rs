@@ -48,6 +48,36 @@ pub const BF2_PRODUCT_NAME: &str = "BlueField SoC";
 pub const BF3_PRODUCT_NAME: &str = "BlueField-3 SmartNIC Main Card";
 pub const SCOUT_FIRMWARE_SCRIPTS_DIR: &str = "/opt/carbide/scout-firmware-scripts";
 
+/// Recognizes BF4 VPD part numbers consistently in discovery reports and agent hardware snapshots.
+///
+/// # Arguments
+///
+/// * `part_number` - VPD part number matched against the `900-9D4B4` and `900-9D4A4` prefixes,
+///   ignoring ASCII case. Empty values or values with leading whitespace do not match.
+pub fn is_bf4_dpu_part_number(part_number: &str) -> bool {
+    let normalized = part_number.to_ascii_lowercase();
+    normalized.starts_with("900-9d4b4") || normalized.starts_with("900-9d4a4")
+}
+
+/// Recognizes BF4 from VPD or DMI so Core and the agent apply the same PF acquisition requirement.
+/// DMI matches a `B4` prefix after trimming leading whitespace or a `BlueField-4`
+/// substring, ignoring ASCII case.
+///
+/// # Arguments
+///
+/// * `part_number` - VPD value checked by `is_bf4_dpu_part_number`. Empty values leave only
+///   DMI evidence.
+/// * `product_name` - DMI product checked for a `B4` prefix after trimming leading whitespace
+///   or a `BlueField-4` substring, ignoring ASCII case. Empty values leave only VPD evidence.
+pub fn is_bf4_dpu(part_number: &str, product_name: &str) -> bool {
+    let product = product_name.to_ascii_uppercase();
+    // Match B4 only at the product prefix so incidental text cannot impose BF4 PF
+    // acquisition or admission on legacy DPUs without DPF.
+    is_bf4_dpu_part_number(part_number)
+        || product.trim_start().starts_with("B4")
+        || product.contains("BLUEFIELD-4")
+}
+
 /// Upper bound on a memory device group's device count accepted from any boundary (RPC,
 /// stored/deserialized form, etc). Far beyond any real DIMM slot count (even the largest
 /// multi-socket servers top out in the low hundreds), so this only exists to keep memory device
