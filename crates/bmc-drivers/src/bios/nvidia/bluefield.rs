@@ -5,15 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
-    Quirk,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError, Quirk,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
 
 use crate::bios::attributes::{BiosAttribute, desired_settings};
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{compare, with_profile};
+use crate::bios::support::{compare, exact, with_profile};
 use crate::resources::{RedfishResourcesExt as _, attribute_map};
 
 /// NVIDIA BlueField-3: the DPU BIOS exposes no `ResetBios` or `ChangePassword`
@@ -95,11 +95,22 @@ fn expected_settings<B: Bmc>(
     let expected = with_profile(
         desired_settings(ATTRIBUTES, &unspaced(current.clone())),
         &unspaced(profile.clone()),
+        &reserved(),
     );
     reported_spellings(
         current,
         expected,
         cx.has_quirk(Quirk::BlueFieldSpacedBiosAttributeNames),
+    )
+}
+
+const RESET_EFI_VARS: &str = "ResetEfiVars";
+
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        exact(ATTRIBUTES)
+            .chain(RENAMED.map(|(_, spaced)| BiosAttributePattern::Exact(spaced)))
+            .chain([BiosAttributePattern::Exact(RESET_EFI_VARS)]),
     )
 }
 
@@ -110,6 +121,10 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
+    }
+
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     async fn apply(
@@ -140,7 +155,7 @@ where
     }
 
     async fn reset(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
-        cx.stage_bios_attributes(&attribute_map([("ResetEfiVars", json!(true))]))
+        cx.stage_bios_attributes(&attribute_map([(RESET_EFI_VARS, json!(true))]))
             .await
     }
 

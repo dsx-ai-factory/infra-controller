@@ -5,7 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BiosAttributePattern, BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::computer_system::ComputerSystemUpdate;
 use nv_redfish::core::Bmc;
@@ -24,10 +25,17 @@ use crate::resources::{RedfishResourcesExt as _, attribute_map};
 /// front of the persistent boot order.
 pub(crate) struct IloBootOrder;
 
+const URL_BOOT_FILE: &str = "UrlBootFile";
+const PRE_BOOT_NETWORK: &str = "PreBootNetwork";
+
 #[async_trait]
 impl<B: Bmc> BootOrder<B> for IloBootOrder {
     fn standard(&self) -> &dyn BootOrder<B> {
         &StandardBootOrder
+    }
+
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new([URL_BOOT_FILE, PRE_BOOT_NETWORK].map(BiosAttributePattern::Exact))
     }
 
     async fn set_override(
@@ -38,8 +46,8 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
         if let Some(uri) = override_setting.http_boot_uri.as_deref() {
             return cx
                 .stage_bios_attributes(&attribute_map([
-                    ("UrlBootFile", json!(uri)),
-                    ("PreBootNetwork", json!("IPv4")),
+                    (URL_BOOT_FILE, json!(uri)),
+                    (PRE_BOOT_NETWORK, json!("IPv4")),
                 ]))
                 .await;
         }
