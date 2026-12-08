@@ -218,7 +218,8 @@ unchecked-name exemptions remain as documented.
 ## Documentation review
 
 These are documentation checks. Apply every relevant check before requesting
-review. Document the complete contract, including conditions and failure paths.
+review and when reviewing documentation. Document the complete contract,
+including conditions and failure paths.
 
 - Before marking a documentation finding as blocking, check the surrounding
   instructions at the reviewed revision. State the conditions that trigger the
