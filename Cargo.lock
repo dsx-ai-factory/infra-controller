@@ -2394,6 +2394,7 @@ dependencies = [
  "carbide-uuid",
  "carbide-version",
  "chrono",
+ "chrono-tz",
  "criterion",
  "dashmap",
  "figment",

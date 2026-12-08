@@ -2671,7 +2671,9 @@ impl Default for NvueRestConfig {
 
 /// Supported NVUE REST API paths.
 /// - system_health_enabled: Poll `/nvue_v1/system/health`.
-/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`.
+/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`. When a
+///   log sink is enabled, also read `/nvue_v1/system` once per reported `gentime`
+///   for the switch time zone, which converts `gentime` to RFC 3339.
 /// - cluster_apps_enabled: Poll `/nvue_v1/cluster/apps`.
 /// - sdn_partitions_enabled: Poll `/nvue_v1/sdn/partition` (including per-partition details)
 /// - interfaces_enabled: Poll `/nvue_v1/interface`.
