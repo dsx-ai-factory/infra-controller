@@ -45,9 +45,7 @@ fn tpm_clear() -> BiosSettings {
 }
 
 fn reserved() -> FixedBiosSettings {
-    FixedBiosSettings::new(
-        exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]),
-    )
+    FixedBiosSettings::new(exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]))
 }
 
 #[async_trait]

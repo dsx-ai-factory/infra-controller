@@ -42,8 +42,7 @@ fn tpm_clear() -> BiosSettings {
 
 fn reserved() -> FixedBiosSettings {
     FixedBiosSettings::new(
-        exact(ATTRIBUTES)
-            .chain([TPM_OPERATION, TPM_VISIBILITY].map(BiosAttributePattern::Exact)),
+        exact(ATTRIBUTES).chain([TPM_OPERATION, TPM_VISIBILITY].map(BiosAttributePattern::Exact)),
     )
 }
 

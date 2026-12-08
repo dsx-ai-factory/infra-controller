@@ -610,12 +610,18 @@ mod tests {
             .reserved_bios_attributes()
             .expect("every driver resolves");
         let bios = drivers.bios().expect("BIOS").reserved_bios_attributes();
-        let console = drivers.console().expect("console").reserved_bios_attributes();
+        let console = drivers
+            .console()
+            .expect("console")
+            .reserved_bios_attributes();
         for (capability, part) in [
             ("BIOS", &bios),
             (
                 "lockdown",
-                &drivers.lockdown().expect("lockdown").reserved_bios_attributes(),
+                &drivers
+                    .lockdown()
+                    .expect("lockdown")
+                    .reserved_bios_attributes(),
             ),
             ("console", &console),
             (
