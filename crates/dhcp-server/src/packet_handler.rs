@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -590,14 +591,16 @@ fn create_dhcp_reply_packet(
             );
         }
         MessageType::Decline => {
+            let mut mac = String::new();
+            for (index, byte) in src.packet.chaddr().iter().enumerate() {
+                if index > 0 {
+                    mac.push(':');
+                }
+                write!(mac, "{byte:x}").expect("writing to a String cannot fail");
+            }
             return Err(DhcpError::DhcpDeclineMessage(
                 src.packet.ciaddr().to_string(),
-                src.packet
-                    .chaddr()
-                    .iter()
-                    .map(|x| format!("{x:x}"))
-                    .collect::<Vec<String>>()
-                    .join(":"),
+                mac,
             ));
         }
         _ => {
@@ -652,12 +655,21 @@ fn create_dhcp_reply_packet(
     msg.opts_mut().insert(DhcpOption::SubnetMask(prefix));
     msg.opts_mut()
         .insert(DhcpOption::Router(vec![relay_address]));
-    msg.opts_mut().insert(DhcpOption::NameServer(
-        config.dhcp_config.carbide_nameservers.clone(),
-    ));
-    msg.opts_mut().insert(DhcpOption::DomainNameServer(
-        config.dhcp_config.carbide_nameservers.clone(),
-    ));
+    // The record's DNS servers replace the site's when present.
+    let nameservers: Vec<Ipv4Addr> = forge_response
+        .dns_servers
+        .iter()
+        .filter_map(|server| server.parse().ok())
+        .collect();
+    let nameservers = if nameservers.is_empty() {
+        config.dhcp_config.carbide_nameservers.clone()
+    } else {
+        nameservers
+    };
+    msg.opts_mut()
+        .insert(DhcpOption::NameServer(nameservers.clone()));
+    msg.opts_mut()
+        .insert(DhcpOption::DomainNameServer(nameservers));
     msg.opts_mut()
         .insert(DhcpOption::DomainName(forge_response.fqdn.clone()));
     msg.opts_mut()
@@ -709,6 +721,7 @@ fn create_dhcp_reply_packet(
                     &forge_response,
                     &vendor_class,
                     ipv4.provisioning_server,
+                    config.dhcp_config.nico_pxe_service_url.as_deref(),
                 )));
         }
     }
@@ -747,6 +760,22 @@ fn create_dhcp_reply_packet(
 
     vendor_option.push(machine_id.len() as u8);
     vendor_option.append(&mut machine_id);
+
+    if let Some(url) = config
+        .dhcp_config
+        .nico_pxe_service_url
+        .as_ref()
+        .filter(|url| !url.is_empty())
+    {
+        // iPXE cannot reassemble split option 43 payloads, so all suboptions must fit in one option.
+        if vendor_option.len() + 2 + url.len() > usize::from(u8::MAX) {
+            return Err(DhcpError::InvalidInput(
+                "PXE service URL exceeds DHCP option 43's 255-byte payload limit".to_string(),
+            ));
+        }
+        vendor_option.extend_from_slice(&[72, url.len() as u8]);
+        vendor_option.extend_from_slice(url.as_bytes());
+    }
 
     msg.opts_mut()
         .insert(DhcpOption::VendorExtensions(vendor_option));
@@ -809,6 +838,211 @@ fn get_mtu(circuit_id: &str, host_config: Option<&HostConfig>) -> u16 {
 }
 mod test {
     #[test]
+    fn nico_pxe_service_url_advertisement() {
+        use carbide_rpc_utils::dhcp::DhcpConfig;
+        use carbide_test_support::value_scenarios;
+        use carbide_uuid::machine::MachineInterfaceId;
+        use rpc::carbide_tls_client::CarbideClientConfig;
+
+        use super::*;
+
+        let x86 = b"HTTPClient::7::".as_slice();
+        let arm = b"HTTPClient::19::".as_slice();
+        let x86_ipv4_filename = "http://192.0.2.10:8080/public/blobs/internal/x86_64/ipxe.efi";
+        let arm_ipv4_filename = "http://192.0.2.10:8080/public/blobs/internal/aarch64/ipxe.efi";
+        let interface_id = "0fd6e9a3-06fc-4a22-ad29-aca299677b00";
+        let machine_interface_id = Some(interface_id.parse::<MachineInterfaceId>().unwrap());
+        let label = "a".repeat(63);
+        let long_url = format!("http://{label}.{label}.{label}.ab.example");
+        let arm_filename = format!("{long_url}/public/blobs/internal/aarch64/ipxe.efi");
+        assert_eq!(long_url.len(), 209);
+        assert_eq!(arm_filename.len(), 248);
+
+        let url_216 = format!("http://{label}.{label}.{label}.abcdefghi.example");
+        let url_217 = format!("http://{label}.{label}.{label}.abcdefghij.example");
+        let url_218 = format!("http://{label}.{label}.{label}.abcdefghijk.example");
+        let arm_max_filename = format!("{url_216}/public/blobs/internal/aarch64/ipxe.efi");
+        let x86_max_filename = format!("{url_217}/public/blobs/internal/x86_64/ipxe.efi");
+        assert_eq!(arm_max_filename.len(), 255);
+        assert_eq!(x86_max_filename.len(), 255);
+        assert_eq!(url_217.len(), url_216.len() + 1);
+        assert_eq!(url_218.len(), url_217.len() + 1);
+
+        value_scenarios!(run = |(url, client, machine_interface_id, filename): (
+            Option<&str>, &[u8], Option<MachineInterfaceId>, &str
+        )| {
+            let config = Config::new(
+                DhcpConfig {
+                    carbide_dhcp_server: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    carbide_provisioning_server_ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
+                    nico_pxe_service_url: url.map(str::to_string),
+                    ..Default::default()
+                },
+                None,
+                67,
+                CarbideClientConfig::new(String::new(), None),
+                Instrumentation::from_meter_provider(
+                    &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+                ),
+            );
+            let mut request = Message::default();
+            request.opts_mut().insert(DhcpOption::ClassIdentifier(client.to_vec()));
+            let reply = create_dhcp_reply_packet(
+                &DecodedPacket { packet: request },
+                "eth0",
+                DhcpRecord {
+                    machine_interface_id,
+                    address: "192.0.2.20".to_string(),
+                    prefix: "192.0.2.0/24".to_string(),
+                    fqdn: "host.example.com".to_string(),
+                    ..Default::default()
+                },
+                &config,
+                config.ipv4().unwrap().unwrap(),
+                MessageType::Discover,
+            ).unwrap();
+            let encoded = reply.to_vec().unwrap();
+            let decoded = Message::decode(&mut Decoder::new(&encoded)).unwrap();
+            let mut expected_vendor = vec![6, 4, 0, 0, 0, 8, 70];
+            if machine_interface_id.is_some() {
+                expected_vendor.push(36);
+                expected_vendor.extend_from_slice(interface_id.as_bytes());
+            } else {
+                expected_vendor.push(0);
+            }
+            if let Some(url) = url.filter(|url| !url.is_empty()) {
+                expected_vendor.extend_from_slice(&[72, url.len() as u8]);
+                expected_vendor.extend_from_slice(url.as_bytes());
+            }
+            assert_eq!(decoded.opts().get(OptionCode::VendorExtensions), Some(
+                &DhcpOption::VendorExtensions(expected_vendor),
+            ));
+            assert_eq!(decoded.siaddr(), Ipv4Addr::new(192, 0, 2, 10));
+
+            // The decoder joins adjacent fragments, so check option 67 on the wire.
+            let mut options = &encoded[240..];
+            let mut fragments = Vec::new();
+            while let Some((&code, rest)) = options.split_first() {
+                match OptionCode::from(code) {
+                    OptionCode::End => break,
+                    OptionCode::Pad => options = rest,
+                    option => {
+                        let (payload, remaining) = rest[1..].split_at(usize::from(rest[0]));
+                        if option == OptionCode::BootfileName {
+                            fragments.push(payload);
+                        }
+                        options = remaining;
+                    }
+                }
+            }
+            assert_eq!(fragments, [filename.as_bytes()]);
+        };
+            "configured URL" {
+                (
+                    Some("http://PXE.example:8080/path%2F/"),
+                    x86,
+                    machine_interface_id,
+                    "http://PXE.example:8080/path%2F/public/blobs/internal/x86_64/ipxe.efi",
+                ) => (),
+            }
+            "maximum URL with a machine interface ID" {
+                (Some(long_url.as_str()), arm, machine_interface_id, arm_filename.as_str()) => (),
+            }
+            "255-byte filename without a machine interface ID" {
+                (Some(url_216.as_str()), arm, None, arm_max_filename.as_str()) => (),
+                (Some(url_217.as_str()), x86, None, x86_max_filename.as_str()) => (),
+            }
+            "256-byte filename without a machine interface ID falls back to IPv4" {
+                (Some(url_217.as_str()), arm, None, arm_ipv4_filename) => (),
+                (Some(url_218.as_str()), x86, None, x86_ipv4_filename) => (),
+            }
+            "omitted or empty URL" {
+                (None, x86, machine_interface_id, x86_ipv4_filename) => (),
+                (Some(""), x86, machine_interface_id, x86_ipv4_filename) => (),
+            }
+        );
+    }
+
+    #[test]
+    fn nico_pxe_service_url_option_size_limit() {
+        use carbide_rpc_utils::dhcp::DhcpConfig;
+        use carbide_test_support::Outcome::*;
+        use carbide_test_support::scenarios;
+        use carbide_uuid::machine::MachineInterfaceId;
+        use rpc::carbide_tls_client::CarbideClientConfig;
+
+        use super::*;
+
+        let machine_interface_id = Some(
+            "0fd6e9a3-06fc-4a22-ad29-aca299677b00"
+                .parse::<MachineInterfaceId>()
+                .unwrap(),
+        );
+        scenarios!(run = |(url, machine_interface_id): (String, Option<MachineInterfaceId>)| {
+            let config = Config::new(
+                DhcpConfig {
+                    carbide_dhcp_server: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    carbide_provisioning_server_ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
+                    nico_pxe_service_url: Some(url),
+                    ..Default::default()
+                },
+                None,
+                67,
+                CarbideClientConfig::new(String::new(), None),
+                Instrumentation::from_meter_provider(
+                    &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+                ),
+            );
+            let reply = create_dhcp_reply_packet(
+                &DecodedPacket { packet: Message::default() },
+                "eth0",
+                DhcpRecord {
+                    machine_interface_id,
+                    address: "192.0.2.20".to_string(),
+                    prefix: "192.0.2.0/24".to_string(),
+                    fqdn: "host.example.com".to_string(),
+                    ..Default::default()
+                },
+                &config,
+                config.ipv4().unwrap().unwrap(),
+                MessageType::Discover,
+            ).map_err(|error| assert!(matches!(error, DhcpError::InvalidInput(_))))?;
+            let encoded = reply.to_vec().unwrap();
+
+            // Inspect the encoded options because decoding can hide split option 43 payloads.
+            let mut options = &encoded[240..];
+            let mut vendor_option_count = 0;
+            while !options.is_empty() {
+                let code = options[0];
+                if code == 255 {
+                    break;
+                }
+                if code == 0 {
+                    options = &options[1..];
+                    continue;
+                }
+                let length = usize::from(options[1]);
+                if code == 43 {
+                    assert_eq!(length, 255);
+                    vendor_option_count += 1;
+                }
+                options = &options[2 + length..];
+            }
+            assert_eq!(vendor_option_count, 1);
+            Ok::<(), ()>(())
+        };
+            "with machine ID" {
+                (format!("http://{}/", "a".repeat(201)), machine_interface_id) => Yields(()),
+                (format!("http://{}/é", "a".repeat(200)), machine_interface_id) => Fails,
+            }
+            "without machine ID" {
+                (format!("http://{}/", "a".repeat(237)), None) => Yields(()),
+                (format!("http://{}/", "a".repeat(238)), None) => Fails,
+            }
+        );
+    }
+
+    #[test]
     fn test_get_mtu() {
         let interface_mtu_none = crate::packet_handler::InterfaceInfo {
             address: Some(
@@ -824,6 +1058,10 @@ mod test {
             prefix: Some("24".to_string()),
             fqdn: "fqdn1".to_string(),
             booturl: None,
+            booturl_v4: None,
+            booturl_v6: None,
+            dns_servers_v4: vec![],
+            dns_servers_v6: vec![],
             mtu: None,
             ipv6: None,
         };
@@ -841,6 +1079,10 @@ mod test {
             prefix: Some("16".to_string()),
             fqdn: "fqdn2".to_string(),
             booturl: None,
+            booturl_v4: None,
+            booturl_v6: None,
+            dns_servers_v4: vec![],
+            dns_servers_v6: vec![],
             mtu: Some(9000),
             ipv6: None,
         };

@@ -20,19 +20,19 @@ import (
 )
 
 type APIExpectedRackGroupMember struct {
-	// CartridgeIndex is required in requests; legacy responses may contain null.
-	CartridgeIndex *uint32 `json:"cartridgeIndex"`
-	Type           string  `json:"type"`
-	Manufacturer   string  `json:"manufacturer"`
-	ID             string  `json:"id"`
+	// Position is the required rack-unit (U) position; legacy responses may contain null.
+	Position     *uint32 `json:"position"`
+	Type         string  `json:"type"`
+	Manufacturer string  `json:"manufacturer"`
+	ID           string  `json:"id"`
 }
 
 func (member APIExpectedRackGroupMember) ToDBModel() cdbm.ExpectedRackGroupMember {
-	return cdbm.ExpectedRackGroupMember{Type: cdbm.ExpectedRackGroupMemberType(member.Type), Manufacturer: member.Manufacturer, ID: member.ID, CartridgeIndex: member.CartridgeIndex}
+	return cdbm.ExpectedRackGroupMember{Type: cdbm.ExpectedRackGroupMemberType(member.Type), Manufacturer: member.Manufacturer, ID: member.ID, Position: member.Position}
 }
 
 func (member *APIExpectedRackGroupMember) FromDBModel(value cdbm.ExpectedRackGroupMember) {
-	*member = APIExpectedRackGroupMember{Type: string(value.Type), Manufacturer: value.Manufacturer, ID: value.ID, CartridgeIndex: value.CartridgeIndex}
+	*member = APIExpectedRackGroupMember{Type: string(value.Type), Manufacturer: value.Manufacturer, ID: value.ID, Position: value.Position}
 }
 
 type APIExpectedRackGroupRack struct {
@@ -62,8 +62,8 @@ func (group APIExpectedRackGroup) validateRacks(_ interface{}) error {
 	dbModel := cdbm.ExpectedRackGroup{Racks: make([]cdbm.ExpectedRackGroupRack, 0, len(group.Racks))}
 	for _, rack := range group.Racks {
 		for _, member := range rack.Members {
-			if member.CartridgeIndex == nil {
-				return errors.New("member cartridgeIndex is required")
+			if member.Position == nil {
+				return errors.New("member position is required")
 			}
 		}
 		dbModel.Racks = append(dbModel.Racks, rack.ToDBModel())

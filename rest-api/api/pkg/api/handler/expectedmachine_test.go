@@ -271,14 +271,16 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 
 	// Test cases
 	tests := []struct {
-		name             string
-		requestBody      model.APIExpectedMachineCreateRequest
-		requestBodyJSON  string
-		setupContext     func(c echo.Context)
-		expectedStatus   int
-		expectedErrorMsg *string
-		rejectsMutation  bool
-		failSKULookup    bool
+		name                     string
+		requestBody              model.APIExpectedMachineCreateRequest
+		requestBodyJSON          string
+		setupContext             func(c echo.Context)
+		expectedStatus           int
+		expectedErrorMsg         *string
+		rejectsMutation          bool
+		failSKULookup            bool
+		wantRetainBmcCredentials bool
+		wantDpuPolicy            cdbm.ExpectedMachineDpuPolicy
 	}{
 		{
 			name: "successful creation",
@@ -287,6 +289,24 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				BmcMacAddress:            "00:11:22:33:44:55",
 				DefaultBmcUsername:       cutil.GetPtr("admin"),
 				DefaultBmcPassword:       cutil.GetPtr("password"),
+				ChassisSerialNumber:      "CHASSIS123",
+				FallbackDPUSerialNumbers: []string{"DPU001", "DPU002"},
+				Labels:                   map[string]string{"env": "test"},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusCreated,
+		},
+		{
+			name: "successful creation with long BMC user and password",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:                   site.ID.String(),
+				BmcMacAddress:            "00:11:22:33:44:72",
+				DefaultBmcUsername:       cutil.GetPtr(strings.Repeat("u", 255)),
+				DefaultBmcPassword:       cutil.GetPtr(strings.Repeat("p", 255)),
 				ChassisSerialNumber:      "CHASSIS123",
 				FallbackDPUSerialNumbers: []string{"DPU001", "DPU002"},
 				Labels:                   map[string]string{"env": "test"},
@@ -535,6 +555,60 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 			expectedStatus: http.StatusCreated,
 		},
 		{
+			name: "successful creation with BMC credential retention",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:               site.ID.String(),
+				BmcMacAddress:        "00:11:22:33:44:CC",
+				DefaultBmcUsername:   cutil.GetPtr("admin"),
+				DefaultBmcPassword:   cutil.GetPtr("password"),
+				ChassisSerialNumber:  "CHASSIS-RETAIN-001",
+				RetainBmcCredentials: cutil.GetPtr(true),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:           http.StatusCreated,
+			wantRetainBmcCredentials: true,
+		},
+		{
+			name: "DPU policy Ignore is stored and sent to Core",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              site.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:CD",
+				DefaultBmcUsername:  cutil.GetPtr("admin"),
+				DefaultBmcPassword:  cutil.GetPtr("password"),
+				ChassisSerialNumber: "CHASSIS-DPU-IGNORE-001",
+				DpuPolicy:           cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyIgnore),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusCreated,
+			wantDpuPolicy:  cdbm.ExpectedMachineDpuPolicyIgnore,
+		},
+		{
+			name: "empty DPU policy is rejected on create",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              site.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:CE",
+				DefaultBmcUsername:  cutil.GetPtr("admin"),
+				DefaultBmcPassword:  cutil.GetPtr("password"),
+				ChassisSerialNumber: "CHASSIS-DPU-EMPTY-001",
+				DpuPolicy:           cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("")),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:  http.StatusBadRequest,
+			rejectsMutation: true,
+		},
+		{
 			name: "duplicate MAC address should return 409",
 			requestBody: model.APIExpectedMachineCreateRequest{
 				SiteID:                   site.ID.String(),
@@ -644,6 +718,16 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				workflowRequest := mockTemporalClient.Calls[workflowCallsBefore].Arguments.Get(3).(*corev1.ExpectedMachine)
 				assert.Equal(t, tt.requestBody.SkuID, workflowRequest.SkuId)
 				assert.Nil(t, stored.IsDpfEnabled, "response default must not change the stored optional value")
+				assert.Equal(t, fmt.Sprint(tt.wantRetainBmcCredentials), string(fields["retainBmcCredentials"]))
+				assert.Equal(t, cutil.GetPtr(tt.wantRetainBmcCredentials), stored.RetainBmcCredentials)
+				assert.Equal(t, cutil.GetPtr(tt.wantRetainBmcCredentials), workflowRequest.BmcRetainCredentials)
+				wantPolicy := tt.wantDpuPolicy
+				if wantPolicy == "" {
+					wantPolicy = cdbm.ExpectedMachineDpuPolicyInherit
+				}
+				assert.JSONEq(t, fmt.Sprintf("%q", wantPolicy), string(fields["dpuPolicy"]))
+				assert.Equal(t, cutil.GetPtr(wantPolicy), stored.DpuPolicy)
+				assert.Equal(t, cutil.GetPtr(wantPolicy.ToProto()), workflowRequest.DpuMode)
 				if tt.requestBodyJSON != "" {
 					assert.JSONEq(t, `{}`, string(fields["labels"]))
 					assert.JSONEq(t, `[]`, string(fields["fallbackDPUSerialNumbers"]))
@@ -663,7 +747,7 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 					}
 				}
 			} else if tt.expectedErrorMsg != nil {
-				assert.Contains(t, rec.Body.String(), *tt.expectedErrorMsg, fmt.Sprintf("Expected: %s, got: %s", *tt.expectedErrorMsg, rec.Body.String()))
+				assert.Contains(t, rec.Body.String(), *tt.expectedErrorMsg, "Expected: %s, got: %s", *tt.expectedErrorMsg, rec.Body.Bytes())
 			}
 		})
 	}
@@ -1754,6 +1838,16 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 		}
 	}
 
+	checkDpuPolicy := func(t *testing.T, body []byte, wantPolicy cdbm.ExpectedMachineDpuPolicy, wantMode corev1.DpuMode) {
+		var response model.APIExpectedMachine
+		require.NoError(t, json.Unmarshal(body, &response))
+		assert.Equal(t, string(wantPolicy), response.DpuPolicy)
+		assert.Equal(t, cutil.GetPtr(wantMode), capturedRequest.DpuMode)
+		stored, err := emDAO.Get(ctx, nil, testEM.ID, nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, cutil.GetPtr(wantPolicy), stored.DpuPolicy)
+	}
+
 	tests := []struct {
 		name                 string
 		id                   string
@@ -1794,6 +1888,113 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 			},
 			expectedStatus: http.StatusOK,
 			expectedPaths:  []string{"metadata.labels", "chassis_serial_number"},
+		},
+		{
+			name: "BMC credential retention update reaches Core",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				RetainBmcCredentials: cutil.GetPtr(true),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"bmc_retain_credentials"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.True(t, response.RetainBmcCredentials)
+				assert.Equal(t, cutil.GetPtr(true), capturedRequest.BmcRetainCredentials)
+				stored, err := emDAO.Get(ctx, nil, testEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, cutil.GetPtr(true), stored.RetainBmcCredentials)
+			},
+		},
+		{
+			name: "DPU policy Nic update reaches Core",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"dpu_mode"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				checkDpuPolicy(t, body, cdbm.ExpectedMachineDpuPolicyNic, corev1.DpuMode_NIC_MODE)
+			},
+		},
+		{
+			name: "omitted DPU policy leaves stored value and mask unchanged",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				Labels: map[string]string{"env": "dpu-omitted"},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"metadata.labels"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, "Nic", response.DpuPolicy)
+				stored, err := emDAO.Get(ctx, nil, testEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic), stored.DpuPolicy)
+			},
+		},
+		{
+			name: "Inherit DPU policy resets a stored policy",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyInherit),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"dpu_mode"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				checkDpuPolicy(t, body, cdbm.ExpectedMachineDpuPolicyInherit, corev1.DpuMode_DPU_MODE)
+			},
+		},
+		{
+			name: "empty DPU policy is rejected on update",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("")),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus:  http.StatusBadRequest,
+			rejectsMutation: true,
+		},
+		{
+			name: "unknown DPU policy is rejected on update",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("bogus")),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus:  http.StatusBadRequest,
+			rejectsMutation: true,
 		},
 		{
 			name: "empty BMC username rejects accompanying metadata before dispatch",
@@ -2109,7 +2310,7 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 		})
 	}
 
-	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 4)
+	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 8)
 	require.NotNil(t, capturedRequest)
 	assert.Equal(t, testEM.BmcMacAddress, capturedRequest.GetBmcMacAddress(),
 		"Core must receive the stored BMC MAC spelling")
@@ -2235,7 +2436,7 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 			for range requestCount {
 				workflowCount := len(capturedRequests)
 				url := "/v2/org/" + org + "/nico/expected-machine/" + testEM.ID.String()
-				req := httptest.NewRequest(http.MethodPatch, url, bytes.NewBufferString(tc.body))
+				req := httptest.NewRequest(http.MethodPatch, url, strings.NewReader(tc.body))
 				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 				rec := httptest.NewRecorder()
 				c := e.NewContext(req, rec)
@@ -3093,7 +3294,9 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 						NicType:    cutil.GetPtr("CX9"),
 						FixedIP:    cutil.GetPtr("192.0.2.9"),
 					}},
-					Labels: map[string]string{"env": "test"},
+					Labels:               map[string]string{"env": "test"},
+					RetainBmcCredentials: cutil.GetPtr(true),
+					DpuPolicy:            cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyIgnore),
 				},
 				{
 					SiteID:              site.ID.String(),
@@ -3128,6 +3331,17 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 				require.Len(t, response[0].Interfaces, 1)
 				assert.Equal(t, cutil.GetPtr("02:AA:BB:CC:DD:EE"), response[0].Interfaces[0].MacAddress)
 				assert.Equal(t, "CX9", batchRequest.ExpectedMachines.ExpectedMachines[0].HostNics[0].GetNicType())
+				assert.Equal(t, "true", string(fields[0]["retainBmcCredentials"]))
+				assert.Equal(t, "false", string(fields[1]["retainBmcCredentials"]))
+				assert.Equal(t, cutil.GetPtr(true), batchRequest.ExpectedMachines.ExpectedMachines[0].BmcRetainCredentials)
+				assert.Equal(t, cutil.GetPtr(false), batchRequest.ExpectedMachines.ExpectedMachines[1].BmcRetainCredentials)
+				for i, want := range []cdbm.ExpectedMachineDpuPolicy{cdbm.ExpectedMachineDpuPolicyIgnore, cdbm.ExpectedMachineDpuPolicyInherit} {
+					assert.Equal(t, string(want), response[i].DpuPolicy)
+					assert.Equal(t, cutil.GetPtr(want.ToProto()), batchRequest.ExpectedMachines.ExpectedMachines[i].DpuMode)
+					stored, err := cdbm.NewExpectedMachineDAO(dbSession).Get(context.Background(), nil, response[i].ID, nil, false)
+					require.NoError(t, err)
+					assert.Equal(t, cutil.GetPtr(want), stored.DpuPolicy)
+				}
 				assert.Contains(t, fields[0], "id")
 				assert.NotContains(t, fields[0], "Labels")
 			},
@@ -3834,6 +4048,16 @@ func TestExpectedMachineUpdateFields(t *testing.T) {
 			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.IsDpfEnabled = cutil.GetPtr(true) },
 		},
 		{
+			name:     "BMC credential retention",
+			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.RetainBmcCredentials = cutil.GetPtr(false) },
+		},
+		{
+			name: "DPU policy",
+			setField: func(req *model.APIExpectedMachineUpdateRequest) {
+				req.DpuPolicy = cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)
+			},
+		},
+		{
 			name:     "empty labels",
 			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.Labels = map[string]string{} },
 		},
@@ -4262,6 +4486,76 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 			},
 		},
 		{
+			name: "batch BMC credential retention updates reach Core",
+			requestBody: []model.APIExpectedMachineUpdateRequest{
+				{ID: cutil.GetPtr(testEM1.ID.String()), RetainBmcCredentials: cutil.GetPtr(true)},
+				{ID: cutil.GetPtr(testEM2.ID.String()), RetainBmcCredentials: cutil.GetPtr(false)},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusOK,
+			validateResp: func(t *testing.T, body []byte) {
+				want := map[string]bool{testEM1.ID.String(): true, testEM2.ID.String(): false}
+				require.NotNil(t, capturedRequest)
+				require.Len(t, capturedRequest.Patches, 2)
+				for _, patch := range capturedRequest.Patches {
+					assert.Equal(t, []string{"bmc_retain_credentials"}, patch.UpdateMask.Paths)
+					assert.Equal(t, cutil.GetPtr(want[patch.ExpectedMachine.GetId().GetValue()]), patch.ExpectedMachine.BmcRetainCredentials)
+				}
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 2)
+				for _, machine := range response {
+					assert.Equal(t, want[machine.ID.String()], machine.RetainBmcCredentials)
+					stored, err := emDAO.Get(ctx, nil, machine.ID, nil, false)
+					require.NoError(t, err)
+					assert.Equal(t, cutil.GetPtr(want[machine.ID.String()]), stored.RetainBmcCredentials)
+				}
+			},
+		},
+		{
+			name: "batch DPU policy updates reach Core",
+			requestBody: []model.APIExpectedMachineUpdateRequest{
+				{ID: cutil.GetPtr(testEM1.ID.String()), DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)},
+				{ID: cutil.GetPtr(testEM2.ID.String()), DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyInherit)},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusOK,
+			validateResp: func(t *testing.T, body []byte) {
+				want := map[string]cdbm.ExpectedMachineDpuPolicy{
+					testEM1.ID.String(): cdbm.ExpectedMachineDpuPolicyNic,
+					testEM2.ID.String(): cdbm.ExpectedMachineDpuPolicyInherit,
+				}
+				wantMode := map[string]corev1.DpuMode{
+					testEM1.ID.String(): corev1.DpuMode_NIC_MODE,
+					testEM2.ID.String(): corev1.DpuMode_DPU_MODE,
+				}
+				require.NotNil(t, capturedRequest)
+				require.Len(t, capturedRequest.Patches, 2)
+				for _, patch := range capturedRequest.Patches {
+					id := patch.ExpectedMachine.GetId().GetValue()
+					assert.Equal(t, []string{"dpu_mode"}, patch.UpdateMask.Paths)
+					assert.Equal(t, cutil.GetPtr(wantMode[id]), patch.ExpectedMachine.DpuMode)
+				}
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 2)
+				for _, machine := range response {
+					assert.Equal(t, string(want[machine.ID.String()]), machine.DpuPolicy)
+					stored, err := emDAO.Get(ctx, nil, machine.ID, nil, false)
+					require.NoError(t, err)
+					assert.Equal(t, cutil.GetPtr(want[machine.ID.String()]), stored.DpuPolicy)
+				}
+			},
+		},
+		{
 			name: "different credential field sets reject the batch before dispatch",
 			requestBody: []model.APIExpectedMachineUpdateRequest{
 				{ID: cutil.GetPtr(testEM1.ID.String()), DefaultBmcUsername: cutil.GetPtr("first-admin"), DefaultBmcPassword: cutil.GetPtr("first-secret"), Labels: map[string]string{"env": "must-not-change-first"}},
@@ -4631,7 +4925,7 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 		})
 	}
 
-	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 6)
+	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 8)
 	storedEM1, err := emDAO.Get(ctx, nil, testEM1.ID, nil, false)
 	require.NoError(t, err)
 	storedEM2, err := emDAO.Get(ctx, nil, testEM2.ID, nil, false)

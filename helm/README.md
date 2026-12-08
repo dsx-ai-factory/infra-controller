@@ -37,7 +37,22 @@ The chart is designed for production environments where NICo manages the full li
 
 For the full list of required secrets, ConfigMaps, and infrastructure setup steps, see [PREREQUISITES.md](./PREREQUISITES.md).
 
+### Plan the Site Values
+
+Complete these inputs before installing the chart:
+
+- [Pre-setup checklist](../helm-prereqs/README.md#pre-setup-checklist): deployment tools, images, credentials, and per-site files.
+- [Required site configuration](PREREQUISITES.md#6-site-configuration): the Core settings that have no usable site-independent default.
+- [Annotated Core values](../helm-prereqs/values/nico-core.yaml): site TOML, service VIPs, DNS, and boot-artifact images.
+- [Control-plane network requirements and worksheet](../scripts/control-plane-dpu/control-plane-network.md): network-team allocations, SMN routing, and route targets.
+
+The [Quick Start Guide](../docs/getting-started/quick-start.md) brings these
+inputs together for an installation driven by `setup.sh`.
+
 ## Quick Start
+
+The umbrella bundles the `nico-helm-common` library, which supplies shared templates
+and creates no Kubernetes resources.
 
 ```bash
 helm upgrade --install nico ./helm \
@@ -52,6 +67,25 @@ To verify the deployment:
 kubectl get pods -n forge-system
 kubectl get svc -n forge-system
 ```
+
+### Legacy alias namespaces
+
+API and PXE legacy aliases are enabled by default in `forge-system`.
+`--create-namespace` creates only the release namespace. When deploying into
+another namespace, such as `nico-system`, prepare every enabled alias namespace
+before applying its Services. For plain Helm and GitOps deployments, use your
+site's namespace management so each namespace has one owner.
+
+`nico-api.legacyAlias.aliases[].createNamespace` defaults to `false`. Set it to
+`true` only for a new namespace that no other release or GitOps application
+manages. PXE has no namespace creation option: prepare its alias namespaces
+separately or share a namespace explicitly created by an API alias. Enabling API
+aliases alone does not create namespaces.
+
+[`helm-prereqs/setup.sh`](../helm-prereqs/README.md#setup-options) creates missing
+alias namespaces after Core deployment is accepted, without Helm ownership
+metadata. Changing an API alias to `createNamespace: true` later does not
+automatically adopt a setup-created namespace and can fail Helm ownership checks.
 
 ## Configuration
 
@@ -560,8 +594,9 @@ follow the
 ### Upgrading from pre-2.0.0 (carbide/forge naming)
 
 Starting with v2.0.0 the chart defaults changed from the legacy `carbide`/`forge` naming
-to `nico`. A **fresh install** works out of the box with no overrides — all default service
-names, SPIFFE identities, and trust domains are already `nico`-prefixed.
+to `nico`. A **fresh install** uses these names without naming overrides — all default
+service names, SPIFFE identities, and trust domains are already `nico`-prefixed.
+Prepare the [legacy alias namespaces](#legacy-alias-namespaces) before installing.
 
 > **Cutting over to nico naming on an existing site:** if you want to fully migrate an
 > existing site from `carbide`/`forge` naming to `nico` naming rather than preserving the
@@ -569,7 +604,8 @@ names, SPIFFE identities, and trust domains are already `nico`-prefixed.
 >
 > 1. Back up the PostgreSQL database (`pg_dump`).
 > 2. Uninstall the current release (`helm uninstall nico -n forge-system`).
-> 3. Re-install from scratch with the new defaults and your target namespace
+> 3. Prepare the [legacy alias namespaces](#legacy-alias-namespaces), then
+>    re-install from scratch with the new defaults and your target namespace
 >    (`helm upgrade --install nico ./helm -n nico-system --create-namespace -f values-production.yaml`).
 > 4. Restore the database into the new cluster (`pg_restore`).
 >
@@ -677,6 +713,12 @@ This chart includes unit tests using the [helm-unittest](https://github.com/helm
 # Install the plugin (once)
 helm plugin install https://github.com/helm-unittest/helm-unittest.git
 
+# Build dependencies for standalone charts from the source checkout
+helm dependency build helm/charts/nico-api --skip-refresh
+helm dependency build helm/charts/nico-hardware-health --skip-refresh
+helm dependency build helm/charts/nico-pxe --skip-refresh
+helm dependency build helm/charts/nico-ssh-console-rs --skip-refresh
+
 # Run all tests
 helm unittest helm --with-subchart
 
@@ -691,6 +733,23 @@ helm unittest helm/nico-flow
 ```
 
 Test files live in `tests/` directories within each chart. CI runs these tests automatically on every PR.
+
+`cargo make helmupdate` updates and builds dependencies for all Core subcharts.
+Packaged charts already contain their dependencies.
+
+Helm generates each consuming chart's `Chart.lock` from its `Chart.yaml`
+dependencies. When changing a dependency name, version, or repository, the
+developer making that change must run `helm dependency update` for each affected
+chart and include the generated lockfiles in the same PR. For example:
+
+```bash
+helm dependency update helm/charts/nico-api --skip-refresh
+```
+
+Do not edit lockfiles by hand. Changes to template contents keep lockfiles unchanged;
+rerun the dependency build commands above to refresh standalone dependency
+archives. CI uses the committed lockfiles with `helm dependency build`.
+Generated dependency archives (`*.tgz`) are gitignored.
 
 ### PXE runtime regression (manual developer test)
 

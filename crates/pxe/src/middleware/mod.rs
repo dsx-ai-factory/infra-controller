@@ -18,7 +18,6 @@ use std::str::FromStr;
 
 use axum::http::uri::PathAndQuery;
 use axum::http::{Method, Request, Uri, header};
-use axum::response::Response;
 
 pub(super) mod if_range;
 pub(super) mod logging;
@@ -34,8 +33,11 @@ pub(super) async fn normalize_request<B>(mut request: Request<B>) -> Request<B> 
 
     let uri = request.uri_mut();
     if let Some(p_q) = uri.path_and_query() {
-        let path_and_query = p_q.to_string();
-        let removed_duplicated_slashes = path_and_query.as_str().replace("//", "/");
+        let mut removed_duplicated_slashes = p_q.as_str().replace("//", "/");
+        // `PathAndQuery::Display` supplies the slash for a query without a path.
+        if p_q.as_str().starts_with('?') {
+            removed_duplicated_slashes.insert(0, '/');
+        }
         let new_path_and_query = match PathAndQuery::from_str(removed_duplicated_slashes.as_str()) {
             Ok(path_and_query) => path_and_query,
             _ => unreachable!(),
@@ -45,20 +47,8 @@ pub(super) async fn normalize_request<B>(mut request: Request<B>) -> Request<B> 
     request
 }
 
-// Converts content-length -> Content-Length to work with BMC http-download FW 24.07
-pub(super) async fn fix_content_length_header<B>(mut response: Response<B>) -> Response<B> {
-    if let Some(value) = response.headers_mut().remove("content-length") {
-        response.headers_mut().insert("Content-Length", value);
-    }
-
-    response
-}
-
 #[cfg(test)]
 mod test {
-    use std::fs::File;
-    use std::io::Write;
-
     use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::http::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
@@ -74,12 +64,28 @@ mod test {
     use super::*;
     #[tokio::test]
     async fn test_url_normalize() {
-        let request = Request::builder()
-            .uri("http://localhost:8080/api/v0/cloud-init//dpu/user-data")
-            .body(())
-            .unwrap();
-        let result = normalize_request(request).await;
-        assert_eq!(result.uri().path(), "/api/v0/cloud-init/dpu/user-data");
+        check_cases_async(
+            [
+                Case {
+                    scenario: "duplicated path slashes",
+                    input: "http://localhost:8080/api/v0/cloud-init//dpu/user-data",
+                    expect: Yields("/api/v0/cloud-init/dpu/user-data".to_string()),
+                },
+                Case {
+                    scenario: "query without an explicit path retains its leading slash",
+                    input: "http://localhost:8080?buildarch=0",
+                    expect: Yields("/?buildarch=0".to_string()),
+                },
+            ],
+            |uri| async move {
+                let request = Request::builder().uri(uri).body(()).unwrap();
+                let result = normalize_request(request).await;
+                Ok::<_, std::convert::Infallible>(
+                    result.uri().path_and_query().unwrap().as_str().to_string(),
+                )
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -147,39 +153,6 @@ mod test {
             },
         )
         .await;
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_content_length_header() -> Result<(), Box<dyn std::error::Error>> {
-        let tmp_dir = TempDir::new()?;
-        let file_path = tmp_dir.path().join("file.txt");
-        let mut tmp_file = File::create(file_path)?;
-        writeln!(tmp_file, "Hello, this is the simulated file content!")?;
-        let _ = tmp_file.set_len(42);
-
-        let app = Router::new().nest_service(
-            "/public",
-            ServeDir::new(tmp_dir.path()).with_buf_chunk_size(1024 * 1024 * 10 /* 10 MiB*/),
-        );
-
-        // Simulating a GET request
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/public/file.txt")
-                    .body(Body::empty())?,
-            )
-            .await?;
-
-        // Validate Response Status Code
-        assert_eq!(response.status(), StatusCode::OK);
-
-        // Validate Response Headers
-        assert_eq!(response.headers().get("Content-Length").unwrap(), "42");
-
-        let _ = tmp_dir.close();
 
         Ok(())
     }

@@ -403,10 +403,10 @@ mod tests {
                     state.update_service_state.dpu_os_status().unwrap().image,
                     Some(expected)
                 );
-                assert_eq!(
-                    state.update_service_state.dpu_boot_progress(true).unwrap()["LastState"],
-                    "OSRunning"
-                );
+                assert!(matches!(
+                    state.update_service_state.dpu_boot_progress(true),
+                    Some(crate::state::bluefield::bfb::DpuBootProgress::Running(_))
+                ));
             }
             assert_eq!(
                 state

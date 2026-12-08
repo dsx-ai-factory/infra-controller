@@ -272,7 +272,7 @@ it, set `nico-api.nvSwitchTls.nicoClient.enabled: false`.
 
 ## 6. Site Configuration
 
-`nico-api` **exits at startup** if resource pools are not defined. You must set `nico-api.siteConfig.enabled: true` and provide a `nicoApiSiteConfig` TOML value that includes at minimum the four required pool definitions.
+`nico-api` **exits at startup** if resource pools are not defined. Include the four required pool definitions in the site TOML. Set `nico-api.siteConfig.enabled: true` and supply `nicoApiSiteConfig` to have Helm create the ConfigMap, or [manage the site ConfigMap externally](../docs/configuration/secrets-storage.md).
 
 ```yaml
 nico-api:
@@ -283,6 +283,9 @@ nico-api:
       enable_route_servers = true
       initial_domain_name = "site.example.com"
       sitename = "site"
+
+      [dpf]
+      enabled = false
 
       # All four pools are required.
       [pools.lo-ip]
@@ -303,6 +306,8 @@ nico-api:
 ```
 
 Adjust pool ranges to match your site's address plan. A fully annotated example with all available options is at [`helm/examples/nico-api-site-config.toml`](examples/nico-api-site-config.toml).
+
+The example configurations disable DPF. To enable it, set `[dpf].enabled = true` in the site TOML, install the DPF operator, and grant Core access to DPF resources. Set `nico-api.dpf.rbacCreate: true` to have Helm create the Role and RoleBinding in the operator namespace. See [DPF setup](../docs/manuals/dpf.md) for the supported operator and installation procedure.
 
 ### Admin client certificates
 
@@ -369,9 +374,9 @@ Several NICo services require direct network connectivity to bare metal hosts. E
 
 - **nico-dhcp** and **nico-pxe** need layer 2 network access to the bare metal hosts they manage. These services must be able to send and receive broadcast traffic on the provisioning network.
 - **nico-dns** must be reachable by managed machines for DNS resolution. Configure your network so that provisioned hosts use the `nico-dns` service as their DNS server.
-- **NTP**: Managed machines require access to an NTP server for time synchronization. Provide NTP through your existing infrastructure (e.g., datacenter NTP servers, host-level `chronyd`, or a cloud time source). Configure the NTP server address in your DHCP settings (`nico-ntpserver` in the Kea config).
+- **NTP**: Managed machines require reachable NTP servers for time synchronization. Use site NTP servers or the bundled `nico-ntp` service. Set `nico-dhcp.config.kea.hookParameters.ntpServer` to comma-separated reachable IPv4 NTP addresses for the Kea DHCPv4 option 42 fallback when `siteConfig.ntp_servers` is empty. Refer to [Configure NTP for DHCP Clients](../docs/provisioning/ip-and-network-configuration.md#configure-ntp-for-dhcp-clients) for the separate Kea DHCPv6 and DPU-local DHCP settings.
 - **Recursive DNS**: Managed machines need a recursive DNS resolver that can forward internal queries (e.g., `*.nico.local`) to `nico-dns` and external queries to upstream DNS. You can either configure your existing resolver with the appropriate forwarding rules, or enable the bundled `unbound` subchart (`unbound.enabled: true`) which comes pre-configured for this layered DNS architecture.
-- **Service DNS zones**: DPU agents, host PXE loaders, and other in-band components resolve a set of well-known hostnames in the `.forge` and `.nico` zones at runtime. Several of these are compiled into DPU agent binaries and cannot be changed without rebuilding. Stock agents query `carbide-pxe.forge`, `carbide-ntp.forge`, and `socks.forge`, and connect to the API at `carbide-api.forge` by default; the `nico-pxe.nico`, `nico-ntp.nico`, `socks.nico`, and `nico-api.nico` names apply only to images rebuilt with the rebranded names. The names the deployed agents query must resolve from the OOB/admin management network before NICo services are started. Refer to [DNS Service Endpoints](../docs/configuration/dns-service-endpoints.md) for the full list of hostnames, ports, and configuration instructions.
+- **Service DNS zones**: DPU agents, host PXE loaders, and other in-band components resolve a set of well-known hostnames in the `.forge` and `.nico` zones at runtime. Several of these are compiled into DPU agent binaries and cannot be changed without rebuilding. Stock agents query `carbide-pxe.forge`, `carbide-ntp.forge`, and `socks.forge`, and connect to the API at `carbide-api.forge` by default; the `nico-pxe.nico`, `socks.nico`, and `nico-api.nico` names apply only to images rebuilt with the rebranded names. The names the deployed agents query must resolve from the OOB/admin management network before NICo services are started. Refer to [DNS Service Endpoints](../docs/configuration/dns-service-endpoints.md) for the full list of hostnames, ports, and configuration instructions.
 - If you are using **MetalLB** or a similar load balancer for bare metal environments, configure `LoadBalancer` services via the `externalService` settings in each subchart's values. For example:
 
 ```yaml

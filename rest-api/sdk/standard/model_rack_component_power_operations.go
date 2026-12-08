@@ -180,9 +180,7 @@ func (o *RackComponentPowerOperations) UnmarshalJSON(data []byte) (err error) {
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
 		"actions",
-		"actionsError",
 		"tasks",
-		"tasksError",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -193,15 +191,16 @@ func (o *RackComponentPowerOperations) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"actionsError": {},
-		"tasksError":   {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["actionsError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "actionsError")
+	}
+	if _, exists := allProperties["tasksError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "tasksError")
 	}
 
 	varRackComponentPowerOperations := _RackComponentPowerOperations{}

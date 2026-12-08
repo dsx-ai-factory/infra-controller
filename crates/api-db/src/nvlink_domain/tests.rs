@@ -3,22 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use model::nvlink_domain::NvLinkDomainMember;
-use model::rack_type::RackCapabilityType;
+use model::nvlink_domain::{NvLinkDomainMember, NvLinkDomainMemberType};
 
 use super::*;
+use crate::TransactionVending as _;
 
 async fn inventory(pool: &sqlx::PgPool) -> NvLinkDomain {
     sqlx::raw_sql(
         r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
         VALUES ('group', 'topology', '[{"rack_id":"rack","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","cartridge_index":0},
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-2","cartridge_index":1},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-2","cartridge_index":1}]},
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","position":0},
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-2","position":1},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-2","position":1}]},
         {"rack_id":"rack-2","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-3","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-3","cartridge_index":0}]}]');"#,
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-3","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-3","position":0}]}]');"#,
     )
     .execute(pool)
     .await
@@ -31,12 +31,12 @@ async fn inventory(pool: &sqlx::PgPool) -> NvLinkDomain {
             NvLinkDomainMember {
                 rack_index: 0,
                 slot_index: 0,
-                component_type: RackCapabilityType::Compute,
+                component_type: NvLinkDomainMemberType::Compute,
             },
             NvLinkDomainMember {
                 rack_index: 0,
                 slot_index: 0,
-                component_type: RackCapabilityType::Switch,
+                component_type: NvLinkDomainMemberType::Switch,
             },
         ],
     }
@@ -45,13 +45,31 @@ async fn inventory(pool: &sqlx::PgPool) -> NvLinkDomain {
 #[crate::sqlx_test]
 async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
     let domain = inventory(&pool).await;
-    let mut txn = pool.begin().await.unwrap();
-    create(&mut txn, &domain).await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
+    // Record the order of the individual inserts before the read query applies its own ordering.
+    sqlx::query("ALTER TABLE nvlink_domain_members ADD COLUMN insert_sequence bigint GENERATED ALWAYS AS IDENTITY")
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+    let mut reversed = domain.clone();
+    reversed.members.reverse();
+    create(&mut txn, &reversed).await.unwrap();
+    let inserted: Vec<String> = sqlx::query_scalar(
+        "SELECT component_type FROM nvlink_domain_members WHERE domain_id = $1 ORDER BY insert_sequence",
+    )
+    .bind(domain.id)
+    .fetch_all(&mut *txn)
+    .await
+    .unwrap();
+    assert_eq!(inserted, ["Compute", "Switch"]);
     txn.commit().await.unwrap();
     assert_eq!(
         find_by_ids(&pool, &[Uuid::new_v4(), domain.id, domain.id])
             .await
-            .unwrap(),
+            .unwrap()
+            .into_iter()
+            .map(|record| record.domain)
+            .collect::<Vec<_>>(),
         vec![domain.clone()]
     );
     assert_eq!(
@@ -71,7 +89,7 @@ async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
         .await
         .unwrap();
     for clear in [false, true] {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let result = if clear {
             crate::expected_rack_group::clear(&mut txn).await
         } else {
@@ -84,7 +102,7 @@ async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
         ));
         txn.rollback().await.unwrap();
     }
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let mut group =
         crate::expected_rack_group::find_by_rack_group_id(&mut txn, &domain.rack_group_id)
             .await
@@ -111,7 +129,7 @@ async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
     ));
     txn.rollback().await.unwrap();
 
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     delete(&mut txn, domain.id).await.unwrap();
     assert!(matches!(
         delete(&mut txn, domain.id).await,
@@ -130,17 +148,17 @@ async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
             NvLinkDomainMember {
                 rack_index: 1,
                 slot_index: 0,
-                component_type: RackCapabilityType::Compute,
+                component_type: NvLinkDomainMemberType::Compute,
             },
             NvLinkDomainMember {
                 rack_index: 1,
                 slot_index: 0,
-                component_type: RackCapabilityType::Switch,
+                component_type: NvLinkDomainMemberType::Switch,
             },
         ],
         ..replacement
     };
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     create(&mut txn, &peer).await.unwrap();
     txn.commit().await.unwrap();
     assert_eq!(
@@ -155,38 +173,50 @@ async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn membership_storage_constraints(pool: sqlx::PgPool) {
     let domain = inventory(&pool).await;
-    type Mutation = fn(&mut NvLinkDomain);
-    let cases: &[(&str, Mutation)] = &[
-        ("unknown group", |d| {
-            d.rack_group_id = RackGroupId::new("unknown")
-        }),
-        ("power shelf", |d| {
-            d.members[0].component_type = RackCapabilityType::PowerShelf
-        }),
-    ];
-    for (name, mutate) in cases {
-        let mut request = domain.clone();
-        mutate(&mut request);
-        let mut txn = pool.begin().await.unwrap();
-        assert!(create(&mut txn, &request).await.is_err(), "{name}");
-        txn.rollback().await.unwrap();
-        assert!(find_ids(&pool, None).await.unwrap().is_empty());
-    }
+    let mut request = domain.clone();
+    request.rack_group_id = RackGroupId::new("unknown");
+    let mut txn = pool.txn_begin().await.unwrap();
+    assert!(matches!(
+        create(&mut txn, &request).await,
+        Err(DatabaseError::NotFoundError { .. })
+    ));
+    txn.rollback().await.unwrap();
+    assert!(find_ids(&pool, None).await.unwrap().is_empty());
+
+    let mut txn = pool.txn_begin().await.unwrap();
+    create(&mut txn, &domain).await.unwrap();
+    let error = sqlx::query("INSERT INTO nvlink_domain_members (domain_id, rack_group_id, rack_index, slot_index, component_type) VALUES ($1, $2, 0, 0, 'PowerShelf')")
+        .bind(domain.id)
+        .bind(&domain.rack_group_id)
+        .execute(&mut *txn)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    txn.rollback().await.unwrap();
+    assert!(find_ids(&pool, None).await.unwrap().is_empty());
 
     // Storage accepts declared positions without resolving RackGroup inventory.
     let declaration = NvLinkDomain {
         members: vec![NvLinkDomainMember {
             rack_index: 99,
             slot_index: u32::MAX,
-            component_type: RackCapabilityType::Compute,
+            component_type: NvLinkDomainMemberType::Compute,
         }],
         ..domain
     };
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     create(&mut txn, &declaration).await.unwrap();
     txn.commit().await.unwrap();
     assert_eq!(
-        find_by_ids(&pool, &[declaration.id]).await.unwrap(),
+        find_by_ids(&pool, &[declaration.id])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|record| record.domain)
+            .collect::<Vec<_>>(),
         vec![declaration]
     );
 }
@@ -194,9 +224,9 @@ async fn membership_storage_constraints(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn concurrent_claims_are_atomic(pool: sqlx::PgPool) {
     let domain = inventory(&pool).await;
-    let mut first = pool.begin().await.unwrap();
+    let mut first = pool.txn_begin().await.unwrap();
     create(&mut first, &domain).await.unwrap();
-    let mut second = pool.begin().await.unwrap();
+    let mut second = pool.txn_begin().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *second)
         .await
@@ -239,21 +269,29 @@ async fn concurrent_claims_are_atomic(pool: sqlx::PgPool) {
     ));
     assert_eq!(find_ids(&pool, None).await.unwrap(), vec![domain.id]);
     assert_eq!(
-        find_by_ids(&pool, &[domain.id]).await.unwrap(),
+        find_by_ids(&pool, &[domain.id])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|record| record.domain)
+            .collect::<Vec<_>>(),
         vec![domain]
     );
 }
 
 #[crate::sqlx_test]
 async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
-    use sqlx::Acquire;
-
     let domain = inventory(&pool).await;
-    sqlx::raw_sql("DROP TABLE nvlink_domain_members; DROP TABLE nvlink_domains;")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let mut txn = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "DROP TABLE nvlink_domain_members, nvlink_domains,
+        nvlink_domain_controller_iteration_ids, nvlink_domain_controller_queued_objects,
+        nvlink_domain_state_history;
+        DROP FUNCTION nvlink_domain_state_history_keep_limit();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     sqlx::raw_sql(include_str!(
         "../../migrations/20261014011133_expected_nvlink_domains.sql"
     ))
@@ -263,7 +301,7 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
     sqlx::raw_sql("INSERT INTO expected_nvlink_domains (id, rack_group_id) VALUES ('12345678-1234-5678-90ab-cdef01234567', 'group');
         INSERT INTO expected_nvlink_domain_members (domain_id, bmc_mac_address) VALUES ('12345678-1234-5678-90ab-cdef01234567', '00:11:22:33:44:55');")
         .execute(&mut *txn).await.unwrap();
-    let mut attempt = txn.begin().await.unwrap();
+    let mut attempt = crate::Transaction::begin_inner(&mut txn).await.unwrap();
     let error = sqlx::raw_sql(include_str!(
         "../../migrations/20261111000712_nvlink_domain_positions.sql"
     ))
@@ -293,8 +331,17 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
     .unwrap();
     create(&mut txn, &domain).await.unwrap();
     txn.commit().await.unwrap();
-    assert_eq!(
-        find_by_ids(&pool, &[domain.id]).await.unwrap(),
-        vec![domain]
-    );
+    sqlx::raw_sql(include_str!(
+        "../../migrations/20261113203000_nvlink_domain_controller.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let [record]: [_; 1] = find_by_ids(&pool, &[domain.id])
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(record.domain, domain);
+    assert!(record.controller_state.is_none());
 }

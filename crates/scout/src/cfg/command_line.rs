@@ -39,7 +39,7 @@ impl std::fmt::Display for Mode {
     }
 }
 #[derive(Clone, Parser)]
-#[clap(name = env!("CARGO_BIN_NAME"))]
+#[clap(name = "forge-scout")]
 pub(crate) struct Options {
     #[clap(long, default_value = "false", help = "Print version number and exit")]
     pub(crate) version: bool,

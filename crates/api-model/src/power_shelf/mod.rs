@@ -57,8 +57,26 @@ pub struct PowerShelfConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PowerShelfStatus {
     pub shelf_name: String,
-    pub power_state: String,   // "on", "off", "standby"
+    /// Last saved power state. The power-shelf state controller writes `on`,
+    /// `off`, `poweringon`, `poweringoff`, `paused`, `reset`, or `unknown`.
+    /// Skipped or failed polls and component-manager responses without a state
+    /// leave the saved value unchanged. An explicit `unknown` is an observation.
+    /// `PowerShelf::status` is `None` until an observation is saved.
+    pub power_state: String,
     pub health_status: String, // "ok", "warning", "critical"
+}
+
+/// A rack reprovisioning request that the power shelf controller consumed
+/// without entering `ReProvisioning`, because
+/// `power_shelf_state_controller.rack_firmware_reprovisioning_enabled` was
+/// false.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowerShelfRackReprovisioningSkip {
+    /// `requested_at` of the skipped `PowerShelfReprovisionRequest`, which
+    /// identifies the rack maintenance request that the shelf did not run.
+    pub requested_at: DateTime<Utc>,
+    /// Why the shelf skipped the request.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +135,13 @@ pub struct PowerShelf {
     /// `ReProvisioning::WaitingForRackFirmwareUpgrade`.
     pub firmware_upgrade_status: Option<crate::rack::RackFirmwareUpgradeStatus>,
 
+    /// The last rack reprovisioning request skipped while rack firmware
+    /// reprovisioning was disabled. Written when the Ready handler consumes
+    /// such a request and cleared when a later request is admitted with the
+    /// feature enabled. Stored in its own column so `status` keeps the shape
+    /// that earlier binaries decode.
+    pub rack_firmware_reprovisioning_skip: Option<PowerShelfRackReprovisioningSkip>,
+
     // Columns for these exist, but are unused in rust code
     // pub created: DateTime<Utc>,
     // pub updated: DateTime<Utc>,
@@ -151,6 +176,9 @@ impl<'r> FromRow<'r, PgRow> for PowerShelf {
             .try_get::<Option<sqlx::types::Json<HealthReportSources>>, _>("health_reports")?
             .map(|j| j.0)
             .unwrap_or_default();
+        let rack_firmware_reprovisioning_skip: Option<
+            sqlx::types::Json<PowerShelfRackReprovisioningSkip>,
+        > = row.try_get("rack_firmware_reprovisioning_skip")?;
         let labels: sqlx::types::Json<HashMap<String, String>> = row.try_get("labels")?;
         let metadata = Metadata {
             name: row.try_get("name")?,
@@ -181,6 +209,7 @@ impl<'r> FromRow<'r, PgRow> for PowerShelf {
             power_shelf_maintenance_requested: power_shelf_maintenance_requested.map(|r| r.0),
             power_shelf_reprovisioning_requested: power_shelf_reprovisioning_requested.map(|r| r.0),
             firmware_upgrade_status: firmware_upgrade_status.map(|j| j.0),
+            rack_firmware_reprovisioning_skip: rack_firmware_reprovisioning_skip.map(|j| j.0),
             health_reports,
         })
     }
@@ -219,11 +248,23 @@ pub enum PowerShelfMaintenanceOperation {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct PowerShelfMaintenanceRequest {
+    /// Durable CM action reference, retained by admitted controller state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<uuid::Uuid>,
     pub requested_at: DateTime<Utc>,
     pub initiator: String,
     pub operation: PowerShelfMaintenanceOperation,
+}
+
+// Log correlation is not request identity: legacy controllers may omit it.
+impl PartialEq for PowerShelfMaintenanceRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.requested_at == other.requested_at
+            && self.initiator == other.initiator
+            && self.operation == other.operation
+    }
 }
 
 /// Set by an external entity (typically rack maintenance) to request power-shelf
@@ -638,6 +679,7 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         let request = |operation| PowerShelfMaintenanceRequest {
+            action_id: None,
             requested_at: now,
             initiator: "operator (TICKET-1)".to_string(),
             operation,
@@ -866,8 +908,8 @@ mod tests {
 
     #[test]
     fn status_round_trips_through_json() {
-        // PowerShelfStatus round-trips across each power/health string the field is
-        // documented to hold, plus empty strings.
+        // `PowerShelfStatus` round-trips representative power and health strings,
+        // including `standby` and empty strings accepted by the stored format.
         scenarios!(
             run = |status: PowerShelfStatus| {
                 let serialized = serde_json::to_string(&status).map_err(drop)?;

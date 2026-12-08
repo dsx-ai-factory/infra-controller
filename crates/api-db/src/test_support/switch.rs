@@ -105,7 +105,7 @@ async fn ensure_network_segments(txn: &mut PgConnection) -> Result<(), DatabaseE
 /// Reusing the same seed in the same database or transaction will collide with
 /// the deterministic BMC and NVOS MAC addresses and switch ID.
 pub async fn create_seeded_discovered(
-    txn: &mut PgConnection,
+    txn: &mut crate::Transaction<'_>,
     seed: u8,
     name: &str,
 ) -> Result<Switch, DatabaseError> {
@@ -141,7 +141,7 @@ pub async fn create_seeded_discovered(
     )
     .await?;
 
-    let admin_segments = network_segment::admin(txn).await?;
+    let admin_segments = network_segment::admin(&mut *txn).await?;
     machine_interface::create(
         txn,
         &admin_segments,
@@ -152,7 +152,7 @@ pub async fn create_seeded_discovered(
     )
     .await?;
 
-    let underlay = network_segment::find_by_name(txn, "UNDERLAY").await?;
+    let underlay = network_segment::find_by_name(&mut *txn, "UNDERLAY").await?;
     let bmc_interface = machine_interface::create(
         txn,
         std::slice::from_ref(&underlay),

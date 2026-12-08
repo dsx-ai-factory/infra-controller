@@ -27,7 +27,7 @@ var _ MappedNullable = &MeasuredBootTrustedMachine{}
 type MeasuredBootTrustedMachine struct {
 	// Unique approval ID.
 	ApprovalId string `json:"approvalId"`
-	// Machine UUID, or `*` when the approval applies to all Machines.
+	// Machine ID, or `*` when the approval applies to all Machines.
 	MachineId string `json:"machineId"`
 	// Whether the approval is consumed once or persists for future reports.
 	ApprovalType string `json:"approvalType"`
@@ -239,7 +239,6 @@ func (o *MeasuredBootTrustedMachine) UnmarshalJSON(data []byte) (err error) {
 		"approvalType",
 		"pcrRegisters",
 		"comments",
-		"created",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -254,6 +253,9 @@ func (o *MeasuredBootTrustedMachine) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["created"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "created")
 	}
 
 	varMeasuredBootTrustedMachine := _MeasuredBootTrustedMachine{}

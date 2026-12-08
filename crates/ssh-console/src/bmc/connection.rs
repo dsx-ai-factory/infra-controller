@@ -17,6 +17,7 @@
 
 use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -32,8 +33,9 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::bmc::client_pool::BmcPoolMetrics;
 use crate::bmc::connection_impl;
 use crate::bmc::connection_impl::{ipmi, ssh};
+use crate::bmc::console_spec::ConsoleSpec;
 use crate::bmc::message_proxy::{ToBmcMessage, ToFrontendMessage};
-use crate::bmc::vendor::{BmcVendor, BmcVendorDetectionError, SshBmcVendor};
+use crate::bmc::vendor::{BmcVendor, BmcVendorDetectionError};
 use crate::config::{Config, ConfigError};
 use crate::shutdown_handle::ShutdownHandle;
 
@@ -111,27 +113,22 @@ pub(super) async fn lookup(
     }) {
         let machine_id = MachineId::from_str(&override_bmc.machine_id)
             .map_err(|e| LookupError::Config(ConfigError::InvalidBmcOverrideMachineId(e)))?;
-        let connection_details = match override_bmc.bmc_vendor {
-            BmcVendor::Ssh(ssh_bmc_vendor) => {
-                ConnectionDetails::Ssh(Arc::new(ssh::ConnectionDetails {
-                    machine_id,
-                    addr: config
-                        .override_bmc_ssh_addr(override_bmc.addr().port())
-                        .await?
-                        .unwrap_or(override_bmc.addr()),
-                    user: override_bmc.user,
-                    password: override_bmc.password,
-                    ssh_key_path: override_bmc.ssh_key_path,
-                    bmc_vendor: ssh_bmc_vendor,
-                }))
-            }
-            BmcVendor::Ipmi(_) => ConnectionDetails::Ipmi(Arc::new(ipmi::ConnectionDetails {
-                machine_id,
-                addr: override_bmc.addr(),
-                user: override_bmc.user,
-                password: override_bmc.password,
-            })),
+        let default_addr = override_bmc.addr();
+        let spec = override_bmc.bmc_vendor.console_spec();
+        let addr = match &spec {
+            ConsoleSpec::SshShell(_) | ConsoleSpec::SshDirect { .. } => config
+                .override_bmc_ssh_addr(default_addr.port())
+                .await?
+                .unwrap_or(default_addr),
+            ConsoleSpec::IpmiSol { .. } | ConsoleSpec::None { .. } => default_addr,
         };
+        let target = EndpointTarget {
+            machine_id,
+            user: override_bmc.user,
+            password: override_bmc.password,
+            ssh_key_path: override_bmc.ssh_key_path,
+        };
+        let connection_details = ConnectionDetails::from_spec(target, addr, spec)?;
         tracing::info!(
             %machine_or_instance_id,
             bmc_address = %connection_details.addr(),
@@ -174,8 +171,10 @@ pub(super) async fn lookup(
         port: _,
         ssh_port: _,
         serial_console_ssh_port,
+        serial_console_ipmi_port,
         ipmi_port,
         vendor,
+        console_spec,
     } = carbide_api_client
         .get_bmc_meta_data(forge::BmcMetaDataGetRequest {
             machine_id: Some(machine_id),
@@ -189,32 +188,40 @@ pub(super) async fn lookup(
             tonic_status,
         })?;
 
-    let bmc_vendor =
-        BmcVendor::detect_from_api_vendor(vendor.as_deref().unwrap_or_default(), &machine_id)
-            .map_err(|error| LookupError::BmcVendorDetection { machine_id, error })?;
+    let spec = match console_spec {
+        Some(proto_spec) => ConsoleSpec::try_from(proto_spec)
+            .map_err(|reason| LookupError::InvalidBmcMetadata { reason })?,
+        None => {
+            BmcVendor::detect_from_api_vendor(vendor.as_deref().unwrap_or_default(), &machine_id)
+                .map_err(|error| LookupError::BmcVendorDetection { machine_id, error })?
+                .console_spec()
+        }
+    };
 
     let ip: IpAddr = ip.parse().map_err(|e| LookupError::InvalidBmcMetadata {
         reason: format!("Error parsing IP address {ip:?}: {e:?}"),
     })?;
 
-    let port = match &bmc_vendor {
-        BmcVendor::Ssh(ssh_bmc_vendor) => nonzero_serial_console_ssh_port(serial_console_ssh_port)
-            .map_err(|e| LookupError::InvalidBmcMetadata {
-                reason: format!("invalid SSH serial-console port: {e:?}"),
-            })?
-            .or(config.override_bmc_ssh_port)
-            .unwrap_or(match ssh_bmc_vendor {
-                SshBmcVendor::Dpu => 2200,
-                _ => 22,
-            }),
-        BmcVendor::Ipmi(_) => ipmi_port
-            .map(u16::try_from)
-            .transpose()
-            .map_err(|e| LookupError::InvalidBmcMetadata {
-                reason: format!("invalid ipmi port: {e:?}"),
-            })?
-            .or(config.override_ipmi_port)
-            .unwrap_or(623),
+    let explored_ssh_port = nonzero_serial_console_ssh_port(serial_console_ssh_port)
+        .map_err(|e| LookupError::InvalidBmcMetadata {
+            reason: format!("invalid SSH serial-console port: {e:?}"),
+        })?
+        .or(config.override_bmc_ssh_port);
+    let explored_ipmi_port = serial_console_ipmi_port
+        .filter(|port| (1..=u32::from(u16::MAX)).contains(port))
+        .or(ipmi_port)
+        .map(u16::try_from)
+        .transpose()
+        .map_err(|e| LookupError::InvalidBmcMetadata {
+            reason: format!("invalid ipmi port: {e:?}"),
+        })?
+        .or(config.override_ipmi_port);
+
+    let Some(port) = resolve_spec_port(&spec, explored_ssh_port, explored_ipmi_port) else {
+        let ConsoleSpec::None { reason } = spec else {
+            unreachable!("only ConsoleSpec::None lacks a port");
+        };
+        return Err(LookupError::ConsoleUnsupported { machine_id, reason });
     };
 
     let addr = if let Some(override_ssh_addr) = config.override_bmc_ssh_addr(port).await? {
@@ -228,26 +235,36 @@ pub(super) async fn lookup(
         SocketAddr::new(ip, port)
     };
 
-    let connection_details = match bmc_vendor {
-        BmcVendor::Ssh(ssh_bmc_vendor) => {
-            ConnectionDetails::Ssh(Arc::new(ssh::ConnectionDetails {
-                machine_id,
-                addr,
-                user,
-                password,
-                ssh_key_path: None,
-                bmc_vendor: ssh_bmc_vendor,
-            }))
-        }
-        BmcVendor::Ipmi(_) => ConnectionDetails::Ipmi(Arc::new(ipmi::ConnectionDetails {
+    ConnectionDetails::from_spec(
+        EndpointTarget {
             machine_id,
-            addr,
             user,
             password,
-        })),
-    };
+            ssh_key_path: None,
+        },
+        addr,
+        spec,
+    )
+}
 
-    Ok(connection_details)
+struct EndpointTarget {
+    machine_id: MachineId,
+    user: String,
+    password: String,
+    ssh_key_path: Option<PathBuf>,
+}
+
+fn resolve_spec_port(
+    spec: &ConsoleSpec,
+    ssh_port_override: Option<u16>,
+    ipmi_port_override: Option<u16>,
+) -> Option<u16> {
+    match spec {
+        ConsoleSpec::SshShell(shell) => Some(ssh_port_override.unwrap_or(shell.port.get())),
+        ConsoleSpec::SshDirect { port } => Some(ssh_port_override.unwrap_or(port.get())),
+        ConsoleSpec::IpmiSol { port, .. } => Some(ipmi_port_override.unwrap_or(port.get())),
+        ConsoleSpec::None { .. } => None,
+    }
 }
 
 fn nonzero_serial_console_ssh_port(
@@ -259,7 +276,7 @@ fn nonzero_serial_console_ssh_port(
 }
 
 #[derive(thiserror::Error, Debug)]
-pub(super) enum LookupError {
+pub(crate) enum LookupError {
     #[error("configuration error: {0}")]
     Config(#[from] ConfigError),
     #[error("error looking up instance ID {instance_id}: {tonic_status}")]
@@ -277,6 +294,11 @@ pub(super) enum LookupError {
     BmcVendorDetection {
         machine_id: MachineId,
         error: BmcVendorDetectionError,
+    },
+    #[error("serial console is unsupported for machine {machine_id}: {reason}")]
+    ConsoleUnsupported {
+        machine_id: MachineId,
+        reason: String,
     },
     #[error("error calling forge.GetBmcMetaData for {machine_id}: {tonic_status}")]
     BmcMetaDataLookup {
@@ -339,6 +361,49 @@ pub(super) enum ConnectionDetails {
 }
 
 impl ConnectionDetails {
+    fn from_spec(
+        target: EndpointTarget,
+        addr: SocketAddr,
+        spec: ConsoleSpec,
+    ) -> Result<Self, LookupError> {
+        let EndpointTarget {
+            machine_id,
+            user,
+            password,
+            ssh_key_path,
+        } = target;
+        match spec {
+            ConsoleSpec::SshShell(shell) => Ok(Self::Ssh(Arc::new(ssh::ConnectionDetails {
+                machine_id,
+                addr,
+                user,
+                password,
+                ssh_key_path,
+                shell: Some(shell),
+            }))),
+            ConsoleSpec::SshDirect { .. } => Ok(Self::Ssh(Arc::new(ssh::ConnectionDetails {
+                machine_id,
+                addr,
+                user,
+                password,
+                ssh_key_path,
+                shell: None,
+            }))),
+            ConsoleSpec::IpmiSol { escape_filter, .. } => {
+                Ok(Self::Ipmi(Arc::new(ipmi::ConnectionDetails {
+                    machine_id,
+                    addr,
+                    user,
+                    password,
+                    escape_filter,
+                })))
+            }
+            ConsoleSpec::None { reason } => {
+                Err(LookupError::ConsoleUnsupported { machine_id, reason })
+            }
+        }
+    }
+
     pub(super) fn addr(&self) -> SocketAddr {
         match self {
             ConnectionDetails::Ssh(s) => s.addr,
@@ -427,7 +492,12 @@ impl Default for AtomicConnectionState {
 
 #[cfg(test)]
 mod tests {
-    use super::nonzero_serial_console_ssh_port;
+    use std::net::Ipv4Addr;
+    use std::num::NonZeroU16;
+
+    use carbide_uuid::machine::{MachineIdSource, MachineType};
+
+    use super::*;
 
     #[test]
     fn validates_serial_console_ssh_port() {
@@ -439,5 +509,52 @@ mod tests {
             Some(u16::MAX)
         );
         assert!(nonzero_serial_console_ssh_port(Some(u32::from(u16::MAX) + 1)).is_err());
+    }
+
+    #[test]
+    fn from_spec_resolves_port_overrides_and_rejects_none_spec() {
+        let machine_id = MachineId::new(MachineIdSource::Tpm, [1; 32], MachineType::Host);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let direct_spec = ConsoleSpec::SshDirect {
+            port: NonZeroU16::new(2200).unwrap(),
+        };
+        assert_eq!(
+            resolve_spec_port(&direct_spec, Some(2222), None),
+            Some(2222)
+        );
+        assert_eq!(resolve_spec_port(&direct_spec, None, None), Some(2200));
+
+        let direct = ConnectionDetails::from_spec(
+            EndpointTarget {
+                machine_id,
+                user: "root".to_string(),
+                password: "pw".to_string(),
+                ssh_key_path: None,
+            },
+            SocketAddr::new(ip, 2222),
+            direct_spec,
+        )
+        .expect("ssh direct builds");
+        assert_eq!(direct.addr(), SocketAddr::new(ip, 2222));
+
+        let none_spec = ConsoleSpec::None {
+            reason: "no transport".to_string(),
+        };
+        assert_eq!(resolve_spec_port(&none_spec, Some(2222), Some(623)), None);
+        let err = ConnectionDetails::from_spec(
+            EndpointTarget {
+                machine_id,
+                user: "root".to_string(),
+                password: "pw".to_string(),
+                ssh_key_path: None,
+            },
+            SocketAddr::new(ip, 22),
+            none_spec,
+        )
+        .expect_err("ConsoleSpec::None must fail lookup");
+        assert!(matches!(
+            err,
+            LookupError::ConsoleUnsupported { reason, .. } if reason == "no transport"
+        ));
     }
 }

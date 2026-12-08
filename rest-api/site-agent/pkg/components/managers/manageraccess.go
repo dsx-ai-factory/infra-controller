@@ -6,6 +6,7 @@ package managers
 import (
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/bootstrap"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/coregrpc"
+	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/dhcpoptionset"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/dpuextensionservice"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/expectedmachine"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/expectedpowershelf"
@@ -23,6 +24,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/nvlinklogicalpartition"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/operatingsystem"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/site"
+	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/siteprefix"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/sku"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/spectrumxpartition"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/sshkeygroup"
@@ -82,6 +84,11 @@ func (m *Manager) VpcPeering() *vpcpeering.API {
 // SpectrumXPartition - Add spectrumxpartition manager instance here
 func (m *Manager) SpectrumXPartition() *spectrumxpartition.API {
 	return spectrumxpartition.NewSpectrumXPartitionManager(m.Data.EB, m.API, m.Conf)
+}
+
+// DhcpOptionSet - Add dhcpoptionset manager instance here
+func (m *Manager) DhcpOptionSet() *dhcpoptionset.API {
+	return dhcpoptionset.NewDhcpOptionSetManager(m.Data.EB, m.API, m.Conf)
 }
 
 // Carbide manager instance here
@@ -187,4 +194,9 @@ func (m *Manager) FlowGrpc() *flowgrpc.API {
 // TenantIdentity - Add TenantIdentity Manager instance here
 func (m *Manager) TenantIdentity() *tenantidentity.API {
 	return tenantidentity.NewTenantIdentityManager(m.Data.EB, m.API, m.Conf)
+}
+
+// SitePrefix returns the inventory-only SitePrefix manager.
+func (m *Manager) SitePrefix() *siteprefix.API {
+	return siteprefix.NewSitePrefixManager(m.Data.EB, m.API, m.Conf)
 }

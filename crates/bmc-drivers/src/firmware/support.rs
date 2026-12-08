@@ -8,9 +8,10 @@
 use std::pin::Pin;
 
 use bmc_platform::{DriverOutcome, FirmwareUpload, OpCx, OperationReference, PlatformError};
+use nv_redfish::core::upload::HttpPushUriUpdateRequest;
 use nv_redfish::core::{
     Bmc, EntityTypeRef, ModificationResponse, MultipartUpdateRequest, ODataId, OemMultipartPart,
-    UploadReader,
+    UploadReader, UploadStream,
 };
 use nv_redfish::schema::message::Message;
 use nv_redfish::update_service::UpdateService;
@@ -30,9 +31,19 @@ pub(super) trait RedfishFirmwareExt<B: Bmc> {
     /// The service root's update service.
     async fn update_service(&self) -> Result<UpdateService<B>, PlatformError>;
 
+    /// The update service, `Unsupported` unless it advertises a non-empty
+    /// `MultipartHttpPushUri`. Read it before changing anything the upload
+    /// depends on, so a BMC without multipart push is left as it was.
+    async fn multipart_update_service(&self) -> Result<UpdateService<B>, PlatformError>;
+
+    /// The update service, `Unsupported` unless it advertises a non-empty
+    /// `HttpPushUri`.
+    async fn http_push_update_service(&self) -> Result<UpdateService<B>, PlatformError>;
+
     /// Uploads `upload` with `parameters` and any OEM parts to the
-    /// `MultipartHttpPushUri` `service` advertises; a 404 means the BMC does
-    /// not implement multipart push.
+    /// `MultipartHttpPushUri` of `service`, from
+    /// [`Self::multipart_update_service`]; a 404 means the BMC does not
+    /// implement multipart push.
     async fn multipart_upload<V>(
         &self,
         service: &UpdateService<B>,
@@ -42,6 +53,15 @@ pub(super) trait RedfishFirmwareExt<B: Bmc> {
     ) -> Result<DriverOutcome, PlatformError>
     where
         V: Serialize + Send + Sync;
+
+    /// Uploads the raw image of `upload` to the `HttpPushUri` of `service`,
+    /// from [`Self::http_push_update_service`]; a 404 means the BMC does not
+    /// implement it.
+    async fn http_push_upload(
+        &self,
+        service: &UpdateService<B>,
+        upload: FirmwareUpload,
+    ) -> Result<DriverOutcome, PlatformError>;
 }
 
 impl<B: Bmc> RedfishFirmwareExt<B> for OpCx<'_, B> {
@@ -80,6 +100,22 @@ impl<B: Bmc> RedfishFirmwareExt<B> for OpCx<'_, B> {
             .ok_or(PlatformError::Unsupported)
     }
 
+    async fn multipart_update_service(&self) -> Result<UpdateService<B>, PlatformError> {
+        let service = self.update_service().await?;
+        match service.raw().multipart_http_push_uri.as_deref() {
+            Some(uri) if !uri.trim().is_empty() => Ok(service),
+            _ => Err(PlatformError::Unsupported),
+        }
+    }
+
+    async fn http_push_update_service(&self) -> Result<UpdateService<B>, PlatformError> {
+        let service = self.update_service().await?;
+        match service.raw().http_push_uri.as_deref() {
+            Some(uri) if !uri.trim().is_empty() => Ok(service),
+            _ => Err(PlatformError::Unsupported),
+        }
+    }
+
     async fn multipart_upload<V>(
         &self,
         service: &UpdateService<B>,
@@ -97,42 +133,54 @@ impl<B: Bmc> RedfishFirmwareExt<B> for OpCx<'_, B> {
                 oem_parts,
                 upload_timeout: upload.timeout,
             };
-        service
-            .multipart_update::<_, _, UploadResponse>(request)
-            .await
-            .map(upload_outcome)
-            .map_err(|error| match self.map_redfish_error(error) {
-                PlatformError::Bmc { status: 404, .. } => PlatformError::Unsupported,
-                other => other,
-            })
+        upload_result(self, service.multipart_update(request).await)
+    }
+
+    async fn http_push_upload(
+        &self,
+        service: &UpdateService<B>,
+        upload: FirmwareUpload,
+    ) -> Result<DriverOutcome, PlatformError> {
+        let request: HttpPushUriUpdateRequest<Pin<Box<dyn UploadReader>>> =
+            HttpPushUriUpdateRequest {
+                update_stream: UploadStream {
+                    reader: upload.image.reader,
+                    content_length: upload.image.content_length,
+                },
+                upload_timeout: upload.timeout,
+            };
+        upload_result(self, service.http_push_uri_update(request).await)
     }
 }
 
-/// `Unsupported` unless the update service advertises a non-empty
-/// `MultipartHttpPushUri`.
-pub(super) fn require_multipart_push<B: Bmc>(
-    service: &UpdateService<B>,
-) -> Result<(), PlatformError> {
-    service
-        .raw()
-        .multipart_http_push_uri
-        .as_deref()
-        .filter(|uri| !uri.trim().is_empty())
-        .map(drop)
-        .ok_or(PlatformError::Unsupported)
+/// The work an upload request started; a 404 means the BMC does not
+/// implement the upload URI.
+fn upload_result<B: Bmc>(
+    cx: &OpCx<'_, B>,
+    response: Result<ModificationResponse<UploadResponse>, nv_redfish::Error<B>>,
+) -> Result<DriverOutcome, PlatformError> {
+    response
+        .map(upload_outcome)
+        .map_err(|error| match cx.map_redfish_error(error) {
+            PlatformError::Bmc { status: 404, .. } => PlatformError::Unsupported,
+            other => other,
+        })
 }
 
 /// The message announcing the task an upload started.
 const TASK_STARTED: &str = "Task.1.0.New";
 
 /// An upload answered without `202 Accepted`: the started task is announced
-/// in `Messages`, or the body is the task itself.
+/// in `Messages`, or the body is the task itself, which names its type or
+/// reports its state.
 #[derive(Deserialize)]
 pub(super) struct UploadResponse {
     #[serde(rename = "@odata.id")]
     odata_id: Option<ODataId>,
     #[serde(rename = "@odata.type")]
     odata_type: Option<String>,
+    #[serde(rename = "TaskState")]
+    task_state: Option<serde_json::Value>,
     #[serde(rename = "Messages", default)]
     messages: Vec<Message>,
 }
@@ -150,7 +198,8 @@ pub(super) fn upload_outcome(response: ModificationResponse<UploadResponse>) -> 
     let task = body
         .odata_type
         .as_deref()
-        .is_some_and(|odata_type| odata_type.starts_with("#Task."));
+        .is_some_and(|odata_type| odata_type.starts_with("#Task."))
+        || body.task_state.is_some();
     match announced
         .map(ODataId::from)
         .or(body.odata_id.filter(|_| task))
@@ -191,6 +240,37 @@ mod tests {
         assert_eq!(
             upload_outcome(entity(json!({"Messages": []}))),
             DriverOutcome::complete()
+        );
+    }
+
+    #[test]
+    fn an_upload_answered_with_the_task_itself_is_tracked_as_that_task() {
+        let entity = |body| {
+            ModificationResponse::Entity(
+                serde_json::from_value::<UploadResponse>(body).expect("upload response"),
+            )
+        };
+        let task_5 = DriverOutcome::accepted(OperationReference::RedfishTask {
+            uri: "/redfish/v1/TaskService/Tasks/5".to_string().into(),
+            retry_after_seconds: None,
+            task: None,
+        });
+        for (scenario, body) in [
+            (
+                "names its type",
+                json!({"@odata.id": "/redfish/v1/TaskService/Tasks/5", "@odata.type": "#Task.v1_4_3.Task"}),
+            ),
+            (
+                "reports its state without a type",
+                json!({"@odata.id": "/redfish/v1/TaskService/Tasks/5", "TaskState": "Running"}),
+            ),
+        ] {
+            assert_eq!(upload_outcome(entity(body)), task_5, "{scenario}");
+        }
+        assert_eq!(
+            upload_outcome(entity(json!({"@odata.id": "/redfish/v1/UpdateService"}))),
+            DriverOutcome::complete(),
+            "another resource"
         );
     }
 }

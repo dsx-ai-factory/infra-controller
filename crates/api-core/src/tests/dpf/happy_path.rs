@@ -26,6 +26,7 @@ use ::rpc::forge::forge_server::Forge;
 use carbide_dpf::{DpfError, DpuDeploymentType, DpuPhase, DpuServiceVersion};
 use carbide_machine_controller::dpf::{DpfOperations, MockDpfOperations};
 use carbide_redfish::libredfish::test_support::{RedfishSimAction, RedfishSimPlatformAction};
+use carbide_uuid::machine::MachineId;
 use model::machine::ManagedHostState;
 use tokio::time::timeout;
 use tonic::Request;
@@ -42,6 +43,8 @@ fn default_mock(deployment_type: DpuDeploymentType) -> MockDpfOperations {
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -71,9 +74,8 @@ async fn test_dpu_and_host_till_ready(pool: sqlx::PgPool) {
         .await
         .expect("timed out during initial provisioning");
 
-    let mut txn = env.db_txn().await;
-    let host = mh.host().db_machine(&mut txn).await;
-    let dpu = mh.dpu().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
+    let dpu = mh.dpu().db_machine(&env.pool).await;
 
     assert!(host.config.dpf.used_for_ingestion);
     assert!(matches!(dpu.current_state(), ManagedHostState::Ready));
@@ -84,6 +86,67 @@ async fn test_dpu_and_host_till_ready(pool: sqlx::PgPool) {
         "{fresh=\"true\",state=\"ready\",substate=\"\"}".to_string(),
         "3".to_string()
     )));
+}
+
+/// DPF registration labels the DPUNode with the predicted host ID; host
+/// discovery must replace it with the stable ID.
+#[crate::sqlx_test]
+async fn test_dpu_node_host_machine_id_label_moves_to_stable_id(pool: sqlx::PgPool) {
+    let registered_ids = Arc::new(Mutex::new(Vec::new()));
+    let labeled_ids = Arc::new(Mutex::new(Vec::new()));
+
+    let mut mock = MockDpfOperations::new();
+    expect_dpf_service_inventory(&mut mock);
+    mock.expect_register_dpu_device()
+        .returning(|_, _, _| Ok(()));
+    let registered_ids_for_mock = registered_ids.clone();
+    mock.expect_register_dpu_node().returning(move |info| {
+        registered_ids_for_mock
+            .lock()
+            .unwrap()
+            .push(info.host_machine_id);
+        Ok(())
+    });
+    let labeled_ids_for_mock = labeled_ids.clone();
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(move |_, host_machine_id| {
+            labeled_ids_for_mock
+                .lock()
+                .unwrap()
+                .push(host_machine_id.to_string());
+            Ok(())
+        });
+    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
+    mock.expect_is_reboot_required().returning(|_| Ok(false));
+    mock.expect_get_dpu_phase_observation()
+        .returning(|_, _| Ok(phase_observation(DpuPhase::Ready)));
+    mock.expect_deployment_type_for_dpu()
+        .returning(|_, _| Ok(DpuDeploymentType::Bf3));
+    mock.expect_verify_node_labels().returning(|_, _| Ok(true));
+    let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(mock);
+
+    let mut config = get_config();
+    config.dpf = dpf_config();
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config).with_dpf_sdk(dpf_sdk),
+    )
+    .await;
+    let mh = timeout(TEST_TIMEOUT, create_managed_host_with_dpf(&env))
+        .await
+        .expect("timed out during initial provisioning");
+    let registered_ids = registered_ids.lock().unwrap().clone();
+    assert!(
+        !registered_ids.is_empty()
+            && registered_ids.iter().all(|id| {
+                id.parse::<MachineId>()
+                    .expect("registered host machine ID")
+                    .machine_type()
+                    .is_predicted_host()
+            }),
+        "DPUNode was not registered with the predicted host ID: {registered_ids:?}"
+    );
+    assert_eq!(*labeled_ids.lock().unwrap(), vec![mh.id.to_string()]);
 }
 
 /// Provision a DPU through DPF and verify that NICo performs only the
@@ -120,9 +183,8 @@ async fn assert_dpf_skips_platform_configuration(
     .await
     .expect("timed out during initial provisioning");
 
-    let mut txn = env.db_txn().await;
-    let host = mh.host().db_machine(&mut txn).await;
-    let dpu = mh.dpu().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
+    let dpu = mh.dpu().db_machine(&env.pool).await;
 
     assert!(host.config.dpf.used_for_ingestion);
     assert!(matches!(dpu.current_state(), ManagedHostState::Ready));
@@ -152,10 +214,13 @@ async fn assert_dpf_skips_platform_configuration(
     assert_eq!(
         platform_actions
             .iter()
-            .filter(|action| matches!(action, RedfishSimPlatformAction::UefiSetup { dpu: true }))
+            .filter(|action| matches!(
+                action,
+                RedfishSimPlatformAction::ReadBios { host } if *host == dpu_bmc_ip
+            ))
             .count(),
         1,
-        "DPU UEFI credential was not replaced exactly once: {platform_actions:?}"
+        "DPU UEFI credential replacement was not attempted exactly once: {platform_actions:?}"
     );
 
     // No platform mutation or BIOS verification may run after DPF reports Ready.

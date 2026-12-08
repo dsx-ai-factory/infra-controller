@@ -69,6 +69,14 @@ impl TestSiteExplorer {
         self.endpoint_explorer.insert_endpoint_results(endpoints);
     }
 
+    pub async fn wait_for_predicted_host_admission_request(&self) {
+        self.site_explorer
+            .host_reconciler
+            .predicted_host_admission_requested
+            .notified()
+            .await;
+    }
+
     pub fn run_single_iteration(
         &self,
     ) -> impl Future<Output = SiteExplorerResult<SiteIdentifiedHosts>> + Send {

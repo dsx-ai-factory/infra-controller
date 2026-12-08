@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 )
 
@@ -48,7 +49,7 @@ Create a VPC Prefix for the org.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-The VPC must be Ready and use FNN, and its Site must be Registered. `ipBlockId` must identify a Ready tenant IP Block at the VPC's Site. The selected IP Block determines whether the VPC Prefix uses IPv4 or IPv6.
+The VPC must be Ready and use FNN, and its Site must be Registered. `ipBlockId` must identify a Ready IP Block granted to the Tenant through an Allocation (`managed: true`) at the VPC's Site. Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. The selected IP Block determines whether the VPC Prefix uses IPv4 or IPv6.
 
 Specify exactly one allocation selector. `prefixLength` lets NICo IPAM choose an available CIDR. `prefix` requests an exact, network-aligned CIDR contained by the selected IP Block. Both modes share the same allocation state; an unavailable explicit CIDR is rejected rather than replaced. A prefix equal to its IP Block reserves the whole block.
 
@@ -140,6 +141,17 @@ func (a *VPCPrefixAPIService) CreateVpcPrefixExecute(r ApiCreateVpcPrefixRequest
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 409 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
@@ -313,7 +325,7 @@ type ApiGetAllVpcPrefixRequest struct {
 	vpcId             *string
 	status            *string
 	query             *string
-	includeRelation   *string
+	includeRelation   *[]string
 	includeUsageStats *bool
 	pageNumber        *int32
 	pageSize          *int32
@@ -338,14 +350,14 @@ func (r ApiGetAllVpcPrefixRequest) Status(status string) ApiGetAllVpcPrefixReque
 	return r
 }
 
-// Search for matches across all VPC Prefixes. Input will be matched against name and status fields
+// Search for matches across all VPC Prefixes. Input will be matched against name, status, and labels fields
 func (r ApiGetAllVpcPrefixRequest) Query(query string) ApiGetAllVpcPrefixRequest {
 	r.query = &query
 	return r
 }
 
-// Related entity to expand
-func (r ApiGetAllVpcPrefixRequest) IncludeRelation(includeRelation string) ApiGetAllVpcPrefixRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetAllVpcPrefixRequest) IncludeRelation(includeRelation []string) ApiGetAllVpcPrefixRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -433,7 +445,15 @@ func (a *VPCPrefixAPIService) GetAllVpcPrefixExecute(r ApiGetAllVpcPrefixRequest
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
 	}
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	if r.includeUsageStats != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "includeUsageStats", r.includeUsageStats, "form", "")
@@ -520,12 +540,12 @@ type ApiGetVpcPrefixRequest struct {
 	ApiService        *VPCPrefixAPIService
 	org               string
 	vpcPrefixId       string
-	includeRelation   *string
+	includeRelation   *[]string
 	includeUsageStats *bool
 }
 
-// Related entity to expand
-func (r ApiGetVpcPrefixRequest) IncludeRelation(includeRelation string) ApiGetVpcPrefixRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetVpcPrefixRequest) IncludeRelation(includeRelation []string) ApiGetVpcPrefixRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -586,7 +606,15 @@ func (a *VPCPrefixAPIService) GetVpcPrefixExecute(r ApiGetVpcPrefixRequest) (*Vp
 	localVarFormParams := url.Values{}
 
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	if r.includeUsageStats != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "includeUsageStats", r.includeUsageStats, "form", "")
@@ -770,6 +798,17 @@ func (a *VPCPrefixAPIService) UpdateVpcPrefixExecute(r ApiUpdateVpcPrefixRequest
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 409 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

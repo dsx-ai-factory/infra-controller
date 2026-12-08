@@ -48,6 +48,7 @@ impl From<Args> for forgerpc::NvLinkLogicalPartitionCreationRequest {
             config: Some(forgerpc::NvLinkLogicalPartitionConfig {
                 metadata: Some(metadata),
                 tenant_organization_id: args.tenant_organization_id,
+                scale_multicast_with_gpu_count: None,
             }),
             id: None,
         }

@@ -232,7 +232,7 @@ pub async fn register_machine(
     RegistrationError,
 > {
     let info = rpc::MachineDiscoveryInfo {
-        machine_interface_id: machine_interface_id.map(|mid| mid.into()),
+        machine_interface_id: machine_interface_id.map(Into::into),
         discovery_data: Some(::rpc::forge::machine_discovery_info::DiscoveryData::Info(
             hardware_info,
         )),
@@ -243,7 +243,7 @@ pub async fn register_machine(
     tracing::info!(machine_discovery_info = ?info, "register_machine discovery_info");
 
     let carbide_client_config = create_client_config("register_machine", use_mgmt_vrf, root_ca)?;
-    let response = RegistrationClient::new(forge_api, &carbide_client_config, retry)
+    let mut response = RegistrationClient::new(forge_api, &carbide_client_config, retry)
         .discover_machine(info)
         .await?;
 
@@ -252,12 +252,56 @@ pub async fn register_machine(
     }
 
     if response.machine_certificate.is_some() {
-        match write_certs(response.machine_certificate, None).await {
+        match write_certs(response.machine_certificate.take(), None).await {
             Ok(()) => {}
             Err(e) => return Err(RegistrationError::ClientCertificateError(e)),
         }
     }
 
+    finish_registration(response)
+}
+
+/// Inputs shared by host and embedded registration.
+pub struct DiscoveryRequest {
+    pub machine_interface_id: Option<uuid::Uuid>,
+    pub hardware_info: rpc_discovery::DiscoveryInfo,
+    pub create_machine: bool,
+    pub discovery_reporter: ::rpc::MachineDiscoveryReporter,
+    pub reporter_version: Option<String>,
+}
+
+impl From<DiscoveryRequest> for rpc::MachineDiscoveryInfo {
+    fn from(value: DiscoveryRequest) -> Self {
+        Self {
+            machine_interface_id: value.machine_interface_id.map(Into::into),
+            discovery_data: Some(::rpc::forge::machine_discovery_info::DiscoveryData::Info(
+                value.hardware_info,
+            )),
+            create_machine: value.create_machine,
+            discovery_reporter: value.discovery_reporter as i32,
+            discovery_reporter_version: value.reporter_version,
+        }
+    }
+}
+
+/// Discover once through an existing transport and retain the caller's credentials.
+pub async fn register_with_client(
+    api: &::rpc::protos::carbide_api_client::CarbideApiClient,
+    request: DiscoveryRequest,
+) -> Result<RegistrationData, RegistrationError> {
+    let response = api.discover_machine(request).await?;
+    finish_registration(response).map(|(registration, ..)| registration)
+}
+
+type RegistrationResult = (
+    RegistrationData,
+    Option<rpc::AttestKeyBindChallenge>,
+    Option<uuid::Uuid>,
+);
+
+fn finish_registration(
+    response: rpc::MachineDiscoveryResult,
+) -> Result<RegistrationResult, RegistrationError> {
     let machine_id = response
         .machine_id
         .ok_or(RegistrationError::MissingMachineId)?;
@@ -314,28 +358,28 @@ pub async fn write_certs(
 ) -> Result<(), eyre::Report> {
     if let Some(mut machine_certificate) = machine_certificate {
         let mut combined_cert = Vec::with_capacity(
-            machine_certificate.public_key.len() + machine_certificate.issuing_ca.len() + 1,
+            machine_certificate.public_key.len() + machine_certificate.issuing_ca.len() + 2,
         );
         combined_cert.append(&mut machine_certificate.public_key);
-        combined_cert.append(&mut "\n".to_string().into_bytes());
+        combined_cert.push(b'\n');
         combined_cert.append(&mut machine_certificate.issuing_ca);
-        combined_cert.append(&mut "\n".to_string().into_bytes());
+        combined_cert.push(b'\n');
         let (client_cert, client_key) = match override_client_cert {
             Some(c) => (c.cert_path.as_str(), c.key_path.as_str()),
             None => (tls_default::CLIENT_CERT, tls_default::CLIENT_KEY),
         };
         tokio::fs::write(client_cert, combined_cert)
             .await
-            .wrap_err(format!(
-                "failed to write new machine certificate PEM to {client_cert}"
-            ))?;
+            .wrap_err_with(|| {
+                format!("failed to write new machine certificate PEM to {client_cert}")
+            })?;
         tracing::info!(%client_cert, "Wrote new machine certificate PEM");
 
         write_private_key(client_key, machine_certificate.private_key.as_slice())
             .await
-            .wrap_err(format!(
-                "failed to write new machine certificate key to: {client_key}"
-            ))?;
+            .wrap_err_with(|| {
+                format!("failed to write new machine certificate key to: {client_key}")
+            })?;
     } else {
         return Err(eyre::eyre!("write_certs: machine_certificate is empty"));
     }

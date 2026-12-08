@@ -121,7 +121,17 @@ func (o *{{classname}}) Get{{name}}() {{vendorExtensions.x-go-base-type}} {
 }
 
 // Get{{name}}Ok returns a tuple with the {{name}} field value
+{{#isNullable}}
+{{#vendorExtensions.x-golang-is-container}}
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
+{{/vendorExtensions.x-golang-is-container}}
+{{^vendorExtensions.x-golang-is-container}}
 // and a boolean to check if the value has been set.
+{{/vendorExtensions.x-golang-is-container}}
+{{/isNullable}}
+{{^isNullable}}
+// and a boolean to check if the value has been set.
+{{/isNullable}}
 {{#isNullable}}
 {{^vendorExtensions.x-golang-is-container}}
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
@@ -315,14 +325,14 @@ func (o {{classname}}) ToMap() (map[string]interface{}, error) {
 	{{#isNullable}}
 	{{#vendorExtensions.x-golang-is-container}}
 	{{! support for container fields is not ideal at this point because of lack of Nullable* types}}
-	{{#vendorExtensions.x-go-required-nullable}}
+	{{#required}}
 	toSerialize["{{{baseName}}}"] = o.{{name}}
-	{{/vendorExtensions.x-go-required-nullable}}
-	{{^vendorExtensions.x-go-required-nullable}}
+	{{/required}}
+	{{^required}}
 	if o.{{name}} != nil {
 		toSerialize["{{{baseName}}}"] = o.{{name}}
 	}
-	{{/vendorExtensions.x-go-required-nullable}}
+	{{/required}}
 	{{/vendorExtensions.x-golang-is-container}}
 	{{^vendorExtensions.x-golang-is-container}}
 	{{#required}}
@@ -381,7 +391,9 @@ func (o *{{{classname}}}) UnmarshalJSON(data []byte) (err error) {
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
 {{#requiredVars}}
+{{^isNullable}}
 		"{{baseName}}",
+{{/isNullable}}
 {{/requiredVars}}
 	}
 
@@ -407,13 +419,6 @@ func (o *{{{classname}}}) UnmarshalJSON(data []byte) (err error) {
 		return err;
 	}
 
-	{{#vendorExtensions.x-go-has-nullable-required-properties}}
-	nullableRequiredProperties := map[string]struct{}{
-	{{#vendorExtensions.x-go-nullable-required-properties}}
-		"{{.}}": {},
-	{{/vendorExtensions.x-go-nullable-required-properties}}
-	}
-	{{/vendorExtensions.x-go-has-nullable-required-properties}}
 	for _, requiredProperty := range(requiredProperties) {
 		{{#useDefaultValuesForRequiredVars}}
 		if value, exists := allProperties[requiredProperty]; !exists || value == "" {
@@ -425,17 +430,18 @@ func (o *{{{classname}}}) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == ""{
 		{{/useDefaultValuesForRequiredVars}}
 		{{^useDefaultValuesForRequiredVars}}
-		{{#vendorExtensions.x-go-has-nullable-required-properties}}
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-		{{/vendorExtensions.x-go-has-nullable-required-properties}}
-		{{^vendorExtensions.x-go-has-nullable-required-properties}}
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-		{{/vendorExtensions.x-go-has-nullable-required-properties}}
 		{{/useDefaultValuesForRequiredVars}}
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
 	}
+{{#requiredVars}}
+{{#isNullable}}
+	if _, exists := allProperties["{{baseName}}"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "{{baseName}}")
+	}
+{{/isNullable}}
+{{/requiredVars}}
 
 	{{#useDefaultValuesForRequiredVars}}
 	if defaultValueApplied {

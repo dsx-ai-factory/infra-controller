@@ -19,9 +19,8 @@
 //!
 //! Reservations are a child of `expected_machines` keyed by the DPU OS/admin
 //! MAC address. The table owns the site-wide uniqueness of MACs and
-//! per-family loopback addresses (see the `20260914183000` migration), so the
-//! functions here map those constraint violations to precondition failures for
-//! the rare race that beats the handler's up-front validation.
+//! per-family loopback addresses. A conflicting declaration returns a
+//! precondition failure whether the other writer committed earlier or concurrently.
 
 use std::net::IpAddr;
 
@@ -118,9 +117,9 @@ pub async fn find_by_dpu_oob_net0_mac(
 /// from cannot be moved to another DPU or cleared before the creating
 /// transaction commits: `FOR UPDATE` makes a concurrent reservation writer
 /// (`replace_for_machine` or the cascade behind an expected-machine
-/// delete) block until creation finishes, and vice versa. An absent row locks
-/// nothing, which is correct -- a reservation declared after creation only
-/// affects the next ingestion.
+/// delete) block until creation finishes, and vice versa. With no matching
+/// row, the table locks are still held, but there is no declaration row to
+/// lock. A reservation declared after creation affects the next ingestion.
 ///
 /// Call this at the same point the automatic path would read intent, before the
 /// loopback-pool row locks and any admin-segment locks, so the lock order the
@@ -147,17 +146,10 @@ pub async fn find_by_dpu_oob_net0_mac_for_update(
 
 /// Lock a host's existing reservation rows for the writing transaction.
 ///
-/// A reservation writer (add / update / replace-all / patch) calls this before
-/// it validates a replacement set against the live resource pool, so it
-/// serializes with any DPU creation that has locked one of those rows through
-/// [`find_by_dpu_oob_net0_mac_for_update`]. Without it, a same-host "transfer address
-/// X from DPU A to DPU B" could validate X as free while a creating transaction
-/// is mid-flight allocating X to A, then persist B -> X after that creation
-/// commits. Holding the row lock forces the writer to wait and re-observe the
-/// committed allocation, where the owner-aware pool check rejects the move.
-///
-/// A host with no reservations locks nothing, which is correct: there is no
-/// prior intent for a creation to have read.
+/// Take the inventory table lock even if this host has no reservations. For
+/// existing rows, wait for [`find_by_dpu_oob_net0_mac_for_update`] before
+/// comparing old and new declarations: DPU creation may still be claiming an
+/// address under the old declaration.
 pub async fn lock_for_machine(
     txn: &mut PgConnection,
     host_bmc_mac_address: MacAddress,
@@ -252,9 +244,7 @@ pub(crate) async fn replace_for_machine(
     Ok(())
 }
 
-/// Translate the child table's uniqueness violations into precondition failures
-/// the API surfaces as `FailedPrecondition`. The handler validates first, so
-/// this only fires for a writer that raced past that check.
+/// Report a duplicate DPU MAC or per-family loopback address as `FailedPrecondition`.
 fn map_reservation_insert_error(err: sqlx::Error) -> DatabaseError {
     if let sqlx::Error::Database(db_err) = &err {
         match db_err.constraint() {
@@ -287,6 +277,8 @@ mod tests {
     use model::metadata::Metadata;
 
     use super::*;
+    use crate::TransactionVending as _;
+    use crate::db_read::PgPoolReader;
 
     /// Minimal host expected machine carrying the given reservations. The child
     /// rows are written by `expected_machine::create`, which delegates to
@@ -343,12 +335,12 @@ mod tests {
             ],
         );
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         crate::expected_machine::create(&mut txn, machine).await?;
         txn.commit().await?;
 
         // A read hydrates every reservation, ordered by MAC.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let hydrated = find_for_machine(txn.as_mut(), mac.parse::<MacAddress>()?).await?;
         assert_eq!(
             hydrated
@@ -390,7 +382,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mac = "aa:bb:cc:dd:ee:01";
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         crate::expected_machine::create(
             &mut txn,
             expected_machine(
@@ -439,7 +431,7 @@ mod tests {
         let mac_a = "aa:bb:cc:dd:ee:01";
         let mac_b = "aa:bb:cc:dd:ee:02";
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let host_a = crate::expected_machine::create(
             &mut txn,
             expected_machine(
@@ -507,7 +499,7 @@ mod tests {
             vec![reservation("02:00:00:00:00:04", Some("192.0.2.12"), None)],
         );
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         crate::expected_machine::create(&mut txn, first).await?;
         let error = crate::expected_machine::create(&mut txn, second)
             .await
@@ -532,7 +524,7 @@ mod tests {
             ],
         );
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let error = crate::expected_machine::create(&mut txn, machine)
             .await
             .map(|_| ())
@@ -551,7 +543,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mac = "aa:bb:cc:dd:ee:01";
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         // A host row is required for the reservation's foreign key.
         crate::expected_machine::create(&mut txn, expected_machine(mac, vec![])).await?;
 
@@ -575,7 +567,7 @@ mod tests {
         txn.rollback().await?;
 
         // An IPv4 address in the IPv6 column violates family(loopback_ipv6) = 6.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         crate::expected_machine::create(&mut txn, expected_machine(mac, vec![])).await?;
         let v4_in_v6 = sqlx::query(insert)
             .bind(mac.parse::<MacAddress>()?)
@@ -597,7 +589,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let host = "aa:bb:cc:dd:ee:01";
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         crate::expected_machine::create(
             &mut txn,
             expected_machine(
@@ -643,7 +635,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let host = "aa:bb:cc:dd:ee:01";
         let mac: MacAddress = "02:00:00:00:00:01".parse()?;
-        let mut setup = pool.begin().await?;
+        let mut setup = pool.txn_begin().await?;
         crate::expected_machine::create(
             &mut setup,
             expected_machine(
@@ -655,7 +647,7 @@ mod tests {
         setup.commit().await?;
 
         for (replace_all, address) in [(false, "192.0.2.11"), (true, "192.0.2.12")] {
-            let mut writer = pool.begin().await?;
+            let mut writer = pool.txn_begin().await?;
             let query_fragment = if replace_all {
                 crate::expected_machine::find_all_for_replace(&mut writer).await?;
                 "LOCK TABLE expected_machines"
@@ -666,13 +658,14 @@ mod tests {
             let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(writer.as_mut())
                 .await?;
-            let mut creator = pool.begin().await?;
+            let mut creator = pool.txn_begin().await?;
             let lookup = find_by_dpu_oob_net0_mac_for_update(creator.as_mut(), mac);
             tokio::pin!(lookup);
+            let mut reader = PgPoolReader::from(pool.clone());
             tokio::select! {
                 result = &mut lookup => panic!("creation did not wait for reservation writer: {result:?}"),
                 _ = crate::test_support::postgres::wait_for_blocked_query(
-                    &pool, blocker_pid, query_fragment,
+                    &mut reader, blocker_pid, query_fragment,
                 ) => {}
             }
             let next = reservation(&mac.to_string(), Some(address), None);

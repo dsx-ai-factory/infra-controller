@@ -57,6 +57,7 @@ pub mod test_support {
         partition_id: u32,
         name: String,
         gpu_uids: Vec<u64>,
+        multicast_groups_limit: u32,
     }
 
     /// In-memory NMX-C gRPC API mock, mirroring [`NmxmSimClient`] partition presets for tests.
@@ -77,6 +78,10 @@ pub mod test_support {
         /// Partitions left out of the next listings, by partition id and remaining listings,
         /// simulating an NMX-C that has not finished restoring its fabric state.
         _hidden_listings: Arc<Mutex<HashMap<u32, usize>>>,
+        /// Multicast groups the domain has in total. While set, a create whose limit does
+        /// not fit beside the limits of the existing partitions fails with
+        /// `NMX_ST_RESOURCE_EXHAUSTED`.
+        _multicast_groups_budget: Arc<Mutex<Option<u32>>>,
     }
 
     impl Default for NmxcSimClient {
@@ -91,6 +96,7 @@ pub mod test_support {
                 _gpu_info_list: Arc::new(Vec::new()),
                 _hello_fails: Arc::new(AtomicBool::new(false)),
                 _hidden_listings: Arc::new(Mutex::new(HashMap::new())),
+                _multicast_groups_budget: Arc::new(Mutex::new(None)),
             }
         }
     }
@@ -175,6 +181,12 @@ pub mod test_support {
             client
         }
 
+        /// Sets or clears the domain's multicast groups budget on this client and the
+        /// clients it created.
+        pub fn set_multicast_groups_budget(&self, budget: Option<u32>) {
+            *self._multicast_groups_budget.lock().unwrap() = budget;
+        }
+
         /// Makes `hello` fail (`true`) or succeed (`false`) for this client and every client
         /// it has created or will create, so a test can take NMX-C down and bring it back.
         pub fn set_hello_fails(&self, fails: bool) {
@@ -238,6 +250,7 @@ pub mod test_support {
                 partition_id,
                 name: name.into(),
                 gpu_uids,
+                multicast_groups_limit: 0,
             });
         }
 
@@ -253,7 +266,10 @@ pub mod test_support {
                 health: nmxc_model::PartitionHealth::NmxPartitionHealthHealthy as i32,
                 partition_type: nmxc_model::PartitionType::NmxPartitionTypeGpuuidBased as i32,
                 num_allocated_multicast_groups: 0,
-                attr: None,
+                attr: Some(nmxc_model::PartitionAttr {
+                    resiliency_mode: nmxc_model::ResiliencyMode::NmxResiliencyModeUndefined as i32,
+                    multicast_groups_limit: p.multicast_groups_limit,
+                }),
             }
         }
 
@@ -489,6 +505,26 @@ pub mod test_support {
                 }
                 *fail_counter -= 1;
             }
+            let multicast_groups_limit = req
+                .attr
+                .as_ref()
+                .map(|attr| attr.multicast_groups_limit)
+                .unwrap_or_default();
+            if let Some(budget) = *self._multicast_groups_budget.lock().unwrap() {
+                let held: u32 = self
+                    ._partitions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.multicast_groups_limit)
+                    .sum();
+                if held.saturating_add(multicast_groups_limit) > budget {
+                    return Err(NmxcError::NmxReturnCode {
+                        return_code: nmxc_model::StReturnCode::NmxStResourceExhausted as i32,
+                        operation: "CreatePartition",
+                    });
+                }
+            }
             let gpu_uids = Self::uids_from_resource_ids(&req.gpu_resource_id);
             let partition_id = if let Some(ref pid) = req.partition_id {
                 pid.partition_id
@@ -502,6 +538,7 @@ pub mod test_support {
                 partition_id,
                 name: req.name,
                 gpu_uids,
+                multicast_groups_limit,
             });
             Ok(nmxc_model::CreatePartitionResponse {
                 server_header: Some(Self::success_server_header()),
@@ -599,6 +636,7 @@ pub mod test_support {
                 _gpu_info_list: self._gpu_info_list.clone(),
                 _hello_fails: self._hello_fails.clone(),
                 _hidden_listings: self._hidden_listings.clone(),
+                _multicast_groups_budget: self._multicast_groups_budget.clone(),
             }))
         }
     }

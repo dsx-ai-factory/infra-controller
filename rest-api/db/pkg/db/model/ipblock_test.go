@@ -1397,6 +1397,41 @@ func TestIPBlockSQLDAO_GetAll(t *testing.T) {
 			}
 		})
 	}
+
+	tiedIDs := []uuid.UUID{
+		uuid.MustParse("00000000-0000-4000-8000-000000000003"),
+		uuid.MustParse("00000000-0000-4000-8000-000000000002"),
+		uuid.MustParse("00000000-0000-4000-8000-000000000001"),
+	}
+	for i, id := range tiedIDs {
+		_, err := ipbsd.Create(ctx, nil, IPBlockCreateInput{
+			IPBlockID: &id, Name: fmt.Sprintf("tied-status-%d", i), SiteID: site3.ID,
+			InfrastructureProviderID: ip.ID, RoutingType: IPBlockRoutingTypeDatacenterOnly,
+			Prefix: fmt.Sprintf("10.1.%d.0", i), PrefixLength: 24,
+			ProtocolVersion: "v4", Status: IPBlockStatusReady, CreatedBy: &user.ID,
+		})
+		require.NoError(t, err)
+	}
+	for _, row := range []struct {
+		name   string
+		offset int
+		want   uuid.UUID
+	}{
+		{"tied status first page uses lowest ID", 0, tiedIDs[2]},
+		{"tied status second page uses next ID", 1, tiedIDs[1]},
+		{"tied status final page uses highest ID", 2, tiedIDs[0]},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			got, total, err := ipbsd.GetAll(ctx, nil, IPBlockFilterInput{IPBlockIDs: tiedIDs}, paginator.PageInput{
+				Offset: &row.offset, Limit: cutil.GetPtr(1),
+				OrderBy: &paginator.OrderBy{Field: "status", Order: paginator.OrderDescending},
+			}, nil)
+			require.NoError(t, err)
+			require.Equal(t, len(tiedIDs), total)
+			require.Len(t, got, 1)
+			require.Equal(t, row.want, got[0].ID)
+		})
+	}
 }
 
 func TestIPBlockSQLDAO_Update(t *testing.T) {
@@ -1551,6 +1586,9 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			predecessor, getErr := ipbsd.GetByID(ctx, nil, tc.ipb.ID, nil)
+			require.NoError(t, getErr)
+			previousUpdated := predecessor.Updated
 			got, err := ipbsd.Update(
 				ctx,
 				nil,
@@ -1594,9 +1632,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 				assert.Equal(t, *tc.expectedFullGrant, got.FullGrant)
 			}
 
-			if got.Updated.String() == tc.ipb.Updated.String() {
-				t.Errorf("got.Updated = %v, want different value", got.Updated)
-			}
+			assert.False(t, got.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, got.Updated)
 
 			if tc.verifyChildSpanner {
 				span := otrace.SpanFromContext(ctx)
@@ -1622,6 +1658,7 @@ func TestIPBlockSQLDAO_Clear(t *testing.T) {
 	ipb, err := ipbsd.Create(
 		ctx, nil, IPBlockCreateInput{
 			Name:                     "test1",
+			SitePrefixID:             cutil.GetPtr(uuid.New()),
 			Description:              cutil.GetPtr("description"),
 			SiteID:                   site1.ID,
 			InfrastructureProviderID: ip.ID,
@@ -1676,6 +1713,15 @@ func TestIPBlockSQLDAO_Clear(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, ipb3)
 
+	linkedIPB, err := ipbsd.Create(ctx, nil, IPBlockCreateInput{
+		Name: "linked-block", Description: cutil.GetPtr("retained description"),
+		SitePrefixID: cutil.GetPtr(uuid.New()), SiteID: site1.ID, InfrastructureProviderID: ip.ID,
+		TenantID: &tenant.ID, RoutingType: IPBlockRoutingTypePublic,
+		Prefix: "10.0.4.0", PrefixLength: 32, ProtocolVersion: IPBlockProtocolVersionV4,
+		Status: IPBlockStatusReady, CreatedBy: &user.ID,
+	})
+	require.NoError(t, err)
+
 	// OTEL Spanner configuration
 	_, _, ctx = testCommonTraceProviderSetup(t, ctx)
 
@@ -1685,12 +1731,21 @@ func TestIPBlockSQLDAO_Clear(t *testing.T) {
 		paramDescription    bool
 		paramTenantID       bool
 		paramDeleted        bool
+		paramSitePrefixID   bool
 		expectedUpdate      bool
 		expectedDescription *string
 		expectedTenantID    *uuid.UUID
 		expectedError       bool
 		verifyChildSpanner  bool
 	}{
+		{
+			desc:                "can clear Core link without clearing other fields",
+			ipb:                 linkedIPB,
+			paramSitePrefixID:   true,
+			expectedUpdate:      true,
+			expectedTenantID:    ipb.TenantID,
+			expectedDescription: cutil.GetPtr("retained description"),
+		},
 		{
 			desc:                "can clear description",
 			ipb:                 ipb,
@@ -1748,14 +1803,24 @@ func TestIPBlockSQLDAO_Clear(t *testing.T) {
 				require.ErrorIs(t, err, db.ErrDoesNotExist)
 			}
 			tmp, err := ipbsd.Clear(ctx, nil, IPBlockClearInput{
-				IPBlockID:   tc.ipb.ID,
-				Description: tc.paramDescription,
-				TenantID:    tc.paramTenantID,
-				Deleted:     tc.paramDeleted,
+				IPBlockID:    tc.ipb.ID,
+				Description:  tc.paramDescription,
+				TenantID:     tc.paramTenantID,
+				Deleted:      tc.paramDeleted,
+				SitePrefixID: tc.paramSitePrefixID,
 			})
 			assert.Equal(t, tc.expectedError, err != nil)
 			assert.NotNil(t, tmp)
 			assert.Nil(t, tmp.Deleted)
+			if tc.paramSitePrefixID {
+				preserved := *tc.ipb
+				preserved.SitePrefixID = nil
+				preserved.Updated = tmp.Updated
+				assert.Equal(t, preserved, *tmp)
+				assert.Nil(t, tmp.SitePrefixID)
+			} else {
+				assert.Equal(t, tc.ipb.SitePrefixID, tmp.SitePrefixID)
+			}
 			assert.Equal(t, tc.ipb.ID, tmp.ID)
 			assert.Equal(t, tc.ipb.Created, tmp.Created)
 			assert.Equal(t, tc.expectedDescription == nil, tmp.Description == nil)
@@ -2031,4 +2096,20 @@ func TestIPBlockSQLDAO_LinkSitePrefix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIPBlock_ToDeletionRequestProto(t *testing.T) {
+	id, prefixID := uuid.New(), uuid.New()
+	block := IPBlock{ID: id, SitePrefixID: &prefixID}
+	got := block.ToDeletionRequestProto("tenant-org")
+	require.Equal(t, prefixID.String(), got.GetId().GetValue())
+	require.Equal(t, "tenant-org", got.TenantOrganizationId)
+}
+
+func TestIPBlock_ToSitePrefixesByIdsRequest(t *testing.T) {
+	id, prefixID := uuid.New(), uuid.New()
+	block := IPBlock{ID: id, SitePrefixID: &prefixID}
+	got := block.ToSitePrefixesByIdsRequest()
+	require.Len(t, got.SitePrefixIds, 1)
+	require.Equal(t, prefixID.String(), got.SitePrefixIds[0].GetValue())
 }

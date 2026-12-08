@@ -19,12 +19,12 @@ use db::ObjectColumnFilter;
 use model::dns::NewDomain;
 
 use crate as db;
-use crate::DatabaseError;
+use crate::{DatabaseError, TransactionVending as _};
 
 #[crate::sqlx_test]
 async fn create_delete_valid_domain(pool: sqlx::PgPool) {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -55,7 +55,7 @@ async fn create_delete_valid_domain(pool: sqlx::PgPool) {
 async fn normalized_reverse_zone_names_are_unique(pool: sqlx::PgPool) {
     // Dotted and non-dotted names identify the same reverse zone, so the
     // database must reject a second live spelling through the partial index.
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     db::dns::domain::persist(NewDomain::new("0.10.in-addr.arpa"), txn.as_mut())
         .await
         .unwrap();
@@ -80,7 +80,7 @@ async fn normalized_reverse_zone_names_are_unique(pool: sqlx::PgPool) {
 async fn reverse_zone_search_uses_normalized_identity(pool: sqlx::PgPool) {
     // Reverse-zone lookup accepts case and root-dot spelling differences, but
     // forward-domain lookup keeps its historical exact-name contract.
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let reverse = db::dns::domain::persist(NewDomain::new("0.10.in-addr.arpa."), txn.as_mut())
         .await
         .unwrap();
@@ -117,7 +117,7 @@ async fn reverse_zone_search_uses_normalized_identity(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn create_invalid_domain_case(pool: sqlx::PgPool) {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -133,7 +133,7 @@ async fn create_invalid_domain_case(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn create_invalid_domain_regex(pool: sqlx::PgPool) {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -148,7 +148,7 @@ async fn create_invalid_domain_regex(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn find_domain(pool: sqlx::PgPool) {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -161,7 +161,7 @@ async fn find_domain(pool: sqlx::PgPool) {
     assert!(domain.is_ok());
 
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -178,7 +178,7 @@ async fn find_domain(pool: sqlx::PgPool) {
 #[crate::sqlx_test]
 async fn update_domain(pool: sqlx::PgPool) {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -198,7 +198,7 @@ async fn update_domain(pool: sqlx::PgPool) {
     updated_domain.increment_serial();
 
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -213,7 +213,7 @@ async fn update_domain(pool: sqlx::PgPool) {
 async fn stale_domain_snapshot_cannot_overwrite_a_newer_update(pool: sqlx::PgPool) {
     // Even inside one transaction, the first write advances the optimistic
     // timestamp so a second write from the original snapshot is rejected.
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let original_name = "0.10.in-addr.arpa";
     let original = db::dns::domain::persist(NewDomain::new(original_name), txn.as_mut())
         .await
@@ -238,7 +238,7 @@ async fn stale_domain_snapshot_cannot_overwrite_a_newer_update(pool: sqlx::PgPoo
 async fn stale_domain_snapshot_cannot_delete_a_newer_row(pool: sqlx::PgPool) {
     // Reverse-zone cleanup must not delete a row that changed after the caller
     // selected the snapshot used to acquire its lock.
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let original = db::dns::domain::persist(NewDomain::new("3.10.in-addr.arpa"), txn.as_mut())
         .await
         .unwrap();
@@ -262,7 +262,7 @@ async fn stale_domain_snapshot_cannot_delete_a_newer_row(pool: sqlx::PgPool) {
 // being written by anything other than nico-api, while NULL stays allowed.
 #[crate::sqlx_test]
 async fn default_ttl_column_rejects_out_of_range_values(pool: sqlx::PgPool) {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let domain = db::dns::domain::persist(NewDomain::new("ttl-check.example"), txn.as_mut())
         .await
         .unwrap();
@@ -270,7 +270,7 @@ async fn default_ttl_column_rejects_out_of_range_values(pool: sqlx::PgPool) {
     for out_of_range in [29, 86_401] {
         // A failed statement aborts its transaction, so run each attempt in
         // a savepoint that is rolled back before the next one.
-        let mut attempt = sqlx::Acquire::begin(&mut txn).await.unwrap();
+        let mut attempt = crate::Transaction::begin_inner(txn.as_mut()).await.unwrap();
         let error = sqlx::query("UPDATE domains SET default_ttl = $1 WHERE id = $2")
             .bind(out_of_range)
             .bind(domain.id)
@@ -301,66 +301,12 @@ async fn stored_serial(
     u32::try_from(serial).expect("serial fits u32")
 }
 
-// Every inventory write that changes what a zone publishes advances that
-// zone's serial, and only that zone's. The bump is a single SQL statement, so
-// two changes in one second still yield two distinct, increasing serials.
-#[crate::sqlx_test]
-async fn zone_serial_advances_with_zone_content(pool: sqlx::PgPool) {
-    let mut txn = pool.begin().await.expect("begin fixture transaction");
-    let zone = db::dns::domain::persist(NewDomain::new("serial.example"), txn.as_mut())
-        .await
-        .expect("create zone");
-    let bystander = db::dns::domain::persist(NewDomain::new("bystander.example"), txn.as_mut())
-        .await
-        .expect("create unrelated zone");
-    let initial = stored_serial(txn.as_mut(), zone.id).await;
-    let bystander_initial = stored_serial(txn.as_mut(), bystander.id).await;
-
-    db::dns::domain::bump_serial(txn.as_mut(), &[zone.id])
-        .await
-        .expect("first bump");
-    let first = stored_serial(txn.as_mut(), zone.id).await;
-    assert!(first > initial, "serial advances: {initial} -> {first}");
-
-    db::dns::domain::bump_serial(txn.as_mut(), &[zone.id])
-        .await
-        .expect("second bump in the same second");
-    let second = stored_serial(txn.as_mut(), zone.id).await;
-    assert!(
-        second > first,
-        "a second change within one second still advances"
-    );
-
-    assert_eq!(
-        stored_serial(txn.as_mut(), bystander.id).await,
-        bystander_initial,
-        "unrelated zones are untouched"
-    );
-
-    // A zone whose SOA predates serial storage is skipped rather than given a
-    // partial SOA.
-    sqlx::query("UPDATE domains SET soa = '{}'::jsonb WHERE id = $1")
-        .bind(bystander.id)
-        .execute(txn.as_mut())
-        .await
-        .expect("strip SOA");
-    db::dns::domain::bump_serial(txn.as_mut(), &[bystander.id])
-        .await
-        .expect("bump tolerates a missing SOA");
-    let soa: serde_json::Value = sqlx::query_scalar("SELECT soa FROM domains WHERE id = $1")
-        .bind(bystander.id)
-        .fetch_one(txn.as_mut())
-        .await
-        .expect("read SOA");
-    assert_eq!(soa, serde_json::json!({}));
-}
-
-// The serial is a u32 in Rust, so a stored value past that would make the row
-// undecodable and the zone unservable. The CHECK turns a bump at the maximum
-// into a write-time error instead; a row without a serial key is unaffected.
+// The serial is a u32 in Rust, so a stored value outside that range would make
+// the row undecodable and the zone unservable. The CHECK rejects out-of-range
+// writes at the database boundary; a row without a serial key is unaffected.
 #[crate::sqlx_test]
 async fn soa_serial_cannot_leave_the_u32_range(pool: sqlx::PgPool) {
-    let mut txn = pool.begin().await.expect("begin fixture transaction");
+    let mut txn = pool.txn_begin().await.expect("begin fixture transaction");
     let zone = db::dns::domain::persist(NewDomain::new("serial-max.example"), txn.as_mut())
         .await
         .expect("create zone");
@@ -370,25 +316,27 @@ async fn soa_serial_cannot_leave_the_u32_range(pool: sqlx::PgPool) {
         .await
         .expect("the maximum serial is still in range");
 
-    let mut attempt = sqlx::Acquire::begin(&mut txn).await.expect("savepoint");
-    let error = db::dns::domain::bump_serial(attempt.as_mut(), &[zone.id])
+    let mut attempt = crate::Transaction::begin_inner(txn.as_mut())
         .await
-        .expect_err("a bump past the maximum is rejected");
+        .expect("savepoint");
+    let error = sqlx::query(
+        "UPDATE domains SET soa = jsonb_set(soa, '{serial}', '4294967296') WHERE id = $1",
+    )
+    .bind(zone.id)
+    .execute(attempt.as_mut())
+    .await
+    .expect_err("a serial past u32::MAX is rejected");
     attempt.rollback().await.expect("release savepoint");
-    let DatabaseError::Sqlx(annotated) = &error else {
-        panic!("expected a database error, got {error:?}");
-    };
-    let sqlx::Error::Database(db_error) = &annotated.source else {
-        panic!("expected a database error, got {error:?}");
-    };
     assert_eq!(
-        db_error.constraint(),
+        error
+            .as_database_error()
+            .and_then(|db_error| db_error.constraint()),
         Some("domains_soa_serial_range_check"),
         "{error}"
     );
     assert_eq!(
         stored_serial(txn.as_mut(), zone.id).await,
         u32::MAX,
-        "the rejected bump left the stored serial alone"
+        "the rejected write left the stored serial alone"
     );
 }

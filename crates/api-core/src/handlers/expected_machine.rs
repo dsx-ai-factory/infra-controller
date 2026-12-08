@@ -16,7 +16,6 @@
  */
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::str::FromStr;
 
 use ::rpc::forge as rpc;
 use lazy_static::lazy_static;
@@ -26,7 +25,7 @@ use model::expected_machine::{
     ExpectedInterfaceRole, ExpectedMachine, ExpectedMachineData, ExpectedMachineRequest,
     HostDpuPolicy, LegacyHostBmcOverrides,
 };
-use model::resource_pool::ResourcePool;
+use model::resource_pool::ResourcePoolEntryState;
 use model::resource_pool::common::CommonPools;
 use regex::Regex;
 use uuid::Uuid;
@@ -37,7 +36,7 @@ use crate::handlers::expected_component_patch::{
     ExpectedComponent, UpdateField, UpdateMask, parse_bmc_ip, required_id, required_value,
     validate_bmc_mac, validate_single_interface_address,
 };
-use crate::handlers::interface_preallocator::InterfacePreallocator;
+use crate::handlers::interface_preallocator::{InterfacePreallocator, fixed_address_declarations};
 use crate::handlers::static_address_metrics::PreallocationSuccess;
 
 lazy_static! {
@@ -57,18 +56,16 @@ pub(crate) async fn get(
         .try_into()
         .map_err(|e| CarbideError::InvalidArgument(format!("{}", e)))?;
 
-    let target_id = req
-        .id
-        .map(|u| u.to_string())
-        .or(req.bmc_mac_address.map(|m| m.to_string()))
-        .unwrap_or_default();
-
     let expected_machine = db::expected_machine::find(&api.database_connection, &req)
         .await
         .map_err(CarbideError::from)?
-        .ok_or(CarbideError::NotFoundError {
+        .ok_or_else(|| CarbideError::NotFoundError {
             kind: "expected_machine",
-            id: target_id,
+            id: req
+                .id
+                .map(|id| id.to_string())
+                .or_else(|| req.bmc_mac_address.map(|mac| mac.to_string()))
+                .unwrap_or_default(),
         })?;
 
     let response = rpc::ExpectedMachine::from(expected_machine);
@@ -85,12 +82,10 @@ pub(crate) async fn add(
     let machine = parse_expected_machine_for_insert(request.into_inner(), None)?;
 
     let mut txn = api.txn_begin().await?;
-    validate_expected_machine(&mut txn, &api.common_pools, &machine).await?;
-    // Convert through CarbideError so a duplicate BMC MAC becomes AlreadyExists; the direct
-    // DatabaseError to Status conversion reports it as FailedPrecondition.
-    db::expected_machine::create(&mut txn, machine)
-        .await
-        .map_err(CarbideError::from)?;
+    ExpectedMachineWrite::for_create(&mut txn, &api.common_pools, machine)
+        .await?
+        .create(&mut txn)
+        .await?;
 
     txn.commit().await?;
 
@@ -98,11 +93,10 @@ pub(crate) async fn add(
 }
 
 /// `parse_expected_machine_for_insert` converts an RPC request into a
-/// normalized `ExpectedMachine`. It does not validate the result; callers run
-/// [`validate_expected_machine`] (shape plus pool membership) inside their
-/// transaction before creating the row.
+/// normalized `ExpectedMachine`. Callers use [`ExpectedMachineWrite`] to
+/// validate and create the machine in one transaction.
 ///
-/// Keeping parsing separate from [`add`] lets [`replace_all`] parse and validate
+/// Keeping parsing separate from [`add`] lets [`replace_all`] prepare
 /// every replacement before it clears the current inventory.
 fn parse_expected_machine_for_insert(
     request: rpc::ExpectedMachine,
@@ -272,21 +266,93 @@ fn validate_fixed_addresses(data: &ExpectedMachineData) -> Result<(), CarbideErr
     Ok(())
 }
 
-/// Full pre-insert validation: the pure shape checks in
-/// [`validate_expected_machine_for_insert`] followed by the transaction-backed
-/// [`validate_reservation_pool_membership`]. The cheap shape checks run first so
-/// a malformed request never pays for pool lookups.
-///
-/// Every create path runs this on an already-normalized machine inside its
-/// transaction: `add` and `replace_all` after [`parse_expected_machine_for_insert`],
-/// and `insert_expected_machine` plus the batch helpers on the machine they build.
-async fn validate_expected_machine(
+/// A DPU can claim a declared address just before an operator removes its
+/// declaration. Another host can then pass address uniqueness even though the
+/// first DPU still owns the address. Check the pool before commit so neither
+/// the machine changes nor its new declarations become visible on rejection.
+struct ExpectedMachineWrite<'a> {
+    common_pools: &'a CommonPools,
+    machine: ExpectedMachine,
+    changed_loopbacks: Vec<(MacAddress, IpAddr)>,
+}
+
+impl<'a> ExpectedMachineWrite<'a> {
+    /// Check changed addresses before any fixed-interface or inventory write.
+    async fn prepare(
+        txn: &mut sqlx::PgConnection,
+        common_pools: &'a CommonPools,
+        machine: ExpectedMachine,
+    ) -> Result<Self, CarbideError> {
+        validate_expected_machine_for_insert(&machine)?;
+        let changed_loopbacks = changed_loopbacks_for_update(txn, &machine).await?;
+        validate_loopback_ownership(txn, common_pools, &changed_loopbacks).await?;
+        Ok(Self {
+            common_pools,
+            machine,
+            changed_loopbacks,
+        })
+    }
+
+    /// RPC creation does not otherwise reconcile fixed addresses. Startup import
+    /// uses `prepare` directly because it runs before configured segments exist.
+    async fn for_create(
+        txn: &mut sqlx::PgConnection,
+        common_pools: &'a CommonPools,
+        machine: ExpectedMachine,
+    ) -> Result<Self, CarbideError> {
+        let write = Self::prepare(txn, common_pools, machine).await?;
+        validate_fixed_address_segments(txn, &write.machine).await?;
+        Ok(write)
+    }
+
+    /// Insert the machine, then recheck addresses whose declaration write may have waited.
+    async fn create(self, txn: &mut sqlx::PgConnection) -> Result<(), CarbideError> {
+        db::expected_machine::create(txn, self.machine).await?;
+        validate_loopback_ownership(txn, self.common_pools, &self.changed_loopbacks).await
+    }
+
+    /// Reconcile physical interfaces before writing the new declarations. Both
+    /// changes roll back if another DPU owns an address after the uniqueness check.
+    async fn update(
+        self,
+        txn: &mut sqlx::PgConnection,
+        preallocator: &InterfacePreallocator<'_>,
+    ) -> Result<Vec<PreallocationSuccess>, CarbideError> {
+        // An earlier item in an atomic batch can still hold the interface lock.
+        // Do not hold a new loopback reservation while waiting for that interface.
+        let preallocations = preallocator
+            .update_machine_interfaces(txn, &self.machine)
+            .await?;
+        db::expected_machine::update(txn, &self.machine).await?;
+        validate_loopback_ownership(txn, self.common_pools, &self.changed_loopbacks).await?;
+        Ok(preallocations)
+    }
+}
+
+/// Reject a fixed address that fixed-address reconciliation would reject
+/// because no managed prefix contains it, or because it falls in a segment
+/// of the wrong type. Update and Site Explorer apply this check when they
+/// reconcile the address. Without it on create, a stored record could never
+/// be updated.
+async fn validate_fixed_address_segments(
     txn: &mut sqlx::PgConnection,
-    common_pools: &CommonPools,
     machine: &ExpectedMachine,
 ) -> Result<(), CarbideError> {
-    validate_expected_machine_for_insert(machine)?;
-    validate_reservation_pool_membership(txn, common_pools, machine).await
+    for interface in fixed_address_declarations(machine) {
+        if interface.allows_static_assignments_fallback() {
+            continue;
+        }
+        let Some(fixed_ip) = interface.fixed_ip else {
+            continue;
+        };
+        db::network_segment::for_managed_static_address(
+            &mut *txn,
+            fixed_ip,
+            interface.segment_type_guard(),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Reject duplicate per-family addresses in the request. The child table also
@@ -310,14 +376,15 @@ fn validate_dpu_loopback_reservation_shape(machine: &ExpectedMachine) -> Result<
     Ok(())
 }
 
-/// Serialize replacement with creation before checking live pool ownership.
-async fn validate_reservation_pool_membership(
+/// Lock the host's existing declarations before any admin-interface writes, in
+/// the same order as DPU creation. Compare IPv4 and IPv6 independently: adding
+/// one family must not revalidate the other, even if replace-all recreates both.
+async fn changed_loopbacks_for_update(
     txn: &mut sqlx::PgConnection,
-    common_pools: &CommonPools,
     machine: &ExpectedMachine,
-) -> Result<(), CarbideError> {
+) -> Result<Vec<(MacAddress, IpAddr)>, CarbideError> {
     if !machine.data.replaces_dpu_loopbacks() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let incoming = machine
         .data
@@ -327,6 +394,7 @@ async fn validate_reservation_pool_membership(
     let existing =
         db::expected_dpu_loopback_reservation::find_for_machine(&mut *txn, machine.bmc_mac_address)
             .await?;
+    let mut changed = Vec::new();
     for reservation in incoming {
         let stored = existing
             .iter()
@@ -334,73 +402,72 @@ async fn validate_reservation_pool_membership(
         if let Some(ipv4) = reservation.loopback_ipv4
             && stored.and_then(|r| r.loopback_ipv4) != Some(ipv4)
         {
-            validate_reserved_pool_address(
-                txn,
-                common_pools.ethernet.pool_loopback_ip.as_ref(),
-                IpAddr::V4(ipv4),
-                model::resource_pool::common::LOOPBACK_IP,
-                reservation.dpu_oob_net0_mac_address,
-            )
-            .await?;
+            changed.push((reservation.dpu_oob_net0_mac_address, IpAddr::V4(ipv4)));
         }
         if let Some(ipv6) = reservation.loopback_ipv6
             && stored.and_then(|r| r.loopback_ipv6) != Some(ipv6)
         {
-            validate_reserved_pool_address(
-                txn,
-                common_pools.ethernet.pool_loopback_ip_v6.as_ref(),
-                ipv6,
-                model::resource_pool::common::LOOPBACK_IP_V6,
-                reservation.dpu_oob_net0_mac_address,
-            )
-            .await?;
+            changed.push((reservation.dpu_oob_net0_mac_address, IpAddr::V6(ipv6)));
+        }
+    }
+    Ok(changed)
+}
+
+/// Check each changed address before writing and again after declaration uniqueness.
+/// Under READ COMMITTED the second read sees claims committed while the write waited.
+async fn validate_loopback_ownership(
+    txn: &mut sqlx::PgConnection,
+    common_pools: &CommonPools,
+    changed: &[(MacAddress, IpAddr)],
+) -> Result<(), CarbideError> {
+    for &(dpu_mac, ip) in changed {
+        let owner = match reservable_loopback_state(txn, common_pools, ip).await? {
+            ResourcePoolEntryState::Free => continue,
+            ResourcePoolEntryState::Allocated { owner, .. } => owner,
+        };
+        if !pool_owner_is_dpu_oob_net0_mac(txn, &owner, dpu_mac).await? {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "cannot verify that the DPU with OS/admin MAC {dpu_mac} owns allocated loopback address {ip}"
+            )));
         }
     }
     Ok(())
 }
 
-/// Check one reserved address against its pool: it must exist, be
-/// non-auto-assignable, and be either free or already allocated to the DPU this
-/// reservation targets (identified by `intended_dpu_oob_net0_mac`). A value owned by
-/// any other DPU is rejected.
-async fn validate_reserved_pool_address<T>(
+/// Read an explicitly requestable pool value without claiming it or locking the row.
+async fn reservable_loopback_state(
     txn: &mut sqlx::PgConnection,
-    pool: &ResourcePool<T>,
-    value: T,
-    pool_label: &str,
-    intended_dpu_oob_net0_mac: MacAddress,
-) -> Result<(), CarbideError>
-where
-    T: ToString + FromStr + Send + Sync + 'static,
-    <T as FromStr>::Err: std::error::Error,
-{
-    let value_text = value.to_string();
-    let Some(info) = db::resource_pool::find_value_in_pool(pool, &mut *txn, &value).await? else {
+    common_pools: &CommonPools,
+    value: IpAddr,
+) -> Result<ResourcePoolEntryState, CarbideError> {
+    let (pool_label, info) = match value {
+        IpAddr::V4(_) => {
+            let pool = &common_pools.ethernet.pool_loopback_ip;
+            (
+                pool.name(),
+                db::resource_pool::find_value_in_pool(pool, &mut *txn, &value).await?,
+            )
+        }
+        IpAddr::V6(ipv6) => {
+            let pool = &common_pools.ethernet.pool_loopback_ip_v6;
+            (
+                pool.name(),
+                db::resource_pool::find_value_in_pool(pool, &mut *txn, &ipv6).await?,
+            )
+        }
+    };
+    let Some(info) = info else {
         return Err(CarbideError::InvalidArgument(format!(
-            "loopback address {value_text} is not a member of the {pool_label} pool"
+            "loopback address {value} is not a member of the {pool_label} pool"
         )));
     };
     if info.auto_assign {
         return Err(CarbideError::InvalidArgument(format!(
-            "loopback address {value_text} is auto-assignable in the {pool_label} pool; \
+            "loopback address {value} is auto-assignable in the {pool_label} pool; \
              reserve it from a non-auto-assign range"
         )));
     }
-    match info.state {
-        model::resource_pool::ResourcePoolEntryState::Free => Ok(()),
-        model::resource_pool::ResourcePoolEntryState::Allocated { owner, .. }
-            if pool_owner_is_dpu_oob_net0_mac(txn, &owner, intended_dpu_oob_net0_mac).await? =>
-        {
-            // The address is already this DPU's live allocation: restoring the
-            // same declaration must not fail while the DPU still owns it.
-            Ok(())
-        }
-        model::resource_pool::ResourcePoolEntryState::Allocated { .. } => {
-            Err(CarbideError::FailedPrecondition(format!(
-                "loopback address {value_text} is already allocated to another DPU"
-            )))
-        }
-    }
+    Ok(info.state)
 }
 
 /// Accept an address already held by the DPU with this OS/admin MAC.
@@ -417,11 +484,7 @@ async fn pool_owner_is_dpu_oob_net0_mac(
         );
         return Ok(false);
     };
-    let interfaces =
-        db::machine_interface::find_by_mac_address(&mut *txn, intended_dpu_oob_net0_mac).await?;
-    Ok(interfaces
-        .iter()
-        .any(|interface| interface.machine_id == Some(owner_id.into())))
+    Ok(db::machine_interface::dpu_owns_oob_mac(txn, &owner_id, intended_dpu_oob_net0_mac).await?)
 }
 
 /// Replace-all recreates parent rows. Preserve loopbacks that an older client
@@ -452,26 +515,30 @@ fn preserve_omitted_dpu_loopback_reservations(
 }
 
 /// Create missing expected_machines that aren't already in the database,
-/// running the full `validate_expected_machine` (shape checks plus
-/// transaction-backed reservation pool membership) for each new entry. This is
+/// checking shape and live loopback pool membership for each new entry. This is
 /// currently purely used by the expected_machines.json import path only, but
 /// lives here so it shares the same validation codepath as the API handler --
 /// including rejecting a DPU loopback reservation whose address is outside its
-/// pool, auto-assignable, or already allocated, rather than deferring that
-/// failure to DPU discovery.
+/// pool, auto-assignable, or allocated without proof of ownership by the intended DPU.
+///
+/// Unlike the RPC create paths, it does not reject a fixed address outside
+/// every managed prefix. Startup runs this import before it creates the
+/// configured network segments, so the segment for a valid address may not
+/// exist yet, and failing here would stop nico-api from starting before it
+/// could create that segment. Such a record is rejected on its first update.
 pub(crate) async fn create_missing_from(
     txn: &mut sqlx::PgConnection,
     common_pools: &CommonPools,
     expected_machines: &[ExpectedMachine],
 ) -> Result<(), CarbideError> {
-    let existing_macs: HashSet<String> = db::expected_machine::find_all(&mut *txn)
+    let existing_macs: HashSet<MacAddress> = db::expected_machine::find_all(&mut *txn)
         .await?
         .into_iter()
-        .map(|m| m.bmc_mac_address.to_string())
+        .map(|m| m.bmc_mac_address)
         .collect();
 
     for expected_machine in expected_machines {
-        if existing_macs.contains(&expected_machine.bmc_mac_address.to_string()) {
+        if existing_macs.contains(&expected_machine.bmc_mac_address) {
             tracing::debug!(
                 bmc_mac_address = %expected_machine.bmc_mac_address,
                 "Expected machine already exists; not overwriting",
@@ -496,8 +563,10 @@ pub(crate) async fn create_missing_from(
             LegacyHostBmcOverrides::default()
         };
         normalize_host_bmc_configuration(&mut expected_machine, None, overrides)?;
-        validate_expected_machine(&mut *txn, common_pools, &expected_machine).await?;
-        db::expected_machine::create(&mut *txn, expected_machine).await?;
+        ExpectedMachineWrite::prepare(txn, common_pools, expected_machine)
+            .await?
+            .create(txn)
+            .await?;
     }
 
     Ok(())
@@ -580,15 +649,10 @@ pub(crate) async fn update(
         data,
     };
     normalize_host_bmc_configuration(&mut machine, existing.as_ref(), overrides)?;
-    validate_expected_machine(&mut txn, &api.common_pools, &machine).await?;
-
-    let preallocations = preallocator
-        .update_machine_interfaces(&mut txn, &machine)
+    let preallocations = ExpectedMachineWrite::prepare(&mut txn, &api.common_pools, machine)
+        .await?
+        .update(&mut txn, &preallocator)
         .await?;
-
-    db::expected_machine::update(&mut txn, &machine)
-        .await
-        .map_err(CarbideError::from)?;
 
     txn.commit().await?;
 
@@ -889,20 +953,16 @@ async fn apply_machine_patch(
         .metadata
         .validate(false)
         .map_err(|error| CarbideError::InvalidArgument(error.to_string()))?;
-    validate_expected_machine_for_insert(&machine)?;
-    validate_reservation_pool_membership(txn, common_pools, &machine).await?;
-    let preallocations = preallocator
-        .update_machine_interfaces(txn, &machine)
-        .await?;
-    db::expected_machine::update(txn, &machine).await?;
-    Ok(preallocations)
+    ExpectedMachineWrite::prepare(txn, common_pools, machine)
+        .await?
+        .update(txn, preallocator)
+        .await
 }
 
 /// Replace the complete expected-machine inventory in one transaction.
 ///
-/// Every entry is parsed and validated before the current inventory is
-/// cleared. The clear and replacement inserts then commit together, so any
-/// database failure also leaves the previous inventory intact.
+/// Entries are prepared against the previous inventory. The clear, inserts,
+/// and final live loopback checks commit together or leave that inventory intact.
 pub(crate) async fn replace_all(
     api: &Api,
     request: tonic::Request<rpc::ExpectedMachineList>,
@@ -925,15 +985,15 @@ pub(crate) async fn replace_all(
     for replacement in replacements {
         let existing = find_previous_expected_machine(&previous, &replacement);
         let parsed = parse_expected_machine_for_insert(replacement, existing)?;
-        validate_expected_machine(&mut txn, &api.common_pools, &parsed).await?;
-        if !seen_bmc_macs.insert(parsed.bmc_mac_address) {
+        let write = ExpectedMachineWrite::for_create(&mut txn, &api.common_pools, parsed).await?;
+        if !seen_bmc_macs.insert(write.machine.bmc_mac_address) {
             return Err(CarbideError::InvalidArgument(format!(
                 "duplicate expected machine BMC MAC address {} in replacement list",
-                parsed.bmc_mac_address,
+                write.machine.bmc_mac_address,
             ))
             .into());
         }
-        if let Some(id) = parsed.id
+        if let Some(id) = write.machine.id
             && !seen_ids.insert(id)
         {
             return Err(CarbideError::InvalidArgument(format!(
@@ -941,12 +1001,14 @@ pub(crate) async fn replace_all(
             ))
             .into());
         }
-        parsed_replacements.push(parsed);
+        parsed_replacements.push(write);
     }
 
     db::expected_machine::clear(&mut txn).await?;
-    for expected_machine in parsed_replacements {
-        db::expected_machine::create(&mut txn, expected_machine).await?;
+    for write in parsed_replacements {
+        // Replace-all returns the database's insertion error directly, unlike Add.
+        db::expected_machine::create(&mut txn, write.machine).await?;
+        validate_loopback_ownership(&mut txn, write.common_pools, &write.changed_loopbacks).await?;
     }
     txn.commit().await?;
 
@@ -1438,8 +1500,10 @@ async fn create_expected_machine(
     };
 
     normalize_host_bmc_configuration(&mut expected_machine, None, overrides)?;
-    validate_expected_machine(&mut *txn, common_pools, &expected_machine).await?;
-    db::expected_machine::create(txn, expected_machine).await?;
+    ExpectedMachineWrite::for_create(txn, common_pools, expected_machine)
+        .await?
+        .create(txn)
+        .await?;
 
     Ok((result_machine, Vec::new()))
 }
@@ -1477,12 +1541,10 @@ async fn update_expected_machine(
         data,
     };
     normalize_host_bmc_configuration(&mut expected_machine, existing.as_ref(), overrides)?;
-    validate_expected_machine(&mut *txn, common_pools, &expected_machine).await?;
-    let preallocations = preallocator
-        .update_machine_interfaces(txn, &expected_machine)
+    let preallocations = ExpectedMachineWrite::prepare(txn, common_pools, expected_machine)
+        .await?
+        .update(txn, preallocator)
         .await?;
-
-    db::expected_machine::update(txn, &expected_machine).await?;
 
     Ok((result_machine, preallocations))
 }
@@ -1720,11 +1782,8 @@ pub(super) async fn query(
     api: &Api,
     mac: MacAddress,
 ) -> Result<Option<ExpectedMachine>, CarbideError> {
-    let mut txn = api.txn_begin().await?;
-
-    let mut expected = db::expected_machine::find_many_by_bmc_mac_address(&mut txn, &[mac]).await?;
-
-    txn.commit().await?;
+    let mut expected =
+        db::expected_machine::find_many_by_bmc_mac_address(api.pg_pool(), &[mac]).await?;
 
     Ok(expected.remove(&mac))
 }

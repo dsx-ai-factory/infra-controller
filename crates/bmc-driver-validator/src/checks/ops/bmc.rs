@@ -199,16 +199,19 @@ mod tests {
             task: None,
         };
         let unreachable = || Err(PlatformError::Unreachable);
+        let running = || OperationStatus::Running {
+            percent_complete: None,
+        };
         let cases = [
             (
                 "completes, the BMC still up",
-                vec![Ok(OperationStatus::Running), Ok(OperationStatus::Completed)],
+                vec![Ok(running()), Ok(OperationStatus::Completed)],
                 true,
                 Some(false),
             ),
             (
                 "the BMC drops while it runs",
-                vec![Ok(OperationStatus::Running), unreachable()],
+                vec![Ok(running()), unreachable()],
                 false,
                 Some(true),
             ),
@@ -233,12 +236,7 @@ mod tests {
             let result = work_or_bmc_down(
                 |_| {},
                 &reference,
-                async || {
-                    reads
-                        .borrow_mut()
-                        .pop_front()
-                        .unwrap_or(Ok(OperationStatus::Running))
-                },
+                async || reads.borrow_mut().pop_front().unwrap_or(Ok(running())),
                 async || bmc_answers,
             )
             .await;

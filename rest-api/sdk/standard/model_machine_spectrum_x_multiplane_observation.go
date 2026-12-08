@@ -241,11 +241,7 @@ func (o *MachineSpectrumXMultiplaneObservation) UnmarshalJSON(data []byte) (err 
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
 		"logicalName",
-		"maintenanceMode",
 		"revision",
-		"netdev",
-		"error",
-		"observed",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -260,6 +256,18 @@ func (o *MachineSpectrumXMultiplaneObservation) UnmarshalJSON(data []byte) (err 
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["maintenanceMode"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "maintenanceMode")
+	}
+	if _, exists := allProperties["netdev"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "netdev")
+	}
+	if _, exists := allProperties["error"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "error")
+	}
+	if _, exists := allProperties["observed"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observed")
 	}
 
 	varMachineSpectrumXMultiplaneObservation := _MachineSpectrumXMultiplaneObservation{}

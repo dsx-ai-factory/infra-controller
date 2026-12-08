@@ -1,0 +1,207 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: PR commit verification reminder
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+# Serialize comment creation; each run reads the current PR rather than its event snapshot.
+concurrency:
+  group: commit-verification-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    name: remind to verify commits
+    # Ignore metadata edits unless the base branch changes, thereby potentially updating the commit list.
+    if: >-
+      github.repository_id == '1090605071'
+      && (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      # This privileged workflow only reads API metadata. Never check out PR code here.
+      - name: Update commit verification reminder comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const marker = '<!-- infra-controller-commit-verification -->';
+            const verifiedMessage = 'All commits in this PR now have verified signatures.';
+            const pullNumber = context.payload.pull_request.number;
+            const request = { ...context.repo, pull_number: pullNumber };
+            function refreshAfterBaseAdvance(pr, current, baseRefreshed) {
+              if (baseRefreshed) {
+                throw new Error(`#${pullNumber}: Base branch advanced again during inspection; rerun this workflow.`);
+              }
+              core.info(`#${pullNumber}: base advanced from ${pr.base.sha} to ${current.base.sha}; refreshing the inspection once.`);
+              return updateReminder(true);
+            }
+
+            async function updateReminder(baseRefreshed = false) {
+              const { data: pr } = await github.rest.pulls.get(request);
+              if (pr.state !== 'open') {
+                core.info(`#${pullNumber}: skipping ${pr.state} PR.`);
+                return;
+              }
+              core.info(`#${pullNumber}: inspecting head ${pr.head.sha}, base ${pr.base.ref} at ${pr.base.sha}, ${pr.commits} commits.`);
+
+              // GitHub caps this endpoint at 250 commits, even with pagination.
+              const isComplete = pr.commits <= 250;
+              if (!isComplete) {
+                core.info(`#${pullNumber}: PR exceeds the 250-commit API limit; preparing a partial report.`);
+              }
+
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                ...request, per_page: 100,
+              });
+              if (commits.length !== Math.min(pr.commits, 250) ||
+                  (isComplete && commits.at(-1)?.sha !== pr.head.sha)) {
+                const { data: current } = await github.rest.pulls.get(request);
+                if (current.state === 'open' && current.head.sha === pr.head.sha &&
+                    current.base.ref === pr.base.ref && current.base.sha !== pr.base.sha) {
+                  return refreshAfterBaseAdvance(pr, current, baseRefreshed);
+                }
+                throw new Error(`#${pullNumber}: Commit list changed or is incomplete: expected ${Math.min(pr.commits, 250)} commits at head ${pr.head.sha}, received ${commits.length} with last SHA ${commits.at(-1)?.sha ?? 'none'}. Rerun this workflow.`);
+              }
+
+              const reasons = {
+                unsigned: 'No signature. Sign this commit with your configured signing key.',
+                unknown_key: 'Signing key not registered with GitHub. Add the public signing key to your account.',
+                unverified_email: 'Committer email not verified. Verify it in your GitHub account settings.',
+                no_user: 'No GitHub account matches the committer email. Check the email and account configuration.',
+                bad_email: 'Committer email does not match the GPG key identities. Correct the email or key and re-sign.',
+                expired_key: 'Signing key expired. Check the key expiry and re-sign with a valid key if needed.',
+                not_signing_key: 'The GPG key used does not permit signing. Use a signing-capable key and re-sign.',
+                malformed_signature: 'GitHub could not parse the signature. Re-sign the commit.',
+                invalid: 'Signature failed cryptographic verification. Check the signing key and re-sign.',
+                unknown_signature_type: 'GitHub could not recognize the signature type. Check your signing configuration.',
+                gpgverify_error: 'GitHub verification service error. Rerun this workflow later before rewriting commits.',
+                gpgverify_unavailable: 'GitHub verification service unavailable. Rerun this workflow later before rewriting commits.',
+              };
+              const unverifiedCommits = commits.filter(commit => !commit.commit.verification?.verified);
+              core.info(`#${pullNumber}: inspected ${commits.length} of ${pr.commits} commits; ${unverifiedCommits.length} unverified${isComplete ? '' : ' (partial coverage)'}.`);
+              const comments = [];
+              let cursor = null;
+              do {
+                const result = await github.graphql(`
+                  query ReminderComments($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+                    repository(owner: $owner, name: $repo) {
+                      pullRequest(number: $number) {
+                        comments(first: 100, after: $cursor) {
+                          nodes { id fullDatabaseId body isMinimized author { login __typename } }
+                          pageInfo { hasNextPage endCursor }
+                        }
+                      }
+                    }
+                  }
+                `, { ...context.repo, number: pullNumber, cursor });
+                const page = result.repository.pullRequest.comments;
+                comments.push(...page.nodes.filter(comment =>
+                  comment.author?.login === 'github-actions' &&
+                  comment.author?.__typename === 'Bot' && comment.body.startsWith(marker)));
+                cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+              } while (cursor);
+              if (isComplete && unverifiedCommits.length === 0 && comments.length === 0) {
+                core.info(`#${pullNumber}: all commits verified; no prior reminder, so no comment needed.`);
+                return;
+              }
+
+              const repoUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
+              const lines = [marker, '### Commit signature verification', ''];
+              if (isComplete && unverifiedCommits.length === 0) {
+                lines.push(verifiedMessage);
+              } else {
+                lines.push(`@${pr.user.login}, GitHub could not verify ${unverifiedCommits.length} of the ${commits.length} inspected commits.`, '');
+                if (!isComplete) {
+                  lines.push(`**Incomplete coverage:** this PR has ${pr.commits} commits. GitHub returns at most 250 through the PR commits API; the remaining commits have not been checked.`, '');
+                }
+                let numDisplayed = 0;
+                let length = lines.join('\n').length;
+                for (const commit of unverifiedCommits) {
+                  const reason = commit.commit.verification?.reason;
+                  const known = Object.hasOwn(reasons, reason);
+                  const label = known ? reason : 'unknown';
+                  const explanation = known ? reasons[reason] : 'GitHub returned no recognized failure reason. Inspect the commit verification details.';
+                  const row = `- [${commit.sha.slice(0, 7)}](${repoUrl}/commit/${commit.sha}) — \`${label}\`: ${explanation}`;
+                  // Leave room below GitHub's comment size limit for the summary and links.
+                  if (length + row.length > 55000) break;
+                  lines.push(row);
+                  length += row.length + 1;
+                  numDisplayed++;
+                }
+                if (numDisplayed < unverifiedCommits.length) {
+                  lines.push('', `${unverifiedCommits.length - numDisplayed} additional unverified commits omitted to fit GitHub's comment size limit. See the PR commits tab.`);
+                }
+                lines.push('', '[Set up commit signing](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits). A Signed-off-by footer alone does not create a cryptographic signature.');
+                lines.push('', 'This comment refreshes on PR pushes, reopening, or a base-branch change. After changing GitHub email or key settings without pushing, rerun this workflow.');
+              }
+              lines.push('', `Inspected head: [${pr.head.sha.slice(0, 7)}](${repoUrl}/commit/${pr.head.sha}). [View PR commits](${repoUrl}/pull/${pullNumber}/commits).`);
+              const body = lines.join('\n');
+
+              const { data: current } = await github.rest.pulls.get(request);
+              if (current.state !== 'open' || current.head.sha !== pr.head.sha ||
+                  current.base.ref !== pr.base.ref) {
+                core.info(`#${pullNumber}: PR changed during inspection (state ${current.state}, head ${current.head.sha}, base ${current.base.ref}); skipping publication until the next event.`);
+                return;
+              }
+              if (current.base.sha !== pr.base.sha) {
+                // A base push need not trigger another PR event; refresh the commit list now.
+                return refreshAfterBaseAdvance(pr, current, baseRefreshed);
+              }
+              // Reuse only the newest visible reminder so restored heads cannot revive older state.
+              const latestComment = comments.reduce((latest, comment) =>
+                !latest || BigInt(comment.fullDatabaseId) > BigInt(latest.fullDatabaseId) ? comment : latest, null);
+              let currentComment;
+              if (latestComment && !latestComment.isMinimized &&
+                  (latestComment.body === body ||
+                   (isComplete && unverifiedCommits.length === 0 && latestComment.body.includes(verifiedMessage)))) {
+                currentComment = latestComment;
+              }
+              if (!currentComment) {
+                const { data: created } = await github.rest.issues.createComment({
+                  ...context.repo, issue_number: pullNumber, body,
+                });
+                currentComment = { id: created.node_id };
+                core.info(`#${pullNumber}: posted reminder ${currentComment.id}.`);
+              } else if (currentComment.body === body) {
+                core.info(`#${pullNumber}: retaining identical visible reminder ${currentComment.id}.`);
+              } else {
+                core.info(`#${pullNumber}: all commits remain verified; retaining previous verified reminder ${currentComment.id} without a new comment.`);
+              }
+              // Publish first so a failed create never hides the only visible result.
+              let numHiddenComments = 0;
+              let numHideFailures = 0;
+              for (const comment of comments) {
+                if (comment.isMinimized || comment.id === currentComment.id) continue;
+                try {
+                  const result = await github.graphql(`
+                    mutation HideObsoleteReminder($id: ID!) {
+                      minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) {
+                        minimizedComment { isMinimized }
+                      }
+                    }
+                  `, { id: comment.id });
+                  if (!result.minimizeComment.minimizedComment.isMinimized) {
+                    throw new Error('GitHub did not confirm that the comment was hidden.');
+                  }
+                  numHiddenComments++;
+                  core.info(`#${pullNumber}: hid obsolete reminder ${comment.id} as outdated.`);
+                } catch (error) {
+                  numHideFailures++;
+                  core.warning(`#${pullNumber}: could not hide obsolete reminder ${comment.id}: ${error.message}`);
+                }
+              }
+              const failureMsg = numHideFailures > 0 ? `; failed to hide ${numHideFailures} obsolete comments` : '';
+              core.info(`#${pullNumber}: reminder publication complete; ${numHiddenComments} obsolete comments hidden${failureMsg}.`);
+              if (!isComplete) {
+                core.setFailed(`#${pullNumber}: Too many commits to review: PR has ${pr.commits} commits; the PR commits API limit is 250. Published a partial report, but full verification could not complete.`);
+              }
+            }
+
+            await updateReminder();

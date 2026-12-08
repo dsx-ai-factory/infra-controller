@@ -29,7 +29,9 @@ use eyre::{ContextCompat, WrapErr, eyre};
 use opentelemetry::StringValue;
 use rand::RngExt;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task::JoinSet;
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use vaultrs::api::kv2::requests::SetSecretRequestOptions;
 use vaultrs::api::pki::requests::GenerateCertificateRequest;
 use vaultrs::client::{
@@ -48,6 +50,8 @@ use crate::credentials::{
 const DEFAULT_VAULT_CA_PATH: &str = "/var/run/secrets/forge-roots/ca.crt";
 const VAULT_CACERT_ENV_VAR: &str = "VAULT_CACERT";
 const VAULT_NAMESPACE_ENV_VAR: &str = "VAULT_NAMESPACE";
+const VAULT_KUBERNETES_AUTH_MOUNT_ENV_VAR: &str = "VAULT_KUBERNETES_AUTH_MOUNT";
+const DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT: &str = "kubernetes";
 const DEFAULT_SPIFFE_TRUST_DOMAIN: &str = "nico.local";
 const DEFAULT_SPIFFE_MACHINE_BASE_PATH: &str = "/forge-system/machine/";
 const VAULT_SPIFFE_TRUST_DOMAIN_ENV_VAR: &str = "VAULT_SPIFFE_TRUST_DOMAIN";
@@ -85,6 +89,7 @@ struct ForgeVaultClientConfig {
     pub pki_mount_location: String,
     pub pki_role_name: String,
     namespace: Option<String>,
+    kubernetes_auth_mount: String,
     spiffe_trust_domain: String,
     spiffe_machine_base_path: String,
     vault_root_ca_path: String,
@@ -439,6 +444,8 @@ struct VaultRequestDuration {
 /// The one Vault metric that stays a hand-rolled OpenTelemetry instrument: a
 struct RefresherMessage {
     response_tx: tokio::sync::oneshot::Sender<Result<Arc<VaultClient>, eyre::Report>>,
+    #[cfg(test)]
+    panic_before_refresh: bool,
 }
 
 pub struct ForgeVaultClient {
@@ -544,7 +551,7 @@ async fn vault_token_refresh(
             let time_started_vault_request = Instant::now();
             let vault_response = vaultrs::auth::kubernetes::login(
                 &vault_client,
-                "kubernetes",
+                vault_client_config.kubernetes_auth_mount.as_str(),
                 role_name.as_str(),
                 jwt.as_str(),
             )
@@ -642,6 +649,11 @@ async fn vault_refresher_loop(
 ) {
     let mut auth_status = ForgeVaultAuthenticationStatus::Initialized;
     while let Some(message) = vault_refresher_rx.recv().await {
+        #[cfg(test)]
+        assert!(
+            !message.panic_before_refresh,
+            "injected Vault refresher panic"
+        );
         match maybe_refresh_vault_client(&vault_client_config, auth_status, &instrumentation).await
         {
             Ok((auth, client)) => {
@@ -669,28 +681,44 @@ impl From<VaultClientSettingsBuilderError> for SecretsError {
 }
 
 impl ForgeVaultClient {
-    fn new(vault_client_config: ForgeVaultClientConfig, instrumentation: Instrumentation) -> Self {
+    fn new(
+        vault_client_config: ForgeVaultClientConfig,
+        instrumentation: Instrumentation,
+        supervisor: Option<(&mut JoinSet<()>, CancellationToken)>,
+    ) -> eyre::Result<Self> {
         let (vault_refresher_tx, vault_refresher_rx) = tokio::sync::mpsc::channel(1);
-        let vault_client_config_clone = vault_client_config.clone();
-        let refresher_instrumentation = instrumentation.clone();
-        tokio::spawn(async move {
-            vault_refresher_loop(
-                vault_refresher_rx,
-                vault_client_config_clone,
-                refresher_instrumentation,
-            )
-            .await;
-        });
-        Self {
+        let refresher = vault_refresher_loop(
+            vault_refresher_rx,
+            vault_client_config.clone(),
+            instrumentation.clone(),
+        );
+        if let Some((join_set, cancel_token)) = supervisor {
+            join_set
+                .build_task()
+                .name("vault_token_refresher")
+                .spawn(async move {
+                    cancel_token.run_until_cancelled(refresher).await;
+                    // An import-only client can be dropped before API shutdown.
+                    // Normal completion must not trip the early-task-return guard.
+                    cancel_token.cancelled().await;
+                })?;
+        } else {
+            tokio::spawn(refresher);
+        }
+        Ok(Self {
             instrumentation,
             vault_client_config,
             vault_refresher_tx,
-        }
+        })
     }
 
     async fn vault_client(&self) -> Result<Arc<VaultClient>, eyre::Report> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let message = RefresherMessage { response_tx: tx };
+        let message = RefresherMessage {
+            response_tx: tx,
+            #[cfg(test)]
+            panic_before_refresh: false,
+        };
 
         self.vault_refresher_tx
             .send(message)
@@ -1563,6 +1591,8 @@ pub struct VaultConfig {
     /// When configured, this takes precedence over `VAULT_NAMESPACE` and is
     /// sent as `X-Vault-Namespace` on every Vault API request.
     pub namespace: Option<String>,
+    /// Vault Kubernetes auth mount path.
+    pub kubernetes_auth_mount: Option<String>,
     /// SPIFFE trust domain for machine PKI URI SANs. Defaults to `nico.local`.
     pub spiffe_trust_domain: Option<String>,
     /// Path prefix after the trust domain, e.g. `/forge-system/machine/`.
@@ -1620,6 +1650,12 @@ impl VaultConfig {
             .or_else(|| normalize_vault_namespace(env::var(VAULT_NAMESPACE_ENV_VAR).ok()))
     }
 
+    pub fn kubernetes_auth_mount(&self) -> String {
+        normalize_vault_mount(self.kubernetes_auth_mount.clone())
+            .or_else(|| normalize_vault_mount(env::var(VAULT_KUBERNETES_AUTH_MOUNT_ENV_VAR).ok()))
+            .unwrap_or_else(|| DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT.to_string())
+    }
+
     pub fn spiffe_trust_domain(&self) -> String {
         self.spiffe_trust_domain
             .clone()
@@ -1643,11 +1679,24 @@ fn normalize_vault_namespace(namespace: Option<String>) -> Option<String> {
     })
 }
 
+fn normalize_vault_mount(mount: Option<String>) -> Option<String> {
+    mount.and_then(|mount| {
+        let mount = mount.trim_matches(|c: char| c == '/' || c.is_whitespace());
+        (!mount.is_empty()).then(|| mount.to_string())
+    })
+}
+
 /// Creates a shared Vault client whose requests and token refresher use `instrumentation`.
 /// Retain the instrumentation provider until the client is dropped.
+///
+/// A supervisor reports refresher panics through its task set. Its cancellation
+/// token stops the refresher even if clients remain; normal completion after the
+/// last client is dropped waits for cancellation before returning to the task set.
+/// With `None`, the refresher remains detached and exits when its client is dropped.
 pub fn create_vault_client(
     vault_config: &VaultConfig,
     instrumentation: Instrumentation,
+    supervisor: Option<(&mut JoinSet<()>, CancellationToken)>,
 ) -> eyre::Result<Arc<ForgeVaultClient>> {
     let configured_ca_path = vault_config
         .vault_cacert()
@@ -1670,12 +1719,14 @@ pub fn create_vault_client(
         pki_mount_location: vault_config.pki_mount_location()?,
         pki_role_name: vault_config.pki_role_name()?,
         namespace: vault_config.namespace(),
+        kubernetes_auth_mount: vault_config.kubernetes_auth_mount(),
         spiffe_trust_domain: vault_config.spiffe_trust_domain(),
         spiffe_machine_base_path: vault_config.spiffe_machine_base_path(),
         vault_root_ca_path,
     };
 
-    let forge_vault_client = ForgeVaultClient::new(vault_client_config, instrumentation);
+    let forge_vault_client =
+        ForgeVaultClient::new(vault_client_config, instrumentation, supervisor)?;
     Ok(Arc::new(forge_vault_client))
 }
 
@@ -1750,10 +1801,12 @@ impl std::fmt::Debug for DedicatedVaultConfig {
 /// A missing required setting fails here, at startup, rather than silently
 /// inheriting the credential Vault's configuration.
 /// Request and refresher metrics use `instrumentation`; retain its provider.
+/// `supervisor` follows the lifecycle described by [`create_vault_client`].
 pub fn create_dedicated_vault_client(
     config: &DedicatedVaultConfig,
     spiffe: SpiffeIdentity,
     instrumentation: Instrumentation,
+    supervisor: Option<(&mut JoinSet<()>, CancellationToken)>,
 ) -> eyre::Result<Arc<ForgeVaultClient>> {
     // Required fields are non-`Option`, but an empty string would still slip
     // through serde and build a client that fails confusingly on first use.
@@ -1801,6 +1854,7 @@ pub fn create_dedicated_vault_client(
         pki_mount_location: config.pki_mount_location.clone(),
         pki_role_name: config.pki_role_name.clone(),
         namespace: config.namespace(),
+        kubernetes_auth_mount: DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT.to_string(),
         spiffe_trust_domain: spiffe.trust_domain,
         spiffe_machine_base_path: spiffe.machine_base_path,
         vault_root_ca_path,
@@ -1809,7 +1863,8 @@ pub fn create_dedicated_vault_client(
     Ok(Arc::new(ForgeVaultClient::new(
         vault_client_config,
         instrumentation,
-    )))
+        supervisor,
+    )?))
 }
 
 /// Build raw vaultrs client settings for a separate vault consumer (the
@@ -1858,16 +1913,78 @@ mod tests {
     use carbide_instrument::Instrumentation;
     use serde_json::json;
     use serial_test::serial;
+    use tokio::task::JoinSet;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
     use vaultrs::client::VaultClient;
     use vaultrs::{kv2, pki};
 
     use super::{
-        DedicatedVaultConfig, ForgeVaultAuthenticationType, ForgeVaultClientConfig, PathExclusion,
-        SpiffeIdentity, VaultConfig, VaultTokenRefreshWindowObserved,
-        create_dedicated_vault_client, create_vault_client_settings, machine_spiffe_uri,
-        service_account_role_name_from_jwt, vault_path_exclusion,
+        DedicatedVaultConfig, ForgeVaultAuthenticationType, ForgeVaultClient,
+        ForgeVaultClientConfig, PathExclusion, RefresherMessage, SpiffeIdentity, VaultConfig,
+        VaultTokenRefreshWindowObserved, create_dedicated_vault_client,
+        create_vault_client_settings, machine_spiffe_uri, service_account_role_name_from_jwt,
+        vault_path_exclusion, vault_token_refresh,
     };
     use crate::credentials::CredentialPrefix;
+
+    #[tokio::test]
+    #[ignore = "requires the disposable dependency network qualification services"]
+    async fn credentials_round_trip_through_external_vault() -> eyre::Result<()> {
+        use crate::credentials::{
+            BmcCredentialType, CredentialKey, CredentialReader, CredentialWriter, Credentials,
+        };
+
+        let config = VaultConfig {
+            address: Some(std::env::var("NICO_TEST_VAULT_URL")?),
+            token: Some(std::env::var("NICO_TEST_VAULT_TOKEN")?),
+            vault_cacert: Some(std::env::var("NICO_TEST_VAULT_CA")?),
+            kv_mount_location: Some(std::env::var("NICO_TEST_VAULT_MOUNT")?),
+            pki_mount_location: Some("unused".to_string()),
+            pki_role_name: Some("unused".to_string()),
+            ..Default::default()
+        };
+        let mut join_set = JoinSet::new();
+        let cancel_token = CancellationToken::new();
+        let client = super::create_vault_client(
+            &config,
+            Instrumentation::from_meter_provider(
+                &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+            ),
+            Some((&mut join_set, cancel_token.clone())),
+        )?;
+        let key = CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::BmcRoot {
+                bmc_mac_address: mac_address::MacAddress::new([0x02, 0, 0, 0, 0x54, 0x03]),
+            },
+        };
+        let expected = Credentials::UsernamePassword {
+            username: "dependency-qualification".to_string(),
+            password: "disposable-test-value".to_string(),
+        };
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            eyre::ensure!(
+                client.get_credentials(&key).await?.is_none(),
+                "vault credential must be absent before creation"
+            );
+            client.set_credentials(&key, &expected).await?;
+            let actual = client.get_credentials(&key).await;
+            client.delete_credentials(&key).await?;
+            eyre::ensure!(actual? == Some(expected), "vault credential did not match");
+            eyre::ensure!(
+                client.get_credentials(&key).await?.is_none(),
+                "vault credential must be absent after deletion"
+            );
+            Ok::<_, eyre::Report>(())
+        })
+        .await;
+        cancel_token.cancel();
+        while let Some(task) = join_set.join_next().await {
+            task?;
+        }
+        result??;
+        Ok(())
+    }
 
     #[test]
     fn excluded_vault_prefix_covers_the_directory_and_its_credentials() {
@@ -1972,6 +2089,7 @@ mod tests {
             pki_mount_location: "pki".to_string(),
             pki_role_name: "nico".to_string(),
             namespace: namespace.map(str::to_string),
+            kubernetes_auth_mount: "kubernetes".to_string(),
             spiffe_trust_domain: "nico.local".to_string(),
             spiffe_machine_base_path: "/forge-system/machine/".to_string(),
             // The settings builder checks that a CA path is configured, but an
@@ -2110,6 +2228,7 @@ mod tests {
                 carbide_instrument::Instrumentation::from_meter_provider(
                     &opentelemetry::metrics::noop::NoopMeterProvider::new(),
                 ),
+                None,
             ) {
                 Ok(_) => panic!("empty required field must be rejected"),
                 Err(err) => err,
@@ -2193,6 +2312,139 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn vault_kubernetes_auth_mount_defaults_to_kubernetes() {
+        let _mount = EnvironmentVariableGuard::set("VAULT_KUBERNETES_AUTH_MOUNT", " / ");
+
+        assert_eq!(VaultConfig::default().kubernetes_auth_mount(), "kubernetes");
+    }
+
+    #[test]
+    #[serial]
+    fn vault_kubernetes_auth_mount_from_environment_with_config_precedence() {
+        let _mount =
+            EnvironmentVariableGuard::set("VAULT_KUBERNETES_AUTH_MOUNT", "/site-a/kubernetes/");
+
+        assert_eq!(
+            VaultConfig::default().kubernetes_auth_mount(),
+            "site-a/kubernetes"
+        );
+
+        let config = VaultConfig {
+            kubernetes_auth_mount: Some("site/kubernetes".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.kubernetes_auth_mount(), "site/kubernetes");
+    }
+
+    #[test]
+    fn vault_kubernetes_auth_mount_normalization_trims_whitespace_and_slashes_together() {
+        assert_eq!(
+            super::normalize_vault_mount(Some(" /site-a/kubernetes / ".to_string())).as_deref(),
+            Some("site-a/kubernetes")
+        );
+        assert_eq!(super::normalize_vault_mount(Some("/ /".to_string())), None);
+    }
+
+    #[tokio::test]
+    async fn service_account_login_uses_the_configured_kubernetes_auth_mount() {
+        use carbide_instrument::testing::MetricsCapture;
+
+        let mut server = mockito::Server::new_async().await;
+        let default_mount_login = server
+            .mock("POST", "/v1/auth/kubernetes/login")
+            .expect(0)
+            .create_async()
+            .await;
+        let login = server
+            .mock("POST", "/v1/auth/site-a/kubernetes/login")
+            .match_body(mockito::Matcher::PartialJson(json!({ "role": "nico-api" })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "request_id": "login",
+                    "lease_id": "",
+                    "renewable": false,
+                    "lease_duration": 0,
+                    "data": null,
+                    "wrap_info": null,
+                    "warnings": null,
+                    "auth": {
+                        "client_token": "s.site-a",
+                        "accessor": "accessor",
+                        "policies": ["default"],
+                        "token_policies": ["default"],
+                        "metadata": { "role": "nico-api", "service_account_name": "nico-api" },
+                        "lease_duration": 3600,
+                        "renewable": true,
+                        "entity_id": "entity",
+                        "token_type": "service",
+                        "orphan": true
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let token_probe = server
+            .mock(
+                "POST",
+                "/v1/secret/data/machines/token_refresh/current_token",
+            )
+            .match_header("x-vault-token", "s.site-a")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "request_id": "probe",
+                    "lease_id": "",
+                    "renewable": false,
+                    "lease_duration": 0,
+                    "data": {
+                        "created_time": "2024-01-01T00:00:00Z",
+                        "deletion_time": "",
+                        "custom_metadata": null,
+                        "destroyed": false,
+                        "version": 1
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let token_file = tempfile::NamedTempFile::new().expect("create service account token");
+        std::fs::write(token_file.path(), jwt_with_account("nico-api".into()))
+            .expect("write service account token");
+        let config = ForgeVaultClientConfig {
+            auth_type: ForgeVaultAuthenticationType::ServiceAccount(token_file.path().to_owned()),
+            kubernetes_auth_mount: "site-a/kubernetes".to_string(),
+            ..vault_client_config(server.url(), None)
+        };
+
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
+        vault_token_refresh(&config, &instrumentation)
+            .await
+            .expect("service account login");
+
+        login.assert_async().await;
+        token_probe.assert_async().await;
+        default_mount_login.assert_async().await;
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_api_vault_requests_succeeded_total",
+                &[("request_type", "service_account_login")]
+            ),
+            1.0
+        );
+    }
+
+    #[test]
     fn vault_client_settings_apply_nested_namespace() {
         let config = vault_client_config(
             "http://127.0.0.1:8200".to_string(),
@@ -2203,6 +2455,78 @@ mod tests {
             .expect("build Vault client settings");
 
         assert_eq!(settings.namespace.as_deref(), Some("admin/platform/nico"));
+    }
+
+    #[tokio::test]
+    async fn vault_refresher_panic_is_reported_to_supervisor() {
+        let mut join_set = JoinSet::new();
+        let client = ForgeVaultClient::new(
+            vault_client_config("http://127.0.0.1:8200".to_string(), None),
+            Instrumentation::from_meter_provider(
+                &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+            ),
+            Some((&mut join_set, CancellationToken::new())),
+        )
+        .expect("create supervised Vault client");
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            client
+                .vault_refresher_tx
+                .send(RefresherMessage {
+                    response_tx,
+                    panic_before_refresh: true,
+                })
+                .await
+                .is_ok()
+        );
+
+        let error = timeout(Duration::from_secs(5), join_set.join_next())
+            .await
+            .expect("refresher panic must reach the supervisor")
+            .expect("refresher must be registered")
+            .expect_err("injected refresher panic must fail the task");
+        assert!(error.is_panic());
+    }
+
+    #[tokio::test]
+    async fn vault_refresher_supervision_waits_for_shutdown() {
+        for (scenario, retain_client) in [
+            ("client released after import", false),
+            ("client retained through shutdown", true),
+        ] {
+            let mut join_set = JoinSet::new();
+            let cancel_token = CancellationToken::new();
+            let client = ForgeVaultClient::new(
+                vault_client_config("http://127.0.0.1:8200".to_string(), None),
+                Instrumentation::from_meter_provider(
+                    &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+                ),
+                Some((&mut join_set, cancel_token.clone())),
+            )
+            .expect("create supervised Vault client");
+            let client = if retain_client {
+                Some(client)
+            } else {
+                drop(client);
+                None
+            };
+
+            assert!(
+                timeout(Duration::from_millis(100), join_set.join_next())
+                    .await
+                    .is_err(),
+                "{scenario}: refresher must not report early completion"
+            );
+            cancel_token.cancel();
+            timeout(Duration::from_secs(5), join_set.join_next())
+                .await
+                .expect("shutdown must stop the refresher")
+                .expect("refresher must be registered")
+                .expect("shutdown must complete without panicking");
+            if let Some(client) = client {
+                assert!(client.vault_refresher_tx.is_closed(), "{scenario}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -45,6 +45,10 @@ pub(super) fn checks() -> Vec<Check> {
             CheckId::new(Capability::BmcControl, "settings_status"),
             run!(manager_settings_status),
         ),
+        Check::read(
+            CheckId::new(Capability::BmcControl, "host_management_network_access"),
+            run!(host_management_network_access),
+        ),
         Check::read(CheckId::new(Capability::Bios, "status"), run!(bios_status)),
         Check::read(
             CheckId::new(Capability::Bios, "infinite_boot"),
@@ -121,6 +125,18 @@ async fn ac_power_cycle_supported(cx: &CheckCx<'_>) -> Step {
 async fn ipmi_over_lan(cx: &CheckCx<'_>) -> Step {
     let enabled = cx.bmc().bmc_control()?.ipmi_over_lan_enabled().await?;
     Ok(yes_no(enabled, "enabled", "disabled"))
+}
+
+async fn host_management_network_access(cx: &CheckCx<'_>) -> Step {
+    let access = cx
+        .bmc()
+        .bmc_control()?
+        .host_management_network_access()
+        .await?;
+    Ok(match access {
+        Some(access) => yes_no(access, "enabled", "disabled"),
+        None => "the BMC does not report host management network access".to_string(),
+    })
 }
 
 async fn manager_settings_status(cx: &CheckCx<'_>) -> Checked {
@@ -207,7 +223,10 @@ async fn firmware_inventory(cx: &CheckCx<'_>) -> Checked {
         summary: counted(inventory.len(), "entry", "entries"),
         fields: inventory
             .iter()
-            .map(|entry| (entry.id.clone(), reported(&entry.version.clone().flatten())))
+            .map(|entry| {
+                let version = entry.version.as_ref().and_then(Option::as_ref);
+                (entry.id.clone(), reported(&version))
+            })
             .collect(),
     })
 }
@@ -215,7 +234,12 @@ async fn firmware_inventory(cx: &CheckCx<'_>) -> Checked {
 async fn boot_controller(cx: &CheckCx<'_>) -> Step {
     let controller = cx.bmc().storage()?.boot_controller().await?;
     Ok(match controller {
-        Some(id) => format!("boot controller {id}"),
+        Some(controller) => match controller.drive_count {
+            Some(drive_count) => {
+                format!("boot controller {} ({drive_count} drives)", controller.id)
+            }
+            None => format!("boot controller {}", controller.id),
+        },
         None => "no boot controller".to_string(),
     })
 }
@@ -329,7 +353,7 @@ async fn console_status(cx: &CheckCx<'_>) -> Checked {
 }
 
 async fn console_spec(cx: &CheckCx<'_>) -> Step {
-    let spec = cx.bmc().console()?.spec().await?;
+    let spec = cx.bmc().console()?.spec()?;
     Ok(match spec {
         ConsoleSpec::SshShell(shell) => format!("SSH shell on port {}", shell.port),
         ConsoleSpec::SshDirect { port } => format!("direct SSH on port {port}"),

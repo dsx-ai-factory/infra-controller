@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/extra/bundebug"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/uuid"
@@ -232,10 +233,9 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 	pagedCtrlIbps := []*corev1.IBPartition{}
 	for i := 0; i < 34; i++ {
 		ctrlIbp := &corev1.IBPartition{
-			Id: &corev1.IBPartitionId{Value: pagedIbps[i].ID.String()},
-			Config: &corev1.IBPartitionConfig{
-				Name: pagedIbps[i].ID.String(),
-			},
+			Id:       &corev1.IBPartitionId{Value: pagedIbps[i].ID.String()},
+			Config:   &corev1.IBPartitionConfig{},
+			Metadata: &corev1.Metadata{Name: pagedIbps[i].ID.String()},
 		}
 		pagedCtrlIbps = append(pagedCtrlIbps, ctrlIbp)
 	}
@@ -245,6 +245,13 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 
 	temporalsuit := testsuite.WorkflowTestSuite{}
 	env := temporalsuit.NewTestWorkflowEnvironment()
+
+	collisionConfig := &corev1.IBPartitionConfig{}
+	require.NoError(t, protojson.Unmarshal([]byte(`{"name":"legacy-recovered-name","pkey":"0x222"}`), collisionConfig))
+	collisionConfig.TenantOrganizationId = tn.Org
+	failedConfig := &corev1.IBPartitionConfig{}
+	require.NoError(t, protojson.Unmarshal([]byte(`{"name":"failed-site-only-ibp"}`), failedConfig))
+	failedConfig.TenantOrganizationId = tn.Org
 
 	serviceLevel := int32(10)
 	rateLimit := int32(100)
@@ -305,10 +312,9 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 				infiniBandPartitionInventory: &corev1.InfiniBandPartitionInventory{
 					IbPartitions: []*corev1.IBPartition{
 						{
-							Id: &corev1.IBPartitionId{Value: ibp1.ID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name: ibp1.ID.String(),
-							},
+							Id:       &corev1.IBPartitionId{Value: ibp1.ID.String()},
+							Config:   &corev1.IBPartitionConfig{},
+							Metadata: &corev1.Metadata{Name: ibp1.ID.String()},
 							Status: &corev1.IBPartitionStatus{
 								State:        corev1.TenantState_PROVISIONING,
 								Pkey:         cutil.GetPtr("106"),
@@ -320,46 +326,40 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 							},
 						},
 						{
-							Id: &corev1.IBPartitionId{Value: ibp2.ID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name: ibp2.ID.String(),
-							},
+							Id:       &corev1.IBPartitionId{Value: ibp2.ID.String()},
+							Config:   &corev1.IBPartitionConfig{},
+							Metadata: &corev1.Metadata{Name: ibp2.ID.String()},
 						},
 						{
-							Id: &corev1.IBPartitionId{Value: ibp3.ID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name: ibp3.ID.String(),
-							},
+							Id:       &corev1.IBPartitionId{Value: ibp3.ID.String()},
+							Config:   &corev1.IBPartitionConfig{},
+							Metadata: &corev1.Metadata{Name: ibp3.ID.String()},
 						},
 						{
-							Id: &corev1.IBPartitionId{Value: ibp4.ID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name: ibp4.ID.String(),
-							},
+							Id:       &corev1.IBPartitionId{Value: ibp4.ID.String()},
+							Config:   &corev1.IBPartitionConfig{},
+							Metadata: &corev1.Metadata{Name: ibp4.ID.String()},
 						},
 						{
-							Id: &corev1.IBPartitionId{Value: ibp8.ID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name: ibp8.ID.String(),
-							},
+							Id:       &corev1.IBPartitionId{Value: ibp8.ID.String()},
+							Config:   &corev1.IBPartitionConfig{},
+							Metadata: &corev1.Metadata{Name: ibp8.ID.String()},
 							Status: &corev1.IBPartitionStatus{
 								State: corev1.TenantState_READY,
 							},
 						},
 						{
-							Id: &corev1.IBPartitionId{Value: ibp9.ID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name: ibp9.ID.String(),
-							},
+							Id:       &corev1.IBPartitionId{Value: ibp9.ID.String()},
+							Config:   &corev1.IBPartitionConfig{},
+							Metadata: &corev1.Metadata{Name: ibp9.ID.String()},
 							Status: &corev1.IBPartitionStatus{
 								State: corev1.TenantState_READY,
 							},
 						},
 						{
-							Id: &corev1.IBPartitionId{Value: ibp10.ID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name: ibp10.ID.String(),
-							},
+							Id:       &corev1.IBPartitionId{Value: ibp10.ID.String()},
+							Config:   &corev1.IBPartitionConfig{},
+							Metadata: &corev1.Metadata{Name: ibp10.ID.String()},
 							Status: &corev1.IBPartitionStatus{
 								State: corev1.TenantState_READY,
 							},
@@ -387,12 +387,8 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 				infiniBandPartitionInventory: &corev1.InfiniBandPartitionInventory{
 					IbPartitions: []*corev1.IBPartition{
 						{
-							Id: &corev1.IBPartitionId{Value: recoveredIbpID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name:                 "legacy-recovered-name",
-								TenantOrganizationId: tn.Org,
-								Pkey:                 cutil.GetPtr("0x222"),
-							},
+							Id:     &corev1.IBPartitionId{Value: recoveredIbpID.String()},
+							Config: collisionConfig,
 							Metadata: &corev1.Metadata{
 								Name:        "site-only-ibp",
 								Description: recoveredDescription,
@@ -506,11 +502,8 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 				infiniBandPartitionInventory: &corev1.InfiniBandPartitionInventory{
 					IbPartitions: []*corev1.IBPartition{
 						{
-							Id: &corev1.IBPartitionId{Value: failedRecoveredIbpID.String()},
-							Config: &corev1.IBPartitionConfig{
-								Name:                 "failed-site-only-ibp",
-								TenantOrganizationId: tn.Org,
-							},
+							Id:     &corev1.IBPartitionId{Value: failedRecoveredIbpID.String()},
+							Config: failedConfig,
 							Status: &corev1.IBPartitionStatus{
 								State: corev1.TenantState_FAILED,
 							},
@@ -525,6 +518,7 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 				recovered, rerr := cdbm.NewInfiniBandPartitionDAO(dbSession).GetByID(ctx, nil, failedRecoveredIbpID, nil)
 				require.NoError(t, rerr)
 				require.NotNil(t, recovered)
+				assert.Equal(t, "failed-site-only-ibp", recovered.Name)
 				assert.Equal(t, cdbm.InfiniBandPartitionStatusError, recovered.Status)
 
 				statusDetails, total, rerr := cdbm.NewStatusDetailDAO(dbSession).GetAll(
@@ -556,7 +550,6 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 						{
 							Id: &corev1.IBPartitionId{Value: restoredControllerID.String()},
 							Config: &corev1.IBPartitionConfig{
-								Name:                 softDeletedIbp.ID.String(),
 								TenantOrganizationId: tn.Org,
 							},
 							Metadata: &corev1.Metadata{Name: softDeletedIbp.ID.String()},
@@ -623,9 +616,9 @@ func TestManageInfiniBandPartition_UpdateInfiniBandPartitionsInDB(t *testing.T) 
 				infiniBandPartitionInventory: &corev1.InfiniBandPartitionInventory{
 					IbPartitions: []*corev1.IBPartition{
 						{
-							Id: &corev1.IBPartitionId{Value: terminalIbpID.String()},
+							Id:       &corev1.IBPartitionId{Value: terminalIbpID.String()},
+							Metadata: &corev1.Metadata{Name: "terminating-site-only-ibp"},
 							Config: &corev1.IBPartitionConfig{
-								Name:                 "terminating-site-only-ibp",
 								TenantOrganizationId: tn.Org,
 							},
 							Status: &corev1.IBPartitionStatus{

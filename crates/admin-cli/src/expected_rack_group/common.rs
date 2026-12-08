@@ -24,9 +24,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Args, Debug)]
 pub(super) struct Attributes {
     /// Rack JSON; repeat for each rack. Example:
-    /// {"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","cartridge_index":0}]}
+    /// {"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","position":19}]}
     /// Both fields are required; use "members": [] for a rack without devices.
     /// Member type must be Compute, Switch, or PowerShelf. Omitting --rack supplies no racks.
+    /// Each member requires a rack-unit (U) position as an integer from 0 to 4294967295.
     #[arg(long = "rack", value_parser = parse_rack)]
     racks: Vec<ExpectedRackGroupRack>,
     /// Metadata name (ASCII, at most 256 characters). Defaults to empty.
@@ -43,17 +44,13 @@ pub(super) struct Attributes {
 fn parse_rack(value: &str) -> Result<ExpectedRackGroupRack, String> {
     let rack = serde_json::from_str(value)
         .map_err(|e| format!("expected rack JSON {{rack_id, members}}: {e}"))?;
-    validate_indexes(&rack)?;
+    validate_positions(&rack)?;
     Ok(rack)
 }
 
-fn validate_indexes(rack: &ExpectedRackGroupRack) -> Result<(), String> {
-    if rack
-        .members
-        .iter()
-        .any(|member| member.cartridge_index.is_none())
-    {
-        return Err("member cartridge_index is required".into());
+fn validate_positions(rack: &ExpectedRackGroupRack) -> Result<(), String> {
+    if rack.members.iter().any(|member| member.position.is_none()) {
+        return Err("member position is required".into());
     }
     Ok(())
 }
@@ -63,7 +60,7 @@ fn deserialize_racks<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Vec<ExpectedRackGroupRack>, D::Error> {
     let racks = Vec::<ExpectedRackGroupRack>::deserialize(deserializer)?;
     for rack in &racks {
-        validate_indexes(rack).map_err(serde::de::Error::custom)?;
+        validate_positions(rack).map_err(serde::de::Error::custom)?;
     }
     Ok(racks)
 }
@@ -90,7 +87,8 @@ impl Attributes {
     }
 }
 
-/// JSON import shape, compatible with `--format json expected-rack-group show`.
+/// JSON import shape for `--format json expected-rack-group show` output.
+/// Legacy members need a rack U position before import.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExpectedRackGroupJson {
@@ -118,7 +116,7 @@ impl From<ExpectedRackGroupJson> for forge::ExpectedRackGroup {
                         .members
                         .into_iter()
                         .map(|member| forge::ExpectedRackGroupMember {
-                            cartridge_index: member.cartridge_index,
+                            position: member.position,
                             r#type: member.device_type.to_string(),
                             manufacturer: member.manufacturer,
                             id: member.id,

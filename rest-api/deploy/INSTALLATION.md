@@ -838,6 +838,20 @@ kubectl rollout status deployment/nico-rest-api -n nico-rest
 
 The API is reachable at `http://<node-ip>:30388` via NodePort, or at `nico-rest-api.nico-rest:8388` within the cluster.
 
+### API transport and production exposure
+
+The API pod and Kubernetes Service serve HTTP on port `8388`. Applying these
+Kustomize manifests does not enable TLS for that backend. The NodePort is also
+plaintext HTTP and should not be exposed to production clients.
+
+For production access, terminate TLS at an ingress, load balancer, or other TLS
+front door and route its upstream traffic to
+`http://nico-rest-api.nico-rest.svc.cluster.local:8388`. TLS exposure is opt-in;
+it does not change the backend protocol. The canonical
+[NICo REST ingress setup](../../docs/getting-started/quick-start.md#optional-expose-nico-rest-over-tls-with-ingress)
+documents the chart configuration, DNS record, certificate, and client CA trust
+requirements.
+
 ---
 
 ## Step 12 — Deploy `nico-rest-workflow`
@@ -890,6 +904,20 @@ The cloud worker uses `siteManager.svcEndpoint` to roll each Site's OTP when its
 
 The site worker sets the `site` namespace retention to `temporal.siteNamespace.retention` on startup, `72h` by default. That's how long failed, canceled, terminated, and timed out workflows are kept. An hourly cron deletes successful inventory workflows sooner, once they are older than `temporal.siteNamespace.successfulInventoryRetention`, `24h` by default. It has to be shorter than a nonzero `temporal.siteNamespace.retention`, otherwise the cloud and site workers exit on startup. Set either value to `0` to turn it off. If Temporal rejects the retention update, the worker logs a warning and starts anyway. If the cron can't be started, the worker exits before it polls, so the pod restarts and tries again. Temporal only applies a new retention to workflows that close after the change.
 
+Each worker pod runs at most `worker.maxConcurrentActivityExecutionSize` activities at once. The default is `128` for each pod of the cloud worker and of the site worker, and a set value applies to both workers. It accepts `1` to `1000`, and a value outside that range makes the cloud worker and the site worker exit on startup.
+
+### Worker resources and sizing
+
+The `nico-rest-workflow` Helm chart defaults the site worker to limits of `2000m` CPU and `2Gi` memory, and the cloud worker to `500m` and `512Mi`. The chart sets `GOMEMLIMIT` on each worker to 85 percent of its `resources.limits.memory`, rounded down to whole MiB, and sets none when that limit is absent or is not a whole number of `Mi` or `Gi`, such as `1.5Gi` or `2G`. At the defaults, it sets `1740MiB` on the site worker and `435MiB` on the cloud worker. A `GOMEMLIMIT` key in `extraEnv`, `siteWorker.extraEnv`, or `cloudWorker.extraEnv` replaces the derived value, and the worker's key wins over the shared key. Quote the value, for example `"1500MiB"`, or `"off"` for no limit.
+
+The Kustomize base in `base/workflow/deployment.yaml` gives both workers limits of `500m` CPU and `512Mi` memory and does not set `GOMEMLIMIT`, so set the site worker limits and `GOMEMLIMIT` in an overlay.
+
+On a [simulated site of 1,112 racks (20,016 hosts)](../../docs/development/machine-a-tron-scale-testing.md#20000-host-simulated-fleet) with the default 3-minute inventory schedule, one site worker pod at the chart's default limits finished every cycle of about 1,300 page workflows, whether `worker.maxConcurrentActivityExecutionSize` was `32` or `128`, with none longer than 30 seconds, and with the setting at `32` its working set stayed under 200 MiB from a fresh start. At `500m` CPU and `1Gi` with the setting at `32`, one pod did not keep up and was killed for memory five times in 12 minutes, and three pods finished every cycle. At `1000m` CPU and `2Gi` with the setting at `128`, one pod was CPU-bound and its working set reached about 1.8 GiB.
+
+When one pod at the default limits started with a whole cycle of page workflows open, its working set peaked at 1.42 to 1.65 GiB in the first minute. Without `GOMEMLIMIT`, 2 of 7 such starts were killed for memory and recovered after one restart, and with `GOMEMLIMIT=1740MiB`, none of 6 was killed. At such a start, each open page workflow holds one page of inventory, and `worker.maxConcurrentActivityExecutionSize` limits running activities, not open page workflows, so with more hosts or more sites, raise `siteWorker.resources.limits.memory` or add site worker replicas.
+
+On a 1-minute schedule, one pod at the chart defaults completed 7,454 of 7,459 page workflows in an 8-minute window, with 5 still running at its end, none longer than 10 seconds, an average of 1.0 CPU cores, and a working set under 200 MiB. At that schedule the Site Agent published machine inventory every 2 minutes, because one machine collection run took longer than a minute at this size. Each steady-state configuration was measured once, over about four cycles, and real hardware (larger pages), more than one site, and the cloud worker under load were not measured.
+
 ### Secrets mounted at runtime
 
 | Secret | Description |
@@ -914,7 +942,7 @@ kubectl rollout status deployment/nico-rest-site-worker -n nico-rest
 
 ### What it is
 
-The site agent (formerly Elektra) is the component that runs at a remote site and bridges it back to the NICo REST control plane. It connects to the NICo core gRPC API to collect hardware inventory, and connects to Temporal (on a per-site namespace and queue matching the site UUID) to receive and execute site-specific workflow tasks like OS imaging and machine configuration.
+The site agent (formerly Elektra) is the component that runs at a remote site and bridges it back to the NICo REST control plane. It connects to the NICo core gRPC API to collect hardware inventory, and connects to Temporal (on the `site` queue in a per-site namespace named after the site UUID) to receive and execute site-specific workflow tasks like OS imaging and machine configuration.
 
 The site agent bootstrap flow is:
 
@@ -962,7 +990,7 @@ Each agent pod also reports its own bootstrap, Temporal, and Core gRPC state as 
 | `TEMPORAL_SERVER` | `interservice.server.temporal.local` | Temporal TLS server name |
 | `TEMPORAL_PUBLISH_NAMESPACE` | `site` | Temporal namespace for publishing (site-side workflows) |
 | `TEMPORAL_SUBSCRIBE_NAMESPACE` | `00000000-0000-4000-8000-000000000001` | Per-site Temporal namespace — **must match site UUID** |
-| `TEMPORAL_SUBSCRIBE_QUEUE` | `00000000-0000-4000-8000-000000000001` | Per-site Temporal queue — **must match site UUID** |
+| `TEMPORAL_SUBSCRIBE_QUEUE` | `site` | Temporal task queue the agent polls in its per-site namespace. Cloud sends Site workflows to the `site` queue, so this **must be `site`** |
 | `TEMPORAL_INVENTORY_SCHEDULE` | `@every 3m` | How often the agent reports hardware inventory, as an `@every <duration>` schedule. The agent reports this interval to Cloud as staleness window. A schedule slower than `5m`, or in any other format, is rejected at startup |
 | `TEMPORAL_CERT_PATH` | `/etc/temporal-certs` | Path to mounted Temporal TLS certs |
 | `BOOTSTRAP_SECRET_NAME` | `site-registration` | Name of the registration Secret mounted at `/etc/sitereg`. When Cloud rotates the Temporal certificate, the Site Agent writes the new OTP to this Secret's `otp` key. The binary falls back to `bootstrap-info` when it is unset |

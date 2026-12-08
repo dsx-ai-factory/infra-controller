@@ -205,12 +205,14 @@ impl PxeInstructions {
             mac_address = %mac_address,
             "machine network boot parameters",
         );
-        match arch {
+        let is_scout = arch == rpc::MachineArchitecture::X86
+            || matches!(machine_type, MachineType::Host | MachineType::PredictedHost);
+        let instructions = match arch {
             rpc::MachineArchitecture::Arm => {
-                if machine_type == MachineType::Host || machine_type == MachineType::PredictedHost {
+                if is_scout {
                     InstructionGenerator {
                         kernel: "${base-url}/internal/aarch64/scout.efi".to_string(),
-                        command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url] ds=nocloud;s=${{scout-cloudinit-url}}"),
+                        command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=${{nico-service-url}} ds=nocloud;s=${{scout-cloudinit-url}}"),
                         initrd: None,
                     }
                 }
@@ -226,11 +228,22 @@ impl PxeInstructions {
             rpc::MachineArchitecture::X86 => {
                 InstructionGenerator {
                     kernel: "${base-url}/internal/x86_64/scout.efi".to_string(),
-                    command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url] ds=nocloud;s=${{scout-cloudinit-url}}"),
+                    command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=${{nico-service-url}} ds=nocloud;s=${{scout-cloudinit-url}}"),
                     initrd: None,
                 }
             }
-        }.serialize_pxe_instructions()
+        }.serialize_pxe_instructions();
+
+        if is_scout {
+            // Older PXE wrappers substitute `[pxe_url]` but leave `nico-service-url` unset.
+            format!(
+                "set nico-service-url [pxe_url]\n\
+                 isset ${{nico-discovered-pxe-url}} && set nico-service-url ${{nico-discovered-pxe-url}} ||\n\
+                 {instructions}"
+            )
+        } else {
+            instructions
+        }
     }
 
     /// Render an IpxeScript definition using the template-based renderer
@@ -417,9 +430,9 @@ exit ||
         let machine = db::machine::find_one(&mut *txn, &machine_id, MachineSearchConfig::default())
             .await
             .map_err(|e| CarbideError::InvalidArgument(format!("get machine failed, error: {e}")))?
-            .ok_or(CarbideError::InvalidArgument(
-                "invalid machine id. not found in db".to_string(),
-            ))?;
+            .ok_or_else(|| {
+                CarbideError::InvalidArgument("invalid machine id. not found in db".to_string())
+            })?;
 
         tracing::info!(machine_id = %machine.id, machine_interface_id = %target.interface_id, machine_state = %machine.current_state(), "Found existing machine for pxe instructions");
         // DPUs need to boot twice during initial discovery. Both reboots require
@@ -542,7 +555,7 @@ exit ||
                 InstanceState::Ready => {
                     let instance = db::instance::find_by_machine_id(txn, &machine_id)
                         .await?
-                        .ok_or(CarbideError::NotFoundError {
+                        .ok_or_else(|| CarbideError::NotFoundError {
                             kind: "machine",
                             id: machine_id.to_string(),
                         })?;
@@ -643,6 +656,13 @@ exit ||
                                     qcow_imaging_ipxe
                                 }
                             }
+                            // The DHCP option set's boot URL replaces NICo's iPXE, so a host that still
+                            // reaches NICo boots from disk.
+                            model::os::OperatingSystemVariant::External(_) => exit_instructions(
+                                machine_id,
+                                target.interface_id,
+                                machine.current_state(),
+                            ),
                         };
 
                         if retry_on_failure {

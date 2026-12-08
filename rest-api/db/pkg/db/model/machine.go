@@ -9,14 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/mitchellh/mapstructure"
 	"go.opentelemetry.io/otel/attribute"
 	otrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -82,8 +83,10 @@ const ControllerMachineStateReady = "Ready"
 
 // Canonical Machine history messages shared by allocation, release, and inventory.
 const (
-	MachineStatusInUseMessage = "Machine is being used by an Instance"
-	MachineStatusReadyMessage = "Machine is ready for assignment"
+	MachineStatusInUseMessage         = "Machine is being used by an Instance"
+	MachineStatusReadyMessage         = "Machine is ready for assignment"
+	MachineStatusMissingOnSiteMessage = "Machine is missing on Site"
+	MachineStatusForceDeletionMessage = "Machine is being force deleted"
 )
 
 // A light wrapper around the protobuf so
@@ -128,6 +131,29 @@ func (s *SiteControllerMachine) GetNormalizedState() string {
 	return strings.TrimSpace(controllerState)
 }
 
+// A light wrapper around the health report protobuf, like SiteControllerMachine.
+// It uses encoding/json instead of protojson because the health column has always
+// been stored in that format.
+type SiteControllerMachineHealth struct {
+	*corev1.HealthReport
+}
+
+func (s *SiteControllerMachineHealth) UnmarshalJSON(b []byte) error {
+	if s.HealthReport == nil {
+		s.HealthReport = &corev1.HealthReport{}
+	}
+
+	// As with metadata, a health column that can't be parsed shouldn't
+	// prevent the entire machine record from being read.
+	_ = json.Unmarshal(b, s.HealthReport)
+
+	return nil
+}
+
+func (s *SiteControllerMachineHealth) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.HealthReport)
+}
+
 // Machine is the baremetal server that sits in the datacenter
 type Machine struct {
 	bun.BaseModel `bun:"table:machine,alias:m"`
@@ -150,27 +176,20 @@ type Machine struct {
 	// IsUsableByTenant indicates whether this machine can be used by tenants
 	// Note: The database also has a deprecated is_allocatable column (not exposed in this model)
 	// that will be removed in a future migration after all services migrate to this field
-	IsUsableByTenant     bool                   `bun:"is_usable_by_tenant,notnull"`
-	MaintenanceMessage   *string                `bun:"maintenance_message"`
-	IsNetworkDegraded    bool                   `bun:"is_network_degraded,notnull"`
-	NetworkHealthMessage *string                `bun:"network_health_message"`
-	Health               map[string]interface{} `bun:"health,type:jsonb,json_use_number"`
-	DefaultMacAddress    *string                `bun:"default_mac_address"`
-	Hostname             *string                `bun:"hostname"`
-	IsAssigned           bool                   `bun:"is_assigned,notnull"` // true when machine is assigned to an Instance
-	Labels               map[string]string      `bun:"labels,type:jsonb"`   // Labels are used to store additional metadata about the machine
-	Status               string                 `bun:"status,notnull"`
-	// IsForceDeletionRequested quarantines a Machine before a Site deletion attempt, including unknown outcomes.
-	// Retained records no longer contribute Allocation capacity or return to tenant use.
-	IsForceDeletionRequested bool `bun:"is_force_deletion_requested,notnull,default:false"`
-	// IsForceDeletionComplete records a confirmed complete Core result, not merely an accepted attempt.
-	IsForceDeletionComplete bool `bun:"is_force_deletion_complete,notnull,default:false"`
-	// ForceDeletionWorkflowID fences an unresolved Core attempt; retries only retrieve this execution.
-	ForceDeletionWorkflowID *string    `bun:"force_deletion_workflow_id"`
-	IsMissingOnSite         bool       `bun:"is_missing_on_site,notnull"`
-	Created                 time.Time  `bun:"created,nullzero,notnull,default:current_timestamp"`
-	Updated                 time.Time  `bun:"updated,nullzero,notnull,default:current_timestamp"`
-	Deleted                 *time.Time `bun:"deleted,soft_delete"`
+	IsUsableByTenant     bool                         `bun:"is_usable_by_tenant,notnull"`
+	MaintenanceMessage   *string                      `bun:"maintenance_message"`
+	IsNetworkDegraded    bool                         `bun:"is_network_degraded,notnull"`
+	NetworkHealthMessage *string                      `bun:"network_health_message"`
+	Health               *SiteControllerMachineHealth `bun:"health,type:jsonb"`
+	DefaultMacAddress    *string                      `bun:"default_mac_address"`
+	Hostname             *string                      `bun:"hostname"`
+	IsAssigned           bool                         `bun:"is_assigned,notnull"` // true when machine is assigned to an Instance
+	Labels               map[string]string            `bun:"labels,type:jsonb"`   // Labels are used to store additional metadata about the machine
+	Status               string                       `bun:"status,notnull"`
+	IsMissingOnSite      bool                         `bun:"is_missing_on_site,notnull"`
+	Created              time.Time                    `bun:"created,nullzero,notnull,default:current_timestamp"`
+	Updated              time.Time                    `bun:"updated,nullzero,notnull,default:current_timestamp"`
+	Deleted              *time.Time                   `bun:"deleted,soft_delete"`
 }
 
 // GetControllerState returns the normalized controller state from Machine metadata, or empty when
@@ -222,11 +241,6 @@ func (m *Machine) ToMetadataUpdateRequestProto(labels []*corev1.Label) *corev1.M
 	}
 }
 
-// IsForceDeletionQuarantined includes unresolved attempts whose legacy marker an older writer cleared.
-func (m *Machine) IsForceDeletionQuarantined() bool {
-	return m.IsForceDeletionRequested || m.ForceDeletionWorkflowID != nil
-}
-
 // StatusForAssignment combines the observed status with REST assignment. Only
 // Ready is masked; health, maintenance and transitional states keep precedence.
 // Clearing an assignment can restore Ready only when retained Core metadata
@@ -259,7 +273,7 @@ type MachineCreateInput struct {
 	MaintenanceMessage       *string
 	IsNetworkDegraded        bool
 	NetworkHealthMessage     *string
-	Health                   map[string]interface{}
+	Health                   *SiteControllerMachineHealth
 	DefaultMacAddress        *string
 	Hostname                 *string
 	Status                   string
@@ -282,13 +296,10 @@ type MachineUpdateInput struct {
 	Metadata                 *SiteControllerMachine
 	IsInMaintenance          *bool
 	IsUsableByTenant         *bool
-	IsForceDeletionRequested *bool
-	IsForceDeletionComplete  *bool
-	ForceDeletionWorkflowID  *string
 	MaintenanceMessage       *string
 	IsNetworkDegraded        *bool
 	NetworkHealthMessage     *string
-	Health                   map[string]interface{}
+	Health                   *SiteControllerMachineHealth
 	DefaultMacAddress        *string
 	Hostname                 *string
 	IsAssigned               *bool
@@ -300,20 +311,19 @@ type MachineUpdateInput struct {
 
 // MachineClearInput input parameters for Clear method
 type MachineClearInput struct {
-	ForceDeletionWorkflowID bool
-	MachineID               string
-	InstanceTypeID          bool
-	ControllerMachineType   bool
-	HwSkuDeviceType         bool
-	Vendor                  bool
-	ProductName             bool
-	SerialNumber            bool
-	Metadata                bool
-	MaintenanceMessage      bool
-	Health                  bool
-	NetworkHealthMessage    bool
-	DefaultMacAddress       bool
-	Hostname                bool
+	MachineID             string
+	InstanceTypeID        bool
+	ControllerMachineType bool
+	HwSkuDeviceType       bool
+	Vendor                bool
+	ProductName           bool
+	SerialNumber          bool
+	Metadata              bool
+	MaintenanceMessage    bool
+	Health                bool
+	NetworkHealthMessage  bool
+	DefaultMacAddress     bool
+	Hostname              bool
 	// Deleted clears the soft-delete timestamp (undelete)
 	Deleted bool
 	Updated *time.Time
@@ -336,9 +346,7 @@ type MachineFilterInput struct {
 	MachineIDs                []string
 	Labels                    map[string]string
 	IsMissingOnSite           *bool
-	// ExcludeForceDeletionRequested removes retained deletion records from placement candidates.
-	ExcludeForceDeletionRequested bool
-	ExcludeMetadata               bool // When true, excludes the metadata JSONB column from SELECT to improve performance on bulk queries
+	ExcludeMetadata           bool // When true, excludes the metadata JSONB column from SELECT to improve performance on bulk queries
 	// IncludeDeleted returns soft-deleted rows in addition to active ones.
 	IncludeDeleted bool
 }
@@ -414,16 +422,44 @@ func (m *Machine) BeforeCreateTable(ctx context.Context, query *bun.CreateTableQ
 	return nil
 }
 
-// returns db.ErrDoesNotExist error if the record is not found
-func (m *Machine) GetHealth() (*MachineHealth, error) {
-	var health *MachineHealth
-	serr := mapstructure.Decode(m.Health, &health)
+// GetHealth returns the machine's health report, or nil if it has none.
+func (m *Machine) GetHealth() *MachineHealth {
+	if m.Health == nil || m.Health.HealthReport == nil {
+		return nil
+	}
+	report := m.Health.HealthReport
 
-	if serr != nil {
-		return nil, db.ErrInvalidValue
+	health := &MachineHealth{
+		Source:     report.GetSource(),
+		ObservedAt: healthTimestamp(report.GetObservedAt()),
+	}
+	for _, success := range report.GetSuccesses() {
+		health.Successes = append(health.Successes, HealthProbeSuccess{
+			Id:     success.GetId(),
+			Target: success.Target,
+		})
+	}
+	for _, alert := range report.GetAlerts() {
+		health.Alerts = append(health.Alerts, HealthProbeAlert{
+			Id:              alert.GetId(),
+			Target:          alert.Target,
+			InAlertSince:    healthTimestamp(alert.GetInAlertSince()),
+			Message:         alert.GetMessage(),
+			TenantMessage:   alert.TenantMessage,
+			Classifications: alert.GetClassifications(),
+		})
 	}
 
-	return health, nil
+	return health
+}
+
+// Same format as the health that APIAggregateHealth.FromProto builds from Core.
+func healthTimestamp(t *timestamppb.Timestamp) *string {
+	if t == nil {
+		return nil
+	}
+	s := t.AsTime().Format(time.RFC3339)
+	return &s
 }
 
 // MachineDAO is an interface for interacting with the Machine model
@@ -448,8 +484,6 @@ type MachineDAO interface {
 	GetDistinctLabelValues(ctx context.Context, tx *db.Tx, labelKey string, filter MachineFilterInput, page paginator.PageInput) ([]string, int, error)
 	// GetByID returns row for specified ID
 	GetByID(ctx context.Context, tx *db.Tx, machineID string, includeRelations []string, forUpdate bool) (*Machine, error)
-	// GetByIDWithDeleted permits inventory to recheck a soft-deleted row under its lock.
-	GetByIDWithDeleted(ctx context.Context, tx *db.Tx, id string, forUpdate bool) (*Machine, error)
 	// GetCountByStatus returns row counts per status
 	GetCountByStatus(ctx context.Context, tx *db.Tx, infrastructureProviderID *uuid.UUID, siteID *uuid.UUID, instanceTypeID *uuid.UUID) (map[string]int, error)
 	// GetCount returns total count of rows for specified filter
@@ -517,16 +551,7 @@ func (msd MachineSQLDAO) Create(ctx context.Context, tx *db.Tx, input MachineCre
 
 // GetByID returns a Machine by ID
 // returns db.ErrDoesNotExist error if the record is not found
-func (msd MachineSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id string, includeRelations []string, forUpdate bool) (*Machine, error) {
-	return msd.getByID(ctx, tx, id, includeRelations, forUpdate, false)
-}
-
-// GetByIDWithDeleted reads active or deleted rows so restoration rechecks deletion state under the row lock.
-func (msd MachineSQLDAO) GetByIDWithDeleted(ctx context.Context, tx *db.Tx, id string, forUpdate bool) (*Machine, error) {
-	return msd.getByID(ctx, tx, id, nil, forUpdate, true)
-}
-
-func (msd MachineSQLDAO) getByID(ctx context.Context, tx *db.Tx, id string, includeRelations []string, forUpdate, includeDeleted bool) (_ *Machine, retErr error) {
+func (msd MachineSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id string, includeRelations []string, forUpdate bool) (_ *Machine, retErr error) {
 	// Create a child span and set the attributes for current request
 	ctx, machineDAOSpan := cotel.StartSpan(ctx, "MachineDAO.GetByID")
 	defer func() { cotel.EndSpan(machineDAOSpan, retErr) }()
@@ -535,9 +560,6 @@ func (msd MachineSQLDAO) getByID(ctx context.Context, tx *db.Tx, id string, incl
 	m := &Machine{}
 
 	query := db.GetIDB(tx, msd.dbSession).NewSelect().Model(m).Where("m.id = ?", id)
-	if includeDeleted {
-		query = query.WhereAllWithDeleted()
-	}
 
 	if forUpdate {
 		query = query.For("UPDATE")
@@ -654,9 +676,6 @@ func (msd MachineSQLDAO) setQueryWithFilter(filter MachineFilterInput, query *bu
 
 	if filter.IsAssigned != nil {
 		query = query.Where("m.is_assigned = ?", *filter.IsAssigned)
-	}
-	if filter.ExcludeForceDeletionRequested {
-		query = query.Where("m.is_force_deletion_requested = false").Where("m.force_deletion_workflow_id IS NULL")
 	}
 
 	if filter.IsMissingOnSite != nil {
@@ -940,10 +959,6 @@ func (msd MachineSQLDAO) Clear(ctx context.Context, tx *db.Tx, input MachineClea
 	}
 
 	updatedFields := []string{}
-	if input.ForceDeletionWorkflowID {
-		m.ForceDeletionWorkflowID = nil
-		updatedFields = append(updatedFields, "force_deletion_workflow_id")
-	}
 	if input.InstanceTypeID {
 		m.InstanceTypeID = nil
 		updatedFields = append(updatedFields, "instance_type_id")
@@ -1081,9 +1096,6 @@ func (msd MachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs [
 	machines := make([]*Machine, 0, len(inputs))
 	ids := make([]string, 0, len(inputs))
 	columnsSet := make(map[string]bool)
-	forceDeletionUpdates := []*Machine{}
-	forceDeletionCompleteUpdates := []*Machine{}
-	forceDeletionWorkflowUpdates := []*Machine{}
 
 	// Limit per-item tracing to avoid overly-large spans; see db.MaxBatchItemsToTrace for details
 	traceItems := len(inputs)
@@ -1175,33 +1187,18 @@ func (msd MachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs [
 				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"metadata", "set"))
 			}
 		}
-		if input.IsForceDeletionRequested != nil {
-			m.IsForceDeletionRequested = *input.IsForceDeletionRequested
-			forceDeletionUpdates = append(forceDeletionUpdates, m)
-			if addTrace {
-				cotel.SetAttribute(machineDAOSpan, attribute.Bool(prefix+"is_force_deletion_requested", *input.IsForceDeletionRequested))
-			}
-		}
-		if input.IsForceDeletionComplete != nil {
-			m.IsForceDeletionComplete = *input.IsForceDeletionComplete
-			forceDeletionCompleteUpdates = append(forceDeletionCompleteUpdates, m)
-		}
-		if input.ForceDeletionWorkflowID != nil {
-			m.ForceDeletionWorkflowID = input.ForceDeletionWorkflowID
-			forceDeletionWorkflowUpdates = append(forceDeletionWorkflowUpdates, m)
-		}
 		if input.IsUsableByTenant != nil {
 			m.IsUsableByTenant = *input.IsUsableByTenant
 			columns = append(columns, "is_usable_by_tenant")
 			if addTrace {
-				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_usable_by_tenant", fmt.Sprintf("%t", *input.IsUsableByTenant)))
+				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_usable_by_tenant", strconv.FormatBool(*input.IsUsableByTenant)))
 			}
 		}
 		if input.IsInMaintenance != nil {
 			m.IsInMaintenance = *input.IsInMaintenance
 			columns = append(columns, "is_in_maintenance")
 			if addTrace {
-				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_in_maintenance", fmt.Sprintf("%t", *input.IsInMaintenance)))
+				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_in_maintenance", strconv.FormatBool(*input.IsInMaintenance)))
 			}
 		}
 		if input.MaintenanceMessage != nil {
@@ -1215,7 +1212,7 @@ func (msd MachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs [
 			m.IsNetworkDegraded = *input.IsNetworkDegraded
 			columns = append(columns, "is_network_degraded")
 			if addTrace {
-				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_network_degraded", fmt.Sprintf("%t", *input.IsNetworkDegraded)))
+				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_network_degraded", strconv.FormatBool(*input.IsNetworkDegraded)))
 			}
 		}
 		if input.NetworkHealthMessage != nil {
@@ -1250,7 +1247,7 @@ func (msd MachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs [
 			m.IsAssigned = *input.IsAssigned
 			columns = append(columns, "is_assigned")
 			if addTrace {
-				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_assigned", fmt.Sprintf("%t", *input.IsAssigned)))
+				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_assigned", strconv.FormatBool(*input.IsAssigned)))
 			}
 		}
 		if input.Status != nil {
@@ -1268,7 +1265,7 @@ func (msd MachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs [
 			m.IsMissingOnSite = *input.IsMissingOnSite
 			columns = append(columns, "is_missing_on_site")
 			if addTrace {
-				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_missing_on_site", fmt.Sprintf("%t", *input.IsMissingOnSite)))
+				cotel.SetAttribute(machineDAOSpan, attribute.String(prefix+"is_missing_on_site", strconv.FormatBool(*input.IsMissingOnSite)))
 			}
 		}
 
@@ -1294,25 +1291,6 @@ func (msd MachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs [
 		Exec(ctx)
 	if err != nil {
 		return nil, err
-	}
-
-	// Keep omitted deletion-attempt fields intact in mixed inventory/update batches.
-	for _, update := range []struct {
-		column   string
-		machines []*Machine
-	}{
-		{"is_force_deletion_requested", forceDeletionUpdates},
-		{"is_force_deletion_complete", forceDeletionCompleteUpdates},
-		{"force_deletion_workflow_id", forceDeletionWorkflowUpdates},
-	} {
-		if len(update.machines) == 0 {
-			continue
-		}
-		_, err = db.GetIDB(tx, msd.dbSession).NewUpdate().Model(&update.machines).
-			Column(update.column).Bulk().Exec(ctx)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	// Fetch the updated machines

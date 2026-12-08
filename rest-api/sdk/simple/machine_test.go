@@ -14,23 +14,28 @@ import (
 
 func TestMachineFromStandardIncludesScoutVersion(t *testing.T) {
 	version := "2.6.1"
-	apiMachine := standard.NewMachine()
+	hostname := "node-1.example.com"
+	apiMachine := standard.NewMachineWithDefaults()
 	apiMachine.SetScoutVersion(version)
+	apiMachine.SetHostname(hostname)
 
 	tests := []struct {
-		name       string
-		apiMachine standard.Machine
-		want       *string
+		name         string
+		apiMachine   standard.Machine
+		want         *string
+		wantHostname *string
 	}{
 		{
-			name:       "returns reported version",
-			apiMachine: *apiMachine,
-			want:       &version,
+			name:         "returns reported version and hostname",
+			apiMachine:   *apiMachine,
+			want:         &version,
+			wantHostname: &hostname,
 		},
 		{
-			name:       "returns nil when version is unknown",
-			apiMachine: *standard.NewMachine(),
-			want:       nil,
+			name:         "returns nil when version and hostname are unknown",
+			apiMachine:   *standard.NewMachineWithDefaults(),
+			want:         nil,
+			wantHostname: nil,
 		},
 	}
 
@@ -39,6 +44,7 @@ func TestMachineFromStandardIncludesScoutVersion(t *testing.T) {
 			machine := machineFromStandard(tt.apiMachine)
 
 			assert.Equal(t, tt.want, machine.ScoutVersion)
+			assert.Equal(t, tt.wantHostname, machine.Hostname)
 
 			response, err := json.Marshal(machine)
 			require.NoError(t, err)

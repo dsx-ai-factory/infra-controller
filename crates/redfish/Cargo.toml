@@ -38,7 +38,7 @@ nv-redfish = { workspace = true, features = [
   "oem-hpe",
   "session-service",
 ] }
-reqwest = { workspace = true, default-features = false }
+reqwest = { workspace = true, default-features = false, features = ["rustls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -47,6 +47,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 axum = { workspace = true }

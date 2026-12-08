@@ -308,9 +308,11 @@ Before introducing code or dependencies, check in this order:
 4. Does an existing workspace dependency or local helper already solve it?
 5. Can the change be expressed clearly inline instead of adding an abstraction?
 
-Only add a helper, abstraction, dependency, compatibility path, or migration
-when it removes real complexity, matches an established pattern, or is required
-for the requested behavior.
+Use existing values directly when they carry the required information. Introduce
+a helper or intermediate representation when it removes duplicated logic, enforces
+an invariant, or serves a concrete caller or performance need. Use established
+patterns to implement that need. Add dependencies, compatibility paths, and
+migrations only when the requested behavior requires them.
 
 ### Evidence and assumptions
 
@@ -408,6 +410,23 @@ the structure.
 The human submitter must proofread the pull request text before submitting, the
 human is accountable for the pull-request description, comments, and code that's
 being assisted with AI.
+
+For AI-assisted work, use your own Git author identity and DCO sign-off.
+Reserve `Co-authored-by` lines in commits and PR descriptions for people who
+contributed to the change.
+
+Claude Code adds a co-author trailer by default. To disable it for this
+checkout, create or edit `.claude/settings.json` in the repository root.
+Set `attribution.commit` to an empty string, preserving any other settings.
+Git ignores this file.
+
+```json
+{
+  "attribution": {
+    "commit": ""
+  }
+}
+```
 
 Do not submit AI slop in pull requests or in comments. A human is reviewing your
 submission, treat their time with respect.

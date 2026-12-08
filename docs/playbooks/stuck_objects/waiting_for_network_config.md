@@ -209,7 +209,7 @@ connectivity to `nico-api`.
 systemd and the HBN container. `DhcpRelay` and `DhcpServer` identify failures on
 the host DHCP path, which can prevent PXE from receiving boot instructions.
 
-On DPF, the DHCP server and FMDS run in their own pods on the DPU. `DhcpServer` and `Fmds` there mean that the DPU agent could not reach or update that pod, and the message contains the error. Check whether the pod is running on the DPU. A DHCP server failure also keeps the DPU from acknowledging the network configuration. An FMDS failure does not.
+On DPF, the DHCP server and FMDS run in their own pods on the DPU. `DhcpServer` and `Fmds` there mean that the DPU agent could not reach or update that pod, and the message contains the error. Check whether the pod is running on the DPU. A DHCP server failure also keeps the DPU from acknowledging the network configuration. An FMDS failure does not. The acknowledgement that an FMDS failure holds back is the instance configuration version, which the states in this playbook do not check. Refer to [`Fmds`](../../architecture/health/health_probe_ids.md#fmds) for the effect on the instance.
 
 ## Inspect DPU Logs
 

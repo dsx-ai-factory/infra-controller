@@ -13,6 +13,9 @@ on:
       - "v[0-9]*.[0-9]*.[0-9]*"
       - "v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]*"
       - "v[0-9].[0-9].[0-9]-rc[0-9]*"
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
 
 concurrency:
   group: ${{ github.event_name == 'push' && github.run_attempt == '1' && startsWith(github.ref, 'refs/heads/pull-request/') && format('rest-pr-{0}', github.ref_name) || format('rest-run-{0}-{1}', github.run_id, github.run_attempt) }}
@@ -30,6 +33,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       run_rest_ci: ${{ steps.gate.outputs.run_rest_ci }}
+      run_ansible_ci: ${{ steps.gate.outputs.run_ansible_ci }}
       rest_api_changed: ${{ steps.filter.outputs.rest_api }}
       core_proto_changed: ${{ steps.filter.outputs.core_proto }}
     steps:
@@ -65,6 +69,14 @@ jobs:
               - 'helm/rest/**'
             core_proto:
               - 'crates/rpc/proto/**'
+            ansible_ci:
+              - 'rest-api/openapi/spec.yaml'
+              - 'contrib/tools/generate/**'
+              - 'contrib/ansible/**'
+              - 'docs/automation/ansible/**'
+              - 'docs/index.yml'
+              - 'Makefile'
+              - '.github/workflows/ansible-*.yml'
 
       - name: Decide whether REST CI should run
         id: gate
@@ -73,22 +85,32 @@ jobs:
           COMMIT_MESSAGE: ${{ github.event.head_commit.message || '' }}
           REST_API_CHANGED: ${{ steps.filter.outputs.rest_api }}
           CORE_PROTO_CHANGED: ${{ steps.filter.outputs.core_proto }}
+          ANSIBLE_CI_CHANGED: ${{ steps.filter.outputs.ansible_ci }}
         run: |
           run_rest_ci=true
+          run_ansible_ci=true
 
           if [[ "${REF}" =~ ^refs/heads/pull-request/[0-9]+$ ]]; then
             run_rest_ci=false
             if [[ "${REST_API_CHANGED:-false}" == "true" || "${CORE_PROTO_CHANGED:-false}" == "true" ]]; then
               run_rest_ci=true
             fi
+
+            run_ansible_ci=false
+            if [[ "${ANSIBLE_CI_CHANGED:-false}" == "true" ]]; then
+              run_ansible_ci=true
+            fi
           fi
 
           if [[ "${COMMIT_MESSAGE}" =~ ci-run-complete-pipeline ]]; then
             run_rest_ci=true
+            run_ansible_ci=true
           fi
 
           echo "run_rest_ci=${run_rest_ci}" >> "$GITHUB_OUTPUT"
+          echo "run_ansible_ci=${run_ansible_ci}" >> "$GITHUB_OUTPUT"
           echo "REST CI gate: ${run_rest_ci}"
+          echo "Ansible CI gate: ${run_ansible_ci}"
 
   prepare:
     name: Prepare Build Info
@@ -141,12 +163,12 @@ jobs:
           fetch-depth: 0
       - name: Compute TruffleHog scan range
         id: scan-range
-        if: startsWith(github.ref, 'refs/heads/pull-request/') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+        if: startsWith(github.ref, 'refs/heads/pull-request/') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || github.event_name == 'merge_group'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/ci/resolve-secret-scan-range.sh >> "$GITHUB_OUTPUT"
       - name: Run TruffleHog Scan
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@db3780bff4b2cbf90ba9117a63e41ddea066791b
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@7288c4d29726d296c97b50dab5ab1871cb4299b0
         with:
           base: ${{ steps.scan-range.outputs.base }}
           head: ${{ steps.scan-range.outputs.head }}
@@ -163,7 +185,7 @@ jobs:
   # push refs has to be expressed as two mutually exclusive jobs.
   build-and-push:
     name: Build and Push Docker Images
-    if: ${{ !startsWith(github.ref, 'refs/heads/pull-request/') }}
+    if: ${{ !startsWith(github.ref, 'refs/heads/pull-request/') && github.event_name != 'merge_group' }}
     needs:
       - prepare
       - lint-and-test
@@ -209,7 +231,7 @@ jobs:
   # when `push_enabled` is false either.
   build-and-push-pr:
     name: Build Docker Images
-    if: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
+    if: ${{ startsWith(github.ref, 'refs/heads/pull-request/') || github.event_name == 'merge_group' }}
     needs:
       - prepare
     permissions:
@@ -229,6 +251,19 @@ jobs:
       push_enabled: false
       release_tag: ${{ needs.prepare.outputs.release_tag }}
       helm_version: ${{ needs.prepare.outputs.helm_version }}
+
+  # Full Ansible collection suite (generation, drift, unit tests,
+  # collection build, ansible-test sanity) as a reusable call, gated on the
+  # ansible_ci path filter. A spec change that breaks the generator or the
+  # collection without touching the module navigation still fails here.
+  ansible:
+    name: Ansible Collection
+    needs:
+      - changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_ansible_ci == 'true' }}
+    uses: ./.github/workflows/ansible-ci.yml
+    permissions:
+      contents: read
 
   helm:
     name: Helm Charts
@@ -271,6 +306,7 @@ jobs:
       - security-secret-scan
       - build-and-push
       - build-and-push-pr
+      - ansible
       - helm
     permissions:
       contents: read

@@ -11,7 +11,7 @@ use nv_redfish::core::Bmc;
 use nv_redfish::update_service::MultipartUpdateParameters;
 
 use crate::firmware::standard::StandardFirmware;
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 
 /// NVIDIA OpenBMC compute trays (GB200/GB300, Vera Rubin): the HGX component
 /// is the update target, and `ForceUpdate` keeps the BMC from skipping images
@@ -48,8 +48,7 @@ impl<B: Bmc> Firmware<B> for OpenBmcFirmware {
         cx: &OpCx<'_, B>,
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         let mut parameters = MultipartUpdateParameters::builder().with_force_update(true);
         if let Some(targets) = targets(cx, upload.component).await? {
             parameters = parameters.with_targets(targets);

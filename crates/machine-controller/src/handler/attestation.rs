@@ -16,56 +16,40 @@
  */
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
+use bmc_backend::BackendBmc;
+use bmc_platform::PlatformError;
+use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, SubsecRound, Utc};
 use config_version::ConfigVersion;
+use db::TransactionVending as _;
+use db::db_read::PgPoolReader;
 use itertools::Itertools;
-use libredfish::model::component_integrity::{ComponentIntegrities, ComponentIntegrity};
-use model::attestation::profile::{AttesterSelectionMode, ProfileResolution, SelectionOutcome};
+use model::attestation::profile::{
+    AttesterSelectionMode, ProfileResolution, SelectionOutcome, UnsatisfiedRequirement,
+};
 use model::attestation::spdm::{
     SpdmAttestationState, SpdmAttestationStatus, SpdmDeviceAttestation,
     SpdmDeviceAttestationDetails,
 };
+use model::attestation_scheduling::{AttestationScheduling, SchedulingDecision, SchedulingOutcome};
 use model::bmc_info::BmcInfo;
 use model::machine::{
     CleanupContext, CleanupState, FailureCause, FailureDetails, FailureSource, MachineState,
     ManagedHostState, ManagedHostStateSnapshot, StateMachineArea,
 };
-use sqlx::{PgPool, PgTransaction};
+use nv_redfish::component_integrity::ComponentIntegrityType;
+use nv_redfish::schema::component_integrity::ComponentIntegrity;
+use regex::Regex;
+use sqlx::PgPool;
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
 use crate::context::MachineStateHandlerContextObjects;
 use crate::handler::{MachineStateHandlerServices, waiting_for_cleanup_state};
-
-/// The attester selection decision used by scheduling and read-only assessment.
-///
-/// A BMC that cannot be reached is not one of these: it stays an error so the
-/// controller retries it, where every value here is a settled answer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, carbide_instrument::LabelValue)]
-pub enum SchedulingOutcome {
-    /// Eligible attesters were selected; scheduling writes one work row per attester.
-    Scheduled,
-    /// Work rows were written, but an allowlist pattern matched no eligible
-    /// attester. Attesting is under way for less than the profile asked for.
-    PartiallySatisfied,
-    /// The profile's mode is `NONE`. The BMC is not contacted.
-    AttestationDisabled,
-    /// The BMC offered nothing eligible, under a policy that asserted nothing
-    /// about what must be there. Points at the hardware, not the profile.
-    NoAttestersFound,
-    /// An operator-authored requirement went unsatisfied, and nothing was left
-    /// to attest.
-    PolicyMatchedNothing,
-    /// No exploration has recorded a hardware class for this machine's BMC,
-    /// and no `any` profile covers it either.
-    ClassNotRecorded,
-    /// Neither the machine's class nor `any` has a profile.
-    NoProfile,
-}
 
 /// Which lookup supplied the profile.
 ///
@@ -80,7 +64,7 @@ enum ProfileSource {
     Class,
     /// Its class had none, so the reserved `any` profile applied.
     AnyFallback,
-    /// Neither lookup yielded one, so no policy was selected.
+    /// No profile was selected, including when an attester override supplied the selection.
     Unprofiled,
 }
 
@@ -89,8 +73,8 @@ impl ProfileSource {
     /// and when nothing did, so it cannot separate the three on its own.
     /// `profile_version` can: every path that applies a profile records the
     /// revision that decided.
-    fn of(result: &SchedulingResult) -> Self {
-        match (&result.profile_version, result.used_any_fallback) {
+    fn of(decision: &SchedulingDecision) -> Self {
+        match (&decision.profile_version, decision.used_any_fallback) {
             (None, _) => Self::Unprofiled,
             (Some(_), true) => Self::AnyFallback,
             (Some(_), false) => Self::Class,
@@ -101,23 +85,18 @@ impl ProfileSource {
 /// One scheduling attempt, in the terms the trigger response reports.
 #[derive(Debug)]
 pub struct SchedulingResult {
-    pub outcome: SchedulingOutcome,
-    /// The class recorded for the BMC, empty when none was.
-    pub hardware_class: String,
-    /// Whether the reserved `any` profile supplied the policy. The class alone
-    /// cannot say, and an operator reading a surprising outcome needs to know
-    /// whether a policy was written for this hardware or inherited.
-    pub used_any_fallback: bool,
-    /// Version of the profile that decided, absent when none applied. Pins the
-    /// revision behind a surprising outcome, which the class cannot: a profile
-    /// may have been edited between the operator's last read and this call.
-    pub profile_version: Option<String>,
+    /// The selection's decision. `used_any_fallback` and `profile_version` let
+    /// an operator reading a surprising outcome tell whether a policy was
+    /// written for this hardware or inherited, and which revision decided.
+    pub decision: SchedulingDecision,
     /// The `started_at` written on every device row this call scheduled,
     /// absent when it scheduled none. Every device in the job shares it.
     pub started_at: Option<DateTime<Utc>>,
     /// The persisted job, absent when this attempt scheduled no devices.
     pub job_id: Option<uuid::Uuid>,
     pub devices_scheduled: u64,
+    /// IDs scheduled in this job, in ascending order; empty when no job was created.
+    pub attester_ids: Vec<String>,
 }
 
 impl SchedulingResult {
@@ -128,35 +107,59 @@ impl SchedulingResult {
     ) {
         // Count scheduling attempts for both API and managed-host triggers.
         instrumentation.emit(AttestationScheduled {
-            outcome: self.outcome,
+            outcome: self.decision.outcome,
             machine_id,
-            profile_source: ProfileSource::of(self),
-            hardware_class: self.hardware_class.clone(),
-            profile_version: self.profile_version.clone(),
+            profile_source: ProfileSource::of(&self.decision),
+            hardware_class: self.decision.hardware_class.clone().unwrap_or_default(),
+            profile_version: self.decision.profile_version.clone(),
             devices_scheduled: self.devices_scheduled,
         });
+    }
+
+    /// The decision as the machine stores it, for the health report to build
+    /// coverage alerts from.
+    fn recorded_decision(
+        &self,
+        unsatisfied: Option<UnsatisfiedRequirement>,
+        overridden: bool,
+    ) -> AttestationScheduling {
+        AttestationScheduling {
+            decision: self.decision.clone(),
+            unsatisfied,
+            // The attesters the override selected are the ones this attempt
+            // put in scope, which is what the report needs back.
+            attester_override: overridden.then(|| self.attester_ids.clone()),
+            job_id: self.job_id,
+        }
     }
 }
 
 /// Selected BMC components and the policy decision, before any work is scheduled.
 pub struct MachineAttesterSelection {
     /// The policy decision, before any attestation work is scheduled.
-    pub outcome: SchedulingOutcome,
-    hardware_class: String,
-    used_any_fallback: bool,
-    profile_version: Option<String>,
-    /// Eligible components selected by the resolved profile.
-    pub attesters: Vec<ComponentIntegrity>,
+    pub decision: SchedulingDecision,
+    /// Which operator-authored requirement the eligible attesters left
+    /// unsatisfied, for the two outcomes that report one.
+    unsatisfied: Option<UnsatisfiedRequirement>,
+    /// Whether an operator's attester override replaced the profile. False
+    /// for every lifecycle attempt.
+    is_override: bool,
+    /// Eligible components selected by the resolved profile or attester override.
+    pub attesters: Vec<Arc<ComponentIntegrity>>,
 }
 
 impl MachineAttesterSelection {
     /// A settled answer reached before any profile applied.
     fn unprofiled(outcome: SchedulingOutcome, hardware_class: Option<String>) -> Self {
         Self {
-            outcome,
-            hardware_class: hardware_class.unwrap_or_default(),
-            used_any_fallback: false,
-            profile_version: None,
+            decision: SchedulingDecision {
+                outcome,
+                hardware_class,
+                used_any_fallback: false,
+                profile_version: None,
+            },
+            unsatisfied: None,
+            is_override: false,
             attesters: Vec::new(),
         }
     }
@@ -193,47 +196,57 @@ struct AttestationScheduled {
     devices_scheduled: u64,
 }
 
-/// Schedules SPDM attestation for a machine according to the profile its
-/// hardware class resolves to, writing one work row per selected attester.
+/// Schedules SPDM attestation for a machine, writing one work row per selected attester.
 ///
-/// `triggered_by_mh_controller` is true only for managed-host lifecycle triggers;
-/// external triggers pass false. Every device row in the job records this origin.
+/// Every device row in the job records an external trigger origin.
 /// Scheduling attempts are recorded through the supplied instrumentation.
 ///
-/// `connect` is called only once the profile turns out to need the BMC.
-/// Building a client authenticates against it, so taking a built one would
-/// contact every BMC whose profile answers without it.
+/// `attester_id_regexes`, when not empty, is an attester override: it replaces
+/// profile selection for this request, including when no profile exists or its
+/// mode is `NONE`. An attester matches if any of them matches. Only eligible
+/// devices are matched, and no match creates no job. The stored profile is
+/// unchanged.
+///
+/// `connect` is called only when selection requires the BMC. Building a client
+/// authenticates against it, so taking a built one would contact every BMC whose
+/// profile answers without it.
 pub async fn trigger_attestation(
     db_pool: &PgPool,
     instrumentation: &carbide_instrument::Instrumentation,
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     bmc_info: &BmcInfo,
     machine_id: &MachineId,
     redfish_timeout_duration: std::time::Duration,
-    triggered_by_mh_controller: bool,
+    attester_id_regexes: &[Regex],
 ) -> Result<SchedulingResult, StateHandlerError> {
-    // API callers retain their own client-creation and per-read timeout policy.
-    let selection = select_machine_attesters(
-        db_pool,
-        connect,
-        bmc_info,
-        machine_id,
-        redfish_timeout_duration,
-    )
-    .await?;
-    let (result, txn) = schedule(
-        db_pool,
-        selection,
-        bmc_info,
-        machine_id,
-        triggered_by_mh_controller,
-    )
-    .await?;
+    // Choose the override before profile lookup can skip inventory discovery.
+    // Both paths retain the caller's client-creation and per-read timeout policy.
+    let selection = if attester_id_regexes.is_empty() {
+        select_machine_attesters(
+            db_pool,
+            connect,
+            bmc_info,
+            machine_id,
+            redfish_timeout_duration,
+        )
+        .await?
+    } else {
+        select_attesters_by_override(
+            db_pool,
+            connect,
+            bmc_info,
+            redfish_timeout_duration,
+            attester_id_regexes,
+        )
+        .await?
+    };
+    // Record API-triggered work separately from managed-host lifecycle jobs.
+    let (result, txn) = schedule(db_pool, selection, bmc_info, machine_id, false).await?;
 
     // API triggers have no machine transition to persist with the new job.
-    if let Some(txn) = txn {
-        txn.commit().await?;
-    }
+    txn.commit()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
     result.emit_scheduling_event(instrumentation, *machine_id);
 
     Ok(result)
@@ -245,57 +258,100 @@ async fn schedule(
     bmc_info: &BmcInfo,
     machine_id: &MachineId,
     triggered_by_mh_controller: bool,
-) -> Result<(SchedulingResult, Option<PgTransaction<'static>>), StateHandlerError> {
-    // Selection has finished before this function opens a write transaction.
-    let result = SchedulingResult {
-        outcome: selection.outcome,
-        hardware_class: selection.hardware_class,
-        used_any_fallback: selection.used_any_fallback,
-        profile_version: selection.profile_version,
+) -> Result<(SchedulingResult, db::Transaction<'static>), StateHandlerError> {
+    // Selection, including BMC discovery, has finished before this function
+    // opens a write transaction, so slow Redfish reads do not hold one open.
+    let mut attester_ids = selection
+        .attesters
+        .iter()
+        .map(|attester| attester.id.clone())
+        .collect_vec();
+    attester_ids.sort();
+    let settled = SchedulingResult {
+        decision: selection.decision,
         started_at: None,
         job_id: None,
         devices_scheduled: 0,
+        attester_ids,
     };
 
-    // Policy-only and empty-inventory outcomes create no job.
-    if selection.attesters.is_empty() {
-        return Ok((result, None));
+    // Every outcome is recorded, including the policy-only and empty-inventory
+    // ones that create no job, so the transaction is not conditional on one.
+    let mut txn = db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
+
+    // An override is one operator's request, not the machine's policy, so one
+    // that selected nothing decided nothing and leaves the stored decision and
+    // the alerts built from it untouched. The caller reports the outcome to the
+    // operator who asked for it. This covers an empty BMC inventory as well as
+    // patterns that matched none of it, so the only override this records is
+    // one that selected attesters.
+    if selection.is_override && selection.attesters.is_empty() {
+        return Ok((settled, txn));
     }
 
-    // Each scheduling attempt creates a separate job. Existing jobs retain
-    // their evidence collection claims and results until completion and cleanup.
-    // Truncated to what `timestamptz` stores, so the value reported back is
-    // the one a caller finds on the rows rather than a sub-microsecond miss.
-    let time_now = Utc::now().trunc_subsecs(6);
-    let job_id = uuid::Uuid::new_v4();
-    let device_attestations = selection
-        .attesters
-        .into_iter()
-        .map(|x| from_component_integrity(x, machine_id, &time_now, bmc_info, &job_id))
-        .collect_vec();
+    let result = if selection.attesters.is_empty() {
+        settled
+    } else {
+        // Each scheduling attempt creates a separate job. Existing jobs retain
+        // their evidence collection claims and results until completion and cleanup.
+        // Truncated to what `timestamptz` stores, so the value reported back is
+        // the one a caller finds on the rows rather than a sub-microsecond miss.
+        let time_now = Utc::now().trunc_subsecs(6);
+        let job_id = uuid::Uuid::new_v4();
+        let device_attestations = selection
+            .attesters
+            .into_iter()
+            .map(|x| from_component_integrity(x, machine_id, &time_now, bmc_info, &job_id))
+            .collect_vec();
 
-    let mut txn = db_pool.begin().await?;
+        // Origin belongs to the whole job, so all its device rows receive the same value.
+        let records_inserted = db::attestation::spdm::insert_device_attestations(
+            &mut txn,
+            machine_id,
+            device_attestations,
+            &job_id,
+            triggered_by_mh_controller,
+        )
+        .await?;
 
-    // Origin belongs to the whole job, so all its device rows receive the same value.
-    let records_inserted = db::attestation::spdm::insert_device_attestations(
-        &mut txn,
-        machine_id,
-        device_attestations,
-        &job_id,
-        triggered_by_mh_controller,
-    )
-    .await?;
-
-    // The caller commits the job with the state that records its ID when applicable.
-    Ok((
         SchedulingResult {
             started_at: Some(time_now),
             job_id: Some(job_id),
             devices_scheduled: records_inserted,
-            ..result
-        },
-        Some(txn),
-    ))
+            ..settled
+        }
+    };
+
+    // The managed-host trigger commits this transaction with its own state
+    // transition, which takes this advisory through the history trigger before
+    // locking the machine row. The writes below lock that row, so taking it
+    // here keeps both orders the same. Manual triggers never persist machine
+    // state or history, so their Machine writes serialize on the row alone.
+    if triggered_by_mh_controller {
+        db::machine::lock_machine_state_history(&mut txn, machine_id).await?;
+    }
+
+    // Latest decision only, written with the job it names so the two cannot
+    // disagree.
+    db::machine::set_attestation_scheduling(
+        &mut txn,
+        machine_id,
+        &result.recorded_decision(selection.unsatisfied, selection.is_override),
+    )
+    .await?;
+
+    // Built from the decision just written, because the outcomes that most
+    // need reporting finish here with no job and so no later result to report
+    // from. The devices this call scheduled have not finished, so they change
+    // nothing the report says yet.
+    let health_report = db::attestation::health::build_health_report(&mut txn, machine_id).await?;
+    db::machine::update_attestation_health_report(&mut txn, machine_id, &health_report).await?;
+
+    // The caller commits the job with the state that records its ID when applicable.
+    Ok((result, txn))
 }
 
 /// The lowest SPDM version this build attests, below which the responder is
@@ -328,12 +384,12 @@ fn parse_spdm_version(version: &str) -> Option<[u32; 3]> {
 /// an older version does not. A version that does not parse is admitted, since
 /// real BMCs report `unknown` here and dropping those would stop attesting
 /// hardware that works. The version is not persisted.
-fn eligible_attesters(integrities: &ComponentIntegrities) -> Vec<&ComponentIntegrity> {
-    integrities
-        .members
+fn eligible_attesters(components: &[Arc<ComponentIntegrity>]) -> Vec<&Arc<ComponentIntegrity>> {
+    components
         .iter()
         .filter(|component| {
-            component.component_integrity_enabled && component.component_integrity_type == "SPDM"
+            component.component_integrity_enabled == Some(true)
+                && component.component_integrity_type == ComponentIntegrityType::Spdm
         })
         .filter(|component| {
             let version = &component.component_integrity_type_version;
@@ -361,7 +417,7 @@ fn eligible_attesters(integrities: &ComponentIntegrities) -> Vec<&ComponentInteg
 }
 
 fn from_component_integrity(
-    integrity: ComponentIntegrity,
+    integrity: Arc<ComponentIntegrity>,
     machine_id: &MachineId,
     time_now: &DateTime<Utc>,
     bmc_info: &BmcInfo,
@@ -369,20 +425,30 @@ fn from_component_integrity(
 ) -> SpdmDeviceAttestation {
     let ca_certificate_link = integrity
         .spdm
-        .map(|x| x.identity_authentication)
-        .and_then(|x| x.responder_authentication.component_certificate)
-        .map(|x| x.odata_id);
+        .as_ref()
+        .and_then(|spdm| {
+            spdm.identity_authentication
+                .as_ref()
+                .and_then(Option::as_ref)
+        })
+        .and_then(|identity| {
+            identity
+                .responder_authentication
+                .as_ref()
+                .and_then(Option::as_ref)
+        })
+        .and_then(|responder| responder.component_certificate.as_ref())
+        .map(|certificate| certificate.id().to_string());
 
-    let evidence_target =
-        if let Some(Some(data)) = integrity.actions.map(|x| x.get_signed_measurements) {
-            Some(data.target)
-        } else {
-            None
-        };
+    let evidence_target = integrity
+        .actions
+        .as_ref()
+        .and_then(|actions| actions.spdm_get_signed_measurements.as_ref())
+        .map(|action| action.target.as_str().to_string());
 
     SpdmDeviceAttestation {
         machine_id: *machine_id,
-        device_id: integrity.id,
+        device_id: integrity.id.clone(),
         nonce: uuid::Uuid::new_v4(),
         bmc_info: bmc_info.clone(),
         state: SpdmAttestationState::FetchMetadata,
@@ -421,11 +487,16 @@ pub(crate) async fn handle_spdm_attestation_failed_recovery(
         selection
             .attesters
             .into_iter()
-            .map(|attester| attester.id)
+            .map(|attester| attester.id.clone())
             .collect_vec()
     };
 
-    let mut txn = ctx.services.db_pool.begin().await?;
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
     // Keep a terminal override stable until the recovery transition commits.
     db::attestation::spdm::lock_machine_attestations(
         &mut txn,
@@ -484,13 +555,14 @@ pub(crate) async fn handle_spdm_trigger_state(
     .await?;
     result.emit_scheduling_event(&services.instrumentation, *host_machine_id);
 
-    // Persist the job and its polling state together; a rejected transition rolls back both.
-    // Empty selections have no transaction and advance without polling.
+    // Persist the job, the recorded decision and the polling state together; a
+    // rejected transition rolls back all three. An empty selection records its
+    // decision and advances without polling.
     let next_state = match result.job_id {
         Some(job_id) => next_poll_state(job_id),
         None => next_skip_state,
     };
-    Ok(StateHandlerOutcome::transition(next_state).with_txn_opt(txn))
+    Ok(StateHandlerOutcome::transition(next_state).with_txn(txn))
 }
 
 pub(crate) async fn handle_spdm_poll_state(
@@ -502,30 +574,30 @@ pub(crate) async fn handle_spdm_poll_state(
     next_skip_state: ManagedHostState,
     restart_state: ManagedHostState,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
-    // Active jobs only need a status read. Release the connection before terminal jobs contact Redfish.
-    let job_status = {
-        let mut conn = services.db_pool.acquire().await?;
-        db::attestation::spdm::get_attestation_job_status(&mut conn, job_id).await
-    };
-    let job_status = match job_status {
-        Ok(status) => status,
-        Err(db::DatabaseError::NotFoundError { .. }) => {
-            tracing::info!(
-                machine_id = %host_machine_id,
-                %job_id,
-                "SPDM attestation job not found; restarting attestation"
-            );
-            return Ok(StateHandlerOutcome::transition(restart_state));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let job_status =
+        match db::attestation::spdm::get_attestation_job_status(&services.db_pool, job_id).await {
+            Ok(status) => status,
+            Err(db::DatabaseError::NotFoundError { .. }) => {
+                tracing::info!(
+                    machine_id = %host_machine_id,
+                    %job_id,
+                    "SPDM attestation job not found; restarting attestation"
+                );
+                return Ok(StateHandlerOutcome::transition(restart_state));
+            }
+            Err(error) => return Err(error.into()),
+        };
     if job_status == SpdmAttestationStatus::InProgress {
         return Ok(StateHandlerOutcome::do_nothing());
     }
 
     // Recheck current membership before accepting a terminal job's results.
     let selection = select_managed_host_attesters(services, mh_snapshot, host_machine_id).await?;
-    let mut txn = services.db_pool.begin().await?;
+    let mut txn = services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
 
     // Retention can remove a job during Redfish discovery; restart in the caller's lifecycle stage.
     let job_attestations =
@@ -626,11 +698,7 @@ async fn select_managed_host_attesters(
         timeout,
         select_machine_attesters(
             &services.db_pool,
-            async || {
-                services
-                    .create_redfish_client_from_machine(&mh_snapshot.host_snapshot)
-                    .await
-            },
+            async || services.connect_bmc(&mh_snapshot.host_snapshot).await,
             &mh_snapshot.host_snapshot.status.bmc_info,
             host_machine_id,
             timeout,
@@ -649,7 +717,7 @@ async fn select_managed_host_attesters(
 /// read by `redfish_timeout_duration`, and propagates database or BMC errors.
 pub async fn select_machine_attesters(
     db_pool: &PgPool,
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     bmc_info: &BmcInfo,
     machine_id: &MachineId,
     redfish_timeout_duration: std::time::Duration,
@@ -657,19 +725,16 @@ pub async fn select_machine_attesters(
     let bmc_address = bmc_info
         .ip_addr()
         .map_err(StateHandlerError::GenericError)?;
-    let mut conn = db_pool.acquire().await?;
 
-    let recorded_class =
-        db::explored_endpoints::lookup_hardware_class_by_ip(bmc_address, &mut *conn)
-            .await?
-            .flatten();
+    let recorded_class = db::explored_endpoints::lookup_hardware_class_by_ip(bmc_address, db_pool)
+        .await?
+        .flatten();
 
-    let resolution =
-        db::attestation_profile::resolve(&mut *conn, recorded_class.as_deref()).await?;
-    // The BMC round trip below can take as long as the caller's timeout
-    // allows, which is no reason to hold a pool connection.
-    drop(conn);
-
+    let resolution = db::attestation_profile::resolve(
+        &mut PgPoolReader::from(db_pool.clone()),
+        recorded_class.as_deref(),
+    )
+    .await?;
     let (profile, used_any_fallback) = match resolution {
         ProfileResolution::Resolved {
             profile,
@@ -689,13 +754,17 @@ pub async fn select_machine_attesters(
         }
     };
 
-    let hardware_class = recorded_class.unwrap_or_default();
+    let hardware_class = recorded_class.as_deref().unwrap_or_default();
     let profile_version = profile.version.to_string();
     let settled = |outcome| MachineAttesterSelection {
-        outcome,
-        hardware_class: hardware_class.clone(),
-        used_any_fallback,
-        profile_version: Some(profile_version.clone()),
+        decision: SchedulingDecision {
+            outcome,
+            hardware_class: recorded_class.clone(),
+            used_any_fallback,
+            profile_version: Some(profile_version.clone()),
+        },
+        unsatisfied: None,
+        is_override: false,
         attesters: Vec::new(),
     };
     let selection = &profile.policy_document.selection;
@@ -705,50 +774,18 @@ pub async fn select_machine_attesters(
         return Ok(settled(SchedulingOutcome::AttestationDisabled));
     }
 
-    // Past every outcome the profile settles on its own, so this is the first
-    // point the BMC has to answer for.
-    let redfish_client = connect().await?;
-
-    let service_root_future = redfish_client.get_service_root();
-
-    let service_root = match tokio::time::timeout(redfish_timeout_duration, service_root_future)
-        .await
-    {
-        Ok(redfish_result) => redfish_result.map_err(|e| redfish_error("get service root", e))?,
-        Err(_) => {
-            return Err(StateHandlerError::GenericError(eyre::eyre!(
-                "redfish service_root could not finish in {} seconds",
-                redfish_timeout_duration.as_secs()
-            )));
-        }
-    };
-
-    // A BMC without the collection has nothing to list, and asking anyway only
-    // buys a 404.
-    if service_root.component_integrity.is_none() {
+    // Profile-only outcomes return above without authenticating against the BMC.
+    let Some(component_integrities) =
+        discover_component_integrities(connect, redfish_timeout_duration).await?
+    else {
         return Ok(settled(SchedulingOutcome::NoAttestersFound));
-    }
-
-    let component_integrities_future = redfish_client.get_component_integrities();
-
-    let component_integrities =
-        match tokio::time::timeout(redfish_timeout_duration, component_integrities_future).await {
-            Ok(redfish_result) => {
-                redfish_result.map_err(|e| redfish_error("get component integrities", e))?
-            }
-            Err(_) => {
-                return Err(StateHandlerError::GenericError(eyre::eyre!(
-                    "redfish get_component_integrities could not finish in {} seconds",
-                    redfish_timeout_duration.as_secs()
-                )));
-            }
-        };
+    };
 
     let eligible = eligible_attesters(&component_integrities);
     let eligible_ids = eligible.iter().map(|c| c.id.as_str()).collect_vec();
 
-    let (selected, outcome) = match selection.evaluate(&eligible_ids) {
-        SelectionOutcome::Scheduled(selected) => (selected, SchedulingOutcome::Scheduled),
+    let (selected, outcome, unsatisfied_requirement) = match selection.evaluate(&eligible_ids) {
+        SelectionOutcome::Scheduled(selected) => (selected, SchedulingOutcome::Scheduled, None),
         SelectionOutcome::PartiallySatisfied {
             selected,
             unsatisfied,
@@ -760,7 +797,11 @@ pub async fn select_machine_attesters(
                 reported = ?eligible_ids,
                 "allowlist patterns matched no eligible attester; attesting what matched"
             );
-            (selected, SchedulingOutcome::PartiallySatisfied)
+            (
+                selected,
+                SchedulingOutcome::PartiallySatisfied,
+                Some(UnsatisfiedRequirement::AllowlistPatterns(unsatisfied)),
+            )
         }
         SelectionOutcome::AttestationDisabled => {
             return Ok(settled(SchedulingOutcome::AttestationDisabled));
@@ -776,7 +817,10 @@ pub async fn select_machine_attesters(
                 reported = ?eligible_ids,
                 "attestation profile matched no eligible attester"
             );
-            return Ok(settled(SchedulingOutcome::PolicyMatchedNothing));
+            return Ok(MachineAttesterSelection {
+                unsatisfied: Some(requirement),
+                ..settled(SchedulingOutcome::PolicyMatchedNothing)
+            });
         }
     };
 
@@ -788,33 +832,97 @@ pub async fn select_machine_attesters(
         .collect_vec();
 
     Ok(MachineAttesterSelection {
-        outcome,
-        hardware_class,
-        used_any_fallback,
-        profile_version: Some(profile_version),
+        unsatisfied: unsatisfied_requirement,
         attesters,
+        ..settled(outcome)
     })
+}
+
+async fn select_attesters_by_override(
+    db_pool: &PgPool,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
+    bmc_info: &BmcInfo,
+    redfish_timeout_duration: std::time::Duration,
+    regexes: &[Regex],
+) -> Result<MachineAttesterSelection, StateHandlerError> {
+    // Keep the recorded class for reporting, without resolving or requiring a profile.
+    let bmc_address = bmc_info
+        .ip_addr()
+        .map_err(StateHandlerError::GenericError)?;
+    let recorded_class = db::explored_endpoints::lookup_hardware_class_by_ip(bmc_address, db_pool)
+        .await?
+        .flatten();
+
+    let mut selection =
+        MachineAttesterSelection::unprofiled(SchedulingOutcome::NoAttestersFound, recorded_class);
+    // Set before the early returns: every outcome this function reaches was
+    // decided by the override, including one that selected nothing.
+    selection.is_override = true;
+    let Some(component_integrities) =
+        discover_component_integrities(connect, redfish_timeout_duration).await?
+    else {
+        return Ok(selection);
+    };
+
+    // The override replaces profile rules only; device eligibility remains shared.
+    let eligible = eligible_attesters(&component_integrities);
+    if eligible.is_empty() {
+        return Ok(selection);
+    }
+    selection.attesters = eligible
+        .into_iter()
+        .filter(|attester| regexes.iter().any(|regex| regex.is_match(&attester.id)))
+        .cloned()
+        .collect();
+    selection.decision.outcome = if selection.attesters.is_empty() {
+        SchedulingOutcome::AttesterOverrideMatchedNothing
+    } else {
+        SchedulingOutcome::AttesterOverrideScheduled
+    };
+    Ok(selection)
+}
+
+async fn discover_component_integrities(
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
+    redfish_timeout_duration: std::time::Duration,
+) -> Result<Option<Vec<Arc<ComponentIntegrity>>>, StateHandlerError> {
+    // Share inventory discovery so attester overrides retain the same Redfish deadlines.
+    let bmc = connect().await?;
+    let attestation = match bmc.attestation().map_err(PlatformError::from) {
+        Ok(attestation) => attestation,
+        Err(PlatformError::Unsupported) => return Ok(None),
+        Err(error) => return Err(platform_error("get component integrities", error)),
+    };
+    match tokio::time::timeout(redfish_timeout_duration, attestation.components()).await {
+        Ok(Ok(components)) => Ok(Some(components)),
+        Ok(Err(PlatformError::Unsupported)) => Ok(None),
+        Ok(Err(error)) => Err(platform_error("get component integrities", error)),
+        Err(_) => Err(StateHandlerError::GenericError(eyre::eyre!(
+            "redfish get_component_integrities could not finish in {} seconds",
+            redfish_timeout_duration.as_secs()
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod test {
     use carbide_test_support::value_scenarios;
-    use libredfish::model::component_integrity::{ComponentIntegrities, ComponentIntegrity};
 
     use super::*;
 
-    fn attester(id: &str, version: &str) -> ComponentIntegrity {
-        ComponentIntegrity {
-            component_integrity_enabled: true,
-            component_integrity_type: "SPDM".to_string(),
-            component_integrity_type_version: version.to_string(),
-            id: id.to_string(),
-            name: id.to_string(),
-            target_component_uri: None,
-            spdm: None,
-            actions: None,
-            links: None,
-        }
+    fn attester(id: &str, version: &str) -> Arc<ComponentIntegrity> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "@odata.id": format!("/redfish/v1/ComponentIntegrity/{id}"),
+                "Id": id,
+                "Name": id,
+                "ComponentIntegrityEnabled": true,
+                "ComponentIntegrityType": "SPDM",
+                "ComponentIntegrityTypeVersion": version,
+                "TargetComponentURI": "",
+            }))
+            .expect("valid ComponentIntegrity"),
+        )
     }
 
     /// The version gate decides whether a root of trust is attested at all, so
@@ -826,12 +934,8 @@ mod test {
     fn the_version_gate_rejects_older_spdm_but_admits_an_unreadable_version() {
         value_scenarios!(
             run = |version: &str| {
-                let integrities = ComponentIntegrities {
-                    members: vec![attester("HGX_ERoT_GPU_0", version)],
-                    name: "ComponentIntegrityCollection".to_string(),
-                    count: 1,
-                };
-                !eligible_attesters(&integrities).is_empty()
+                let components = vec![attester("HGX_ERoT_GPU_0", version)];
+                !eligible_attesters(&components).is_empty()
             };
 
             "the minimum this build attests is admitted" {
@@ -871,14 +975,11 @@ mod test {
             run = |(profile_version, used_any_fallback): (Option<&str>, bool)| {
                 // `of` reads only these two fields; the rest carry no meaning
                 // here.
-                ProfileSource::of(&SchedulingResult {
+                ProfileSource::of(&SchedulingDecision {
                     outcome: SchedulingOutcome::Scheduled,
-                    hardware_class: String::new(),
+                    hardware_class: None,
                     used_any_fallback,
                     profile_version: profile_version.map(str::to_string),
-                    started_at: None,
-                    job_id: None,
-            devices_scheduled: 0,
                 })
             };
 
@@ -895,6 +996,35 @@ mod test {
             "neither lookup yielded a profile" {
                 (None, false) => ProfileSource::Unprofiled,
             }
+        );
+    }
+
+    /// The override is stored nowhere else, so the record is the only place the
+    /// report can learn which attesters that attempt put in scope.
+    #[test]
+    fn a_recorded_decision_carries_the_override_that_replaced_the_profile() {
+        let result = SchedulingResult {
+            decision: SchedulingDecision {
+                outcome: SchedulingOutcome::AttesterOverrideScheduled,
+                hardware_class: Some("nvidia_dgx-h100".to_string()),
+                used_any_fallback: false,
+                profile_version: None,
+            },
+            started_at: None,
+            job_id: None,
+            devices_scheduled: 2,
+            attester_ids: vec!["HGX_ERoT_GPU_0".to_string(), "HGX_ERoT_GPU_2".to_string()],
+        };
+
+        assert_eq!(
+            result.recorded_decision(None, true).attester_override,
+            Some(result.attester_ids.clone())
+        );
+        // A profile-selected attempt leaves the record free of one, so the
+        // report resolves the profile for it as before.
+        assert_eq!(
+            result.recorded_decision(None, false).attester_override,
+            None
         );
     }
 }

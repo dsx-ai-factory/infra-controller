@@ -17,20 +17,24 @@
 
 //! DPF SDK trait abstraction for testability.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use carbide_dpf::crds::dpus_generated::DpuStatusPhase;
 use carbide_dpf::types::{
     DetachedDpfResourceObservation, DetachedDpuServiceChainDefinition,
     DetachedDpuServiceDefinition, DetachedDpuServiceInterfaceDefinition, DpfDeletePreconditions,
-    DpuServiceObservation, DpuServiceVersion, HostDpfSnapshot, ServiceTemplateVersion,
+    DpfResourcePreconditions, DpuServiceObservation, DpuServiceVersion, HostDpfSnapshot,
+    ServiceTemplateVersion, ServiceVpcChainObservation, ServiceVpcChainRequest,
+    ServiceVpcNodeIdentity,
 };
 use carbide_dpf::{
-    AstraRoutePrefixes, BmcPasswordProvider, DPU_ENABLED_NODE_LABEL, DpfError, DpfSdk,
-    DpuDeploymentType, DpuDeviceInfo, DpuNodeInfo, DpuPhaseObservation, DpuWatcher, KubeRepository,
-    ResourceLabeler, node_id_from_dpu_node_cr_name,
+    AstraRoutePrefixes, BmcCredentialObservation, BmcPasswordProvider, DPU_ENABLED_NODE_LABEL,
+    DpfError, DpfSdk, DpuDeploymentType, DpuDeviceInfo, DpuEvent, DpuNodeInfo, DpuPhaseObservation,
+    DpuWatcher, KubeRepository, ResourceLabeler, node_id_from_dpu_node_cr_name,
 };
 use carbide_uuid::machine::{DpuMachineId, HostMachineId};
 use model::dpu_machine_update::OutdatedDpfDpu;
@@ -40,6 +44,7 @@ use model::machine_pending_action::{MachinePendingAction, MachinePendingActionKi
 use sqlx::PgPool;
 use state_controller::controller::Enqueuer;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 pub(crate) mod deployment;
 pub use deployment::validate_reprovision_compatibility;
@@ -49,7 +54,7 @@ use crate::io::MachineStateControllerIO;
 
 /// Label key used by [`CarbideDPFLabeler`] to stamp the carbide `MachineId` of
 /// the DPU onto its DPUDevice. Propagates to the DPU CR via DPF.
-const DPU_MACHINE_ID_LABEL: &str = "carbide.nvidia.com/dpu-machine-id";
+const DPU_MACHINE_ID_LABEL: &str = carbide_dpf::DPU_MACHINE_ID_LABEL;
 
 /// Label key used by [`CarbideDPFLabeler`] to mark a DPU device as
 /// carbide-controlled. Propagates to the DPU CR.
@@ -58,6 +63,11 @@ const CONTROLLED_DEVICE_LABEL: &str = "carbide.nvidia.com/controlled.device";
 /// Host BMC address on DPUDevice and DPUNode resources.
 /// IPv4 uses dotted decimal; IPv6 uses eight four-digit hexadecimal groups separated by hyphens.
 pub const HOST_BMC_IP_LABEL: &str = "carbide.nvidia.com/host-bmc-ip";
+
+/// Label key used by [`CarbideDPFLabeler`] to stamp the carbide `MachineId` of
+/// the host onto its DPUNode. Registration may stamp a predicted host ID;
+/// host discovery replaces it with the stable ID.
+pub const HOST_MACHINE_ID_LABEL: &str = "carbide.nvidia.com/host-machine-id";
 
 /// Trait for DPF SDK operations used by Carbide.
 ///
@@ -68,6 +78,34 @@ pub const HOST_BMC_IP_LABEL: &str = "carbide.nvidia.com/host-bmc-ip";
 #[cfg_attr(feature = "test-support", mockall::automock)]
 #[async_trait]
 pub trait DpfOperations: Send + Sync + std::fmt::Debug {
+    /// Whether the startup-cached DPF version supports per-DPU BMC credential Secrets.
+    fn supports_per_dpu_bmc_credentials(&self) -> bool;
+
+    async fn observe_bmc_credential(
+        &self,
+        device_id: &str,
+    ) -> Result<BmcCredentialObservation, DpfError>;
+
+    async fn ensure_bmc_rotation_secret(
+        &self,
+        device_id: &str,
+        version: u32,
+        password: &str,
+    ) -> Result<String, DpfError>;
+
+    async fn set_bmc_credential_reference(
+        &self,
+        observation: &BmcCredentialObservation,
+        secret_name: &str,
+    ) -> Result<(), DpfError>;
+
+    async fn delete_old_bmc_credential_secret(
+        &self,
+        device_id: &str,
+        old_secret_name: &str,
+        target_secret_name: &str,
+    ) -> Result<(), DpfError>;
+
     /// Register a DPU device using the full expected-machine entry when available.
     /// The expected-machine entry contains credentials and must not be logged.
     async fn register_dpu_device(
@@ -93,6 +131,23 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         node_id: &str,
         dpu_device_names: &[String],
     ) -> Result<(), DpfError>;
+
+    /// Delete the host's NICo-owned BMC credential Secrets after its DPF resources drain.
+    /// Returns `false` until resources and Secrets, including finalizers, are gone.
+    /// Returns `true` without cleanup on DPF versions lacking per-DPU BMC credential support.
+    async fn delete_host_bmc_credential_secrets(
+        &self,
+        node_id: &str,
+        dpu_device_names: &[String],
+    ) -> Result<bool, DpfError>;
+
+    async fn bmc_credential_resources_gone(
+        &self,
+        node_id: &str,
+        device_id: &str,
+    ) -> Result<bool, DpfError>;
+
+    async fn bmc_rotation_secret_exists(&self, secret_name: &str) -> Result<bool, DpfError>;
 
     /// Read a DPU phase and terminal failure details from the same CR observation.
     ///
@@ -156,6 +211,16 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         node_name: &str,
         deployment_type: DpuDeploymentType,
     ) -> Result<bool, DpfError>;
+
+    /// Sets the host machine ID label on an existing DPUNode.
+    /// Registration can label the node with a predicted host ID; this replaces it
+    /// once discovery has committed the stable ID. A missing DPUNode returns a
+    /// not-found error.
+    async fn set_dpu_node_host_machine_id(
+        &self,
+        node_name: &str,
+        host_machine_id: &str,
+    ) -> Result<(), DpfError>;
 
     /// Atomically moves a DPUNode from one deployment selector to another.
     ///
@@ -280,11 +345,13 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         definition: &DetachedDpuServiceChainDefinition,
     ) -> Result<DetachedDpfResourceObservation, DpfError>;
 
-    /// Apply a revision-fenced JSON Patch to one detached DPUServiceChain.
+    /// Replace the owned chain spec and stamp its observed UID using both write preconditions.
+    /// Callers must validate chain ownership, reject deleting chains, and supply the observed UID and
+    /// resource version as required by [DpfSdk::patch_detached_dpu_service_chain].
     async fn patch_detached_dpu_service_chain(
         &self,
-        name: &str,
-        patch: serde_json::Value,
+        definition: &DetachedDpuServiceChainDefinition,
+        preconditions: &DpfResourcePreconditions,
     ) -> Result<DetachedDpfResourceObservation, DpfError>;
 
     /// Delete the exact detached DPUServiceChain registration parent observed.
@@ -294,7 +361,70 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError>;
 
+    /// Backfills this DPU's declared Node identity, rejecting reassignment and stale patches.
+    /// Callers must pair the raw device ID with its persisted DPU ID and verify the remote Node.
+    /// Each management read or patch has a ten-second deadline without automatic retries.
+    async fn ensure_dpu_device_node_identity(
+        &self,
+        dpu_device_name: &str,
+        dpu_id: DpuMachineId,
+    ) -> Result<(), DpfError>;
+
+    /// Resolves current remote Node UIDs from persisted DPU/device pairs before ServiceChain activation.
+    ///
+    /// Device IDs exclude the device- prefix. The caller must retain each returned identity before
+    /// authorizing creation and must not replace that baseline during retirement. Missing or
+    /// ambiguous mappings omit affected DPUs; callers must leave them pending. A failed shared
+    /// management list fails the lookup. This operation never changes placement.
+    /// Completed clusters remain usable after another cluster exhausts its allotted time only
+    /// after final management revalidation. See [DpfSdk::resolve_service_vpc_nodes] for batching,
+    /// per-attempt limits and the caller's absolute deadline.
+    async fn resolve_service_vpc_nodes(
+        &self,
+        devices: &BTreeMap<DpuMachineId, String>,
+        deadline: tokio::time::Instant,
+    ) -> Result<BTreeMap<DpuMachineId, ServiceVpcNodeIdentity>, DpfError>;
+
+    /// Observes each requested chain using committed selector desire and retained Node identity.
+    ///
+    /// Results retain input order and caller request context; read failures are explicit
+    /// ReadFailure evidence.
+    /// Callers must serialize revalidation of persisted desire, request context, and retained Node identity
+    /// with concurrent changes before consuming conclusive evidence.
+    /// Callers must retain cleanup_bypass_observed as required by [DpfSdk::observe_service_vpc_chains],
+    /// which also specifies acknowledgement ordering and supported cleanup. Completed clusters
+    /// require final management revalidation before the caller's absolute deadline; timed-out
+    /// clusters return ReadFailure rather than conclusive evidence.
+    async fn observe_service_vpc_chains(
+        &self,
+        requests: &[ServiceVpcChainRequest],
+        deadline: tokio::time::Instant,
+    ) -> Vec<ServiceVpcChainObservation>;
+
+    /// Reads the DPUDevice revision and labels with a ten-second attempt deadline so the caller
+    /// can revalidate persisted desire before submitting a revision-fenced placement patch.
+    /// `Some(expected_dpu_id)` also requires matching declared Node identity.
+    /// Callers must pass `Some` for service VPC endpoint DPUs and `None` only for label-only
+    /// placement on DPUs without service VPC endpoints.
+    async fn get_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        expected_dpu_id: Option<DpuMachineId>,
+    ) -> Result<carbide_dpf::DpuDevicePlacementObservation, DpfError>;
+
+    /// Patches placement using the observed UID and resource version with a ten-second attempt
+    /// deadline. Callers must reread and revalidate desire after success; conflicts require a fresh
+    /// read.
+    async fn patch_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        changes: BTreeMap<String, Option<String>>,
+        config_version: &str,
+        preconditions: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError>;
+
     /// Merge changes into a DPUDevice's DPU-cluster node labels.
+    /// Attempts to set or remove [`carbide_dpf::DPU_MACHINE_ID_LABEL`] return an error.
     async fn merge_dpu_device_node_labels(
         &self,
         dpu_device_name: &str,
@@ -358,7 +488,8 @@ pub async fn dpf_dpudevices_and_dpunode_crs_noexist(
 /// - DPUNode static labels (`node_labels`) are used by DPUDeployment's
 ///   `dpuNodeSelector` to match nodes, and also propagate to DPU CRs.
 /// - DPUNode contextual labels (`node_context_labels`) are only set at
-///   creation and propagate to DPU CRs, but are not part of selectors.
+///   creation and propagate to DPU CRs, but are not part of selectors. The host
+///   machine ID label is replaced once host discovery commits the stable ID.
 pub struct CarbideDPFLabeler {
     node_label_key: String,
     /// Per-deployment-type node selector labels: DpuDeploymentType → labels.
@@ -427,10 +558,16 @@ impl ResourceLabeler for CarbideDPFLabeler {
     }
 
     fn node_context_labels(&self, info: &DpuNodeInfo) -> BTreeMap<String, String> {
-        BTreeMap::from([(
-            HOST_BMC_IP_LABEL.to_string(),
-            host_bmc_ip_label_value(info.host_bmc_ip),
-        )])
+        BTreeMap::from([
+            (
+                HOST_BMC_IP_LABEL.to_string(),
+                host_bmc_ip_label_value(info.host_bmc_ip),
+            ),
+            (
+                HOST_MACHINE_ID_LABEL.to_string(),
+                info.host_machine_id.clone(),
+            ),
+        ])
     }
 
     fn dpu_label_selector(&self) -> Option<String> {
@@ -451,8 +588,7 @@ fn host_bmc_ip_label_value(ip: IpAddr) -> String {
 
 /// BMC password provider backed by the Carbide credential manager.
 ///
-/// DPF needs a single site-wide BMC password (it has no per-device MAC at this
-/// layer), so this is one of the few legitimate site-wide credential consumers.
+/// DPUDevices without per-device credential references use this shared site-wide BMC password.
 /// It resolves the *current* site-wide version from
 /// `sitewide_credential_rotation.target_version` rather than reading a fixed
 /// unversioned path, so after a rotation it hands DPF the version the fleet has
@@ -483,14 +619,8 @@ impl CarbideBmcPasswordProvider {
     /// active type -- and is surfaced as an error rather than silently assuming
     /// 0, matching the rest of the rotation code.
     async fn current_sitewide_bmc_version(&self) -> Result<u32, DpfError> {
-        // Single read; needs no transaction.
-        let mut conn = self.db_pool.acquire().await.map_err(|e| {
-            DpfError::InvalidState(format!(
-                "Failed to acquire db connection for BMC rotation target: {e}"
-            ))
-        })?;
         let target_version = db::credential_rotation::current_target_version(
-            &mut conn,
+            &self.db_pool,
             db::credential_rotation::CredentialRotationType::Bmc,
         )
         .await
@@ -606,6 +736,8 @@ pub struct DpfSdkOps {
     sdk: Arc<DpfSdk<KubeRepository, CarbideDPFLabeler>>,
     _watcher: DpuWatcher,
     astra_route_prefixes: AstraRoutePrefixes,
+    credential_reader: Arc<dyn carbide_secrets::credentials::CredentialReader>,
+    db_pool: PgPool,
 }
 
 impl DpfSdkOps {
@@ -614,19 +746,29 @@ impl DpfSdkOps {
         sdk: Arc<DpfSdk<KubeRepository, CarbideDPFLabeler>>,
         astra_route_prefixes: AstraRoutePrefixes,
         db_pool: PgPool,
+        credential_reader: Arc<dyn carbide_secrets::credentials::CredentialReader>,
         join_set: &mut JoinSet<()>,
     ) -> std::io::Result<Self> {
+        let registration_db_pool = db_pool.clone();
         let watcher = sdk
             .watcher()
-            .on_dpu_event(|event| async move {
-                tracing::debug!(
-                    dpu_name = %event.dpu_name,
-                    device_name = %event.device_name,
-                    node = %event.node_name,
-                    phase = ?event.phase,
-                    "DPF DPU event"
-                );
-                Ok(())
+            .on_dpu_event({
+                // One record of the phases seen so far serves every event.
+                let phases = Arc::new(Mutex::new(WatchedPhases::default()));
+                move |event| {
+                    let phases = phases.clone();
+                    async move {
+                        tracing::debug!(
+                            dpu_name = %event.dpu_name,
+                            device_name = %event.device_name,
+                            node = %event.node_name,
+                            phase = ?event.phase,
+                            "DPF DPU event"
+                        );
+                        warn_if_phase_stuck(&phases, &event);
+                        Ok(())
+                    }
+                }
             })
             .on_reboot_required({
                 let db_pool = db_pool.clone();
@@ -700,8 +842,173 @@ impl DpfSdkOps {
             sdk,
             _watcher: watcher,
             astra_route_prefixes,
+            credential_reader,
+            db_pool: registration_db_pool,
         })
     }
+}
+
+/// How long DPF may keep a DPU in one watched phase before NICo warns about it.
+const DPU_PHASE_WARN_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// How long a DPU that was warned about stays quiet while it remains in the same phase.
+const DPU_PHASE_WARN_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Whether NICo watches how long a DPU stays in `phase`.
+///
+/// A phase is watched when DPF neither limits it nor moves a DPU that overstays to the Error
+/// phase. Every phase is listed, so a phase that DPF adds has to be placed here before this
+/// compiles.
+fn is_watched_phase(phase: &DpuStatusPhase) -> bool {
+    match phase {
+        // DPF sets no time limit on these, and a healthy DPU passes through each in seconds to
+        // minutes.
+        DpuStatusPhase::Initializing
+        | DpuStatusPhase::InitializeInterface
+        | DpuStatusPhase::ConfigFwParameters
+        | DpuStatusPhase::PrepareBfb
+        | DpuStatusPhase::DpuConfig
+        | DpuStatusPhase::DpuClusterConfig
+        | DpuStatusPhase::HostNetworkConfiguration
+        | DpuStatusPhase::ServiceReadiness => true,
+        // DPF limits the number of restarts here, not the time, and moves a DPU that uses them
+        // up to the Error phase.
+        DpuStatusPhase::PerformArmForceRestart => true,
+        // DPF's `node-effect-removal-timeout` defaults to 0, which means no limit, and NICo does
+        // not set it. A DPU that cannot finish here never reaches the Error phase. A DPU also
+        // stays here until every other DPU of its node has reached this phase, so a warning can
+        // name a DPU that is waiting for another one.
+        DpuStatusPhase::NodeEffectRemoval => true,
+        // DPF queues DPUs here behind `maxDPUParallelInstallations` (50 by default, not set by
+        // NICo). A DPU under a maintenance hold keeps its place in that limit, so a healthy DPU
+        // can wait here for days.
+        DpuStatusPhase::Pending => false,
+        // NICo sets `provisioningController.osInstallTimeout` to 90 minutes in
+        // `helm-prereqs/operators/dpf/dpfoperatorconfig.yaml.tmpl`, after which DPF moves the DPU
+        // to the Error phase.
+        DpuStatusPhase::OsInstalling => false,
+        // DPF's `firmware-update-timeout` defaults to 45 minutes, after which DPF moves the DPU
+        // to the Error phase. The same limit covers the BMC restart that follows a firmware
+        // bundle activation.
+        DpuStatusPhase::UpdateFirmware | DpuStatusPhase::BmcForceRestart => false,
+        // The maintenance hold, which lasts until NICo or an operator releases it.
+        DpuStatusPhase::NodeEffect => false,
+        // This waits for the host reboot that NICo carries out.
+        DpuStatusPhase::Rebooting => false,
+        // DPF's API lists this phase, but DPF never puts a DPU in it.
+        DpuStatusPhase::CheckingHostRebootRequired => false,
+        // Provisioning has ended. The Error phase has its own log line on every event.
+        DpuStatusPhase::Ready | DpuStatusPhase::Deleting | DpuStatusPhase::Error => false,
+    }
+}
+
+/// The watched phase each DPU was last seen in, and since when.
+///
+/// Time is counted by this process from the watcher events it receives, so a restart begins
+/// every count again. DPF's `lastTransitionTime` is not used: it records a status change, not
+/// the start of a phase.
+///
+/// A DPU has an entry only while its latest event shows a watched phase. A DPU that is removed
+/// while the watcher receives no events keeps its entry until the process restarts.
+#[derive(Default)]
+struct WatchedPhases {
+    dpus: HashMap<String, ObservedPhase>,
+}
+
+struct ObservedPhase {
+    /// UID of the DPU resource the rest of this record describes.
+    uid: Option<String>,
+    /// The variant name of the phase.
+    phase: &'static str,
+    /// When this process first saw the DPU in `phase`.
+    since: Instant,
+    /// When a warning was last due for the DPU in `phase`.
+    warned_at: Option<Instant>,
+}
+
+impl WatchedPhases {
+    /// Records the phase a DPU is in and, when a warning is due, returns how long it has been
+    /// there.
+    ///
+    /// A warning is due once the DPU has been in one watched phase for
+    /// [`DPU_PHASE_WARN_AFTER`], and again every [`DPU_PHASE_WARN_INTERVAL`] for as long as it
+    /// stays. Moving to another watched phase begins the count again, as does a replacement DPU
+    /// that reuses the name under another `uid`, and a phase that is not watched forgets the DPU.
+    fn observe(
+        &mut self,
+        dpu_name: &str,
+        uid: Option<&str>,
+        phase: &DpuStatusPhase,
+        now: Instant,
+    ) -> Option<Duration> {
+        if !is_watched_phase(phase) {
+            self.dpus.remove(dpu_name);
+            return None;
+        }
+        let phase: &'static str = phase.into();
+        let first_seen = || ObservedPhase {
+            uid: uid.map(str::to_owned),
+            phase,
+            since: now,
+            warned_at: None,
+        };
+        let observed = self
+            .dpus
+            .entry(dpu_name.to_owned())
+            .or_insert_with(first_seen);
+        if observed.phase != phase || observed.uid.as_deref() != uid {
+            *observed = first_seen();
+        }
+
+        let time_in_phase = now.duration_since(observed.since);
+        let due = match observed.warned_at {
+            Some(warned_at) => now.duration_since(warned_at) >= DPU_PHASE_WARN_INTERVAL,
+            None => time_in_phase >= DPU_PHASE_WARN_AFTER,
+        };
+        if !due {
+            return None;
+        }
+        observed.warned_at = Some(now);
+        Some(time_in_phase)
+    }
+}
+
+/// Warns when `event` shows a DPU that DPF has kept in one watched phase for too long.
+///
+/// The DPU's conditions do not decide this. The one DPF changed last is added for the reader,
+/// with its status because that can be `True`.
+fn warn_if_phase_stuck(phases: &Mutex<WatchedPhases>, event: &DpuEvent) {
+    // A poisoned lock still guards a usable map: the worst a panic leaves behind is one late or
+    // repeated warning.
+    let time_in_phase = phases
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .observe(
+            &event.dpu_name,
+            event.uid.as_deref(),
+            &event.status_phase,
+            Instant::now(),
+        );
+    let Some(time_in_phase) = time_in_phase else {
+        return;
+    };
+
+    let latest = event.latest_condition.as_ref();
+    tracing::warn!(
+        dpu_name = %event.dpu_name,
+        device_name = %event.device_name,
+        node = %event.node_name,
+        dpu_machine_id = event.labels.get(DPU_MACHINE_ID_LABEL).map(String::as_str),
+        phase = %event.status_phase,
+        time_in_phase_minutes = time_in_phase.as_secs() / 60,
+        condition_type = latest.map(|condition| condition.type_.as_str()),
+        condition_status = latest.map(|condition| condition.status.as_str()),
+        reason = latest.map(|condition| condition.reason.as_str()),
+        condition_message = latest.map(|condition| condition.message.as_str()),
+        condition_last_transition_time = latest
+            .map(|condition| tracing::field::display(&condition.last_transition_time.0)),
+        "DPF DPU has not left its provisioning phase"
+    );
 }
 
 /// Records that a host owes `kind`, returning the stored action.
@@ -742,16 +1049,12 @@ async fn enqueue_host(
         .parse()
         .map_err(|e| DpfError::InvalidState(format!("Invalid BMC MAC in node name: {e}")))?;
 
-    let host_machine_id = {
-        let mut conn = db_pool.acquire().await.map_err(|e| {
-            DpfError::InvalidState(format!("Failed to acquire database connection: {e}"))
-        })?;
-        db::machine_topology::find_machine_id_by_bmc_mac::<HostMachineId>(&mut conn, bmc_mac)
+    let host_machine_id =
+        db::machine_topology::find_machine_id_by_bmc_mac::<HostMachineId>(db_pool, bmc_mac)
             .await
             .map_err(|e| {
                 DpfError::InvalidState(format!("DB error looking up host by BMC MAC: {e}"))
-            })?
-    };
+            })?;
 
     let Some(host_machine_id) = host_machine_id else {
         tracing::warn!(node = %node_name, bmc_mac_address = %bmc_mac, reason, "Could not find host for DPF node");
@@ -811,9 +1114,114 @@ impl std::fmt::Debug for DpfSdkOps {
     }
 }
 
-/// Delegates everything to the underlying DPF SDK.
+async fn initial_dpu_bmc_credential(
+    credential_reader: &dyn carbide_secrets::credentials::CredentialReader,
+    db_pool: &PgPool,
+    bmc_mac_address: mac_address::MacAddress,
+) -> Result<(Option<u32>, String), DpfError> {
+    use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, Credentials};
+    use db::credential_rotation::{CredentialRotationType, device_rotation_operation_state};
+    if db::dpf_bmc_rotation::get(db_pool, bmc_mac_address)
+        .await
+        .map_err(|_| {
+            DpfError::BmcPasswordSourceUnavailable(
+                "could not read DPU BMC credential recovery state".to_string(),
+            )
+        })?
+        .is_some()
+    {
+        return Err(DpfError::BmcPasswordSourceUnavailable(
+            "DPU BMC credential recovery must complete before registration".to_string(),
+        ));
+    }
+    let state =
+        device_rotation_operation_state(db_pool, CredentialRotationType::Bmc, bmc_mac_address)
+            .await
+            .map_err(|_| {
+                DpfError::BmcPasswordSourceUnavailable(
+                    "could not read the DPU's confirmed BMC credential version".to_string(),
+                )
+            })?;
+    if state
+        .as_ref()
+        .is_some_and(|state| state.rotating_to_version.is_some())
+    {
+        return Err(DpfError::BmcPasswordSourceUnavailable(
+            "DPU BMC credential rotation is in progress".to_string(),
+        ));
+    }
+    // Missing enrollment provides no proven version; the stored per-BMC credential
+    // is still authoritative for initial registration.
+    let version = state
+        .and_then(|state| state.current_version)
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| {
+            DpfError::InvalidState("invalid confirmed BMC credential version".to_string())
+        })?;
+    let key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::BmcRoot { bmc_mac_address },
+    };
+    let Some(Credentials::UsernamePassword { password, .. }) =
+        credential_reader.get_credentials(&key).await.map_err(|_| {
+            DpfError::BmcPasswordSourceUnavailable(
+                "could not read the DPU's established BMC credential".to_string(),
+            )
+        })?
+    else {
+        return Err(DpfError::BmcPasswordSourceUnavailable(
+            "DPU BMC credential is missing".to_string(),
+        ));
+    };
+    Ok((version, password))
+}
+
+/// Delegates operations to the underlying DPF SDK using established ingestion credentials.
 #[async_trait]
 impl DpfOperations for DpfSdkOps {
+    fn supports_per_dpu_bmc_credentials(&self) -> bool {
+        self.sdk.supports_per_dpu_bmc_credentials()
+    }
+
+    async fn observe_bmc_credential(
+        &self,
+        device_id: &str,
+    ) -> Result<BmcCredentialObservation, DpfError> {
+        self.sdk.observe_bmc_credential(device_id).await
+    }
+
+    async fn ensure_bmc_rotation_secret(
+        &self,
+        device_id: &str,
+        version: u32,
+        password: &str,
+    ) -> Result<String, DpfError> {
+        self.sdk
+            .ensure_bmc_credential_secret(device_id, Some(version), password)
+            .await
+    }
+
+    async fn set_bmc_credential_reference(
+        &self,
+        observation: &BmcCredentialObservation,
+        secret_name: &str,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .set_bmc_credential_reference(observation, secret_name)
+            .await
+    }
+
+    async fn delete_old_bmc_credential_secret(
+        &self,
+        device_id: &str,
+        old_secret_name: &str,
+        target_secret_name: &str,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .delete_old_bmc_credential_secret(device_id, old_secret_name, target_secret_name)
+            .await
+    }
+
     async fn register_dpu_device(
         &self,
         info: DpuDeviceInfo,
@@ -826,6 +1234,39 @@ impl DpfOperations for DpfSdkOps {
             .as_ref()
             .filter(|_| deployment_type == DpuDeploymentType::Bf4Astra)
             .map(|machine| (machine, self.astra_route_prefixes));
+        if self.sdk.supports_per_dpu_bmc_credentials() {
+            use carbide_dpf::repository::DpuDeviceRepository;
+
+            let existing = DpuDeviceRepository::get(
+                self.sdk.repo().as_ref(),
+                &carbide_dpf::dpu_device_cr_name(&info.device_id),
+                self.sdk.namespace(),
+            )
+            .await?;
+            if existing.is_none() {
+                let bmc_mac_address = info.device_id.replace('-', ":").parse().map_err(|_| {
+                    DpfError::InvalidState("invalid DPU BMC MAC in device identity".to_string())
+                })?;
+                let (version, password) = initial_dpu_bmc_credential(
+                    self.credential_reader.as_ref(),
+                    &self.db_pool,
+                    bmc_mac_address,
+                )
+                .await?;
+                let secret_name = self
+                    .sdk
+                    .ensure_bmc_credential_secret(&info.device_id, version, &password)
+                    .await?;
+                return self
+                    .sdk
+                    .register_dpu_device_with_credential(
+                        info,
+                        astra_provisioning_inputs,
+                        &secret_name,
+                    )
+                    .await;
+            }
+        }
         self.sdk
             .register_dpu_device(info, astra_provisioning_inputs)
             .await
@@ -845,6 +1286,37 @@ impl DpfOperations for DpfSdkOps {
         dpu_device_names: &[String],
     ) -> Result<(), DpfError> {
         self.sdk.force_delete_host(node_id, dpu_device_names).await
+    }
+
+    async fn delete_host_bmc_credential_secrets(
+        &self,
+        node_id: &str,
+        dpu_device_names: &[String],
+    ) -> Result<bool, DpfError> {
+        self.sdk
+            .delete_host_bmc_credential_secrets(node_id, dpu_device_names)
+            .await
+    }
+
+    async fn bmc_credential_resources_gone(
+        &self,
+        node_id: &str,
+        device_id: &str,
+    ) -> Result<bool, DpfError> {
+        self.sdk
+            .bmc_credential_resources_gone(node_id, &[device_id.to_string()])
+            .await
+    }
+
+    async fn bmc_rotation_secret_exists(&self, secret_name: &str) -> Result<bool, DpfError> {
+        use carbide_dpf::repository::BmcCredentialRepository;
+
+        Ok(self
+            .sdk
+            .repo()
+            .get_bmc_credential_secret(secret_name, self.sdk.namespace())
+            .await?
+            .is_some())
     }
 
     async fn reprovision_dpu(
@@ -950,6 +1422,22 @@ impl DpfOperations for DpfSdkOps {
     ) -> Result<bool, DpfError> {
         self.sdk
             .verify_node_labels(node_name, deployment_type)
+            .await
+    }
+
+    async fn set_dpu_node_host_machine_id(
+        &self,
+        node_name: &str,
+        host_machine_id: &str,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .merge_dpu_node_labels(
+                node_name,
+                BTreeMap::from([(
+                    HOST_MACHINE_ID_LABEL.to_string(),
+                    host_machine_id.to_string(),
+                )]),
+            )
             .await
     }
 
@@ -1129,10 +1617,12 @@ impl DpfOperations for DpfSdkOps {
 
     async fn patch_detached_dpu_service_chain(
         &self,
-        name: &str,
-        patch: serde_json::Value,
+        definition: &DetachedDpuServiceChainDefinition,
+        preconditions: &DpfResourcePreconditions,
     ) -> Result<DetachedDpfResourceObservation, DpfError> {
-        self.sdk.patch_detached_dpu_service_chain(name, patch).await
+        self.sdk
+            .patch_detached_dpu_service_chain(definition, preconditions)
+            .await
     }
 
     async fn delete_detached_dpu_service_chain(
@@ -1142,6 +1632,59 @@ impl DpfOperations for DpfSdkOps {
     ) -> Result<(), DpfError> {
         self.sdk
             .delete_detached_dpu_service_chain(name, preconditions)
+            .await
+    }
+
+    /// Forwards Node identity backfill to DpfSdk so machine reconciliation uses its fenced update.
+    async fn ensure_dpu_device_node_identity(
+        &self,
+        dpu_device_name: &str,
+        dpu_id: DpuMachineId,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .ensure_dpu_device_node_identity(dpu_device_name, dpu_id)
+            .await
+    }
+
+    /// Resolves DPU/device pairs through DpfSdk so callers can retain the actual remote Node UIDs.
+    async fn resolve_service_vpc_nodes(
+        &self,
+        devices: &BTreeMap<DpuMachineId, String>,
+        deadline: tokio::time::Instant,
+    ) -> Result<BTreeMap<DpuMachineId, ServiceVpcNodeIdentity>, DpfError> {
+        self.sdk.resolve_service_vpc_nodes(devices, deadline).await
+    }
+
+    /// Reads chain evidence through DpfSdk so callers receive its ordered identity checks.
+    async fn observe_service_vpc_chains(
+        &self,
+        requests: &[ServiceVpcChainRequest],
+        deadline: tokio::time::Instant,
+    ) -> Vec<ServiceVpcChainObservation> {
+        self.sdk
+            .observe_service_vpc_chains(requests, deadline)
+            .await
+    }
+
+    async fn get_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        expected_dpu_id: Option<DpuMachineId>,
+    ) -> Result<carbide_dpf::DpuDevicePlacementObservation, DpfError> {
+        self.sdk
+            .get_dpu_device_placement(dpu_device_name, expected_dpu_id)
+            .await
+    }
+
+    async fn patch_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        changes: BTreeMap<String, Option<String>>,
+        config_version: &str,
+        preconditions: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .patch_dpu_device_placement(dpu_device_name, changes, config_version, preconditions)
             .await
     }
 
@@ -1167,8 +1710,99 @@ impl DpfOperations for DpfSdkOps {
 mod bmc_password_tests {
     use carbide_secrets::MemoryCredentialStore;
     use carbide_secrets::credentials::{CredentialKey, CredentialWriter, Credentials};
+    use carbide_test_harness::prelude::{sqlx_test, sqlx_testing};
 
     use super::*;
+
+    #[sqlx_test]
+    async fn initial_dpu_credential_uses_confirmed_version_and_waits_for_rotation(pool: PgPool) {
+        use carbide_secrets::credentials::BmcCredentialType;
+        use db::credential_rotation::{
+            CredentialRotationType, mark_device_rotating_to_version, record_device_enrolled,
+        };
+
+        let store = MemoryCredentialStore::default();
+        let mac = "02:00:00:00:00:01".parse().unwrap();
+        assert!(
+            initial_dpu_bmc_credential(&store, &pool, mac)
+                .await
+                .is_err()
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        record_device_enrolled(&mut conn, mac, CredentialRotationType::Bmc, Some(3))
+            .await
+            .unwrap();
+        assert!(
+            initial_dpu_bmc_credential(&store, &pool, mac)
+                .await
+                .is_err()
+        );
+        store
+            .set_credentials(
+                &CredentialKey::BmcCredentials {
+                    credential_type: BmcCredentialType::BmcRoot {
+                        bmc_mac_address: mac,
+                    },
+                },
+                &Credentials::new("admin", "established-password"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            initial_dpu_bmc_credential(&store, &pool, mac)
+                .await
+                .unwrap(),
+            (Some(3), "established-password".to_string())
+        );
+
+        mark_device_rotating_to_version(&mut conn, mac, CredentialRotationType::Bmc, 4)
+            .await
+            .unwrap();
+        assert!(
+            initial_dpu_bmc_credential(&store, &pool, mac)
+                .await
+                .is_err()
+        );
+
+        let retained_mac = "02:00:00:00:00:02".parse().unwrap();
+        store
+            .set_credentials(
+                &CredentialKey::BmcCredentials {
+                    credential_type: BmcCredentialType::BmcRoot {
+                        bmc_mac_address: retained_mac,
+                    },
+                },
+                &Credentials::new("admin", "retained-password"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            initial_dpu_bmc_credential(&store, &pool, retained_mac)
+                .await
+                .unwrap(),
+            (None, "retained-password".to_string())
+        );
+        assert!(
+            db::credential_rotation::device_rotation_operation_state(
+                &pool,
+                CredentialRotationType::Bmc,
+                retained_mac,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        record_device_enrolled(&mut conn, retained_mac, CredentialRotationType::Bmc, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            initial_dpu_bmc_credential(&store, &pool, retained_mac)
+                .await
+                .unwrap(),
+            (None, "retained-password".to_string())
+        );
+    }
 
     #[test]
     fn empty_password_preserves_local_v0_source_policy() {
@@ -1214,6 +1848,224 @@ mod bmc_password_tests {
 }
 
 #[cfg(test)]
+mod watched_phase_tests {
+    use carbide_dpf::DpuPhase;
+    use carbide_instrument::testing::capture_logs;
+    use carbide_test_support::value_scenarios;
+    use serde_json::json;
+
+    use super::*;
+
+    const NODE_NAME: &str = "node-aa-bb-cc-dd-ee-ff";
+    const DEVICE_NAME: &str = "device-11-22-33-44-55-66";
+    const DPU_NAME: &str = "node-aa-bb-cc-dd-ee-ff-device-11-22-33-44-55-66";
+    const SECOND_DPU_NAME: &str = "node-aa-bb-cc-dd-ee-ff-device-11-22-33-44-55-67";
+    const DPU_MACHINE_ID: &str = "fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng";
+    const TRANSITION_TIME: &str = "2026-01-01T10:40:00Z";
+
+    /// Verifies the placements that decide what an operator sees: a phase DPF never ends is
+    /// watched, while its queue, the phases it times out itself, the maintenance hold and a
+    /// provisioned DPU stay silent however long a DPU is in them.
+    #[test]
+    fn phases_dpf_never_ends_are_watched() {
+        value_scenarios!(
+            // Whether a DPU seen in the phase is due a warning once it has been there for the
+            // threshold.
+            run = |phase: DpuStatusPhase| {
+                let start = Instant::now();
+                let mut phases = WatchedPhases::default();
+                phases.observe(DPU_NAME, None, &phase, start);
+                phases
+                    .observe(DPU_NAME, None, &phase, start + DPU_PHASE_WARN_AFTER)
+                    .is_some()
+            };
+
+            "DPF never ends the phase" {
+                DpuStatusPhase::DpuClusterConfig => true,
+                // DPF's limit on this one is off by default.
+                DpuStatusPhase::NodeEffectRemoval => true,
+            }
+
+            "hold, queue, DPF's own timeout, provisioned, or failed" {
+                DpuStatusPhase::NodeEffect => false,
+                DpuStatusPhase::Pending => false,
+                DpuStatusPhase::OsInstalling => false,
+                DpuStatusPhase::UpdateFirmware => false,
+                DpuStatusPhase::Ready => false,
+                // The Error phase has its own log line.
+                DpuStatusPhase::Error => false,
+            }
+        );
+    }
+
+    /// Verifies that a DPU is due a warning only after DPF has kept it in one watched phase for
+    /// the threshold, that the warning repeats no faster than the interval, and that leaving the
+    /// phase starts over, so normal progress and redelivered events stay silent.
+    #[test]
+    fn warning_is_due_after_time_in_one_watched_phase() {
+        value_scenarios!(
+            // Each sighting is `(minutes since the first sighting, phase)`. The result is the time
+            // in phase, in minutes, reported for each sighting that is due a warning.
+            run = |sightings: Vec<(u64, DpuStatusPhase)>| {
+                let start = Instant::now();
+                let mut phases = WatchedPhases::default();
+                sightings
+                    .into_iter()
+                    .map(|(minutes, phase)| {
+                        let now = start + Duration::from_secs(minutes * 60);
+                        phases
+                            .observe(DPU_NAME, None, &phase, now)
+                            .map(|time_in_phase| time_in_phase.as_secs() / 60)
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            "same phase before and at the threshold" {
+                vec![
+                    (0, DpuStatusPhase::DpuClusterConfig),
+                    (29, DpuStatusPhase::DpuClusterConfig),
+                    (30, DpuStatusPhase::DpuClusterConfig),
+                ] => vec![None, None, Some(30)],
+            }
+
+            "same phase before and at the reminder interval" {
+                // The interval runs from the previous warning, not from the threshold.
+                vec![
+                    (0, DpuStatusPhase::DpuClusterConfig),
+                    (45, DpuStatusPhase::DpuClusterConfig),
+                    (74, DpuStatusPhase::DpuClusterConfig),
+                    (75, DpuStatusPhase::DpuClusterConfig),
+                ] => vec![None, Some(45), None, Some(75)],
+            }
+
+            "another watched phase" {
+                vec![
+                    (0, DpuStatusPhase::PrepareBfb),
+                    (20, DpuStatusPhase::DpuClusterConfig),
+                    (49, DpuStatusPhase::DpuClusterConfig),
+                    (50, DpuStatusPhase::DpuClusterConfig),
+                ] => vec![None, None, None, Some(30)],
+            }
+
+            "phase that is not watched, then back" {
+                // The wait for a host reboot is silent however long it lasts, and the time before
+                // it counts for nothing, so a DPU that keeps cycling through one is never due.
+                vec![
+                    (0, DpuStatusPhase::DpuConfig),
+                    (20, DpuStatusPhase::Rebooting),
+                    (60, DpuStatusPhase::Rebooting),
+                    (65, DpuStatusPhase::DpuConfig),
+                    (94, DpuStatusPhase::DpuConfig),
+                    (95, DpuStatusPhase::DpuConfig),
+                ] => vec![None, None, None, None, None, Some(30)],
+            }
+        );
+    }
+
+    /// Verifies that a DPU created under the name of an earlier one starts its own count, so it is
+    /// not reported as stuck for the time its predecessor spent in the same phase.
+    #[test]
+    fn replacement_dpu_with_the_same_name_starts_its_own_count() {
+        let start = Instant::now();
+        let mut phases = WatchedPhases::default();
+        let mut observe = |minutes: u64, uid| {
+            phases.observe(
+                DPU_NAME,
+                Some(uid),
+                &DpuStatusPhase::Initializing,
+                start + Duration::from_secs(minutes * 60),
+            )
+        };
+
+        assert_eq!(observe(0, "uid-1"), None);
+        assert_eq!(observe(30, "uid-2"), None);
+        assert_eq!(observe(59, "uid-2"), None);
+        assert_eq!(observe(60, "uid-2"), Some(DPU_PHASE_WARN_AFTER));
+    }
+
+    /// Verifies the warning an operator searches for. It is written once the DPU has been seen in
+    /// one watched phase for the threshold, with a separate count for each DPU. It carries the
+    /// DPU's identity, the phase, the time in it and the condition DPF changed last, and leaves
+    /// out the fields the DPU has no value for.
+    #[tokio::test(start_paused = true)]
+    async fn stuck_dpu_is_warned_with_identity_phase_and_latest_condition() {
+        let condition_fields = [
+            "condition_type",
+            "condition_status",
+            "reason",
+            "condition_message",
+            "condition_last_transition_time",
+        ];
+        let firmware_check = [
+            "DPUClusterReady",
+            "False",
+            "CheckFwVersionError",
+            "DPU UEFI version 4.9.0 was not updated, expected 4.13.0",
+            TRANSITION_TIME,
+        ];
+
+        for (machine_id, latest) in [(Some(DPU_MACHINE_ID), Some(firmware_check)), (None, None)] {
+            let phases = Mutex::new(WatchedPhases::default());
+            let warnings = |event: &DpuEvent| {
+                capture_logs(|| warn_if_phase_stuck(&phases, event))
+                    .into_iter()
+                    .filter(|log| log.level == tracing::Level::WARN)
+                    .collect::<Vec<_>>()
+            };
+            let event = DpuEvent {
+                dpu_name: DPU_NAME.to_string(),
+                uid: None,
+                device_name: DEVICE_NAME.to_string(),
+                node_name: NODE_NAME.to_string(),
+                phase: DpuPhase::from(DpuStatusPhase::DpuClusterConfig),
+                status_phase: DpuStatusPhase::DpuClusterConfig,
+                labels: machine_id
+                    .map(|id| (DPU_MACHINE_ID_LABEL.to_string(), id.to_string()))
+                    .into_iter()
+                    .collect(),
+                latest_condition: latest.map(|[condition_type, status, reason, message, time]| {
+                    serde_json::from_value(json!({
+                        "type": condition_type,
+                        "status": status,
+                        "reason": reason,
+                        "message": message,
+                        "lastTransitionTime": time,
+                    }))
+                    .expect("condition fixture deserializes")
+                }),
+            };
+            // The node's other DPU is in a different phase and must not disturb this one's count.
+            let sibling = DpuEvent {
+                dpu_name: SECOND_DPU_NAME.to_string(),
+                phase: DpuPhase::from(DpuStatusPhase::PrepareBfb),
+                status_phase: DpuStatusPhase::PrepareBfb,
+                ..event.clone()
+            };
+
+            assert!(warnings(&event).is_empty());
+            tokio::time::advance(DPU_PHASE_WARN_AFTER / 2).await;
+            assert!(warnings(&sibling).is_empty());
+            tokio::time::advance(DPU_PHASE_WARN_AFTER / 2).await;
+            let logs = warnings(&event);
+
+            assert_eq!(logs.len(), 1, "{machine_id:?}");
+            let log = &logs[0];
+            assert_eq!(log.message, "DPF DPU has not left its provisioning phase");
+            assert_eq!(log.field("dpu_name"), Some(DPU_NAME));
+            assert_eq!(log.field("device_name"), Some(DEVICE_NAME));
+            assert_eq!(log.field("node"), Some(NODE_NAME));
+            assert_eq!(log.field("dpu_machine_id"), machine_id);
+            assert_eq!(log.field("phase"), Some("DpuClusterConfig"));
+            assert_eq!(log.field("time_in_phase_minutes"), Some("30"));
+            assert_eq!(
+                condition_fields.map(|field| log.field(field)),
+                latest.map_or([None; 5], |values| values.map(Some)),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod label_tests {
     use super::*;
 
@@ -1237,6 +2089,7 @@ mod label_tests {
             let node = DpuNodeInfo {
                 node_id: "node-1".to_string(),
                 host_bmc_ip,
+                host_machine_id: "host-machine-1".to_string(),
                 device_ids: vec![device.device_id.clone()],
                 deployment_type: DpuDeploymentType::Bf3,
             };
@@ -1250,5 +2103,21 @@ mod label_tests {
                 host_bmc_ip
             );
         }
+    }
+
+    #[test]
+    fn node_context_labels_identify_host_machine() {
+        let labeler = CarbideDPFLabeler::new("test/deployment".to_string());
+        let node = DpuNodeInfo {
+            node_id: "node-1".to_string(),
+            host_bmc_ip: "192.0.2.10".parse().unwrap(),
+            host_machine_id: "host-machine-1".to_string(),
+            device_ids: vec!["device-1".to_string()],
+            deployment_type: DpuDeploymentType::Bf3,
+        };
+        assert_eq!(
+            labeler.node_context_labels(&node)[HOST_MACHINE_ID_LABEL],
+            "host-machine-1"
+        );
     }
 }

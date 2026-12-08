@@ -6,12 +6,19 @@
 //! Persistence and membership admission for NVLink domains.
 
 use carbide_uuid::rack::RackGroupId;
-use model::nvlink_domain::NvLinkDomain;
+use config_version::ConfigVersion;
+use model::nvlink_domain::{NvLinkDomain, NvLinkDomainRecord};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::db_read::DbReader;
 use crate::{DatabaseError, DatabaseResult};
+
+/// Controller snapshot loading, versioned writes, and deletion intent.
+pub mod lifecycle;
+
+/// Resolve declared member positions against actual compute and switch inventory.
+pub mod members;
 
 /// Require an existing rack group and atomically claim positions in the caller's transaction.
 /// The caller must roll back on failure, including a concurrent membership conflict.
@@ -38,7 +45,7 @@ pub async fn create(txn: &mut PgConnection, domain: &NvLinkDomain) -> DatabaseRe
         .map_err(|e| DatabaseError::query(query, e))?;
     // Sorted insertion order prevents deadlocks between overlapping requests.
     let mut members: Vec<_> = domain.members.iter().collect();
-    members.sort_by_key(|m| (m.rack_index, m.slot_index, m.component_type.to_string()));
+    members.sort_by_key(|m| (m.rack_index, m.slot_index, m.component_type.as_str()));
     for member in members {
         let query = "INSERT INTO nvlink_domain_members (domain_id, rack_group_id, rack_index, slot_index, component_type) VALUES ($1, $2, $3, $4, $5)";
         sqlx::query(query)
@@ -79,21 +86,65 @@ pub async fn find_ids(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// The `members` column of a declaration row: membership aggregated in declaration order.
+const MEMBERS_COLUMN: &str = "COALESCE((SELECT jsonb_agg(jsonb_build_object('rack_index', m.rack_index, 'slot_index', m.slot_index, 'component_type', m.component_type) ORDER BY m.rack_index, m.slot_index, m.component_type) FROM nvlink_domain_members m WHERE m.domain_id=d.id), '[]'::jsonb) AS members";
+
 /// Load declarations in UUID order with membership from the same database snapshot.
 pub async fn find_by_ids(
     txn: impl DbReader<'_>,
     ids: &[Uuid],
-) -> DatabaseResult<Vec<NvLinkDomain>> {
-    let query = "SELECT d.id, d.rack_group_id, d.name, COALESCE((SELECT jsonb_agg(jsonb_build_object('rack_index', m.rack_index, 'slot_index', m.slot_index, 'component_type', m.component_type) ORDER BY m.rack_index, m.slot_index, m.component_type) FROM nvlink_domain_members m WHERE m.domain_id=d.id), '[]'::jsonb) AS members FROM nvlink_domains d WHERE d.id = ANY($1) ORDER BY d.id";
-    sqlx::query_as(query)
+) -> DatabaseResult<Vec<NvLinkDomainRecord>> {
+    let query = format!(
+        "SELECT d.id, d.rack_group_id, d.name, d.controller_state, d.controller_state_version, d.controller_state_outcome, d.deleted, {MEMBERS_COLUMN} FROM nvlink_domains d WHERE d.id = ANY($1) ORDER BY d.id"
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(ids)
         .fetch_all(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
-/// Delete a declaration and its membership claims, without touching hardware or observed domains.
+/// Load every declaration without a pending deletion, in UUID order, with membership.
+/// Declarations predating lifecycle adoption are included.
+pub async fn find_not_deleted(txn: impl DbReader<'_>) -> DatabaseResult<Vec<NvLinkDomain>> {
+    let query = format!(
+        "SELECT d.id, d.rack_group_id, d.name, {MEMBERS_COLUMN} FROM nvlink_domains d WHERE d.deleted IS NULL ORDER BY d.id"
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+        .fetch_all(txn)
+        .await
+        .map_err(|e| DatabaseError::query(&query, e))
+}
+
+/// Mark controller-owned Domains for deletion while retaining their member claims.
+/// Declarations predating lifecycle adoption are deleted immediately.
 pub async fn delete(txn: &mut PgConnection, id: Uuid) -> DatabaseResult<()> {
+    let query = "SELECT version FROM nvlink_domains WHERE id=$1 FOR UPDATE";
+    let version: Option<Option<ConfigVersion>> = sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_optional(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    match version {
+        Some(Some(version)) => {
+            let query = "UPDATE nvlink_domains SET deleted=now(), version=$2
+                WHERE id=$1 AND deleted IS NULL";
+            sqlx::query(query)
+                .bind(id)
+                .bind(version.increment())
+                .execute(txn)
+                .await
+                .map_err(|e| DatabaseError::query(query, e))?;
+            return Ok(());
+        }
+        None => {
+            return Err(DatabaseError::NotFoundError {
+                kind: "nvlink_domain",
+                id: id.to_string(),
+            });
+        }
+        Some(None) => {}
+    }
     let query = "DELETE FROM nvlink_domains WHERE id=$1";
     let result = sqlx::query(query)
         .bind(id)

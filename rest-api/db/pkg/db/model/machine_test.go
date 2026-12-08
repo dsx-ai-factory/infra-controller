@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	otrace "go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
@@ -127,8 +128,14 @@ func TestMachineSQLDAO_Create(t *testing.T) {
 	ip, site, ins := testMachineInstanceTypeBuildInstanceType(t, dbSession, "sm.x86")
 	defMacAddr := "00:1B:44:11:3A:B7"
 	meta := &SiteControllerMachine{&corev1.Machine{Id: &corev1.MachineId{Id: "foo"}}}
-	health := map[string]interface{}{"source": "aggregate-health", "alerts": [1]map[string]interface{}{
-		{"id": "test-id", "target": "test-target", "message": "test-message", "classifications": [1]string{"test-classification"}},
+	health := &SiteControllerMachineHealth{&corev1.HealthReport{
+		Source: "aggregate-health",
+		Alerts: []*corev1.HealthProbeAlert{{
+			Id:              "test-id",
+			Target:          cutil.GetPtr("test-target"),
+			Message:         "test-message",
+			Classifications: []string{"test-classification"},
+		}},
 	}}
 	vendor := "testvendor"
 	hostname := "testmachine"
@@ -1604,6 +1611,12 @@ func TestMachineSQLDAO_Update(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			var previousUpdated time.Time
+			if !tc.expectedError {
+				predecessor, getErr := msd.GetByID(ctx, nil, tc.input.MachineID, nil, false)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			got, err := msd.Update(ctx, nil, tc.input)
 			assert.Equal(t, tc.expectedError, err != nil)
 			if err != nil {
@@ -1670,9 +1683,7 @@ func TestMachineSQLDAO_Update(t *testing.T) {
 					assert.Equal(t, *tc.input.IsMissingOnSite, got.IsMissingOnSite)
 				}
 
-				if got.Updated.String() == mcsExp[1].Updated.String() {
-					t.Errorf("got.Updated = %v, want different value", got.Updated)
-				}
+				assert.False(t, got.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, got.Updated)
 
 				if tc.input.Metadata != nil {
 					assert.Equal(t, tc.input.Metadata, got.Metadata, got.Metadata)
@@ -2251,9 +2262,21 @@ func TestMachineSQLDAO_GetHealth(t *testing.T) {
 	ip, site, ins := testMachineInstanceTypeBuildInstanceType(t, dbSession, "sm.x86")
 	defMacAddr := "00:1B:44:11:3A:B7"
 	meta := &SiteControllerMachine{&corev1.Machine{Id: &corev1.MachineId{Id: "foo"}}}
-	health := map[string]interface{}{"source": "aggregate-health", "alerts": []map[string]interface{}{
-		{"id": "test-id", "target": "test-target", "message": "test-message", "classifications": [1]string{"test-classification"}},
-	}, "successes": []map[string]interface{}{}}
+	observedAt := time.Date(2026, 12, 1, 20, 18, 0, 0, time.UTC)
+	inAlertSince := time.Date(2026, 11, 30, 9, 5, 0, 0, time.UTC)
+	health := &SiteControllerMachineHealth{&corev1.HealthReport{
+		Source:     "aggregate-health",
+		ObservedAt: timestamppb.New(observedAt),
+		Successes:  []*corev1.HealthProbeSuccess{{Id: "BmcSensor", Target: cutil.GetPtr("fan-1")}},
+		Alerts: []*corev1.HealthProbeAlert{{
+			Id:              "test-id",
+			Target:          cutil.GetPtr("test-target"),
+			InAlertSince:    timestamppb.New(inAlertSince),
+			Message:         "test-message",
+			TenantMessage:   cutil.GetPtr("a memory fault is being investigated"),
+			Classifications: []string{"test-classification"},
+		}},
+	}}
 	vendor := "testvendor"
 	hostname := "testmachine"
 	productName := "testproduct"
@@ -2290,24 +2313,19 @@ func TestMachineSQLDAO_GetHealth(t *testing.T) {
 
 	m, err := msd.GetByID(ctx, nil, id, []string{}, false)
 	assert.Equal(t, nil, err)
-	health_report, err := m.GetHealth()
-	assert.Equal(t, nil, err)
-
-	assert.Equal(t, 1, len(health_report.Alerts))
-	assert.Equal(t, "test-target", *health_report.Alerts[0].Target)
-	assert.Equal(t, MachineHealth{
-		"aggregate-health",
-		nil,
-		[]HealthProbeSuccess{},
-		[]HealthProbeAlert{{
-			"test-id",
-			health_report.Alerts[0].Target,
-			nil,
-			"test-message",
-			nil,
-			[]string{"test-classification"},
+	assert.Equal(t, &MachineHealth{
+		Source:     "aggregate-health",
+		ObservedAt: cutil.GetPtr("2026-12-01T20:18:00Z"),
+		Successes:  []HealthProbeSuccess{{Id: "BmcSensor", Target: cutil.GetPtr("fan-1")}},
+		Alerts: []HealthProbeAlert{{
+			Id:              "test-id",
+			Target:          cutil.GetPtr("test-target"),
+			InAlertSince:    cutil.GetPtr("2026-11-30T09:05:00Z"),
+			Message:         "test-message",
+			TenantMessage:   cutil.GetPtr("a memory fault is being investigated"),
+			Classifications: []string{"test-classification"},
 		}},
-	}, *health_report)
+	}, m.GetHealth())
 }
 
 func TestMachineSQLDAO_UpdateMultiple(t *testing.T) {
@@ -2423,36 +2441,6 @@ func TestMachineSQLDAO_UpdateMultiple(t *testing.T) {
 			}
 		})
 	}
-	t.Run("mixed batch preserves omitted force-deletion state", func(t *testing.T) {
-		for _, id := range []string{m1.ID, m3.ID} {
-			_, err := msd.Update(ctx, nil, MachineUpdateInput{MachineID: id, IsForceDeletionRequested: cutil.GetPtr(true), IsForceDeletionComplete: cutil.GetPtr(true), ForceDeletionWorkflowID: cutil.GetPtr("prior-" + id)})
-			require.NoError(t, err)
-		}
-		updated, err := msd.UpdateMultiple(ctx, nil, []MachineUpdateInput{
-			{MachineID: m1.ID, Status: cutil.GetPtr(MachineStatusError)},
-			{MachineID: m2.ID, IsForceDeletionRequested: cutil.GetPtr(true), IsForceDeletionComplete: cutil.GetPtr(false), ForceDeletionWorkflowID: cutil.GetPtr("next-attempt")},
-			{MachineID: m3.ID, IsForceDeletionRequested: cutil.GetPtr(false), IsForceDeletionComplete: cutil.GetPtr(false)},
-		})
-		require.NoError(t, err)
-		require.Len(t, updated, 3)
-		for i, want := range []bool{true, true, false} {
-			persisted, readErr := msd.GetByID(ctx, nil, updated[i].ID, nil, false)
-			require.NoError(t, readErr)
-			assert.Equal(t, want, persisted.IsForceDeletionRequested)
-			assert.Equal(t, i == 0, persisted.IsForceDeletionComplete)
-			wantID := "prior-" + persisted.ID
-			if i == 1 {
-				wantID = "next-attempt"
-			}
-			assert.Equal(t, cutil.GetPtr(wantID), persisted.ForceDeletionWorkflowID)
-		}
-		cleared, err := msd.Clear(ctx, nil, MachineClearInput{MachineID: m2.ID, ForceDeletionWorkflowID: true})
-		require.NoError(t, err)
-		assert.Nil(t, cleared.ForceDeletionWorkflowID)
-		assert.True(t, cleared.IsForceDeletionRequested)
-		assert.False(t, cleared.IsForceDeletionComplete)
-	})
-
 }
 
 func TestMachineSQLDAO_UpdateMultiple_ExceedsMaxBatchItems(t *testing.T) {
@@ -2511,7 +2499,7 @@ func TestMachineSQLDAO_UpdateMultiple_AllFields(t *testing.T) {
 		MaintenanceMessage:    cutil.GetPtr("maintenance message"),
 		IsNetworkDegraded:     cutil.GetPtr(true),
 		NetworkHealthMessage:  cutil.GetPtr("network health message"),
-		Health:                map[string]interface{}{"status": "healthy"},
+		Health:                &SiteControllerMachineHealth{&corev1.HealthReport{Source: "test-source"}},
 		DefaultMacAddress:     cutil.GetPtr("aa:bb:cc:dd:ee:ff"),
 		Hostname:              cutil.GetPtr("new-hostname"),
 		IsAssigned:            cutil.GetPtr(true),

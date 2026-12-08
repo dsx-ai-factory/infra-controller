@@ -28,6 +28,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ::rpc::carbide_tls_client::CarbideClientConfig;
 use ::rpc::forge::ManagedHostNetworkConfigResponse;
 use ::rpc::{carbide_tls_client, forge as rpc};
+use carbide_certs::cert_renewal::ClientCertRenewer;
+use carbide_dpu_agent_utils::FMDS_IPV6_ADDRESS;
+use carbide_dpu_remediation::remediation::{MachineInfo, RemediationExecutor};
 use carbide_host_support::agent_config::AgentConfig;
 use carbide_host_support::lldp_snapshot_cache::classify_against_accepted_snapshot;
 use carbide_network::virtualization::VpcVirtualizationType;
@@ -35,9 +38,6 @@ use carbide_rpc_utils::dhcp::{DhcpTimestamps, DhcpTimestampsFilePath};
 use carbide_systemd::systemd;
 use carbide_uuid::machine::DpuMachineId;
 use eyre::WrapErr;
-use forge_certs::cert_renewal::ClientCertRenewer;
-use forge_dpu_agent_utils::FMDS_IPV6_ADDRESS;
-use forge_dpu_remediation::remediation::{MachineInfo, RemediationExecutor};
 use ipnetwork::{IpNetwork, Ipv6Network};
 use mac_address::MacAddress;
 use prost::Message as _;
@@ -74,20 +74,27 @@ use crate::{
     periodic_config_fetcher, pretty_cmd, sysfs, upgrade,
 };
 
-// Main loop when running in daemon mode
-// Before going into its main loop functionality, the
-// code first launches a periodic config fetcher thread.
-// The periodic config fetcher uses a grpc call to
-// carbide to get network config information as well as
-// instance metadata information and stores it. The main loop and the instance
-// metadata service use the information fetched be the periodic fetcher by reading
-// the information stored by the periodic config fetcher.
+/// Runs the DPU main loop with network configuration and instance metadata fetched over Core gRPC.
+///
+/// Starts the periodic fetcher before the main loop, which applies network configuration and sends
+/// fetched configuration and instance metadata to embedded or external FMDS. AgentLocal reads the
+/// same accepted network configuration for service-VPC reservations.
+///
+/// # Arguments
+/// * `machine_id` - DPU identity used for Core requests, status, inventory, and metrics.
+/// * `factory_mac_address` - Factory MAC used when collecting Ethernet interface status.
+/// * `carbide_client_config` - TLS and node-token settings shared by Core clients for fetches and reports.
+/// * `agent_config` - Agent settings for networking, metadata services, and periodic work.
+/// * `options` - Run-command options selecting the deployment mode, HBN updates, and enabled services.
+/// * `network_config` - Cache populated by the fetcher; `None` makes reservation lookup unavailable.
+///   Callers must pass the same cache to AgentLocal for service-VPC reservation lookups.
 pub(super) async fn setup_and_run(
     machine_id: DpuMachineId,
     factory_mac_address: MacAddress,
     carbide_client_config: Arc<CarbideClientConfig>,
     agent_config: AgentConfig,
     options: command_line::RunOptions,
+    network_config: Arc<arc_swap::ArcSwapOption<rpc::ManagedHostNetworkConfigResponse>>,
 ) -> eyre::Result<()> {
     let fmds_requires_ipv6 = agent_config.fmds_armos_networking.ipv6_gateway()?.is_some();
     systemd::notify_start().await?;
@@ -320,7 +327,7 @@ pub(super) async fn setup_and_run(
     let nvue_context = match options.hbn_config_mode {
         HbnConfigMode::ContainerExec => None,
         HbnConfigMode::NvueRest => {
-            let nvue_client = nvue_client::NvueClient::new_https_from_env()?;
+            let nvue_client = nvue_client::NvueClient::new_https_from_env(instrumentation.clone())?;
             let nvue_context = NvueClientContext::new(nvue_client);
             Some(nvue_context)
         }
@@ -330,12 +337,15 @@ pub(super) async fn setup_and_run(
 
     let periodic_config_fetcher = periodic_config_fetcher::PeriodicConfigFetcher::new(
         periodic_config_fetcher::PeriodicConfigFetcherConfig {
+            network_config,
             config_fetch_interval: Duration::from_secs(
                 agent_config.period.network_config_fetch_secs,
             ),
             machine_id,
-            forge_api: forge_api_server.clone(),
-            carbide_client_config: Arc::clone(&carbide_client_config),
+            source: Arc::new(periodic_config_fetcher::LinuxConfigSource {
+                forge_api: forge_api_server.clone(),
+                carbide_client_config: Arc::clone(&carbide_client_config),
+            }),
         },
         instrumentation.clone(),
     )
@@ -516,6 +526,7 @@ pub(super) async fn setup_and_run(
         dhcp_interface_translation_mode,
         health_controller,
         current_network_version: CurrentNetworkVersion::default(),
+        fmds_instance_config_version: FmdsInstanceConfigVersion::default(),
         last_ovs_restart_version: None,
         ovs_restart_retry_backoff: None,
     };
@@ -602,6 +613,7 @@ struct MainLoop {
     /// in containerized (DPF) mode; unused in DpuOs mode.
     health_controller: metrics_endpoint::HealthController,
     current_network_version: CurrentNetworkVersion,
+    fmds_instance_config_version: FmdsInstanceConfigVersion,
     last_ovs_restart_version: Option<String>,
     ovs_restart_retry_backoff: Option<OvsRestartRetryBackoff>,
 }
@@ -618,12 +630,17 @@ struct IterationResult {
 
 /// `CurrentNetworkVersion` tracks the response inputs we last applied so the
 /// agent can skip an HBN update only when the explicit versions match and the
-/// current response still describes the same HBN behavior.
+/// current response still describes the same HBN behavior, except when
+/// reordering `service_interfaces` with accepted mixed NSG versions across
+/// VPCs changes the first policy selected for an NSG ID. Skips retain the
+/// applied winner and its service observation.
 #[derive(Debug, Default)]
 struct CurrentNetworkVersion {
     managed_host_config_version: Option<String>,
     instance_network_config_version: Option<String>,
     rendered_inputs_hash: Option<u64>,
+    /// Retains the applied NSG winners because normalized service ordering can skip an HBN update.
+    service_vpc_network_observation: Option<rpc::ServiceVpcNetworkStatusObservation>,
     /// Hash of the supplemental network config file's contents at the last
     /// successful reconciliation. The file path never changes between
     /// iterations, so only a content hash can detect an in-place edit.
@@ -680,11 +697,15 @@ impl CurrentNetworkVersion {
         self.rendered_inputs_hash
             .replace(Self::hash_rendered_inputs(conf));
         self.supplemental_config_hash = supplemental_config.map(Self::hash_supplemental_config);
+        self.service_vpc_network_observation = Some(
+            ethernet_virtualization::service_vpc_network_observation(conf),
+        );
     }
 
     /// Updates `CurrentNetworkVersion` after successful HBN and DHCP results only when cached
-    /// versions and the normalized response fingerprint still match `applied`. Clears it after any
-    /// other HBN attempt so later iterations cannot skip a response that may no longer match HBN.
+    /// versions and the normalized response fingerprint still match `applied`. Retains applied
+    /// inputs when only the embedded service generation changed; otherwise clears them after an
+    /// HBN attempt so later iterations cannot skip a response that may no longer match HBN.
     ///
     /// Callers must supply the update and DHCP results for `applied`, set `hbn_attempted`
     /// when NVUE reconciliation was attempted, and read `latest` from the cache after that work.
@@ -702,20 +723,52 @@ impl CurrentNetworkVersion {
             && dhcp_result.is_ok()
             && latest.is_some_and(|latest| Self::describes_same_desired_network(applied, latest))
         {
-            self.update_from(applied, supplemental_config);
+            // Retain the applied service report on skips because normalized member order can
+            // differ from the order that selected HBN's first policy for an NSG ID.
+            if hbn_attempted {
+                self.update_from(applied, supplemental_config);
+            } else if let Some(observation) = self.service_vpc_network_observation.as_mut() {
+                // Identical HBN inputs already establish the applied UUID set; successful current
+                // DHCP submission lets an empty removal report advance without another NVUE call.
+                observation.network_config_version =
+                    ethernet_virtualization::service_vpc_network_config_version(applied)
+                        .map(str::to_owned);
+            }
             return true;
         }
 
-        // Clear `CurrentNetworkVersion` because an HBN attempt may change HBN before failing.
         if hbn_attempted {
-            *self = Self::default();
+            // Preserve confirmed HBN inputs when only the receipt generation changed during I/O;
+            // the obsolete receipt stays unacknowledged until a later successful DHCP iteration.
+            if hbn_result.is_ok()
+                && dhcp_result.is_ok()
+                && latest
+                    .is_some_and(|latest| Self::describes_same_rendered_network(applied, latest))
+            {
+                self.update_from(applied, supplemental_config);
+            } else {
+                // An unsuccessful or different-input attempt cannot prove the cached HBN state.
+                *self = Self::default();
+            }
         }
         false
     }
 
-    /// Compares `managed_host_config_version`, `instance_network_config_version`, and normalized
-    /// response fingerprints so obsolete completions cannot acknowledge newer desired service inputs.
+    /// Compares `managed_host_config_version`, `instance_network_config_version`, the generation
+    /// selected by `service_vpc_network_config_version`, and normalized response fingerprints so
+    /// obsolete completions cannot acknowledge newer desired service inputs.
     fn describes_same_desired_network(
+        applied: &ManagedHostNetworkConfigResponse,
+        latest: &ManagedHostNetworkConfigResponse,
+    ) -> bool {
+        Self::describes_same_rendered_network(applied, latest)
+            && ethernet_virtualization::service_vpc_network_config_version(applied)
+                == ethernet_virtualization::service_vpc_network_config_version(latest)
+    }
+
+    /// Compares HBN versions and normalized inputs independently of the service receipt generation
+    /// so metadata-only Instance changes do not repeat an already successful NVUE application.
+    fn describes_same_rendered_network(
         applied: &ManagedHostNetworkConfigResponse,
         latest: &ManagedHostNetworkConfigResponse,
     ) -> bool {
@@ -738,8 +791,11 @@ impl CurrentNetworkVersion {
     /// can be skipped. Starting with the complete response makes new protobuf
     /// fields part of the comparison by default; we remove only fields that
     /// cannot affect HBN rendering, then normalize collections whose order does
-    /// not change HBN behavior. A future protobuf map field must be normalized
-    /// explicitly because its encoded iteration order is not stable.
+    /// not change HBN behavior. The `service_interfaces` order is also normalized
+    /// for accepted mixed NSG versions across service VPCs, even though reordering
+    /// can change the first policy selected for an NSG ID. Skips retain the applied
+    /// winner and its service observation. A future protobuf map field must be
+    /// normalized explicitly because its encoded iteration order is not stable.
     fn hash_rendered_inputs(conf: &ManagedHostNetworkConfigResponse) -> u64 {
         // TODO(chet): Eventually, Core should bump a version whenever any of
         // these HBN inputs change, and then we can drop this fingerprint.
@@ -785,6 +841,10 @@ impl CurrentNetworkVersion {
         // DHCP is reconciled before this HBN skip decision on every iteration.
         config.ntp_servers.clear();
         config.dhcpv6_server_preference = None;
+        config.nico_pxe_service_url = None;
+        for interface in &mut config.tenant_interfaces {
+            interface.tenant_dhcp_options = None;
+        }
 
         // `host_interface_id` helps resolve the host machine ID when the agent
         // starts, but a later change does not affect HBN rendering.
@@ -850,7 +910,10 @@ impl CurrentNetworkVersion {
     }
 
     /// `normalize_set_like_inputs` sorts inputs that HBN treats as sets, but
-    /// preserves relative order anywhere HBN cares about it.
+    /// preserves relative order anywhere HBN cares about it except for
+    /// `service_interfaces`. Accepted mixed NSG versions across service VPCs can
+    /// make reordering select a different first policy for an NSG ID. Skips retain
+    /// the applied winner and its service observation.
     fn normalize_set_like_inputs(config: &mut ManagedHostNetworkConfigResponse) {
         config.dhcp_servers.sort_unstable();
         config.route_servers.sort_unstable();
@@ -931,6 +994,45 @@ impl CurrentNetworkVersion {
                 )
             })
         });
+    }
+}
+
+/// `FmdsInstanceConfigVersion` tracks the instance config version that FMDS
+/// last accepted from this agent process. The agent acknowledges no other
+/// instance config to Core.
+///
+/// It records what this process pushed, not what FMDS serves. It starts empty
+/// on every agent start, and an external FMDS loses the accepted metadata when
+/// it restarts and is sent nothing once the instance is gone.
+#[derive(Debug, Default)]
+struct FmdsInstanceConfigVersion {
+    accepted: Option<config_version::ConfigVersion>,
+}
+
+impl FmdsInstanceConfigVersion {
+    /// Records one FMDS push of the instance metadata at version `pushed`, or
+    /// of no instance when `pushed` is `None`, and returns the version to
+    /// acknowledge.
+    ///
+    /// A failed push leaves the acknowledgement at the version FMDS last
+    /// accepted. An instance pushed before FMDS has accepted anything is
+    /// acknowledged as `ConfigVersion::invalid()`, which matches no instance
+    /// config, and never as `None`: Core skips the comparison for a missing
+    /// version and would report the unpushed instance config as synced.
+    /// Without an instance Core has nothing to compare, so the last accepted
+    /// version is returned as it is.
+    fn record_push(
+        &mut self,
+        pushed: Option<config_version::ConfigVersion>,
+        fmds_update: &eyre::Result<()>,
+    ) -> Option<config_version::ConfigVersion> {
+        if fmds_update.is_ok() {
+            self.accepted = pushed;
+        }
+        match (self.accepted, pushed) {
+            (None, Some(_)) => Some(config_version::ConfigVersion::invalid()),
+            (accepted, _) => accepted,
+        }
     }
 }
 
@@ -1145,6 +1247,7 @@ impl MainLoop {
             astra_config_status: None,
             lldp: None,
             lldp_snapshot_fingerprint: None,
+            service_vpc_network_observation: None,
         };
 
         // `read` does not block
@@ -1405,6 +1508,9 @@ impl MainLoop {
                                 ) = ack_network_config_update(
                                     &conf,
                                     instance_data.as_deref(),
+                                    self.current_network_version
+                                        .service_vpc_network_observation
+                                        .as_ref(),
                                     &mut status_out,
                                 );
                             }
@@ -1482,13 +1588,11 @@ impl MainLoop {
                         .await;
                 }
 
-                // Feed the latest instance metadata to FMDS and acknowledge it
-                // Note: Performing the update here instead of the FMDS mechanism directly
-                // pulling the Metadata is preferred - since the mainloop will make sure
-                // all the information (Instance Metadata and Network Config) is in sync.
-                // It will guarantee that the Instance Config that is acknowledged to
-                // carbide via the status message is actually visible to the tenant via
-                // FMDS
+                // Feed the latest instance metadata to FMDS before reporting status.
+                // Pushing from the main loop, instead of FMDS pulling the metadata,
+                // hands FMDS the instance metadata and network config of one
+                // iteration together, and lets that iteration's status report
+                // acknowledge only an instance config that FMDS accepted.
                 let fmds_update = self
                     .fmds_updater
                     .update(instance_data.clone(), Some(conf.clone()))
@@ -1505,9 +1609,20 @@ impl MainLoop {
                     self.health_controller.set_ready(true);
                 }
 
-                status_out.instance_config_version = instance_data
-                    .as_ref()
-                    .map(|instance| instance.config_version.version_string());
+                // Acknowledge only the instance config FMDS accepted. Core derives
+                // an instance's reported sync state from this version, and its
+                // state machine never waits on it, so a failed push holds back
+                // neither the network acknowledgements above nor an instance
+                // release.
+                status_out.instance_config_version = self
+                    .fmds_instance_config_version
+                    .record_push(
+                        instance_data
+                            .as_ref()
+                            .map(|instance| instance.config_version),
+                        &fmds_update,
+                    )
+                    .map(|version| version.version_string());
                 current_instance_config_version = status_out.instance_config_version.clone();
                 current_instance_id = status_out.instance_id.as_ref().map(|id| id.to_string());
 
@@ -1633,7 +1748,7 @@ impl MainLoop {
 
         let now = Instant::now();
         self.client_cert_renewer
-            .renew_certificates_if_necessary(None)
+            .renew_certificates_if_necessary()
             .await;
 
         // Beside renewal because the two revolve around the same files:
@@ -1856,14 +1971,20 @@ fn set_astra_config_status(
     });
 }
 
+/// Reports network versions and service NSG metadata alongside the existing instance acknowledgement.
+///
+/// Callers must supply the still-current response after successful network reconciliation and the
+/// service observation retained from the last successful HBN and DHCP reconciliation.
 fn ack_network_config_update(
     conf: &ManagedHostNetworkConfigResponse,
     instance_data: Option<&periodic_config_fetcher::InstanceMetadata>,
+    service_vpc_network_observation: Option<&rpc::ServiceVpcNetworkStatusObservation>,
     status_out: &mut rpc::DpuNetworkStatus,
 ) -> (Option<String>, Option<String>) {
     // Updating network config succeeded.
     // Tell the server about the applied version.
     status_out.network_config_version = Some(conf.managed_host_config_version.clone());
+    status_out.service_vpc_network_observation = service_vpc_network_observation.cloned();
     status_out.instance_id = conf.instance_id;
     // On the admin network we don't have to report the instance network config version
     if !conf.instance_network_config_version.is_empty() {
@@ -2152,7 +2273,7 @@ async fn hack_dpu_os_to_load_atf_uefi_with_specific_versions() -> eyre::Result<(
             .await
             .wrap_err_with(|| format!("timeout while running command: {cmd_str:?}"))??;
 
-        String::from_utf8_lossy(&output.stdout).to_string()
+        String::from_utf8_lossy(&output.stdout).into_owned()
     };
 
     // The specific check is to see if we have not loaded but have a recommended ATF/UEFI is 2.9.

@@ -210,8 +210,8 @@ func NewGetAllRackHandler(dbSession *cdb.Session, tc tClient.Client, scp *sc.Cli
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string true "ID of the Site"
 // @Param includeComponents query boolean false "Include rack components in response"
-// @Param name query string false "Filter by rack name"
-// @Param manufacturer query string false "Filter by manufacturer"
+// @Param name query []string false "Filter by rack name" collectionFormat(multi)
+// @Param manufacturer query []string false "Filter by manufacturer" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -555,8 +555,8 @@ func NewValidateRacksHandler(dbSession *cdb.Session, tc tClient.Client, scp *sc.
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string true "ID of the Site"
-// @Param name query string false "Filter racks by name"
-// @Param manufacturer query string false "Filter racks by manufacturer"
+// @Param name query []string false "Filter racks by name" collectionFormat(multi)
+// @Param manufacturer query []string false "Filter racks by manufacturer" collectionFormat(multi)
 // @Success 200 {object} model.APIRackValidationResult
 // @Router /v2/org/{org}/nico/rack/validation [get]
 func (vrsh ValidateRacksHandler) Handle(c echo.Context) error {
@@ -791,7 +791,7 @@ func (pcrh UpdateRackPowerStateHandler) Handle(c echo.Context) error {
 	}
 
 	flowResp, proxyErr := common.ExecutePowerControlWorkflow(ctx, logger, stc, targetSpec, apiRequest.State,
-		apiRequest.RuleID, apiRequest.OverrideReadinessCheck, fmt.Sprintf("rack-power-state-update-%s-%s", model.PowerControlStateWorkflowToken(apiRequest.State), rackStrID), "Rack")
+		apiRequest.RuleID, apiRequest.OverrideReadinessCheck, fmt.Sprintf("rack-power-state-update-%s-%s", model.PowerControlStateWorkflowToken(apiRequest.State), rackStrID), "Rack", apiRequest.ExecutionMode)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -909,7 +909,7 @@ func (pcrbh BatchUpdateRackPowerStateHandler) Handle(c echo.Context) error {
 	targetSpec := request.Filter.ToTargetSpec()
 
 	flowResp, proxyErr := common.ExecutePowerControlWorkflow(ctx, logger, stc, targetSpec, request.State,
-		request.RuleID, request.OverrideReadinessCheck, fmt.Sprintf("rack-power-state-batch-update-%s-%s", model.PowerControlStateWorkflowToken(request.State), common.RequestHash(request.Filter)), "Rack")
+		request.RuleID, request.OverrideReadinessCheck, fmt.Sprintf("rack-power-state-batch-update-%s-%s", model.PowerControlStateWorkflowToken(request.State), common.RequestHash(request.Filter)), "Rack", request.ExecutionMode)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -947,7 +947,7 @@ func NewUpdateRackFirmwareHandler(dbSession *cdb.Session, tc tClient.Client, scp
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "Rack ID"
-// @Param body body model.APIUpdateFirmwareRequest true "Firmware update request"
+// @Param body body model.APIRackFirmwareUpdateRequest true "Firmware update request"
 // @Success 200 {object} model.APIUpdateFirmwareResponse
 // @Router /v2/org/{org}/nico/rack/{id}/firmware [patch]
 func (furh UpdateRackFirmwareHandler) Handle(c echo.Context) error {
@@ -992,7 +992,7 @@ func (furh UpdateRackFirmwareHandler) Handle(c echo.Context) error {
 	cotel.SetAttribute(handlerSpan, attribute.String("rack_id", rackStrID))
 
 	// Parse and validate request body
-	apiRequest := model.APIUpdateFirmwareRequest{}
+	apiRequest := model.APIRackFirmwareUpdateRequest{}
 	if err := c.Bind(&apiRequest); err != nil {
 		return firmwareRequestBindError(c, err)
 	}
@@ -1039,9 +1039,9 @@ func (furh UpdateRackFirmwareHandler) Handle(c echo.Context) error {
 	}
 
 	flowResp, proxyErr := common.ExecuteFirmwareUpdateWorkflow(ctx, logger, stc, targetSpec, apiRequest.Version,
-		nil, apiRequest.AuthenticationData.ToProto(), apiRequest.SiteID, apiRequest.RuleID,
+		apiRequest.Targets, apiRequest.DownloadCredentialsToProto(), nil, apiRequest.SiteID, apiRequest.RuleID,
 		apiRequest.OverrideReadinessCheck, apiRequest.OverrideVersionCheck,
-		fmt.Sprintf("rack-firmware-update-%s", rackStrID), "Rack")
+		fmt.Sprintf("rack-firmware-update-%s", rackStrID), "Rack", apiRequest.ExecutionMode)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -1159,9 +1159,9 @@ func (furbh BatchUpdateRackFirmwareHandler) Handle(c echo.Context) error {
 	targetSpec := request.Filter.ToTargetSpec()
 
 	flowResp, proxyErr := common.ExecuteFirmwareUpdateWorkflow(ctx, logger, stc, targetSpec, request.Version,
-		nil, request.AuthenticationData.ToProto(), request.SiteID, request.RuleID,
+		request.Targets, request.DownloadCredentialsToProto(), nil, request.SiteID, request.RuleID,
 		request.OverrideReadinessCheck, request.OverrideVersionCheck,
-		fmt.Sprintf("rack-firmware-batch-update-%s", common.RequestHash(request.Filter)), "Rack")
+		fmt.Sprintf("rack-firmware-batch-update-%s", common.RequestHash(request.Filter)), "Rack", request.ExecutionMode)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -1297,7 +1297,7 @@ func (burh BringUpRackHandler) Handle(c echo.Context) error {
 	}
 
 	flowResp, proxyErr := common.ExecuteBringUpRackWorkflow(ctx, logger, stc, targetSpec, description,
-		apiRequest.RuleID, apiRequest.OverrideReadinessCheck, fmt.Sprintf("rack-bringup-%s", rackStrID), "Rack")
+		apiRequest.RuleID, apiRequest.OverrideReadinessCheck, fmt.Sprintf("rack-bringup-%s", rackStrID), "Rack", apiRequest.ExecutionMode)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -1420,7 +1420,7 @@ func (bbuh BatchBringUpRackHandler) Handle(c echo.Context) error {
 	}
 
 	flowResp, proxyErr := common.ExecuteBringUpRackWorkflow(ctx, logger, stc, targetSpec, description,
-		request.RuleID, request.OverrideReadinessCheck, fmt.Sprintf("rack-bringup-batch-%s", common.RequestHash(request.Filter)), "Rack")
+		request.RuleID, request.OverrideReadinessCheck, fmt.Sprintf("rack-bringup-batch-%s", common.RequestHash(request.Filter)), "Rack", request.ExecutionMode)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}

@@ -19,17 +19,15 @@
 # build-artifacts-container-cross-aarch64 image and copied into this
 # minimal runtime container.
 
-ARG CC_VERSION=v3.4.0 # NVIDIA Distroless Container version
-ARG TAG=${CC_VERSION}
-ARG IMG=nvcr.io/nvidia/distroless/cc
-ARG DEBUG_DISTROLESS=true
-ARG DISTROLESS_DEBUG_TAG=${DEBUG_DISTROLESS:+"dev"} # 'dev' provides a busybox shell
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# The dev variant provides a busybox shell.
+ARG RUNTIME_IMAGE=nvcr.io/nvidia/distroless/cc:v3.4.0-dev@sha256:05e712c6aa85050818ec2c72823cb3cc4a852a83a96da8fbd7625609a1bb2c26
 
 # NVIDIA Distroless Container
 
 # Stage 1
 
-FROM --platform=linux/arm64 debian:bookworm-slim AS builder
+FROM --platform=linux/arm64 ${DEBIAN_IMAGE} AS builder
 
 # Get libraries and install MFT (provides flint for DPU firmware enumeration)
 RUN apt-get update && apt-get install -y \
@@ -50,7 +48,7 @@ RUN mkdir -p /deps && \
     cp $(ldd /bin/bash | grep "=> /" | awk '{print $3}') /deps/
 
 # Stage 2
-FROM --platform=linux/arm64 ${IMG}:${TAG}-${DISTROLESS_DEBUG_TAG}
+FROM --platform=linux/arm64 ${RUNTIME_IMAGE}
 
 # Copy bash binary, libraries, and mft from builder
 COPY --from=builder /lib/aarch64-linux-gnu/libudev.so.1 /lib/aarch64-linux-gnu/libudev.so.1
@@ -60,5 +58,6 @@ COPY --from=builder /deps/* /lib/
 
 # Copy forge-dpu-agent and set entry point
 COPY --chmod=755 target/aarch64-unknown-linux-gnu/release/forge-dpu-agent /usr/bin/forge-dpu-agent
+COPY --chmod=755 target/aarch64-unknown-linux-gnu/release/nico-service-vpc-ipam /usr/bin/nico-service-vpc-ipam
 
 ENTRYPOINT ["/usr/bin/forge-dpu-agent"]

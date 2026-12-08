@@ -62,3 +62,67 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bmc_platform::{PlatformIdentity, SystemIdentity};
+    use nv_redfish::resource::PowerState;
+
+    use super::*;
+
+    const AUX_CYCLE: &str =
+        "/redfish/v1/Systems/1/Actions/Oem/Hpe/HpeComputerSystemExt.SystemReset";
+
+    /// Against the simulated HPE host: a full power cycle on a running host forces
+    /// it off and answers `NotReady`; once the host is off, it posts iLO's auxiliary
+    /// power cycle to the action the system advertises, and the host stays off for
+    /// the controller to power on.
+    #[tokio::test]
+    async fn full_power_cycle_forces_the_host_off_then_posts_the_aux_cycle() {
+        let bmc = bmc_mock::test_support::hpe_proliant_dl380a_gen11_bmc().await;
+        let identity = PlatformIdentity {
+            system: Some(SystemIdentity {
+                id: "1".to_string(),
+                ..SystemIdentity::default()
+            }),
+            ..PlatformIdentity::default()
+        };
+        assert!(bmc.state.system_state.set_power_state(PowerState::On));
+
+        let cx = OpCx::new(bmc.bmc.as_ref(), bmc.service_root.as_ref(), &identity);
+        let outcome = IloPower.set(&cx, ResetType::FullPowerCycle).await;
+        assert!(
+            matches!(outcome, Err(PlatformError::NotReady { .. })),
+            "{outcome:?}"
+        );
+        let requests = bmc.http_client.take_requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.uri.ends_with(AUX_CYCLE)),
+            "the aux cycle must wait for the host to be off"
+        );
+
+        let cx = OpCx::new(bmc.bmc.as_ref(), bmc.service_root.as_ref(), &identity);
+        let outcome = IloPower
+            .set(&cx, ResetType::FullPowerCycle)
+            .await
+            .expect("the aux cycle is accepted once the host is off");
+        assert_eq!(outcome, DriverOutcome::complete());
+        let requests = bmc.http_client.take_requests();
+        let request = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.uri.ends_with(AUX_CYCLE))
+            .expect("the aux cycle was posted to the advertised action");
+        let body: serde_json::Value = serde_json::from_slice(&request.body).expect("a JSON body");
+        assert_eq!(body["ResetType"], "AuxCycle");
+        let cx = OpCx::new(bmc.bmc.as_ref(), bmc.service_root.as_ref(), &identity);
+        assert_eq!(
+            crate::power::support::current_power_state(&cx)
+                .await
+                .expect("the power state reads"),
+            Some(PowerState::Off),
+            "an AC power cycle leaves the host off"
+        );
+    }
+}

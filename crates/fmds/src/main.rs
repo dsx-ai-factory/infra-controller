@@ -107,10 +107,10 @@ async fn main() -> eyre::Result<()> {
         // Half a credential is a deployment bug; fail loudly instead of
         // silently running without mTLS.
         (Some(_), None) => {
-            eyre::bail!("--client-cert was provided without --client-key")
+            eyre::bail!("--client-cert was provided without --client-key");
         }
         (None, Some(_)) => {
-            eyre::bail!("--client-key was provided without --client-cert")
+            eyre::bail!("--client-key was provided without --client-cert");
         }
     };
     // Same class of deployment bug as half a client credential above, and it
@@ -291,7 +291,7 @@ mod tests {
             FmdsState::try_new(
                 "https://api.test".into(),
                 None,
-                carbide_instrument::Instrumentation::global(),
+                carbide_instrument::Instrumentation::noop(),
             )
             .expect("FMDS state"),
         );

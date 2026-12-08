@@ -122,7 +122,6 @@ func (o *HealthProbeSuccess) UnmarshalJSON(data []byte) (err error) {
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
 		"id",
-		"target",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -137,6 +136,9 @@ func (o *HealthProbeSuccess) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["target"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "target")
 	}
 
 	varHealthProbeSuccess := _HealthProbeSuccess{}

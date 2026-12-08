@@ -212,3 +212,13 @@ tests:
             name: sys
             hostPath:
               path: /sys
+
+  - it: should not mount the service-account token over the sidecar's read-only host /run
+    set:
+      image:
+        repository: test
+        tag: test
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false

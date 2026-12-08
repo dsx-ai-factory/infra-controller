@@ -171,7 +171,7 @@ pub(crate) async fn get_site_explorer_last_run(
 ) -> Result<Response<::rpc::site_explorer::SiteExplorerLastRunResponse>, Status> {
     log_request_data(&request);
 
-    let last_run = db::site_explorer_run_status::fetch(&mut api.db_reader()).await?;
+    let last_run = db::site_explorer_run_status::fetch(api.pg_pool()).await?;
 
     Ok(tonic::Response::new(
         ::rpc::site_explorer::SiteExplorerLastRunResponse {
@@ -233,6 +233,8 @@ pub(crate) async fn find_explored_mlx_devices_by_ids(
     // constrained to DPU reports, so a host with a coincidentally matching serial
     // is not pulled in.
     let mut endpoints = db::explored_endpoints::find_by_ips(&api.database_connection, ips).await?;
+    // DPU inputs are not hosts; load relevant DPUs once through the serial lookup.
+    endpoints.retain(|ep| !ep.report.is_dpu());
     let serials: Vec<String> = endpoints
         .iter()
         .flat_map(|ep| ep.report.bluefield_device_serials())
@@ -505,15 +507,9 @@ pub(crate) async fn delete_explored_endpoint(
         }));
     }
 
-    // Check if a machine exists for this endpoint
-    let in_managed_host =
-        carbide_site_explorer::is_endpoint_in_managed_host(bmc_ip, txn.as_pgconn())
-            .await
-            .map_err(|e| CarbideError::internal(e.to_string()))?;
-
-    if in_managed_host {
+    if db::machine_interface::is_bmc_ingested(txn.as_mut(), bmc_ip).await? {
         return Err(CarbideError::InvalidArgument(format!(
-            "cannot delete endpoint {bmc_ip} because a machine exists for it. did you mean to force-delete the machine?"
+            "cannot delete endpoint {bmc_ip} because an ingested device owns it"
         ))
         .into());
     }
@@ -551,7 +547,7 @@ mod tests {
             [0x26; 32],
             MachineType::Host,
         );
-        let mut txn = env.api.database_connection.begin().await.unwrap();
+        let mut txn = env.api.txn_begin().await.unwrap();
         db::machine::create(
             txn.as_mut(),
             None,

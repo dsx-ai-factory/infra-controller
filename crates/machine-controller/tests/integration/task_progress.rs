@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-//! Persisted wait reasons for running Redfish tasks report the BMC's progress.
+//! Persisted wait reasons for running Redfish tasks.
 
 use std::collections::HashMap;
 

@@ -239,7 +239,6 @@ func (o *MeasuredBootTrustedProfile) UnmarshalJSON(data []byte) (err error) {
 		"approvalType",
 		"pcrRegisters",
 		"comments",
-		"created",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -254,6 +253,9 @@ func (o *MeasuredBootTrustedProfile) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["created"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "created")
 	}
 
 	varMeasuredBootTrustedProfile := _MeasuredBootTrustedProfile{}

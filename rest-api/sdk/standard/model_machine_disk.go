@@ -210,8 +210,6 @@ func (o *MachineDisk) UnmarshalJSON(data []byte) (err error) {
 		"type",
 		"model",
 		"serial",
-		"sizeMb",
-		"pciPath",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -222,15 +220,16 @@ func (o *MachineDisk) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"sizeMb":  {},
-		"pciPath": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["sizeMb"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "sizeMb")
+	}
+	if _, exists := allProperties["pciPath"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "pciPath")
 	}
 
 	varMachineDisk := _MachineDisk{}

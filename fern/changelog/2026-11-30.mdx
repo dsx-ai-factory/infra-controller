@@ -1,0 +1,13 @@
+---
+tags: ["unreleased", "dpu", "health"]
+---
+
+## Upcoming: instance configuration is acknowledged only after FMDS accepts it
+
+Builds containing [PR #9718](https://github.com/dsx-ai-factory/infra-controller/pull/9718) change what the DPU agent reports while it cannot push instance metadata to a standalone FMDS, including on DPF. The agent now acknowledges an instance configuration only after FMDS accepts it. Earlier builds acknowledged it even when the push failed, so an instance showed as synchronized while FMDS served the earlier metadata.
+
+Until FMDS accepts the current instance configuration, the instance reports `configs_synced` as `Pending`, and an instance that would otherwise be `Ready` reports `Configuring`. While it is `Configuring`, NICo REST rejects a request to enter online repair with HTTP 400 and keeps Ethernet interfaces that an instance update removed in `Deleting` status. An instance that the agent cannot parse is an exception: the agent can then report no version, which NICo reads as synchronized.
+
+A failed push does not hold back network configuration acknowledgements or instance release. Agents that use the embedded metadata service behave as before. The change needs no configuration and applies to a DPU after its agent runs such a build.
+
+Refer to [`Fmds`](../../docs/architecture/health/health_probe_ids.md#fmds) for each case, including why a `Ready` instance does not prove that FMDS holds its metadata.

@@ -1,4 +1,12 @@
 ### DPF contract ###
+# NICo sets this from [dpf].multiClusterSupport. Enable only with DPF 30.0 rc.4
+# or newer and compatible HBN, DTS, and NICo charts. False preserves legacy Service
+# names and addresses.
+multiClusterSupport: false
+dpf:
+  dpuService:
+    # Set by DPF. Empty retains the Helm release-based Service name.
+    name: ""
 serviceDaemonSet:
   enabled: true
   nodeSelector:
@@ -16,6 +24,9 @@ serviceVpcNetworks:
     enabled: false
     name: nico-service-vpc-ipv4
     mtu: 9000
+  # Static IPv6 IPAM runs on the host and does not use the IPv4 DHCP CNI daemon.
+  ipv6:
+    enabled: false
 
 ### Service specific values ###
 ## OTLP/gRPC collector endpoint. Empty leaves span export off.

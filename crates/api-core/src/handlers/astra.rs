@@ -15,18 +15,20 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
 use ::rpc::forge::{
     AstraAttachment, AstraAttachmentOvs, AstraAttachmentVf, AstraConfig, AstraConfigStatus,
     AstraMultiplaneInterface, AstraPhase,
 };
-use carbide_uuid::machine::DpuMachineId;
-use carbide_uuid::spx::NULL_SPX_PARTITION_ID;
+use carbide_uuid::machine::{DpuMachineId, MachineId};
+use carbide_uuid::spx::{NULL_SPX_PARTITION_ID, SpxPartitionId};
 use config_version::ConfigVersion;
 use db::ObjectColumnFilter;
 use mac_address::MacAddress;
-use model::dpa_interface::{DpaInterfaceType, DpaSearchConfig};
+use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, DpaSearchConfig};
 use model::instance::config::spx::SpxAttachmentType;
 use model::machine::ManagedHostStateSnapshot;
 use model::machine::spx::{MachineSpxAttachmentStatusObservation, MachineSpxStatusObservation};
@@ -36,6 +38,11 @@ use crate::CarbideError;
 use crate::api::Api;
 
 // Code to handle Astra specific information.
+
+fn astra_mac_address(mac: MacAddress) -> String {
+    let [a, b, c, d, e, f] = mac.bytes();
+    format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
+}
 
 /// The Forge DPU agent periodically gRPC calls Carbide to GetManagedHostNetworkConfig.
 /// This routine is called as a part of processing that request to retrieve and send
@@ -136,14 +143,6 @@ pub(super) async fn get_astra_config(
     let mut astra_attachments = Vec::new();
 
     if is_attachment_config_present {
-        let mut txn =
-            api.database_connection
-                .begin()
-                .await
-                .map_err(|e| CarbideError::Internal {
-                    message: format!("Failed to begin transaction: {e}"),
-                })?;
-
         let subnet_ip = api
             .runtime_config
             .get_dpa_subnet_ip()
@@ -167,6 +166,7 @@ pub(super) async fn get_astra_config(
 
                 // From the instance spxconfig, find the spx_attachments that match the dpa_interface.mac_address
                 // If we do not find a match, just continue and process other DPA interface objects.
+                let mac_address = dpa_interface.mac_address.to_string();
                 let Some(spx_attachment) =
                     instance
                         .config
@@ -174,7 +174,7 @@ pub(super) async fn get_astra_config(
                         .spx_attachments
                         .iter()
                         .find(|attachment| {
-                            attachment.mac_address == Some(dpa_interface.mac_address.to_string())
+                            attachment.mac_address.as_deref() == Some(mac_address.as_str())
                         })
                 else {
                     tracing::info!(
@@ -188,7 +188,7 @@ pub(super) async fn get_astra_config(
                 // Now that we have the spx_attachment, get the spx_partition_id and query the database to get the DPA VNI.
                 let spx_partition_id = spx_attachment.spx_partition_id;
                 let dpa_vni = db::spx_partition::find_by(
-                    txn.as_mut(),
+                    api.pg_pool(),
                     ObjectColumnFilter::One(db::spx_partition::IdColumn, &spx_partition_id),
                 )
                 .await?;
@@ -211,7 +211,7 @@ pub(super) async fn get_astra_config(
 
                 // Now we can create the Astra attachment and add it to the Astra config.
                 let astra_attachment = AstraAttachment {
-                    mac_address: dpa_interface.mac_address.to_string().to_lowercase(),
+                    mac_address: astra_mac_address(dpa_interface.mac_address),
                     vni: dpa_vni as u32,
                     subnet_ipv4: subnet_ip.to_string(),
                     subnet_mask,
@@ -233,7 +233,7 @@ pub(super) async fn get_astra_config(
                 astra_attachments.push(astra_attachment);
             } else {
                 let astra_attachment = AstraAttachment {
-                    mac_address: dpa_interface.mac_address.to_string().to_lowercase(),
+                    mac_address: astra_mac_address(dpa_interface.mac_address),
                     vni: 0,
                     subnet_ipv4: subnet_ip.to_string(),
                     subnet_mask,
@@ -246,10 +246,6 @@ pub(super) async fn get_astra_config(
                 astra_attachments.push(astra_attachment);
             }
         }
-
-        txn.commit().await.map_err(|e| {
-            CarbideError::internal(format!("failed to commit astra config read: {e}"))
-        })?;
     }
 
     tracing::info!(
@@ -268,6 +264,17 @@ pub(super) async fn get_astra_config(
         multiplane_interfaces,
         is_attachment_config_present: Some(is_attachment_config_present),
     }))
+}
+
+/// What one Astra attachment report claims about a card's host address.
+///
+/// The revision and partition travel with the address because a MAC alone does
+/// not identify a configuration: a delayed report from an earlier assignment
+/// names the same card as the current one.
+struct ReportedHostAddress {
+    config_version: ConfigVersion,
+    partition_id: SpxPartitionId,
+    host_ipv4: IpAddr,
 }
 
 /// `process_astra_config_status` replaces observations when Astra reporting is
@@ -291,7 +298,7 @@ pub(super) async fn process_astra_config_status(
     // Get the machine snapshot given the dpu_machine_id
     let snapshot = db::managed_host::load_snapshot(&mut txn, dpu_machine_id, Default::default())
         .await?
-        .ok_or(CarbideError::NotFoundError {
+        .ok_or_else(|| CarbideError::NotFoundError {
             kind: "machine",
             id: dpu_machine_id.to_string(),
         })?;
@@ -320,15 +327,12 @@ pub(super) async fn process_astra_config_status(
         return Ok(());
     }
 
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Failed to begin transaction: {e}"),
-        })?;
+    let mut txn = api.txn_begin().await.map_err(|e| CarbideError::Internal {
+        message: format!("Failed to begin transaction: {e}"),
+    })?;
 
     let mut reported_observations = Vec::new();
+    let mut reported_host_addresses: HashMap<MacAddress, ReportedHostAddress> = HashMap::new();
 
     // Resolve reported VNIs before taking the host lock.
     for obs in astra_config_status.astra_attachments_status.iter() {
@@ -423,15 +427,66 @@ pub(super) async fn process_astra_config_status(
         };
 
         reported_observations.push(machine_observation);
+
+        // Weave assigns the address, so the agent reports it only once the
+        // attachment has one. Parsing here keeps an address Weave could not have
+        // produced from reaching the column. The revision and partition this
+        // report carried are kept with it so a later check can tell whether it
+        // describes the assignment the card holds now.
+        if let Some(reported_host_ipv4) = obs.host_ipv4.as_deref() {
+            match Ipv4Addr::from_str(reported_host_ipv4) {
+                Ok(host_ipv4) => {
+                    reported_host_addresses.insert(
+                        obs_mac,
+                        ReportedHostAddress {
+                            config_version: ncv,
+                            partition_id: spx_partition_id,
+                            host_ipv4: IpAddr::from(host_ipv4),
+                        },
+                    );
+                }
+                Err(e) => tracing::error!(
+                    mac_address = %obs.mac_address,
+                    host_ipv4 = reported_host_ipv4,
+                    error = ?e,
+                    "Failed to parse host IPv4 from Astra observation, skipping",
+                ),
+            }
+        }
     }
+
+    // A reported address is checked against the assignment below, so that check
+    // and its write have to be serialized with SPX config updates. Those rebind
+    // partitions and advance the instance's SPX config version while holding
+    // only the Instance lock: `update_instance_spx_config` takes the host lock
+    // only when partial multiplane is enabled, so the host lock alone would let
+    // a reassignment commit between the check and the write.
+    //
+    // Lock the Instance before the Machine, the order power changes, IB updates,
+    // and SPX config updates already establish. Only a report carrying an
+    // address consults the assignment, so every other report skips this lock
+    // rather than contending with tenancy writers for nothing.
+    let host_machine_id = MachineId::from(snapshot.host_snapshot.id);
+    let instance = if reported_host_addresses.is_empty() {
+        None
+    } else {
+        match db::instance::find_id_by_machine_id(txn.as_mut(), &host_machine_id).await? {
+            Some(instance_id) => {
+                db::instance::find_by_id_for_update(txn.as_mut(), instance_id).await?;
+                // Re-read under the lock: the row may have changed while we waited.
+                db::instance::find_by_id(txn.as_mut(), instance_id).await?
+            }
+            None => None,
+        }
+    };
 
     // Astra and SVPC share `spx_status_observation`. Read after taking the
     // host lock so a report committed while we waited is preserved.
-    db::machine::lock_by_id_for_update(&mut txn, &snapshot.host_snapshot.id.into()).await?;
+    db::machine::lock_by_id_for_update(&mut txn, &host_machine_id).await?;
     let machine =
         db::machine::find_one(txn.as_mut(), &snapshot.host_snapshot.id, Default::default())
             .await?
-            .ok_or(CarbideError::NotFoundError {
+            .ok_or_else(|| CarbideError::NotFoundError {
                 kind: "machine",
                 id: snapshot.host_snapshot.id.to_string(),
             })?;
@@ -441,6 +496,60 @@ pub(super) async fn process_astra_config_status(
         DpaSearchConfig::default(),
     )
     .await?;
+
+    // An Astra card holds Weave's host address in `overlay_ip`, the column DHCP
+    // fills for an SVPC card. It belongs to the tenancy, so only an assigned
+    // card carries one and `try_update_controller_state` clears it when that
+    // tenancy ends.
+    //
+    // The address is checked against the assignment locked above, not the one
+    // the pre-lock snapshot saw. A report naming a different revision or
+    // partition was produced for a configuration this card has since left, and
+    // its address would otherwise overwrite the current tenancy's. Reports also
+    // repeat an unchanged address every iteration, so write only what the row
+    // lacks.
+    if !reported_host_addresses.is_empty() {
+        for interface in dpa_interfaces.iter().filter(|interface| {
+            interface.interface_type == DpaInterfaceType::Astra
+                && matches!(
+                    interface.controller_state.value,
+                    DpaInterfaceControllerState::Assigned
+                )
+        }) {
+            let Some(reported) = reported_host_addresses.get(&interface.mac_address) else {
+                continue;
+            };
+
+            let (expected_version, expected_partition_id) =
+                interface.expected_attachment_revision(&instance);
+            if reported.config_version != expected_version
+                || reported.partition_id != expected_partition_id
+            {
+                tracing::info!(
+                    dpa_interface_id = %interface.id,
+                    mac_address = %interface.mac_address,
+                    reported_config_version = %reported.config_version,
+                    expected_config_version = %expected_version,
+                    reported_partition_id = %reported.partition_id,
+                    expected_partition_id = %expected_partition_id,
+                    "Astra host address describes a superseded assignment, skipping",
+                );
+                continue;
+            }
+
+            if interface.overlay_ip == Some(reported.host_ipv4) {
+                continue;
+            }
+
+            db::dpa_interface::update_astra_overlay_ip(
+                txn.as_mut(),
+                interface.id,
+                reported.host_ipv4,
+            )
+            .await?;
+        }
+    }
+
     let mut spx_attachment_observations = machine
         .status
         .spx_status_observation
@@ -482,4 +591,13 @@ pub(super) async fn process_astra_config_status(
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn astra_mac_preserves_lowercase_padded_colon_spelling() {
+        let mac = mac_address::MacAddress::new([0, 1, 10, 16, 160, 255]);
+        assert_eq!(super::astra_mac_address(mac), "00:01:0a:10:a0:ff");
+    }
 }

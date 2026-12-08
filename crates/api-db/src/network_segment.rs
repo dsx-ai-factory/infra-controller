@@ -30,7 +30,7 @@ use model::network_segment::{
     NetworkDefinition, NetworkSegment, NetworkSegmentControllerState, NetworkSegmentSearchConfig,
     NetworkSegmentType, NewNetworkSegment,
 };
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgConnection;
 
 use crate::config_drift::{ConfigDefinitionDrifted, ConfigDriftKind, ConfigResourceKind};
 use crate::db_read::DbReader;
@@ -210,10 +210,10 @@ pub async fn for_vpc(
 /// Exact DHCPv6 link-address matches win over prefix containment, matching the
 /// candidate ordering used by `for_relay_all`.
 pub async fn for_relay(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     relay: IpAddr,
 ) -> DatabaseResult<Option<NetworkSegment>> {
-    let mut results = for_relay_all(txn, std::slice::from_ref(&relay)).await?;
+    let mut results = for_relay_all(conn, std::slice::from_ref(&relay)).await?;
 
     match results.len() {
         0 | 1 => Ok(results.pop()),
@@ -243,7 +243,7 @@ pub async fn for_relay(
 /// This intentionally ignores `dhcpv6_link_address`: that field is DHCP relay
 /// routing context and may be outside the segment prefix.
 pub async fn for_prefix_containing_address(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     address: IpAddr,
 ) -> DatabaseResult<Option<NetworkSegment>> {
     static QUERY: &str = concat!(
@@ -260,7 +260,7 @@ pub async fn for_prefix_containing_address(
     );
     let mut results: Vec<NetworkSegment> = sqlx::query_as(QUERY)
         .bind(IpNetwork::from(address))
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(QUERY, e))?;
 
@@ -279,11 +279,11 @@ pub async fn for_prefix_containing_address(
 /// `static-assignments`. ExpectedInterface declarations using an explicit
 /// allocation policy or a DPU role use this stricter lookup.
 pub async fn for_managed_static_address(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     address: IpAddr,
     expected_segment_type: Option<NetworkSegmentType>,
 ) -> DatabaseResult<NetworkSegment> {
-    let segment = for_prefix_containing_address(&mut *txn, address)
+    let segment = for_prefix_containing_address(conn, address)
         .await?
         .ok_or_else(|| {
             DatabaseError::InvalidArgument(match expected_segment_type {
@@ -311,19 +311,22 @@ pub async fn for_managed_static_address(
 /// Resolve the segment that owns a configured static address.
 ///
 /// Addresses outside managed prefixes use `static-assignments`.
-pub async fn for_static_address(
-    txn: &mut PgConnection,
+pub async fn for_static_address<DB>(
+    conn: &mut DB,
     address: IpAddr,
-) -> DatabaseResult<NetworkSegment> {
-    match for_prefix_containing_address(&mut *txn, address).await? {
+) -> DatabaseResult<NetworkSegment>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    match for_prefix_containing_address(&mut *conn, address).await? {
         Some(segment) => Ok(segment),
-        None => static_assignments(&mut *txn).await,
+        None => static_assignments(&mut *conn).await,
     }
 }
 
 /// Returns all network segments that contain at least one relay/gateway IP.
 pub async fn for_relay_all(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     relays: &[IpAddr],
 ) -> DatabaseResult<Vec<NetworkSegment>> {
     static QUERY: &str = concat!(
@@ -360,7 +363,7 @@ pub async fn for_relay_all(
                 .map(|v| IpNetwork::from(v.to_owned()))
                 .collect::<Vec<IpNetwork>>(),
         )
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(QUERY, e))?;
 
@@ -370,7 +373,7 @@ pub async fn for_relay_all(
 /// Accepts a set of relay/gateway IPs and a segment type and returns
 /// all network segments that match.
 pub async fn for_segment_type_all(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     relays: &[IpAddr],
     segment_type: NetworkSegmentType,
 ) -> DatabaseResult<Vec<NetworkSegment>> {
@@ -412,7 +415,7 @@ pub async fn for_segment_type_all(
                 .collect::<Vec<IpNetwork>>(),
         )
         .bind(segment_type)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new(QUERY, e))?;
 
@@ -422,16 +425,16 @@ pub async fn for_segment_type_all(
 /// Retrieves the IDs of all network segments.
 /// If `segment_type` is specified, only IDs of segments that match the specific type are returned.
 pub async fn list_segment_ids(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     segment_type: Option<NetworkSegmentType>,
 ) -> Result<Vec<NetworkSegmentId>, DatabaseError> {
     let (query, mut segment_id_stream) = if let Some(segment_type) = segment_type {
         let query = "SELECT id FROM network_segments where network_segment_type=$1";
-        let stream = sqlx::query_as(query).bind(segment_type).fetch(txn);
+        let stream = sqlx::query_as(query).bind(segment_type).fetch(conn);
         (query, stream)
     } else {
         let query = "SELECT id FROM network_segments";
-        let stream = sqlx::query_as(query).fetch(txn);
+        let stream = sqlx::query_as(query).fetch(conn);
         (query, stream)
     };
 
@@ -448,13 +451,24 @@ pub async fn stored_def(
     txn: impl DbReader<'_>,
     name: &str,
 ) -> Result<Option<NetworkDefinition>, DatabaseError> {
-    let query = "SELECT definition FROM network_def WHERE name = $1";
-    let row: Option<(sqlx::types::Json<NetworkDefinition>,)> = sqlx::query_as(query)
-        .bind(name)
-        .fetch_optional(txn)
-        .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    Ok(row.map(|(json,)| json.0))
+    Ok(stored_def_with_segment_id(txn, name)
+        .await?
+        .map(|(_, definition)| definition))
+}
+
+/// Read the saved identity without locking the potentially draining segment.
+pub async fn stored_def_with_segment_id(
+    txn: impl DbReader<'_>,
+    name: &str,
+) -> Result<Option<(NetworkSegmentId, NetworkDefinition)>, DatabaseError> {
+    let query = "SELECT segment_id, definition FROM network_def WHERE name = $1";
+    let row: Option<(NetworkSegmentId, sqlx::types::Json<NetworkDefinition>)> =
+        sqlx::query_as(query)
+            .bind(name)
+            .fetch_optional(txn)
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(row.map(|(id, definition)| (id, definition.0)))
 }
 
 /// Fetch every stored network definition as a `HashMap<name, def>`.
@@ -470,6 +484,132 @@ pub async fn all_stored_defs(
         .into_iter()
         .map(|(name, json)| (name, json.0))
         .collect())
+}
+
+/// A named VPC and the existing segments that must match their TOML before it can be used.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ConfiguredAdminVpc {
+    /// The VPC named by the eligible Admin declarations.
+    pub name: String,
+    /// These live segments have no saved network definition yet.
+    pub unsaved_segments: Vec<NetworkSegmentId>,
+    /// An implicit sibling must wait if only a draining declaration names a missing VPC.
+    pub wait_for_replacement: bool,
+}
+
+/// Choose the VPC named by Admin segments that need an attachment or adoption.
+/// If an implicit segment needs a VPC and every match for a named segment is
+/// draining, its replacement's TOML target can supply that first VPC. Live
+/// declarations and live attachments keep precedence. Startup checks any
+/// retiring attachments before it commits to the chosen VPC.
+pub async fn configured_admin_vpc(
+    conn: impl DbReader<'_>,
+    networks: &HashMap<String, NetworkDefinition>,
+) -> DatabaseResult<Option<ConfiguredAdminVpc>> {
+    let (names, targets): (Vec<_>, Vec<_>) = networks
+        .iter()
+        .filter(|(_, def)| NetworkSegmentType::from(def.segment_type) == NetworkSegmentType::Admin)
+        .map(|(name, def)| (name.as_str(), def.vpc_name.as_deref()))
+        .unzip();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let query = "WITH candidates AS (
+        SELECT cfg.vpc_name AS replacement_target, ns.id, ns.deleted, ns.network_segment_type,
+               ns.vpc_id, nd.segment_id AS saved_id,
+               count(ns.id) OVER by_name AS matches,
+               count(ns.id) FILTER (WHERE ns.deleted IS NULL) OVER by_name AS live_matches,
+               CASE WHEN nd.segment_id IS NULL THEN cfg.vpc_name
+                    ELSE nd.definition->>'vpc_name' END AS target
+        FROM unnest($1::text[], $2::text[]) AS cfg(name, vpc_name)
+        LEFT JOIN network_segments ns ON ns.name = cfg.name
+        LEFT JOIN network_def nd ON nd.name = cfg.name
+        WINDOW by_name AS (PARTITION BY cfg.name)
+    ), eligible AS (
+        SELECT target, vpc_id, CASE WHEN saved_id IS NULL THEN id END AS unsaved_id
+        FROM candidates WHERE
+            (matches = 0 AND saved_id IS NULL) OR
+            (matches = 1 AND deleted IS NULL AND network_segment_type = 'admin'
+             AND (saved_id IS NULL OR saved_id = id))
+    ), named_targets AS (
+        SELECT target, unsaved_id FROM eligible
+        WHERE target IS NOT NULL AND (vpc_id IS NULL OR unsaved_id IS NOT NULL)
+    ), choices AS (
+        SELECT target, unsaved_id, false AS wait_for_replacement FROM named_targets
+        UNION ALL
+        -- A named replacement can guide an implicit sibling while every old match
+        -- drains, provided no eligible declaration or live attachment disagrees.
+        SELECT replacement_target AS target, NULL AS unsaved_id,
+               NOT EXISTS (SELECT 1 FROM vpcs v WHERE v.name = c.replacement_target)
+        FROM candidates c
+        WHERE matches > 0 AND live_matches = 0 AND replacement_target IS NOT NULL
+          AND (saved_id IS NULL OR saved_id = id)
+          AND NOT EXISTS (SELECT 1 FROM named_targets)
+          AND EXISTS (SELECT 1 FROM eligible WHERE target IS NULL)
+          AND NOT EXISTS (
+              SELECT 1 FROM network_segments ns JOIN vpcs v ON v.id = ns.vpc_id
+              WHERE ns.network_segment_type = 'admin' AND ns.deleted IS NULL
+                AND v.name IS DISTINCT FROM c.replacement_target
+          )
+    )
+    SELECT target AS name,
+           array_remove(array_agg(unsaved_id), NULL) AS unsaved_segments,
+           bool_or(wait_for_replacement) AS wait_for_replacement
+    FROM choices GROUP BY target ORDER BY target";
+    let mut targets: Vec<ConfiguredAdminVpc> = sqlx::query_as(query)
+        .bind(names)
+        .bind(targets)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    if targets.len() > 1 {
+        return Err(DatabaseError::InvalidArgument(format!(
+            "configured admin segments reference multiple VPCs: {}",
+            targets
+                .iter()
+                .map(|vpc| vpc.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(targets.pop())
+}
+
+/// Return VPC names that global startup still has to leave available for configured Admin segments.
+/// A live saved segment has finished Integrated seeding even if global startup must attach it.
+/// Independent seeding also owns that attachment, so its saved target counts until it succeeds.
+pub async fn pending_admin_vpc_names(
+    conn: impl DbReader<'_>,
+    networks: &HashMap<String, NetworkDefinition>,
+    independent_attachment: bool,
+) -> DatabaseResult<Vec<String>> {
+    let (names, targets): (Vec<_>, Vec<_>) = networks
+        .iter()
+        .filter(|(_, def)| NetworkSegmentType::from(def.segment_type) == NetworkSegmentType::Admin)
+        .map(|(name, def)| (name.as_str(), def.vpc_name.as_deref()))
+        .unzip();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A retiring snapshot still belongs to the old segment. Its replacement uses the
+    // current TOML target. A live snapshot keeps its saved target when TOML changes.
+    let query = "SELECT DISTINCT pending.target FROM (
+        SELECT CASE WHEN owner.id IS NULL THEN cfg.target ELSE nd.definition->>'vpc_name' END AS target
+        FROM unnest($1::text[], $2::text[]) cfg(name, target)
+        LEFT JOIN network_def nd ON nd.name = cfg.name
+        LEFT JOIN network_segments owner ON owner.id = nd.segment_id AND owner.deleted IS NULL
+        WHERE (owner.id IS NULL AND (
+            NOT EXISTS (SELECT 1 FROM network_segments s WHERE s.name = cfg.name AND s.deleted IS NULL)
+            OR EXISTS (SELECT 1 FROM network_segments s WHERE s.name = cfg.name AND s.deleted IS NOT NULL)
+        )) OR ($3 AND owner.network_segment_type = 'admin' AND owner.vpc_id IS NULL)
+    ) pending WHERE pending.target IS NOT NULL";
+    sqlx::query_scalar(query)
+        .bind(names)
+        .bind(targets)
+        .bind(independent_attachment)
+        .fetch_all(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 /// Insert the `NetworkDefinition` snapshot for a network that has never
@@ -501,11 +641,24 @@ pub async fn insert_network_def(
     Ok(())
 }
 
-pub async fn segment_exists(txn: &mut PgConnection, name: &str) -> Result<bool, DatabaseError> {
+pub async fn segment_exists(conn: impl DbReader<'_>, name: &str) -> Result<bool, DatabaseError> {
     let query = "SELECT EXISTS(SELECT 1 FROM network_segments WHERE name = $1)";
     sqlx::query_scalar(query)
         .bind(name)
-        .fetch_one(&mut *txn)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
+/// Return whether this ID is in use, including by a segment awaiting deletion.
+pub async fn segment_id_exists(
+    conn: impl DbReader<'_>,
+    id: NetworkSegmentId,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT EXISTS(SELECT 1 FROM network_segments WHERE id = $1)";
+    sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
 }
@@ -515,8 +668,8 @@ pub async fn segment_exists(txn: &mut PgConnection, name: &str) -> Result<bool, 
 ///   1. **New** (no snapshot, no segment): returned to the caller for creation.
 ///      The caller is responsible for creating the segment and writing the
 ///      snapshot in the same transaction.
-///   2. **Backfill** (no snapshot, segment present): record the snapshot,
-///      linking it to the existing segment's id.
+///   2. **Backfill** a single live match with no snapshot. If any match is
+///      draining, defer the name. Multiple live matches cannot select a new owner.
 ///   3. **In sync** (snapshot matches declaration): no-op.
 ///   4. **Drift** (snapshot differs from declaration, segment present):
 ///      warn and leave both in place. Operator must reconcile by hand.
@@ -536,81 +689,182 @@ pub async fn reconcile_network_defs(
     declared: &HashMap<String, NetworkDefinition>,
     instrumentation: &carbide_instrument::Instrumentation,
 ) -> Result<Vec<(String, NetworkDefinition)>, DatabaseError> {
-    let stored = all_stored_defs(&mut *txn).await?;
-    let mut to_create: Vec<(String, NetworkDefinition)> = Vec::new();
-
+    // Keep the parents of saved declarations alive until the batch commits.
+    // One query covers the usual restart. Missing names still need adoption checks.
+    let names = declared.keys().collect::<Vec<_>>();
+    let query = "SELECT nd.name, nd.definition FROM network_def nd
+        JOIN network_segments ns ON ns.id = nd.segment_id
+        WHERE nd.name = ANY($1) AND ns.deleted IS NULL
+        ORDER BY ns.id FOR KEY SHARE OF ns";
+    let rows: Vec<(String, sqlx::types::Json<NetworkDefinition>)> = sqlx::query_as(query)
+        .bind(&names)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let stored: HashMap<_, _> = rows.into_iter().collect();
+    let mut to_create = Vec::new();
     for (name, def) in declared {
-        let exists = segment_exists(&mut *txn, name).await?;
-        match (stored.get(name), exists) {
-            // Already seeded with the current declaration — nothing to do.
-            (Some(stored_def), true) if stored_def == def => {}
-            // Declaration has drifted since seed; warn and leave both in place.
-            (Some(stored_def), true) => {
-                instrumentation.emit(ConfigDefinitionDrifted {
-                    resource_kind: ConfigResourceKind::NetworkDefinition,
-                    drift_kind: ConfigDriftKind::Changed,
-                    name: name.clone(),
-                    stored: Some(format!("{stored_def:?}")),
-                    declared: Some(format!("{def:?}")),
-                });
-            }
-            // Network segment exists, but has no snapshot yet.
-            // Pre-migration deployment or a network was re-added after a
-            // snapshot was manually deleted.
-            //
-            // TOML-declared names are unique by nature, but
-            // `network_segments.name` has no UNIQUE constraint at the DB
-            // layer — multiple segments can share a name. If we
-            // see more than one match, we can't tell which one the
-            // operator originally seeded, so we skip the backfill and
-            // log; the operator can resolve by inserting `network_def`
-            // by hand.
-            (None, true) => {
-                let query = "SELECT id FROM network_segments WHERE name = $1 LIMIT 2";
-                let candidates: Vec<NetworkSegmentId> = sqlx::query_scalar(query)
-                    .bind(name)
-                    .fetch_all(&mut *txn)
-                    .await
-                    .map_err(|e| DatabaseError::query(query, e))?;
-                if let [segment_id] = candidates.as_slice() {
-                    insert_network_def(txn, name, *segment_id, def).await?;
-                    tracing::info!(
-                        network_name = name,
-                        "Backfilled NetworkDefinition snapshot for pre-existing network segment"
-                    );
-                } else {
-                    tracing::warn!(
-                        network_name = name,
-                        matching_network_segment_count = candidates.len(),
-                        "Backfill skipped: multiple network_segments share this name; \
-                         operator must reconcile by hand",
-                    );
-                }
-            }
-            // No segment and no snapshot: return to the caller for creation.
-            (None, false) => {
-                to_create.push((name.clone(), def.clone()));
-            }
-            (Some(_), false) => {
-                unreachable!("network_def.segment_id is FK; snapshot cannot outlive its segment")
-            }
+        if let Some(saved) = stored.get(name) {
+            diagnose_network_def_drift(name, saved, def, instrumentation);
+        } else if reconcile_network_def(txn, name, def, instrumentation).await? {
+            to_create.push((name.clone(), def.clone()));
         }
     }
-
-    for name in stored.keys() {
-        if !declared.contains_key(name) {
-            instrumentation.emit(ConfigDefinitionDrifted {
-                resource_kind: ConfigResourceKind::NetworkDefinition,
-                drift_kind: ConfigDriftKind::Dropped,
-                name: name.clone(),
-                stored: None,
-                declared: None,
-            });
-        }
-    }
-
+    diagnose_dropped_network_defs(txn, declared, instrumentation).await?;
     Ok(to_create)
 }
+
+/// Return whether the configured segment needs creation. Keep its parent row
+/// alive while reading or backfilling the snapshot. Draining or ambiguous names
+/// defer creation without adopting a row, so startup can reach its controllers.
+/// Key-share locks let controllers update live state during this transaction.
+pub async fn reconcile_network_def(
+    txn: &mut PgConnection,
+    name: &str,
+    def: &NetworkDefinition,
+    instrumentation: &carbide_instrument::Instrumentation,
+) -> Result<bool, DatabaseError> {
+    let candidates = find_reconciliation_candidates(txn, name).await?;
+    reconcile_network_def_with_candidates(txn, name, def, &candidates, instrumentation).await
+}
+
+/// Reuse candidates already inspected under the caller's transaction locks.
+pub async fn reconcile_network_def_with_candidates(
+    txn: &mut PgConnection,
+    name: &str,
+    def: &NetworkDefinition,
+    candidates: &NetworkDefinitionCandidates,
+    instrumentation: &carbide_instrument::Instrumentation,
+) -> Result<bool, DatabaseError> {
+    if let Some(stored) = stored_def(&mut *txn, name).await? {
+        // A saved identity may still be draining while another row shares its
+        // name. Keep its snapshot and let startup reach the deletion controller.
+        diagnose_network_def_drift(name, &stored, def, instrumentation);
+        return Ok(false);
+    }
+    if candidates.draining {
+        tracing::warn!(
+            network_name = name,
+            "Configured network is still draining; deferring creation until a later startup"
+        );
+        return Ok(false);
+    }
+    match candidates.live.as_slice() {
+        [] => Ok(true),
+        [segment_id] => {
+            reconcile_network_def_for_segment(txn, name, *segment_id, def, instrumentation).await?;
+            Ok(false)
+        }
+        _ => {
+            // Names are not unique. Legacy adoption must not guess an identity.
+            tracing::warn!(
+                network_name = name,
+                matching_network_segment_count = candidates.live.len(),
+                "Backfill skipped: multiple network_segments share this name; operator must reconcile by hand"
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// A same-name draining row is not a candidate and must finish deletion before
+/// any live sibling can acquire a new configured snapshot.
+pub struct NetworkDefinitionCandidates {
+    /// Up to two live matches. Two are enough to establish ambiguity.
+    pub live: Vec<NetworkSegmentId>,
+    /// A same-name segment is waiting for physical deletion.
+    pub draining: bool,
+}
+
+/// Lock up to two live candidates and inspect draining siblings without locking
+/// them. Two live identities are enough to establish an ambiguous name.
+pub async fn find_reconciliation_candidates(
+    txn: &mut PgConnection,
+    name: &str,
+) -> Result<NetworkDefinitionCandidates, DatabaseError> {
+    let query = "SELECT ARRAY(SELECT id FROM network_segments WHERE name = $1
+            AND deleted IS NULL ORDER BY id LIMIT 2 FOR KEY SHARE),
+        EXISTS(SELECT 1 FROM network_segments WHERE name = $1 AND deleted IS NOT NULL)";
+    let (live, draining): (Vec<NetworkSegmentId>, bool) = sqlx::query_as(query)
+        .bind(name)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(NetworkDefinitionCandidates { live, draining })
+}
+
+/// Reconcile the exact candidate already locked by the caller. Configuration
+/// drift leaves the stored definition intact; a different stored identity must
+/// finish deletion before this name can adopt another segment.
+pub async fn reconcile_network_def_for_segment(
+    txn: &mut PgConnection,
+    name: &str,
+    segment_id: NetworkSegmentId,
+    def: &NetworkDefinition,
+    instrumentation: &carbide_instrument::Instrumentation,
+) -> Result<(), DatabaseError> {
+    let stored = stored_def_with_segment_id(&mut *txn, name).await?;
+    match stored {
+        Some((stored_id, _)) if stored_id != segment_id => {
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "configured network `{name}` snapshot still belongs to another segment"
+            )));
+        }
+        Some((_, stored)) => diagnose_network_def_drift(name, &stored, def, instrumentation),
+        None => {
+            insert_network_def(txn, name, segment_id, def).await?;
+            tracing::info!(
+                network_name = name,
+                "Backfilled NetworkDefinition snapshot for pre-existing network segment"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn diagnose_network_def_drift(
+    name: &str,
+    stored: &NetworkDefinition,
+    declared: &NetworkDefinition,
+    instrumentation: &carbide_instrument::Instrumentation,
+) {
+    if stored != declared {
+        instrumentation.emit(ConfigDefinitionDrifted {
+            resource_kind: ConfigResourceKind::NetworkDefinition,
+            drift_kind: ConfigDriftKind::Changed,
+            name: name.to_owned(),
+            stored: Some(format!("{stored:?}")),
+            declared: Some(format!("{declared:?}")),
+        });
+    }
+}
+
+/// `diagnose_dropped_network_defs` reports stored definitions omitted from
+/// startup configuration without changing their segment or snapshot.
+/// Run once per configured startup pass.
+pub async fn diagnose_dropped_network_defs(
+    db: impl DbReader<'_>,
+    declared: &HashMap<String, NetworkDefinition>,
+    instrumentation: &carbide_instrument::Instrumentation,
+) -> Result<(), DatabaseError> {
+    let query = "SELECT name FROM network_def WHERE NOT (name = ANY($1))";
+    let dropped: Vec<String> = sqlx::query_scalar(query)
+        .bind(declared.keys().collect::<Vec<_>>())
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    for name in dropped {
+        instrumentation.emit(ConfigDefinitionDrifted {
+            resource_kind: ConfigResourceKind::NetworkDefinition,
+            drift_kind: ConfigDriftKind::Dropped,
+            name,
+            stored: None,
+            declared: None,
+        });
+    }
+    Ok(())
+}
+
 pub async fn find_ids(
     txn: impl DbReader<'_>,
     filter: model::network_segment::NetworkSegmentSearchFilter,
@@ -670,11 +924,11 @@ where
 
 /// Find network segments attached to a machine through machine_interfaces, optionally of a certain type
 pub async fn find_ids_by_machine_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_id: &HostMachineId,
     network_segment_type: Option<NetworkSegmentType>,
 ) -> Result<Vec<NetworkSegmentId>, DatabaseError> {
-    let result = batch_find_ids_by_machine_ids(txn, &[*machine_id], network_segment_type).await?;
+    let result = batch_find_ids_by_machine_ids(conn, &[*machine_id], network_segment_type).await?;
 
     Ok(result.get(machine_id).cloned().unwrap_or_default())
 }
@@ -682,7 +936,7 @@ pub async fn find_ids_by_machine_id(
 /// Batch find network segments attached to multiple machines through machine_interfaces.
 /// Returns a HashMap mapping each machine ID to its list of segment IDs.
 pub async fn batch_find_ids_by_machine_ids(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_ids: &[HostMachineId],
     network_segment_type: Option<NetworkSegmentType>,
 ) -> Result<HashMap<HostMachineId, Vec<NetworkSegmentId>>, DatabaseError> {
@@ -697,12 +951,7 @@ pub async fn batch_find_ids_by_machine_ids(
                 WHERE mi.machine_id = ANY("#,
     );
 
-    query.push_bind(
-        machine_ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>(),
-    );
+    query.push_bind(machine_ids);
     query.push(")");
     query.push(" AND mi.interface_type != 'Bmc'");
 
@@ -714,7 +963,7 @@ pub async fn batch_find_ids_by_machine_ids(
 
     let rows: Vec<(String, NetworkSegmentId)> = query
         .build_query_as()
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query.sql(), e))?;
 
@@ -762,10 +1011,10 @@ where
         let allocator = IpAllocator::new(
             &mut *conn,
             record,
-            Box::new(UsedOverlayNetworkIpResolver {
+            UsedOverlayNetworkIpResolver {
                 segment_id: record.id,
                 busy_ips,
-            }),
+            },
             AddressSelectionStrategy::NextAvailableIp,
         )
         .await
@@ -946,21 +1195,21 @@ pub async fn mark_as_deleted(
     // deleting the segment. However it gives the user some early feedback for
     // the commmon case, which allows them to free resources
     let num_machine_interfaces =
-        crate::machine_interface::count_by_segment_id(txn, &value.id).await?;
+        crate::machine_interface::count_by_segment_id(&mut *txn, &value.id).await?;
     if num_machine_interfaces > 0 {
         return DatabaseResult::Err(DatabaseError::NetworkSegmentDelete(
             "Network Segment can't be deleted with associated MachineInterface".to_string(),
         ));
     }
     let num_instance_addresses =
-        crate::instance_address::count_by_segment_id(txn, &value.id).await?;
+        crate::instance_address::count_by_segment_id(&mut *txn, &value.id).await?;
     if num_instance_addresses > 0 {
         return DatabaseResult::Err(DatabaseError::NetworkSegmentDelete(
             "Network Segment can't be deleted while addresses on the segment are allocated to instances".to_string(),
         ));
     }
     let num_referencing_instances =
-        crate::instance::count_network_segment_references(txn, &value.id).await?;
+        crate::instance::count_network_segment_references(&mut *txn, &value.id).await?;
     if num_referencing_instances > 0 {
         return DatabaseResult::Err(DatabaseError::NetworkSegmentDelete(format!(
             "network segment can't be deleted while referenced by network configurations; referencing instance count: {num_referencing_instances}"
@@ -984,7 +1233,7 @@ pub async fn mark_as_deleted(
 /// `instance_addresses`.
 pub async fn final_delete(
     segment_id: NetworkSegmentId,
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
 ) -> Result<NetworkSegmentId, DatabaseError> {
     // Recheck inside the delete transaction. The table lock serializes this
     // read against the allocator's exclusive lock on `instance_addresses`,
@@ -1009,13 +1258,13 @@ pub async fn final_delete(
 }
 
 pub async fn find_by_name(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     name: &str,
 ) -> Result<NetworkSegment, DatabaseError> {
     static QUERY: &str = concat!(network_segment_snapshot_query!(), " WHERE name = $1");
     sqlx::query_as(QUERY)
         .bind(name)
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::query(QUERY, e))
 }
@@ -1026,18 +1275,28 @@ pub const STATIC_ASSIGNMENTS_SEGMENT_NAME: &str = "static-assignments";
 
 /// Returns the static-assignments anchor segment, used for external
 /// static IP assignments that don't fall within any managed network prefix.
-pub async fn static_assignments(txn: &mut PgConnection) -> Result<NetworkSegment, DatabaseError> {
-    find_by_name(txn, STATIC_ASSIGNMENTS_SEGMENT_NAME).await
+pub async fn static_assignments(conn: impl DbReader<'_>) -> Result<NetworkSegment, DatabaseError> {
+    find_by_name(conn, STATIC_ASSIGNMENTS_SEGMENT_NAME).await
+}
+
+/// An Admin awaiting deletion can still affect which VPC a replacement should use.
+pub async fn has_draining_admin_segment(conn: impl DbReader<'_>) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (SELECT 1 FROM network_segments
+                 WHERE network_segment_type = 'admin' AND deleted IS NOT NULL)";
+    sqlx::query_scalar(query)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 /// Returns all admin network segments.
-pub async fn admin(txn: &mut PgConnection) -> Result<Vec<NetworkSegment>, DatabaseError> {
+pub async fn admin(conn: impl DbReader<'_>) -> Result<Vec<NetworkSegment>, DatabaseError> {
     static QUERY: &str = concat!(
         network_segment_snapshot_query!(),
         " WHERE network_segment_type = 'admin' ORDER BY ns.id",
     );
     let segments: Vec<NetworkSegment> = sqlx::query_as(QUERY)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(QUERY, e))?;
 
@@ -1098,7 +1357,7 @@ pub async fn mark_as_deleted_no_validation(
 /// across all DPUs via VRR.
 pub async fn allocate_svi_ip(
     value: &NetworkSegment,
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
 ) -> Result<IpAddr, DatabaseError> {
     let mut first_svi_ip = None;
 
@@ -1166,6 +1425,7 @@ mod tests {
     use model::network_segment::NetworkDefinitionSegmentType;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     // Insert just enough into `network_segments` to make
     // `segment_exists(name)` return true;
@@ -1189,7 +1449,7 @@ mod tests {
         gateway: Option<&str>,
         dhcpv6_link_address: Option<&str>,
     ) -> Result<NetworkSegmentId, Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment = NewNetworkSegment {
             id: uuid::Uuid::new_v4().into(),
             name: name.to_string(),
@@ -1220,7 +1480,7 @@ mod tests {
     async fn admin_dual_stack_free_counts_follow_host_allocation(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment = persist(
             NewNetworkSegment {
                 id: uuid::Uuid::new_v4().into(),
@@ -1344,7 +1604,7 @@ mod tests {
             (NetworkSegmentType::Tenant, 1),
             (NetworkSegmentType::HostInband, 0),
         ] {
-            let mut txn = pool.begin().await?;
+            let mut txn = pool.txn_begin().await?;
             let segment = persist(
                 NewNetworkSegment {
                     segment_type,
@@ -1385,7 +1645,7 @@ mod tests {
     async fn tenant_free_counts_preserve_allocated_prefix_width(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let vpc_id = crate::test_support::vpc::insert_vpc(txn.as_mut(), "tenant-free-counts").await;
         let segment = persist(
             NewNetworkSegment {
@@ -1444,7 +1704,7 @@ mod tests {
     async fn admin_free_counts_include_parked_and_other_segment_owners(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let static_assignments = persist(
             NewNetworkSegment {
                 name: STATIC_ASSIGNMENTS_SEGMENT_NAME.to_string(),
@@ -1549,7 +1809,7 @@ mod tests {
             Some(link_address),
         )
         .await?;
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment = for_prefix_containing_address(&mut txn, link_address.parse()?).await?;
         assert!(segment.is_none());
         txn.rollback().await?;
@@ -1558,7 +1818,7 @@ mod tests {
         // ownership follows the prefix, not the link-address equality branch.
         let owner_segment =
             persist_test_segment(&pool, "prefix-owner", "2001:db8:ffff::/64", None, None).await?;
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment = for_prefix_containing_address(&mut txn, link_address.parse()?)
             .await?
             .expect("prefix-containing segment should resolve");
@@ -1582,7 +1842,7 @@ mod tests {
             persist_test_segment(&pool, "link-owner", "2001:db8:a::/64", None, Some(relay)).await?;
 
         // The exact link-address match should disambiguate the relay lookup.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let segment = for_relay(&mut txn, relay.parse()?)
             .await?
             .expect("relay should resolve to exact link-address segment");
@@ -1612,7 +1872,7 @@ mod tests {
             vpc_name: None,
         };
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let declared: HashMap<String, NetworkDefinition> = [("brand-new".to_string(), def.clone())]
             .into_iter()
             .collect();
@@ -1620,7 +1880,7 @@ mod tests {
         let to_create = reconcile_network_defs(
             &mut txn,
             &declared,
-            &carbide_instrument::Instrumentation::global(),
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await?;
 
@@ -1678,13 +1938,13 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         minimum_segment_data(&pool, "pre-existing").await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let def = def("192.168.1.0/24", "192.168.1.1");
 
         let to_create = reconcile_network_defs(
             &mut txn,
             &declared_one("pre-existing", def.clone()),
-            &carbide_instrument::Instrumentation::global(),
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await?;
         assert!(
@@ -1698,6 +1958,73 @@ mod tests {
         Ok(())
     }
 
+    #[crate::sqlx_test]
+    async fn reconcile_network_defs_defers_draining_candidates(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let deleted = minimum_segment_data(&pool, "draining").await?;
+        sqlx::query("UPDATE network_segments SET deleted=NOW() WHERE id=$1")
+            .bind(deleted)
+            .execute(&pool)
+            .await?;
+        assert!(segment_id_exists(&pool, deleted).await?);
+        assert!(!segment_id_exists(&pool, NetworkSegmentId::new()).await?);
+        let def = def("192.168.1.0/24", "192.168.1.1");
+        let instrumentation = carbide_instrument::Instrumentation::noop();
+        let mut txn = pool.txn_begin().await?;
+        assert!(!reconcile_network_def(&mut txn, "draining", &def, &instrumentation).await?);
+        assert!(stored_def(&mut *txn, "draining").await?.is_none());
+        txn.rollback().await?;
+
+        // A live sibling must not receive the draining row's declaration, even
+        // before a saved snapshot establishes that previous identity.
+        let live = minimum_segment_data(&pool, "draining").await?;
+        let mut txn = pool.txn_begin().await?;
+        assert!(!reconcile_network_def(&mut txn, "draining", &def, &instrumentation).await?);
+        assert!(stored_def(&mut *txn, "draining").await?.is_none());
+        insert_network_def(&mut txn, "draining", deleted, &def).await?;
+        txn.commit().await?;
+
+        // The controller can hold a physical DELETE uncommitted while startup
+        // reconciles the live sibling. Neither candidate selection nor saved
+        // identity inspection may lock the draining row.
+        let mut deletion = pool.txn_begin().await?;
+        sqlx::query("DELETE FROM network_segments WHERE id=$1")
+            .bind(deleted)
+            .execute(&mut *deletion)
+            .await?;
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(&mut *txn)
+            .await?;
+        let candidates = find_reconciliation_candidates(&mut txn, "draining").await?;
+        assert_eq!(candidates.live, vec![live]);
+        assert!(candidates.draining);
+        assert!(
+            !reconcile_network_def_with_candidates(
+                &mut txn,
+                "draining",
+                &def,
+                &candidates,
+                &instrumentation,
+            )
+            .await?
+        );
+        let stored = stored_def_with_segment_id(&mut *txn, "draining").await?;
+        assert_eq!(stored, Some((deleted, def.clone())));
+        txn.commit().await?;
+        deletion.commit().await?;
+
+        // Physical deletion cascades the previous snapshot. A later seed pass
+        // can now adopt the one remaining live identity.
+        let mut txn = pool.txn_begin().await?;
+        assert!(!reconcile_network_def(&mut txn, "draining", &def, &instrumentation).await?);
+        let stored = stored_def_with_segment_id(&mut *txn, "draining").await?;
+        assert_eq!(stored, Some((live, def)));
+        txn.commit().await?;
+        Ok(())
+    }
+
     // Segment + snapshot both already exist and match the declaration
     #[crate::sqlx_test]
     async fn reconcile_network_defs_in_sync_is_noop(
@@ -1705,20 +2032,42 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let segment_id = minimum_segment_data(&pool, "stable").await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let def = def("192.168.1.0/24", "192.168.1.1");
         insert_network_def(&mut txn, "stable", segment_id, &def).await?;
 
+        txn.commit().await?;
+        let mut txn = pool.txn_begin().await?;
         let to_create = reconcile_network_defs(
             &mut txn,
             &declared_one("stable", def.clone()),
-            &carbide_instrument::Instrumentation::global(),
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await?;
         assert!(
             to_create.is_empty(),
             "this arm must not add networks to the to-create list"
         );
+
+        let blocked =
+            sqlx::query("SELECT id FROM network_segments WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(segment_id)
+                .execute(&pool)
+                .await
+                .expect_err("reconciliation keeps the parent alive");
+        assert_eq!(
+            blocked
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("55P03")
+        );
+        // The controller can still update this segment while startup keeps its
+        // batch transaction open. Setup committed before reconciliation took the lock.
+        sqlx::query("SELECT id FROM network_segments WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+            .bind(segment_id)
+            .execute(&pool)
+            .await?;
 
         let stored = stored_def(txn.as_mut(), "stable").await?;
         assert_eq!(
@@ -1739,7 +2088,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let segment_id = minimum_segment_data(&pool, "drifty").await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let original = def("192.168.1.0/24", "192.168.168.1");
         let drifted = def("10.0.0.0/24", "10.0.0.1");
         insert_network_def(&mut txn, "drifty", segment_id, &original).await?;
@@ -1747,7 +2096,7 @@ mod tests {
         let to_create = reconcile_network_defs(
             &mut txn,
             &declared_one("drifty", drifted.clone()),
-            &carbide_instrument::Instrumentation::global(),
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await?;
         assert!(
@@ -1774,7 +2123,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let segment_id = minimum_segment_data(&pool, "abandoned").await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let def = def("192.168.1.0/24", "192.168.1.1");
         insert_network_def(&mut txn, "abandoned", segment_id, &def).await?;
 
@@ -1782,7 +2131,7 @@ mod tests {
         let to_create = reconcile_network_defs(
             &mut txn,
             &empty,
-            &carbide_instrument::Instrumentation::global(),
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await?;
         assert!(
@@ -1814,16 +2163,16 @@ mod tests {
 
         // Seed the snapshot in its own committed transaction so it
         // survives into the next one where we run `final_delete`.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let def = def("192.168.1.0/24", "192.168.1.1");
         insert_network_def(&mut txn, "doomed", segment_id, &def).await?;
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         final_delete(segment_id, &mut txn).await?;
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         assert!(
             stored_def(txn.as_mut(), "doomed").await?.is_none(),
             "deleting a segment must cascade-delete its network_def snapshot",
@@ -1845,7 +2194,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let segment_id = minimum_segment_data(&pool, "still-referenced").await?;
         let machine_id = uuid::Uuid::new_v4();
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
             .bind(machine_id)
             .execute(txn.as_mut())
@@ -1886,7 +2235,7 @@ mod tests {
     async fn tenant_svi_allocation_locks_before_mixed_prefix_updates(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut setup_txn = pool.begin().await?;
+        let mut setup_txn = pool.txn_begin().await?;
         let mut segment = persist(
             NewNetworkSegment {
                 id: NetworkSegmentId::new(),
@@ -1929,7 +2278,7 @@ mod tests {
         assert_eq!(segment.prefixes[0].num_reserved, 3);
         assert_eq!(segment.prefixes[1].num_reserved, 0);
 
-        let mut deletion_txn = pool.begin().await?;
+        let mut deletion_txn = pool.txn_begin().await?;
         let deletion_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(deletion_txn.as_mut())
             .await?;
@@ -1940,7 +2289,7 @@ mod tests {
         let allocation_pool = pool.clone();
         let segment_id = segment.id;
         let allocation_task = tokio::spawn(async move {
-            let mut txn = allocation_pool.begin().await.unwrap();
+            let mut txn = allocation_pool.txn_begin().await.unwrap();
             let result = allocate_svi_ip(&segment, &mut txn).await;
             if result.is_ok() {
                 txn.commit().await.unwrap();
@@ -2003,16 +2352,16 @@ mod tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         // Two segments, same name, neither has a snapshot.
-        minimum_segment_data(&pool, "ambiguous").await?;
+        let selected = minimum_segment_data(&pool, "ambiguous").await?;
         minimum_segment_data(&pool, "ambiguous").await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let def = def("192.168.1.0/24", "192.168.1.1");
 
         let to_create = reconcile_network_defs(
             &mut txn,
             &declared_one("ambiguous", def.clone()),
-            &carbide_instrument::Instrumentation::global(),
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await?;
         assert!(
@@ -2023,6 +2372,27 @@ mod tests {
         assert!(
             stored_def(txn.as_mut(), "ambiguous").await?.is_none(),
             "backfill must skip when multiple segments share the declared name",
+        );
+        insert_network_def(&mut txn, "ambiguous", selected, &def).await?;
+        let mut drifted = def.clone();
+        drifted.mtu = 9000;
+        let (result, logs) =
+            carbide_instrument::testing::capture_logs_async(reconcile_network_def(
+                &mut txn,
+                "ambiguous",
+                &drifted,
+                &carbide_instrument::Instrumentation::noop(),
+            ))
+            .await;
+        assert!(!result?);
+        assert!(
+            logs.iter()
+                .any(|log| log.metadata_name == "config_definition_drifted"
+                    && log.field("name") == Some("ambiguous"))
+        );
+        assert_eq!(
+            stored_def_with_segment_id(&mut *txn, "ambiguous").await?,
+            Some((selected, def))
         );
         txn.rollback().await?;
         Ok(())

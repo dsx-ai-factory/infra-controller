@@ -11,7 +11,7 @@ use nv_redfish::core::Bmc;
 use nv_redfish::update_service::MultipartUpdateParameters;
 
 use crate::firmware::standard::StandardFirmware;
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 
 /// NVIDIA DGX Viking: uploads target the firmware inventory entry of the
 /// component, through the `UpdateService/upload` URI nv-redfish supplies for
@@ -53,8 +53,7 @@ impl<B: Bmc> Firmware<B> for VikingFirmware {
             parameters =
                 parameters.with_targets(cx.firmware_inventory_targets(&[id.as_str()]).await?);
         }
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         cx.multipart_upload(&service, upload, &parameters.build(), Vec::new())
             .await
     }

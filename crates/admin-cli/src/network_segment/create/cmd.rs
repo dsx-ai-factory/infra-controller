@@ -15,11 +15,15 @@
  * limitations under the License.
  */
 
+use std::io::{self, Write};
+
 use ::rpc::admin_cli::output::OutputFormat;
+use eyre::Context;
 use rpc::forge;
 
 use super::args::Args;
 use crate::errors::{CarbideCliError, CarbideCliResult};
+use crate::network_segment::show::cmd::format_segment_after_mutation;
 use crate::rpc::ApiClient;
 
 pub(super) async fn create(
@@ -33,16 +37,27 @@ pub(super) async fn create(
         ));
     }
 
-    let segment = api_client.0.create_network_segment(args).await?;
+    let segment = api_client
+        .0
+        .create_network_segment(args)
+        .await
+        .inspect_err(|status| {
+            // Core can return the generated segment ID here if the caller loses confirmation of the commit.
+            if let Some(hint) = status
+                .metadata()
+                .get("nico-error-mitigation")
+                .and_then(|value| value.to_str().ok())
+            {
+                let _ = writeln!(io::stderr().lock(), "{hint}");
+            }
+        })
+        .context("create the network segment")?;
 
     match output_format {
         OutputFormat::AsciiTable => {
             println!(
                 "{}",
-                crate::network_segment::show::cmd::convert_network_to_nice_format(
-                    segment, None, api_client,
-                )
-                .await?
+                format_segment_after_mutation(segment, api_client).await?
             );
         }
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&segment)?),

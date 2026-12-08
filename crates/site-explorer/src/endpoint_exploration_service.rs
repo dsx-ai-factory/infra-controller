@@ -21,16 +21,20 @@ use std::time::{Duration, Instant};
 
 use carbide_firmware::{FirmwareConfig, FirmwareConfigSnapshot};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use db::ConditionalWrite;
 use db::explored_endpoints::EndpointReportNotCurrent;
+use db::{ConditionalWrite, TransactionVending as _};
 use mac_address::MacAddress;
+use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport, ExploredEndpoint};
 use sqlx::PgPool;
 
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
-use crate::{EndpointExplorer, attester_inventory, enrich_endpoint_exploration_report};
+use crate::{
+    Endpoint, EndpointExplorer, SiteWideBmcPassword, attester_inventory,
+    enrich_endpoint_exploration_report, get_machine_state_by_bmc_ip,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EndpointExplorationServiceError {
@@ -66,10 +70,33 @@ pub enum EndpointExplorationServiceError {
     BackgroundTaskFailed { bmc_ip: IpAddr, message: String },
 }
 
-pub(crate) struct EndpointProbeResult {
-    pub(crate) result: Result<EndpointExplorationReport, EndpointExplorationError>,
-    pub(crate) redfish_explore_duration: Duration,
+struct EndpointProbeResult {
+    result: Result<EndpointExplorationReport, EndpointExplorationError>,
+    redfish_explore_duration: Duration,
     _guard: EndpointExplorationGuard,
+}
+
+#[derive(Debug)]
+pub(super) struct EndpointProbeFailure {
+    pub(super) error: EndpointExplorationError,
+    pub(super) latency: Duration,
+}
+
+impl From<EndpointProbeFailure> for EndpointExplorationReport {
+    fn from(failure: EndpointProbeFailure) -> Self {
+        Self {
+            last_exploration_latency: Some(failure.latency),
+            ..Self::new_with_error(failure.error)
+        }
+    }
+}
+
+pub(super) struct EndpointExplorationTaskResult<'a> {
+    pub(super) endpoint: Endpoint<'a>,
+    /// A failed first probe creates a report. Later failures preserve the last known inventory.
+    pub(super) result: Result<EndpointExplorationReport, EndpointProbeFailure>,
+    pub(super) redfish_explore: Duration,
+    pub(super) failure_context_load: Option<Duration>,
 }
 
 /// Coordinates endpoint report generation across periodic and explicit refresh callers.
@@ -114,14 +141,112 @@ impl EndpointExplorationService {
             .create_snapshot_with_overrides(host_firmware_configs))
     }
 
+    /// Probe one endpoint selected for periodic exploration. The report latency includes
+    /// time spent waiting for a permit from the iteration's concurrency limit.
+    pub(super) async fn probe_endpoint<'a>(
+        &self,
+        endpoint: Endpoint<'a>,
+        concurrency_limiter: &tokio::sync::Semaphore,
+        fw_config_snapshot: &FirmwareConfigSnapshot,
+        sitewide_bmc_password: &SiteWideBmcPassword,
+    ) -> Option<EndpointExplorationTaskResult<'a>> {
+        let start = Instant::now();
+
+        // Acquire a permit which will block more than `concurrent_explorations`
+        // tasks from running.
+        // Note that assigning the permit to a named variable is necessary
+        // to make it live until the end of the scope. Using `_` would
+        // immediately dispose the permit.
+        let _permit = concurrency_limiter
+            .acquire()
+            .await
+            .expect("Semaphore can't be closed");
+
+        let Some(probe) = self
+            .try_explore_endpoint(
+                endpoint.target,
+                endpoint.iface,
+                endpoint.expected,
+                endpoint
+                    .last_explored
+                    .and_then(|e| e.report.last_exploration_error.as_ref()),
+                endpoint
+                    .last_explored
+                    .and_then(ExploredEndpoint::boot_interface_target)
+                    .map(Into::into),
+                Box::new(|| Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))),
+            )
+            .await
+        else {
+            tracing::info!(
+                bmc_ip_address = %endpoint.target.ip(),
+                "Skipping periodic endpoint exploration; endpoint already in progress"
+            );
+            return None;
+        };
+        let mut failure_context_load = None;
+        let result = match probe.result {
+            Ok(mut report) => {
+                enrich_endpoint_exploration_report(&mut report, fw_config_snapshot);
+                report.last_exploration_latency = Some(start.elapsed());
+                Ok(report)
+            }
+            Err(error) => {
+                // For logging purposes
+                let failure_context_load_start = Instant::now();
+                let machine_state = match get_machine_state_by_bmc_ip(
+                    &self.database_connection,
+                    endpoint.target.ip(),
+                )
+                .await
+                {
+                    Ok(state) if !state.is_empty() => Some(state),
+                    _ => None,
+                };
+                failure_context_load = Some(failure_context_load_start.elapsed());
+                let schema = error.operator_error_schema();
+                if let Some(machine_state) = machine_state.as_deref() {
+                    tracing::info!(
+                        endpoint = %endpoint.target,
+                        error = %error,
+                        error_code = %schema.error_code,
+                        mitigation = %schema.mitigation_for_log(),
+                        machine_state,
+                        "Failed to explore endpoint"
+                    );
+                } else {
+                    tracing::info!(
+                        endpoint = %endpoint.target,
+                        error = %error,
+                        error_code = %schema.error_code,
+                        mitigation = %schema.mitigation_for_log(),
+                        "Failed to explore endpoint"
+                    );
+                }
+                Err(EndpointProbeFailure {
+                    error,
+                    latency: start.elapsed(),
+                })
+            }
+        };
+
+        Some(EndpointExplorationTaskResult {
+            endpoint,
+            result,
+            redfish_explore: probe.redfish_explore_duration,
+            failure_context_load,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn try_explore_endpoint(
+    async fn try_explore_endpoint(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
         expected: Option<&ExpectedEntity>,
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<BootInterfaceTarget>,
+        load_sitewide_bmc_password: crate::SiteWideBmcPasswordLoader<'_>,
     ) -> Option<EndpointProbeResult> {
         let guard = self.locks.try_claim(address.ip())?;
 
@@ -134,6 +259,7 @@ impl EndpointExplorationService {
                 expected,
                 last_exploration_error,
                 boot_interface.as_ref(),
+                load_sitewide_bmc_password,
             )
             .await;
         let redfish_explore_duration = redfish_explore_started_at.elapsed();
@@ -169,7 +295,7 @@ impl EndpointExplorationService {
         bmc_ip: IpAddr,
         instrumentation: &carbide_instrument::Instrumentation,
     ) -> Result<ExploredEndpoint, EndpointExplorationServiceError> {
-        let mut txn = db::Transaction::begin(&self.database_connection).await?;
+        let mut txn = self.database_connection.txn_begin().await?;
 
         let existing_endpoint = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn)
             .await?
@@ -255,6 +381,7 @@ impl EndpointExplorationService {
                     expected.as_ref(),
                     existing_report.last_exploration_error.as_ref(),
                     boot_interface,
+                    Box::new(|| service.endpoint_explorer.load_sitewide_bmc_password()),
                 )
                 .await
                 .ok_or(EndpointExplorationServiceError::AlreadyInProgress(bmc_ip))?;
@@ -273,7 +400,7 @@ impl EndpointExplorationService {
             };
             report.last_exploration_latency = Some(probe.redfish_explore_duration);
 
-            let mut txn = db::Transaction::begin(&service.database_connection).await?;
+            let mut txn = service.database_connection.txn_begin().await?;
             match db::explored_endpoints::try_update(
                 bmc_ip,
                 baseline_version,

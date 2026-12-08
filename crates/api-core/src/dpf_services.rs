@@ -66,9 +66,9 @@ const DOCA_XPLANE_IMAGE_REGISTRY: &str = "nvcr.io/nvstaging/doca";
 
 /// HBN service Definitions
 pub(crate) const DOCA_HBN_SERVICE_HELM_NAME: &str = "doca-hbn";
-pub(crate) const DOCA_HBN_SERVICE_HELM_VERSION: &str = "3.5.0";
+pub(crate) const DOCA_HBN_SERVICE_HELM_VERSION: &str = "3.6.0";
 pub(crate) const DOCA_HBN_SERVICE_IMAGE_NAME: &str = "doca_hbn";
-pub(crate) const DOCA_HBN_SERVICE_IMAGE_TAG: &str = "3.5.0-doca3.5.0";
+pub(crate) const DOCA_HBN_SERVICE_IMAGE_TAG: &str = "3.6.0-doca3.6.0";
 
 /// DHCP Service Definitions
 pub(crate) const DHCP_SERVER_SERVICE_HELM_NAME: &str = "nico-dhcp-server";
@@ -89,7 +89,7 @@ pub(crate) const PLATFORM_SERVICE_OWNER_VALUE: &str = "service-vpc";
 /// DTS service definitions
 /// (DTS_SERVICE_NAME lives in carbide_dpf::types so the DPF SDK can wire its dependencies.)
 pub(crate) const DTS_SERVICE_HELM_NAME: &str = "doca-telemetry";
-pub(crate) const DTS_SERVICE_HELM_VERSION: &str = "1.26.5";
+pub(crate) const DTS_SERVICE_HELM_VERSION: &str = "1.27.8";
 
 // DPU Agent Service Definitions
 pub(crate) const DPU_AGENT_SERVICE_HELM_NAME: &str = "nico-dpu-agent";
@@ -496,6 +496,7 @@ pub(crate) fn doca_hbn_service(
     // An operator Helm overlay may customize other chart values but must not split that contract.
     set_hbn_sf_count(&mut helm_values, interfaces.len());
     ServiceDefinition {
+        critical: true,
         helm_values: Some(helm_values),
 
         config_values: Some(serde_json::json!({
@@ -604,6 +605,7 @@ pub(crate) fn dpu_agent_service(
     bootstrap_ca: &DpfDpuAgentBootstrapCa,
 ) -> ServiceDefinition {
     ServiceDefinition {
+        critical: true,
         helm_values: Some(dpu_agent_helm_values(cfg, bootstrap_ca)),
 
         service_daemon_set_annotations: Some(BTreeMap::new()),
@@ -642,23 +644,32 @@ fn dhcp_server_helm_values(cfg: &DpfServiceConfig) -> serde_json::Value {
     helm_values
 }
 
-/// Builds the DHCP service definition for a DPUDeployment, leaving legacy omission unchanged while
-/// preventing an explicitly configured deployment release from rendering the fixed IPv4 NAD.
+/// Builds the DHCP service definition for a DPUDeployment, preserving IPv4 omission while
+/// reserving both fixed family NADs for the packaged platform chart.
+///
+/// # Arguments
+/// * `cfg` - Resolved deployment DHCP values; explicit IPv4 enablement is forced off and IPv6
+///   settings are omitted.
+/// * `dpu_interfaces` - Provisioned interfaces retained for the deployment's DHCP server.
 pub(crate) fn dhcp_server_service(
     cfg: &DpfServiceConfig,
     dpu_interfaces: &[DpuServiceInterfaceTemplateDefinition],
 ) -> ServiceDefinition {
     let mut helm_values = dhcp_server_helm_values(cfg);
-    // Keep `serviceVpcNetworks.ipv4.enabled` absent when the operator omitted it, but replace any
-    // explicit value with `false` so DPUDeployment releases cannot render `nico-service-vpc-ipv4`.
-    if let Some(enabled) = helm_values
+    // Omit IPv6 settings because IPv4-only predecessor deployment charts reject that family key.
+    if let Some(networks) = helm_values
         .get_mut("serviceVpcNetworks")
         .and_then(serde_json::Value::as_object_mut)
-        .and_then(|networks| networks.get_mut("ipv4"))
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|ipv4| ipv4.get_mut("enabled"))
     {
-        *enabled = serde_json::json!(false);
+        networks.remove("ipv6");
+        // Preserve IPv4 omission while reserving any explicitly enabled NAD for the stable release.
+        if let Some(enabled) = networks
+            .get_mut("ipv4")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|ipv4| ipv4.get_mut("enabled"))
+        {
+            *enabled = serde_json::json!(false);
+        }
     }
     ServiceDefinition {
         helm_values: Some(helm_values),
@@ -684,9 +695,13 @@ pub(crate) fn dhcp_server_service(
     }
 }
 
-/// Builds the stable IPv4 service-VPC DPUService only for explicit management, preserving
+/// Builds the stable service-VPC DPUService only for explicit family management, preserving
 /// deployment-only configurations while pinning the network runtime to Core's packaged chart.
-pub(crate) fn platform_service_vpc_ipv4(
+///
+/// # Arguments
+/// * `cfg` - Top-level DHCP chart configuration whose explicit family switches control this release.
+/// * `platform_helm_version` - Chart version packaged with Core; required for either explicit switch.
+pub(crate) fn platform_service_vpc(
     cfg: &DpfServiceConfig,
     platform_helm_version: &str,
 ) -> Result<Option<DetachedDpuServiceDefinition>, DpfError> {
@@ -704,30 +719,33 @@ pub(crate) fn platform_service_vpc_ipv4(
                 .to_string(),
         )
     })?;
-    let Some(ipv4) = service_vpc_networks.get("ipv4") else {
+    // Either explicit family switch manages the same release, including false to prune after consumers drain.
+    let mut managed = false;
+    for family in ["ipv4", "ipv6"] {
+        let Some(network) = service_vpc_networks.get(family) else {
+            continue;
+        };
+        let network = network.as_object().ok_or_else(|| DpfError::ConfigError(format!(
+            "dpf.services.dhcp_server.extra_helm_values.serviceVpcNetworks.{family} must be an object"
+        )))?;
+        if let Some(enabled) = network.get("enabled") {
+            if !enabled.is_boolean() {
+                return Err(DpfError::ConfigError(format!(
+                    "dpf.services.dhcp_server.extra_helm_values.serviceVpcNetworks.{family}.enabled must be a Boolean"
+                )));
+            }
+            managed = true;
+        }
+    }
+    if !managed {
         return Ok(None);
-    };
-    let ipv4 = ipv4.as_object().ok_or_else(|| {
-        DpfError::ConfigError(
-            "dpf.services.dhcp_server.extra_helm_values.serviceVpcNetworks.ipv4 must be an object"
-                .to_string(),
-        )
-    })?;
-    let Some(enabled) = ipv4.get("enabled") else {
-        return Ok(None);
-    };
-    if !enabled.is_boolean() {
-        return Err(DpfError::ConfigError(
-            "dpf.services.dhcp_server.extra_helm_values.serviceVpcNetworks.ipv4.enabled must be a Boolean"
-                .to_string(),
-        ));
     }
 
     // Explicit management requires the chart packaged with Core because predecessor charts neither
     // honor DHCP-server suppression nor render the service-VPC network runtime.
     if platform_helm_version.trim().is_empty() {
         return Err(DpfError::ConfigError(
-            "the Core build has no Helm chart version for the IPv4 service-VPC platform release"
+            "the Core build has no Helm chart version for the service-VPC platform release"
                 .to_string(),
         ));
     }
@@ -822,8 +840,12 @@ pub(crate) fn platform_service_observation(
     }
 }
 
-/// Validates the stable DPUService identity before Core treats it as the shared IPv4 NAD release.
-fn verify_platform_service_vpc_ipv4(
+/// Validates the stable DPUService identity before Core treats it as the shared service-VPC release.
+///
+/// # Arguments
+/// * `existing` - Observed DPUService whose ownership and immutable fields must match.
+/// * `desired` - Platform release definition constructed from startup configuration.
+fn verify_platform_service_vpc(
     existing: &DpuServiceObservation,
     desired: &DetachedDpuServiceDefinition,
 ) -> Result<(), DpfError> {
@@ -835,7 +857,7 @@ fn verify_platform_service_vpc_ipv4(
         != Some(PLATFORM_SERVICE_OWNER_VALUE)
     {
         return Err(DpfError::InvalidState(format!(
-            "DPUService {} is not owned by the IPv4 service-VPC platform release",
+            "DPUService {} is not owned by the service-VPC platform release",
             desired.name
         )));
     }
@@ -867,8 +889,12 @@ fn verify_platform_service_vpc_ipv4(
     Ok(())
 }
 
-/// Creates or updates the stable IPv4 network release without adopting a foreign same-name object.
-pub(crate) async fn reconcile_platform_service_vpc_ipv4(
+/// Creates or updates the stable service-VPC release without adopting a foreign same-name object.
+///
+/// # Arguments
+/// * `dpf_sdk` - DPF operations used to reconcile the existing stable DPUService.
+/// * `desired` - Fixed platform identity and mutable chart settings to reconcile.
+pub(crate) async fn reconcile_platform_service_vpc(
     dpf_sdk: &dyn DpfOperations,
     desired: &DetachedDpuServiceDefinition,
 ) -> Result<(), DpfError> {
@@ -890,7 +916,7 @@ pub(crate) async fn reconcile_platform_service_vpc_ipv4(
             Err(error) => return Err(error),
         },
     };
-    verify_platform_service_vpc_ipv4(&existing, desired)?;
+    verify_platform_service_vpc(&existing, desired)?;
 
     if dpu_service_mutable_fields_match(desired, &existing) {
         return Ok(());
@@ -906,7 +932,7 @@ pub(crate) async fn reconcile_platform_service_vpc_ipv4(
     let patch = dpu_service_mutable_patch(desired, &existing, resource_version);
     match dpf_sdk.patch_dpu_service(&desired.name, patch).await {
         Ok(patched) => {
-            verify_platform_service_vpc_ipv4(&patched, desired)?;
+            verify_platform_service_vpc(&patched, desired)?;
             if dpu_service_mutable_fields_match(desired, &patched) {
                 Ok(())
             } else {
@@ -927,7 +953,7 @@ pub(crate) async fn reconcile_platform_service_vpc_ipv4(
                         desired.name
                     ))
                 })?;
-            verify_platform_service_vpc_ipv4(&refreshed, desired)?;
+            verify_platform_service_vpc(&refreshed, desired)?;
             if dpu_service_mutable_fields_match(desired, &refreshed) {
                 Ok(())
             } else {
@@ -1120,6 +1146,10 @@ pub(crate) fn doca_weave_flow_controller_service(
         "weaveFlowController": {
             "containers": {
                 "weaveFlowController": {
+                    // Register counters for the OVS telemetry configured in crates/dpf/src/flavor.rs.
+                    // The prometheus/dts receiver in
+                    // bluefield/charts/nico-otelcol/files/otel_config.yaml retains them.
+                    "env": [{ "name": "ENABLE_OVS_METRICS", "value": "true" }],
                     "image": {
                         "repository": cfg.docker_repo_url,
                         "tag": cfg.docker_image_tag,
@@ -1151,6 +1181,14 @@ pub(crate) fn doca_xplane_service(cfg: &DpfServiceConfig) -> ServiceDefinition {
         "image": {
             "repository": cfg.docker_repo_url,
             "tag": cfg.docker_image_tag,
+        },
+        "features": {
+            "telemetry": {
+                // Register counters for the OVS telemetry configured in crates/dpf/src/flavor.rs.
+                // The prometheus/dts receiver in
+                // bluefield/charts/nico-otelcol/files/otel_config.yaml retains them.
+                "dts_telemetry": true
+            }
         }
     });
     apply_helm_values(&mut helm_values, cfg);
@@ -1176,6 +1214,7 @@ pub(crate) fn mandatory_services(
     service_vpc_slots: ServiceVpcSlots,
     node_auth: &NodeAuthConfig,
     ewethers_config: Option<&EwEthersConfig>,
+    multi_cluster_support: bool,
 ) -> Vec<ServiceDefinition> {
     // Slot listeners attach directly to their own bridge, so each needs its own NAD.
     let mut dhcp = dhcp_server_service(&resolved.base.dhcp_server, interfaces);
@@ -1192,20 +1231,50 @@ pub(crate) fn mandatory_services(
             .expect("DPU agent has generated Helm values")["xplaneMaintenance"] =
             serde_json::json!({ "enabled": true });
     }
-    let mut service_vec = vec![
-        dts_service(&resolved.base.dts),
-        doca_hbn_service(&resolved.base.doca_hbn, interfaces, service_vpc_slots),
-        dhcp,
-        agent,
-        // Not `node_auth.enabled` directly: an operator staging a disable
-        // moves fmds off tokens first, while the API still accepts them.
-        fmds_service(
-            &resolved.base.fmds,
-            interfaces,
-            node_auth.fmds_use_node_tokens(),
-        ),
-        otelcol_service(&resolved.base.otel),
-    ];
+    // Not `node_auth.enabled` directly: an operator staging a disable
+    // moves fmds off tokens first, while the API still accepts them.
+    let mut fmds = fmds_service(
+        &resolved.base.fmds,
+        interfaces,
+        node_auth.fmds_use_node_tokens(),
+    );
+    let mut otel = otelcol_service(&resolved.base.otel);
+    let naming_values = serde_json::json!({
+        "multiClusterSupport": multi_cluster_support
+    });
+    // Apply one naming mode after service overrides so publishers and clients stay aligned.
+    for service in [&mut dhcp, &mut agent, &mut fmds, &mut otel] {
+        merge_helm_values(
+            service
+                .helm_values
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("NICo services have generated Helm values"),
+            naming_values
+                .as_object()
+                .expect("naming values are an object"),
+        );
+    }
+    let mut hbn = doca_hbn_service(&resolved.base.doca_hbn, interfaces, service_vpc_slots);
+    let mut dts = dts_service(&resolved.base.dts);
+    let external_naming_values = serde_json::json!({
+        "service": {
+            "nameSource": if multi_cluster_support { "dpuService" } else { "release" }
+        }
+    });
+    for service in [&mut hbn, &mut dts] {
+        merge_helm_values(
+            service
+                .helm_values
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("HBN and DTS services have generated Helm values"),
+            external_naming_values
+                .as_object()
+                .expect("external naming values are an object"),
+        );
+    }
+    let mut service_vec = vec![dts, hbn, dhcp, agent, fmds, otel];
 
     for (service, cfg) in &resolved.extra {
         match service {
@@ -1258,28 +1327,27 @@ mod tests {
         .cloned();
 
         // Use fixed chart metadata so these tests isolate reconciliation behavior.
-        platform_service_vpc_ipv4(&config, TEST_PLATFORM_HELM_VERSION)
+        platform_service_vpc(&config, TEST_PLATFORM_HELM_VERSION)
             .expect("managed platform configuration must be valid")
             .expect("an explicit control value must produce a platform release")
     }
 
-    /// Verifies every valid IPv4-control omission bypasses packaged-chart validation and preserves
-    /// the network values supplied to DPUDeployment releases, so an unmanaged upgrade introduces no
-    /// platform settings.
+    /// Verifies family-control omission bypasses packaged-chart validation and preserves legacy
+    /// IPv4 network values, so an unmanaged upgrade introduces no platform settings.
     #[test]
-    fn platform_service_vpc_ipv4_omission_preserves_legacy_configuration() {
+    fn platform_service_vpc_omission_preserves_legacy_configuration() {
         value_scenarios!(
-            run = |extra_helm_values: Option<serde_json::Map<String, serde_json::Value>>| {
-                // Retain the exact unmanaged network value for comparison with deployment output.
-                let expected_networks = extra_helm_values
-                    .as_ref()
-                    .and_then(|values| values.get("serviceVpcNetworks"))
-                    .cloned();
+            run = |(extra_helm_values, expected_networks): (
+                Option<serde_json::Map<String, serde_json::Value>>,
+                Option<serde_json::Value>,
+            )| {
                 // Simulate a build without Helm metadata so omission must bypass version validation.
                 let mut config = default_dhcp_server_service();
                 config.extra_helm_values = extra_helm_values;
+
+                // Resolve unmanaged inputs and render deployment values without packaged metadata.
                 let platform_is_unmanaged =
-                    matches!(platform_service_vpc_ipv4(&config, ""), Ok(None));
+                    matches!(platform_service_vpc(&config, ""), Ok(None));
                 let deployment = dhcp_server_service(&config, &[]);
                 let actual_networks = deployment
                     .helm_values
@@ -1287,37 +1355,43 @@ mod tests {
                     .and_then(|values| values.get("serviceVpcNetworks"))
                     .cloned();
 
+                // Check that platform omission preserves the predecessor-compatible network values.
                 platform_is_unmanaged && actual_networks == expected_networks
             };
             "valid omission preserves unmanaged configurations" {
                 // Preserve legacy configuration when the complete network block is absent.
-                None => true,
-                // Preserve an IPv6-only overlay because it does not opt into IPv4 platform
-                // management.
-                Some(
-                    serde_json::json!({
-                        "serviceVpcNetworks": {
-                            "ipv6": {
-                                "enabled": true,
+                (None, None) => true,
+                // An empty IPv6 object must not manage the platform or reach predecessor charts.
+                (
+                    Some(
+                        serde_json::json!({
+                            "serviceVpcNetworks": {
+                                "ipv6": {}
                             }
-                        }
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone()
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                    ),
+                    Some(serde_json::json!({})),
                 ) => true,
                 // Preserve partial IPv4 values until the Boolean enabled control is supplied.
-                Some(
-                    serde_json::json!({
-                        "serviceVpcNetworks": {
-                            "ipv4": {
-                                "name": SERVICE_VPC_IPV4_NAD_NAME,
+                (
+                    Some(
+                        serde_json::json!({
+                            "serviceVpcNetworks": {
+                                "ipv4": {
+                                    "name": SERVICE_VPC_IPV4_NAD_NAME,
+                                }
                             }
-                        }
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone()
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                    ),
+                    Some(serde_json::json!({
+                        "ipv4": { "name": SERVICE_VPC_IPV4_NAD_NAME },
+                    })),
                 ) => true,
             }
         );
@@ -1340,7 +1414,7 @@ mod tests {
         .cloned();
 
         // Reject the configuration before any Kubernetes reconciliation can begin.
-        let error = platform_service_vpc_ipv4(&config, "")
+        let error = platform_service_vpc(&config, "")
             .expect_err("managed platform releases require a packaged chart version");
         assert!(matches!(error, DpfError::ConfigError(_)));
     }
@@ -1348,7 +1422,7 @@ mod tests {
     /// Verifies malformed management paths fail locally because treating them as omission could
     /// silently leave a previously enabled platform NAD unchanged.
     #[test]
-    fn platform_service_vpc_ipv4_rejects_malformed_management_values() {
+    fn platform_service_vpc_rejects_malformed_management_values() {
         /// Carries one malformed Helm overlay and the diagnostic path it must identify.
         struct MalformedValue {
             extra_helm_values: serde_json::Value,
@@ -1371,7 +1445,7 @@ mod tests {
 
                 // Require the diagnostic to identify the malformed configuration path.
                 matches!(
-                    platform_service_vpc_ipv4(&config, TEST_PLATFORM_HELM_VERSION),
+                    platform_service_vpc(&config, TEST_PLATFORM_HELM_VERSION),
                     Err(DpfError::ConfigError(message)) if message.contains(expected_path)
                 )
             };
@@ -1402,8 +1476,84 @@ mod tests {
                     }),
                     expected_path: "serviceVpcNetworks.ipv4.enabled",
                 } => true,
+                // Reject malformed IPv6 management even when IPv4 has already enabled the release.
+                MalformedValue {
+                    extra_helm_values: serde_json::json!({
+                        "serviceVpcNetworks": {
+                            "ipv4": { "enabled": true },
+                            "ipv6": { "enabled": "true" },
+                        }
+                    }),
+                    expected_path: "serviceVpcNetworks.ipv6.enabled",
+                } => true,
+                // IPv6-only management must not silently ignore a scalar family block.
+                MalformedValue {
+                    extra_helm_values: serde_json::json!({
+                        "serviceVpcNetworks": { "ipv6": true }
+                    }),
+                    expected_path: "serviceVpcNetworks.ipv6",
+                } => true,
             }
         );
+    }
+
+    /// Verifies either family controls the same release while deployment overrides cannot acquire
+    /// either NAD, preventing IPv6 enablement from creating a competing IPv4 runtime.
+    #[test]
+    fn platform_service_vpc_families_share_one_release() {
+        for (scenario, networks) in [
+            // IPv6-only enablement must manage the release even without an IPv4 switch.
+            (
+                "IPv6 only",
+                serde_json::json!({ "ipv6": { "enabled": true } }),
+            ),
+            // Dual-family values must retain IPv4 while adding the separate IPv6 NAD.
+            (
+                "mixed families",
+                serde_json::json!({
+                    "ipv4": { "enabled": true }, "ipv6": { "enabled": true },
+                }),
+            ),
+            // Explicit IPv6 disablement must still reconcile the release for pruning.
+            (
+                "IPv6 disabled",
+                serde_json::json!({ "ipv6": { "enabled": false } }),
+            ),
+        ] {
+            // Vary only family management so chart identity and suppression remain comparable.
+            let mut config = default_dhcp_server_service();
+            config.extra_helm_values = serde_json::json!({ "serviceVpcNetworks": networks })
+                .as_object()
+                .cloned();
+
+            // The platform retains the requested family values while suppressing the DHCP server.
+            let platform = platform_service_vpc(&config, TEST_PLATFORM_HELM_VERSION)
+                .expect(scenario)
+                .expect("explicit family control");
+            let values = platform.helm_chart.values.expect("platform Helm values");
+            assert_eq!(platform.name, PLATFORM_SERVICE_VPC_NAME, "{scenario}");
+            assert_eq!(values["serviceVpcNetworks"], networks, "{scenario}");
+            assert_eq!(values["serviceDaemonSet"]["enabled"], false, "{scenario}");
+
+            // Build deployment values separately because only the stable release configures NADs.
+            let deployment = dhcp_server_service(&config, &[]);
+            let values = deployment.helm_values.expect("deployment Helm values");
+
+            // Check predecessor compatibility while preserving IPv4 omission and explicit false.
+            assert!(
+                values["serviceVpcNetworks"].get("ipv6").is_none(),
+                "{scenario}"
+            );
+            let enabled = &values["serviceVpcNetworks"]["ipv4"]["enabled"];
+            if networks.get("ipv4").is_some() {
+                assert_eq!(enabled, false, "{scenario}");
+            } else {
+                assert!(
+                    values["serviceVpcNetworks"].get("ipv4").is_none(),
+                    "{scenario}"
+                );
+            }
+        }
     }
 
     /// Pins the fixed platform release identity plus its placement, security, service identity, and
@@ -1493,7 +1643,7 @@ mod tests {
 
         value_scenarios!(
             run = |observation| matches!(
-                verify_platform_service_vpc_ipv4(&observation, &desired),
+                verify_platform_service_vpc(&observation, &desired),
                 Err(DpfError::InvalidState(_))
             );
             "forbidden platform-service state is rejected" {
@@ -1522,11 +1672,12 @@ mod tests {
     /// Verifies the stable platform release preserves the configured repository and sibling
     /// DaemonSet settings, uses Core's packaged chart, and suppresses only the NICo DHCP server
     /// while deployment DHCP remains pinned, preventing mirror bypass, deployment drift, and a
-    /// second server without discarding supported DHCP CNI daemon configuration.
+    /// second server without discarding supported DHCP CNI daemon configuration. IPv6 enablement
+    /// must remain exclusive to the platform values because predecessor schemas reject its key.
     #[test]
-    fn platform_service_vpc_ipv4_uses_packaged_chart_and_suppresses_workload_overlay() {
+    fn platform_service_vpc_uses_packaged_chart_and_suppresses_workload_overlay() {
         // Route both releases through a nondefault mirror, pin the deployment chart, and attempt to
-        // enable the stable NAD and DHCP server while supplying one sibling DaemonSet setting.
+        // enable both stable NADs and the DHCP server while supplying one sibling DaemonSet setting.
         let mut config = default_dhcp_server_service();
         config.helm_repo_url = "oci://mirror.example.test/nico".to_string();
         config.helm_chart = "legacy-dhcp-server".to_string();
@@ -1541,6 +1692,9 @@ mod tests {
             "serviceVpcNetworks": {
                 "ipv4": {
                     "enabled": true,
+                },
+                "ipv6": {
+                    "enabled": true, // Exercise IPv6 management with a predecessor deployment pin.
                 }
             }
         })
@@ -1549,7 +1703,7 @@ mod tests {
 
         // Build both releases from the same top-level service configuration.
         let deployment = dhcp_server_service(&config, &[]);
-        let platform = platform_service_vpc_ipv4(&config, TEST_PLATFORM_HELM_VERSION)
+        let platform = platform_service_vpc(&config, TEST_PLATFORM_HELM_VERSION)
             .expect("platform configuration must be valid")
             .expect("explicit enablement must produce a platform release");
 
@@ -1566,8 +1720,18 @@ mod tests {
             .expect("stable platform Helm values");
         assert_eq!(platform_values["serviceDaemonSet"]["enabled"], false);
         assert_eq!(
+            platform_values["serviceVpcNetworks"]["ipv6"]["enabled"],
+            true
+        );
+        assert_eq!(
             platform_values["serviceDaemonSet"]["annotations"]["example.com/platform"],
             "retained"
+        );
+
+        // The predecessor family schema rejects an IPv6 key even when its enabled value is false.
+        assert_eq!(
+            deployment.helm_values.expect("deployment Helm values")["serviceVpcNetworks"],
+            serde_json::json!({ "ipv4": { "enabled": false } }),
         );
     }
 
@@ -1590,7 +1754,7 @@ mod tests {
         .cloned();
 
         // Build the stable release and both deployment-owned DHCP definitions through Core.
-        let platform = platform_service_vpc_ipv4(
+        let platform = platform_service_vpc(
             &config.resolved_mandatory_services().dhcp_server,
             TEST_PLATFORM_HELM_VERSION,
         )
@@ -1662,7 +1826,7 @@ mod tests {
 
         // Resolve the top-level platform release and both deployment releases fed by the BF3
         // replacement.
-        let platform = platform_service_vpc_ipv4(
+        let platform = platform_service_vpc(
             &config.resolved_mandatory_services().dhcp_server,
             TEST_PLATFORM_HELM_VERSION,
         )
@@ -1711,7 +1875,7 @@ mod tests {
         dpf_sdk.expect_delete_dpu_service().times(0);
 
         // Reconcile the absent stable release.
-        reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired)
+        reconcile_platform_service_vpc(&dpf_sdk, &desired)
             .await
             .expect("missing platform release must be created");
     }
@@ -1738,7 +1902,7 @@ mod tests {
         dpf_sdk.expect_delete_dpu_service().times(0);
 
         // Reconcile the missing stable platform release through the failed create.
-        let error = reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired)
+        let error = reconcile_platform_service_vpc(&dpf_sdk, &desired)
             .await
             .expect_err("non-conflict create failure must stop reconciliation");
 
@@ -1801,7 +1965,7 @@ mod tests {
             dpf_sdk.expect_delete_dpu_service().times(0);
 
             // Reconcile through the conflict and check the ownership-specific outcome.
-            let result = reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired).await;
+            let result = reconcile_platform_service_vpc(&dpf_sdk, &desired).await;
             match (expected, result) {
                 (Expected::Accepted, Ok(())) => {}
                 (Expected::InvalidState, Err(DpfError::InvalidState(_))) => {}
@@ -1836,7 +2000,7 @@ mod tests {
         dpf_sdk.expect_delete_dpu_service().times(0);
 
         // Reject the collision before any create, patch, or delete can adopt the object.
-        let error = reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired)
+        let error = reconcile_platform_service_vpc(&dpf_sdk, &desired)
             .await
             .expect_err("foreign platform release must be rejected");
         assert!(matches!(error, DpfError::InvalidState(_)));
@@ -1860,7 +2024,7 @@ mod tests {
         dpf_sdk.expect_delete_dpu_service().times(0);
 
         // Reject the identity drift before any mutation can repurpose the existing DPUService.
-        let error = reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired)
+        let error = reconcile_platform_service_vpc(&dpf_sdk, &desired)
             .await
             .expect_err("immutable platform identity drift must be rejected");
         assert!(matches!(error, DpfError::InvalidState(_)));
@@ -1927,7 +2091,7 @@ mod tests {
         dpf_sdk.expect_delete_dpu_service().times(0);
 
         // Patch the stable release using the observed resource-version fence.
-        reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired)
+        reconcile_platform_service_vpc(&dpf_sdk, &desired)
             .await
             .expect("owned platform release must update in place");
     }
@@ -1958,7 +2122,7 @@ mod tests {
         dpf_sdk.expect_delete_dpu_service().times(0);
 
         // Reconcile the mutable drift through the failed patch.
-        let error = reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired)
+        let error = reconcile_platform_service_vpc(&dpf_sdk, &desired)
             .await
             .expect_err("non-conflict patch failure must stop reconciliation");
 
@@ -2037,7 +2201,7 @@ mod tests {
             dpf_sdk.expect_delete_dpu_service().times(0);
 
             // Reconcile through the conflict and check the refreshed mutable state.
-            let result = reconcile_platform_service_vpc_ipv4(&dpf_sdk, &desired).await;
+            let result = reconcile_platform_service_vpc(&dpf_sdk, &desired).await;
             match (expected, result) {
                 (Expected::Accepted, Ok(())) => {}
                 (Expected::InvalidState, Err(DpfError::InvalidState(_))) => {}
@@ -2059,6 +2223,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn service_readiness_labels() {
+        let interfaces = build_dpu_interfaces_vec();
+        let bootstrap_ca = DpfDpuAgentBootstrapCa::default();
+        value_scenarios!(
+            run = |service: ServiceDefinition| {
+                let configuration = build_service_configuration(&service, TEST_NS, "", &BTreeMap::new());
+                let configuration = serde_json::to_value(configuration).expect("serialize service configuration");
+                configuration.pointer("/spec/serviceConfiguration/metadata/labels").cloned()
+            };
+            "boot-critical services carry the DPUService label" {
+                dpu_agent_service(&default_dpu_agent_service(), &bootstrap_ca) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+                doca_hbn_service(
+                    &default_doca_hbn_service(),
+                    &interfaces,
+                    ServiceVpcSlots::default(),
+                ) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+            }
+            "other services retain their default criticality" {
+                dhcp_server_service(&default_dhcp_server_service(), &interfaces) => None,
+                fmds_service(&default_fmds_service(), &interfaces, false) => None,
+            }
+        );
     }
 
     #[test]
@@ -2174,6 +2363,7 @@ mod tests {
                 service_vpc_slots,
                 &NodeAuthConfig::default(),
                 None,
+                config.multi_cluster_support,
             );
             carbide_dpf::InitDpfResourcesConfigBuilder::default()
                 .deployment_type(DpuDeploymentType::Bf3)
@@ -2611,6 +2801,7 @@ mod tests {
             ServiceVpcSlots::default(),
             &NodeAuthConfig::default(),
             Some(&ewethers_config),
+            false,
         )
         .into_iter()
         .find(|service| service.name == DPU_AGENT_SERVICE_NAME)
@@ -2688,6 +2879,25 @@ mod tests {
     fn weave_flow_controller_service_emits_underlay_config_values() {
         let svc =
             doca_weave_flow_controller_service(&default_doca_weave_flow_controller_service(), None);
+        let template = build_service_template(&svc, TEST_NS, "bf4astra");
+        let template_values = template
+            .spec
+            .helm_chart
+            .values
+            .expect("Helm values must be set");
+        assert_eq!(
+            template_values["weaveFlowController"]["containers"]["weaveFlowController"]["env"],
+            serde_json::json!([{ "name": "ENABLE_OVS_METRICS", "value": "true" }])
+        );
+        let configuration =
+            build_service_configuration(&svc, TEST_NS, "bf4astra", &BTreeMap::new());
+        let configuration_value = serde_json::to_value(&configuration)
+            .expect("DPUServiceConfiguration must serialize to JSON");
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["weaveFlowController"]
+                ["containers"]["weaveFlowController"]["env"]
+                .is_null()
+        );
         let helm_values = svc.helm_values.expect("helm_values must be set");
         assert_eq!(
             helm_values["weaveFlowController"]["containers"]["weaveFlowController"]["image"]["repository"],
@@ -2712,8 +2922,8 @@ mod tests {
             11
         );
         let underlay = &config["weaveFlowController"]["underlayConfigMapData"];
-        assert_eq!(underlay["softwarePlaneIDBitLength"], 8);
-        assert_eq!(underlay["railIDBitLength"], 4);
+        assert_eq!(underlay["softwarePlaneIDBitLength"], 2);
+        assert_eq!(underlay["railIDBitLength"], 3);
 
         let interfaces = config["weaveFlowController"]["underlayConfigMapData"]["interfaces"]
             .as_array()
@@ -2726,6 +2936,43 @@ mod tests {
         assert_eq!(
             interfaces.as_slice(),
             weave_flow_controller_underlay_interfaces().as_slice()
+        );
+    }
+
+    #[test]
+    fn weave_flow_controller_service_preserves_site_environment() {
+        let env = serde_json::json!([
+            { "name": "ENABLE_OVS_METRICS", "value": "false" },
+            { "name": "DHCP_GRPC_TARGET", "value": "unix:///run/site/dhcp.sock" }
+        ]);
+        let mut cfg = default_doca_weave_flow_controller_service();
+        cfg.extra_helm_values = serde_json::json!({
+            "weaveFlowController": {
+                "containers": { "weaveFlowController": { "env": env } }
+            }
+        })
+        .as_object()
+        .cloned();
+        let svc = doca_weave_flow_controller_service(&cfg, None);
+        let template = build_service_template(&svc, TEST_NS, "bf4astra");
+        let values = template
+            .spec
+            .helm_chart
+            .values
+            .expect("Helm values must be set");
+        assert_eq!(
+            values["weaveFlowController"]["containers"]["weaveFlowController"]["env"],
+            env
+        );
+
+        let configuration =
+            build_service_configuration(&svc, TEST_NS, "bf4astra", &BTreeMap::new());
+        let configuration_value = serde_json::to_value(&configuration)
+            .expect("DPUServiceConfiguration must serialize to JSON");
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["weaveFlowController"]
+                ["containers"]["weaveFlowController"]["env"]
+                .is_null()
         );
     }
 
@@ -2755,6 +3002,7 @@ mod tests {
             ServiceVpcSlots::default(),
             &NodeAuthConfig::default(),
             Some(&ewethers_config),
+            false,
         )
         .into_iter()
         .find(|service| service.name == DOCA_WEAVE_FLOW_CONTROLLER_SERVICE_NAME)
@@ -2943,6 +3191,34 @@ mod tests {
 
     // ---- xplane manifest generation ----
 
+    #[test]
+    fn xplane_telemetry_can_be_disabled_by_site_override() {
+        let mut cfg = default_doca_xplane_service();
+        cfg.extra_helm_values = serde_json::json!({
+            "features": { "telemetry": { "dts_telemetry": false } }
+        })
+        .as_object()
+        .cloned();
+        let svc = doca_xplane_service(&cfg);
+        let template = build_service_template(&svc, TEST_NS, "bf4astra");
+        let values = template
+            .spec
+            .helm_chart
+            .values
+            .expect("Helm values must be set");
+        assert_eq!(values["features"]["telemetry"]["dts_telemetry"], false);
+
+        let configuration =
+            build_service_configuration(&svc, TEST_NS, "bf4astra", &BTreeMap::new());
+        let configuration_value = serde_json::to_value(&configuration)
+            .expect("DPUServiceConfiguration must serialize to JSON");
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["features"]
+                ["telemetry"]
+                .is_null()
+        );
+    }
+
     /// Exercises `default_doca_xplane_service` end to end: renders the xplane
     /// `ServiceDefinition` into its `DPUServiceTemplate` and
     /// `DPUServiceConfiguration` CRs, serializes both to YAML, and writes the
@@ -2985,6 +3261,11 @@ mod tests {
             Some(cfg.docker_repo_url.as_str())
         );
         assert_eq!(image["tag"].as_str(), Some(cfg.docker_image_tag.as_str()));
+        assert_eq!(
+            template_value["spec"]["helmChart"]["values"]["features"]["telemetry"]["dts_telemetry"]
+                .as_bool(),
+            Some(true)
+        );
 
         let configuration_value: serde_yaml::Value =
             serde_yaml::from_str(&configuration_yaml).expect("configuration YAML must be valid");
@@ -2995,6 +3276,11 @@ mod tests {
         assert_eq!(
             configuration_value["spec"]["deploymentServiceName"].as_str(),
             Some(DOCA_XPLANE_SERVICE_NAME)
+        );
+        assert!(
+            configuration_value["spec"]["serviceConfiguration"]["helmChart"]["values"]["features"]
+                ["telemetry"]
+                .is_null()
         );
 
         // Persist the manifests so they can be inspected outside the test run.
@@ -3037,6 +3323,7 @@ mod tests {
                 ServiceVpcSlots::default(),
                 node_auth,
                 None,
+                false,
             )
             .into_iter()
             .find(|s| s.name == FMDS_SERVICE_NAME)

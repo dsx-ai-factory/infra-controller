@@ -19,7 +19,9 @@ use ::rpc::errors::RpcDataConversionError;
 use ::rpc::forge::{self as rpc, HealthReportEntry};
 use db::{ObjectColumnFilter, power_shelf as db_power_shelf};
 use health_report::HealthReportApplyMode;
+use itertools::Itertools;
 use model::bmc_suppression::BmcSuppressionSubsystem;
+use model::machine_interface::InterfaceType;
 use model::metadata::Metadata;
 use tonic::{Request, Response, Status};
 
@@ -32,18 +34,11 @@ pub(crate) async fn find_power_shelf(
     request: Request<rpc::PowerShelfQuery>,
 ) -> Result<Response<rpc::PowerShelfList>, Status> {
     let query = request.into_inner();
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
 
     // Handle ID search (takes precedence)
     let power_shelf_list = if let Some(id) = query.power_shelf_id {
         db_power_shelf::find_by(
-            &mut txn,
+            api.pg_pool(),
             db::ObjectColumnFilter::One(db_power_shelf::IdColumn, &id),
         )
         .await
@@ -53,7 +48,7 @@ pub(crate) async fn find_power_shelf(
     } else if let Some(name) = query.name {
         // Handle name search
         db_power_shelf::find_by(
-            &mut txn,
+            api.pg_pool(),
             db::ObjectColumnFilter::One(db_power_shelf::NameColumn, &name),
         )
         .await
@@ -63,7 +58,7 @@ pub(crate) async fn find_power_shelf(
     } else {
         // No filter - return all
         db_power_shelf::find_by(
-            &mut txn,
+            api.pg_pool(),
             db::ObjectColumnFilter::<db_power_shelf::IdColumn>::All,
         )
         .await
@@ -71,10 +66,6 @@ pub(crate) async fn find_power_shelf(
             message: format!("Failed to find power shelf: {}", e),
         })?
     };
-
-    txn.commit().await.map_err(|e| CarbideError::Internal {
-        message: format!("Failed to commit transaction: {}", e),
-    })?;
 
     let power_shelves = convert_power_shelves(power_shelf_list)?;
 
@@ -130,9 +121,9 @@ pub(crate) async fn decommission_power_shelf(
         if !assigned_hosts.is_empty() {
             let assignments = assigned_hosts
                 .iter()
-                .map(|(machine_id, instance_id)| format!("{machine_id} ({instance_id})"))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .format_with(", ", |(machine_id, instance_id), f| {
+                    f(&format_args!("{machine_id} ({instance_id})"))
+                });
             return Err(CarbideError::FailedPrecondition(format!(
                 "power shelf {power_shelf_id} cannot be decommissioned while managed hosts in rack {rack_id} are assigned to instances: {assignments}"
             ))
@@ -180,16 +171,11 @@ pub(crate) async fn find_by_ids(
         );
     }
 
-    let mut txn = api.txn_begin().await?;
-
     let power_shelf_list = db_power_shelf::find_by(
-        &mut txn,
+        api.pg_pool(),
         ObjectColumnFilter::List(db_power_shelf::IdColumn, &power_shelf_ids),
     )
     .await?;
-
-    txn.rollback_or_log("read-only load of power shelves by id")
-        .await;
 
     let power_shelves = convert_power_shelves(power_shelf_list)?;
 
@@ -211,13 +197,9 @@ pub(crate) async fn delete_power_shelf(
         }
     };
 
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
+    let mut txn = api.txn_begin().await.map_err(|e| CarbideError::Internal {
+        message: format!("Database error: {}", e),
+    })?;
 
     let mut power_shelf_list = db_power_shelf::find_by(
         &mut txn,
@@ -250,8 +232,8 @@ pub(crate) async fn delete_power_shelf(
     Ok(Response::new(rpc::PowerShelfDeletionResult {}))
 }
 
-/// Force deletes a power shelf and optionally its associated interfaces
-/// and BMC suppressions from the database.
+/// Force deletes a power shelf and its explored BMC endpoints, optionally deleting
+/// its associated interfaces and BMC suppressions from the database.
 /// Unlike `delete_power_shelf` (soft delete), this immediately hard-deletes the power shelf
 /// while retaining its state history.
 pub(crate) async fn admin_force_delete_power_shelf(
@@ -276,18 +258,29 @@ pub(crate) async fn admin_force_delete_power_shelf(
             id: power_shelf_id.to_string(),
         })?;
 
+    let interfaces = db::machine_interface::find_by(
+        &mut txn,
+        ObjectColumnFilter::One(db::machine_interface::PowerShelfIdColumn, &power_shelf_id),
+    )
+    .await
+    .map_err(CarbideError::from)?;
+    let bmc_addresses = interfaces
+        .iter()
+        .filter(|interface| interface.interface_type == InterfaceType::Bmc)
+        .flat_map(|interface| interface.addresses.iter().copied())
+        .collect::<Vec<_>>();
+    db::explored_endpoints::delete_many(&mut txn, &bmc_addresses)
+        .await
+        .map_err(CarbideError::from)?;
+
     let mut interfaces_deleted: u32 = 0;
     if request.delete_interfaces {
-        let interface_ids =
-            db::machine_interface::find_ids_by_power_shelf_id(&mut txn, &power_shelf_id)
-                .await
-                .map_err(CarbideError::from)?;
-        for interface_id in &interface_ids {
-            db::machine_interface::delete(interface_id, &mut txn, false)
+        for interface in &interfaces {
+            db::machine_interface::delete(&interface.id, &mut txn, false)
                 .await
                 .map_err(CarbideError::from)?;
         }
-        interfaces_deleted = interface_ids.len() as u32;
+        interfaces_deleted = interfaces.len() as u32;
     }
 
     if request.delete_bmc_suppressions {
@@ -448,10 +441,8 @@ pub(crate) async fn find_power_shelf_state_histories(
         );
     }
 
-    let mut txn = api.txn_begin().await?;
-
     let results = db::state_history::find_by_object_ids(
-        &mut txn,
+        api.pg_pool(),
         db::state_history::StateHistoryTableId::PowerShelf,
         &power_shelf_ids,
     )
@@ -467,8 +458,6 @@ pub(crate) async fn find_power_shelf_state_histories(
             },
         );
     }
-
-    txn.commit().await?;
 
     Ok(tonic::Response::new(response))
 }
@@ -551,15 +540,7 @@ pub(crate) async fn list_power_shelf_health_reports(
         .power_shelf_id
         .ok_or_else(|| CarbideError::MissingArgument("power_shelf_id"))?;
 
-    let mut conn = api
-        .database_connection
-        .acquire()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
-
-    let power_shelf = db_power_shelf::find_by_id(&mut conn, &power_shelf_id)
+    let power_shelf = db_power_shelf::find_by_id(&api.database_connection, &power_shelf_id)
         .await
         .map_err(CarbideError::from)?
         .ok_or_else(|| CarbideError::NotFoundError {

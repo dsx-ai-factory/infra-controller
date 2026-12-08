@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use bmc_platform::{
     BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
 };
+use mac_address::MacAddress;
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::Bmc;
 use nv_redfish::schema::computer_system::BootUpdate;
@@ -16,7 +17,8 @@ use crate::boot_order::nvidia::{
 };
 use crate::boot_order::standard::StandardBootOrder;
 use crate::boot_order::support::{
-    RedfishBootOrderExt as _, boot_order, display_name, listed_options, persistent_device,
+    RedfishBootOrderExt as _, boot_order, compact_mac, display_name, listed_options,
+    matches_http_ipv4_device_path, persistent_device, uefi_device_path,
 };
 
 /// NVIDIA GB200 and GB300 tray boot behavior.
@@ -27,33 +29,17 @@ use crate::boot_order::support::{
 pub(crate) struct Gbx00BootOrder;
 
 /// Whether `option` is the UEFI HTTP IPv4 boot option of the interface with
-/// `mac`: its device path has the interface's `MAC(...)` node and ends in an
-/// `IPv4(...)` node followed by a `Uri(...)` node, which PXE options lack.
+/// `mac`: every instance in its device path identifies the interface's
+/// `MAC(...)` node and ends in `IPv4(...)`, optional `Dns(...)`, and `Uri(...)`.
 /// Firmware that reports no device path is matched by the start of its name.
 fn is_http_option_for<B: Bmc>(option: &BootOption<B>, mac: &str) -> bool {
-    let mac = mac.replace([':', '-'], "");
-    if mac.len() != 12 || !mac.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let Ok(mac) = mac.parse::<MacAddress>() else {
         return false;
+    };
+    if let Some(path) = uefi_device_path(option) {
+        return matches_http_ipv4_device_path(path, mac);
     }
-    let path: Option<&str> = option.uefi_device_path().map(|path| *path.inner());
-    let Some(path) = path.filter(|path| !path.is_empty()) else {
-        return display_name(option).starts_with(&http_option_name(&mac));
-    };
-    // Split before the URI so slashes in an explicit URL do not split nodes.
-    let Some((network, uri)) = path.split_once("/Uri(") else {
-        return false;
-    };
-    let ipv4 = network
-        .rsplit('/')
-        .next()
-        .is_some_and(|node| node.starts_with("IPv4(") && node.ends_with(')'));
-    let mac_node = network.split('/').any(|node| {
-        node.strip_prefix("MAC(")
-            .and_then(|node| node.strip_suffix(')'))
-            .and_then(|node| node.split_once(','))
-            .is_some_and(|(address, _)| address.eq_ignore_ascii_case(&mac))
-    });
-    ipv4 && mac_node && uri.ends_with(')')
+    display_name(option).starts_with(&http_option_name(&compact_mac(mac)))
 }
 
 /// Writes the boot order with `option` moved to the front.

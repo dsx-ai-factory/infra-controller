@@ -294,6 +294,7 @@ fn grpc_response(
             trailers.insert("grpc-status", header::HeaderValue::from_static("0"));
         }
         Err(error) => {
+            trailers = error.metadata().clone().into_headers();
             trailers.insert("grpc-status", (error.code() as i32).into());
             trailers.insert(
                 "grpc-message",

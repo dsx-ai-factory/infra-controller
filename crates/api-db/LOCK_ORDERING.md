@@ -1,14 +1,13 @@
 # Machine Network Write Locks
 
-This reference describes network configuration persistence, Discovery, and IPv6
-loopback backfill. Each caller retains its locks until its transaction commits
-or rolls back. These protocols do not establish a global order for all Machine
-lifecycle operations.
+This reference covers network configuration persistence, VPC-DPU loopback
+rendering, Discovery, and IPv6 loopback backfill. Each caller retains its locks
+until its transaction commits or rolls back. These protocols do not establish a
+global order for all Machine lifecycle operations.
 
 ## Network Configuration Persistence
 
-`machine::try_update_network_config`, `try_update_network_config_for_created`,
-and the private `try_update_network_config_unless_force_deleting` share
+`machine::try_update_network_config` and `try_update_network_config_for_created` share
 `try_update_network_config_inner`. They borrow the caller's transaction.
 
 The first statement conditionally updates the target's configuration and
@@ -44,6 +43,79 @@ controller network/reset handling, primary-interface changes, VPC peering,
 force-delete preparation, site-prefix changes, admin-interface repair, and
 quarantine updates. These callers share the persistence helper; this reference
 does not extend the nonblocking policy to host targets.
+
+## VPC-DPU Loopback Rendering
+
+`GetManagedHostNetworkConfig` takes the shared routing advisory before reading
+the DPU configuration. When a provider address is missing, Core tries the host
+and its DPUs in machine ID order with `FOR UPDATE SKIP LOCKED`. It captures the
+DPU's creation time and commits before calling the provider.
+
+After the provider replies, Core resolves the requesting DPU's non-BMC host link.
+It takes shared locks in ID order with `FOR SHARE SKIP LOCKED` on every interface
+owned by that host or attached to the requesting DPU, then tries the machine
+group using that exact host ID. The lock set includes unowned and BMC interfaces:
+changing only their ownership or type need not recheck an unchanged DPU foreign
+key. Core checks the complete interface ID set again, requires the non-BMC host
+link to remain present, and rejects another host attachment before reloading the
+snapshot by the locked host ID. Machine foreign-key locks prevent another row
+from entering the checked set after that check. This protects both
+the requesting DPU's host link and the address-bearing primary Admin interface,
+including a primary host NIC that is not DPU-backed. Address assignment and
+Discovery cannot move or replace those links through attachment.
+
+Both passes hold the shared routing advisory while reading the VPC configuration.
+Validation rejects directly forbidden overlaps first. For remaining overlap
+pairs, it locks the VPC rows to check routing isolation. It only checks and locks
+VNI ownership if the isolation check passes.
+The initial pass runs that check before trying the machine group. On a provider
+reload, Core holds the interface and machine locks first. A busy sibling DPU
+can therefore require a later poll. Inserting the loopback association also
+takes foreign-key locks on the DPU and VPC until commit. All replicas use the
+same saved backend binding for this pool. Switching a live binding would need
+a migration that accounts for these different lock orders.
+
+A tenant or service attachment also locks the Instance
+with `FOR SHARE SKIP LOCKED` and checks its deletion state, network configuration,
+and extension services. When an explicit tenant device locator selects the
+prepared pair, Core then tries a shared lock on the host's `machine_topologies`
+row and recomputes that DPU's locator with the rendered, locked interfaces.
+Insecure Discovery can replace NIC topology without an interface lock; this
+check rejects a changed locator and retains the topology through attachment.
+The host Machine lock prevents insertion of a missing topology row through its
+foreign key. These topology locks are nonblocking too. Integrated takes the
+Instance lock when allocating a missing service loopback. A busy group,
+topology, or changed Instance ends the attempt.
+
+Core rechecks the DPU's creation time before marking the allocation attached
+in the transaction that inserts the DPU-VPC association. If the first render
+sees the host or DPU in `ForceDeletion`, Core reloads the configuration under
+the machine locks before requesting an address. Both machines must be in
+`ForceDeletion`, the host must have selected Admin networking with
+`force_delete_requires_admin_ack` set to true, and this DPU must still owe an
+acknowledgement for the host configuration version.
+
+The DPU can need its Admin loopback for that acknowledgement. If the
+force-delete caller allowed orphaned DPF resources, a secondary DPU can still
+render a service port. If that port selects a new grant, Core locks the
+Instance and checks that the active attachment belongs to this DPU before
+requesting the address and again before attaching it. A port that reuses the
+Admin IPv4 address from the same render takes no additional Instance lock.
+Tenant interfaces cannot attach new
+provider grants during force deletion. Final cleanup removes every VPC-DPU
+association for that machine lifetime. Integrated frees each address in the deletion
+transaction. With a provider, recovery returns the grant after commit.
+
+Core sets the 30-second provider deadline at GET entry. The entire first
+render uses the ordinary transaction and caller deadline, including queries
+after it finds a missing pair. Once that render returns, provider preparation
+and reloads use the time left. A poll whose pairs are all saved takes no
+topology locks here.
+A PostgreSQL statement timeout during reload can return `Internal` before
+the request reaches its own deadline.
+The foreground lifetime is captured under the first preparation lock, rather
+than at RPC arrival. The reload must still render the pair on that captured
+lifetime before attachment.
 
 ## Discovery
 
@@ -87,40 +159,77 @@ request and can collide again; there is no fairness guarantee.
 
 ## IPv6 Backfill and Pool Growth
 
-`machine::update_dpu_loopback_ips_v6` scans candidate IDs, then opens a fresh
-transaction for each of at most three attempts per DPU. Each attempt reloads
-configuration and version. A missing row, an existing IPv6 loopback, or a
-visible committed `ForceDeletion` needs no reservation.
+`carbide_site_explorer::dpu_loopback::update_dpu_loopback_ips_v6` scans IDs,
+then prepares each DPU's IPv6 allocation through its configured backend outside
+attachment transactions. Its complete ownership lookup has a five-second budget,
+including connection acquisition and an Integrated reservation-row lock wait.
+Remote request persistence and provider resolution keep their shared allocator
+budgets. Integrated pools with no stored inventory remain optional. An
+acknowledged remote definition makes the pool configured even when it allows no
+values. Exhaustion or provider unavailability is then an allocation error.
 
-Otherwise, the attempt reserves an address before trying the eligible target
-with `FOR NO KEY UPDATE NOWAIT`. The lock query excludes `ForceDeletion`, and
-the conditional configuration write checks deletion and version again. A
-rejected compare-and-swap rolls back its reservation. Target or group `55P03`
-rolls back the entire failed attempt before another query or retry.
+Each DPU gets at most three fresh attachment transactions without backoff. Each
+attempt reloads configuration and version. After locking the target, it reloads
+the OVS restart acknowledgement flag, which the agent can clear without changing
+that version. A missing row, an existing IPv6 loopback, or visible committed
+`ForceDeletion` needs no new attachment.
+Integrated allocation reserves a value in the attempt. Remote preparation already
+reserved its value. The attempt tries the eligible target with
+`FOR NO KEY UPDATE NOWAIT`. The lock query excludes `ForceDeletion`. The final
+write checks captured creation time, deletion, and version again. A rejected
+compare-and-swap rolls back the Integrated reservation or remote attachment.
+Remote preparation survives these retries. Unused preparation is cancelled after
+the entity transaction ends. Target or group `55P03` rolls back the whole attempt
+before another query or retry. This prevents a reservation from being retained
+while waiting for Discovery's group, which can itself need that pool row.
 
-After the three attempts, a failed DPU does not prevent later independent DPUs
-from committing. The pass returns the last attempt's error for the first DPU
-that exhausted its attempts. A later version rejection can replace that DPU's
-earlier lock error. Other database errors propagate immediately, preserving
-earlier DPU commits. A later invocation reloads everything in a new pass.
-The attempts run without backoff and do not wait for busy Machine rows; pool reservation still uses
-the pool allocator's existing waits and transaction policy. Discovery can hold
-the group while waiting for a pool reservation. Target `NOWAIT` prevents
-backfill from retaining that reservation while waiting for Discovery's group.
+After three lock/version/lifetime failures, later independent DPUs still get an attempt.
+Unfinished allocation or cleanup work for one DPU's owner slot also allows later
+DPUs to proceed. The pass returns the first such failure. For exhausted attachment
+attempts, that is the last error for that DPU. A later version or machine-lifetime
+rejection can replace that DPU's earlier lock error. Provider, pool-configuration, deadline, and
+other database errors stop the pass while preserving earlier DPU commits.
+Ownership lookup contention (`55P03`) is collected while later DPUs are tried. A preparation
+failure is ignored when a deletion recheck confirms committed `ForceDeletion` or
+an absent DPU.
+A completed IPv6 attachment also makes a competing owner-slot error harmless.
+If deletion cancels preparation before attachment, a deletion recheck skips that
+DPU after rollback so later DPUs can proceed. If the same ID has been re-created,
+the pass records the old request's error and continues with the remaining DPUs.
+A failed or cancelled recheck takes precedence and logs the preparation failure.
+A later invocation reloads all state.
+Cancellation interrupts scan acquisition, deletion pre-checks, and active attempts,
+then exact unused-preparation cancellation runs under its own bounded cleanup
+operation. Dropped SQLx statements may finish before queued rollback. Cleanup
+follows that transaction, and an already completed commit remains durable.
+Failure to save cancellation is logged. It does not replace the attachment
+result, so a pass can succeed while an unused request awaits deadline recovery.
+Scan and attachment transactions cap each statement at five seconds, preserving
+any shorter database setting. The attachment limit includes Integrated
+reservation-row waits. A statement-timeout error stops the pass. This limit does
+not by itself bound connection acquisition or lost replies. The scan, each DPU's
+attachment (including up to three attempts), and each standalone deletion or
+completion recheck also have separate five-second client deadlines, including
+connection acquisition. Cancellation interrupts those steps, and unused
+preparation cleanup runs after the timed-out transaction is dropped.
+There is no fleet-wide processing deadline. Duration scales with missing DPUs.
 
-`handlers::resource_pool::grow` commits pool definitions and bindings before
-starting this backfill. A returned `55P03` becomes
-`CarbideError::Ipv6LoopbackBackfillContended`, returning `Unavailable` with
-`NICO-API-503` and explicit text that pool growth committed. The original
-annotated database error remains its source for server diagnostics. Callers
-must inspect pool configuration and remaining IPv6 assignments before retrying
-the growth request. Capacity exhaustion returns `ResourceExhausted`, exhausted
-version conflicts or a vanished pool return `FailedPrecondition`, and other
-database failures return `Internal`. These failures also retain committed pool
-growth and earlier DPU updates.
+`handlers::resource_pool::grow` first calls the registry's shared growth operation.
+Integrated definitions and bindings commit together. Remote growth waits for the
+provider's definition acknowledgement. Backfill reads eligibility in separate
+transactions and must see that committed inventory or acknowledged definition.
+A returned `55P03` becomes `CarbideError::Ipv6LoopbackBackfillContended`, returning
+`Unavailable` with `NICO-API-503` and explicit committed-growth text. Other errors
+retain their original status and typed source. `nico-error-mitigation` adds
+committed-growth context without replacing their original guidance. Integrated
+capacity exhaustion returns `ResourceExhausted`, exhausted version conflicts or a
+vanished pool return `FailedPrecondition`, and other database failures return
+`Internal`. Remote failures and cancellation/deadlines retain their shared error
+mapping. All these post-growth failures leave committed capacity and earlier DPU
+updates intact. Check current capacity and remaining assignments before retrying.
 
 API startup calls the same backfill from `setup.rs`, logs a failure, and continues
 without scheduling a later pass. A busy DPU can therefore remain without an
 IPv6 loopback until another startup, pool-growth request, or DPU rediscovery.
-This is bounded best-effort reconciliation, without eventual-completion or
+This is best-effort reconciliation with bounded retries, without eventual-completion or
 fairness guarantees.

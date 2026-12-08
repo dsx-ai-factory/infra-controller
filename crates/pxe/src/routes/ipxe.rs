@@ -97,24 +97,25 @@ async fn whoami(machine: Machine, state: State<AppState>) -> impl IntoResponse {
     axum_template::Render(template_key, state.engine.clone(), template_data)
 }
 
+fn boot_template_data(
+    instructions: &str,
+    api_url: &str,
+    pxe_url: String,
+    static_pxe_url: String,
+) -> HashMap<String, String> {
+    let instructions = instructions
+        .replace("[api_url]", api_url)
+        .replace("[pxe_url]", &pxe_url);
+    HashMap::from([
+        ("pxe_url".to_string(), pxe_url),
+        ("static_pxe_url".to_string(), static_pxe_url),
+        ("ipxe".to_string(), instructions),
+    ])
+}
+
 async fn boot(contents: MachineInterface, state: State<AppState>) -> impl IntoResponse {
     let (template_key, template_data) = match contents.architecture {
         Some(arch) => {
-            // The wrapping `pxe` Tera template (pxe/templates/pxe) consumes:
-            //   - {{ pxe_url }}        -- carbide-pxe URL for cloud-init.
-            //   - {{ static_pxe_url }} -- carbide-pxe URL for /public/blobs.
-            //   - {{ ipxe }}           -- the OS-specific iPXE script body
-            //                             returned by carbide-api.
-            let mut template_data = HashMap::new();
-            template_data.insert("pxe_url".to_string(), state.runtime_config.pxe_url.clone());
-
-            if !state.runtime_config.static_pxe_url.is_empty() {
-                template_data.insert(
-                    "static_pxe_url".to_string(),
-                    state.runtime_config.static_pxe_url.clone(),
-                );
-            }
-
             let pxe_response = RpcContext::get_pxe_instructions(
                 arch.into(),
                 contents.client_ip,
@@ -177,16 +178,12 @@ exit 101 ||
                     });
                     instructions
                 }
-            }
-            .replace("[api_url]", &api_url)
-            .replace("[pxe_url]", &pxe_url);
+            };
 
-            // Override template URLs for external clients.
-            template_data.insert("pxe_url".to_string(), pxe_url);
-            template_data.insert("static_pxe_url".to_string(), static_pxe_url);
-            template_data.insert("ipxe".to_string(), instructions);
-
-            ("pxe", template_data)
+            (
+                "pxe",
+                boot_template_data(&instructions, &api_url, pxe_url, static_pxe_url),
+            )
         }
         None => {
             // Unreachable in production: the MachineInterface extractor
@@ -220,6 +217,52 @@ mod tests {
 
     use super::*;
     use crate::common::{test_app_state, test_app_state_with_templates};
+
+    #[tokio::test]
+    async fn boot_wrapper_supports_old_and_new_core_scout_arguments() {
+        let state = test_app_state_with_templates();
+
+        for (pxe_uri, expected_pxe_uri) in [
+            ("[pxe_url]", "http://pxe.example:8080"),
+            ("${nico-service-url}", "${nico-service-url}"),
+        ] {
+            let instructions = format!(
+                "kernel ${{base-url}}/internal/x86_64/scout.efi server_uri=[api_url] pxe_uri={pxe_uri} ds=nocloud;s=${{scout-cloudinit-url}} ||"
+            );
+            let data = boot_template_data(
+                &instructions,
+                "https://core.example:1079",
+                "http://pxe.example:8080".to_string(),
+                "http://static.example".to_string(),
+            );
+            let response = axum_template::Render("pxe", state.engine.clone(), data).into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let script = std::str::from_utf8(&body).unwrap();
+            let kernel = format!(
+                "kernel ${{base-url}}/internal/x86_64/scout.efi server_uri=https://core.example:1079 pxe_uri={expected_pxe_uri} ds=nocloud;s=${{scout-cloudinit-url}} ||"
+            );
+
+            let mut lines = script.lines();
+            for command in [
+                "set base-url http://static.example/public/blobs/",
+                "set nico-service-url http://pxe.example:8080",
+                "isset ${nico-discovered-pxe-url} && set nico-service-url ${nico-discovered-pxe-url} ||",
+                "set tenant-cloudinit-url ${nico-service-url}/api/v0/cloud-init/tenant/",
+                "set dpu-cloudinit-url ${nico-service-url}/api/v0/cloud-init/dpu/",
+                "set scout-cloudinit-url ${nico-service-url}/api/v0/cloud-init/scout/",
+                "set cloudinit-url ${tenant-cloudinit-url}",
+                &kernel,
+            ] {
+                assert!(
+                    lines.any(|line| line == command),
+                    "missing or out of order for {pxe_uri}: {command}\n{script}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn whoami_renders_an_interface_without_a_domain() {

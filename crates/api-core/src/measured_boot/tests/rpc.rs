@@ -39,6 +39,77 @@ mod tests {
     use crate::measured_boot::tests::common::{create_test_machine, load_topology_json};
     use crate::tests::create_test_env;
 
+    fn bundle_registers(bundle: &mbrpc::MeasurementBundlePb) -> Vec<(i32, &str)> {
+        let mut values: Vec<_> = bundle
+            .values
+            .iter()
+            .map(|value| (value.pcr_register, value.sha_any.as_str()))
+            .collect();
+        values.sort_unstable();
+        values
+    }
+
+    #[crate::sqlx_test]
+    async fn revoke_bundle_rolls_back_when_report_topology_lacks_dmi(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        use measured_boot::records::{MeasurementBundleState, MeasurementMachineState};
+        let env = create_test_env(pool).await;
+        let mut txn = env.api.txn_begin().await?;
+        let mut topology = load_topology_json("dell_r750.json");
+        let machine = create_test_machine(
+            txn.as_mut(),
+            "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530",
+            &topology,
+        )
+        .await?;
+        let id = machine.machine_id;
+        let report = db::measured_boot::report::new(
+            &mut txn,
+            id,
+            &[PcrRegisterValue {
+                pcr_register: 0,
+                sha_any: "aa".into(),
+            }],
+        )
+        .await?;
+        let active =
+            db::measured_boot::report::create_active_bundle(&mut txn, &report, &None).await?;
+        let before = db::measured_boot::journal::get_latest_for_machine_id(&mut txn, id)
+            .await?
+            .unwrap();
+        assert_eq!(before.bundle_id, Some(active.bundle_id));
+        assert_eq!(before.state, MeasurementMachineState::Measured);
+        txn.commit().await?;
+
+        let mut refresh = env.api.txn_begin().await?;
+        topology.dmi_data = None;
+        db::machine_topology::set_topology_update_needed(refresh.as_mut(), &id, true).await?;
+        db::machine_topology::create_or_update(refresh.as_mut(), &id, &topology).await?;
+        refresh.commit().await?;
+
+        let request = mbrpc::UpdateMeasurementBundleRequest {
+            selector: Some(
+                mbrpc::update_measurement_bundle_request::Selector::BundleId(active.bundle_id),
+            ),
+            state: mbrpc::MeasurementBundleStatePb::Revoked.into(),
+        };
+        let err = bundle::handle_update_measurement_bundle(&env.api, request)
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("machine missing dmi data"), "{err}");
+
+        let mut observed = env.api.txn_begin().await?;
+        let bundle = db::measured_boot::bundle::from_id(&mut observed, active.bundle_id).await?;
+        assert_eq!(bundle.state, MeasurementBundleState::Active);
+        let after = db::measured_boot::journal::get_latest_for_machine_id(&mut observed, id)
+            .await?
+            .unwrap();
+        assert_eq!(after.journal_id, before.journal_id);
+        assert_eq!(after.state, MeasurementMachineState::Measured);
+        Ok(())
+    }
+
     // test_measurement_system_profiles is used to test all of the different
     // API handler functions that work with measured boot system profiles,
     // going through the steps of making profiles, making sure they can
@@ -509,6 +580,24 @@ mod tests {
         assert_eq!(
             mbrpc::MeasurementBundleStatePb::Revoked as i32,
             bundle.state
+        );
+
+        let req = mbrpc::ShowMeasurementJournalRequest {
+            selector: Some(
+                mbrpc::show_measurement_journal_request::Selector::LatestForMachineId(
+                    princess_network.machine_id.to_string(),
+                ),
+            ),
+        };
+        let latest = journal::handle_show_measurement_journal(api, req)
+            .await?
+            .journal
+            .unwrap();
+        assert_eq!(latest.report_id, report.report_id);
+        assert_eq!(latest.bundle_id, bundle.bundle_id);
+        assert_eq!(
+            latest.state,
+            mbrpc::MeasurementMachineStatePb::MeasuringFailed as i32
         );
 
         // And make sure there are now 2 bundles!
@@ -1424,7 +1513,7 @@ mod tests {
         let req = mbrpc::AddMeasurementTrustedMachineRequest {
             machine_id: princess_network.machine_id.to_string(),
             approval_type: mbrpc::MeasurementApprovedTypePb::Oneshot.into(),
-            pcr_registers: String::from("0-1"),
+            pcr_registers: String::new(),
             comments: String::from(""),
         };
         let resp = site::handle_add_measurement_trusted_machine(api, req).await?;
@@ -1434,6 +1523,15 @@ mod tests {
             princess_network.machine_id.to_string(),
             machine_approval.machine_id
         );
+
+        // Omitted protobuf strings must persist as NULL, selecting every PCR.
+        let stored_approval = db::measured_boot::interface::site::get_approval_for_machine_id(
+            &api.database_connection,
+            TrustedMachineId::MachineId(princess_network.machine_id),
+        )
+        .await?
+        .expect("machine approval persisted");
+        assert_eq!(stored_approval.pcr_registers, None);
 
         // List trusted machine approvals.
         let req = mbrpc::ListMeasurementTrustedMachinesRequest {};
@@ -1495,8 +1593,11 @@ mod tests {
         // One journal for the initial report, another journal for when it was matched with
         // the auto-promoted bundle.
         assert_eq!(2, resp.journals.len());
-        let latest_journal = &resp.journals[1];
-        assert!(latest_journal.bundle_id.is_some());
+        let latest_journal = resp
+            .journals
+            .iter()
+            .find(|journal| journal.bundle_id.is_some())
+            .expect("the promoted journal has a bundle");
         assert!(latest_journal.profile_id.is_some());
         let bundle_id = latest_journal.bundle_id.unwrap();
 
@@ -1508,9 +1609,10 @@ mod tests {
         let resp = bundle::handle_show_measurement_bundle(api, req).await?;
         assert!(resp.bundle.is_some());
         let auto_bundle = resp.bundle.unwrap();
-        assert_eq!(2, auto_bundle.values.len());
-        assert_eq!("ww".to_string(), auto_bundle.values[0].sha_any);
-        assert_eq!("xx".to_string(), auto_bundle.values[1].sha_any);
+        assert_eq!(
+            bundle_registers(&auto_bundle),
+            [(0, "ww"), (1, "xx"), (2, "yy"), (3, "zz")]
+        );
 
         // And that the machine is measured.
         let req = mbrpc::ShowCandidateMachineRequest {
@@ -1641,6 +1743,38 @@ mod tests {
         let resp = site::handle_list_measurement_trusted_profiles(api, req).await?;
         assert_eq!(0, resp.approval_records.len());
 
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn trusted_machine_approval_rejects_invalid_pcr_selector_before_persistence(
+        db_conn: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let env = create_test_env(db_conn).await;
+        let api = &env.api;
+        let error = site::handle_add_measurement_trusted_machine(
+            api,
+            mbrpc::AddMeasurementTrustedMachineRequest {
+                machine_id: "*".to_string(),
+                approval_type: mbrpc::MeasurementApprovedTypePb::Oneshot.into(),
+                pcr_registers: "5-4".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a nonempty malformed selector must fail at creation");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("invalid PCR register selector: range end must be at least the start")
+        );
+        assert!(
+            db::measured_boot::interface::site::get_approved_machines(&api.database_connection)
+                .await?
+                .is_empty(),
+            "invalid input must not leave an approval for later reports"
+        );
         Ok(())
     }
 
@@ -1844,7 +1978,18 @@ mod tests {
         .await?;
         txn.commit().await?;
 
-        // Now send for both machines.
+        // The concrete one-shot must win over the persisted wildcard for this host.
+        site::handle_add_measurement_trusted_machine(
+            api,
+            mbrpc::AddMeasurementTrustedMachineRequest {
+                machine_id: princess_network.machine_id.to_string(),
+                approval_type: mbrpc::MeasurementApprovedTypePb::Oneshot.into(),
+                pcr_registers: "0,2".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+
         // TODO(chet): Just make these fixtures that I
         // can load up.
         let princess_values: Vec<PcrRegisterValue> = vec![
@@ -1954,7 +2099,7 @@ mod tests {
 
         let req = mbrpc::CreateMeasurementReportRequest {
             machine_id: beer_louisiana.machine_id.to_string(),
-            pcr_values: convert_vec(beer_values),
+            pcr_values: convert_vec(beer_values.clone()),
         };
         let result = report::handle_create_measurement_report(api, req).await;
         assert!(result.is_ok());
@@ -2010,9 +2155,19 @@ mod tests {
             },
         ];
 
+        // Simulate the empty selector stored by older trusted-machine writers.
+        // Earlier reports still prove explicit-subset behavior; this report
+        // must promote all PCRs through the same wildcard approval.
+        let updated = sqlx::query(
+            "UPDATE measurement_approved_machines SET pcr_registers = '' WHERE machine_id = '*'",
+        )
+        .execute(&api.database_connection)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1);
+
         let req = mbrpc::CreateMeasurementReportRequest {
             machine_id: lime_coconut.machine_id.to_string(),
-            pcr_values: convert_vec(lime_values),
+            pcr_values: convert_vec(lime_values.clone()),
         };
         let result = report::handle_create_measurement_report(api, req).await;
         assert!(result.is_ok());
@@ -2021,30 +2176,34 @@ mod tests {
         let report = resp.report.unwrap();
         assert_eq!(report.machine_id, lime_coconut.machine_id.to_string());
 
-        // And confirm bundles were created for both. index[0] will contain the first
-        // bundle, for princess-network. index[1] will contain the second bundle, for
-        // beer-louisiana.
-        let req = mbrpc::ShowMeasurementBundlesRequest {};
-        let resp = bundle::handle_show_measurement_bundles(api, req).await?;
-        assert_eq!(3, resp.bundles.len());
+        let resp =
+            bundle::handle_show_measurement_bundles(api, mbrpc::ShowMeasurementBundlesRequest {})
+                .await?;
+        let mut actual: Vec<_> = resp.bundles.iter().map(bundle_registers).collect();
+        actual.sort_unstable();
+        let mut expected = [
+            vec![(0, "aa"), (2, "cc")],
+            beer_values
+                .iter()
+                .filter(|value| matches!(value.pcr_register, 0..=6 | 8))
+                .map(|value| (i32::from(value.pcr_register), value.sha_any.as_str()))
+                .collect(),
+            lime_values
+                .iter()
+                .map(|value| (i32::from(value.pcr_register), value.sha_any.as_str()))
+                .collect(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
 
-        // bundles[0] is the princess bundle.
-        let princess_bundle = &resp.bundles[0];
-        assert_eq!(8, princess_bundle.values.len());
-        assert_eq!("aa".to_string(), princess_bundle.values[0].sha_any);
-        assert_eq!("ii".to_string(), princess_bundle.values[7].sha_any);
-
-        // bundles[1] is the beer bundle.
-        let beer_bundle = &resp.bundles[1];
-        assert_eq!(8, beer_bundle.values.len());
-        assert_eq!("pp".to_string(), beer_bundle.values[0].sha_any);
-        assert_eq!("xx".to_string(), beer_bundle.values[7].sha_any);
-
-        // bundles[2] is the lime bundle.
-        let lime_bundle = &resp.bundles[2];
-        assert_eq!(8, lime_bundle.values.len());
-        assert_eq!("kk".to_string(), lime_bundle.values[0].sha_any);
-        assert_eq!("ss".to_string(), lime_bundle.values[7].sha_any);
+        let approvals = site::handle_list_measurement_trusted_machines(
+            api,
+            mbrpc::ListMeasurementTrustedMachinesRequest {},
+        )
+        .await?
+        .approval_records;
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].machine_id, "*");
 
         // And make sure the machines are measured.
         let req = mbrpc::ShowCandidateMachineRequest {

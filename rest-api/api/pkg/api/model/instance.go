@@ -496,6 +496,8 @@ type APIInstanceCreateRequest struct {
 	OperatingSystemID *string `json:"operatingSystemId"`
 	// IpxeScript is the iPXE script for the Operating System
 	IpxeScript *string `json:"ipxeScript"`
+	// DhcpOptionSetID is the ID of the DHCP Option Set whose boot URL the Instance boots from
+	DhcpOptionSetID *string `json:"dhcpOptionSetId"`
 	// AlwaysBootWithCustomIpxe is the flag to allow always boot with ipxe
 	AlwaysBootWithCustomIpxe *bool `json:"alwaysBootWithCustomIpxe"`
 	// PhoneHomeEnabled is the flag to allow enable phone home for the instance
@@ -567,6 +569,8 @@ type APIBatchInstanceCreateRequest struct {
 	OperatingSystemID *string `json:"operatingSystemId"`
 	// IpxeScript is the iPXE script for the Operating System
 	IpxeScript *string `json:"ipxeScript"`
+	// DhcpOptionSetID is the ID of the DHCP Option Set whose boot URL the instances boot from
+	DhcpOptionSetID *string `json:"dhcpOptionSetId"`
 	// AlwaysBootWithCustomIpxe is the flag to allow always boot with ipxe
 	AlwaysBootWithCustomIpxe *bool `json:"alwaysBootWithCustomIpxe"`
 	// PhoneHomeEnabled is the flag to allow enable phone home for the instance
@@ -622,6 +626,9 @@ func (icr APIInstanceCreateRequest) Validate() error {
 			validationis.UUID.Error(validationErrorInvalidUUID)),
 		validation.Field(&icr.OperatingSystemID,
 			validationis.UUID.Error(validationErrorInvalidUUID)),
+		validation.Field(&icr.DhcpOptionSetID,
+			validation.When(icr.DhcpOptionSetID != nil, validation.Required.Error(validationErrorValueRequired)),
+			validationis.UUID.Error(validationErrorInvalidUUID)),
 		validation.Field(&icr.UserData,
 			validation.When(icr.UserData != nil,
 				validation.Length(0, util.MaxUserDataBytes).Error(validationErrorUserDataLength)),
@@ -667,10 +674,15 @@ func (icr APIInstanceCreateRequest) Validate() error {
 	}
 
 	// make sure either of them provided
-	if icr.OperatingSystemID == nil {
+	if icr.DhcpOptionSetID != nil {
+		err = validateDhcpOptionSetBoot(icr.OperatingSystemID, icr.IpxeScript, icr.AlwaysBootWithCustomIpxe)
+		if err != nil {
+			return err
+		}
+	} else if icr.OperatingSystemID == nil {
 		if icr.IpxeScript == nil {
 			return validation.Errors{
-				"operatingSystemId": errors.New("either `operatingSystemId` or `ipxeScript` must be specified"),
+				"operatingSystemId": errors.New("either `operatingSystemId`, `ipxeScript` or `dhcpOptionSetId` must be specified"),
 			}
 		} else if *icr.IpxeScript == "" {
 			return validation.Errors{
@@ -742,6 +754,24 @@ func (icr APIInstanceCreateRequest) ValidateForVpc(vpc *cdbm.Vpc) error {
 	return nil
 }
 
+// validateDhcpOptionSetBoot checks the boot options sent with `dhcpOptionSetId`. The Instance boots from the
+// DHCP Option Set's boot URL on every boot, so it has no Operating System or iPXE script.
+func validateDhcpOptionSetBoot(operatingSystemID *string, ipxeScript *string, alwaysBootWithCustomIpxe *bool) error {
+	if operatingSystemID != nil || ipxeScript != nil {
+		return validation.Errors{
+			"dhcpOptionSetId": errors.New("cannot be specified with `operatingSystemId` or `ipxeScript`"),
+		}
+	}
+
+	if alwaysBootWithCustomIpxe != nil && !*alwaysBootWithCustomIpxe {
+		return validation.Errors{
+			"alwaysBootWithCustomIpxe": errors.New("cannot be false when `dhcpOptionSetId` is specified"),
+		}
+	}
+
+	return nil
+}
+
 // phoneHomeUserDataError names the operation that failed, so a failure to take
 // phone-home out does not send whoever reads it looking at the path that puts it
 // in.
@@ -784,7 +814,7 @@ func (icr *APIInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 		// The expectation is that iPXE, user-data, and phone-home
 		// settings must all be explicitly passed in..
 
-		if mergedIpxeScript == nil {
+		if (mergedIpxeScript == nil || *mergedIpxeScript == "") && icr.DhcpOptionSetID == nil {
 			return validation.Errors{
 				"ipxeScript": errors.New("cannot be unset or empty if no Operating System is specified"),
 			}
@@ -796,7 +826,8 @@ func (icr *APIInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 		}
 
 		if mergedAlwaysBootWithCustomIpxe == nil {
-			mergedAlwaysBootWithCustomIpxe = cutil.GetPtr(false)
+			// The DHCP Option Set's boot URL is served on every boot.
+			mergedAlwaysBootWithCustomIpxe = cutil.GetPtr(icr.DhcpOptionSetID != nil)
 			icr.AlwaysBootWithCustomIpxe = mergedAlwaysBootWithCustomIpxe
 		}
 
@@ -953,12 +984,12 @@ func HasNewCrossTenantInterface(tenantID uuid.UUID, requested, existing []cdbm.I
 		switch {
 		case ifc.VpcID != nil:
 			if ifc.Vpc == nil {
-				return false, fmt.Errorf("interface selecting VPC %s is missing its VPC relation", ifc.VpcID.String())
+				return false, fmt.Errorf("interface selecting VPC %s is missing its VPC relation", *ifc.VpcID)
 			}
 			crossTenant = ifc.Vpc.TenantID != tenantID
 		case ifc.VpcPrefixID != nil:
 			if ifc.VpcPrefix == nil {
-				return false, fmt.Errorf("interface selecting VPC Prefix %s is missing its VPC Prefix relation", ifc.VpcPrefixID.String())
+				return false, fmt.Errorf("interface selecting VPC Prefix %s is missing its VPC Prefix relation", *ifc.VpcPrefixID)
 			}
 			crossTenant = ifc.VpcPrefix.TenantID != tenantID
 		}
@@ -1112,6 +1143,9 @@ func (bicr APIBatchInstanceCreateRequest) Validate() error {
 			validationis.UUID.Error(validationErrorInvalidUUID)),
 		validation.Field(&bicr.OperatingSystemID,
 			validationis.UUID.Error(validationErrorInvalidUUID)),
+		validation.Field(&bicr.DhcpOptionSetID,
+			validation.When(bicr.DhcpOptionSetID != nil, validation.Required.Error(validationErrorValueRequired)),
+			validationis.UUID.Error(validationErrorInvalidUUID)),
 		validation.Field(&bicr.UserData,
 			validation.When(bicr.UserData != nil,
 				validation.Length(0, util.MaxUserDataBytes).Error(validationErrorUserDataLength)),
@@ -1149,11 +1183,16 @@ func (bicr APIBatchInstanceCreateRequest) Validate() error {
 		}
 	}
 
-	// Validate that either OperatingSystemID or IpxeScript is specified
-	if bicr.OperatingSystemID == nil {
+	// Validate that either OperatingSystemID, IpxeScript or DhcpOptionSetID is specified
+	if bicr.DhcpOptionSetID != nil {
+		err = validateDhcpOptionSetBoot(bicr.OperatingSystemID, bicr.IpxeScript, bicr.AlwaysBootWithCustomIpxe)
+		if err != nil {
+			return err
+		}
+	} else if bicr.OperatingSystemID == nil {
 		if bicr.IpxeScript == nil {
 			return validation.Errors{
-				"operatingSystemId": errors.New("either `operatingSystemId` or `ipxeScript` must be specified"),
+				"operatingSystemId": errors.New("either `operatingSystemId`, `ipxeScript` or `dhcpOptionSetId` must be specified"),
 			}
 		} else if *bicr.IpxeScript == "" {
 			return validation.Errors{
@@ -1282,7 +1321,7 @@ func (bicr *APIBatchInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg
 		// The expectation is that iPXE, user-data, and phone-home
 		// settings must all be explicitly passed in..
 
-		if mergedIpxeScript == nil {
+		if (mergedIpxeScript == nil || *mergedIpxeScript == "") && bicr.DhcpOptionSetID == nil {
 			return validation.Errors{
 				"ipxeScript": errors.New("cannot be unset or empty if no Operating System is specified"),
 			}
@@ -1294,7 +1333,8 @@ func (bicr *APIBatchInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg
 		}
 
 		if mergedAlwaysBootWithCustomIpxe == nil {
-			mergedAlwaysBootWithCustomIpxe = cutil.GetPtr(false)
+			// The DHCP Option Set's boot URL is served on every boot.
+			mergedAlwaysBootWithCustomIpxe = cutil.GetPtr(bicr.DhcpOptionSetID != nil)
 			bicr.AlwaysBootWithCustomIpxe = mergedAlwaysBootWithCustomIpxe
 		}
 
@@ -1418,6 +1458,8 @@ type APIInstanceUpdateRequest struct {
 	OperatingSystemID *string `json:"operatingSystemId"`
 	// IpxeScript is the iPXE script for the Operating System
 	IpxeScript *string `json:"ipxeScript"`
+	// DhcpOptionSetID is the ID of the DHCP Option Set whose boot URL the Instance boots from
+	DhcpOptionSetID *string `json:"dhcpOptionSetId"`
 	// UserData is the user-date to be used when booting; e.g., a cloud-init config
 	UserData *string `json:"userData"`
 	// PhoneHomeEnabled is an attribute which is specified by user if Instance needs to be enabled for phone home or not
@@ -1455,6 +1497,21 @@ type APIInstanceUpdateRequest struct {
 	PowerProfile *string `json:"powerProfile"`
 }
 
+// BootDhcpOptionSetID returns the ID of the DHCP Option Set the Instance boots from after this update,
+// or nil if it boots from an Operating System or iPXE script. Specifying either of those switches the
+// Instance away from its DHCP Option Set.
+func (iur *APIInstanceUpdateRequest) BootDhcpOptionSetID(instance *cdbm.Instance) *string {
+	if iur.DhcpOptionSetID != nil {
+		return iur.DhcpOptionSetID
+	}
+
+	if instance.DhcpOptionSetID == nil || iur.OperatingSystemID != nil || iur.IpxeScript != nil {
+		return nil
+	}
+
+	return cutil.GetPtr(instance.DhcpOptionSetID.String())
+}
+
 // Validate the OS against any additional option combinations specified.
 func (iur *APIInstanceUpdateRequest) ValidateAndSetOperatingSystemData(cfg *config.Config, instance *cdbm.Instance, os *cdbm.OperatingSystem) error {
 
@@ -1489,7 +1546,34 @@ func (iur *APIInstanceUpdateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 		}
 	}
 
-	if os == nil {
+	bootDhcpOptionSetID := iur.BootDhcpOptionSetID(instance)
+	if bootDhcpOptionSetID == nil && instance.DhcpOptionSetID != nil && mergedAlwaysBootWithCustomIpxe == nil {
+		// The DHCP Option Set required `alwaysBootWithCustomIpxe`, so leaving it resets the flag.
+		mergedAlwaysBootWithCustomIpxe = cutil.GetPtr(false)
+		iur.AlwaysBootWithCustomIpxe = mergedAlwaysBootWithCustomIpxe
+	}
+
+	if bootDhcpOptionSetID != nil {
+		// The DHCP Option Set's boot URL is served on every boot.
+		if mergedAlwaysBootWithCustomIpxe != nil && !*mergedAlwaysBootWithCustomIpxe {
+			return validation.Errors{
+				"alwaysBootWithCustomIpxe": errors.New("cannot be false when the Instance boots from a DHCP Option Set"),
+			}
+		}
+
+		if !instance.AlwaysBootWithCustomIpxe {
+			// Set it so the DB gets updated.
+			iur.AlwaysBootWithCustomIpxe = cutil.GetPtr(true)
+		}
+
+		if mergedUserData == nil {
+			mergedUserData = instance.UserData
+		}
+
+		if mergedPhoneHomeEnabled == nil {
+			mergedPhoneHomeEnabled = &instance.PhoneHomeEnabled
+		}
+	} else if os == nil {
 		// If the OS is being cleared...
 		// The expectation is that iPXE, user-data, and phone-home
 		// settings must all be explicitly passed in..
@@ -1526,7 +1610,7 @@ func (iur *APIInstanceUpdateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 			}
 		}
 
-		if mergedIpxeScript == nil {
+		if mergedIpxeScript == nil || *mergedIpxeScript == "" {
 			return validation.Errors{
 				"ipxeScript": errors.New("cannot be unset or empty if no OperatingSystem is specified"),
 			}
@@ -1702,6 +1786,7 @@ func (iur *APIInstanceUpdateRequest) IsUpdateRequest() bool {
 		iur.Labels != nil ||
 		iur.OperatingSystemID != nil ||
 		iur.IpxeScript != nil ||
+		iur.DhcpOptionSetID != nil ||
 		iur.UserData != nil ||
 		iur.PhoneHomeEnabled != nil ||
 		iur.AlwaysBootWithCustomIpxe != nil ||
@@ -1738,6 +1823,10 @@ func (iur APIInstanceUpdateRequest) Validate() error {
 			validation.When(iur.Description != nil, validation.Length(0, 1024).Error(validationErrorDescriptionStringLength)),
 		),
 		validation.Field(&iur.OperatingSystemID,
+			validationis.UUID.Error(validationErrorInvalidUUID),
+		),
+		validation.Field(&iur.DhcpOptionSetID,
+			validation.When(iur.DhcpOptionSetID != nil, validation.Required.Error(validationErrorValueRequired)),
 			validationis.UUID.Error(validationErrorInvalidUUID),
 		),
 		validation.Field(&iur.UserData,
@@ -1785,6 +1874,13 @@ func (iur APIInstanceUpdateRequest) Validate() error {
 	if iur.IsRebootRequest() && iur.IsUpdateRequest() {
 		return validation.Errors{
 			"triggerReboot": errors.New("reboot cannot be triggered if Instance attributes are being updated in the same request"),
+		}
+	}
+
+	if iur.DhcpOptionSetID != nil {
+		err = validateDhcpOptionSetBoot(iur.OperatingSystemID, iur.IpxeScript, iur.AlwaysBootWithCustomIpxe)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -2009,6 +2105,8 @@ type APIInstance struct {
 	OperatingSystem *APIOperatingSystemSummary `json:"operatingSystem,omitempty"`
 	// ipxeScript is an attribute which is inherited from Operating System
 	IpxeScript *string `json:"ipxeScript"`
+	// DhcpOptionSetID is the ID of the DHCP Option Set whose boot URL the Instance boots from
+	DhcpOptionSetID *string `json:"dhcpOptionSetId"`
 	// AlwaysBootWithCustomIpxe is an attribute which is specified by user if instance boot with ipxe or not
 	AlwaysBootWithCustomIpxe bool `json:"alwaysBootWithCustomIpxe"`
 	// PhoneHomeEnabled is an attribute which is specified by user if instance needs to be enabled for phone home or not
@@ -2111,6 +2209,7 @@ func NewAPIInstance(dbinst *cdbm.Instance, dbSite *cdbm.Site, dbiss []cdbm.Inter
 		NetworkSecurityGroupID:                 dbinst.NetworkSecurityGroupID,
 		NetworkSecurityGroupPropagationDetails: NewAPINetworkSecurityGroupPropagationDetails(dbinst.NetworkSecurityGroupPropagationDetails),
 		IpxeScript:                             dbinst.IpxeScript,
+		DhcpOptionSetID:                        util.GetUUIDPtrToStrPtr(dbinst.DhcpOptionSetID),
 		AlwaysBootWithCustomIpxe:               dbinst.AlwaysBootWithCustomIpxe,
 		PhoneHomeEnabled:                       dbinst.PhoneHomeEnabled,
 		UserData:                               dbinst.UserData,
@@ -2171,7 +2270,7 @@ func NewAPIInstance(dbinst *cdbm.Instance, dbSite *cdbm.Site, dbiss []cdbm.Inter
 		if strings.Contains(host, ":") {
 			host = "[" + host + "]"
 		}
-		serialConsoleURL := fmt.Sprintf("ssh://%s@%s", dbinst.ControllerInstanceID.String(), host)
+		serialConsoleURL := fmt.Sprintf("ssh://%s@%s", *dbinst.ControllerInstanceID, host)
 		apiInstance.SerialConsoleURL = cutil.GetPtr(serialConsoleURL)
 	}
 

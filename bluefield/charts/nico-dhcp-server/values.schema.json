@@ -5,6 +5,22 @@
   "type": "object",
   "required": ["serviceDaemonSet"],
   "properties": {
+    "multiClusterSupport": {
+      "type": "boolean",
+      "default": false
+    },
+    "dpf": {
+      "type": "object",
+      "properties": {
+        "dpuService": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "namespace": { "type": "string" }
+          }
+        }
+      }
+    },
     "tracesSpanLevel": {
       "type": "string",
       "description": "DHCP server span verbosity. Empty preserves the binary default of info."
@@ -173,6 +189,17 @@
       "description": "Platform-owned shared networks for service-VPC extension workloads",
       "additionalProperties": false,
       "properties": {
+        "ipv6": {
+          "type": "object",
+          "description": "IPv6 OVS network using the host-installed static service-VPC IPAM executable",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Render the separate nico-service-vpc-ipv6 NAD at MTU 9000; install and qualify the runtime before enabling admission"
+            }
+          }
+        },
         "ipv4": {
           "type": "object",
           "description": "Qualified IPv4 Open vSwitch (OVS) and DHCP CNI network",

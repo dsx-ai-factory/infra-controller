@@ -74,9 +74,9 @@ func (o *RuleDefinition) SetVersion(v string) {
 	o.Version = v
 }
 
-// GetSteps returns the Steps field value if set, zero value otherwise.
+// GetSteps returns the Steps field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *RuleDefinition) GetSteps() []SequenceStep {
-	if o == nil || IsNil(o.Steps) {
+	if o == nil {
 		var ret []SequenceStep
 		return ret
 	}
@@ -117,7 +117,7 @@ func (o RuleDefinition) MarshalJSON() ([]byte, error) {
 func (o RuleDefinition) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["version"] = o.Version
-	if !IsNil(o.Steps) {
+	if o.Steps != nil {
 		toSerialize["steps"] = o.Steps
 	}
 	return toSerialize, nil

@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 )
 
@@ -637,7 +638,7 @@ Restores factory defaults on a switch tray. Only Provider Admins can call this e
 - `nvos` clears the NVOS configuration and reboots the switch.
 - `sdn` restores the SDN configuration to factory defaults.
 
-Only an ingested switch can be reset. The request returns `409` if a conflicting task is Pending or Running on the switch's rack. The reset task fails without resetting the switch if a host in that rack does not become ready for a disruptive operation, for example because a Tenant is using it. This check cannot be overridden.
+Only an ingested switch can be reset. The request returns `409` if a conflicting task is Pending or Running on the switch's rack. Flow checks rack readiness before submitting the reset. The reset task fails without resetting the switch if a host in that rack does not become ready for a disruptive operation, for example because a Tenant is using it. This check cannot be overridden. After submission, Flow polls the reset outcome without rechecking rack readiness.
 
 The reset runs in the background. A `202` response returns the reset task ID in `taskIds`; it means the task was created, not that the switch accepted or completed the reset. Use the Task APIs to see whether the task completed, failed, or was terminated. If the task fails before any reset is submitted, read the task message for the reason. When available, the task report provides additional details. A completed task means the Site reported the reset as finished, not that the switch is back in service. NICo does not restore the switch configuration or re-ingest the switch afterwards.
 
@@ -862,6 +863,8 @@ FirmwareUpdateTray Firmware update a Tray
 
 Update firmware on a Tray identified by its component ID or component MAC address.
 
+Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
+
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -1029,6 +1032,8 @@ Update firmware on Trays with optional filters. If no filter is specified, targe
 - `rackId` and `rackName` are mutually exclusive
 - `rackId`/`rackName` cannot be combined with `ids` (rack-level vs component-level targeting)
 
+Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
+
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -1165,7 +1170,7 @@ type ApiGetAllTrayRequest struct {
 	rackId     *string
 	rackName   *string
 	type_      *string
-	id         *string
+	id         *[]string
 	slotId     *int32
 	pageNumber *int32
 	pageSize   *int32
@@ -1197,7 +1202,7 @@ func (r ApiGetAllTrayRequest) Type_(type_ string) ApiGetAllTrayRequest {
 }
 
 // Filter by component ID. Can be specified multiple times to filter on more than one Tray ID.
-func (r ApiGetAllTrayRequest) Id(id string) ApiGetAllTrayRequest {
+func (r ApiGetAllTrayRequest) Id(id []string) ApiGetAllTrayRequest {
 	r.id = &id
 	return r
 }
@@ -1291,7 +1296,15 @@ func (a *TrayAPIService) GetAllTrayExecute(r ApiGetAllTrayRequest) ([]Tray, *htt
 		parameterAddToHeaderOrQuery(localVarQueryParams, "type", r.type_, "form", "")
 	}
 	if r.id != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "id", r.id, "form", "")
+		t := *r.id
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "id", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "id", t, "form", "multi")
+		}
 	}
 	if r.slotId != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "slotId", r.slotId, "form", "")
@@ -2703,10 +2716,10 @@ type ApiValidateTraysRequest struct {
 	org          string
 	rackId       *string
 	rackName     *string
-	name         *string
-	manufacturer *string
+	name         *[]string
+	manufacturer *[]string
 	type_        *string
-	id           *string
+	id           *[]string
 	slotId       *int32
 }
 
@@ -2728,14 +2741,14 @@ func (r ApiValidateTraysRequest) RackName(rackName string) ApiValidateTraysReque
 	return r
 }
 
-// Filter trays by name
-func (r ApiValidateTraysRequest) Name(name string) ApiValidateTraysRequest {
+// Filter trays by name. Repeat the parameter to specify multiple values.
+func (r ApiValidateTraysRequest) Name(name []string) ApiValidateTraysRequest {
 	r.name = &name
 	return r
 }
 
-// Filter trays by manufacturer
-func (r ApiValidateTraysRequest) Manufacturer(manufacturer string) ApiValidateTraysRequest {
+// Filter trays by manufacturer. Repeat the parameter to specify multiple values.
+func (r ApiValidateTraysRequest) Manufacturer(manufacturer []string) ApiValidateTraysRequest {
 	r.manufacturer = &manufacturer
 	return r
 }
@@ -2747,7 +2760,7 @@ func (r ApiValidateTraysRequest) Type_(type_ string) ApiValidateTraysRequest {
 }
 
 // Filter by component ID (mutually exclusive with rackId/rackName; use repeated params for multiple values)
-func (r ApiValidateTraysRequest) Id(id string) ApiValidateTraysRequest {
+func (r ApiValidateTraysRequest) Id(id []string) ApiValidateTraysRequest {
 	r.id = &id
 	return r
 }
@@ -2819,16 +2832,40 @@ func (a *TrayAPIService) ValidateTraysExecute(r ApiValidateTraysRequest) (*RackV
 		parameterAddToHeaderOrQuery(localVarQueryParams, "rackName", r.rackName, "form", "")
 	}
 	if r.name != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "name", r.name, "form", "")
+		t := *r.name
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "name", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "name", t, "form", "multi")
+		}
 	}
 	if r.manufacturer != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "manufacturer", r.manufacturer, "form", "")
+		t := *r.manufacturer
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "manufacturer", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "manufacturer", t, "form", "multi")
+		}
 	}
 	if r.type_ != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "type", r.type_, "form", "")
 	}
 	if r.id != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "id", r.id, "form", "")
+		t := *r.id
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "id", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "id", t, "form", "multi")
+		}
 	}
 	if r.slotId != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "slotId", r.slotId, "form", "")

@@ -222,8 +222,42 @@ because their own provisioning is waiting or failed. Shelf membership is persist
 separately from RMS handles because RMS may omit shelf jobs; the existing
 controller-completion fallback applies only to those admitted shelves.
 
-A ready host with desired power `Off` blocks submission with a retryable handler
-error; its desired power is not changed. Results polled for existing devices
+Power-shelf controller participation in rack-owned reprovisioning requests is
+controlled by `power_shelf_state_controller.rack_firmware_reprovisioning_enabled`,
+which defaults to `false`. The `nico-api` Helm chart exposes the same default
+through `powerShelfStateController.rackFirmwareReprovisioningEnabled`. Enable it
+with the following chart values.
+
+```yaml
+powerShelfStateController:
+  rackFirmwareReprovisioningEnabled: true
+```
+
+A complete `configFiles.nicoApiConfig` override takes precedence over this chart
+value. When the flag is disabled, the shelf controller logs a warning, clears the
+request, and records the request's timestamp and the skip reason in the shelf's
+`rack_firmware_reprovisioning_skip` column, separate from its observed status.
+A replaced request is left pending rather than recorded as skipped.
+`FindPowerShelves` exposes this record as
+`status.rack_firmware_reprovisioning_skip`, with `requested_at` and `reason`.
+Power polling and idle controller iterations preserve the record. It is cleared
+when a subsequent enabled rack reprovisioning request is admitted. Enabling the
+flag applies to subsequent requests; a previously skipped request requires a new
+rack maintenance operation. A rack maintenance completion can therefore coexist
+with a recorded shelf skip.
+
+Automatic ingestion excludes ready hosts with desired power `Off` from initial
+and supplemental firmware batches, allowing eligible compute hosts and switches
+to proceed. Excluded hosts remain pending and receive neither firmware nor
+power-on requests; the rack's wait message lists them as excluded because
+their desired power state is Off. Subsequent controller iterations reconsider them when desired
+power permits updates. While an excluded host keeps desired power `Off`, the rack
+stays in `FirmwareUpgrade(WaitForComplete)` and ingestion does not complete.
+When no compute or switch device is eligible, the rack
+keeps an empty current-cycle job and waits without submitting an empty RMS batch.
+Completion or failure of submitted devices leaves the aggregate job `InProgress`
+while hosts await admission, including when a supplemental admission attempt
+fails. Results polled for existing devices
 are committed before supplemental admission. Inventory, credential, or dispatch
 errors for a late host therefore do not prevent existing devices from observing
 their completed firmware results. Other unsubmitted hosts remain pending until

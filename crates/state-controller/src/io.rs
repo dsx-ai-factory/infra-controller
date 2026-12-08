@@ -15,10 +15,11 @@
  * limitations under the License.
  */
 use config_version::{ConfigVersion, Versioned};
+use db::db_read::DbReader;
 use db::{ConditionalWrite, ControllerStateNotCurrent, DatabaseError};
 use model::StateSla;
 use model::controller_outcome::PersistentStateHandlerOutcome;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 
 use crate::metrics::MetricsEmitter;
 use crate::state_handler::StateHandlerContextObjects;
@@ -67,22 +68,21 @@ pub trait StateControllerIO: Send + Sync + std::fmt::Debug + 'static + Default {
     const LOG_SPAN_CONTROLLER_NAME: &'static str;
 
     /// Resolves the list of objects that the state controller should act upon
-    async fn list_objects(
-        &self,
-        txn: &mut PgConnection,
-    ) -> Result<Vec<Self::ObjectId>, DatabaseError>;
+    async fn list_objects(&self, pool: &PgPool) -> Result<Vec<Self::ObjectId>, DatabaseError>;
 
-    /// Loads a state of an object
-    async fn load_object_state(
+    /// Loads an object snapshot through the supplied database reader.
+    async fn load_object_state<DB>(
         &self,
-        txn: &mut PgConnection,
+        db: &mut DB,
         object_id: &Self::ObjectId,
-    ) -> Result<Option<Self::State>, DatabaseError>;
+    ) -> Result<Option<Self::State>, DatabaseError>
+    where
+        DB: Send,
+        for<'db> &'db mut DB: DbReader<'db>;
 
-    /// Loads the object state that is owned by the state controller
+    /// Extracts the controller-owned state from the object snapshot.
     async fn load_controller_state(
         &self,
-        txn: &mut PgConnection,
         object_id: &Self::ObjectId,
         state: &Self::State,
     ) -> Result<Versioned<Self::ControllerState>, DatabaseError>;
@@ -99,9 +99,10 @@ pub trait StateControllerIO: Send + Sync + std::fmt::Debug + 'static + Default {
     /// condition returns `NotApplied(ControllerStateNotCurrent)`; database
     /// failures remain errors. The processor records history only after an
     /// applied write and rolls back the iteration's writes on rejection.
+    /// Use `txn` for writes that must commit or roll back with the transition.
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
@@ -135,6 +136,12 @@ pub trait StateControllerIO: Send + Sync + std::fmt::Debug + 'static + Default {
     /// attribute on each metric. The 2nd value - if not empty - will be used for
     /// an optional substate attribute.
     fn metric_state_names(state: &Self::ControllerState) -> (&'static str, &'static str);
+
+    /// Whether the retained lifecycle state represents completed deletion.
+    /// Per-object metric series are cleared even while the database row remains.
+    fn is_terminal_deleted(_state: &Self::ControllerState) -> bool {
+        false
+    }
 
     /// Returns a stable reason token when the state itself signals that the
     /// object requires manual operator action (e.g. a terminal failure state),

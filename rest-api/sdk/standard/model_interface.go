@@ -26,45 +26,45 @@ var _ MappedNullable = &Interface{}
 // Interface Associates an Instance with a Subnet or VPC-backed network
 type Interface struct {
 	// Unique UUID v4 identifier for the Interface
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// ID of the associated Instance
-	InstanceId *string `json:"instanceId,omitempty"`
+	InstanceId string `json:"instanceId"`
 	// ID of the Tenant that owns the associated Instance when it differs from the selected VPC or VPC Prefix owner; null when the owners match
 	InstanceTenantId NullableString `json:"instanceTenantId"`
 	// ID of the Tenant that owns the selected VPC or VPC Prefix when it differs from the Instance owner; null when the owners match
 	VpcTenantId NullableString `json:"vpcTenantId"`
 	// ID of the associated Subnet
-	SubnetId NullableString `json:"subnetId,omitempty"`
+	SubnetId NullableString `json:"subnetId"`
 	// ID of the VPC Prefix explicitly selected by the caller
-	VpcPrefixId NullableString `json:"vpcPrefixId,omitempty"`
+	VpcPrefixId NullableString `json:"vpcPrefixId"`
 	// ID of the VPC from which the Controller selects a prefix
 	VpcId *string `json:"vpcId,omitempty"`
 	// Address families requested for Controller prefix selection
 	IpFamilies []IPFamily `json:"ipFamilies,omitempty"`
 	// Indicates whether the network is bound on a physical Interface
-	IsPhysical *bool `json:"isPhysical,omitempty"`
+	IsPhysical bool `json:"isPhysical"`
 	// Name of the device to use
-	Device NullableString `json:"device,omitempty"`
+	Device NullableString `json:"device"`
 	// Index of the device, used to identify which interface card to attache the Partition to
-	DeviceInstance NullableInt32 `json:"deviceInstance,omitempty"`
+	DeviceInstance NullableInt32 `json:"deviceInstance"`
 	// Must be specified if isPhysical is false
-	VirtualFunctionId NullableInt32 `json:"virtualFunctionId,omitempty"`
+	VirtualFunctionId NullableInt32 `json:"virtualFunctionId"`
 	// MAC address of the Interface
-	MacAddress NullableString `json:"macAddress,omitempty"`
+	MacAddress NullableString `json:"macAddress"`
 	// A list of IPv4 or IPv6 addresses
-	IpAddresses []string `json:"ipAddresses,omitempty"`
+	IpAddresses []string `json:"ipAddresses"`
 	// Reported IPv4 or IPv6 prefixes in CIDR notation, ordered IPv4 before IPv6. This list is independent of `ipAddresses`; SLAAC can report an IPv6 prefix without a fixed host address. Match prefixes and addresses by address family, not list position. Empty when no prefixes are available.
-	IpPrefixes []string `json:"ipPrefixes,omitempty"`
+	IpPrefixes []string `json:"ipPrefixes"`
 	// Explicitly requested IP address for the interface. This is only used with an explicit `vpcPrefixId` and is not valid with `subnetId` or VPC-selected interfaces. The least-significant host bit must be 1.
-	RequestedIpAddress NullableString `json:"requestedIpAddress,omitempty"`
+	RequestedIpAddress NullableString `json:"requestedIpAddress"`
 	// Inline interface-local routing profile options. Only valid for VPC-backed interfaces.
-	InlineRoutingProfile NullableInterfaceInlineRoutingProfile `json:"inlineRoutingProfile,omitempty"`
+	InlineRoutingProfile NullableInterfaceInlineRoutingProfile `json:"inlineRoutingProfile"`
 	// Status of the Interface
-	Status *InterfaceStatus `json:"status,omitempty"`
+	Status InterfaceStatus `json:"status"`
 	// Date/time when the Interface was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when the Interface was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
 
 type _Interface Interface
@@ -73,10 +73,26 @@ type _Interface Interface
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewInterface(instanceTenantId NullableString, vpcTenantId NullableString) *Interface {
+func NewInterface(id string, instanceId string, instanceTenantId NullableString, vpcTenantId NullableString, subnetId NullableString, vpcPrefixId NullableString, isPhysical bool, device NullableString, deviceInstance NullableInt32, virtualFunctionId NullableInt32, macAddress NullableString, ipAddresses []string, ipPrefixes []string, requestedIpAddress NullableString, inlineRoutingProfile NullableInterfaceInlineRoutingProfile, status InterfaceStatus, created time.Time, updated time.Time) *Interface {
 	this := Interface{}
+	this.Id = id
+	this.InstanceId = instanceId
 	this.InstanceTenantId = instanceTenantId
 	this.VpcTenantId = vpcTenantId
+	this.SubnetId = subnetId
+	this.VpcPrefixId = vpcPrefixId
+	this.IsPhysical = isPhysical
+	this.Device = device
+	this.DeviceInstance = deviceInstance
+	this.VirtualFunctionId = virtualFunctionId
+	this.MacAddress = macAddress
+	this.IpAddresses = ipAddresses
+	this.IpPrefixes = ipPrefixes
+	this.RequestedIpAddress = requestedIpAddress
+	this.InlineRoutingProfile = inlineRoutingProfile
+	this.Status = status
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -88,68 +104,52 @@ func NewInterfaceWithDefaults() *Interface {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *Interface) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *Interface) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *Interface) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetInstanceId returns the InstanceId field value if set, zero value otherwise.
+// GetInstanceId returns the InstanceId field value
 func (o *Interface) GetInstanceId() string {
-	if o == nil || IsNil(o.InstanceId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.InstanceId
+
+	return o.InstanceId
 }
 
-// GetInstanceIdOk returns a tuple with the InstanceId field value if set, nil otherwise
+// GetInstanceIdOk returns a tuple with the InstanceId field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetInstanceIdOk() (*string, bool) {
-	if o == nil || IsNil(o.InstanceId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.InstanceId, true
+	return &o.InstanceId, true
 }
 
-// HasInstanceId returns a boolean if a field has been set.
-func (o *Interface) HasInstanceId() bool {
-	if o != nil && !IsNil(o.InstanceId) {
-		return true
-	}
-
-	return false
-}
-
-// SetInstanceId gets a reference to the given string and assigns it to the InstanceId field.
+// SetInstanceId sets field value
 func (o *Interface) SetInstanceId(v string) {
-	o.InstanceId = &v
+	o.InstanceId = v
 }
 
 // GetInstanceTenantId returns the InstanceTenantId field value
@@ -204,16 +204,18 @@ func (o *Interface) SetVpcTenantId(v string) {
 	o.VpcTenantId.Set(&v)
 }
 
-// GetSubnetId returns the SubnetId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSubnetId returns the SubnetId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Interface) GetSubnetId() string {
-	if o == nil || IsNil(o.SubnetId.Get()) {
+	if o == nil || o.SubnetId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SubnetId.Get()
 }
 
-// GetSubnetIdOk returns a tuple with the SubnetId field value if set, nil otherwise
+// GetSubnetIdOk returns a tuple with the SubnetId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetSubnetIdOk() (*string, bool) {
@@ -223,40 +225,23 @@ func (o *Interface) GetSubnetIdOk() (*string, bool) {
 	return o.SubnetId.Get(), o.SubnetId.IsSet()
 }
 
-// HasSubnetId returns a boolean if a field has been set.
-func (o *Interface) HasSubnetId() bool {
-	if o != nil && o.SubnetId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSubnetId gets a reference to the given NullableString and assigns it to the SubnetId field.
+// SetSubnetId sets field value
 func (o *Interface) SetSubnetId(v string) {
 	o.SubnetId.Set(&v)
 }
 
-// SetSubnetIdNil sets the value for SubnetId to be an explicit nil
-func (o *Interface) SetSubnetIdNil() {
-	o.SubnetId.Set(nil)
-}
-
-// UnsetSubnetId ensures that no value is present for SubnetId, not even an explicit nil
-func (o *Interface) UnsetSubnetId() {
-	o.SubnetId.Unset()
-}
-
-// GetVpcPrefixId returns the VpcPrefixId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVpcPrefixId returns the VpcPrefixId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Interface) GetVpcPrefixId() string {
-	if o == nil || IsNil(o.VpcPrefixId.Get()) {
+	if o == nil || o.VpcPrefixId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.VpcPrefixId.Get()
 }
 
-// GetVpcPrefixIdOk returns a tuple with the VpcPrefixId field value if set, nil otherwise
+// GetVpcPrefixIdOk returns a tuple with the VpcPrefixId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetVpcPrefixIdOk() (*string, bool) {
@@ -266,28 +251,9 @@ func (o *Interface) GetVpcPrefixIdOk() (*string, bool) {
 	return o.VpcPrefixId.Get(), o.VpcPrefixId.IsSet()
 }
 
-// HasVpcPrefixId returns a boolean if a field has been set.
-func (o *Interface) HasVpcPrefixId() bool {
-	if o != nil && o.VpcPrefixId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVpcPrefixId gets a reference to the given NullableString and assigns it to the VpcPrefixId field.
+// SetVpcPrefixId sets field value
 func (o *Interface) SetVpcPrefixId(v string) {
 	o.VpcPrefixId.Set(&v)
-}
-
-// SetVpcPrefixIdNil sets the value for VpcPrefixId to be an explicit nil
-func (o *Interface) SetVpcPrefixIdNil() {
-	o.VpcPrefixId.Set(nil)
-}
-
-// UnsetVpcPrefixId ensures that no value is present for VpcPrefixId, not even an explicit nil
-func (o *Interface) UnsetVpcPrefixId() {
-	o.VpcPrefixId.Unset()
 }
 
 // GetVpcId returns the VpcId field value if set, zero value otherwise.
@@ -354,48 +320,42 @@ func (o *Interface) SetIpFamilies(v []IPFamily) {
 	o.IpFamilies = v
 }
 
-// GetIsPhysical returns the IsPhysical field value if set, zero value otherwise.
+// GetIsPhysical returns the IsPhysical field value
 func (o *Interface) GetIsPhysical() bool {
-	if o == nil || IsNil(o.IsPhysical) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.IsPhysical
+
+	return o.IsPhysical
 }
 
-// GetIsPhysicalOk returns a tuple with the IsPhysical field value if set, nil otherwise
+// GetIsPhysicalOk returns a tuple with the IsPhysical field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetIsPhysicalOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsPhysical) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsPhysical, true
+	return &o.IsPhysical, true
 }
 
-// HasIsPhysical returns a boolean if a field has been set.
-func (o *Interface) HasIsPhysical() bool {
-	if o != nil && !IsNil(o.IsPhysical) {
-		return true
-	}
-
-	return false
-}
-
-// SetIsPhysical gets a reference to the given bool and assigns it to the IsPhysical field.
+// SetIsPhysical sets field value
 func (o *Interface) SetIsPhysical(v bool) {
-	o.IsPhysical = &v
+	o.IsPhysical = v
 }
 
-// GetDevice returns the Device field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDevice returns the Device field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Interface) GetDevice() string {
-	if o == nil || IsNil(o.Device.Get()) {
+	if o == nil || o.Device.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Device.Get()
 }
 
-// GetDeviceOk returns a tuple with the Device field value if set, nil otherwise
+// GetDeviceOk returns a tuple with the Device field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetDeviceOk() (*string, bool) {
@@ -405,40 +365,23 @@ func (o *Interface) GetDeviceOk() (*string, bool) {
 	return o.Device.Get(), o.Device.IsSet()
 }
 
-// HasDevice returns a boolean if a field has been set.
-func (o *Interface) HasDevice() bool {
-	if o != nil && o.Device.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDevice gets a reference to the given NullableString and assigns it to the Device field.
+// SetDevice sets field value
 func (o *Interface) SetDevice(v string) {
 	o.Device.Set(&v)
 }
 
-// SetDeviceNil sets the value for Device to be an explicit nil
-func (o *Interface) SetDeviceNil() {
-	o.Device.Set(nil)
-}
-
-// UnsetDevice ensures that no value is present for Device, not even an explicit nil
-func (o *Interface) UnsetDevice() {
-	o.Device.Unset()
-}
-
-// GetDeviceInstance returns the DeviceInstance field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDeviceInstance returns the DeviceInstance field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *Interface) GetDeviceInstance() int32 {
-	if o == nil || IsNil(o.DeviceInstance.Get()) {
+	if o == nil || o.DeviceInstance.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.DeviceInstance.Get()
 }
 
-// GetDeviceInstanceOk returns a tuple with the DeviceInstance field value if set, nil otherwise
+// GetDeviceInstanceOk returns a tuple with the DeviceInstance field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetDeviceInstanceOk() (*int32, bool) {
@@ -448,40 +391,23 @@ func (o *Interface) GetDeviceInstanceOk() (*int32, bool) {
 	return o.DeviceInstance.Get(), o.DeviceInstance.IsSet()
 }
 
-// HasDeviceInstance returns a boolean if a field has been set.
-func (o *Interface) HasDeviceInstance() bool {
-	if o != nil && o.DeviceInstance.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDeviceInstance gets a reference to the given NullableInt32 and assigns it to the DeviceInstance field.
+// SetDeviceInstance sets field value
 func (o *Interface) SetDeviceInstance(v int32) {
 	o.DeviceInstance.Set(&v)
 }
 
-// SetDeviceInstanceNil sets the value for DeviceInstance to be an explicit nil
-func (o *Interface) SetDeviceInstanceNil() {
-	o.DeviceInstance.Set(nil)
-}
-
-// UnsetDeviceInstance ensures that no value is present for DeviceInstance, not even an explicit nil
-func (o *Interface) UnsetDeviceInstance() {
-	o.DeviceInstance.Unset()
-}
-
-// GetVirtualFunctionId returns the VirtualFunctionId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVirtualFunctionId returns the VirtualFunctionId field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *Interface) GetVirtualFunctionId() int32 {
-	if o == nil || IsNil(o.VirtualFunctionId.Get()) {
+	if o == nil || o.VirtualFunctionId.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.VirtualFunctionId.Get()
 }
 
-// GetVirtualFunctionIdOk returns a tuple with the VirtualFunctionId field value if set, nil otherwise
+// GetVirtualFunctionIdOk returns a tuple with the VirtualFunctionId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetVirtualFunctionIdOk() (*int32, bool) {
@@ -491,40 +417,23 @@ func (o *Interface) GetVirtualFunctionIdOk() (*int32, bool) {
 	return o.VirtualFunctionId.Get(), o.VirtualFunctionId.IsSet()
 }
 
-// HasVirtualFunctionId returns a boolean if a field has been set.
-func (o *Interface) HasVirtualFunctionId() bool {
-	if o != nil && o.VirtualFunctionId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVirtualFunctionId gets a reference to the given NullableInt32 and assigns it to the VirtualFunctionId field.
+// SetVirtualFunctionId sets field value
 func (o *Interface) SetVirtualFunctionId(v int32) {
 	o.VirtualFunctionId.Set(&v)
 }
 
-// SetVirtualFunctionIdNil sets the value for VirtualFunctionId to be an explicit nil
-func (o *Interface) SetVirtualFunctionIdNil() {
-	o.VirtualFunctionId.Set(nil)
-}
-
-// UnsetVirtualFunctionId ensures that no value is present for VirtualFunctionId, not even an explicit nil
-func (o *Interface) UnsetVirtualFunctionId() {
-	o.VirtualFunctionId.Unset()
-}
-
-// GetMacAddress returns the MacAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMacAddress returns the MacAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Interface) GetMacAddress() string {
-	if o == nil || IsNil(o.MacAddress.Get()) {
+	if o == nil || o.MacAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MacAddress.Get()
 }
 
-// GetMacAddressOk returns a tuple with the MacAddress field value if set, nil otherwise
+// GetMacAddressOk returns a tuple with the MacAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetMacAddressOk() (*string, bool) {
@@ -534,104 +443,71 @@ func (o *Interface) GetMacAddressOk() (*string, bool) {
 	return o.MacAddress.Get(), o.MacAddress.IsSet()
 }
 
-// HasMacAddress returns a boolean if a field has been set.
-func (o *Interface) HasMacAddress() bool {
-	if o != nil && o.MacAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMacAddress gets a reference to the given NullableString and assigns it to the MacAddress field.
+// SetMacAddress sets field value
 func (o *Interface) SetMacAddress(v string) {
 	o.MacAddress.Set(&v)
 }
 
-// SetMacAddressNil sets the value for MacAddress to be an explicit nil
-func (o *Interface) SetMacAddressNil() {
-	o.MacAddress.Set(nil)
-}
-
-// UnsetMacAddress ensures that no value is present for MacAddress, not even an explicit nil
-func (o *Interface) UnsetMacAddress() {
-	o.MacAddress.Unset()
-}
-
-// GetIpAddresses returns the IpAddresses field value if set, zero value otherwise.
+// GetIpAddresses returns the IpAddresses field value
 func (o *Interface) GetIpAddresses() []string {
-	if o == nil || IsNil(o.IpAddresses) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.IpAddresses
 }
 
-// GetIpAddressesOk returns a tuple with the IpAddresses field value if set, nil otherwise
+// GetIpAddressesOk returns a tuple with the IpAddresses field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetIpAddressesOk() ([]string, bool) {
-	if o == nil || IsNil(o.IpAddresses) {
+	if o == nil {
 		return nil, false
 	}
 	return o.IpAddresses, true
 }
 
-// HasIpAddresses returns a boolean if a field has been set.
-func (o *Interface) HasIpAddresses() bool {
-	if o != nil && !IsNil(o.IpAddresses) {
-		return true
-	}
-
-	return false
-}
-
-// SetIpAddresses gets a reference to the given []string and assigns it to the IpAddresses field.
+// SetIpAddresses sets field value
 func (o *Interface) SetIpAddresses(v []string) {
 	o.IpAddresses = v
 }
 
-// GetIpPrefixes returns the IpPrefixes field value if set, zero value otherwise.
+// GetIpPrefixes returns the IpPrefixes field value
 func (o *Interface) GetIpPrefixes() []string {
-	if o == nil || IsNil(o.IpPrefixes) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.IpPrefixes
 }
 
-// GetIpPrefixesOk returns a tuple with the IpPrefixes field value if set, nil otherwise
+// GetIpPrefixesOk returns a tuple with the IpPrefixes field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetIpPrefixesOk() ([]string, bool) {
-	if o == nil || IsNil(o.IpPrefixes) {
+	if o == nil {
 		return nil, false
 	}
 	return o.IpPrefixes, true
 }
 
-// HasIpPrefixes returns a boolean if a field has been set.
-func (o *Interface) HasIpPrefixes() bool {
-	if o != nil && !IsNil(o.IpPrefixes) {
-		return true
-	}
-
-	return false
-}
-
-// SetIpPrefixes gets a reference to the given []string and assigns it to the IpPrefixes field.
+// SetIpPrefixes sets field value
 func (o *Interface) SetIpPrefixes(v []string) {
 	o.IpPrefixes = v
 }
 
-// GetRequestedIpAddress returns the RequestedIpAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRequestedIpAddress returns the RequestedIpAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Interface) GetRequestedIpAddress() string {
-	if o == nil || IsNil(o.RequestedIpAddress.Get()) {
+	if o == nil || o.RequestedIpAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.RequestedIpAddress.Get()
 }
 
-// GetRequestedIpAddressOk returns a tuple with the RequestedIpAddress field value if set, nil otherwise
+// GetRequestedIpAddressOk returns a tuple with the RequestedIpAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetRequestedIpAddressOk() (*string, bool) {
@@ -641,40 +517,23 @@ func (o *Interface) GetRequestedIpAddressOk() (*string, bool) {
 	return o.RequestedIpAddress.Get(), o.RequestedIpAddress.IsSet()
 }
 
-// HasRequestedIpAddress returns a boolean if a field has been set.
-func (o *Interface) HasRequestedIpAddress() bool {
-	if o != nil && o.RequestedIpAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRequestedIpAddress gets a reference to the given NullableString and assigns it to the RequestedIpAddress field.
+// SetRequestedIpAddress sets field value
 func (o *Interface) SetRequestedIpAddress(v string) {
 	o.RequestedIpAddress.Set(&v)
 }
 
-// SetRequestedIpAddressNil sets the value for RequestedIpAddress to be an explicit nil
-func (o *Interface) SetRequestedIpAddressNil() {
-	o.RequestedIpAddress.Set(nil)
-}
-
-// UnsetRequestedIpAddress ensures that no value is present for RequestedIpAddress, not even an explicit nil
-func (o *Interface) UnsetRequestedIpAddress() {
-	o.RequestedIpAddress.Unset()
-}
-
-// GetInlineRoutingProfile returns the InlineRoutingProfile field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetInlineRoutingProfile returns the InlineRoutingProfile field value
+// If the value is explicit nil, the zero value for InterfaceInlineRoutingProfile will be returned
 func (o *Interface) GetInlineRoutingProfile() InterfaceInlineRoutingProfile {
-	if o == nil || IsNil(o.InlineRoutingProfile.Get()) {
+	if o == nil || o.InlineRoutingProfile.Get() == nil {
 		var ret InterfaceInlineRoutingProfile
 		return ret
 	}
+
 	return *o.InlineRoutingProfile.Get()
 }
 
-// GetInlineRoutingProfileOk returns a tuple with the InlineRoutingProfile field value if set, nil otherwise
+// GetInlineRoutingProfileOk returns a tuple with the InlineRoutingProfile field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetInlineRoutingProfileOk() (*InterfaceInlineRoutingProfile, bool) {
@@ -684,124 +543,81 @@ func (o *Interface) GetInlineRoutingProfileOk() (*InterfaceInlineRoutingProfile,
 	return o.InlineRoutingProfile.Get(), o.InlineRoutingProfile.IsSet()
 }
 
-// HasInlineRoutingProfile returns a boolean if a field has been set.
-func (o *Interface) HasInlineRoutingProfile() bool {
-	if o != nil && o.InlineRoutingProfile.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetInlineRoutingProfile gets a reference to the given NullableInterfaceInlineRoutingProfile and assigns it to the InlineRoutingProfile field.
+// SetInlineRoutingProfile sets field value
 func (o *Interface) SetInlineRoutingProfile(v InterfaceInlineRoutingProfile) {
 	o.InlineRoutingProfile.Set(&v)
 }
 
-// SetInlineRoutingProfileNil sets the value for InlineRoutingProfile to be an explicit nil
-func (o *Interface) SetInlineRoutingProfileNil() {
-	o.InlineRoutingProfile.Set(nil)
-}
-
-// UnsetInlineRoutingProfile ensures that no value is present for InlineRoutingProfile, not even an explicit nil
-func (o *Interface) UnsetInlineRoutingProfile() {
-	o.InlineRoutingProfile.Unset()
-}
-
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
 func (o *Interface) GetStatus() InterfaceStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		var ret InterfaceStatus
 		return ret
 	}
-	return *o.Status
+
+	return o.Status
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetStatusOk() (*InterfaceStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return &o.Status, true
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *Interface) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given InterfaceStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *Interface) SetStatus(v InterfaceStatus) {
-	o.Status = &v
+	o.Status = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *Interface) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *Interface) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *Interface) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *Interface) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *Interface) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *Interface) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *Interface) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o Interface) MarshalJSON() ([]byte, error) {
@@ -814,62 +630,30 @@ func (o Interface) MarshalJSON() ([]byte, error) {
 
 func (o Interface) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.InstanceId) {
-		toSerialize["instanceId"] = o.InstanceId
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["instanceId"] = o.InstanceId
 	toSerialize["instanceTenantId"] = o.InstanceTenantId.Get()
 	toSerialize["vpcTenantId"] = o.VpcTenantId.Get()
-	if o.SubnetId.IsSet() {
-		toSerialize["subnetId"] = o.SubnetId.Get()
-	}
-	if o.VpcPrefixId.IsSet() {
-		toSerialize["vpcPrefixId"] = o.VpcPrefixId.Get()
-	}
+	toSerialize["subnetId"] = o.SubnetId.Get()
+	toSerialize["vpcPrefixId"] = o.VpcPrefixId.Get()
 	if !IsNil(o.VpcId) {
 		toSerialize["vpcId"] = o.VpcId
 	}
 	if !IsNil(o.IpFamilies) {
 		toSerialize["ipFamilies"] = o.IpFamilies
 	}
-	if !IsNil(o.IsPhysical) {
-		toSerialize["isPhysical"] = o.IsPhysical
-	}
-	if o.Device.IsSet() {
-		toSerialize["device"] = o.Device.Get()
-	}
-	if o.DeviceInstance.IsSet() {
-		toSerialize["deviceInstance"] = o.DeviceInstance.Get()
-	}
-	if o.VirtualFunctionId.IsSet() {
-		toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
-	}
-	if o.MacAddress.IsSet() {
-		toSerialize["macAddress"] = o.MacAddress.Get()
-	}
-	if !IsNil(o.IpAddresses) {
-		toSerialize["ipAddresses"] = o.IpAddresses
-	}
-	if !IsNil(o.IpPrefixes) {
-		toSerialize["ipPrefixes"] = o.IpPrefixes
-	}
-	if o.RequestedIpAddress.IsSet() {
-		toSerialize["requestedIpAddress"] = o.RequestedIpAddress.Get()
-	}
-	if o.InlineRoutingProfile.IsSet() {
-		toSerialize["inlineRoutingProfile"] = o.InlineRoutingProfile.Get()
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["isPhysical"] = o.IsPhysical
+	toSerialize["device"] = o.Device.Get()
+	toSerialize["deviceInstance"] = o.DeviceInstance.Get()
+	toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
+	toSerialize["macAddress"] = o.MacAddress.Get()
+	toSerialize["ipAddresses"] = o.IpAddresses
+	toSerialize["ipPrefixes"] = o.IpPrefixes
+	toSerialize["requestedIpAddress"] = o.RequestedIpAddress.Get()
+	toSerialize["inlineRoutingProfile"] = o.InlineRoutingProfile.Get()
+	toSerialize["status"] = o.Status
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
 }
 
@@ -878,8 +662,14 @@ func (o *Interface) UnmarshalJSON(data []byte) (err error) {
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
-		"instanceTenantId",
-		"vpcTenantId",
+		"id",
+		"instanceId",
+		"isPhysical",
+		"ipAddresses",
+		"ipPrefixes",
+		"status",
+		"created",
+		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -890,15 +680,40 @@ func (o *Interface) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"instanceTenantId": {},
-		"vpcTenantId":      {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["instanceTenantId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "instanceTenantId")
+	}
+	if _, exists := allProperties["vpcTenantId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vpcTenantId")
+	}
+	if _, exists := allProperties["subnetId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "subnetId")
+	}
+	if _, exists := allProperties["vpcPrefixId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vpcPrefixId")
+	}
+	if _, exists := allProperties["device"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "device")
+	}
+	if _, exists := allProperties["deviceInstance"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "deviceInstance")
+	}
+	if _, exists := allProperties["virtualFunctionId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "virtualFunctionId")
+	}
+	if _, exists := allProperties["macAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "macAddress")
+	}
+	if _, exists := allProperties["requestedIpAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "requestedIpAddress")
+	}
+	if _, exists := allProperties["inlineRoutingProfile"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "inlineRoutingProfile")
 	}
 
 	varInterface := _Interface{}

@@ -25,9 +25,9 @@ var _ MappedNullable = &ExploredInventory{}
 // ExploredInventory Firmware inventory entry from a Redfish UpdateService.
 type ExploredInventory struct {
 	Id          string         `json:"id"`
-	Description NullableString `json:"description,omitempty"`
-	Version     NullableString `json:"version,omitempty"`
-	ReleaseDate NullableString `json:"releaseDate,omitempty"`
+	Description NullableString `json:"description"`
+	Version     NullableString `json:"version"`
+	ReleaseDate NullableString `json:"releaseDate"`
 }
 
 type _ExploredInventory ExploredInventory
@@ -36,9 +36,12 @@ type _ExploredInventory ExploredInventory
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredInventory(id string) *ExploredInventory {
+func NewExploredInventory(id string, description NullableString, version NullableString, releaseDate NullableString) *ExploredInventory {
 	this := ExploredInventory{}
 	this.Id = id
+	this.Description = description
+	this.Version = version
+	this.ReleaseDate = releaseDate
 	return &this
 }
 
@@ -74,16 +77,18 @@ func (o *ExploredInventory) SetId(v string) {
 	o.Id = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredInventory) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredInventory) GetDescriptionOk() (*string, bool) {
@@ -93,40 +98,23 @@ func (o *ExploredInventory) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *ExploredInventory) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *ExploredInventory) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *ExploredInventory) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *ExploredInventory) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetVersion returns the Version field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVersion returns the Version field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredInventory) GetVersion() string {
-	if o == nil || IsNil(o.Version.Get()) {
+	if o == nil || o.Version.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Version.Get()
 }
 
-// GetVersionOk returns a tuple with the Version field value if set, nil otherwise
+// GetVersionOk returns a tuple with the Version field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredInventory) GetVersionOk() (*string, bool) {
@@ -136,40 +124,23 @@ func (o *ExploredInventory) GetVersionOk() (*string, bool) {
 	return o.Version.Get(), o.Version.IsSet()
 }
 
-// HasVersion returns a boolean if a field has been set.
-func (o *ExploredInventory) HasVersion() bool {
-	if o != nil && o.Version.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVersion gets a reference to the given NullableString and assigns it to the Version field.
+// SetVersion sets field value
 func (o *ExploredInventory) SetVersion(v string) {
 	o.Version.Set(&v)
 }
 
-// SetVersionNil sets the value for Version to be an explicit nil
-func (o *ExploredInventory) SetVersionNil() {
-	o.Version.Set(nil)
-}
-
-// UnsetVersion ensures that no value is present for Version, not even an explicit nil
-func (o *ExploredInventory) UnsetVersion() {
-	o.Version.Unset()
-}
-
-// GetReleaseDate returns the ReleaseDate field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetReleaseDate returns the ReleaseDate field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredInventory) GetReleaseDate() string {
-	if o == nil || IsNil(o.ReleaseDate.Get()) {
+	if o == nil || o.ReleaseDate.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ReleaseDate.Get()
 }
 
-// GetReleaseDateOk returns a tuple with the ReleaseDate field value if set, nil otherwise
+// GetReleaseDateOk returns a tuple with the ReleaseDate field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredInventory) GetReleaseDateOk() (*string, bool) {
@@ -179,28 +150,9 @@ func (o *ExploredInventory) GetReleaseDateOk() (*string, bool) {
 	return o.ReleaseDate.Get(), o.ReleaseDate.IsSet()
 }
 
-// HasReleaseDate returns a boolean if a field has been set.
-func (o *ExploredInventory) HasReleaseDate() bool {
-	if o != nil && o.ReleaseDate.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetReleaseDate gets a reference to the given NullableString and assigns it to the ReleaseDate field.
+// SetReleaseDate sets field value
 func (o *ExploredInventory) SetReleaseDate(v string) {
 	o.ReleaseDate.Set(&v)
-}
-
-// SetReleaseDateNil sets the value for ReleaseDate to be an explicit nil
-func (o *ExploredInventory) SetReleaseDateNil() {
-	o.ReleaseDate.Set(nil)
-}
-
-// UnsetReleaseDate ensures that no value is present for ReleaseDate, not even an explicit nil
-func (o *ExploredInventory) UnsetReleaseDate() {
-	o.ReleaseDate.Unset()
 }
 
 func (o ExploredInventory) MarshalJSON() ([]byte, error) {
@@ -214,15 +166,9 @@ func (o ExploredInventory) MarshalJSON() ([]byte, error) {
 func (o ExploredInventory) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.Version.IsSet() {
-		toSerialize["version"] = o.Version.Get()
-	}
-	if o.ReleaseDate.IsSet() {
-		toSerialize["releaseDate"] = o.ReleaseDate.Get()
-	}
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["version"] = o.Version.Get()
+	toSerialize["releaseDate"] = o.ReleaseDate.Get()
 	return toSerialize, nil
 }
 
@@ -246,6 +192,15 @@ func (o *ExploredInventory) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["version"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "version")
+	}
+	if _, exists := allProperties["releaseDate"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "releaseDate")
 	}
 
 	varExploredInventory := _ExploredInventory{}
