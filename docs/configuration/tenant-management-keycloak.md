@@ -741,35 +741,44 @@ default of on, which is what puts those realm roles into the token.
 
 ### Keep Users Signed In Longer
 
-Access-token lifetime and login-session lifetime are separate settings. `nicocli` saves a
-refresh token and uses it to obtain a new access token automatically for as long as the
-Keycloak session stays valid. Lengthening the access token alone therefore changes how
-often a token is refreshed, not how often a user signs in again. Set the session
-attributes on the Tenant's client when users need to stay signed in longer:
+Access-token lifetime and login-session lifetime are separate settings. The
+`nicocli` TUI can refresh a saved OIDC token while the Keycloak session is valid.
+If a standalone command returns `401` because its saved access token expired, repeat
+[the tenant sign-in command](#create-a-dedicated-client-for-human-users) with
+`login --username`, then retry. If the TUI cannot refresh, exit it, repeat the sign-in
+command, and reopen the TUI to load the new token.
 
-| Client attribute | Controls |
-|------------------|----------|
-| `access.token.lifespan` | How long each access token is valid |
-| `client.session.idle.timeout` | How long the session can sit idle before refresh stops working. Each refresh resets the timer |
-| `client.session.max.lifespan` | The absolute limit on the session, even while refreshes continue |
+| Client attribute              | Controls |
+|:------------------------------|:---------|
+| `access.token.lifespan`       | Lifetime of each access token |
+| `client.session.idle.timeout` | How long the session can remain idle between refreshes |
+| `client.session.max.lifespan` | Maximum session duration, even when refreshes continue |
+
+With no per-client override, Keycloak uses any realm-wide client timeouts, or the
+realm SSO timeouts if no realm-wide client values are set. The realm's SSO session can
+end sooner than the client's session settings. Check
+[the realm settings](#check-the-current-values) before extending a client override.
+Extending the realm's session affects every client in the realm.
+
+[Open an admin session](#opening-an-admin-session) again and look up the client's UUID in
+the new pod shell. In this example, the client already has a shorter idle override,
+and the realm's idle timeout is at least 1800 seconds:
 
 ```bash
-/opt/keycloak/bin/kcadm.sh update "clients/$CLIENT_UUID" -r nico \
-  -s 'attributes."client.session.idle.timeout"=3600' \
-  -s 'attributes."client.session.max.lifespan"=28800'
+CLIENT_ID=acme-corp-cli
+CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r nico \
+  -q clientId="$CLIENT_ID" --fields id --format csv --noquotes)
+if [ -n "$CLIENT_UUID" ]; then
+  /opt/keycloak/bin/kcadm.sh update "clients/$CLIENT_UUID" -r nico \
+    -s 'attributes."client.session.idle.timeout"=1800'
+else
+  printf 'Client %s was not found in the nico realm.\n' "$CLIENT_ID" >&2
+fi
 ```
 
-The parent realm SSO session can end sooner than a client's session settings. Compare the
-values with the realm's `ssoSessionIdleTimeout` and `ssoSessionMaxLifespan` from
-[Check the Current Values](#check-the-current-values). Extending a session beyond those
-values means changing the realm settings, which affects every client in the realm.
-Session settings decide whether a refresh succeeds. They do not revoke a token that has
-already been issued.
-
-A session limit also caps the tokens issued inside it. When `client.session.max.lifespan`
-is shorter than `access.token.lifespan`, Keycloak shortens `expires_in` to the time left in
-the session, and each refresh returns a smaller value than the last. Set the session
-limits at or above the access-token lifespan.
+Session settings determine whether refresh succeeds. The remaining maximum session
+time can also cap the lifetime of a newly issued access token. Changing these settings
+leaves tokens already issued valid until their expiration.
 
 Client credentials automation has no refresh token or session. The application requests a
 new token with its client credentials after the current one expires.
