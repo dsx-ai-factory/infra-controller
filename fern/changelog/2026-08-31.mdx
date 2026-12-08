@@ -4,6 +4,8 @@ tags: ["EOL", "deployment", "dpu", "machine-a-tron", "networking", "provisioning
 
 ## NVIDIA Infra Controller v2.1 <Badge intent="error">EOL</Badge>
 
+[v2.1.0](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.1.0) was released on September 8, 2026.
+
 NICo v2.1 adds Lenovo GB300 NVL72 support, runtime firmware management, site-scale rack operations, expanded REST and CLI administration, and new operator visibility into lifecycle progress. It also strengthens credential management and delivers a packaged bare-metal simulator for repeatable large-scale testing.
 
 ### Hardware platform and host lifecycle support
@@ -12,11 +14,10 @@ NICo v2.1 adds Lenovo GB300 NVL72 support, runtime firmware management, site-sca
 - Multi-node NVLink capability detection now covers GB300, VR, and future platforms without relying on vendor-specific DMI product names.
 - Missing GPUs produce health alerts based on expected SKU inventory.
 - [Expected Machine interface declarations](../../docs/provisioning/expected-machine-interfaces.md) persist managed-host boot-interface selection as durable desired state and synchronize it across DPU, SuperNIC, integrated-NIC, and zero-DPU hosts.
-- Zero-DPU administration now includes CLI creation of flat VPCs and network segments, plus in-place updates to expected-machine host NICs.
-- The [managed-host decommission command](../../docs/manuals/nico-admin-cli/commands/managed-host/managed-host-decommission.md) can mark BMC MAC addresses as ignored so DHCP and Site Explorer do not immediately rediscover or reingest removed hardware during tenant-release and decommissioning workflows.
-- [DPU LLDP collection](../../docs/dpu-management/dpu_configuration.md#dpu-lldp-collection) now configures LLDP-MED for systemd-managed DPUs and uses a bounded, freshness-checked sidecar snapshot for DPF-managed DPUs, keeping physical uplink discovery available in both deployment modes.
+- Zero-DPU administration supports in-place updates to expected-machine host NICs.
+- DHCP skips BMC MAC addresses marked as ignored. Starting in v2.1.4, Site Explorer also skips those addresses. [#4459](https://github.com/dsx-ai-factory/infra-controller/pull/4459), [#6739](https://github.com/dsx-ai-factory/infra-controller/pull/6739)
+- [DPU LLDP collection](../../docs/dpu-management/dpu_configuration.md#dpu-lldp-collection) now configures LLDP-MED for systemd-managed DPUs. [#3692](https://github.com/dsx-ai-factory/infra-controller/pull/3692)
 - [Scout boot NIC selection](../../docs/playbooks/stuck_objects/network_connectivity.md#scout-boot-nic-selection) now keeps discovery networking on the interface named by NICo's boot MAC and removes DHCP, router advertisements, global addresses, and routes from other default-managed Ethernet interfaces. The selection is MAC-based, fail-open, and does not depend on NIC vendor.
-- [Image-based operating systems](../../docs/configuration/image-based-operating-systems.md) can select `smallest`, an NVMe or SCSI whole-disk path, or a stable `/dev/disk/by-id/` target. Imaging rejects ambiguous filesystem identities on other disks, selects architecture-appropriate EFI shims deterministically, and exposes the disk selector through REST create/update and `nico-admin-cli os-image create`.
 
 ### Rack, power, and firmware operations
 
@@ -24,16 +25,14 @@ NICo v2.1 adds Lenovo GB300 NVL72 support, runtime firmware management, site-sca
 - Site-wide Flow operations can roll out changes such as firmware updates in controlled phases, limiting each phase to a configurable portion of eligible racks.
 - Power-shelf on and off requests can run asynchronously through the power-shelf state controller with lifecycle tracking and per-shelf results.
 - Operators can use the [runtime firmware catalog](../../docs/operations/firmware-updates/configuration.md) to create, update, and delete host firmware configuration. Firmware objects carry artifact metadata, including URLs and optional checksums, without requiring a NICo redeployment.
-- The Core Helm chart now includes the BMC proxy and the defaults described in [RMS configuration](../../docs/configuration/rms.md) for rack and DPS-based power operations.
+- The Core Helm chart now enables the BMC proxy by default and includes the settings described in [RMS configuration](../../docs/configuration/rms.md) for rack and DPS-based power operations.
 
 ### REST API, networking, and administration
 
 - The REST API can create, update, and delete SKUs, configure targeted instance creation for tenants, and expose the operations in the [site setup API parity guide](../../docs/provisioning/site-setup-api-parity.md) through `nicocli`.
 - For FNN VPCs, callers can omit the VPC prefix when creating an instance interface. NICo selects a prefix with available capacity and returns a distinct exhaustion error when capacity must be added.
-- Instances can use interfaces from multiple VPCs, and per-interface routing profiles can further restrict anycast advertisements within the VPC-level policy.
 - Managed-host state is periodically republished on the DSX exchange so consumers can reconcile state after missing an event.
-- `nico-admin-cli` adds a [BIOS factory reset command](../../docs/manuals/nico-admin-cli/commands/redfish/redfish-reset-bios.md) for use before ingestion and supports creating VPCs and network segments.
-- Integrated MDS and standalone FMDS now expose `/latest/meta-data/instance-name` from the instance metadata name. The endpoint returns HTTP 404 when no nonempty name is available without changing the existing hostname value.
+- `nico-admin-cli` adds a [BIOS factory reset command](https://github.com/dsx-ai-factory/infra-controller/blob/v2.1.0/docs/manuals/nico-admin-cli/commands/redfish/redfish-reset-bios.md) for use before ingestion.
 
 ### Observability and operator experience
 
@@ -64,11 +63,13 @@ No configuration change is required. An existing value of `1` can remain to supp
 
 It ships as the `nico-machine-a-tron` Helm subchart, enabled with `nico-machine-a-tron.enabled=true`. The `helm-prereqs/setup-machine-a-tron.sh` workflow handles namespace creation, credential seeding, BMC proxy configuration, and verification. Refer to the [machine-a-tron deployment guide](../../docs/development/machine-a-tron-deployment.md) for build and deployment instructions.
 
-machine-a-tron is intended for simulation-only clusters and must not run alongside real hardware. v2.1 is the first release that includes it.
+machine-a-tron is intended for simulation-only clusters and must not run alongside real hardware. v2.1 is the first release to package it as a Helm subchart.
 
-### Known issues
+<span id="2026-08-31-known-issues" />
 
-- The NVLink Manager certificate monitor cannot automatically rotate an NVLink switch certificate that has already expired because it cannot establish the TLS connection needed to inspect the certificate. It logs the connection error without starting rotation. Track the fix in [GitHub issue #4568](https://github.com/dsx-ai-factory/infra-controller/issues/4568).
+### Reliability fixes
+
+- The NVLink Manager can rotate an already-expired switch TLS certificate. [#5464](https://github.com/dsx-ai-factory/infra-controller/pull/5464)
 
 <br /><br />
 

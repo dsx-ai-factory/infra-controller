@@ -28,9 +28,10 @@ use attestation::{
 };
 use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task, redfish_task_id};
 use bmc_platform::{
-    BootController, FirmwareComponent, FirmwareFile, HostPrivilegeLevel, LockdownDesiredState,
-    LockdownScope, LockdownState as PlatformLockdownState, OperationReference, OperationStatus,
-    PlatformError, PowerState, ResetType, RshimState, SecureBootStatus, VendorJobId,
+    BootController, FirmwareComponent, FirmwareFile, HostPrivilegeLevel, ImageUpdate,
+    LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
+    OperationReference, OperationStatus, PlatformError, PowerState, ResetType, RshimState,
+    SecureBootStatus, VendorJobId,
 };
 use carbide_credential_rotation::site_explorer_pause::{self, GateDecision};
 use carbide_credential_rotation::{RotationStep, advance};
@@ -64,8 +65,6 @@ use health_report::{
     HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport, HealthReportApplyMode,
 };
 use itertools::Itertools;
-use libredfish::model::task::TaskState;
-use libredfish::model::update_service::TransferProtocolType;
 use libredfish::{Redfish, RedfishError};
 use mac_address::MacAddress;
 use machine_validation::{handle_machine_validation_requested, handle_machine_validation_state};
@@ -4321,28 +4320,42 @@ async fn handle_bfb_install_state(
         InstallDpuOsState::InstallationError { .. } => Ok(StateHandlerOutcome::do_nothing()),
 
         InstallDpuOsState::InstallingBFB => {
-            let dpu_redfish_client = match dpu_redfish_client(ctx.services, dpu_snapshot).await {
-                Ok(client) => client,
+            let bmc = match connect_dpu_bmc(ctx.services, dpu_snapshot).await {
+                Ok(bmc) => bmc,
                 Err(reason) => return Ok(StateHandlerOutcome::wait(reason)),
             };
-            let task = dpu_redfish_client
-                .update_firmware_simple_update(
-                    "carbide-pxe.forge//public/blobs/internal/aarch64/forge.bfb",
-                    vec!["redfish/v1/UpdateService/FirmwareInventory/DPU_OS".to_string()],
-                    TransferProtocolType::HTTP,
-                )
+            let outcome = bmc
+                .firmware()
+                .map_err(|e| platform_error("firmware", e.into()))?
+                .simple_update(&ImageUpdate {
+                    image_uri: "carbide-pxe.forge//public/blobs/internal/aarch64/forge.bfb"
+                        .to_string(),
+                    component: FirmwareComponent::DpuOs,
+                })
                 .await
-                .map_err(|e| redfish_error("update_firmware_simple_update", e))?;
+                .map_err(|e| platform_error("simple_update", e))?;
+            let task_id = outcome
+                .references()
+                .next()
+                .map(OperationReference::encode_task_id)
+                .ok_or_else(|| {
+                    platform_error(
+                        "simple_update",
+                        PlatformError::InvalidResponse {
+                            message: "the DPU OS install started no work to wait on".to_string(),
+                        },
+                    )
+                })?;
             tracing::info!(
                 "DPU {} OS install task {} submitted.",
                 dpu_snapshot.id,
-                task.id
+                task_id
             );
             Ok(StateHandlerOutcome::transition(
                 next_state_resolver.next_bfb_install_state(
                     &state.managed_state,
                     &InstallDpuOsState::WaitForInstallComplete {
-                        task_id: task.id,
+                        task_id,
                         progress: "0".to_string(),
                     },
                     dpu_machine_id,
@@ -4351,71 +4364,60 @@ async fn handle_bfb_install_state(
         }
 
         InstallDpuOsState::WaitForInstallComplete { task_id, .. } => {
-            let dpu_redfish_client = match dpu_redfish_client(ctx.services, dpu_snapshot).await {
-                Ok(client) => client,
+            let bmc = match connect_dpu_bmc(ctx.services, dpu_snapshot).await {
+                Ok(bmc) => bmc,
                 Err(reason) => return Ok(StateHandlerOutcome::wait(reason)),
             };
-            let task = dpu_redfish_client
-                .get_task(task_id.as_str())
+            let reference = OperationReference::decode_task_id(&task_id)
+                .map_err(|e| platform_error("dpu_os_install_task", e))?;
+            let status = bmc
+                .operation_status(&reference)
                 .await
-                .map_err(|e| redfish_error("get_task", e))?;
+                .map_err(|e| platform_error("dpu_os_install_status", e))?;
 
             tracing::info!(
                 "DPU {} OS install task {}: {:#?}",
                 dpu_snapshot.id,
-                task.id,
-                task.task_state
+                task_id,
+                status
             );
 
-            match task.task_state {
-                Some(TaskState::Completed) => {
-                    tracing::info!("Install BFB on {:#?} completed", dpu_snapshot.bmc_addr());
-                    let next_state = next_state_resolver.next_bfb_install_state(
-                        &state.managed_state,
-                        &InstallDpuOsState::Completed,
-                        dpu_machine_id,
-                    )?;
-                    Ok(StateHandlerOutcome::transition(next_state))
-                }
-                Some(TaskState::Exception) => {
-                    let msg = format!(
-                        "BFB install task {} on {:#?} failed: {}.",
-                        task_id,
-                        dpu_snapshot.bmc_addr(),
-                        task.messages.iter().map(|t| t.message.as_str()).join("\n")
-                    );
-                    tracing::error!(msg);
-                    let next_state = next_state_resolver.next_bfb_install_state(
-                        &state.managed_state,
-                        &InstallDpuOsState::InstallationError { msg },
-                        dpu_machine_id,
-                    )?;
-                    Ok(StateHandlerOutcome::transition(next_state))
-                }
-                Some(TaskState::Running) | Some(TaskState::New) | Some(TaskState::Starting) => {
-                    let percent_complete = task.percent_complete.unwrap_or(0);
-                    Ok(StateHandlerOutcome::wait(format!(
+            let install_error = |failure: String| {
+                let msg = format!(
+                    "BFB install task {} on {:#?} failed ({failure})",
+                    task_id,
+                    dpu_snapshot.bmc_addr(),
+                );
+                tracing::error!(msg);
+                InstallDpuOsState::InstallationError { msg }
+            };
+            let install_state = match status {
+                OperationStatus::Running { percent_complete } => {
+                    return Ok(StateHandlerOutcome::wait(format!(
                         "Waiting for BFB install to complete: {}%",
-                        percent_complete
-                    )))
+                        percent_complete.unwrap_or(0)
+                    )));
                 }
-                task_state => {
-                    let msg = format!(
-                        "BFB install task {} on {:#?} failed ({:#?}): {}",
-                        task_id,
-                        dpu_snapshot.bmc_addr(),
-                        task_state,
-                        task.messages.iter().map(|t| t.message.as_str()).join("\n")
-                    );
-                    tracing::error!(msg);
-                    let next_state = next_state_resolver.next_bfb_install_state(
-                        &state.managed_state,
-                        &InstallDpuOsState::InstallationError { msg },
-                        dpu_machine_id,
-                    )?;
-                    Ok(StateHandlerOutcome::transition(next_state))
+                OperationStatus::AwaitingReset => {
+                    return Ok(StateHandlerOutcome::wait(
+                        "Waiting for BFB install to complete: 0%".to_string(),
+                    ));
                 }
-            }
+                OperationStatus::Completed => {
+                    tracing::info!("Install BFB on {:#?} completed", dpu_snapshot.bmc_addr());
+                    InstallDpuOsState::Completed
+                }
+                OperationStatus::Failed { state, message } => {
+                    install_error(format!("{state}: {}", message.unwrap_or_default()))
+                }
+                OperationStatus::NeedsIntervention { state } => install_error(state),
+            };
+            let next_state = next_state_resolver.next_bfb_install_state(
+                &state.managed_state,
+                &install_state,
+                dpu_machine_id,
+            )?;
+            Ok(StateHandlerOutcome::transition(next_state))
         }
     }
 }
@@ -5646,16 +5648,6 @@ pub fn is_dpf_managed_bf4(
 }
 
 /// The DPU's libredfish client, or the reason to wait for it.
-async fn dpu_redfish_client(
-    services: &MachineStateHandlerServices,
-    dpu_snapshot: &DpuMachine,
-) -> Result<Box<dyn Redfish>, String> {
-    services
-        .create_redfish_client_from_machine(dpu_snapshot)
-        .await
-        .map_err(|e| format!("Waiting for RedFish to become available: {e:?}"))
-}
-
 /// The DPU's BMC through the site's `bmc_backend`, or the reason to wait for it.
 async fn connect_dpu_bmc(
     services: &MachineStateHandlerServices,

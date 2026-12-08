@@ -39,7 +39,7 @@ pub use capabilities::{
     BmcControl, BootController, BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress,
     BootProgressTypes, Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState,
     ConsoleStatus, Dpu, DpuStatus, EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent,
-    FirmwareFile, FirmwareUpload, FixedBiosSettings, HostPrivilegeLevel, Lockdown,
+    FirmwareFile, FirmwareUpload, FixedBiosSettings, HostPrivilegeLevel, ImageUpdate, Lockdown,
     LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
     ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError, Power,
     RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus,
