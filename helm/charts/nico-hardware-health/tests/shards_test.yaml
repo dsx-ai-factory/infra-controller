@@ -122,6 +122,14 @@ tests:
       - failedTemplate:
           errorMessage: "nico-hardware-health: shards (99999999999999999999) must be a whole number of 1 or more"
 
+  - it: rejects a shard count above the StatefulSet replica limit
+    template: templates/deployment.yaml
+    set:
+      shards: "2147483648"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: shards (2147483648) exceeds the StatefulSet replica limit of 2147483647"
+
   - it: rejects replicas above 1 together with shards
     template: templates/deployment.yaml
     set:
@@ -139,6 +147,15 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "nico-hardware-health: env.CARBIDE_HEALTH__SHARDS_COUNT must not be set when shards (2) is above 1, the chart sets the shard variables"
+
+  - it: rejects a mixed-case spelling of a chart-managed shard setting
+    template: templates/deployment.yaml
+    set:
+      shards: 3
+      env.NICO_HEALTH__shards_count: "4"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: env.NICO_HEALTH__shards_count must not be set when shards (3) is above 1, the chart sets the shard variables"
 
   - it: keeps the termination grace period check with shards
     template: templates/deployment.yaml

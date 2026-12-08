@@ -146,21 +146,28 @@ selector:
 {{- end -}}
 
 {{/*
-Fail unless shards is a whole number of 1 or more. Above 1, also fail unless
-replicas is 1 and env leaves the chart-managed shard variables unset.
+Fail unless shards is a whole number from 1 through 2147483647. Above 1, also
+fail unless replicas is 1 and env leaves POD_NAME and the shard variables unset
+in any letter case.
 */}}
 {{- define "nico-hardware-health.validateShards" -}}
 {{- $shards := include "nico-hardware-health.shards" . -}}
 {{- if or (not (regexMatch "^[1-9][0-9]*$" $shards)) (lt (int $shards) 1) -}}
 {{- fail (printf "nico-hardware-health: shards (%s) must be a whole number of 1 or more" $shards) -}}
 {{- end -}}
+{{- if gt (int64 $shards) 2147483647 -}}
+{{- fail (printf "nico-hardware-health: shards (%s) exceeds the StatefulSet replica limit of 2147483647" $shards) -}}
+{{- end -}}
 {{- if gt (int $shards) 1 -}}
 {{- if ne (toString .Values.replicas) "1" -}}
 {{- fail (printf "nico-hardware-health: replicas (%v) must be 1 when shards (%s) is above 1, the chart runs one pod per shard" .Values.replicas $shards) -}}
 {{- end -}}
-{{- range $name := list "POD_NAME" "NICO_HEALTH__SHARD" "NICO_HEALTH__SHARDS_COUNT" "CARBIDE_HEALTH__SHARD" "CARBIDE_HEALTH__SHARDS_COUNT" -}}
-{{- if and (kindIs "map" $.Values.env) (hasKey $.Values.env $name) -}}
+{{- $shardKeys := list "NICO_HEALTH__SHARD" "NICO_HEALTH__SHARDS_COUNT" "CARBIDE_HEALTH__SHARD" "CARBIDE_HEALTH__SHARDS_COUNT" -}}
+{{- if kindIs "map" $.Values.env -}}
+{{- range $name, $_ := $.Values.env -}}
+{{- if or (eq $name "POD_NAME") (has (upper $name) $shardKeys) -}}
 {{- fail (printf "nico-hardware-health: env.%s must not be set when shards (%s) is above 1, the chart sets the shard variables" $name $shards) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
