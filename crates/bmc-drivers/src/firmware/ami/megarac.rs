@@ -15,7 +15,7 @@ use nv_redfish::oem::ami::update_service::{
 use nv_redfish::update_service::{MultipartUpdateParameters, UpdateService, UpdateServiceUpdate};
 
 use crate::firmware::standard::StandardFirmware;
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 
 /// AMI MegaRAC firmware behavior for Lenovo HS350x-class BMCs.
 ///
@@ -110,16 +110,78 @@ impl<B: Bmc> Firmware<B> for MegaRacFirmware {
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
         let (image, inventory) = image(upload.component)?;
+        let service = cx.multipart_update_service().await?;
         let parameters = MultipartUpdateParameters::builder()
             .with_targets(cx.firmware_inventory_targets(inventory).await?)
             .build();
         if image == Image::Bmc {
-            let service = cx.update_service().await?;
             preserve_bmc_configuration(cx, &service).await?;
         }
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
         cx.multipart_upload(&service, upload, &parameters, vec![oem_parameters(image)?])
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use nv_redfish::core::{DataStream, UploadReader};
+    use serde_json::json;
+
+    use super::*;
+    use crate::test_support::Fixture;
+
+    const UPDATE_SERVICE: &str = "/redfish/v1/UpdateService";
+    const INVENTORY: &str = "/redfish/v1/UpdateService/FirmwareInventory";
+
+    #[tokio::test]
+    async fn a_bmc_image_leaves_the_configuration_alone_without_multipart_push() {
+        let member = |id: &str| {
+            let uri = format!("{INVENTORY}/{id}");
+            (uri.clone(), json!({"@odata.id": uri, "Id": id, "Name": id}))
+        };
+        let (image_1, image_1_body) = member("BMCImage1");
+        let (image_2, image_2_body) = member("BMCImage2");
+        let bmc = Fixture::new("AMI", "AMI Redfish Server", "Self", "Self")
+            .document(
+                UPDATE_SERVICE,
+                json!({
+                    "@odata.id": UPDATE_SERVICE,
+                    "Id": "UpdateService",
+                    "Name": "Update Service",
+                    "FirmwareInventory": {"@odata.id": INVENTORY},
+                }),
+            )
+            .document(
+                INVENTORY,
+                json!({
+                    "@odata.id": INVENTORY,
+                    "Name": "Firmware Inventory",
+                    "Members": [{"@odata.id": image_1}, {"@odata.id": image_2}],
+                }),
+            )
+            .document(&image_1, image_1_body)
+            .document(&image_2, image_2_body)
+            .build()
+            .await;
+        let cx = bmc.cx().await;
+        let reader: Pin<Box<dyn UploadReader>> = Box::pin(futures::io::Cursor::new(b"image"));
+
+        let outcome = MegaRacFirmware
+            .multipart_update(
+                &cx,
+                FirmwareUpload {
+                    image: DataStream::new("bmc.bin", reader),
+                    component: FirmwareComponent::Bmc,
+                    apply_immediately: true,
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await;
+
+        assert_eq!(outcome, Err(PlatformError::Unsupported));
+        assert!(bmc.writes().is_empty());
     }
 }

@@ -78,7 +78,10 @@ struct ServiceCandidateAllocation {
 /// Returns whether this binary supports the complete service-VPC lifecycle for an address family so
 /// operator configuration cannot expose a family missing a required reconciliation path.
 pub(crate) const fn family_implemented(family: ServiceVpcAddressFamily) -> bool {
-    matches!(family, ServiceVpcAddressFamily::Ipv4)
+    matches!(
+        family,
+        ServiceVpcAddressFamily::Ipv4 | ServiceVpcAddressFamily::Ipv6
+    )
 }
 
 /// Rejects a newly attached networked service unless its required family has complete lifecycle
@@ -261,11 +264,13 @@ pub(crate) async fn allocate_for_instance(
             } else {
                 127
             };
-            vpc_prefix_can_allocate_interface_prefix(
-                prefix.config.prefix.address_family(),
-                prefix.config.prefix.prefix(),
-                link_prefix_len,
-            )
+            // Exclude persisted multicast pools because service links require interface addresses.
+            !prefix.config.prefix.network().is_multicast()
+                && vpc_prefix_can_allocate_interface_prefix(
+                    prefix.config.prefix.address_family(),
+                    prefix.config.prefix.prefix(),
+                    link_prefix_len,
+                )
         })
         .fold(
             BTreeMap::<(VpcId, u8), Vec<VpcPrefixId>>::new(),

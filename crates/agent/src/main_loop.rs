@@ -74,20 +74,27 @@ use crate::{
     periodic_config_fetcher, pretty_cmd, sysfs, upgrade,
 };
 
-// Main loop when running in daemon mode
-// Before going into its main loop functionality, the
-// code first launches a periodic config fetcher thread.
-// The periodic config fetcher uses a grpc call to
-// carbide to get network config information as well as
-// instance metadata information and stores it. The main loop and the instance
-// metadata service use the information fetched be the periodic fetcher by reading
-// the information stored by the periodic config fetcher.
+/// Runs the DPU main loop with network configuration and instance metadata fetched over Core gRPC.
+///
+/// Starts the periodic fetcher before the main loop, which applies network configuration and sends
+/// fetched configuration and instance metadata to embedded or external FMDS. AgentLocal reads the
+/// same accepted network configuration for service-VPC reservations.
+///
+/// # Arguments
+/// * `machine_id` - DPU identity used for Core requests, status, inventory, and metrics.
+/// * `factory_mac_address` - Factory MAC used when collecting Ethernet interface status.
+/// * `carbide_client_config` - TLS and node-token settings shared by Core clients for fetches and reports.
+/// * `agent_config` - Agent settings for networking, metadata services, and periodic work.
+/// * `options` - Run-command options selecting the deployment mode, HBN updates, and enabled services.
+/// * `network_config` - Cache populated by the fetcher; `None` makes reservation lookup unavailable.
+///   Callers must pass the same cache to AgentLocal for service-VPC reservation lookups.
 pub(super) async fn setup_and_run(
     machine_id: DpuMachineId,
     factory_mac_address: MacAddress,
     carbide_client_config: Arc<CarbideClientConfig>,
     agent_config: AgentConfig,
     options: command_line::RunOptions,
+    network_config: Arc<arc_swap::ArcSwapOption<rpc::ManagedHostNetworkConfigResponse>>,
 ) -> eyre::Result<()> {
     let fmds_requires_ipv6 = agent_config.fmds_armos_networking.ipv6_gateway()?.is_some();
     systemd::notify_start().await?;
@@ -330,12 +337,15 @@ pub(super) async fn setup_and_run(
 
     let periodic_config_fetcher = periodic_config_fetcher::PeriodicConfigFetcher::new(
         periodic_config_fetcher::PeriodicConfigFetcherConfig {
+            network_config,
             config_fetch_interval: Duration::from_secs(
                 agent_config.period.network_config_fetch_secs,
             ),
             machine_id,
-            forge_api: forge_api_server.clone(),
-            carbide_client_config: Arc::clone(&carbide_client_config),
+            source: Arc::new(periodic_config_fetcher::LinuxConfigSource {
+                forge_api: forge_api_server.clone(),
+                carbide_client_config: Arc::clone(&carbide_client_config),
+            }),
         },
         instrumentation.clone(),
     )
@@ -1738,7 +1748,7 @@ impl MainLoop {
 
         let now = Instant::now();
         self.client_cert_renewer
-            .renew_certificates_if_necessary(None)
+            .renew_certificates_if_necessary()
             .await;
 
         // Beside renewal because the two revolve around the same files:
