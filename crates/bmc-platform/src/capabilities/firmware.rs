@@ -23,7 +23,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nv_redfish::core::{Bmc, DataStream, UploadReader};
 use nv_redfish::schema::software_inventory::SoftwareInventory;
-use nv_redfish::schema::update_service::UpdateServiceSimpleUpdateAction;
 use tokio::fs::File;
 use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
@@ -44,6 +43,8 @@ pub enum FirmwareComponent {
     PcieSwitch(u32),
     PcieRetimer(u32),
     HgxBmc,
+    /// The OS of a DPU, installed from a BFB image.
+    DpuOs,
     /// The image itself names what it updates.
     Unknown,
 }
@@ -57,6 +58,19 @@ pub struct FirmwareUpload {
     /// on BMCs that let the caller choose.
     pub apply_immediately: bool,
     pub timeout: Duration,
+}
+
+/// A firmware image the BMC fetches from `image_uri` through
+/// `UpdateService.SimpleUpdate`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageUpdate {
+    pub image_uri: String,
+    /// What the image updates. The standard driver sends only
+    /// [`FirmwareComponent::Unknown`], leaving the target to the image; a
+    /// BlueField also sends [`FirmwareComponent::DpuOs`] over HTTP to its
+    /// `DPU_OS` target. A driver refuses any other component with
+    /// [`PlatformError::Unsupported`] before sending a request.
+    pub component: FirmwareComponent,
 }
 
 /// A firmware artifact on disk and how to upload it. Unlike a
@@ -118,12 +132,14 @@ pub trait Firmware<B: Bmc>: Send + Sync {
         self.standard().multipart_update(cx, upload).await
     }
 
+    /// Has the BMC fetch and install `update`, returning the Task it started.
+    /// See [`ImageUpdate::component`] for the components a driver accepts.
     async fn simple_update(
         &self,
         cx: &OpCx<'_, B>,
-        request: &UpdateServiceSimpleUpdateAction,
+        update: &ImageUpdate,
     ) -> Result<DriverOutcome, PlatformError> {
-        self.standard().simple_update(cx, request).await
+        self.standard().simple_update(cx, update).await
     }
 }
 

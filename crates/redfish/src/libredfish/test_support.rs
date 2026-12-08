@@ -117,8 +117,8 @@ struct RedfishSimState {
     paused_when_off: bool,
     /// When enabled, successful `ForceRestart` requests leave power unchanged.
     force_restart_leaves_power_unchanged: bool,
-    /// Number of `get_tasks` calls to fail after a BMC reset, modelling the
-    /// interval before the reset service is reachable again.
+    /// Number of `get_tasks` or `get_power_state` calls to fail after a BMC
+    /// reset, modelling the interval before the BMC is reachable again.
     bmc_reset_unavailable_polls: usize,
     /// Records every call to `RedfishClientPool::create_client` so tests can
     /// assert what vendor was passed at each call site.
@@ -628,8 +628,9 @@ impl RedfishSim {
         self.state.lock().unwrap().bmc_time_offset_seconds = offset;
     }
 
-    /// Keep the simulated BMC unavailable to task queries for this many polls
-    /// after reset, before allowing the caller to power the host back on.
+    /// Keep the simulated BMC unavailable to task and power-state reads for
+    /// this many polls after reset, before allowing the caller to power the
+    /// host back on.
     pub fn set_bmc_reset_unavailable_polls(&self, polls: usize) {
         self.state.lock().unwrap().bmc_reset_unavailable_polls = polls;
     }
@@ -1086,6 +1087,13 @@ impl Redfish for RedfishSimClient {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             self.authorize(&mut state, "Systems/System.Embedded.1")?;
+            let host_state = state.hosts.get_mut(&self._host).unwrap();
+            if host_state.bmc_reset_unavailable_polls > 0 {
+                host_state.bmc_reset_unavailable_polls -= 1;
+                return Err(RedfishError::GenericError {
+                    error: "BMC reset is still in progress".to_string(),
+                });
+            }
             if let Some((remaining, error)) = state.next_power_state_error.as_mut() {
                 if *remaining == 0 {
                     let error = error.clone();
