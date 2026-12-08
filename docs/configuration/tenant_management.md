@@ -1090,7 +1090,7 @@ Or via TUI: `tenant-account create`.
 
 ### Step 3: Accept Tenant Account (Tenant Admin)
 
-The tenant org must already have a tenant from Step 1, and the tenant account must be in `Invited` status.
+The tenant org needs a tenant from Step 1, and the account must be in `Invited` status. Use the tenant's config for both commands by passing `--config ~/.nico/<tenant-org>.yaml` before `tenant-account`. See [Accepting the Invitation](#accepting-the-invitation-tenant-side).
 
 ```bash
 # Find the invitation
