@@ -179,8 +179,6 @@ func (o *SwitchNvosPortInfo) UnmarshalJSON(data []byte) (err error) {
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
-		"mac",
-		"servicePort",
 		"addresses",
 		"isPrimary",
 	}
@@ -193,15 +191,16 @@ func (o *SwitchNvosPortInfo) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"mac":         {},
-		"servicePort": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["mac"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "mac")
+	}
+	if _, exists := allProperties["servicePort"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "servicePort")
 	}
 
 	varSwitchNvosPortInfo := _SwitchNvosPortInfo{}

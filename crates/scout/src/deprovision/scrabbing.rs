@@ -28,8 +28,6 @@ use regex::Regex;
 use serde::Deserialize;
 use tracing::Instrument;
 
-use crate::cfg::Options;
-use crate::client::create_forge_client;
 use crate::deprovision::cmdrun;
 use crate::metrics::{ScoutStorageDeviceCleanup, StorageDeviceType};
 use crate::mlx_access::DirectMlxAccess;
@@ -1070,7 +1068,7 @@ async fn run_ib_mlxconfig(slot: &str, args: &[&str]) -> Result<(), MlxRunnerErro
     Ok(())
 }
 
-async fn do_cleanup(
+pub(crate) async fn do_cleanup(
     machine_id: &MachineId,
     instrumentation: &Instrumentation,
 ) -> CarbideClientResult<rpc::MachineCleanupInfo> {
@@ -1191,25 +1189,6 @@ async fn do_cleanup(
     }
 
     Ok(cleanup_result)
-}
-
-pub(crate) async fn run(
-    config: &Options,
-    machine_id: &MachineId,
-    instrumentation: &Instrumentation,
-) -> CarbideClientResult<()> {
-    tracing::info!("full deprovision starts.");
-    if !platform::is_host() {
-        tracing::info!("full deprovision skipped, we are not running on a host.");
-        // do not send API cleanup_machine_completed
-        return Ok(());
-    }
-    tracing::info!("Machine cleanup starting, we are running on a host.");
-    let info = do_cleanup(machine_id, instrumentation).await?;
-    let mut client = create_forge_client(config).await?;
-    let request = tonic::Request::new(info);
-    client.cleanup_machine_completed(request).await?;
-    Ok(())
 }
 
 pub(crate) async fn run_no_api(tpm_path: &str) -> Result<(), CarbideClientError> {

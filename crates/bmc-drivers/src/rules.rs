@@ -353,7 +353,8 @@ fn built_ins() -> Vec<Rule> {
 
     // Lenovo GB300 trays run AMI firmware; the GB300 model is on the GPU
     // baseboard, not the selected Lenovo host system. The baseboard's GPUs
-    // attest through HGX ComponentIntegrity.
+    // attest through HGX ComponentIntegrity, and BMC firmware updates through
+    // HTTP push.
     rules.push(
         Rule::new(
             "lenovo-gb300",
@@ -368,6 +369,7 @@ fn built_ins() -> Vec<Rule> {
             LenovoGb300BootOrder,
             LenovoGb300Lockdown,
             LenovoGb300Console,
+            LenovoGb300Firmware,
             NvidiaHgxAttestation,
         ]),
     );

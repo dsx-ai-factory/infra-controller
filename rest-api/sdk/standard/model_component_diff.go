@@ -25,7 +25,7 @@ var _ MappedNullable = &ComponentDiff{}
 // ComponentDiff A single component difference found during rack validation
 type ComponentDiff struct {
 	// Type of difference: Unknown, Missing, Unexpected, or Mismatch
-	Type *string `json:"type,omitempty"`
+	Type string `json:"type"`
 	// Component ID. Null when type is `Missing`.
 	Id NullableString `json:"id"`
 	// BMC MAC address identifying a missing expected component. Null for other difference types.
@@ -44,8 +44,9 @@ type _ComponentDiff ComponentDiff
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewComponentDiff(id NullableString, macAddress NullableString) *ComponentDiff {
+func NewComponentDiff(type_ string, id NullableString, macAddress NullableString) *ComponentDiff {
 	this := ComponentDiff{}
+	this.Type = type_
 	this.Id = id
 	this.MacAddress = macAddress
 	return &this
@@ -59,36 +60,28 @@ func NewComponentDiffWithDefaults() *ComponentDiff {
 	return &this
 }
 
-// GetType returns the Type field value if set, zero value otherwise.
+// GetType returns the Type field value
 func (o *ComponentDiff) GetType() string {
-	if o == nil || IsNil(o.Type) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Type
+
+	return o.Type
 }
 
-// GetTypeOk returns a tuple with the Type field value if set, nil otherwise
+// GetTypeOk returns a tuple with the Type field value
 // and a boolean to check if the value has been set.
 func (o *ComponentDiff) GetTypeOk() (*string, bool) {
-	if o == nil || IsNil(o.Type) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Type, true
+	return &o.Type, true
 }
 
-// HasType returns a boolean if a field has been set.
-func (o *ComponentDiff) HasType() bool {
-	if o != nil && !IsNil(o.Type) {
-		return true
-	}
-
-	return false
-}
-
-// SetType gets a reference to the given string and assigns it to the Type field.
+// SetType sets field value
 func (o *ComponentDiff) SetType(v string) {
-	o.Type = &v
+	o.Type = v
 }
 
 // GetId returns the Id field value
@@ -249,9 +242,7 @@ func (o ComponentDiff) MarshalJSON() ([]byte, error) {
 
 func (o ComponentDiff) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Type) {
-		toSerialize["type"] = o.Type
-	}
+	toSerialize["type"] = o.Type
 	toSerialize["id"] = o.Id.Get()
 	toSerialize["macAddress"] = o.MacAddress.Get()
 	if !IsNil(o.Expected) {
@@ -271,8 +262,7 @@ func (o *ComponentDiff) UnmarshalJSON(data []byte) (err error) {
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
-		"id",
-		"macAddress",
+		"type",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -287,6 +277,12 @@ func (o *ComponentDiff) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["id"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "id")
+	}
+	if _, exists := allProperties["macAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "macAddress")
 	}
 
 	varComponentDiff := _ComponentDiff{}

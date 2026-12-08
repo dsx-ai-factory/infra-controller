@@ -57,6 +57,7 @@ tokio = { features = ["time"], workspace = true }
 axum = { workspace = true }
 bmc-mock = { path = "../bmc-mock" }
 carbide-test-support = { path = "../test-support" }
+futures = { features = ["std"], workspace = true }
 mac_address = { workspace = true }
 nv-redfish = { features = ["bmc-http"], workspace = true }
 tokio = { features = ["macros", "rt", "test-util"], workspace = true }

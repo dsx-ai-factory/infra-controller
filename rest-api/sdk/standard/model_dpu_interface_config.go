@@ -37,31 +37,31 @@ type DpuInterfaceConfig struct {
 	// Interface name prefix
 	InterfacePrefix string `json:"interfacePrefix"`
 	// Virtual function ID if applicable
-	VirtualFunctionId NullableUint32 `json:"virtualFunctionId,omitempty"`
+	VirtualFunctionId NullableUint32 `json:"virtualFunctionId"`
 	// List of VPC IP prefixes
-	VpcPrefixes []string `json:"vpcPrefixes,omitempty"`
+	VpcPrefixes []string `json:"vpcPrefixes"`
 	// IP prefix for the interface
 	Prefix string `json:"prefix"`
 	// Fully qualified domain name
 	Fqdn string `json:"fqdn"`
 	// Boot URL for PXE/iPXE boot
-	BootUrl NullableString `json:"bootUrl,omitempty"`
+	BootUrl NullableString `json:"bootUrl"`
 	// VPC VXLAN Network Identifier
 	VpcVni uint32 `json:"vpcVni"`
 	// Switch virtual interface (SVI) IP address
-	SviIp NullableString `json:"sviIp,omitempty"`
+	SviIp NullableString `json:"sviIp"`
 	// Tenant VRF loopback IP address
-	TenantVrfLoopbackIp NullableString `json:"tenantVrfLoopbackIp,omitempty"`
+	TenantVrfLoopbackIp NullableString `json:"tenantVrfLoopbackIp"`
 	// Whether the interface is an L2 segment
 	IsL2Segment bool `json:"isL2Segment"`
 	// List of peered VPC IP prefixes
-	VpcPeerPrefixes []string `json:"vpcPeerPrefixes,omitempty"`
+	VpcPeerPrefixes []string `json:"vpcPeerPrefixes"`
 	// List of peered VPC VNIs
-	VpcPeerVnis []uint32 `json:"vpcPeerVnis,omitempty"`
+	VpcPeerVnis []uint32 `json:"vpcPeerVnis"`
 	// Maximum transmission unit (MTU) for the interface
-	Mtu NullableUint32 `json:"mtu,omitempty"`
+	Mtu NullableUint32 `json:"mtu"`
 	// Network security group configuration resolved on the interface
-	NetworkSecurityGroup *InterfaceNetworkSecurityGroupConfig `json:"networkSecurityGroup,omitempty"`
+	NetworkSecurityGroup NullableInterfaceNetworkSecurityGroupConfig `json:"networkSecurityGroup"`
 }
 
 type _DpuInterfaceConfig DpuInterfaceConfig
@@ -70,7 +70,7 @@ type _DpuInterfaceConfig DpuInterfaceConfig
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewDpuInterfaceConfig(functionType string, vlanId uint32, vni uint32, gateway string, ip string, interfacePrefix string, prefix string, fqdn string, vpcVni uint32, isL2Segment bool) *DpuInterfaceConfig {
+func NewDpuInterfaceConfig(functionType string, vlanId uint32, vni uint32, gateway string, ip string, interfacePrefix string, virtualFunctionId NullableUint32, vpcPrefixes []string, prefix string, fqdn string, bootUrl NullableString, vpcVni uint32, sviIp NullableString, tenantVrfLoopbackIp NullableString, isL2Segment bool, vpcPeerPrefixes []string, vpcPeerVnis []uint32, mtu NullableUint32, networkSecurityGroup NullableInterfaceNetworkSecurityGroupConfig) *DpuInterfaceConfig {
 	this := DpuInterfaceConfig{}
 	this.FunctionType = functionType
 	this.VlanId = vlanId
@@ -78,10 +78,19 @@ func NewDpuInterfaceConfig(functionType string, vlanId uint32, vni uint32, gatew
 	this.Gateway = gateway
 	this.Ip = ip
 	this.InterfacePrefix = interfacePrefix
+	this.VirtualFunctionId = virtualFunctionId
+	this.VpcPrefixes = vpcPrefixes
 	this.Prefix = prefix
 	this.Fqdn = fqdn
+	this.BootUrl = bootUrl
 	this.VpcVni = vpcVni
+	this.SviIp = sviIp
+	this.TenantVrfLoopbackIp = tenantVrfLoopbackIp
 	this.IsL2Segment = isL2Segment
+	this.VpcPeerPrefixes = vpcPeerPrefixes
+	this.VpcPeerVnis = vpcPeerVnis
+	this.Mtu = mtu
+	this.NetworkSecurityGroup = networkSecurityGroup
 	return &this
 }
 
@@ -237,16 +246,18 @@ func (o *DpuInterfaceConfig) SetInterfacePrefix(v string) {
 	o.InterfacePrefix = v
 }
 
-// GetVirtualFunctionId returns the VirtualFunctionId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVirtualFunctionId returns the VirtualFunctionId field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DpuInterfaceConfig) GetVirtualFunctionId() uint32 {
-	if o == nil || IsNil(o.VirtualFunctionId.Get()) {
+	if o == nil || o.VirtualFunctionId.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.VirtualFunctionId.Get()
 }
 
-// GetVirtualFunctionIdOk returns a tuple with the VirtualFunctionId field value if set, nil otherwise
+// GetVirtualFunctionIdOk returns a tuple with the VirtualFunctionId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuInterfaceConfig) GetVirtualFunctionIdOk() (*uint32, bool) {
@@ -256,41 +267,24 @@ func (o *DpuInterfaceConfig) GetVirtualFunctionIdOk() (*uint32, bool) {
 	return o.VirtualFunctionId.Get(), o.VirtualFunctionId.IsSet()
 }
 
-// HasVirtualFunctionId returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasVirtualFunctionId() bool {
-	if o != nil && o.VirtualFunctionId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVirtualFunctionId gets a reference to the given NullableUint32 and assigns it to the VirtualFunctionId field.
+// SetVirtualFunctionId sets field value
 func (o *DpuInterfaceConfig) SetVirtualFunctionId(v uint32) {
 	o.VirtualFunctionId.Set(&v)
 }
 
-// SetVirtualFunctionIdNil sets the value for VirtualFunctionId to be an explicit nil
-func (o *DpuInterfaceConfig) SetVirtualFunctionIdNil() {
-	o.VirtualFunctionId.Set(nil)
-}
-
-// UnsetVirtualFunctionId ensures that no value is present for VirtualFunctionId, not even an explicit nil
-func (o *DpuInterfaceConfig) UnsetVirtualFunctionId() {
-	o.VirtualFunctionId.Unset()
-}
-
-// GetVpcPrefixes returns the VpcPrefixes field value if set, zero value otherwise.
+// GetVpcPrefixes returns the VpcPrefixes field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuInterfaceConfig) GetVpcPrefixes() []string {
-	if o == nil || IsNil(o.VpcPrefixes) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.VpcPrefixes
 }
 
-// GetVpcPrefixesOk returns a tuple with the VpcPrefixes field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetVpcPrefixesOk returns a tuple with the VpcPrefixes field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuInterfaceConfig) GetVpcPrefixesOk() ([]string, bool) {
 	if o == nil || IsNil(o.VpcPrefixes) {
 		return nil, false
@@ -298,16 +292,7 @@ func (o *DpuInterfaceConfig) GetVpcPrefixesOk() ([]string, bool) {
 	return o.VpcPrefixes, true
 }
 
-// HasVpcPrefixes returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasVpcPrefixes() bool {
-	if o != nil && !IsNil(o.VpcPrefixes) {
-		return true
-	}
-
-	return false
-}
-
-// SetVpcPrefixes gets a reference to the given []string and assigns it to the VpcPrefixes field.
+// SetVpcPrefixes sets field value
 func (o *DpuInterfaceConfig) SetVpcPrefixes(v []string) {
 	o.VpcPrefixes = v
 }
@@ -360,16 +345,18 @@ func (o *DpuInterfaceConfig) SetFqdn(v string) {
 	o.Fqdn = v
 }
 
-// GetBootUrl returns the BootUrl field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBootUrl returns the BootUrl field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuInterfaceConfig) GetBootUrl() string {
-	if o == nil || IsNil(o.BootUrl.Get()) {
+	if o == nil || o.BootUrl.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BootUrl.Get()
 }
 
-// GetBootUrlOk returns a tuple with the BootUrl field value if set, nil otherwise
+// GetBootUrlOk returns a tuple with the BootUrl field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuInterfaceConfig) GetBootUrlOk() (*string, bool) {
@@ -379,28 +366,9 @@ func (o *DpuInterfaceConfig) GetBootUrlOk() (*string, bool) {
 	return o.BootUrl.Get(), o.BootUrl.IsSet()
 }
 
-// HasBootUrl returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasBootUrl() bool {
-	if o != nil && o.BootUrl.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBootUrl gets a reference to the given NullableString and assigns it to the BootUrl field.
+// SetBootUrl sets field value
 func (o *DpuInterfaceConfig) SetBootUrl(v string) {
 	o.BootUrl.Set(&v)
-}
-
-// SetBootUrlNil sets the value for BootUrl to be an explicit nil
-func (o *DpuInterfaceConfig) SetBootUrlNil() {
-	o.BootUrl.Set(nil)
-}
-
-// UnsetBootUrl ensures that no value is present for BootUrl, not even an explicit nil
-func (o *DpuInterfaceConfig) UnsetBootUrl() {
-	o.BootUrl.Unset()
 }
 
 // GetVpcVni returns the VpcVni field value
@@ -427,16 +395,18 @@ func (o *DpuInterfaceConfig) SetVpcVni(v uint32) {
 	o.VpcVni = v
 }
 
-// GetSviIp returns the SviIp field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSviIp returns the SviIp field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuInterfaceConfig) GetSviIp() string {
-	if o == nil || IsNil(o.SviIp.Get()) {
+	if o == nil || o.SviIp.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SviIp.Get()
 }
 
-// GetSviIpOk returns a tuple with the SviIp field value if set, nil otherwise
+// GetSviIpOk returns a tuple with the SviIp field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuInterfaceConfig) GetSviIpOk() (*string, bool) {
@@ -446,40 +416,23 @@ func (o *DpuInterfaceConfig) GetSviIpOk() (*string, bool) {
 	return o.SviIp.Get(), o.SviIp.IsSet()
 }
 
-// HasSviIp returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasSviIp() bool {
-	if o != nil && o.SviIp.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSviIp gets a reference to the given NullableString and assigns it to the SviIp field.
+// SetSviIp sets field value
 func (o *DpuInterfaceConfig) SetSviIp(v string) {
 	o.SviIp.Set(&v)
 }
 
-// SetSviIpNil sets the value for SviIp to be an explicit nil
-func (o *DpuInterfaceConfig) SetSviIpNil() {
-	o.SviIp.Set(nil)
-}
-
-// UnsetSviIp ensures that no value is present for SviIp, not even an explicit nil
-func (o *DpuInterfaceConfig) UnsetSviIp() {
-	o.SviIp.Unset()
-}
-
-// GetTenantVrfLoopbackIp returns the TenantVrfLoopbackIp field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTenantVrfLoopbackIp returns the TenantVrfLoopbackIp field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuInterfaceConfig) GetTenantVrfLoopbackIp() string {
-	if o == nil || IsNil(o.TenantVrfLoopbackIp.Get()) {
+	if o == nil || o.TenantVrfLoopbackIp.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.TenantVrfLoopbackIp.Get()
 }
 
-// GetTenantVrfLoopbackIpOk returns a tuple with the TenantVrfLoopbackIp field value if set, nil otherwise
+// GetTenantVrfLoopbackIpOk returns a tuple with the TenantVrfLoopbackIp field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuInterfaceConfig) GetTenantVrfLoopbackIpOk() (*string, bool) {
@@ -489,28 +442,9 @@ func (o *DpuInterfaceConfig) GetTenantVrfLoopbackIpOk() (*string, bool) {
 	return o.TenantVrfLoopbackIp.Get(), o.TenantVrfLoopbackIp.IsSet()
 }
 
-// HasTenantVrfLoopbackIp returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasTenantVrfLoopbackIp() bool {
-	if o != nil && o.TenantVrfLoopbackIp.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTenantVrfLoopbackIp gets a reference to the given NullableString and assigns it to the TenantVrfLoopbackIp field.
+// SetTenantVrfLoopbackIp sets field value
 func (o *DpuInterfaceConfig) SetTenantVrfLoopbackIp(v string) {
 	o.TenantVrfLoopbackIp.Set(&v)
-}
-
-// SetTenantVrfLoopbackIpNil sets the value for TenantVrfLoopbackIp to be an explicit nil
-func (o *DpuInterfaceConfig) SetTenantVrfLoopbackIpNil() {
-	o.TenantVrfLoopbackIp.Set(nil)
-}
-
-// UnsetTenantVrfLoopbackIp ensures that no value is present for TenantVrfLoopbackIp, not even an explicit nil
-func (o *DpuInterfaceConfig) UnsetTenantVrfLoopbackIp() {
-	o.TenantVrfLoopbackIp.Unset()
 }
 
 // GetIsL2Segment returns the IsL2Segment field value
@@ -537,17 +471,19 @@ func (o *DpuInterfaceConfig) SetIsL2Segment(v bool) {
 	o.IsL2Segment = v
 }
 
-// GetVpcPeerPrefixes returns the VpcPeerPrefixes field value if set, zero value otherwise.
+// GetVpcPeerPrefixes returns the VpcPeerPrefixes field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuInterfaceConfig) GetVpcPeerPrefixes() []string {
-	if o == nil || IsNil(o.VpcPeerPrefixes) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.VpcPeerPrefixes
 }
 
-// GetVpcPeerPrefixesOk returns a tuple with the VpcPeerPrefixes field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetVpcPeerPrefixesOk returns a tuple with the VpcPeerPrefixes field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuInterfaceConfig) GetVpcPeerPrefixesOk() ([]string, bool) {
 	if o == nil || IsNil(o.VpcPeerPrefixes) {
 		return nil, false
@@ -555,31 +491,24 @@ func (o *DpuInterfaceConfig) GetVpcPeerPrefixesOk() ([]string, bool) {
 	return o.VpcPeerPrefixes, true
 }
 
-// HasVpcPeerPrefixes returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasVpcPeerPrefixes() bool {
-	if o != nil && !IsNil(o.VpcPeerPrefixes) {
-		return true
-	}
-
-	return false
-}
-
-// SetVpcPeerPrefixes gets a reference to the given []string and assigns it to the VpcPeerPrefixes field.
+// SetVpcPeerPrefixes sets field value
 func (o *DpuInterfaceConfig) SetVpcPeerPrefixes(v []string) {
 	o.VpcPeerPrefixes = v
 }
 
-// GetVpcPeerVnis returns the VpcPeerVnis field value if set, zero value otherwise.
+// GetVpcPeerVnis returns the VpcPeerVnis field value
+// If the value is explicit nil, the zero value for []uint32 will be returned
 func (o *DpuInterfaceConfig) GetVpcPeerVnis() []uint32 {
-	if o == nil || IsNil(o.VpcPeerVnis) {
+	if o == nil {
 		var ret []uint32
 		return ret
 	}
+
 	return o.VpcPeerVnis
 }
 
-// GetVpcPeerVnisOk returns a tuple with the VpcPeerVnis field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetVpcPeerVnisOk returns a tuple with the VpcPeerVnis field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuInterfaceConfig) GetVpcPeerVnisOk() ([]uint32, bool) {
 	if o == nil || IsNil(o.VpcPeerVnis) {
 		return nil, false
@@ -587,30 +516,23 @@ func (o *DpuInterfaceConfig) GetVpcPeerVnisOk() ([]uint32, bool) {
 	return o.VpcPeerVnis, true
 }
 
-// HasVpcPeerVnis returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasVpcPeerVnis() bool {
-	if o != nil && !IsNil(o.VpcPeerVnis) {
-		return true
-	}
-
-	return false
-}
-
-// SetVpcPeerVnis gets a reference to the given []uint32 and assigns it to the VpcPeerVnis field.
+// SetVpcPeerVnis sets field value
 func (o *DpuInterfaceConfig) SetVpcPeerVnis(v []uint32) {
 	o.VpcPeerVnis = v
 }
 
-// GetMtu returns the Mtu field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMtu returns the Mtu field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DpuInterfaceConfig) GetMtu() uint32 {
-	if o == nil || IsNil(o.Mtu.Get()) {
+	if o == nil || o.Mtu.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.Mtu.Get()
 }
 
-// GetMtuOk returns a tuple with the Mtu field value if set, nil otherwise
+// GetMtuOk returns a tuple with the Mtu field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuInterfaceConfig) GetMtuOk() (*uint32, bool) {
@@ -620,60 +542,35 @@ func (o *DpuInterfaceConfig) GetMtuOk() (*uint32, bool) {
 	return o.Mtu.Get(), o.Mtu.IsSet()
 }
 
-// HasMtu returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasMtu() bool {
-	if o != nil && o.Mtu.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMtu gets a reference to the given NullableUint32 and assigns it to the Mtu field.
+// SetMtu sets field value
 func (o *DpuInterfaceConfig) SetMtu(v uint32) {
 	o.Mtu.Set(&v)
 }
 
-// SetMtuNil sets the value for Mtu to be an explicit nil
-func (o *DpuInterfaceConfig) SetMtuNil() {
-	o.Mtu.Set(nil)
-}
-
-// UnsetMtu ensures that no value is present for Mtu, not even an explicit nil
-func (o *DpuInterfaceConfig) UnsetMtu() {
-	o.Mtu.Unset()
-}
-
-// GetNetworkSecurityGroup returns the NetworkSecurityGroup field value if set, zero value otherwise.
+// GetNetworkSecurityGroup returns the NetworkSecurityGroup field value
+// If the value is explicit nil, the zero value for InterfaceNetworkSecurityGroupConfig will be returned
 func (o *DpuInterfaceConfig) GetNetworkSecurityGroup() InterfaceNetworkSecurityGroupConfig {
-	if o == nil || IsNil(o.NetworkSecurityGroup) {
+	if o == nil || o.NetworkSecurityGroup.Get() == nil {
 		var ret InterfaceNetworkSecurityGroupConfig
 		return ret
 	}
-	return *o.NetworkSecurityGroup
+
+	return *o.NetworkSecurityGroup.Get()
 }
 
-// GetNetworkSecurityGroupOk returns a tuple with the NetworkSecurityGroup field value if set, nil otherwise
+// GetNetworkSecurityGroupOk returns a tuple with the NetworkSecurityGroup field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuInterfaceConfig) GetNetworkSecurityGroupOk() (*InterfaceNetworkSecurityGroupConfig, bool) {
-	if o == nil || IsNil(o.NetworkSecurityGroup) {
+	if o == nil {
 		return nil, false
 	}
-	return o.NetworkSecurityGroup, true
+	return o.NetworkSecurityGroup.Get(), o.NetworkSecurityGroup.IsSet()
 }
 
-// HasNetworkSecurityGroup returns a boolean if a field has been set.
-func (o *DpuInterfaceConfig) HasNetworkSecurityGroup() bool {
-	if o != nil && !IsNil(o.NetworkSecurityGroup) {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkSecurityGroup gets a reference to the given InterfaceNetworkSecurityGroupConfig and assigns it to the NetworkSecurityGroup field.
+// SetNetworkSecurityGroup sets field value
 func (o *DpuInterfaceConfig) SetNetworkSecurityGroup(v InterfaceNetworkSecurityGroupConfig) {
-	o.NetworkSecurityGroup = &v
+	o.NetworkSecurityGroup.Set(&v)
 }
 
 func (o DpuInterfaceConfig) MarshalJSON() ([]byte, error) {
@@ -692,37 +589,19 @@ func (o DpuInterfaceConfig) ToMap() (map[string]interface{}, error) {
 	toSerialize["gateway"] = o.Gateway
 	toSerialize["ip"] = o.Ip
 	toSerialize["interfacePrefix"] = o.InterfacePrefix
-	if o.VirtualFunctionId.IsSet() {
-		toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
-	}
-	if !IsNil(o.VpcPrefixes) {
-		toSerialize["vpcPrefixes"] = o.VpcPrefixes
-	}
+	toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
+	toSerialize["vpcPrefixes"] = o.VpcPrefixes
 	toSerialize["prefix"] = o.Prefix
 	toSerialize["fqdn"] = o.Fqdn
-	if o.BootUrl.IsSet() {
-		toSerialize["bootUrl"] = o.BootUrl.Get()
-	}
+	toSerialize["bootUrl"] = o.BootUrl.Get()
 	toSerialize["vpcVni"] = o.VpcVni
-	if o.SviIp.IsSet() {
-		toSerialize["sviIp"] = o.SviIp.Get()
-	}
-	if o.TenantVrfLoopbackIp.IsSet() {
-		toSerialize["tenantVrfLoopbackIp"] = o.TenantVrfLoopbackIp.Get()
-	}
+	toSerialize["sviIp"] = o.SviIp.Get()
+	toSerialize["tenantVrfLoopbackIp"] = o.TenantVrfLoopbackIp.Get()
 	toSerialize["isL2Segment"] = o.IsL2Segment
-	if !IsNil(o.VpcPeerPrefixes) {
-		toSerialize["vpcPeerPrefixes"] = o.VpcPeerPrefixes
-	}
-	if !IsNil(o.VpcPeerVnis) {
-		toSerialize["vpcPeerVnis"] = o.VpcPeerVnis
-	}
-	if o.Mtu.IsSet() {
-		toSerialize["mtu"] = o.Mtu.Get()
-	}
-	if !IsNil(o.NetworkSecurityGroup) {
-		toSerialize["networkSecurityGroup"] = o.NetworkSecurityGroup
-	}
+	toSerialize["vpcPeerPrefixes"] = o.VpcPeerPrefixes
+	toSerialize["vpcPeerVnis"] = o.VpcPeerVnis
+	toSerialize["mtu"] = o.Mtu.Get()
+	toSerialize["networkSecurityGroup"] = o.NetworkSecurityGroup.Get()
 	return toSerialize, nil
 }
 
@@ -755,6 +634,33 @@ func (o *DpuInterfaceConfig) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["virtualFunctionId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "virtualFunctionId")
+	}
+	if _, exists := allProperties["vpcPrefixes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vpcPrefixes")
+	}
+	if _, exists := allProperties["bootUrl"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bootUrl")
+	}
+	if _, exists := allProperties["sviIp"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "sviIp")
+	}
+	if _, exists := allProperties["tenantVrfLoopbackIp"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "tenantVrfLoopbackIp")
+	}
+	if _, exists := allProperties["vpcPeerPrefixes"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vpcPeerPrefixes")
+	}
+	if _, exists := allProperties["vpcPeerVnis"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vpcPeerVnis")
+	}
+	if _, exists := allProperties["mtu"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "mtu")
+	}
+	if _, exists := allProperties["networkSecurityGroup"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkSecurityGroup")
 	}
 
 	varDpuInterfaceConfig := _DpuInterfaceConfig{}

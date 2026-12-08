@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineGPUInfo type satisfies the MappedNullable interface at compile time
@@ -23,33 +25,44 @@ var _ MappedNullable = &MachineGPUInfo{}
 // MachineGPUInfo Describes information about GPU of a Machine
 type MachineGPUInfo struct {
 	// Name of the Machine's GPU
-	Name NullableString `json:"name,omitempty"`
+	Name NullableString `json:"name"`
 	// Serial number of the Machine's GPU
-	Serial NullableString `json:"serial,omitempty"`
+	Serial NullableString `json:"serial"`
 	// Version of the Machine's GPU driver
-	DriverVersion NullableString `json:"driverVersion,omitempty"`
+	DriverVersion NullableString `json:"driverVersion"`
 	// Bios version of the Machine's GPU
-	VbiosVersion NullableString `json:"vbiosVersion,omitempty"`
+	VbiosVersion NullableString `json:"vbiosVersion"`
 	// Info rom version of the Machine's GPU
-	InforomVersion NullableString `json:"inforomVersion,omitempty"`
+	InforomVersion NullableString `json:"inforomVersion"`
 	// Total memory of the Machine's GPU
-	TotalMemory NullableString `json:"totalMemory,omitempty"`
+	TotalMemory NullableString `json:"totalMemory"`
 	// Frequency of the Machine's GPU
-	Frequency NullableString `json:"frequency,omitempty"`
+	Frequency NullableString `json:"frequency"`
 	// PCI BusId of the Machine's GPU
-	PciBusId NullableString `json:"pciBusId,omitempty"`
+	PciBusId NullableString `json:"pciBusId"`
 	// PCI device ID of the Machine's GPU
-	DeviceId NullableString `json:"deviceId,omitempty"`
+	DeviceId NullableString `json:"deviceId"`
 	// SKU ID of the Machine's GPU, exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with `HGX_GPU_` and whose serial number matches the GPU's serial number, for example `0x6C070000`. Null when the host BMC does not report a SKU, when no such GPU chassis matches the GPU's serial number, or when the matching GPU chassis report different SKUs.
 	Sku NullableString `json:"sku,omitempty"`
 }
+
+type _MachineGPUInfo MachineGPUInfo
 
 // NewMachineGPUInfo instantiates a new MachineGPUInfo object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineGPUInfo() *MachineGPUInfo {
+func NewMachineGPUInfo(name NullableString, serial NullableString, driverVersion NullableString, vbiosVersion NullableString, inforomVersion NullableString, totalMemory NullableString, frequency NullableString, pciBusId NullableString, deviceId NullableString) *MachineGPUInfo {
 	this := MachineGPUInfo{}
+	this.Name = name
+	this.Serial = serial
+	this.DriverVersion = driverVersion
+	this.VbiosVersion = vbiosVersion
+	this.InforomVersion = inforomVersion
+	this.TotalMemory = totalMemory
+	this.Frequency = frequency
+	this.PciBusId = pciBusId
+	this.DeviceId = deviceId
 	return &this
 }
 
@@ -61,16 +74,18 @@ func NewMachineGPUInfoWithDefaults() *MachineGPUInfo {
 	return &this
 }
 
-// GetName returns the Name field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetName returns the Name field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetName() string {
-	if o == nil || IsNil(o.Name.Get()) {
+	if o == nil || o.Name.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Name.Get()
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetNameOk() (*string, bool) {
@@ -80,40 +95,23 @@ func (o *MachineGPUInfo) GetNameOk() (*string, bool) {
 	return o.Name.Get(), o.Name.IsSet()
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasName() bool {
-	if o != nil && o.Name.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given NullableString and assigns it to the Name field.
+// SetName sets field value
 func (o *MachineGPUInfo) SetName(v string) {
 	o.Name.Set(&v)
 }
 
-// SetNameNil sets the value for Name to be an explicit nil
-func (o *MachineGPUInfo) SetNameNil() {
-	o.Name.Set(nil)
-}
-
-// UnsetName ensures that no value is present for Name, not even an explicit nil
-func (o *MachineGPUInfo) UnsetName() {
-	o.Name.Unset()
-}
-
-// GetSerial returns the Serial field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerial returns the Serial field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetSerial() string {
-	if o == nil || IsNil(o.Serial.Get()) {
+	if o == nil || o.Serial.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Serial.Get()
 }
 
-// GetSerialOk returns a tuple with the Serial field value if set, nil otherwise
+// GetSerialOk returns a tuple with the Serial field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetSerialOk() (*string, bool) {
@@ -123,40 +121,23 @@ func (o *MachineGPUInfo) GetSerialOk() (*string, bool) {
 	return o.Serial.Get(), o.Serial.IsSet()
 }
 
-// HasSerial returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasSerial() bool {
-	if o != nil && o.Serial.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerial gets a reference to the given NullableString and assigns it to the Serial field.
+// SetSerial sets field value
 func (o *MachineGPUInfo) SetSerial(v string) {
 	o.Serial.Set(&v)
 }
 
-// SetSerialNil sets the value for Serial to be an explicit nil
-func (o *MachineGPUInfo) SetSerialNil() {
-	o.Serial.Set(nil)
-}
-
-// UnsetSerial ensures that no value is present for Serial, not even an explicit nil
-func (o *MachineGPUInfo) UnsetSerial() {
-	o.Serial.Unset()
-}
-
-// GetDriverVersion returns the DriverVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDriverVersion returns the DriverVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetDriverVersion() string {
-	if o == nil || IsNil(o.DriverVersion.Get()) {
+	if o == nil || o.DriverVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.DriverVersion.Get()
 }
 
-// GetDriverVersionOk returns a tuple with the DriverVersion field value if set, nil otherwise
+// GetDriverVersionOk returns a tuple with the DriverVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetDriverVersionOk() (*string, bool) {
@@ -166,40 +147,23 @@ func (o *MachineGPUInfo) GetDriverVersionOk() (*string, bool) {
 	return o.DriverVersion.Get(), o.DriverVersion.IsSet()
 }
 
-// HasDriverVersion returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasDriverVersion() bool {
-	if o != nil && o.DriverVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDriverVersion gets a reference to the given NullableString and assigns it to the DriverVersion field.
+// SetDriverVersion sets field value
 func (o *MachineGPUInfo) SetDriverVersion(v string) {
 	o.DriverVersion.Set(&v)
 }
 
-// SetDriverVersionNil sets the value for DriverVersion to be an explicit nil
-func (o *MachineGPUInfo) SetDriverVersionNil() {
-	o.DriverVersion.Set(nil)
-}
-
-// UnsetDriverVersion ensures that no value is present for DriverVersion, not even an explicit nil
-func (o *MachineGPUInfo) UnsetDriverVersion() {
-	o.DriverVersion.Unset()
-}
-
-// GetVbiosVersion returns the VbiosVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVbiosVersion returns the VbiosVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetVbiosVersion() string {
-	if o == nil || IsNil(o.VbiosVersion.Get()) {
+	if o == nil || o.VbiosVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.VbiosVersion.Get()
 }
 
-// GetVbiosVersionOk returns a tuple with the VbiosVersion field value if set, nil otherwise
+// GetVbiosVersionOk returns a tuple with the VbiosVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetVbiosVersionOk() (*string, bool) {
@@ -209,40 +173,23 @@ func (o *MachineGPUInfo) GetVbiosVersionOk() (*string, bool) {
 	return o.VbiosVersion.Get(), o.VbiosVersion.IsSet()
 }
 
-// HasVbiosVersion returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasVbiosVersion() bool {
-	if o != nil && o.VbiosVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVbiosVersion gets a reference to the given NullableString and assigns it to the VbiosVersion field.
+// SetVbiosVersion sets field value
 func (o *MachineGPUInfo) SetVbiosVersion(v string) {
 	o.VbiosVersion.Set(&v)
 }
 
-// SetVbiosVersionNil sets the value for VbiosVersion to be an explicit nil
-func (o *MachineGPUInfo) SetVbiosVersionNil() {
-	o.VbiosVersion.Set(nil)
-}
-
-// UnsetVbiosVersion ensures that no value is present for VbiosVersion, not even an explicit nil
-func (o *MachineGPUInfo) UnsetVbiosVersion() {
-	o.VbiosVersion.Unset()
-}
-
-// GetInforomVersion returns the InforomVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetInforomVersion returns the InforomVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetInforomVersion() string {
-	if o == nil || IsNil(o.InforomVersion.Get()) {
+	if o == nil || o.InforomVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.InforomVersion.Get()
 }
 
-// GetInforomVersionOk returns a tuple with the InforomVersion field value if set, nil otherwise
+// GetInforomVersionOk returns a tuple with the InforomVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetInforomVersionOk() (*string, bool) {
@@ -252,40 +199,23 @@ func (o *MachineGPUInfo) GetInforomVersionOk() (*string, bool) {
 	return o.InforomVersion.Get(), o.InforomVersion.IsSet()
 }
 
-// HasInforomVersion returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasInforomVersion() bool {
-	if o != nil && o.InforomVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetInforomVersion gets a reference to the given NullableString and assigns it to the InforomVersion field.
+// SetInforomVersion sets field value
 func (o *MachineGPUInfo) SetInforomVersion(v string) {
 	o.InforomVersion.Set(&v)
 }
 
-// SetInforomVersionNil sets the value for InforomVersion to be an explicit nil
-func (o *MachineGPUInfo) SetInforomVersionNil() {
-	o.InforomVersion.Set(nil)
-}
-
-// UnsetInforomVersion ensures that no value is present for InforomVersion, not even an explicit nil
-func (o *MachineGPUInfo) UnsetInforomVersion() {
-	o.InforomVersion.Unset()
-}
-
-// GetTotalMemory returns the TotalMemory field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTotalMemory returns the TotalMemory field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetTotalMemory() string {
-	if o == nil || IsNil(o.TotalMemory.Get()) {
+	if o == nil || o.TotalMemory.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.TotalMemory.Get()
 }
 
-// GetTotalMemoryOk returns a tuple with the TotalMemory field value if set, nil otherwise
+// GetTotalMemoryOk returns a tuple with the TotalMemory field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetTotalMemoryOk() (*string, bool) {
@@ -295,40 +225,23 @@ func (o *MachineGPUInfo) GetTotalMemoryOk() (*string, bool) {
 	return o.TotalMemory.Get(), o.TotalMemory.IsSet()
 }
 
-// HasTotalMemory returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasTotalMemory() bool {
-	if o != nil && o.TotalMemory.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTotalMemory gets a reference to the given NullableString and assigns it to the TotalMemory field.
+// SetTotalMemory sets field value
 func (o *MachineGPUInfo) SetTotalMemory(v string) {
 	o.TotalMemory.Set(&v)
 }
 
-// SetTotalMemoryNil sets the value for TotalMemory to be an explicit nil
-func (o *MachineGPUInfo) SetTotalMemoryNil() {
-	o.TotalMemory.Set(nil)
-}
-
-// UnsetTotalMemory ensures that no value is present for TotalMemory, not even an explicit nil
-func (o *MachineGPUInfo) UnsetTotalMemory() {
-	o.TotalMemory.Unset()
-}
-
-// GetFrequency returns the Frequency field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetFrequency returns the Frequency field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetFrequency() string {
-	if o == nil || IsNil(o.Frequency.Get()) {
+	if o == nil || o.Frequency.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Frequency.Get()
 }
 
-// GetFrequencyOk returns a tuple with the Frequency field value if set, nil otherwise
+// GetFrequencyOk returns a tuple with the Frequency field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetFrequencyOk() (*string, bool) {
@@ -338,40 +251,23 @@ func (o *MachineGPUInfo) GetFrequencyOk() (*string, bool) {
 	return o.Frequency.Get(), o.Frequency.IsSet()
 }
 
-// HasFrequency returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasFrequency() bool {
-	if o != nil && o.Frequency.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetFrequency gets a reference to the given NullableString and assigns it to the Frequency field.
+// SetFrequency sets field value
 func (o *MachineGPUInfo) SetFrequency(v string) {
 	o.Frequency.Set(&v)
 }
 
-// SetFrequencyNil sets the value for Frequency to be an explicit nil
-func (o *MachineGPUInfo) SetFrequencyNil() {
-	o.Frequency.Set(nil)
-}
-
-// UnsetFrequency ensures that no value is present for Frequency, not even an explicit nil
-func (o *MachineGPUInfo) UnsetFrequency() {
-	o.Frequency.Unset()
-}
-
-// GetPciBusId returns the PciBusId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPciBusId returns the PciBusId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetPciBusId() string {
-	if o == nil || IsNil(o.PciBusId.Get()) {
+	if o == nil || o.PciBusId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.PciBusId.Get()
 }
 
-// GetPciBusIdOk returns a tuple with the PciBusId field value if set, nil otherwise
+// GetPciBusIdOk returns a tuple with the PciBusId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetPciBusIdOk() (*string, bool) {
@@ -381,40 +277,23 @@ func (o *MachineGPUInfo) GetPciBusIdOk() (*string, bool) {
 	return o.PciBusId.Get(), o.PciBusId.IsSet()
 }
 
-// HasPciBusId returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasPciBusId() bool {
-	if o != nil && o.PciBusId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPciBusId gets a reference to the given NullableString and assigns it to the PciBusId field.
+// SetPciBusId sets field value
 func (o *MachineGPUInfo) SetPciBusId(v string) {
 	o.PciBusId.Set(&v)
 }
 
-// SetPciBusIdNil sets the value for PciBusId to be an explicit nil
-func (o *MachineGPUInfo) SetPciBusIdNil() {
-	o.PciBusId.Set(nil)
-}
-
-// UnsetPciBusId ensures that no value is present for PciBusId, not even an explicit nil
-func (o *MachineGPUInfo) UnsetPciBusId() {
-	o.PciBusId.Unset()
-}
-
-// GetDeviceId returns the DeviceId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDeviceId returns the DeviceId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineGPUInfo) GetDeviceId() string {
-	if o == nil || IsNil(o.DeviceId.Get()) {
+	if o == nil || o.DeviceId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.DeviceId.Get()
 }
 
-// GetDeviceIdOk returns a tuple with the DeviceId field value if set, nil otherwise
+// GetDeviceIdOk returns a tuple with the DeviceId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineGPUInfo) GetDeviceIdOk() (*string, bool) {
@@ -424,28 +303,9 @@ func (o *MachineGPUInfo) GetDeviceIdOk() (*string, bool) {
 	return o.DeviceId.Get(), o.DeviceId.IsSet()
 }
 
-// HasDeviceId returns a boolean if a field has been set.
-func (o *MachineGPUInfo) HasDeviceId() bool {
-	if o != nil && o.DeviceId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDeviceId gets a reference to the given NullableString and assigns it to the DeviceId field.
+// SetDeviceId sets field value
 func (o *MachineGPUInfo) SetDeviceId(v string) {
 	o.DeviceId.Set(&v)
-}
-
-// SetDeviceIdNil sets the value for DeviceId to be an explicit nil
-func (o *MachineGPUInfo) SetDeviceIdNil() {
-	o.DeviceId.Set(nil)
-}
-
-// UnsetDeviceId ensures that no value is present for DeviceId, not even an explicit nil
-func (o *MachineGPUInfo) UnsetDeviceId() {
-	o.DeviceId.Unset()
 }
 
 // GetSku returns the Sku field value if set, zero value otherwise (both if not set or set to explicit null).
@@ -501,37 +361,80 @@ func (o MachineGPUInfo) MarshalJSON() ([]byte, error) {
 
 func (o MachineGPUInfo) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.Name.IsSet() {
-		toSerialize["name"] = o.Name.Get()
-	}
-	if o.Serial.IsSet() {
-		toSerialize["serial"] = o.Serial.Get()
-	}
-	if o.DriverVersion.IsSet() {
-		toSerialize["driverVersion"] = o.DriverVersion.Get()
-	}
-	if o.VbiosVersion.IsSet() {
-		toSerialize["vbiosVersion"] = o.VbiosVersion.Get()
-	}
-	if o.InforomVersion.IsSet() {
-		toSerialize["inforomVersion"] = o.InforomVersion.Get()
-	}
-	if o.TotalMemory.IsSet() {
-		toSerialize["totalMemory"] = o.TotalMemory.Get()
-	}
-	if o.Frequency.IsSet() {
-		toSerialize["frequency"] = o.Frequency.Get()
-	}
-	if o.PciBusId.IsSet() {
-		toSerialize["pciBusId"] = o.PciBusId.Get()
-	}
-	if o.DeviceId.IsSet() {
-		toSerialize["deviceId"] = o.DeviceId.Get()
-	}
+	toSerialize["name"] = o.Name.Get()
+	toSerialize["serial"] = o.Serial.Get()
+	toSerialize["driverVersion"] = o.DriverVersion.Get()
+	toSerialize["vbiosVersion"] = o.VbiosVersion.Get()
+	toSerialize["inforomVersion"] = o.InforomVersion.Get()
+	toSerialize["totalMemory"] = o.TotalMemory.Get()
+	toSerialize["frequency"] = o.Frequency.Get()
+	toSerialize["pciBusId"] = o.PciBusId.Get()
+	toSerialize["deviceId"] = o.DeviceId.Get()
 	if o.Sku.IsSet() {
 		toSerialize["sku"] = o.Sku.Get()
 	}
 	return toSerialize, nil
+}
+
+func (o *MachineGPUInfo) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["name"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "name")
+	}
+	if _, exists := allProperties["serial"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serial")
+	}
+	if _, exists := allProperties["driverVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "driverVersion")
+	}
+	if _, exists := allProperties["vbiosVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vbiosVersion")
+	}
+	if _, exists := allProperties["inforomVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "inforomVersion")
+	}
+	if _, exists := allProperties["totalMemory"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "totalMemory")
+	}
+	if _, exists := allProperties["frequency"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "frequency")
+	}
+	if _, exists := allProperties["pciBusId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "pciBusId")
+	}
+	if _, exists := allProperties["deviceId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "deviceId")
+	}
+
+	varMachineGPUInfo := _MachineGPUInfo{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineGPUInfo)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineGPUInfo(varMachineGPUInfo)
+
+	return err
 }
 
 type NullableMachineGPUInfo struct {
