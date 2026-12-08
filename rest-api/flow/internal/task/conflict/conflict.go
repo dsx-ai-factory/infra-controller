@@ -311,7 +311,8 @@ func hasComponentType(
 	if ct == devicetypes.ComponentTypeUnknown {
 		return true // entry wildcard
 	}
-	return len(t.Attributes.ComponentsByType[ct]) > 0
+	return len(t.Attributes.ComponentsByType[ct]) > 0 ||
+		(ct == devicetypes.ComponentTypeCompute && len(t.Attributes.FirmwareRestartComputeIDs) > 0)
 }
 
 // Resolver determines whether an incoming operation conflicts with active
@@ -339,6 +340,11 @@ func (r *Resolver) HasConflict(
 	}
 
 	return builtinRule.Conflicts(incoming, activeTasks), nil
+}
+
+// Conflicts reports whether two tasks conflict under the built-in hardware policy.
+func Conflicts(incoming, existing *taskdef.Task) bool {
+	return builtinRule.Conflicts(incoming, []*taskdef.Task{existing})
 }
 
 // HasScheduleConflict reports whether the incoming operation would conflict

@@ -23,6 +23,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, IF_MATCH, LOCATION, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use futures::AsyncReadExt as _;
 use http_body_util::BodyExt;
 use nv_redfish::bmc_http::{
     BmcCredentials, CacheableError, HttpClient, RejectedUriReferenceError, RequestError,
@@ -230,7 +231,7 @@ impl AxumRouterHttpClient {
             return Err(Error::InvalidResponse {
                 url,
                 status,
-                text: String::from_utf8_lossy(&bytes).to_string(),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
         if status == StatusCode::ACCEPTED {
@@ -305,7 +306,7 @@ impl HttpClient for AxumRouterHttpClient {
             return Err(Error::InvalidResponse {
                 url,
                 status,
-                text: String::from_utf8_lossy(&bytes).to_string(),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(Error::Json)?;
@@ -448,18 +449,28 @@ impl HttpClient for AxumRouterHttpClient {
 
     async fn post_http_push_uri_update<U, T>(
         &self,
-        _: Url,
-        _: HttpPushUriUpdateRequest<U>,
-        _: &BmcCredentials,
-        _: &HeaderMap,
+        url: Url,
+        request: HttpPushUriUpdateRequest<U>,
+        credentials: &BmcCredentials,
+        custom_headers: &HeaderMap,
     ) -> Result<ModificationResponse<T>, Self::Error>
     where
         U: UploadReader,
         T: DeserializeOwned + Send + Sync,
     {
-        Err(Error::NotSupported(
-            "HttpPushUri update is not supported yet",
-        ))
+        let mut image = Vec::new();
+        Box::pin(request.update_stream.reader)
+            .read_to_end(&mut image)
+            .await
+            .map_err(|_| Error::NotSupported("upload stream read error"))?;
+        let request = Self::request_builder(Method::POST, &url, credentials, custom_headers)
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )
+            .body(Body::from(image))
+            .map_err(Error::Http)?;
+        Self::modification_response(url, self.call(request).await?).await
     }
 }
 

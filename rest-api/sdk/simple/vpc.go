@@ -13,12 +13,15 @@ import (
 
 // Vpc represents a simplified VPC
 type Vpc struct {
-	ID                        string    `json:"id"`
-	Name                      string    `json:"name"`
-	Description               *string   `json:"description"`
-	NetworkVirtualizationType string    `json:"networkVirtualizationType"`
-	Created                   time.Time `json:"created"`
-	Updated                   time.Time `json:"updated"`
+	ID                        string            `json:"id"`
+	Name                      string            `json:"name"`
+	Description               *string           `json:"description"`
+	SiteID                    string            `json:"siteId"`
+	Labels                    map[string]string `json:"labels"`
+	Status                    string            `json:"status"`
+	NetworkVirtualizationType string            `json:"networkVirtualizationType"`
+	Created                   time.Time         `json:"created"`
+	Updated                   time.Time         `json:"updated"`
 }
 
 // VpcCreateRequest is a request to create a VPC
@@ -72,22 +75,18 @@ func toStandardVpcUpdateRequest(request VpcUpdateRequest) standard.VpcUpdateRequ
 }
 
 func vpcFromStandard(api standard.VPC) Vpc {
-	v := Vpc{}
-	if api.Id != nil {
-		v.ID = *api.Id
+	v := Vpc{
+		ID:          api.Id,
+		SiteID:      api.SiteId,
+		Name:        api.Name,
+		Description: api.Description.Get(),
+		Labels:      api.Labels,
+		Status:      string(api.Status),
+		Created:     api.Created,
+		Updated:     api.Updated,
 	}
-	if api.Name != nil {
-		v.Name = *api.Name
-	}
-	v.Description = api.Description.Get()
-	if api.NetworkVirtualizationType.IsSet() {
+	if api.NetworkVirtualizationType.Get() != nil {
 		v.NetworkVirtualizationType = *api.NetworkVirtualizationType.Get()
-	}
-	if api.Created != nil {
-		v.Created = *api.Created
-	}
-	if api.Updated != nil {
-		v.Updated = *api.Updated
 	}
 	return v
 }
@@ -115,7 +114,7 @@ func (vm VpcManager) GetVpcs(ctx context.Context, vpcFilter *VpcFilter, paginati
 
 	gvr := vm.client.apiClient.VPCAPI.GetAllVpc(ctx, vm.client.apiMetadata.Organization)
 	if vpcFilter != nil && vpcFilter.SiteID != nil {
-		gvr = gvr.SiteId(*vpcFilter.SiteID)
+		gvr = gvr.SiteId([]string{*vpcFilter.SiteID})
 	}
 	if paginationFilter != nil {
 		if paginationFilter.PageNumber != nil {

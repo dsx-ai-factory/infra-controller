@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bmc_platform::{
-    DriverOutcome, Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus,
-    OpCx, PlatformError, Quirk,
+    BiosAttributePattern, DriverOutcome, FixedBiosSettings, Lockdown, LockdownDesiredState,
+    LockdownScope, LockdownState, LockdownStatus, OpCx, PlatformError, Quirk,
 };
 use nv_redfish::core::Bmc;
 
@@ -24,16 +24,31 @@ use crate::resources::RedfishResourcesExt as _;
 /// [`Quirk::VikingLockdownFirmware`].
 pub(crate) struct VikingLockdown;
 
+const KCS_INTERFACE_DISABLE: &str = "KcsInterfaceDisable";
+const IPMI_KCS_INTERFACE_DISABLE: &str = "IPMIKCSInterfaceDisable";
+const REDFISH_ENABLE: &str = "RedfishEnable";
+
 #[async_trait]
 impl<B: Bmc> Lockdown<B> for VikingLockdown {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            [
+                KCS_INTERFACE_DISABLE,
+                IPMI_KCS_INTERFACE_DISABLE,
+                REDFISH_ENABLE,
+            ]
+            .map(BiosAttributePattern::Exact),
+        )
+    }
+
     async fn status(&self, cx: &OpCx<'_, B>) -> Result<LockdownStatus, PlatformError> {
         let bios = cx.bios().await?;
         let kcs = bios
-            .attribute("KcsInterfaceDisable")
-            .or_else(|| bios.attribute("IPMIKCSInterfaceDisable"))
+            .attribute(KCS_INTERFACE_DISABLE)
+            .or_else(|| bios.attribute(IPMI_KCS_INTERFACE_DISABLE))
             .and_then(|value| value.str_value().map(str::to_owned));
         let redfish = bios
-            .attribute("RedfishEnable")
+            .attribute(REDFISH_ENABLE)
             .and_then(|value| value.str_value().map(str::to_owned));
         let kcs_locked = matches!(kcs.as_deref(), Some("Deny All" | "Disabled"));
         let kcs_unlocked = matches!(kcs.as_deref(), Some("Allow All" | "Enabled"));
@@ -71,16 +86,21 @@ impl<B: Bmc> Lockdown<B> for VikingLockdown {
             return Err(PlatformError::Unsupported);
         }
         let enabled = desired == LockdownDesiredState::Enabled;
+        // Older firmware supports lockdown after an upgrade, so its refusal is
+        // an error to retry rather than a missing control to skip.
         if enabled && !cx.has_quirk(Quirk::VikingLockdownFirmware) {
-            return Err(PlatformError::Unsupported);
+            return Err(PlatformError::NotReady {
+                message: "lockdown needs HostBIOS_0 1.01.03 and HostBMC_0 23.11.09 or later"
+                    .to_string(),
+            });
         }
         let bios = cx.bios().await?;
         let mut attributes = BTreeMap::new();
         if matches!(scope, LockdownScope::Host | LockdownScope::All) {
-            let key = if bios.attribute("KcsInterfaceDisable").is_some() {
-                "KcsInterfaceDisable"
+            let key = if bios.attribute(KCS_INTERFACE_DISABLE).is_some() {
+                KCS_INTERFACE_DISABLE
             } else {
-                "IPMIKCSInterfaceDisable"
+                IPMI_KCS_INTERFACE_DISABLE
             };
             let current = bios
                 .attribute(key)
@@ -95,7 +115,7 @@ impl<B: Bmc> Lockdown<B> for VikingLockdown {
         }
         if scope == LockdownScope::All {
             attributes.insert(
-                "RedfishEnable".to_string(),
+                REDFISH_ENABLE.to_string(),
                 (if enabled { "Disabled" } else { "Enabled" }).into(),
             );
         }
@@ -143,12 +163,12 @@ mod tests {
             .await;
         let cx = bmc.cx().await;
 
-        assert_eq!(
+        assert!(matches!(
             VikingLockdown
                 .set(&cx, LockdownScope::All, LockdownDesiredState::Enabled)
                 .await,
-            Err(PlatformError::Unsupported)
-        );
+            Err(PlatformError::NotReady { .. })
+        ));
         assert!(bmc.writes().is_empty());
     }
 }

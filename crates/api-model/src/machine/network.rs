@@ -23,6 +23,28 @@ use health_report::HealthReport;
 use serde::{Deserialize, Serialize};
 
 use crate::instance::status::network::InstanceNetworkStatusObservation;
+use crate::network_security_group::NetworkSecurityGroupStatusObservation;
+
+/// Records every service interface from one successfully reconciled response so an empty report
+/// remains distinct from missing applied evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceVpcNetworkStatusObservation {
+    /// Instance network generation fetched with this applied service-interface set, including
+    /// service-only Admin responses; absence supplies no lifecycle generation evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_config_version: Option<ConfigVersion>,
+    /// Complete service-interface observations for the reporting DPU.
+    pub interfaces: Vec<ServiceVpcInterfaceStatusObservation>,
+}
+
+/// Correlates an applied selected-VPC NSG with a stable service-interface identity on one DPU.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceVpcInterfaceStatusObservation {
+    /// Stable service-interface UUID used to resolve its persisted VPC and slot.
+    pub internal_uuid: uuid::Uuid,
+    /// Applied selected-VPC NSG, including attached empty groups; absent when no NSG is attached.
+    pub network_security_group: Option<NetworkSecurityGroupStatusObservation>,
+}
 
 /// The fabric interface status last reported by a DPU agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +75,13 @@ pub struct MachineNetworkStatusObservation {
     pub client_certificate_expiry: Option<i64>,
     pub agent_version_superseded_at: Option<DateTime<Utc>>,
     pub instance_network_observation: Option<InstanceNetworkStatusObservation>,
+    /// Applied service interfaces stored independently of the instance network observation. None
+    /// supplies no service evidence; Some with no interfaces replaces the stored set with empty.
+    /// `network_acknowledged` requires current host and nested Instance network generations and the
+    /// exact expected service UUID set. For Retiring on primary Admin with a deleted Instance or
+    /// ManagedHostState::Reset, the current host receipt alone suffices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_vpc_network_observation: Option<ServiceVpcNetworkStatusObservation>,
     #[serde(default)]
     pub fabric_interfaces: Vec<DpuFabricInterfaceStatusObservation>,
     /// Fingerprint of the last complete LLDP snapshot committed by Core.
@@ -62,7 +91,16 @@ pub struct MachineNetworkStatusObservation {
 
 impl MachineNetworkStatusObservation {
     pub fn any_observed_version_changed(&self, other: &Self) -> bool {
-        if self.network_config_version != other.network_config_version {
+        if self.network_config_version != other.network_config_version
+            || self
+                .service_vpc_network_observation
+                .as_ref()
+                .and_then(|report| report.network_config_version)
+                != other
+                    .service_vpc_network_observation
+                    .as_ref()
+                    .and_then(|report| report.network_config_version)
+        {
             return true;
         }
 
@@ -230,7 +268,29 @@ mod tests {
             instance_network_observation,
             fabric_interfaces: Vec::new(),
             accepted_lldp_snapshot_fingerprint: None,
+            service_vpc_network_observation: None,
         }
+    }
+
+    /// Reads machine JSON without service observations so rolling upgrades retain old reports
+    /// without inventing evidence that hidden service interfaces were reconciled.
+    #[test]
+    fn legacy_network_status_has_no_service_vpc_observation() {
+        // Remove the new field to construct the serialized predecessor contract explicitly.
+        let expected = network_status(None, None);
+        let mut legacy = serde_json::to_value(&expected).expect("serialize machine observation");
+        legacy
+            .as_object_mut()
+            .expect("machine JSON object")
+            .remove("service_vpc_network_observation");
+
+        // Deserialize the predecessor JSON through the type read from machine persistence.
+        let restored: MachineNetworkStatusObservation =
+            serde_json::from_value(legacy).expect("read legacy machine observation");
+
+        // Missing service metadata must leave every retained machine field readable and unchanged.
+        assert_eq!(restored, expected);
+        assert!(restored.service_vpc_network_observation.is_none());
     }
 
     fn network_observation(
@@ -607,5 +667,27 @@ mod tests {
                 "[]" => Fails,
             }
         );
+    }
+
+    /// Detects service-network generation changes with an unchanged host acknowledgement so
+    /// service-only Admin reports schedule lifecycle reconciliation for activation and removal.
+    #[test]
+    fn service_network_generation_changes_wake_reconciliation() {
+        // Keep host and instance acknowledgements absent to isolate the service-only report.
+        let mut previous = network_status(None, None);
+        previous.service_vpc_network_observation = Some(ServiceVpcNetworkStatusObservation {
+            network_config_version: Some("V1-T1".parse().expect("initial generation")),
+            interfaces: Vec::new(),
+        });
+        let mut current = previous.clone();
+        current
+            .service_vpc_network_observation
+            .as_mut()
+            .expect("fixture has a service report")
+            .network_config_version = Some("V2-T2".parse().expect("removal generation"));
+
+        // A new service generation must wake the controller without a host-version change.
+        assert!(previous.any_observed_version_changed(&current));
+        assert!(!current.any_observed_version_changed(&current));
     }
 }

@@ -15,12 +15,12 @@
  * limitations under the License.
  */
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Debug, Display};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
+use arrayvec::ArrayString;
 use regex::Regex;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,7 @@ pub enum FirmwareComponentType {
     CombinedBmcUefi,
     Gpu,
     Cx7,
+    Cx8,
     /// The firmware of one drive model, named `drive-<model>`. `model` is the
     /// drive's Redfish `Model` exactly as the BMC reports it, such as
     /// `KCD8DPUG15T3` or `Dell Ent NVMe CM6 RI 1.92TB`: non-empty, without
@@ -222,49 +223,47 @@ pub enum FirmwareComponentType {
     Unknown,
 }
 
-/// A drive's Redfish `Model`, interned so that [`FirmwareComponentType`] stays
-/// `Copy`.
-///
-/// Each distinct model is stored once and kept for the life of the process.
-/// Models come only from firmware configuration and the machine state and
-/// reports derived from it, so the set stays as small as the number of drive
-/// models configured.
+/// Longest drive model, in bytes. Redfish drive models are short (NVMe and ATA
+/// model fields hold 40 bytes); but we want to have extra room just in case.
+pub const MAX_DRIVE_MODEL_LEN: usize = 96;
+
+/// A drive's Redfish `Model`, stored inline so that [`FirmwareComponentType`]
+/// stays `Copy` without a shared store.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DriveModel(&'static str);
+pub struct DriveModel(ArrayString<MAX_DRIVE_MODEL_LEN>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DriveModelError {
+    #[error("must be non-empty without leading or trailing whitespace")]
+    Malformed,
+    #[error("must be at most {MAX_DRIVE_MODEL_LEN} bytes")]
+    TooLong,
+}
 
 impl DriveModel {
-    /// Returns the interned model, storing it on first use, or `None` when
-    /// `model` is empty or has leading or trailing whitespace: such a model
-    /// would not read back from its `drive-<model>` name.
-    pub fn new(model: &str) -> Option<Self> {
+    pub fn new(model: &str) -> Result<Self, DriveModelError> {
         if model.is_empty() || model != model.trim() {
-            return None;
+            return Err(DriveModelError::Malformed);
         }
-        static MODELS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-        let mut models = MODELS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&stored) = models.get(model) {
-            return Some(Self(stored));
-        }
-        let stored: &'static str = Box::leak(model.into());
-        models.insert(stored);
-        Some(Self(stored))
+        ArrayString::from(model)
+            .map(Self)
+            .map_err(|_| DriveModelError::TooLong)
     }
 
-    /// The model as the BMC reports it.
-    pub fn as_str(self) -> &'static str {
-        self.0
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
 impl fmt::Display for DriveModel {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl fmt::Debug for DriveModel {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt::Debug::fmt(self.0, f)
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
@@ -284,6 +283,7 @@ impl fmt::Display for FirmwareComponentType {
             FirmwareComponentType::Gpu => write!(f, "GPU"),
             FirmwareComponentType::HGXBmc => write!(f, "HGX BMC"),
             FirmwareComponentType::Cx7 => write!(f, "CX7"),
+            FirmwareComponentType::Cx8 => write!(f, "CX8"),
             // Scout passes this to drive scripts as COMPONENT_TYPE.
             FirmwareComponentType::Drive { model } => write!(f, "{DRIVE_PREFIX}{model}"),
             FirmwareComponentType::Unknown => write!(f, "Unknown"),
@@ -340,9 +340,10 @@ impl FirmwareComponentType {
             "combinedbmcuefi" => FirmwareComponentType::CombinedBmcUefi,
             "gpu" => FirmwareComponentType::Gpu,
             "cx7" => FirmwareComponentType::Cx7,
+            "cx8" => FirmwareComponentType::Cx8,
             _ => name
                 .strip_prefix(DRIVE_PREFIX)
-                .and_then(DriveModel::new)
+                .and_then(|model| DriveModel::new(model).ok())
                 .map_or(FirmwareComponentType::Unknown, |model| {
                     FirmwareComponentType::Drive { model }
                 }),
@@ -363,6 +364,7 @@ impl FirmwareComponentType {
             FirmwareComponentType::CombinedBmcUefi => "combinedbmcuefi",
             FirmwareComponentType::Gpu => "gpu",
             FirmwareComponentType::Cx7 => "cx7",
+            FirmwareComponentType::Cx8 => "cx8",
             FirmwareComponentType::Drive { .. } => "drive",
             FirmwareComponentType::Unknown => "unknown",
         }
@@ -392,7 +394,7 @@ pub struct FirmwareComponent {
     pub known_firmware: Vec<FirmwareEntry>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareEntry {
     pub version: String,
@@ -422,6 +424,29 @@ pub struct FirmwareEntry {
     pub files: Vec<FirmwareFileArtifact>,
     #[serde(default)]
     pub scout: Option<ScoutConfig>,
+}
+
+// The API logs both the site catalog and the catalog after runtime overrides.
+// Artifact and Scout script locations in either can carry credentials.
+impl fmt::Debug for FirmwareEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FirmwareEntry")
+            .field("version", &self.version)
+            .field("default", &self.default)
+            .field("artifact_count", &self.artifact_count())
+            .field(
+                "mandatory_upgrade_from_priority",
+                &self.mandatory_upgrade_from_priority,
+            )
+            .field("install_only_specified", &self.install_only_specified)
+            .field("power_drains_needed", &self.power_drains_needed)
+            .field(
+                "preingestion_exclusive_config",
+                &self.preingestion_exclusive_config,
+            )
+            .field("pre_update_resets", &self.pre_update_resets)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -522,6 +547,27 @@ impl TryFrom<ScoutConfigWire> for ScoutConfig {
 }
 
 impl ScoutConfig {
+    pub fn with_script_url(
+        url: &str,
+        sha256: &str,
+        execution_timeout_seconds: u32,
+        artifact_download_timeout_seconds: u32,
+    ) -> Result<Self, String> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("scout script url is required".to_string());
+        }
+        Self::try_from(ScoutConfigWire {
+            script: Some(FirmwareFileArtifact {
+                filename: None,
+                url: Some(url.to_string()),
+                sha256: sha256.to_string(),
+            }),
+            execution_timeout_seconds,
+            artifact_download_timeout_seconds,
+        })
+    }
+
     /// Returns the URL and SHA-256 of the script Scout downloads directly, or
     /// `None` when NICo should use its packaged script.
     pub fn script_url(&self) -> Option<(&str, &str)> {
@@ -588,7 +634,11 @@ fn validate_scout_script(config: &ScoutConfig, url: &str, sha256: &str) -> Resul
 /// `loggable_url` removes userinfo, query parameters, and fragments from
 /// artifact URLs before they reach logs or operator-visible errors.
 pub fn loggable_url(url: &str) -> String {
-    let Ok(url) = url::Url::parse(url) else {
+    let Some(url) = url::Url::parse(url)
+        .ok()
+        .filter(|url| url.has_host() || url.scheme() == "file")
+    else {
+        // Without an authority a user:password pair can parse as scheme:path.
         return "<invalid firmware URL>".to_string();
     };
     format!(
@@ -842,6 +892,7 @@ mod tests {
                 ),
                 "gpu" => (FirmwareComponentType::Gpu, "gpu".into(), "GPU".to_string()),
                 "cx7" => (FirmwareComponentType::Cx7, "cx7".into(), "CX7".to_string()),
+                "cx8" => (FirmwareComponentType::Cx8, "cx8".into(), "CX8".to_string()),
                 "unknown" => unknown(),
             }
 
@@ -874,36 +925,29 @@ mod tests {
         );
     }
 
-    /// Parsing a model again reuses its stored copy, so repeated reads of the
-    /// same configuration and state do not grow memory.
+    /// A model that would not read back from its `drive-<model>` name, or does
+    /// not fit inline, is rejected.
     #[test]
-    fn drive_model_is_stored_once() {
-        let first = DriveModel::new("Dell Ent NVMe CM7 FIPS E3.S MU 6.4TB").unwrap();
-        let again = DriveModel::new(&String::from("Dell Ent NVMe CM7 FIPS E3.S MU 6.4TB")).unwrap();
-        assert_eq!(first, again);
-        assert!(std::ptr::eq(first.as_str(), again.as_str()));
-        assert_ne!(
-            first,
-            DriveModel::new("Dell Ent NVMe CM7 FIPS E3.S MU 3.2TB").unwrap()
-        );
-    }
-
-    /// A model that would not read back from its `drive-<model>` name is
-    /// rejected.
-    #[test]
-    fn drive_model_must_be_trimmed_and_non_empty() {
-        let check = |model: &str| DriveModel::new(model).map(DriveModel::as_str);
+    fn drive_model_must_be_trimmed_non_empty_and_bounded() {
+        let longest = "M".repeat(MAX_DRIVE_MODEL_LEN);
+        let too_long = "M".repeat(MAX_DRIVE_MODEL_LEN + 1);
+        let check = |model: &str| DriveModel::new(model).map(|model| model.as_str().to_string());
         value_scenarios!(run = check;
             "accepted" {
-                "KCD8DPUG15T3" => Some("KCD8DPUG15T3"),
-                "Dell Ent NVMe CM6 RI 1.92TB" => Some("Dell Ent NVMe CM6 RI 1.92TB"),
+                "KCD8DPUG15T3" => Ok("KCD8DPUG15T3".to_string()),
+                "Dell Ent NVMe CM6 RI 1.92TB" => Ok("Dell Ent NVMe CM6 RI 1.92TB".to_string()),
+                longest.as_str() => Ok(longest.clone()),
             }
 
-            "rejected" {
-                "" => None,
-                " " => None,
-                " KCD8DPUG15T3" => None,
-                "KCD8DPUG15T3 " => None,
+            "malformed" {
+                "" => Err(DriveModelError::Malformed),
+                " " => Err(DriveModelError::Malformed),
+                " KCD8DPUG15T3" => Err(DriveModelError::Malformed),
+                "KCD8DPUG15T3 " => Err(DriveModelError::Malformed),
+            }
+
+            "too long" {
+                too_long.as_str() => Err(DriveModelError::TooLong),
             }
         );
     }
@@ -1069,6 +1113,40 @@ sha256 = "abc123"
         );
     }
 
+    /// Catalog diagnostics identify the version without exposing any of its download locations.
+    #[test]
+    fn firmware_entry_debug_omits_download_locations() {
+        let source = "https://firmware.example/image?catalog-secret";
+        let artifact = FirmwareFileArtifact {
+            url: Some(source.to_string()),
+            ..Default::default()
+        };
+        let entry = FirmwareEntry {
+            version: "3.4.5".into(),
+            url: Some(source.into()),
+            files: vec![artifact.clone()],
+            scout: Some(ScoutConfig {
+                script: Some(artifact),
+                execution_timeout_seconds: 30,
+                artifact_download_timeout_seconds: 30,
+            }),
+            ..Default::default()
+        };
+        let diagnostic = format!("{entry:?}");
+        assert!(diagnostic.contains("3.4.5"));
+        assert!(diagnostic.contains("artifact_count: 1"));
+        assert!(!diagnostic.contains("catalog-secret"));
+        // The original locations still serialize for all three consumers.
+        let stored = serde_json::to_value(entry).unwrap();
+        for value in [
+            &stored["url"],
+            &stored["files"][0]["url"],
+            &stored["scout"]["script"]["url"],
+        ] {
+            assert_eq!(value, source);
+        }
+    }
+
     /// Origin credentials and malformed authority text never appear in the logged URL.
     #[test]
     fn loggable_url_removes_credentials() {
@@ -1086,6 +1164,10 @@ sha256 = "abc123"
             "local files" {
                 // Credential removal leaves the local source path intact.
                 "file:///tmp/bmc.fwpkg" => "file:///tmp/bmc.fwpkg".to_string(),
+            }
+            "missing scheme before userinfo" {
+                // URL parsing alone accepts this as an opaque URI with the username as its scheme.
+                "user:password@firmware.example/bmc.fwpkg?token=secret" => "<invalid firmware URL>".to_string(),
             }
             "malformed URL" {
                 // Unparseable authority text cannot safely be echoed back.

@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 )
 
@@ -169,7 +170,7 @@ type ApiDeleteSubnetRequest struct {
 	subnetId   string
 }
 
-func (r ApiDeleteSubnetRequest) Execute() (*http.Response, error) {
+func (r ApiDeleteSubnetRequest) Execute() (*MessageResponse, *http.Response, error) {
 	return r.ApiService.DeleteSubnetExecute(r)
 }
 
@@ -195,16 +196,19 @@ func (a *SubnetAPIService) DeleteSubnet(ctx context.Context, org string, subnetI
 }
 
 // Execute executes the request
-func (a *SubnetAPIService) DeleteSubnetExecute(r ApiDeleteSubnetRequest) (*http.Response, error) {
+//
+//	@return MessageResponse
+func (a *SubnetAPIService) DeleteSubnetExecute(r ApiDeleteSubnetRequest) (*MessageResponse, *http.Response, error) {
 	var (
-		localVarHTTPMethod = http.MethodDelete
-		localVarPostBody   interface{}
-		formFiles          []formFile
+		localVarHTTPMethod  = http.MethodDelete
+		localVarPostBody    interface{}
+		formFiles           []formFile
+		localVarReturnValue *MessageResponse
 	)
 
 	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "SubnetAPIService.DeleteSubnet")
 	if err != nil {
-		return nil, &GenericOpenAPIError{error: err.Error()}
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
 	}
 
 	localVarPath := localBasePath + "/v2/org/{org}/nico/subnet/{subnetId}"
@@ -234,19 +238,19 @@ func (a *SubnetAPIService) DeleteSubnetExecute(r ApiDeleteSubnetRequest) (*http.
 	}
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
-		return nil, err
+		return localVarReturnValue, nil, err
 	}
 
 	localVarHTTPResponse, err := a.client.callAPI(req)
 	if err != nil || localVarHTTPResponse == nil {
-		return localVarHTTPResponse, err
+		return localVarReturnValue, localVarHTTPResponse, err
 	}
 
 	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
 	localVarHTTPResponse.Body.Close()
 	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
 	if err != nil {
-		return localVarHTTPResponse, err
+		return localVarReturnValue, localVarHTTPResponse, err
 	}
 
 	if localVarHTTPResponse.StatusCode >= 300 {
@@ -259,15 +263,24 @@ func (a *SubnetAPIService) DeleteSubnetExecute(r ApiDeleteSubnetRequest) (*http.
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
 				newErr.error = err.Error()
-				return localVarHTTPResponse, newErr
+				return localVarReturnValue, localVarHTTPResponse, newErr
 			}
 			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
 			newErr.model = v
 		}
-		return localVarHTTPResponse, newErr
+		return localVarReturnValue, localVarHTTPResponse, newErr
 	}
 
-	return localVarHTTPResponse, nil
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
 }
 
 type ApiGetAllSubnetRequest struct {
@@ -278,7 +291,7 @@ type ApiGetAllSubnetRequest struct {
 	vpcId             *string
 	status            *string
 	query             *string
-	includeRelation   *string
+	includeRelation   *[]string
 	includeUsageStats *bool
 	pageNumber        *int32
 	pageSize          *int32
@@ -309,8 +322,8 @@ func (r ApiGetAllSubnetRequest) Query(query string) ApiGetAllSubnetRequest {
 	return r
 }
 
-// Related entity to expand
-func (r ApiGetAllSubnetRequest) IncludeRelation(includeRelation string) ApiGetAllSubnetRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetAllSubnetRequest) IncludeRelation(includeRelation []string) ApiGetAllSubnetRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -398,7 +411,15 @@ func (a *SubnetAPIService) GetAllSubnetExecute(r ApiGetAllSubnetRequest) ([]Subn
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
 	}
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	if r.includeUsageStats != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "includeUsageStats", r.includeUsageStats, "form", "")
@@ -485,12 +506,12 @@ type ApiGetSubnetRequest struct {
 	ApiService        *SubnetAPIService
 	org               string
 	subnetId          string
-	includeRelation   *string
+	includeRelation   *[]string
 	includeUsageStats *bool
 }
 
-// Related entity to expand
-func (r ApiGetSubnetRequest) IncludeRelation(includeRelation string) ApiGetSubnetRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetSubnetRequest) IncludeRelation(includeRelation []string) ApiGetSubnetRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -551,7 +572,15 @@ func (a *SubnetAPIService) GetSubnetExecute(r ApiGetSubnetRequest) (*Subnet, *ht
 	localVarFormParams := url.Values{}
 
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	if r.includeUsageStats != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "includeUsageStats", r.includeUsageStats, "form", "")

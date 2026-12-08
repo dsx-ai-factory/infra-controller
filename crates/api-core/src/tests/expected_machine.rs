@@ -18,7 +18,9 @@ use std::default::Default;
 
 use carbide_instrument::testing::MetricsCapture;
 use common::api_fixtures::create_test_env;
-use db::{self};
+use db::{
+    TransactionVending as _, {self},
+};
 use mac_address::MacAddress;
 use model::expected_machine::{
     BmcIpAllocationType, ExpectedInterfaceIpAllocation, ExpectedInterfaceRole, ExpectedMachine,
@@ -35,7 +37,7 @@ use crate::tests::common;
 use crate::tests::common::postgres::wait_for_blocked_query;
 
 async fn create_fixture_expected_machines(pool: &sqlx::PgPool) {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     for (bmc_mac_address, serial_number, fallback_dpu_serial_numbers) in [
         ("0a:0b:0c:0d:0e:0f", "VVG121GG", vec![]),
         ("1a:1b:1c:1d:1e:1f", "VVG121GH", vec![]),
@@ -1733,7 +1735,7 @@ async fn test_concurrent_older_client_update_preserves_interface_fields(
             }))
             .await?;
 
-        let mut blocker = env.pool.begin().await?;
+        let mut blocker = env.pool.txn_begin().await?;
         let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await?;
@@ -1847,7 +1849,7 @@ async fn test_concurrent_replace_all_preserves_latest_interface_fields(
         }))
         .await?;
 
-    let mut blocker = env.pool.begin().await?;
+    let mut blocker = env.pool.txn_begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
@@ -2472,9 +2474,8 @@ async fn test_expected_machine_update_fixed_interface_single_batch_parity(
                 .await?;
         }
 
-        let mut txn = env.pool.begin().await?;
         let interfaces =
-            db::machine_interface::find_by_mac_address(&mut *txn, interface_mac).await?;
+            db::machine_interface::find_by_mac_address(&env.pool, interface_mac).await?;
         assert_eq!(interfaces.len(), 1, "case: {case}");
         assert_eq!(
             interfaces[0].interface_type,
@@ -2485,14 +2486,13 @@ async fn test_expected_machine_update_fixed_interface_single_batch_parity(
         assert_eq!(interfaces[0].addresses, vec![fixed_ip], "case: {case}",);
 
         let addresses =
-            db::machine_interface_address::find_for_interface(&mut txn, interfaces[0].id).await?;
+            db::machine_interface_address::find_for_interface(&env.pool, interfaces[0].id).await?;
         assert_eq!(addresses.len(), 1, "case: {case}");
         assert_eq!(
             addresses[0].allocation_type,
             model::allocation_type::AllocationType::Static,
             "case: {case}",
         );
-        txn.rollback().await?;
     }
 
     Ok(())
@@ -2639,9 +2639,8 @@ async fn test_expected_machine_update_fixed_interface_requires_managed_prefix(
         }
 
         let expected_interface_count = if case.explicit_policy { 0 } else { 1 };
-        let mut txn = env.pool.begin().await?;
         let interfaces =
-            db::machine_interface::find_by_mac_address(&mut *txn, interface_mac).await?;
+            db::machine_interface::find_by_mac_address(&env.pool, interface_mac).await?;
         assert_eq!(
             interfaces.len(),
             expected_interface_count,
@@ -2650,14 +2649,13 @@ async fn test_expected_machine_update_fixed_interface_requires_managed_prefix(
         );
         if let Some(interface) = interfaces.first() {
             assert_eq!(interface.addresses, vec![fixed_ip], "case: {}", case.name,);
-            let static_assignments = db::network_segment::static_assignments(txn.as_mut()).await?;
+            let static_assignments = db::network_segment::static_assignments(&env.pool).await?;
             assert_eq!(
                 interface.segment_id, static_assignments.id,
                 "case: {}",
                 case.name,
             );
         }
-        txn.rollback().await?;
 
         let stored = env
             .api
@@ -2680,6 +2678,147 @@ async fn test_expected_machine_update_fixed_interface_requires_managed_prefix(
     Ok(())
 }
 
+/// Every RPC create path rejects an explicit fixed policy outside every
+/// managed prefix, as update does. Otherwise the stored record could never be
+/// updated. The `expected_machines.json` import is covered separately by
+/// `create_missing_from_skips_fixed_address_segment_check`.
+#[crate::sqlx_test]
+async fn test_expected_machine_create_fixed_interface_requires_managed_prefix(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+
+    /// One create path that stores a new expected machine.
+    #[derive(Clone, Copy, Debug)]
+    enum CreatePath {
+        Add,
+        BatchCreate,
+        ReplaceAll,
+    }
+
+    for (path, suffix, fixed_ip) in [
+        (CreatePath::Add, 0x80, "203.0.113.250"),
+        (CreatePath::BatchCreate, 0x82, "203.0.113.251"),
+        (CreatePath::ReplaceAll, 0x84, "203.0.113.252"),
+    ] {
+        let bmc_mac: MacAddress = format!("5A:5B:5C:5D:62:{suffix:02X}").parse()?;
+        let interface_mac: MacAddress = format!("5A:5B:5C:5D:62:{:02X}", suffix + 1).parse()?;
+        let machine = rpc::forge::ExpectedMachine {
+            id: Some(::rpc::common::Uuid {
+                value: Uuid::new_v4().to_string(),
+            }),
+            bmc_mac_address: bmc_mac.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            chassis_serial_number: format!("CREATE-PREFIX-{suffix:02X}"),
+            host_nics: vec![rpc::forge::ExpectedInterface {
+                mac_address: Some(interface_mac.to_string()),
+                role: Some(rpc::forge::ExpectedInterfaceRole::Host as i32),
+                ip_allocation: Some(rpc::forge::ExpectedInterfaceIpAllocation::Fixed as i32),
+                fixed_ip: Some(fixed_ip.to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let error = match path {
+            CreatePath::Add => env
+                .api
+                .add_expected_machine(tonic::Request::new(machine))
+                .await
+                .expect_err("add must reject the address"),
+            CreatePath::BatchCreate => env
+                .api
+                .create_expected_machines(tonic::Request::new(
+                    rpc::forge::BatchExpectedMachineOperationRequest {
+                        expected_machines: Some(ExpectedMachineList {
+                            expected_machines: vec![machine],
+                        }),
+                        accept_partial_results: false,
+                    },
+                ))
+                .await
+                .expect_err("batch create must reject the address"),
+            CreatePath::ReplaceAll => env
+                .api
+                .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                    expected_machines: vec![machine],
+                }))
+                .await
+                .expect_err("replace-all must reject the address"),
+        };
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{path:?}");
+        assert!(
+            error.message().contains(&format!(
+                "fixed IP {fixed_ip} is not within a configured network segment"
+            )),
+            "{path:?}: {error}",
+        );
+        assert!(
+            db::expected_machine::find_by_bmc_mac_address(&env.pool, bmc_mac)
+                .await?
+                .is_none(),
+            "{path:?}: a rejected create must not store the machine",
+        );
+    }
+
+    Ok(())
+}
+
+/// Startup imports `expected_machines.json` before it creates the configured
+/// network segments, so the import must store an explicit fixed address that
+/// no segment contains yet. Rejecting it would stop nico-api from starting
+/// before it could create the segment.
+#[crate::sqlx_test]
+async fn create_missing_from_skips_fixed_address_segment_check(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+    let bmc_mac: MacAddress = "5A:5B:5C:5D:62:86".parse()?;
+    let fixed_ip: std::net::IpAddr = "203.0.113.253".parse()?;
+    let machine = ExpectedMachine {
+        id: None,
+        bmc_mac_address: bmc_mac,
+        data: ExpectedMachineData {
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            serial_number: "IMPORT-PREFIX-86".into(),
+            interfaces: vec![model::expected_machine::ExpectedInterface {
+                mac_address: Some("5A:5B:5C:5D:62:87".parse()?),
+                role: model::expected_machine::ExpectedInterfaceRole::Host,
+                ip_allocation: Some(model::expected_machine::ExpectedInterfaceIpAllocation::Fixed),
+                fixed_ip: Some(fixed_ip),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    };
+
+    let mut txn = env.pool.begin().await?;
+    crate::handlers::expected_machine::create_missing_from(
+        &mut txn,
+        &env.api.common_pools,
+        std::slice::from_ref(&machine),
+    )
+    .await?;
+    txn.commit().await?;
+
+    let stored = db::expected_machine::find_by_bmc_mac_address(&env.pool, bmc_mac)
+        .await?
+        .expect("the import must store the machine");
+    assert!(
+        stored
+            .data
+            .interfaces
+            .iter()
+            .any(|interface| interface.fixed_ip == Some(fixed_ip)),
+        "the import must keep the fixed address: {:?}",
+        stored.data.interfaces,
+    );
+
+    Ok(())
+}
+
 #[crate::sqlx_test]
 async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming(
     pool: sqlx::PgPool,
@@ -2698,7 +2837,7 @@ async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming
         }))
         .await?;
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let interface = db::machine_interface::find_or_create_observed_machine_interface(
         &mut txn,
         None,
@@ -2738,9 +2877,7 @@ async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming
         .update_expected_machine(tonic::Request::new(update))
         .await?;
 
-    let mut txn = env.pool.begin().await?;
-    let updated = db::machine_interface::find_one(txn.as_mut(), interface.id).await?;
-    txn.rollback().await?;
+    let updated = db::machine_interface::find_one(&env.pool, interface.id).await?;
     assert_eq!(
         updated.interface_type,
         model::machine_interface::InterfaceType::Bmc,
@@ -2754,7 +2891,7 @@ async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming
     // interface. This also needs to hold on upgraded sites that do not have
     // the newer static-assignments anchor.
     let external_ip: std::net::IpAddr = "203.0.113.211".parse()?;
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let static_assignments = db::network_segment::static_assignments(txn.as_mut()).await?;
     db::network_segment::final_delete(static_assignments.id, &mut txn).await?;
     assert!(
@@ -2788,9 +2925,7 @@ async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming
         .into_inner();
     assert_eq!(expected.bmc_ip_address, Some(external_ip.to_string()));
 
-    let mut txn = env.pool.begin().await?;
-    let unchanged = db::machine_interface::find_one(txn.as_mut(), interface.id).await?;
-    txn.rollback().await?;
+    let unchanged = db::machine_interface::find_one(&env.pool, interface.id).await?;
     assert_eq!(unchanged.addresses, vec![configured_ip]);
 
     Ok(())
@@ -2934,8 +3069,7 @@ async fn test_add_with_host_nic_fixed_ip_creates_interface(
         }
     }
 
-    let mut txn = env.pool.begin().await?;
-    let interfaces = db::machine_interface::find_by_mac_address(&mut *txn, nic_mac).await?;
+    let interfaces = db::machine_interface::find_by_mac_address(&env.pool, nic_mac).await?;
     assert_eq!(
         interfaces.len(),
         1,
@@ -2949,7 +3083,7 @@ async fn test_add_with_host_nic_fixed_ip_creates_interface(
     }
 
     let addrs =
-        db::machine_interface_address::find_for_interface(&mut txn, interfaces[0].id).await?;
+        db::machine_interface_address::find_for_interface(&env.pool, interfaces[0].id).await?;
     assert_eq!(addrs.len(), 2);
     assert!(
         addrs.iter().all(
@@ -3097,13 +3231,13 @@ async fn test_site_explorer_skips_superseded_expected_interface_allocations(
         match change {
             Change::Dynamic | Change::RemoveInterface => {
                 let mut update: rpc::forge::ExpectedMachine = captured.clone().into();
+                let mac_address = declaration.mac_address.unwrap().to_string();
                 if matches!(change, Change::Dynamic) {
                     let interface = update
                         .host_nics
                         .iter_mut()
                         .find(|interface| {
-                            interface.mac_address
-                                == Some(declaration.mac_address.unwrap().to_string())
+                            interface.mac_address.as_deref() == Some(mac_address.as_str())
                         })
                         .expect("the update should contain the expected interface");
                     interface.ip_allocation =
@@ -3111,7 +3245,7 @@ async fn test_site_explorer_skips_superseded_expected_interface_allocations(
                     interface.fixed_ip = None;
                 } else {
                     update.host_nics.retain(|interface| {
-                        interface.mac_address != Some(declaration.mac_address.unwrap().to_string())
+                        interface.mac_address.as_deref() != Some(mac_address.as_str())
                     });
                     update.replace_host_nics = true;
                 }
@@ -3227,7 +3361,7 @@ async fn test_site_explorer_holds_expected_machine_lock_through_address_applicat
 
         // Stop application at the actual address write, after it has checked
         // the ExpectedMachine. The configuration lock must still be held.
-        let mut blocker = env.pool.begin().await?;
+        let mut blocker = env.pool.txn_begin().await?;
         let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await?;
@@ -3255,10 +3389,13 @@ async fn test_site_explorer_holds_expected_machine_lock_through_address_applicat
         .await;
 
         let mut update: rpc::forge::ExpectedMachine = captured.into();
+        let expected_mac_address = mac_address.to_string();
         let interface = update
             .host_nics
             .iter_mut()
-            .find(|interface| interface.mac_address == Some(mac_address.to_string()))
+            .find(|interface| {
+                interface.mac_address.as_deref() == Some(expected_mac_address.as_str())
+            })
             .expect("the update should contain the host interface");
         interface.ip_allocation = Some(rpc::forge::ExpectedInterfaceIpAllocation::Dynamic as i32);
         interface.fixed_ip = None;
@@ -3283,17 +3420,15 @@ async fn test_site_explorer_holds_expected_machine_lock_through_address_applicat
                 .expect("both application and configuration tasks should finish")??;
         }
 
-        let mut txn = env.pool.begin().await?;
-        let interface = db::machine_interface::find_by_mac_address(&mut *txn, mac_address)
+        let interface = db::machine_interface::find_by_mac_address(&env.pool, mac_address)
             .await?
             .pop()
             .expect("the initial Fixed allocation should create its interface");
         let addresses =
-            db::machine_interface_address::find_for_interface(&mut txn, interface.id).await?;
-        let updated = db::expected_machine::find_by_id(&mut *txn, id)
+            db::machine_interface_address::find_for_interface(&env.pool, interface.id).await?;
+        let updated = db::expected_machine::find_by_id(&env.pool, id)
             .await?
             .expect("the updated expected machine should exist");
-        txn.rollback().await?;
         assert_eq!(addresses.len(), 1, "case: {case}");
         assert_eq!(addresses[0].address, fixed_ip, "case: {case}");
         assert_eq!(
@@ -3398,13 +3533,11 @@ async fn test_dhcp_discover_preallocates_bmc_ip_for_unknown_mac(
         .await?;
 
     // Add no longer preallocates -- the row should be absent until DHCPDISCOVER fires.
-    let mut txn = env.db_txn().await;
-    let before = db::machine_interface::find_by_mac_address(txn.as_mut(), bmc_mac).await?;
+    let before = db::machine_interface::find_by_mac_address(&env.pool, bmc_mac).await?;
     assert!(
         before.is_empty(),
         "add does not preallocate inline; the interface should only appear after discover()"
     );
-    txn.commit().await?;
 
     let bmc_mac_str = bmc_mac.to_string();
     let response = env
@@ -3424,8 +3557,7 @@ async fn test_dhcp_discover_preallocates_bmc_ip_for_unknown_mac(
         "BMC DHCP should serve the configured bmc_ip_address, not a dynamic-pool allocation"
     );
 
-    let mut txn = env.db_txn().await;
-    let after = db::machine_interface::find_by_mac_address(txn.as_mut(), bmc_mac).await?;
+    let after = db::machine_interface::find_by_mac_address(&env.pool, bmc_mac).await?;
     assert_eq!(after.len(), 1, "interface should be created by discover()");
     assert!(
         after[0].addresses.contains(&bmc_ip.parse().unwrap()),
@@ -3473,17 +3605,15 @@ async fn test_dhcp_discover_preallocates_host_nic_fixed_ip_for_unknown_mac(
         }))
         .await?;
 
-    let mut txn = env.db_txn().await;
-    let before = db::machine_interface::find_by_mac_address(txn.as_mut(), nic_mac).await?;
+    let before = db::machine_interface::find_by_mac_address(&env.pool, nic_mac).await?;
     assert!(
         before.is_empty(),
         "add does not preallocate inline; the interface should only appear after discover()"
     );
-    txn.commit().await?;
 
     // Fixed preallocation needs an exclusive segment lock. Two requests that
     // first acquire shared locks would deadlock when both try to upgrade.
-    let mut gate = env.pool.begin().await?;
+    let mut gate = env.pool.txn_begin().await?;
     db::machine_interface::lock_network_segments_exclusive(
         &mut gate,
         std::slice::from_ref(&env.admin_segment()),
@@ -3522,8 +3652,7 @@ async fn test_dhcp_discover_preallocates_host_nic_fixed_ip_for_unknown_mac(
         "host NIC re-DHCP should serve the configured fixed_ip"
     );
 
-    let mut txn = env.db_txn().await;
-    let after = db::machine_interface::find_by_mac_address(txn.as_mut(), nic_mac).await?;
+    let after = db::machine_interface::find_by_mac_address(&env.pool, nic_mac).await?;
     assert_eq!(after.len(), 1, "interface should be created by discover()");
     assert_eq!(
         after[0].interface_type,
@@ -3676,8 +3805,7 @@ async fn test_dhcp_honors_primary_host_nic(
         .await?;
 
     // Verify the created machine_interface is flagged primary=true.
-    let mut txn = env.pool.begin().await?;
-    let ifaces = db::machine_interface::find_by_mac_address(&mut *txn, primary_mac).await?;
+    let ifaces = db::machine_interface::find_by_mac_address(&env.pool, primary_mac).await?;
     assert_eq!(ifaces.len(), 1);
     assert!(
         ifaces[0].primary_interface,
@@ -3747,8 +3875,7 @@ async fn test_dhcp_marks_non_primary_mac_as_non_primary(
         )
         .await?;
 
-    let mut txn = env.pool.begin().await?;
-    let ifaces = db::machine_interface::find_by_mac_address(&mut *txn, other_mac).await?;
+    let ifaces = db::machine_interface::find_by_mac_address(&env.pool, other_mac).await?;
     assert_eq!(ifaces.len(), 1);
     assert!(
         !ifaces[0].primary_interface,
@@ -3928,9 +4055,8 @@ async fn test_declared_primary_survives_dhcp_arrival_order(
             .await?;
     }
 
-    let mut txn = env.pool.begin().await?;
-    let primary = db::machine_interface::find_by_mac_address(&mut *txn, primary_mac).await?;
-    let other = db::machine_interface::find_by_mac_address(&mut *txn, other_mac).await?;
+    let primary = db::machine_interface::find_by_mac_address(&env.pool, primary_mac).await?;
+    let other = db::machine_interface::find_by_mac_address(&env.pool, other_mac).await?;
     assert_eq!(primary.len(), 1);
     assert_eq!(other.len(), 1);
     assert!(
@@ -4616,7 +4742,7 @@ async fn test_host_bmc_compatibility_drift_is_read_and_healed(
         .await?;
 
     // Simulate an older writer that knows only the compatibility columns.
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let mut drifted = db::expected_machine::find_by_id(&mut *txn, id)
         .await?
         .expect("expected machine should exist");
@@ -4658,8 +4784,7 @@ async fn test_host_bmc_compatibility_drift_is_read_and_healed(
         }))
         .await?;
 
-    let mut txn = env.pool.begin().await?;
-    let healed = db::expected_machine::find_by_id(&mut *txn, id)
+    let healed = db::expected_machine::find_by_id(&env.pool, id)
         .await?
         .expect("expected machine should exist");
     let nested = healed
@@ -4778,11 +4903,9 @@ async fn test_host_bmc_updates_preserve_and_reset_compatibility_fixed(
 
         apply_update(update(None)).await?;
 
-        let mut txn = env.pool.begin().await?;
-        let preserved = db::expected_machine::find_by_id(&mut *txn, id)
+        let preserved = db::expected_machine::find_by_id(&env.pool, id)
             .await?
             .expect("expected machine should exist");
-        txn.rollback().await?;
         let preserved_host_bmc = preserved
             .data
             .interfaces
@@ -4812,11 +4935,9 @@ async fn test_host_bmc_updates_preserve_and_reset_compatibility_fixed(
         )))
         .await?;
 
-        let mut txn = env.pool.begin().await?;
-        let reset = db::expected_machine::find_by_id(&mut *txn, id)
+        let reset = db::expected_machine::find_by_id(&env.pool, id)
             .await?
             .expect("expected machine should exist");
-        txn.rollback().await?;
         assert_eq!(
             reset.data.bmc_ip_allocation,
             BmcIpAllocationType::Auto,
@@ -4966,7 +5087,7 @@ async fn test_create_missing_from_preallocates_interfaces(
         },
     };
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     crate::handlers::expected_machine::create_missing_from(
         &mut txn,
         &env.api.common_pools,
@@ -4978,11 +5099,9 @@ async fn test_create_missing_from_preallocates_interfaces(
     // Run the same effective-interface path as Site Explorer. The legacy BMC
     // address is intentionally outside every managed prefix, so its inferred
     // HostBmc declaration must retain the static-assignments fallback.
-    let mut txn = env.pool.begin().await?;
-    let stored = db::expected_machine::find_by_bmc_mac_address(&mut *txn, bmc_mac)
+    let stored = db::expected_machine::find_by_bmc_mac_address(&env.pool, bmc_mac)
         .await?
         .expect("expected machine should exist");
-    txn.rollback().await?;
     carbide_site_explorer::try_apply_expected_interface(
         &env.pool,
         &stored,
@@ -5000,9 +5119,8 @@ async fn test_create_missing_from_preallocates_interfaces(
             .await;
     }
 
-    let mut txn = env.pool.begin().await?;
     for (mac, expected_ip) in [(bmc_mac, bmc_ip), (nic_mac, host_ip)] {
-        let interfaces = db::machine_interface::find_by_mac_address(&mut *txn, mac).await?;
+        let interfaces = db::machine_interface::find_by_mac_address(&env.pool, mac).await?;
         assert_eq!(
             interfaces.len(),
             1,
@@ -5019,13 +5137,13 @@ async fn test_create_missing_from_preallocates_interfaces(
                 model::machine_interface::InterfaceType::Bmc,
             );
             assert!(!interfaces[0].primary_interface);
-            let static_assignments = db::network_segment::static_assignments(txn.as_mut()).await?;
+            let static_assignments = db::network_segment::static_assignments(&env.pool).await?;
             assert_eq!(interfaces[0].segment_id, static_assignments.id);
         }
     }
 
     // Re-running create_missing_from with the same input must be a no-op (idempotent).
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     crate::handlers::expected_machine::create_missing_from(
         &mut txn,
         &env.api.common_pools,
@@ -5086,22 +5204,22 @@ async fn add_rejects_malformed_dpu_loopback_reservations(pool: sqlx::PgPool) {
 
     let cases: [(&str, Vec<Vec<rpc::forge::ExpectedInterface>>); 4] = [
         (
-            "reservation with no address",
+            "ip_allocation=fixed requires fixed_ip",
             vec![dpu_loopback_reservation("02:00:00:00:00:01", None, None)],
         ),
         (
-            "empty MAC",
+            "is not valid",
             vec![dpu_loopback_reservation("   ", Some("192.0.2.10"), None)],
         ),
         (
-            "duplicate MAC and family in request",
+            "duplicate DPU loopback address family for the same MAC",
             vec![
                 dpu_loopback_reservation("02:00:00:00:00:01", Some("192.0.2.10"), None),
                 dpu_loopback_reservation("02:00:00:00:00:01", Some("192.0.2.11"), None),
             ],
         ),
         (
-            "duplicate ipv4 in request",
+            "duplicate DPU loopback address in request",
             vec![
                 dpu_loopback_reservation("02:00:00:00:00:01", Some("192.0.2.10"), None),
                 dpu_loopback_reservation("02:00:00:00:00:02", Some("192.0.2.10"), None),
@@ -5109,7 +5227,7 @@ async fn add_rejects_malformed_dpu_loopback_reservations(pool: sqlx::PgPool) {
         ),
     ];
 
-    for (case, reservations) in cases {
+    for (reason, reservations) in cases {
         let machine =
             expected_machine_with_reservations("3A:3B:3C:3D:3E:3F", "VVG121GI", reservations);
         let err = env
@@ -5117,19 +5235,19 @@ async fn add_rejects_malformed_dpu_loopback_reservations(pool: sqlx::PgPool) {
             .add_expected_machine(tonic::Request::new(machine))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument, "case: {case}");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{reason}: {err}");
+        assert!(err.message().contains(reason), "{reason}: {err}");
     }
 }
 
-/// A reserved address must exist in the matching pool, sit in the
-/// non-auto-assign partition, and be free; a free requestable value is
-/// accepted, and re-submitting the identical reservation stays a no-op even
-/// while the pool value is still free.
+/// A new declaration rejects addresses outside the requestable pool or held
+/// by another DPU. Replaying an existing declaration does not revalidate it.
 #[crate::sqlx_test()]
 async fn dpu_loopback_reservation_pool_membership(pool: sqlx::PgPool) {
     use std::net::IpAddr;
 
     use model::resource_pool::OwnerType;
+    use model::test_support::machine_snapshot::dpu_machine_id;
 
     let env = create_test_env(pool.clone()).await;
     let loopback_pool = env.api.common_pools.ethernet.pool_loopback_ip.as_ref();
@@ -5139,39 +5257,27 @@ async fn dpu_loopback_reservation_pool_membership(pool: sqlx::PgPool) {
     let free: IpAddr = "192.0.2.10".parse().unwrap();
     let auto_assign: IpAddr = "192.0.2.20".parse().unwrap();
     let taken: IpAddr = "192.0.2.30".parse().unwrap();
-    let mut txn = pool.begin().await.unwrap();
+    let free_v6 = "2001:db8::10".parse().unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     db::resource_pool::populate(loopback_pool, &mut txn, vec![free, taken], false)
         .await
         .unwrap();
     db::resource_pool::populate(loopback_pool, &mut txn, vec![auto_assign], true)
         .await
         .unwrap();
-    db::resource_pool::allocate_exact(
-        loopback_pool,
+    db::resource_pool::populate(
+        &env.api.common_pools.ethernet.pool_loopback_ip_v6,
         &mut txn,
-        OwnerType::Machine,
-        "other-dpu",
-        taken,
+        vec![free_v6],
+        false,
     )
     .await
     .unwrap();
-    txn.commit().await.unwrap();
-
-    // A value outside the pool is rejected as invalid.
-    let err = env
-        .api
-        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:01",
-            "VVG12101",
-            vec![dpu_loopback_reservation(
-                "02:00:00:00:00:03",
-                Some("198.51.100.1"),
-                None,
-            )],
-        )))
+    let owner = dpu_machine_id(1).to_string();
+    db::resource_pool::allocate_exact(loopback_pool, &mut txn, OwnerType::Machine, &owner, taken)
         .await
-        .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        .unwrap();
+    txn.commit().await.unwrap();
 
     // An auto-assignable value cannot be explicitly reserved.
     let err = env
@@ -5190,50 +5296,478 @@ async fn dpu_loopback_reservation_pool_membership(pool: sqlx::PgPool) {
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
     // A value already allocated to another DPU is a precondition failure.
+    let foreign = expected_machine_with_reservations(
+        "1A:1B:1C:1D:1E:03",
+        "VVG12103",
+        vec![dpu_loopback_reservation(
+            "02:00:00:00:00:05",
+            Some("192.0.2.30"),
+            None,
+        )],
+    );
     let err = env
         .api
-        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:03",
-            "VVG12103",
-            vec![dpu_loopback_reservation(
-                "02:00:00:00:00:05",
-                Some("192.0.2.30"),
-                None,
-            )],
-        )))
+        .add_expected_machine(tonic::Request::new(foreign.clone()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 
     // A free, requestable value is accepted.
+    let mut existing = expected_machine_with_reservations(
+        "1A:1B:1C:1D:1E:04",
+        "VVG12104",
+        vec![dpu_loopback_reservation(
+            "02:00:00:00:00:06",
+            Some("192.0.2.10"),
+            None,
+        )],
+    );
     env.api
-        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:04",
-            "VVG12104",
-            vec![dpu_loopback_reservation(
-                "02:00:00:00:00:06",
-                Some("192.0.2.10"),
-                None,
-            )],
-        )))
+        .add_expected_machine(tonic::Request::new(existing.clone()))
         .await
         .expect("a free requestable value must be accepted");
 
-    // Re-submitting the identical reservation is a no-op: an unchanged value
-    // skips pool re-validation, so it succeeds even though the pool entry is
-    // still free (it is only claimed when the DPU machine is created).
-    env.api
-        .update_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:04",
-            "VVG12104",
+    // Add must reject the missing IPv6 pool member before it tries to write
+    // the IPv4 declaration that already belongs to the existing host.
+    let add_error = env
+        .api
+        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
+            "1A:1B:1C:1D:1E:01",
+            "VVG12101",
             vec![dpu_loopback_reservation(
-                "02:00:00:00:00:06",
+                "02:00:00:00:00:03",
                 Some("192.0.2.10"),
-                None,
+                Some("2001:db8::99"),
             )],
         )))
         .await
-        .expect("re-submitting an unchanged reservation must be a no-op");
+        .unwrap_err();
+    // Update must reject the foreign owner before reconciling a fixed
+    // physical address that has no managed prefix.
+    let mut invalid = existing.clone();
+    invalid.host_nics = foreign.host_nics.clone();
+    invalid.host_nics.push(rpc::forge::ExpectedInterface {
+        mac_address: Some("02:00:00:00:00:07".into()),
+        ip_allocation: Some(rpc::forge::ExpectedInterfaceIpAllocation::Fixed as i32),
+        fixed_ip: Some("203.0.113.243".into()),
+        ..Default::default()
+    });
+    let update_error = env
+        .api
+        .update_expected_machine(tonic::Request::new(invalid))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (add_error.code(), update_error.code()),
+        (
+            tonic::Code::InvalidArgument,
+            tonic::Code::FailedPrecondition
+        ),
+        "Add: {add_error}; Update: {update_error}"
+    );
+    assert!(add_error.message().contains("2001:db8::99"), "{add_error}");
+    assert!(
+        update_error.message().contains("192.0.2.30"),
+        "{update_error}"
+    );
+
+    // A fresh reservation would fail ownership validation for IPv4. Adding a
+    // free IPv6 address to the same MAC must not revalidate that unchanged IPv4.
+    let mut txn = pool.txn_begin().await.unwrap();
+    db::resource_pool::allocate_exact(loopback_pool, &mut txn, OwnerType::Machine, &owner, free)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    existing.host_nics = dpu_loopback_reservation(
+        "02:00:00:00:00:06",
+        Some("192.0.2.10"),
+        Some("2001:db8::10"),
+    );
+    env.api
+        .update_expected_machine(tonic::Request::new(existing.clone()))
+        .await
+        .expect("adding IPv6 must not revalidate the unchanged IPv4");
+
+    // The DB write validates logical_ifname after replace-all has cleared the
+    // old inventory and written the first replacement. Restore parent and child.
+    let inventory = || env.api.get_all_expected_machines(tonic::Request::new(()));
+    let before = inventory().await.unwrap().into_inner().expected_machines;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].host_nics, existing.host_nics);
+    existing.chassis_serial_number = "AN-UNCOMMITTED-EDIT".into();
+    let mut bad_ifname = foreign;
+    bad_ifname.host_nics = vec![rpc::forge::ExpectedInterface {
+        mac_address: Some("02:00:00:00:00:08".into()),
+        logical_ifname: Some("not a valid name".into()),
+        ..Default::default()
+    }];
+    let error = env
+        .api
+        .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+            expected_machines: vec![existing, bad_ifname],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("logical_ifname"), "{error}");
+    assert!(error.metadata().get("nico-error-code").is_none(), "{error}");
+    assert_eq!(
+        inventory().await.unwrap().into_inner().expected_machines,
+        before
+    );
+}
+
+/// Hold the old declaration's unique key until the competing writer waits.
+/// Discovery normally commits the claim before an inventory edit clears that
+/// declaration. The fixture combines both writes in one commit so the waiter
+/// sees the original free value before the wait and the live owner afterward.
+async fn finish_after_loopback_claim<F: Future>(
+    pool: &sqlx::PgPool,
+    loopbacks: &model::resource_pool::ResourcePool<std::net::IpAddr>,
+    host: MacAddress,
+    owner: &str,
+    claimed: std::net::IpAddr,
+    write: F,
+) -> Result<F::Output, Box<dyn std::error::Error>> {
+    let mut claim = pool.txn_begin().await?;
+    db::resource_pool::allocate_exact(
+        loopbacks,
+        &mut claim,
+        model::resource_pool::OwnerType::Machine,
+        owner,
+        claimed,
+    )
+    .await?;
+    let cleared = sqlx::query(
+        "DELETE FROM expected_dpu_loopback_reservations WHERE host_bmc_mac_address = $1",
+    )
+    .bind(host)
+    .execute(claim.as_mut())
+    .await?;
+    assert_eq!(cleared.rows_affected(), 1);
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(claim.as_mut())
+        .await?;
+    tokio::pin!(write);
+    tokio::select! {
+        _ = &mut write => panic!("writer did not wait for the old declaration"),
+        _ = wait_for_blocked_query(pool, pid, "SET CONSTRAINTS expected_dpu_loopback_reservations") => {}
+    }
+    claim.commit().await?;
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(10), write).await?)
+}
+
+/// A busy physical interface must not delay rejection of a nonmember or hold
+/// up another writer's declaration of a valid loopback.
+#[crate::sqlx_test]
+async fn waiting_for_a_fixed_interface_leaves_the_loopback_available(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool.clone()).await;
+    let loopback = "192.0.2.10";
+    let host = "02:00:00:00:01:01";
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(
+        &env.api.common_pools.ethernet.pool_loopback_ip,
+        &mut setup,
+        vec![loopback.parse()?],
+        false,
+    )
+    .await?;
+    let iface = db::machine_interface::find_or_create_observed_machine_interface(
+        &mut setup,
+        None,
+        host.parse()?,
+        &["192.0.2.1".parse()?],
+        None,
+        None,
+        None,
+    )
+    .await?;
+    setup.commit().await?;
+    let mut machine = expected_machine_with_reservations(host, "WAITING-HOST", vec![]);
+    env.api
+        .add_expected_machine(tonic::Request::new(machine.clone()))
+        .await?;
+    machine.bmc_ip_address = Some("192.0.2.240".into());
+    machine.host_nics = dpu_loopback_reservation("02:00:00:00:02:01", Some(loopback), None);
+
+    // An earlier item in an atomic batch can retain this lock until commit.
+    let mut holder = pool.txn_begin().await?;
+    db::machine_interface::lock_for_address_assignment(&mut holder, iface.id).await?;
+    let holder_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(holder.as_mut())
+        .await?;
+    let mut invalid = machine.clone();
+    invalid.host_nics[0].fixed_ip = Some("192.0.2.99".into());
+    let error = tokio::select! {
+        result = env.api.update_expected_machine(tonic::Request::new(invalid)) => result.unwrap_err(),
+        _ = wait_for_blocked_query(&pool, holder_pid, "SELECT segment_id FROM machine_interfaces") => {
+            panic!("an out-of-pool declaration waited for the physical interface");
+        }
+    };
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("not a member"), "{error}");
+
+    let update = env
+        .api
+        .update_expected_machine(tonic::Request::new(machine));
+    tokio::pin!(update);
+    let waiter = tokio::select! {
+        result = &mut update => panic!("update did not wait for its interface: {result:?}"),
+        pid = wait_for_blocked_query(&pool, holder_pid, "SELECT segment_id FROM machine_interfaces") => pid,
+    };
+
+    // Probe the other resource separately, without creating an actual deadlock.
+    // A later batch item must still be able to reserve this free address.
+    let other = expected_machine_with_reservations(
+        "02:00:00:00:01:02",
+        "OTHER-HOST",
+        vec![dpu_loopback_reservation(
+            "02:00:00:00:02:02",
+            Some(loopback),
+            None,
+        )],
+    );
+    tokio::select! {
+        result = env.api.add_expected_machine(tonic::Request::new(other)) => { result?; }
+        _ = wait_for_blocked_query(&pool, waiter, "SET CONSTRAINTS expected_dpu_loopback_reservations") => {
+            panic!("the update holds the loopback while waiting for its interface");
+        }
+    }
+    holder.commit().await?;
+    let error = update.await.expect_err("another DPU reserved the address");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(error.message().contains("already reserved"), "{error}");
+    assert!(
+        db::machine_interface::find_one(&pool, iface.id)
+            .await?
+            .addresses
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// Losing an address after preflight must roll back the whole update, including
+/// an otherwise valid fixed BMC preallocation.
+#[crate::sqlx_test]
+async fn dpu_loopback_reservation_rechecks_owner_after_declaration_conflict(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::resource_pool::{OwnerType, ResourcePoolEntryState};
+    use model::test_support::machine_snapshot::dpu_machine_id;
+
+    let env = create_test_env(pool.clone()).await;
+    let loopbacks = env.api.common_pools.ethernet.pool_loopback_ip.as_ref();
+    let claimed = "192.0.2.10";
+    let original = "192.0.2.11";
+    let free = "192.0.2.12";
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(
+        loopbacks,
+        &mut setup,
+        vec![claimed.parse()?, original.parse()?, free.parse()?],
+        false,
+    )
+    .await?;
+    setup.commit().await?;
+
+    let host_a = "1A:1B:1C:1D:1E:01";
+    let host_b = "1A:1B:1C:1D:1E:02";
+    let dpu_b = "02:00:00:00:00:02";
+    for (host, dpu, serial, address) in [
+        (host_a, "02:00:00:00:00:01", "LOOPBACK-A", claimed),
+        (host_b, dpu_b, "LOOPBACK-B", original),
+    ] {
+        env.api
+            .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
+                host,
+                serial,
+                vec![dpu_loopback_reservation(dpu, Some(address), None)],
+            )))
+            .await?;
+    }
+    let host_b_mac = host_b.parse()?;
+    let before = db::expected_dpu_loopback_reservation::find_for_machine(&pool, host_b_mac).await?;
+    let owner = dpu_machine_id(1).to_string();
+    let bmc_ip = "192.0.2.240";
+    let replace = |address| {
+        let mut request = expected_machine_with_reservations(
+            host_b,
+            "LOOPBACK-B-UPDATED",
+            vec![dpu_loopback_reservation(dpu_b, Some(address), None)],
+        );
+        request.bmc_ip_address = Some(bmc_ip.into());
+        env.api
+            .update_expected_machine(tonic::Request::new(request))
+    };
+    let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+    let created = || {
+        metrics.counter_delta(
+            "carbide_static_address_preallocations_total",
+            &[("outcome", "created")],
+        )
+    };
+    let error = finish_after_loopback_claim(
+        &pool,
+        loopbacks,
+        host_a.parse()?,
+        &owner,
+        claimed.parse()?,
+        replace(claimed),
+    )
+    .await?
+    .expect_err("a replacement cannot reserve another DPU's live address");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(claimed), "{error}");
+    assert!(
+        db::machine_interface::find_by_mac_address(&pool, host_b_mac)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        created(),
+        0.0,
+        "rolled-back preallocation must not be counted"
+    );
+    assert_eq!(
+        db::expected_dpu_loopback_reservation::find_for_machine(&pool, host_b.parse()?).await?,
+        before
+    );
+    let read_host = || db::expected_machine::find_by_bmc_mac_address(&pool, host_b_mac);
+    assert_eq!(read_host().await?.unwrap().data.serial_number, "LOOPBACK-B");
+    let allocation = db::resource_pool::find_value_in_pool(loopbacks, &pool, &claimed.parse()?)
+        .await?
+        .unwrap();
+    assert_eq!(
+        allocation.state,
+        ResourcePoolEntryState::Allocated {
+            owner: owner.clone(),
+            owner_type: OwnerType::Machine.to_string()
+        }
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), replace(free)).await??;
+    assert_eq!(
+        db::machine_interface_address::find_by_address(&pool, bmc_ip.parse()?)
+            .await?
+            .expect("committed BMC address")
+            .mac_address,
+        host_b_mac
+    );
+    assert_eq!(created(), 1.0);
+    assert_eq!(
+        read_host().await?.unwrap().data.serial_number,
+        "LOOPBACK-B-UPDATED"
+    );
+    assert_eq!(
+        db::expected_dpu_loopback_reservation::find_for_machine(&pool, host_b.parse()?).await?,
+        [model::expected_machine::DpuLoopbackReservation {
+            dpu_oob_net0_mac_address: dpu_b.parse()?,
+            loopback_ipv4: Some(free.parse()?),
+            loopback_ipv6: None,
+        }]
+    );
+    assert_eq!(
+        db::resource_pool::find_value_in_pool(loopbacks, &pool, &free.parse()?)
+            .await?
+            .unwrap()
+            .state,
+        ResourcePoolEntryState::Free
+    );
+    let allocations: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT value, owner_type, owner_id FROM resource_pool_allocations
+         WHERE pool_name = $1 AND value IN ($2, $3)",
+    )
+    .bind(loopbacks.name())
+    .bind(claimed)
+    .bind(free)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        allocations,
+        [(claimed.into(), OwnerType::Machine.to_string(), owner)]
+    );
+    Ok(())
+}
+
+/// A partial create batch must report the lost address on the rejected item
+/// and still commit its independent peer.
+#[crate::sqlx_test]
+async fn dpu_loopback_reservation_batch_create_rechecks_owner_after_declaration_conflict(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::test_support::machine_snapshot::dpu_machine_id;
+
+    let env = create_test_env(pool.clone()).await;
+    let loopbacks = env.api.common_pools.ethernet.pool_loopback_ip.as_ref();
+    let claimed = "192.0.2.20";
+    let owner = dpu_machine_id(1).to_string();
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(loopbacks, &mut setup, vec![claimed.parse()?], false).await?;
+    setup.commit().await?;
+
+    let machine = |host: &str, serial: &str, dpu: Option<&str>| {
+        let mut machine = expected_machine_with_reservations(
+            host,
+            serial,
+            dpu.map(|mac| dpu_loopback_reservation(mac, Some(claimed), None))
+                .into_iter()
+                .collect(),
+        );
+        machine.id = Some(Uuid::new_v4().into());
+        machine
+    };
+    let old = "02:00:00:00:00:11";
+    env.api
+        .add_expected_machine(tonic::Request::new(machine(
+            old,
+            "OLD-HOST",
+            Some("02:00:00:00:01:11"),
+        )))
+        .await?;
+    let rejected = machine("02:00:00:00:00:13", "REJECTED", Some("02:00:00:00:01:13"));
+    let peer = machine("02:00:00:00:00:14", "ACCEPTED", None);
+    let create = env.api.create_expected_machines(tonic::Request::new(
+        rpc::forge::BatchExpectedMachineOperationRequest {
+            expected_machines: Some(ExpectedMachineList {
+                expected_machines: vec![rejected.clone(), peer.clone()],
+            }),
+            accept_partial_results: true,
+        },
+    ));
+    let response = finish_after_loopback_claim(
+        &pool,
+        loopbacks,
+        old.parse()?,
+        &owner,
+        claimed.parse()?,
+        create,
+    )
+    .await??
+    .into_inner();
+    let [refused, accepted] = response.results.as_slice() else {
+        panic!("expected one result per batch item: {:?}", response.results);
+    };
+    assert!(!refused.success && accepted.success, "{response:?}");
+    assert_eq!(refused.id, rejected.id);
+    assert!(
+        refused.error_message.as_deref().unwrap().contains(claimed),
+        "{refused:?}"
+    );
+    assert!(
+        db::expected_machine::find_by_bmc_mac_address(&pool, rejected.bmc_mac_address.parse()?)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        db::expected_machine::find_by_bmc_mac_address(&pool, peer.bmc_mac_address.parse()?)
+            .await?
+            .unwrap()
+            .data
+            .serial_number,
+        peer.chassis_serial_number
+    );
+    Ok(())
 }
 
 /// Build a minimal model `ExpectedMachine` (as the `expected_machines.json`
@@ -5271,7 +5805,7 @@ async fn create_missing_from_validates_reservation_pool_membership(
 
     // Seed one free, requestable loopback value.
     let free: std::net::IpAddr = "192.0.2.10".parse()?;
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::resource_pool::populate(loopback_pool, &mut txn, vec![free], false).await?;
     txn.commit().await?;
 
@@ -5285,7 +5819,7 @@ async fn create_missing_from_validates_reservation_pool_membership(
             loopback_ipv6: None,
         },
     );
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let error = crate::handlers::expected_machine::create_missing_from(
         &mut txn,
         &env.api.common_pools,
@@ -5306,7 +5840,7 @@ async fn create_missing_from_validates_reservation_pool_membership(
             loopback_ipv6: None,
         },
     );
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     crate::handlers::expected_machine::create_missing_from(
         &mut txn,
         &env.api.common_pools,
@@ -5325,7 +5859,7 @@ async fn create_missing_from_validates_reservation_pool_membership(
 async fn dpu_loopback_interface_update_compatibility(pool: sqlx::PgPool) {
     let env = create_test_env(pool.clone()).await;
     let ip: std::net::IpAddr = "198.51.100.20".parse().unwrap();
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     db::resource_pool::populate(
         env.api.common_pools.ethernet.pool_loopback_ip.as_ref(),
         &mut txn,

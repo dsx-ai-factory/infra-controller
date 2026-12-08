@@ -177,7 +177,10 @@ pub trait IpxeScriptRenderer {
     fn fabricate_cached_urls(&self, ipxeos: &IpxeScript) -> IpxeScript;
 }
 
-/// Default implementation of IpxeScriptRenderer
+/// Renders iPXE scripts from built-in or supplied templates.
+///
+/// Built-in host Scout scripts use the discovered PXE URL at boot. Without
+/// discovery, they use the last nonempty `pxe_uri` parameter or omit the argument.
 pub struct DefaultIpxeScriptRenderer {
     templates: HashMap<String, IpxeTemplate>,
 }
@@ -311,6 +314,28 @@ impl IpxeScriptRenderer for DefaultIpxeScriptRenderer {
                     .or_default()
                     .push(reserved_param.value.clone());
             }
+        }
+
+        if matches!(
+            template.name.as_str(),
+            "discovery-scout-aarch64" | "discovery-scout-x86_64"
+        ) && template.template.contains("{{scout_pxe_fallback}}")
+        {
+            // The updater expects at most one exact `pxe_uri` argument. Scout
+            // startup uses the last match it finds.
+            let mut fallback = None;
+            for (idx, param) in ipxeos.parameters.iter().enumerate() {
+                if param.name == "pxe_uri" {
+                    consumed_param_indices.insert(idx);
+                    if !param.value.is_empty() {
+                        fallback = Some(&param.value);
+                    }
+                }
+            }
+            let fallback_command = fallback
+                .map(|url| format!("set scout-pxe-argument pxe_uri={url} ||"))
+                .unwrap_or_default();
+            consumption_map.insert("scout_pxe_fallback".to_string(), vec![fallback_command]);
         }
 
         // Step 4: Replace placeholders in template (lowercase keys)
@@ -959,7 +984,8 @@ mod tests {
         let script = result.unwrap();
         assert!(script.contains("http://pxe.local"));
         assert!(script.contains("ttyS0,115200"));
-        assert!(script.contains("http://example.com/image.qcow2"));
+        assert!(script.contains("image_url=http://example.com/image.qcow2"));
+        assert!(!script.contains(" ds="));
     }
 
     #[test]
@@ -975,6 +1001,11 @@ mod tests {
         ipxeos.parameters.push(IpxeTemplateParameter {
             name: "rootfs_uuid".to_string(),
             value: "12345678".to_string(),
+        });
+
+        ipxeos.parameters.push(IpxeTemplateParameter {
+            name: "ds".to_string(),
+            value: "nocloud;s=${tenant-cloudinit-url}".to_string(),
         });
 
         // Update hash
@@ -997,6 +1028,12 @@ mod tests {
         let script = result.unwrap();
         assert!(script.contains("image_sha=sha256:abc123"));
         assert!(script.contains("rootfs_uuid=12345678"));
+        assert!(script.contains("image_url=http://example.com/image.qcow2"));
+        assert!(
+            script
+                .split_ascii_whitespace()
+                .any(|arg| arg == "ds=nocloud;s=${tenant-cloudinit-url}")
+        );
     }
 
     #[test]
@@ -1134,17 +1171,33 @@ mod tests {
         let renderer = DefaultIpxeScriptRenderer::new();
         let templates = renderer.list_templates();
 
-        assert!(templates.contains(&"qcow-image".to_string()));
-        assert!(templates.contains(&"ubuntu-autoinstall".to_string()));
-        assert!(templates.contains(&"dgx-os".to_string()));
-        assert!(templates.contains(&"discovery-scout-aarch64-dpu".to_string()));
-        assert!(templates.contains(&"discovery-scout-aarch64".to_string()));
-        assert!(templates.contains(&"discovery-scout-x86_64".to_string()));
-        assert!(templates.contains(&"error-instructions".to_string()));
-        assert!(templates.contains(&"exit-instructions".to_string()));
-        assert!(templates.contains(&"unknown-host".to_string()));
-        assert!(templates.contains(&"whoami".to_string()));
-        assert!(templates.contains(&"carbide-menu-static-ipxe".to_string()));
+        assert!(templates.iter().any(|value| value == "qcow-image"));
+        assert!(templates.iter().any(|value| value == "ubuntu-autoinstall"));
+        assert!(templates.iter().any(|value| value == "dgx-os"));
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "discovery-scout-aarch64-dpu")
+        );
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "discovery-scout-aarch64")
+        );
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "discovery-scout-x86_64")
+        );
+        assert!(templates.iter().any(|value| value == "error-instructions"));
+        assert!(templates.iter().any(|value| value == "exit-instructions"));
+        assert!(templates.iter().any(|value| value == "unknown-host"));
+        assert!(templates.iter().any(|value| value == "whoami"));
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "carbide-menu-static-ipxe")
+        );
         // Only assert minimum count (templates referenced in tests); new entries in templates.yaml are allowed
         assert!(templates.len() >= 11);
     }
@@ -1263,6 +1316,117 @@ mod tests {
     }
 
     #[test]
+    fn discovery_scout_templates_render_one_pxe_argument() {
+        const CLEAR: &str = "clear scout-pxe-argument ||";
+        const DISCOVERED: &str = "isset ${nico-discovered-pxe-url} && set scout-pxe-argument pxe_uri=${nico-discovered-pxe-url} ||";
+
+        let renderer = DefaultIpxeScriptRenderer::new();
+        for (name, supplied, fallback) in [
+            (
+                "discovery-scout-aarch64",
+                &["http://first.example", "http://selected.example:8080", ""][..],
+                Some("set scout-pxe-argument pxe_uri=http://selected.example:8080 ||"),
+            ),
+            (
+                "discovery-scout-x86_64",
+                &["http://configured.example"][..],
+                Some("set scout-pxe-argument pxe_uri=http://configured.example ||"),
+            ),
+            ("discovery-scout-x86_64", &[][..], None),
+        ] {
+            let template = renderer.get_template_by_name(name).unwrap();
+            let mut definition = base_script(&template.id);
+            definition.parameters = [
+                ("mac", "02:00:00:00:00:01"),
+                ("cli_cmd", "auto-detect"),
+                ("machine_id", "machine"),
+                ("server_uri", "https://api.example:1079"),
+                ("ExtraFlag", "https://images.example/pxe_uri"),
+            ]
+            .into_iter()
+            .chain(supplied.iter().map(|&value| ("pxe_uri", value)))
+            .chain((name == "discovery-scout-x86_64").then_some(("serial_console", "ttyS0")))
+            .map(|(name, value)| IpxeTemplateParameter {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
+            definition.hash = renderer.hash(&definition);
+
+            let reserved = template
+                .reserved_params
+                .iter()
+                .map(|name| IpxeTemplateParameter {
+                    name: name.clone(),
+                    value: "${base-url}".to_string(),
+                })
+                .collect::<Vec<_>>();
+            let script = renderer.render(&definition, &reserved).unwrap();
+
+            let commands = script
+                .lines()
+                .filter(|line| line.contains("scout-pxe-argument"))
+                .collect::<Vec<_>>();
+            let kernel = script
+                .lines()
+                .find(|line| line.starts_with("kernel "))
+                .unwrap();
+            let expected = [Some(CLEAR), fallback, Some(DISCOVERED), Some(kernel)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert_eq!(commands, expected, "{name} with {supplied:?}");
+            assert_eq!(
+                kernel.matches("${scout-pxe-argument}").count(),
+                1,
+                "{kernel}"
+            );
+            assert!(!kernel.contains(" pxe_uri="), "{kernel}");
+            assert!(
+                kernel.contains("server_uri=https://api.example:1079"),
+                "{kernel}"
+            );
+            assert!(
+                kernel
+                    .ends_with("ExtraFlag=https://images.example/pxe_uri ${scout-pxe-argument} ||"),
+                "{kernel}",
+            );
+        }
+    }
+
+    #[test]
+    fn supplied_scout_named_template_preserves_extra_arguments() {
+        let template = IpxeTemplate {
+            id: "custom-scout".to_string(),
+            name: "discovery-scout-x86_64".to_string(),
+            description: String::new(),
+            template: "#!ipxe\nkernel https://images.example/scout.efi {{extra}}".to_string(),
+            reserved_params: vec![],
+            required_params: vec![],
+            required_artifacts: vec![],
+            visibility: IpxeTemplateVisibility::Internal,
+        };
+        let mut definition = base_script(&template.id);
+        let renderer = DefaultIpxeScriptRenderer::with_templates(HashMap::from([(
+            template.name.clone(),
+            template,
+        )]));
+        definition.parameters = [("pxe_uri", "http://configured.example")]
+            .into_iter()
+            .map(|(name, value)| IpxeTemplateParameter {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
+        definition.hash = renderer.hash(&definition);
+
+        assert_eq!(
+            renderer.render(&definition, &[]).unwrap(),
+            "#!ipxe\nkernel https://images.example/scout.efi pxe_uri=http://configured.example",
+        );
+    }
+
+    #[test]
     fn test_static_ipxe_menu_uses_nico_branding() {
         const BRANDING_H: &str = include_str!("../../../pxe/ipxe/local/branding.h");
 
@@ -1323,11 +1487,16 @@ mod tests {
                  time chain --autofree ${nico-pxe-base}/api/v0/pxe/whoami\n\
                  goto nico_menu" => true,
             }
-            "IPv4 clears any previous IPv6 binding and uses the standard HTTP port" {
+            "IPv4 runs first with fresh state and prefers the active interface's nonempty discovery" {
                 ":configure_network\n\
+                 clear nico-discovered-pxe-url\n\
                  clear http-source6\n\
+                 ifclose ||\n\
                  ifconf -c dhcp || goto configure_ipv6\n\
                  set nico-pxe-base http://${next-server}\n\
+                 isset -- ${netX.dhcp/43.72:string} || goto ${nico-after-network}\n\
+                 set nico-discovered-pxe-url ${netX.dhcp/43.72:string}\n\
+                 set nico-pxe-base ${nico-discovered-pxe-url}\n\
                  goto ${nico-after-network}" => true,
             }
             "IPv6 prefers the leased address over SLAAC" {
@@ -1343,7 +1512,7 @@ mod tests {
                  set http-source6 ${netX.ndp/ip6}%${netX/ifname}\n\
                  :ipv6_ready" => true,
             }
-            "both IPv6 sources require an inherited endpoint" {
+            "IPv6 requires an inherited endpoint and drops any previous IPv4 base" {
                 ":ipv6_ready\n\
                  isset ${cwuri} || goto missing_boot_uri\n\
                  clear nico-pxe-base\n\
@@ -1366,16 +1535,20 @@ mod tests {
     /// Core can consume a one-time request when serving the first response, so
     /// a failed marked script must run again without another boot-script GET.
     #[test]
-    fn static_ipxe_menu_retries_only_marked_boot_scripts() {
+    fn static_ipxe_menu_reexecutes_only_marked_boot_scripts() {
         assert!(STATIC_IPXE_MENU_TEMPLATE.contains(
-            ":nico_ready\n\
+            ":fetch_nico_boot\n\
+             inc nico-boot-attempt\n\
              imgfree nico-boot ||\n\
              set nico-retry-provisioning 0\n\
-             time chain --name nico-boot ${nico-pxe-base}/api/v0/pxe/boot?buildarch=${buildarch}&platform=${platform}&manufacturer=${manufacturer}&product=${product}&serial=${serial} && goto exit_to_firmware || goto retry_nico_boot"
+             echo NICo boot attempt ${nico-boot-attempt}/${nico-boot-max-attempts}\n\
+             time imgfetch --name nico-boot ${nico-pxe-base}/api/v0/pxe/boot?buildarch=${buildarch}&platform=${platform}&manufacturer=${manufacturer}&product=${product}&serial=${serial} || goto retry_nico_download\n\
+             time imgexec nico-boot && goto exit_to_firmware || goto retry_nico_boot"
         ));
         assert!(STATIC_IPXE_MENU_TEMPLATE.contains(
             ":retry_nico_boot\n\
-             iseq ${nico-retry-provisioning} 1 || goto error_handler\n\
+             set nico-boot-error ${errno:hexraw}\n\
+             iseq ${nico-retry-provisioning} 1 || goto retry_nico_attempt\n\
              imgstat nico-boot || goto error_handler\n\
              prompt --key p --timeout 30000 Hit the ${bold}p${boldoff} key to open NICo menu; retrying in 30 seconds... && goto nico_menu ||\n\
              time imgexec nico-boot && goto exit_to_firmware || goto retry_nico_boot"
@@ -1385,7 +1558,7 @@ mod tests {
                 .matches("/api/v0/pxe/boot?")
                 .count(),
             1,
-            "retrying should reuse the served script instead of requesting it again"
+            "the download loop should contain the only boot-script request"
         );
     }
 

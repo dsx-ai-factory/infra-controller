@@ -18,7 +18,9 @@ import (
 	"fmt"
 )
 
-// HostFirmwareComponentType Host firmware component type exposed by the REST API.
+// HostFirmwareComponentType Host firmware component type used in configurations and expected
+// firmware entries. `Drive` names one drive model through `driveModel`. `Cx8` is read-only;
+// configuration requests reject it with HTTP 400.
 type HostFirmwareComponentType string
 
 // List of HostFirmwareComponentType
@@ -33,6 +35,8 @@ const (
 	HOSTFIRMWARECOMPONENTTYPE_COMBINED_BMC_UEFI HostFirmwareComponentType = "CombinedBmcUefi"
 	HOSTFIRMWARECOMPONENTTYPE_GPU               HostFirmwareComponentType = "GPU"
 	HOSTFIRMWARECOMPONENTTYPE_CX7               HostFirmwareComponentType = "Cx7"
+	HOSTFIRMWARECOMPONENTTYPE_CX8               HostFirmwareComponentType = "Cx8"
+	HOSTFIRMWARECOMPONENTTYPE_DRIVE             HostFirmwareComponentType = "Drive"
 )
 
 // All allowed values of HostFirmwareComponentType enum
@@ -47,6 +51,8 @@ var AllowedHostFirmwareComponentTypeEnumValues = []HostFirmwareComponentType{
 	"CombinedBmcUefi",
 	"GPU",
 	"Cx7",
+	"Cx8",
+	"Drive",
 }
 
 func (v *HostFirmwareComponentType) UnmarshalJSON(src []byte) error {

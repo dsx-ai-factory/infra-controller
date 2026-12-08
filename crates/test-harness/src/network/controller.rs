@@ -46,12 +46,15 @@ impl TestNetworkController {
             .database(
                 api.database_connection.clone(),
                 api.work_lock_manager_handle(),
+                api.instrumentation(),
             )
             .meter("carbide_machines", test_meter.meter())
             .processor_id(processor_id)
             .services(
                 NetworkSegmentStateHandlerServices {
+                    instrumentation: api.instrumentation().clone(),
                     db_pool: api.database_connection.clone(),
+                    resource_pool_registry: Arc::new(api.resource_pool_registry().clone()),
                 }
                 .into(),
             )

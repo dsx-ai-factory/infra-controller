@@ -34,6 +34,9 @@ nico-api:
       attestation_enabled = false
       bypass_rbac = true  # set false in production
 
+      [dpf]
+      enabled = false
+
       # Resource pools are required — nico-api exits at startup without them.
       # Adjust ranges to match your site's address plan.
       [pools.lo-ip]

@@ -130,6 +130,7 @@ def _build_result_context(
     pull_request: bool = True,
     skipped_jobs: set[str] | frozenset[str] = frozenset(),
     upstream: bool = True,
+    ansible_ci: bool = True,
 ) -> tuple[dict[str, object], dict[str, str]]:
     """Build the job results and GitHub variables for one test run."""
 
@@ -141,7 +142,10 @@ def _build_result_context(
         for job in _read_gate_dependencies(workflow_name)
     }
     run_output = "run_core_ci" if workflow_name == "core" else "run_rest_ci"
-    job_results["changes"]["outputs"] = {run_output: str(run_ci).lower()}
+    changes_outputs = {run_output: str(run_ci).lower()}
+    if workflow_name == "rest":
+        changes_outputs["run_ansible_ci"] = str(ansible_ci).lower()
+    job_results["changes"]["outputs"] = changes_outputs
     if workflow_name == "core":
         job_results["prepare"]["outputs"] = dict.fromkeys(
             CORE_JOBS_BY_PREPARE_OUTPUT, "true"
@@ -194,11 +198,11 @@ class InventoryTests(unittest.TestCase):
         )
         self.assertEqual(
             _read_job_condition("rest", "build-and-push"),
-            "${{ !startsWith(github.ref, 'refs/heads/pull-request/') }}",
+            "${{ !startsWith(github.ref, 'refs/heads/pull-request/') && github.event_name != 'merge_group' }}"
         )
         self.assertEqual(
             _read_job_condition("rest", "build-and-push-pr"),
-            "${{ startsWith(github.ref, 'refs/heads/pull-request/') }}",
+            "${{ startsWith(github.ref, 'refs/heads/pull-request/') || github.event_name == 'merge_group' }}",
         )
 
     def test_publishing_checks_do_not_add_prerequisite_jobs_to_changes(self) -> None:
@@ -479,6 +483,7 @@ class ResultTests(unittest.TestCase):
         pull_request: bool = True,
         skipped_jobs: set[str] | frozenset[str] = frozenset(),
         upstream: bool = True,
+        ansible_ci: bool = True,
     ) -> None:
         job_results, environment = _build_result_context(
             workflow_name,
@@ -486,6 +491,7 @@ class ResultTests(unittest.TestCase):
             pull_request=pull_request,
             skipped_jobs=skipped_jobs,
             upstream=upstream,
+            ansible_ci=ansible_ci,
         )
         self.assertEqual(
             result_errors(job_results, workflow_name, environment=environment), []
@@ -536,18 +542,35 @@ class ResultTests(unittest.TestCase):
                 "run_ci": False,
                 "pull_request": True,
                 "skipped_jobs": rest_jobs - {"changes"},
+                "ansible_ci": False,
             },
             {
                 "name": "REST PR",
                 "run_ci": True,
                 "pull_request": True,
                 "skipped_jobs": {"build-and-push"},
+                "ansible_ci": True,
             },
             {
                 "name": "REST main",
                 "run_ci": True,
                 "pull_request": False,
                 "skipped_jobs": {"build-and-push-pr"},
+                "ansible_ci": True,
+            },
+            {
+                "name": "Ansible-only PR",
+                "run_ci": False,
+                "pull_request": True,
+                "skipped_jobs": rest_jobs - {"changes", "ansible"},
+                "ansible_ci": True,
+            },
+            {
+                "name": "REST PR without Ansible changes",
+                "run_ci": True,
+                "pull_request": True,
+                "skipped_jobs": {"build-and-push", "ansible"},
+                "ansible_ci": False,
             },
         )
         for case in cases:
@@ -557,7 +580,69 @@ class ResultTests(unittest.TestCase):
                     run_ci=case["run_ci"],
                     pull_request=case["pull_request"],
                     skipped_jobs=case["skipped_jobs"],
+                    ansible_ci=case["ansible_ci"],
                 )
+
+    def test_ansible_suite_must_run_when_requested(self) -> None:
+        """A skipped Ansible suite fails the gate when its filter matched."""
+
+        rest_jobs = set(_read_gate_dependencies("rest"))
+        with self.subTest("Ansible-only PR with the suite skipped"):
+            job_results, environment = _build_result_context(
+                "rest",
+                run_ci=False,
+                pull_request=True,
+                skipped_jobs=rest_jobs - {"changes"},
+                ansible_ci=True,
+            )
+            self.assertIn(
+                "`ansible` was unexpectedly skipped",
+                result_errors(job_results, "rest", environment=environment)[0],
+            )
+        with self.subTest("REST main with the suite skipped"):
+            job_results, environment = _build_result_context(
+                "rest",
+                run_ci=True,
+                pull_request=False,
+                skipped_jobs={"build-and-push-pr", "ansible"},
+                ansible_ci=True,
+            )
+            self.assertIn(
+                "`ansible` was unexpectedly skipped",
+                result_errors(job_results, "rest", environment=environment)[0],
+            )
+
+    def test_ansible_gate_cannot_be_disabled_outside_a_pull_request(self) -> None:
+        """A false Ansible gate on a non-PR ref is malformed, not a skip."""
+
+        job_results, environment = _build_result_context(
+            "rest",
+            run_ci=True,
+            pull_request=False,
+            skipped_jobs=frozenset(),
+            ansible_ci=False,
+        )
+        errors = result_errors(job_results, "rest", environment=environment)
+        self.assertTrue(errors)
+        self.assertIn("run_ansible_ci", errors[0])
+
+    def test_merge_group_expects_pr_build(self) -> None:
+        job_results, environment = _build_result_context(
+            "rest", pull_request=False, skipped_jobs={"build-and-push"}
+        )
+        environment["GITHUB_REF"] = "refs/heads/gh-readonly-queue/main/pr-4575"
+        environment["GITHUB_EVENT_NAME"] = "merge_group"
+
+        self.assertEqual(
+            result_errors(job_results, "rest", environment=environment), []
+        )
+
+        job_results["build-and-push"]["result"] = "success"
+        job_results["build-and-push-pr"]["result"] = "skipped"
+        self.assertIn(
+            "`build-and-push-pr` was unexpectedly skipped",
+            result_errors(job_results, "rest", environment=environment)[0],
+        )
 
     def test_migration_police_still_runs_when_core_does_not(self) -> None:
         job_results, environment = _build_result_context(

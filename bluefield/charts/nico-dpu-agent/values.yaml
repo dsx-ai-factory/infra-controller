@@ -1,4 +1,14 @@
 ### DPF contract ###
+# NICo sets this from [dpf].multiClusterSupport. Enable only with DPF 30.0 rc.4
+# or newer and compatible HBN, DTS, and NICo charts. False preserves legacy Service
+# names and addresses.
+multiClusterSupport: false
+dpf:
+  dpuService:
+    # Set by DPF. Empty retains the Helm release-based Service name.
+    name: ""
+    # Set by DPF. Empty uses the Helm release namespace for peer services.
+    namespace: ""
 serviceDaemonSet:
   nodeSelector:
   labels: {}
@@ -10,7 +20,15 @@ exposedPorts:
   ports: {}
 
 ### Cert directory on the host (also used as the container mountPath).
+### /host-cni-bin is reserved for the init container's host CNI directory mount.
 certsDir: /opt/forge
+
+### Host CNI executable directory; match the DPF OVS CNI installer configuration.
+### The privileged init container atomically installs nico-service-vpc-ipam here.
+### The directory must remain writable on every init-container run, even with IPv6 disabled.
+### Installation failures prevent the main agent container from starting.
+serviceVpcIpam:
+  cniBinDir: /opt/cni/bin
 
 ### Internal container access for Spectrum-X maintenance, derived from [ewethers_config] partial-multiplane NICO site configuration.
 ### Mounts the host Xplane socket directory and provisioned netdev mapping
@@ -19,7 +37,7 @@ xplaneMaintenance:
   enabled: false
 
 ### Bootstrap CA source. The default preserves the legacy PXE download and
-### renders the historical bare `init-container` invocation.
+### leaves the bootstrap CA command-line options omitted.
 bootstrapCa:
   source: legacy_download
   # Empty uses the agent's historical built-in URL. Set only to override it in

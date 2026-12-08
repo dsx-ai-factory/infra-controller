@@ -91,7 +91,7 @@ vary:
   imagePullSecrets: []
   resources: {}                # CPU/memory limits & requests
   podSecurityContext: {}
-  securityContext: {}
+  containerSecurityContext: {}  # rendered after the always-applied allowPrivilegeEscalation: false baseline
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -177,7 +177,7 @@ requirements.
 
 `site_fabric_prefixes` defines the tenant address space within the site. With mutual isolation, ETV enforces its IPv4 entries with an isolation ACL only when the rendered DPU configuration has no NSG. An NSG replaces that ACL.
 
-`site_fabric_null_routes` controls the FNN isolation routes. Omission combines `site_fabric_prefixes` with every retained tenant-managed SitePrefix, including those awaiting removal. Removed operator-managed roots also remain covered while they contain a VpcPrefix or VPC-attached direct NetworkPrefix. Soft-deleted children retain operator coverage until their VpcPrefix or segment is hard-deleted. Inherited roots are reduced to their minimal exact union.
+`site_fabric_null_routes` controls the FNN isolation routes. Omission combines `site_fabric_prefixes` with every retained tenant-managed SitePrefix, including those awaiting removal. Removed operator-managed roots also remain covered by an exact VpcPrefix reference, a contained VpcPrefix without parentage, or a contained VPC-attached direct NetworkPrefix. Exact parentage takes precedence over containment; a child parented to a replacement root does not retain the removed root. Direct prefixes retain retiring roots while their segment exists and no Ready operator root fully covers them, including during draining. Adding or restoring Ready operator coverage releases those roots without deleting the segment. VpcPrefix references remain until hard deletion. Inherited roots are reduced to their minimal exact union.
 
 An explicit list is authoritative. Under mutual isolation, it must cover every retained tenant root with an equal or broader route. Creation rejects a new tenant root without coverage. Startup and every FNN DPU configuration response, including Admin-only responses, check every retained tenant root. Unused roots and roots in `Deleting` still count, even with tenant overlap disabled. An empty list disables the routes and cannot support tenant roots under mutual isolation. Open isolation does not require coverage or enforce `max_site_prefix_isolation_rules`, because it installs no isolation rules. Explicit CIDRs use their network address and exact duplicates are removed. Parent, child, and adjacent entries remain distinct so a child blackhole can remain beneath an importable parent route.
 
@@ -405,6 +405,10 @@ plus thresholds for DPU agent compliance. Operators flip this from
   switches and power shelves (both on by default). A declared power shelf with
   no DHCP lease is discovered at its static `expected_power_shelves` IP as a
   matter of course.
+
+These creation toggles do not control BMC pre-ingestion. In particular, disabling
+switch creation still allows [initial NVOS password rotation](../../../docs/operations/nvos-password-rotation.md#initial-rotation-during-pre-ingestion)
+to complete before a switch state machine is created.
 
 Site Explorer auto-creation is additionally gated per device on a matching
 expected-hardware record (`expected_machines`, `expected_switches`,
@@ -834,8 +838,13 @@ advertised. Both are documented field-by-field in
 `[ib_config]` toggles InfiniBand support fleet-wide. When enabled, it supports
 at most one configured fabric, named `default`. The
 [InfiniBand partitioning manual](../../../docs/manuals/networking/infiniband_partitioning.md#configuring-nico-to-talk-to-ufm)
-defines the supported fabric settings, P_Key ranges and separate credential
-configuration.
+defines the supported fabric settings, P_Key ranges, and credential
+configuration. The optional `auth` setting selects `"client_certificate"` or
+`"token"`. Client-certificate mode uses the default SPIFFE files and needs no
+UFM credential. Token mode requires a stored, nonblank UFM token. When
+`auth` is omitted, an empty or whitespace-only password selects the client
+certificate and any other password is a token. An `auth` change takes effect
+when Core restarts.
 
 ### Operator dev / debug knobs
 
@@ -1063,15 +1072,22 @@ overrides.
 | `host_disable_autoupdate` | `[]` | Host machine IDs excluded from automatic host selection. |
 | `run_interval` | `30s` | How often the firmware manager evaluates pending updates. |
 | `max_uploads` | `4` | Concurrent firmware uploads in flight. |
-| `concurrency_limit` | `16` | Concurrent firmware flashing operations across the fleet. |
+| `concurrency_limit` | `16` | Maximum number of pre-ingestion endpoint tasks running concurrently within one pass. Separate from Machine Update Manager capacity for managed hosts. Use a positive value no greater than Tokio's semaphore maximum (`usize::MAX >> 3`). `0` stalls a nonempty pass; values above that maximum panic when the pass starts. |
 | `firmware_directory` | auto-detect (`/opt/nico/firmware` then `/opt/carbide/firmware`) | Where firmware binaries live on the API pod. Override to pin one location explicitly. |
 | `downloads` | See linked defaults | [Firmware download settings](https://docs.nvidia.com/infra-controller/documentation/operations-day-2/firmware-updates/configure-firmware-versions#firmware-downloads): worker, HTTP timeout, and response-size limits for each Core process. Requires a supporting Core build as described in the linked reference. |
 | `host_firmware_upgrade_retry_interval` | `60m` | Backoff between retries on failed host upgrades. |
-| `instance_updates_manual_tagging` | `true` | Require explicit instance tagging before instance-attached firmware upgrades fire. |
+| `instance_updates_manual_tagging` | `true` if field omitted; `false` if merged table absent | When `true`, automatic host candidate discovery requires top-level `Ready`. When `false`, discovery skips this state filter; `Ready` candidates still sort first. Other admission and [execution gates](../../../docs/operations/firmware-updates/host-firmware.md#scheduling-gates) still apply. |
 | `no_reset_retries` | `false` | Disable retry logic after BMC resets during firmware ops. |
 | `hgx_bmc_gpu_reboot_delay` | `30s` | Delay after GPU reboot before HGX BMC is contacted again. |
 | `requires_manual_upgrade` | `false` | Force every firmware upgrade to require explicit administrator approval. |
 | `max_concurrent_bfb_copies` | `10` | Concurrent DPU BFB copies. |
+
+Set `instance_updates_manual_tagging` explicitly. Core merges base configuration,
+site configuration, and `CARBIDE_API_` overrides before applying defaults.
+If the merged `firmware_global` table omits this field, its value is `true`;
+if that table is absent, its value is `false`. A `[firmware_global.downloads]`
+section also creates the parent table. The chart's bundled base configuration
+includes this table, so its omitted-field default is `true`.
 
 ### Update policy — `[machine_updater]`
 
@@ -1190,12 +1206,10 @@ override:
 
 | Key | Default | Purpose |
 |-----|---------|---------|
-| `envConfig.DB_ADDR` | `nico-pg-cluster.postgres.svc.cluster.local` | Postgres host (`nico-pg-cluster`, shared with NICo REST and NICo Core). |
-| `envConfig.DB_DATABASE` | `nico_rest` | Database name. |
 | `envConfig.DEV_MODE` | `"true"` | **Production must set to `"false"`.** |
-| `envConfig.NICO_SEC_OPT` | `"2"` | Security mode: `0` insecure, `1` TLS, `2` mTLS. Production requires `2`. |
-| `CLUSTER_ID` | — (set by `setup.sh`) | Site UUID (`NICO_SITE_UUID`). |
-| `TEMPORAL_SUBSCRIBE_NAMESPACE` | — (set by `setup.sh`) | Temporal namespace; must match `CLUSTER_ID`. |
+| `envConfig.CORE_GRPC_SEC_OPT` | `"2"` | Security mode: `0` insecure, `1` TLS, `2` mTLS. Production requires `2`. |
+| `envConfig.CLUSTER_ID` | — (set by `setup.sh`) | Site UUID (`NICO_SITE_UUID`). |
+| `envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE` | — (set by `setup.sh`) | Temporal namespace; must match `CLUSTER_ID`. |
 
 ### Flow runtime settings - `flowConfig`
 
@@ -1280,20 +1294,22 @@ Override namespace detection with `NICO_NS`, `VAULT_NS`, `POSTGRES_NS`,
 
 ### Upgrading
 
-Day-2 upgrades use plain `helm upgrade` against the merged values:
+Day-2 upgrades use plain `helm upgrade` against the merged values. The Core
+image name is `nico` for images built with `make images` and `nvmetal-carbide`
+in registries that use the legacy name:
 
 ```bash
 helm diff upgrade nico ./helm \
   -n nico-system \
   -f helm-prereqs/values/nico-core.yaml \
-  --set global.image.repository=<registry>/nvmetal-carbide \
+  --set global.image.repository=<registry>/<core-image-name> \
   --set global.image.tag=<new-tag>
 
 # Review the diff, then:
 helm upgrade nico ./helm \
   -n nico-system \
   -f helm-prereqs/values/nico-core.yaml \
-  --set global.image.repository=<registry>/nvmetal-carbide \
+  --set global.image.repository=<registry>/<core-image-name> \
   --set global.image.tag=<new-tag>
 ```
 
@@ -1378,9 +1394,8 @@ helm template nico ./helm -f helm-prereqs/values/nico-core.yaml --set global.ima
 
 - **`nico-api`**: stateless Deployment; scale replicas via `nico-api.replicas` (default 1). The state controllers use leader election when more than one replica runs.
 - **`nico-dns` / `nico-ntp`**: StatefulSets with per-pod LoadBalancer VIPs (default 3 replicas). Pod anti-affinity is enabled by default — replicas spread across nodes.
-- **PostgreSQL (NICo Core)**: Zalando HA Patroni cluster; `helm-prereqs/values.yaml` → `postgresql.instances` (default 3).
+- **PostgreSQL (NICo Core and NICo REST)**: The Zalando HA Patroni cluster uses `postgresql.instances` in `helm-prereqs/values.yaml` (default 3).
 - **Vault** (when installed): 3-node HA Raft (set in `helm-prereqs/operators/values/vault.yaml`).
-- **PostgreSQL (NICo REST)**: single StatefulSet by default — not HA. For production, point `nico-site-agent.envConfig.DB_ADDR` at an external HA Postgres.
 
 ### Logging and observability
 
@@ -1548,7 +1563,7 @@ on or off.
 | RBAC bypass (dev only) | siteConfig | `bypass_rbac = true` | off | Disables RBAC; never set in production. |
 | Passive mode (debug only) | siteConfig | `listen_only = true` | off | RPC/web only, no background controllers. CI/dev shells only. |
 | TPM bypass (testing only) | siteConfig | `tpm_required = false` | required | Allows machine registration without TPM. Testing only. |
-| DPF (Kubernetes DPU workloads) | siteConfig | `[dpf].enabled` | off | Requires the DPF operator (`setup.sh` installs and enables it by default; `--skip-dpf` to opt out). |
+| DPF (Kubernetes DPU workloads) | siteConfig | `[dpf].enabled` | on | Requires the DPF operator. Set `[dpf].enabled = false` to disable DPF explicitly. |
 | Loki sidecar (REST stack) | Helm (REST) | `nico-rest-*` log shipping | off | Optional; pairs with the same OTel collector pattern used by Core. |
 | Bundled dev Keycloak | Helm (REST) | `nico-rest-api.config.keycloak.enabled` | on | Disable for production — use external IdP. |
 
@@ -1559,7 +1574,8 @@ on or off.
 Some legacy hostnames and field names remain in the chart for backward
 compatibility with deployed DPU agents:
 
-- DPU agents in the field resolve hardcoded `.forge` hostnames (`carbide-api.forge`, `carbide-pxe.forge`, `carbide-ntp.forge`, `carbide-static-pxe.forge`, `unbound.forge`). The chart serves these as cert SANs and (optionally) via `unbound`. See [`helm-prereqs/README.md` → DPU compatibility DNS](../../../helm-prereqs/README.md#dpu-compatibility-dns-forge-zone--required-for-dpu-bring-up).
+- DPU agents in the field resolve hardcoded `.forge` hostnames (`carbide-api.forge`, `carbide-pxe.forge`, `carbide-ntp.forge`, `unbound.forge`). The chart serves these as cert SANs and (optionally) via `unbound`. See [`helm-prereqs/README.md` → DPU compatibility DNS](../../../helm-prereqs/README.md#dpu-compatibility-dns-forge-zone--required-for-dpu-bring-up).
+- Scout's loader and update checker use `carbide-static-pxe.forge` as a fallback. Refer to [Static Boot Asset Server](../../../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) for their URL selection rules.
 - Sites migrating from a `forge.local` SPIFFE trust domain can keep the old domain by setting `global.spiffe.trustDomain: forge.local` in values.
 - Prometheus metric names use the `carbide_*` prefix for historical reasons. `alt_metric_prefix` in the siteConfig adds a `nico_*` alias alongside the legacy names without removing them, for dashboard migration.
 

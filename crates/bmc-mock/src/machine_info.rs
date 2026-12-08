@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::infiniband::Guid;
 use crate::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
 use crate::redfish::update_service::UpdateServiceConfig;
+use crate::state::bluefield::BluefieldState;
+use crate::state::oem::OemState;
+use crate::state::update::UpdateModeConfig;
 use crate::{
     Callbacks, DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, DUMMY_NVOS_USERNAME, HardwareType,
     RackPlacement, hw, nvue, redfish,
@@ -213,13 +216,14 @@ impl DpuMachineInfo {
         let bmc_mac_address = next_mac();
         let host_mac_address = next_mac();
         let oob_mac_address = next_mac();
+        let [a, b, c, d, e, f] = oob_mac_address.bytes();
         Self {
             hw_type,
             bmc_mac_address,
             host_mac_address,
             oob_mac_address,
             settings,
-            serial: format!("MT{}", oob_mac_address.to_string().replace(':', "")),
+            serial: format!("MT{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}"),
         }
     }
 
@@ -354,7 +358,6 @@ impl DpuMachineInfo {
             DpuType::Bluefield3 => self.bluefield3().update_service_config(),
             DpuType::Bluefield4 => self.bluefield4().update_service_config(),
         };
-        config.dpu_os = true;
         self.append_configured_firmware_inventory(&mut config);
         config
     }
@@ -382,17 +385,13 @@ impl DpuMachineInfo {
         }
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.dpu_type() {
-            DpuType::Bluefield3 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf3(
-                    self.settings.nic_mode,
-                    self.host_mac_address,
-                ),
-            ),
-            DpuType::Bluefield4 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf4(),
-            ),
+            DpuType::Bluefield3 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf3(
+                self.settings.nic_mode,
+                self.host_mac_address,
+            ))),
+            DpuType::Bluefield4 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf4())),
         }
     }
 }
@@ -414,14 +413,16 @@ impl HostMachineInfo {
         } else {
             vec![]
         };
-        let switch_serial_number = nvos_mac_addresses
-            .first()
-            .map(|mac| format!("MT{}", mac.to_string().replace(':', "")));
+        let switch_serial_number = nvos_mac_addresses.first().map(|mac| {
+            let [a, b, c, d, e, f] = mac.bytes();
+            format!("MT{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}")
+        });
+        let [a, b, c, d, e, f] = bmc_mac_address.bytes();
         Self {
             hw_type,
             rack_placement: None,
             bmc_mac_address,
-            serial: bmc_mac_address.to_string().replace(':', ""),
+            serial: format!("{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}"),
             non_dpu_mac_address: if dpus.is_empty()
                 && !matches!(
                     hw_type,
@@ -484,10 +485,10 @@ impl HostMachineInfo {
             .collect()
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.hw_type {
             HardwareType::DellPowerEdgeR750 | HardwareType::DellPowerEdgeR760Bf4 => {
-                redfish::oem::State::DellIdrac(redfish::oem::dell::idrac::IdracState::default())
+                OemState::DellIdrac(Arc::default())
             }
             HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
@@ -500,10 +501,8 @@ impl HostMachineInfo {
             | HardwareType::NvidiaSwitchN5700Ld
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => redfish::oem::State::Other,
-            HardwareType::SupermicroGb300Nvl => redfish::oem::State::Supermicro(
-                redfish::oem::supermicro::manager::SupermicroState::default(),
-            ),
+            | HardwareType::GenericSupermicro => OemState::Other,
+            HardwareType::SupermicroGb300Nvl => OemState::Supermicro(Arc::default()),
         }
     }
 
@@ -695,25 +694,29 @@ impl HostMachineInfo {
         // when the upload request carries no explicit Targets — making component
         // identification deterministic even for multipart uploads.
         // IDs come from the platform-specific UpdateServiceConfig set above.
-        if let Some(ref fw) = self.desired_host_firmware {
-            if let (Some(id), Some(bmc)) = (&config.host_bmc_inventory_id, &fw.bmc) {
-                config.pending_upgrades.insert(id.clone(), bmc.clone());
+        if let Some(fw) = &self.desired_host_firmware
+            && let UpdateModeConfig::HostFirmware(targets) = &config.mode
+        {
+            if let Some(bmc) = &fw.bmc {
+                config
+                    .pending_upgrades
+                    .insert(targets.bmc_inventory_id.to_string(), bmc.clone());
             }
-            if let (Some(id), Some(uefi)) = (&config.host_uefi_inventory_id, &fw.uefi) {
-                config.pending_upgrades.insert(id.clone(), uefi.clone());
+            if let (Some(id), Some(uefi)) = (&targets.uefi_inventory_id, &fw.uefi) {
+                config.pending_upgrades.insert(id.to_string(), uefi.clone());
             }
         }
 
         config
     }
 
-    fn factory_default_account(&self) -> redfish::account_service::Account {
+    fn factory_default_account(&self) -> crate::state::accounts::Account {
         // TODO: need to be updated for each individual system.
         let id = match self.hw_type {
             HardwareType::NvidiaDgxH100 | HardwareType::GenericAmi => "2",
             _ => DUMMY_FACTORY_USERNAME,
         };
-        redfish::account_service::Account::administrator(
+        crate::state::accounts::Account::administrator(
             id,
             DUMMY_FACTORY_USERNAME,
             DUMMY_FACTORY_PASSWORD,
@@ -1046,7 +1049,8 @@ impl HostMachineInfo {
         let mut pool = MacAddressPool::new_pool(self.hw_mac_addr_pool);
         let mut next_mac = || pool.allocate().expect("MAC address must be allocated");
         let storage_nic0_p0_mac = next_mac();
-        let storage_nic0_serial = format!("MT{}", storage_nic0_p0_mac.to_string().replace(":", ""));
+        let [a, b, c, d, e, f] = storage_nic0_p0_mac.bytes();
+        let storage_nic0_serial = format!("MT{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}");
         hw::nvidia_dgx_h100::NvidiaDgxH100 {
             dgx_system_serial_number: Cow::Borrowed(&self.serial),
             dgx_chassis_serial_number: Cow::Borrowed("1663223000002"),
@@ -1161,7 +1165,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn oem_state(&self) -> redfish::oem::State {
+    pub(super) fn oem_state(&self) -> OemState {
         match self {
             MachineInfo::Host(host) => host.oem_state(),
             MachineInfo::Dpu(dpu) => dpu.oem_state(),
@@ -1254,7 +1258,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn factory_default_account(&self) -> redfish::account_service::Account {
+    pub(super) fn factory_default_account(&self) -> crate::state::accounts::Account {
         match self {
             MachineInfo::Host(h) => h.factory_default_account(),
             MachineInfo::Dpu(d) => {
@@ -1263,7 +1267,7 @@ impl MachineInfo {
                     DpuType::Bluefield4 => "admin",
                 };
                 let password = "0penBmc";
-                redfish::account_service::Account::administrator(username, username, password)
+                crate::state::accounts::Account::administrator(username, username, password)
             }
         }
     }
@@ -1348,6 +1352,73 @@ mod tests {
     }
 
     #[test]
+    fn mac_derived_serials_preserve_padded_uppercase_and_prefixes() {
+        let pool_config =
+            PoolConfig::new(MacAddress::new([2, 1, 10, 16, 0, 0]), 16).expect("valid MAC pool");
+        let mut pool = MacAddressPool::new_pool(pool_config);
+        let dpu = dpu(
+            HardwareType::DellPowerEdgeR750,
+            &mut pool,
+            DpuFirmwareVersions::default(),
+        );
+        assert_eq!(dpu.serial, "MT02010A100003");
+
+        let hw_pool = PoolConfig::new(MacAddress::new([6, 0, 0, 0, 0, 0]), 16)
+            .expect("valid hardware MAC pool");
+        let host = HostMachineInfo::new(
+            HardwareType::NvidiaSwitchN5700Ld,
+            vec![],
+            &mut pool,
+            hw_pool,
+        );
+        assert_eq!(host.serial, "02010A100004");
+        assert_eq!(host.switch_serial_number.as_deref(), Some("MT02010A100005"));
+        assert_eq!(
+            hw::nic::Nic::rooftop(MacAddress::new([0, 1, 10, 16, 160, 255]))
+                .serial_number
+                .as_deref(),
+            Some("RT00010A10A0FF"),
+        );
+    }
+
+    #[test]
+    fn bluefield3_mac_paths_preserve_padding_case_and_image_layout() {
+        let pool_config =
+            PoolConfig::new(MacAddress::new([2, 1, 10, 16, 0, 0]), 16).expect("valid MAC pool");
+        let mut pool = MacAddressPool::new_pool(pool_config);
+        let dpu = dpu(
+            HardwareType::DellPowerEdgeR750,
+            &mut pool,
+            DpuFirmwareVersions::default(),
+        );
+        let system_config =
+            dpu.system_config(Arc::new(crate::test_support::TestCallbacks::default()));
+        let options = system_config.systems.as_ref().expect("DPU Systems")[0]
+            .boot_options
+            .as_ref()
+            .expect("DPU boot inventory");
+        let network_boot = options
+            .iter()
+            .find(|option| option.kind == crate::BootOptionKind::Network)
+            .expect("DPU network boot option")
+            .to_json();
+        assert_eq!(
+            network_boot["UefiDevicePath"].as_str(),
+            Some("MAC(02010A100003,0x1)/IPv4(0.0.0.0,0x0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)/Uri()"),
+        );
+        let update_config = dpu.update_service_config();
+        let image = update_config
+            .firmware_inventory
+            .iter()
+            .find(|inventory| inventory.id == "DPU_SYS_IMAGE")
+            .expect("DPU system image inventory");
+        assert_eq!(
+            image.to_json()["Version"].as_str(),
+            Some("0201:0A00:0010:0002")
+        );
+    }
+
+    #[test]
     fn bluefield_factory_accounts_use_generation_credentials() {
         for (hardware_type, username) in [
             (HardwareType::DellPowerEdgeR750, "root"),
@@ -1363,7 +1434,7 @@ mod tests {
                 DpuFirmwareVersions::default(),
             ));
             let accounts =
-                redfish::account_service::AccountServiceState::new(info.factory_default_account());
+                crate::state::accounts::AccountServiceState::new(info.factory_default_account());
             assert!(
                 accounts.is_factory_default_password(username, "0penBmc"),
                 "{hardware_type}"

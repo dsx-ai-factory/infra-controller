@@ -30,18 +30,68 @@
 use std::sync::Arc;
 
 use ::rpc::agent_local::agent_local_server::{AgentLocal, AgentLocalServer};
-use ::rpc::agent_local::{GetNodeTokenRequest, GetNodeTokenResponse};
+use ::rpc::agent_local::{
+    GetNodeTokenRequest, GetNodeTokenResponse, GetServiceVpcReservationRequest,
+    GetServiceVpcReservationResponse,
+};
+use ::rpc::forge::ManagedHostNetworkConfigResponse;
 use ::rpc::node_jwt::NodeJwtMinter;
+use arc_swap::ArcSwapOption;
+use carbide_network::parse_strict_mac;
+use carbide_rpc_utils::dhcp::ServiceLink;
 use eyre::WrapErr;
+use mac_address::MacAddress;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 
 struct AgentLocalService {
     minter: Arc<NodeJwtMinter>,
+    network_config: Arc<ArcSwapOption<ManagedHostNetworkConfigResponse>>,
 }
 
 #[tonic::async_trait]
 impl AgentLocal for AgentLocalService {
+    /// Returns the accepted IPv6 reservation by MAC so CNI uses Core's existing allocation.
+    ///
+    /// # Arguments
+    /// * `self` - Accepted network configuration used to locate the DPU-local service endpoint.
+    /// * `request` - Registered service interface MAC used to select an IPv6 reservation.
+    async fn get_service_vpc_reservation(
+        &self,
+        request: Request<GetServiceVpcReservationRequest>,
+    ) -> Result<Response<GetServiceVpcReservationResponse>, Status> {
+        let requested_mac = request.into_inner().mac_address;
+        let mac = parse_strict_mac(&requested_mac)
+            .map_err(|error| Status::invalid_argument(format!("invalid service MAC: {error}")))?;
+
+        // Read the same validated response as the network loop to withdraw removed endpoints.
+        let config = self
+            .network_config
+            .load_full()
+            .ok_or_else(|| Status::unavailable("no accepted network configuration"))?;
+        let endpoint = config
+            .service_interfaces
+            .iter()
+            .find(|endpoint| {
+                endpoint
+                    .mac_address
+                    .parse::<MacAddress>()
+                    .is_ok_and(|address| address == mac)
+            })
+            .ok_or_else(|| Status::not_found("no active service endpoint for MAC"))?;
+        let (_, link) = crate::service_network::parse_service_link(&endpoint.link_prefix)
+            .map_err(|error| Status::internal(format!("invalid accepted service link: {error}")))?;
+
+        // Keep IPv4 on DHCP so this lookup cannot change its address-delivery contract.
+        match link {
+            ServiceLink::Ipv6(link) => Ok(Response::new(GetServiceVpcReservationResponse {
+                address: format!("{}/{}", link.address, link.prefix.prefix()),
+                gateway: link.hbn_peer.to_string(),
+            })),
+            ServiceLink::Ipv4(_) => Err(Status::not_found("service endpoint is not IPv6")),
+        }
+    }
+
     async fn get_node_token(
         &self,
         _request: Request<GetNodeTokenRequest>,
@@ -92,19 +142,19 @@ fn prepare_socket_dir(dir: &std::path::Path, socket_path: &str) -> eyre::Result<
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
     let Some(metadata) = optional_symlink_metadata(dir)
-        .wrap_err(format!("inspecting socket directory {}", dir.display()))?
+        .wrap_err_with(|| format!("inspecting socket directory {}", dir.display()))?
     else {
         // Ancestors keep their normal modes; only the socket directory itself
         // is created restricted, and created that way from the first instant
         // rather than chmod-ed after the fact.
         if let Some(ancestor) = dir.parent() {
             std::fs::create_dir_all(ancestor)
-                .wrap_err(format!("creating socket directory {}", ancestor.display()))?;
+                .wrap_err_with(|| format!("creating socket directory {}", ancestor.display()))?;
         }
         return std::fs::DirBuilder::new()
             .mode(0o700)
             .create(dir)
-            .wrap_err(format!("creating socket directory {}", dir.display()));
+            .wrap_err_with(|| format!("creating socket directory {}", dir.display()));
     };
 
     // `symlink_metadata` does not follow the final component, so this catches a
@@ -134,15 +184,16 @@ fn prepare_socket_dir(dir: &std::path::Path, socket_path: &str) -> eyre::Result<
     }
 
     let socket_name = std::path::Path::new(socket_path).file_name();
-    for entry in
-        std::fs::read_dir(dir).wrap_err(format!("reading socket directory {}", dir.display()))?
+    for entry in std::fs::read_dir(dir)
+        .wrap_err_with(|| format!("reading socket directory {}", dir.display()))?
     {
-        let entry = entry.wrap_err(format!("reading socket directory {}", dir.display()))?;
+        let entry =
+            entry.wrap_err_with(|| format!("reading socket directory {}", dir.display()))?;
         let name = entry.file_name();
         if socket_name == Some(name.as_os_str()) {
             if !entry
                 .file_type()
-                .wrap_err(format!("inspecting socket path {}", entry.path().display()))?
+                .wrap_err_with(|| format!("inspecting socket path {}", entry.path().display()))?
                 .is_socket()
             {
                 eyre::bail!(
@@ -162,10 +213,12 @@ fn prepare_socket_dir(dir: &std::path::Path, socket_path: &str) -> eyre::Result<
         }
     }
 
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).wrap_err(format!(
-        "restricting socket directory permissions on {}",
-        dir.display()
-    ))
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).wrap_err_with(|| {
+        format!(
+            "restricting socket directory permissions on {}",
+            dir.display()
+        )
+    })
 }
 
 /// `symlink_metadata`, with "does not exist" as `Ok(None)` rather than an error.
@@ -191,7 +244,7 @@ fn remove_stale_socket(socket_path: &str) -> eyre::Result<()> {
 
     let path = std::path::Path::new(socket_path);
     let Some(metadata) = optional_symlink_metadata(path)
-        .wrap_err(format!("inspecting socket path {socket_path}"))?
+        .wrap_err_with(|| format!("inspecting socket path {socket_path}"))?
     else {
         return Ok(());
     };
@@ -203,7 +256,7 @@ fn remove_stale_socket(socket_path: &str) -> eyre::Result<()> {
         );
     }
 
-    std::fs::remove_file(path).wrap_err(format!("removing stale socket {socket_path}"))
+    std::fs::remove_file(path).wrap_err_with(|| format!("removing stale socket {socket_path}"))
 }
 
 /// Binds the local API socket and serves until the process exits. The socket
@@ -214,7 +267,16 @@ fn remove_stale_socket(socket_path: &str) -> eyre::Result<()> {
 /// Deployment-agnostic: containerized (DPF) the socket lands on the mounted
 /// `/opt/forge` volume; as a plain service on DPU OS (non-DPF) the parent
 /// directory is created if the agent starts before anything else touched it.
-pub(crate) async fn serve(minter: Arc<NodeJwtMinter>, socket_path: &str) -> eyre::Result<()> {
+///
+/// # Arguments
+/// * `minter` - Machine-key signer used for the existing node-token RPC.
+/// * `socket_path` - Protected Unix socket shared with authorized DPU-local clients.
+/// * `network_config` - Latest validated Core response; absence makes reservation lookup unavailable.
+pub(crate) async fn serve(
+    minter: Arc<NodeJwtMinter>,
+    socket_path: &str,
+    network_config: Arc<ArcSwapOption<ManagedHostNetworkConfigResponse>>,
+) -> eyre::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = std::path::Path::new(socket_path).parent() {
@@ -223,13 +285,16 @@ pub(crate) async fn serve(minter: Arc<NodeJwtMinter>, socket_path: &str) -> eyre
     remove_stale_socket(socket_path)?;
 
     let listener = tokio::net::UnixListener::bind(socket_path)
-        .wrap_err(format!("binding agent local API socket {socket_path}"))?;
+        .wrap_err_with(|| format!("binding agent local API socket {socket_path}"))?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
-        .wrap_err(format!("restricting socket permissions on {socket_path}"))?;
+        .wrap_err_with(|| format!("restricting socket permissions on {socket_path}"))?;
     tracing::info!(target: "node_auth", socket = %socket_path, "node-auth: serving agent local API (node tokens)");
 
     tonic::transport::Server::builder()
-        .add_service(AgentLocalServer::new(AgentLocalService { minter }))
+        .add_service(AgentLocalServer::new(AgentLocalService {
+            minter,
+            network_config,
+        }))
         .serve_with_incoming(UnixListenerStream::new(listener))
         .await
         .wrap_err("agent local API server exited")
@@ -241,6 +306,146 @@ mod tests {
     use ::rpc::node_token_socket::SocketTokenSource;
 
     use super::*;
+
+    /// Withdraws IPv6 reservations with accepted endpoint removal while retaining IPv4 configuration.
+    /// Accepts each documented MAC spelling so caller formatting preserves the registered identity.
+    #[tokio::test]
+    async fn service_reservations_follow_accepted_endpoint_membership() {
+        // Use a complete mixed-family VPC; only the registered MAC and allocated link select a reservation.
+        let directory = tempfile::tempdir().expect("credentials");
+        let (certificate, key) = write_cert_and_key(&directory);
+        let network_config = Arc::new(ArcSwapOption::default());
+        let service = AgentLocalService {
+            minter: NodeJwtMinter::new(certificate, key),
+            network_config: network_config.clone(),
+        };
+        let lookup = |mac: &str| {
+            Request::new(GetServiceVpcReservationRequest {
+                mac_address: mac.to_string(),
+            })
+        };
+
+        // Before a validated fetch, lookup must fail so ADD can retry after agent startup.
+        assert_eq!(
+            service
+                .get_service_vpc_reservation(lookup("02:00:00:00:00:01"))
+                .await
+                .expect_err("unavailable before fetch")
+                .code(),
+            tonic::Code::Unavailable
+        );
+        let mut config = ManagedHostNetworkConfigResponse {
+            network_virtualization_type: Some(::rpc::forge::VpcVirtualizationType::Fnn.into()),
+            service_vpc_slot_inventory: Some(::rpc::forge::ServiceVpcSlotInventory {
+                slots: vec![::rpc::forge::ServiceVpcSlot {
+                    slot_index: 0,
+                    hbn_interface_name: "iface_svc_0".to_string(),
+                }],
+            }),
+            ..Default::default()
+        };
+        config.service_interfaces = [
+            // IPv4 remains configured in the same slot but must continue using DHCP.
+            ("192.0.2.0/31", "02:00:00:00:00:01", 1),
+            // IPv6 supplies the exact static /127 selected by this registration's MAC.
+            // Use hexadecimal letters to distinguish caller casing from the stored identity.
+            ("2001:db8:42::10/127", "02:AB:00:00:00:02", 2),
+        ]
+        .into_iter()
+        .map(
+            |(link, mac, identity)| ::rpc::forge::ManagedHostServiceInterfaceConfig {
+                service_id: format!("10000000-0000-0000-0000-{identity:012}"),
+                attachment_id: Some(::rpc::common::Uuid {
+                    value: format!("20000000-0000-0000-0000-{identity:012}"),
+                }),
+                interface_ordinal: 0,
+                slot_index: 0,
+                vpc_id: Some("30000000-0000-0000-0000-000000000001".parse().expect("VPC")),
+                vpc_vni: 10_001,
+                vpc_prefixes: vec!["192.0.2.0/24".to_string(), "2001:db8:42::/64".to_string()],
+                vpc_peer_prefixes: vec![],
+                vpc_peer_vnis: vec![],
+                vpc_routing_profile: Some(::rpc::forge::RoutingProfile::default()),
+                interface_routing_profile: None,
+                network_security_group: None,
+                mtu: Some(9_000),
+                link_prefix: link.to_string(), // Distinguish DHCP from the static IPv6 reservation.
+                mac_address: mac.to_string(),  // Select the reservation without an external query.
+                internal_uuid: Some(::rpc::common::Uuid {
+                    value: format!("40000000-0000-0000-0000-{identity:012}"),
+                }),
+                tenant_vrf_loopback_ip: None,
+            },
+        )
+        .collect();
+        crate::service_network::validate_and_build_ports(&config)
+            .expect("valid mixed configuration");
+        network_config.store(Some(Arc::new(config.clone())));
+
+        // Return only the registered IPv6 address and directly connected HBN next hop.
+        for mac in [
+            // Colon-separated input keeps the persisted registration's uppercase spelling.
+            "02:AB:00:00:00:02",
+            // Hyphen-separated input resolves the same registration despite lowercase hex.
+            "02-ab-00-00-00-02",
+            // Compact input preserves the complete registered identity without separators.
+            "02aB00000002",
+        ] {
+            let reservation = service
+                .get_service_vpc_reservation(lookup(mac))
+                .await
+                .expect("IPv6 lookup")
+                .into_inner();
+            assert_eq!(reservation.address, "2001:db8:42::11/127");
+            assert_eq!(reservation.gateway, "2001:db8:42::10");
+        }
+        for (scenario, mac, code) in [
+            // Malformed caller input differs from a valid MAC whose endpoint is absent.
+            ("malformed", "invalid", tonic::Code::InvalidArgument),
+            // Reject a seventh component instead of returning the registered IPv6 reservation.
+            (
+                "surplus MAC component",
+                "2:ab:0:0:0:2:1234",
+                tonic::Code::InvalidArgument,
+            ),
+            // Unknown MACs cannot obtain another registration's reservation.
+            ("absent", "02:00:00:00:00:03", tonic::Code::NotFound),
+            // Static IPAM must never take over an existing IPv4 DHCP endpoint.
+            ("IPv4", "02:00:00:00:00:01", tonic::Code::NotFound),
+        ] {
+            assert_eq!(
+                service
+                    .get_service_vpc_reservation(lookup(mac))
+                    .await
+                    .expect_err(scenario)
+                    .code(),
+                code,
+                "{scenario}"
+            );
+        }
+
+        // Remove the IPv6 endpoint and validate the response before publishing it for AgentLocal lookup.
+        config
+            .service_interfaces
+            .retain(|endpoint| endpoint.mac_address == "02:00:00:00:00:01");
+        crate::service_network::validate_and_build_ports(&config).expect("valid IPv4 survivor");
+        network_config.store(Some(Arc::new(config.clone())));
+        assert_eq!(
+            service
+                .get_service_vpc_reservation(lookup("02:AB:00:00:00:02"))
+                .await
+                .expect_err("withdrawn reservation")
+                .code(),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            network_config
+                .load_full()
+                .expect("accepted configuration")
+                .service_interfaces,
+            config.service_interfaces
+        );
+    }
 
     const SPIFFE_URI: &str = "spiffe://forge.local/forge-system/machine/fm100xtest";
 
@@ -276,7 +481,7 @@ mod tests {
         let expected = minter.current().expect("agent side can mint");
         tokio::spawn({
             let socket_str = socket_str.clone();
-            async move { serve(minter, &socket_str).await }
+            async move { serve(minter, &socket_str, Arc::default()).await }
         });
 
         let source = SocketTokenSource::spawn(socket_str);
@@ -301,7 +506,14 @@ mod tests {
 
         tokio::spawn({
             let socket_str = socket_str.clone();
-            async move { serve(NodeJwtMinter::new(cert_path, key_path), &socket_str).await }
+            async move {
+                serve(
+                    NodeJwtMinter::new(cert_path, key_path),
+                    &socket_str,
+                    Arc::default(),
+                )
+                .await
+            }
         });
         // Wait for the mode, not merely for the socket to appear: `bind`
         // creates it at umask permissions and the chmod lands afterward, so
@@ -346,7 +558,14 @@ mod tests {
 
         tokio::spawn({
             let socket_str = socket_str.clone();
-            async move { serve(NodeJwtMinter::new(cert_path, key_path), &socket_str).await }
+            async move {
+                serve(
+                    NodeJwtMinter::new(cert_path, key_path),
+                    &socket_str,
+                    Arc::default(),
+                )
+                .await
+            }
         });
         for _ in 0..100 {
             if socket.exists() {

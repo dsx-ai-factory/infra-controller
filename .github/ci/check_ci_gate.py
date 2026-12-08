@@ -316,6 +316,7 @@ CORE_JOBS_BY_PREPARE_OUTPUT: Mapping[str, frozenset[str]] = {
     "publish_images": frozenset(
         {
             "merge-manifests-nvmetal-carbide",
+            "merge-manifests-machine-a-tron",
             "merge-manifests-forge-cli",
             "merge-manifests-machine-validation",
             "merge-manifests-machine-validation-basic-plugin",
@@ -334,6 +335,7 @@ CORE_JOBS_BY_PREPARE_OUTPUT: Mapping[str, frozenset[str]] = {
     "source_files_changed": frozenset(
         {
             "build-machine-a-tron",
+            "build-machine-a-tron-aarch64",
             "build-mat-k8s-controller",
             "build-site-health-probe",
             "build-scale-test-acceptance",
@@ -386,6 +388,12 @@ def _is_pull_request_run(environment: Mapping[str, str]) -> bool:
     return ref.startswith(PR_REF_PREFIX)
 
 
+def _is_merge_group_event(environment: Mapping[str, str]) -> bool:
+    """Return whether we're running against a GitHub merge group."""
+
+    return environment.get("GITHUB_EVENT_NAME") == "merge_group"
+
+
 def _workflow_should_run(job_results: Mapping[str, object], output_name: str) -> bool:
     """Read `run_core_ci` or `run_rest_ci` from the `changes` job."""
 
@@ -404,6 +412,7 @@ def _core_jobs_allowed_to_skip(
 
     should_run = _workflow_should_run(job_results, "run_core_ci")
     is_pull_request = _is_pull_request_run(environment)
+    is_merge_group_event = _is_merge_group_event(environment)
     if not should_run:
         if not is_pull_request:
             raise GateInputError(
@@ -428,8 +437,12 @@ def _core_jobs_allowed_to_skip(
     # propagate even when `publish_images` selects the manifest job itself.
     if not _read_boolean_output("prepare", prepare, "machine_lifecycle_changed"):
         allowed.add("merge-manifests-machine-lifecycle-test")
+    # Likewise the machine-a-tron manifest needs both per-arch builds, which
+    # skip when no source files changed.
+    if not _read_boolean_output("prepare", prepare, "source_files_changed"):
+        allowed.add("merge-manifests-machine-a-tron")
 
-    if not is_pull_request:
+    if not (is_pull_request or is_merge_group_event):
         allowed.update(CORE_PR_ONLY_JOBS)
 
     repository = environment.get("GITHUB_REPOSITORY")
@@ -447,18 +460,38 @@ def _rest_jobs_allowed_to_skip(
 
     should_run = _workflow_should_run(job_results, "run_rest_ci")
     is_pull_request = _is_pull_request_run(environment)
+    is_merge_group_event = _is_merge_group_event(environment)
+
+    # The Ansible suite runs on its own path filter, so it can be expected
+    # to skip on a pull request that did not touch the Ansible surface —
+    # independently of the REST gate. Outside a pull request the gate
+    # always requests it, so a skip there is an error.
+    ansible_may_skip = False
+    if not _workflow_should_run(job_results, "run_ansible_ci"):
+        if not is_pull_request:
+            raise GateInputError(
+                "`changes.run_ansible_ci` was false outside a pull request"
+            )
+        ansible_may_skip = True
+
     if not should_run:
         if not is_pull_request:
             raise GateInputError(
                 "`changes.run_rest_ci` was false outside a pull request"
             )
-        return set(job_results) - {"changes"}
+        allowed = set(job_results) - {"changes"}
+    elif is_pull_request or is_merge_group_event:
+        # Both reusable build callers are direct gate dependencies; only
+        # the one _not_ expected for this run should be skipped.
+        allowed = {"build-and-push"}
+    else:
+        allowed = {"build-and-push-pr"}
 
-    # Both reusable build callers are direct gate dependencies, but the ref
-    # selects exactly one of them for a given run.
-    if is_pull_request:
-        return {"build-and-push"}
-    return {"build-and-push-pr"}
+    if ansible_may_skip:
+        allowed.add("ansible")
+    else:
+        allowed.discard("ansible")
+    return allowed
 
 
 def result_errors(

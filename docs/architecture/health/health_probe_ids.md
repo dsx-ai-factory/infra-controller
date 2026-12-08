@@ -22,6 +22,68 @@ all specified tests on the host.
 An alert with this ID is placed on a host in case the SKU validation workflow failed.
 The alert will make the host un-allocatable by tenants.
 
+## SPDM attestation health probe identifiers
+
+Attestation alerts are reported under the `attestation` source. Every update
+replaces all of that source's alerts at once, so an alert goes away by not
+being in the next update rather than being cleared on its own. A machine that
+no attestation profile covered raises no coverage alert. It can still raise
+`SpdmAttestationFailed` for attesters an operator named on a trigger.
+
+### `SpdmAttestationFailed`
+
+Indicates that an attester's newest finished SPDM attestation failed. The
+target is the attester ID the machine's BMC reports, such as `HGX_ERoT_GPU_3`,
+so a machine carries one alert per failed attester. The message is the stored
+failure text from the attestation result, followed by the job ID that produced
+it. The `PreventAllocations`
+classification blocks allocation through the default allocation gate.
+
+`FailAttestation` raises the alert even over a stored pass, with the reason
+`Failed by operator`, so the message reads `Failed by operator (job <id>)`.
+Over a stored failure, the stored reason is kept. The stored result stays as
+it was.
+
+It clears when that attester is attested again and passes, when
+`WaiveAttestation` waives the job named in the message, or when a change of
+selection stops including it. Waiving an older job does not clear it, because
+the alert reports the newest finished result. Waiving works even while
+`spdm.enabled` is off; see the
+[SPDM attestation jobs guide](../../design/attestation/spdm-jobs.md).
+
+An operator who names the attesters on a trigger replaces the profile's
+selection, so those attesters are the ones reported until a later scheduling
+decision is recorded. Starting a new job does not
+clear the alert of an attester it selects, because the
+attester's newest finished result is unchanged until that job finishes the
+attester. A missing alert therefore means this probe reports no failure for the
+attester right now, not that the problem is fixed.
+
+### `AttestationNoAttesters`
+
+Indicates that an attestation profile applied to the machine, but its BMC
+offered no eligible attester. The target is
+the machine's hardware class, and
+is absent when no class is recorded. The alert carries no classification and
+does not prevent allocations, because it reports a gap between the profile and
+the hardware rather than a bad result from a device.
+
+### `AttestationPolicyUnsatisfied`
+
+Indicates that an allowlist requirement did not match an eligible attester or
+a denylist excluded all eligible attesters. The message includes the profile
+name, the unsatisfied requirement, and the profile version, followed by the job
+when the attempt created one. The target and classification match
+`AttestationNoAttesters`.
+
+An operator who names the attesters on a trigger raises neither alert. That
+request is answered in its own response, and a regex that selects nothing
+leaves the machine's stored decision and alerts as they were.
+
+A machine can carry this alert alongside `SpdmAttestationFailed` alerts. When
+only some of a profile's patterns matched nothing, the attesters that did match
+are still attested, so a device can then fail.
+
 ## Repair workflow integrations related health probe identifiers
 
 ### `TenantReportedIssue`
@@ -95,7 +157,15 @@ event removes it.
 
 Reports BMC Redfish leak detector observations. The target identifies the
 detector. Warning and critical detector states use the `LeakDetector`
-classification, while a detector that cannot be read uses `SensorFailure`.
+classification. A detector that cannot be read, or whose resource state is
+`UnavailableOffline` or `StandbyOffline`, uses `SensorFailure`. Other
+non-`Enabled` resource states, such as `Disabled`, `Absent`, and `Degraded`,
+are logged and not reported. A `SensorFailure` alert keeps tray leak
+processing from clearing an existing tray leak.
+An aggregate detector, whose resource ID exactly matches an entry in
+`collectors.leak_detector.aggregate_detector_ids` (default `["leakage_aggr"]`),
+is ignored when its chassis exposes individual detectors. If the chassis
+exposes only aggregates, all are reported.
 Configured leak processing can derive tray-level and rack-level alerts with the
 `TrayLeak` and `RackLeak` classifications from these observations.
 
@@ -364,6 +434,24 @@ Indicates that the DHCP server on the DPU is not working. Its meaning depends on
 ### `Fmds`
 
 Indicates that `dpu-agent` could not connect to FMDS or push configuration to it in its latest iteration, and the message contains the error. Only the NVUE path, which DPF uses, reports this probe. On every iteration, the agent connects to the external FMDS that DPF deploys, so the alert also appears when FMDS is down on a host without an instance. The alert prevents allocations but not host state changes, so instance release can proceed.
+
+The agent acknowledges an instance configuration to NICo only after FMDS accepts it, and retries a failed push on every iteration. For an instance that the agent has received from NICo, each status report carries one of these instance configuration versions:
+
+- The version of the last push that FMDS accepted from this agent process.
+- The invalid version `V0-T0`, which matches no instance configuration, when the agent has no accepted version. The agent keeps the accepted version in memory and starts with none. A successful update while the host has no instance clears any accepted version. For subsequent instance metadata, the agent reports `V0-T0` until FMDS accepts it.
+
+The agent's `loop metrics` log includes the reported version as `instance_config_version`. NICo compares the version it holds for the DPU with the current instance configuration version:
+
+- If the versions match, the instance configuration counts as synchronized. This is the case when FMDS accepted the current instance configuration before its pushes began to fail, so a `Ready` instance stays `Ready`.
+- If the versions differ, NICo reports the aggregate `configs_synced` of the instance as `Pending` and shows an instance that would otherwise be `Ready` as `Configuring`, until a push succeeds. While pushes fail, the versions differ in these situations:
+  - The instance configuration changes.
+  - The first push for a new instance fails.
+  - The agent starts while FMDS is unreachable. On DPF, this includes an agent that starts before its FMDS pod is reachable.
+- If NICo holds no version for the DPU, it skips the comparison. NICo records the version only with an instance network configuration acknowledgement, so it holds none when the latest report from the DPU did not acknowledge an instance network configuration. The agent itself omits the version only when it holds no instance metadata and has no accepted version. It holds no instance metadata when NICo sends it no instance, or when it cannot parse the instance that NICo sends and holds none from an earlier fetch.
+
+The acknowledgement tracks what FMDS accepted from this agent process, not what FMDS serves. An external FMDS keeps the metadata in memory. If it restarts and later pushes fail, the agent keeps acknowledging the version accepted before the restart, so the instance can show `Ready` although FMDS no longer has its metadata. Use the alert, not the instance state, to detect an FMDS failure.
+
+A failed push does not hold back the network configuration acknowledgements. NICo does not wait for the instance configuration acknowledgement in any host state transition, so it does not delay instance release. Without an external FMDS, the agent updates its embedded metadata service in process. That update cannot fail, so the agent acknowledges every instance configuration it receives.
 
 ### `Ifreload`
 

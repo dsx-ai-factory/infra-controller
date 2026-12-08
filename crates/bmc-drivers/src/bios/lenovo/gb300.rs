@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected, settings};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings};
 use crate::resources::RedfishResourcesExt as _;
 
 /// Lenovo GB300: AMI firmware whose Grace BIOS registry prefixes enum values
@@ -43,6 +44,10 @@ fn tpm_clear() -> BiosSettings {
     settings([(TPM_OPERATION, json!("TCG006TPMClear"))])
 }
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]))
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for Gb300Bios
 where
@@ -52,6 +57,10 @@ where
         &StandardBios
     }
 
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
+    }
+
     async fn apply(
         &self,
         cx: &OpCx<'_, B>,
@@ -59,8 +68,9 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        cx.stage_bios_attributes(&expected(ATTRIBUTES, &current, profile).attributes)
-            .await
+        let mut settings = expected(ATTRIBUTES, &current, profile, &reserved());
+        settings.attributes.extend(tpm_clear().attributes);
+        cx.stage_bios_attributes(&settings.attributes).await
     }
 
     async fn status(
@@ -70,7 +80,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        Ok(compare(&current, &expected(ATTRIBUTES, &current, profile)))
+        Ok(compare(
+            &current,
+            &expected(ATTRIBUTES, &current, profile, &reserved()),
+        ))
     }
 
     async fn change_uefi_password(
@@ -95,7 +108,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bios::support::assert_apply_requests_tpm_clear;
     use crate::test_support::{Fixture, body, path};
+
+    /// Setup clears the TPM on this platform.
+    #[tokio::test]
+    async fn apply_requests_a_tpm_clear_status_does_not_compare() {
+        assert_apply_requests_tpm_clear(
+            &Gb300Bios,
+            ATTRIBUTES,
+            json!({}),
+            json!({TPM_OPERATION: "TCG006None"}),
+            json!({TPM_OPERATION: "TCG006TPMClear"}),
+        )
+        .await;
+    }
 
     const SYSTEM: &str = "/redfish/v1/Systems/System_0";
     const BIOS: &str = "/redfish/v1/Systems/System_0/Bios";

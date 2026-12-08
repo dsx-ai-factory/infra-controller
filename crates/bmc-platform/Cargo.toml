@@ -41,11 +41,14 @@ serde_json = { workspace = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { features = ["fs"], workspace = true }
+tokio-util = { features = ["compat"], workspace = true }
 version-compare = { workspace = true }
 
 [dev-dependencies]
 carbide-test-support = { path = "../test-support" }
+tempfile = { workspace = true }
+tokio = { features = ["macros", "rt"], workspace = true }
 
 [lints]
 workspace = true

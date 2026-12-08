@@ -3,8 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::sync::Arc;
+
+use carbide_nvlink_domain_controller::{
+    NvLinkDomainStateControllerIO, NvLinkDomainStateHandler, NvLinkDomainStateHandlerServices,
+};
 use rpc::forge;
 use rpc::forge::forge_server::Forge;
+use state_controller::controller::StateController;
+use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request};
 
 use crate::tests::common::api_fixtures::create_test_env;
@@ -15,8 +22,8 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
     sqlx::raw_sql(
         r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
         VALUES ('group', 'topology', '[{"rack_id":"rack","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","cartridge_index":0}]}]');"#,
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","position":0}]}]');"#,
     )
     .execute(&pool)
     .await
@@ -48,6 +55,22 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
         domain
     );
     assert_eq!(domain.members, request.members);
+    let lifecycle = domain.status.as_ref().unwrap().lifecycle.as_ref().unwrap();
+    assert_eq!(lifecycle.state, r#"{"state":"created"}"#);
+    assert!(domain.deleted.is_none());
+    let id = domain.id.as_ref().unwrap().value.parse().unwrap();
+    let snapshot = db::nvlink_domain::lifecycle::find_snapshot(&pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        lifecycle.version,
+        snapshot.controller_state.version.version_string()
+    );
+    assert_eq!(
+        snapshot.controller_state.value,
+        model::nvlink_domain::NvLinkDomainState::Created
+    );
     assert_eq!(
         env.api
             .create_nv_link_domain(Request::new(request.clone()))
@@ -96,6 +119,41 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
         .delete_nv_link_domain(Request::new(lookup.clone()))
         .await
         .unwrap();
+    let deleting = db::nvlink_domain::lifecycle::find_snapshot(&pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(deleting.deleted.is_some());
+    let pending = env
+        .api
+        .get_nv_link_domain(Request::new(lookup.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pending.deleted, deleting.deleted.map(Into::into));
+    assert_eq!(pending.status, domain.status);
+    assert_eq!(
+        env.api
+            .create_nv_link_domain(Request::new(request.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
+
+    let mut controller = StateController::<NvLinkDomainStateControllerIO>::builder()
+        .database(
+            pool.clone(),
+            env.api.work_lock_manager_handle.clone(),
+            &env.api.instrumentation,
+        )
+        .processor_id("domain-api-test".into())
+        .services(Arc::new(NvLinkDomainStateHandlerServices { db_pool: pool }))
+        .state_handler(Arc::new(NvLinkDomainStateHandler))
+        .build_for_manual_iterations(CancellationToken::new())
+        .unwrap();
+    controller.run_single_iteration().await;
+    controller.run_single_iteration().await;
     assert_eq!(
         env.api
             .get_nv_link_domain(Request::new(lookup))
@@ -104,18 +162,28 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
             .code(),
         Code::NotFound
     );
-    // A failed competing create must not leave an orphan declaration behind.
-    assert!(
-        env.api
-            .find_nv_link_domain_ids(Request::new(forge::NvLinkDomainSearchFilter::default()))
-            .await
-            .unwrap()
-            .into_inner()
-            .ids
-            .is_empty()
-    );
-    env.api
+    let replacement = env
+        .api
         .create_nv_link_domain(Request::new(request))
         .await
+        .unwrap()
+        .into_inner();
+    controller.run_single_iteration().await;
+    let observed = env
+        .api
+        .get_nv_link_domain(Request::new(forge::NvLinkDomainRequest {
+            id: replacement.id,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .status
+        .unwrap()
+        .lifecycle
         .unwrap();
+    assert_eq!(observed.state, r#"{"state":"discovering"}"#);
+    assert_eq!(
+        observed.state_reason.unwrap().outcome,
+        forge::ControllerStateOutcome::Transition as i32
+    );
 }

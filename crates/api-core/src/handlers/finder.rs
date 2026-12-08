@@ -335,10 +335,9 @@ async fn search(
         // BMC IP from machine topology; if that IP is also a static/operator machine_interface
         // assignment, classify as StaticBmcIp instead of plain BmcIp.
         BmcIp => {
-            let out = db::machine_topology::find_machine_id_by_bmc_ip(db, ip).await?;
+            let out = db::machine_topology::find_machine_id_by_bmc_ip(db, addr).await?;
             match out {
                 Some(machine_id) => {
-                    let addr: IpAddr = ip.parse()?;
                     let is_static = db::machine_interface_address::find_by_address(db, addr)
                         .await?
                         .is_some_and(|row| {
@@ -406,7 +405,7 @@ async fn search(
                         prefix
                             .gateway
                             .map(|gateway| gateway.to_string())
-                            .unwrap_or("(no gateway)".to_string()),
+                            .unwrap_or_else(|| "(no gateway)".to_string()),
                     ),
                 })
                 .collect());

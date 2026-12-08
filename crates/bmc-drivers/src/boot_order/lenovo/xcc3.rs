@@ -8,7 +8,8 @@ use std::ops::RangeInclusive;
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BiosAttributePattern, BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::Bmc;
 use nv_redfish::schema::computer_system::BootUpdate;
@@ -59,6 +60,10 @@ async fn network_priorities<B: Bmc>(
 impl<B: Bmc> BootOrder<B> for Xcc3BootOrder {
     fn standard(&self) -> &dyn BootOrder<B> {
         &StandardBootOrder
+    }
+
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new([BiosAttributePattern::Prefix(NETWORK_PRIORITY)])
     }
 
     async fn status(

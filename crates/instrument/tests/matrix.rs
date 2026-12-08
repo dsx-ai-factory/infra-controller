@@ -24,7 +24,7 @@ use carbide_instrument::testing::{
     ApproxHistogramSum, CapturedFieldKind, MetricsCapture, capture_logs,
 };
 use carbide_instrument::{
-    Event, LabelValue, LogAt, MetricFamily, MetricKind, Outcome, emit, initialize_counter_series,
+    Event, Instrumentation, LabelValue, LogAt, MetricFamily, MetricKind, Outcome,
 };
 use carbide_test_support::value_scenarios;
 
@@ -84,9 +84,9 @@ fn both_sides_from_one_emit() {
         machine: String,
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(BothSides {
+        metrics.instrumentation().emit(BothSides {
             stage: Stage::Apply,
             outcome: Outcome::Error,
             machine: "machine-1".to_string(),
@@ -142,9 +142,9 @@ fn counter_series_initialization_does_not_emit_the_event() {
         stage: Stage::PreFlight,
         detail: "first real event".to_string(),
     };
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let initialization_logs = capture_logs(|| {
-        assert!(initialize_counter_series(&event));
+        assert!(metrics.instrumentation().initialize_counter_series(&event));
     });
 
     assert!(initialization_logs.is_empty());
@@ -161,7 +161,7 @@ fn counter_series_initialization_does_not_emit_the_event() {
             .contains("carbide_test_matrix_initialized_total{stage=\"pre_flight\"} 0")
     );
 
-    let logs = capture_logs(|| emit(event));
+    let logs = capture_logs(|| metrics.instrumentation().emit(event));
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].message, "initialized counter fired");
     assert_eq!(
@@ -189,11 +189,15 @@ fn non_counter_event_cannot_initialize_a_counter_series() {
         latency: Duration,
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        assert!(!initialize_counter_series(&Histogram {
-            latency: Duration::from_millis(10),
-        }));
+        assert!(
+            !metrics
+                .instrumentation()
+                .initialize_counter_series(&Histogram {
+                    latency: Duration::from_millis(10),
+                })
+        );
     });
 
     assert!(logs.is_empty());
@@ -226,7 +230,7 @@ fn native_context_retains_its_type() {
     }
 
     let logs = capture_logs(|| {
-        emit(NativeContext {
+        Instrumentation::noop().emit(NativeContext {
             ready: true,
             attempt: 3,
             retry_interval_seconds: 30.5,
@@ -271,9 +275,9 @@ fn label_alias_changes_only_the_metric_key() {
         publisher: Stage,
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(AliasedLabel {
+        metrics.instrumentation().emit(AliasedLabel {
             publisher: Stage::Apply,
         });
     });
@@ -315,12 +319,12 @@ fn metric_only_writes_no_log() {
         stage: Stage,
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(Quiet {
+        metrics.instrumentation().emit(Quiet {
             stage: Stage::PreFlight,
         });
-        emit(Quiet {
+        metrics.instrumentation().emit(Quiet {
             stage: Stage::PreFlight,
         });
     });
@@ -351,9 +355,9 @@ fn log_only_registers_no_metric() {
         detail: String,
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(LogOnly {
+        metrics.instrumentation().emit(LogOnly {
             detail: "just words".to_string(),
         });
     });
@@ -395,9 +399,9 @@ fn histogram_records_the_observation_in_declared_units() {
         host: String,
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(CopyFinished {
+        metrics.instrumentation().emit(CopyFinished {
             outcome: Outcome::Ok,
             took: Duration::from_millis(1500),
             host: "10.0.0.5".to_string(),
@@ -452,8 +456,8 @@ fn unit_struct_and_declared_knobs() {
     );
     assert_eq!(<Tick as Event>::COMPONENT, "matrix-test");
 
-    let metrics = MetricsCapture::start();
-    emit(Tick);
+    let metrics = MetricsCapture::owned();
+    metrics.instrumentation().emit(Tick);
     assert_eq!(
         metrics.counter_delta("carbide_test_matrix_unit_total", &[]),
         1.0
@@ -488,12 +492,12 @@ fn per_instance_log_at_override() {
         }
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(CallFinished {
+        metrics.instrumentation().emit(CallFinished {
             outcome: Outcome::Ok,
         });
-        emit(CallFinished {
+        metrics.instrumentation().emit(CallFinished {
             outcome: Outcome::Error,
         });
     });
@@ -562,14 +566,14 @@ fn histogram_units_round_trip() {
         size: u64,
     }
 
-    let metrics = MetricsCapture::start();
-    emit(LagSampled {
+    let metrics = MetricsCapture::owned();
+    metrics.instrumentation().emit(LagSampled {
         took: Duration::from_millis(250),
     });
-    emit(PollSampled {
+    metrics.instrumentation().emit(PollSampled {
         took: Duration::from_micros(1500),
     });
-    emit(PayloadSized { size: 4096 });
+    metrics.instrumentation().emit(PayloadSized { size: 4096 });
 
     for (name, expected_sum) in [
         ("carbide_test_matrix_lag_duration_milliseconds", 250.0),
@@ -588,9 +592,10 @@ fn histogram_units_round_trip() {
 fn red_helper_counts_everything_and_logs_only_failures() {
     use futures_util::FutureExt as _;
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
         let ok: Result<u32, String> = carbide_instrument::red::instrumented(
+            metrics.instrumentation(),
             "matrix_backend",
             "matrix_op",
             std::future::ready(Ok(7)),
@@ -600,6 +605,7 @@ fn red_helper_counts_everything_and_logs_only_failures() {
         assert_eq!(ok, Ok(7));
 
         let failed: Result<u32, String> = carbide_instrument::red::instrumented(
+            metrics.instrumentation(),
             "matrix_backend",
             "matrix_op",
             std::future::ready(Err("boom".to_string())),
@@ -635,7 +641,7 @@ fn red_helper_counts_everything_and_logs_only_failures() {
 /// longer calls still contribute to the overflow bucket, count, and sum.
 #[test]
 fn red_histogram_resolves_slow_calls() {
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let name = "carbide_external_call_duration_milliseconds";
     let labels = &[
         ("backend", "matrix_slow_backend"),
@@ -643,7 +649,13 @@ fn red_histogram_resolves_slow_calls() {
         ("outcome", "error"),
     ];
     for elapsed_ms in [5.0, 20_000.0, 300_000.0, 360_000.0] {
-        carbide_instrument::red::record("matrix_slow_backend", "read", "error", elapsed_ms);
+        carbide_instrument::red::record(
+            metrics.instrumentation(),
+            "matrix_slow_backend",
+            "read",
+            "error",
+            elapsed_ms,
+        );
     }
 
     assert_eq!(metrics.histogram_count_delta(name, labels), 4);
@@ -741,7 +753,7 @@ fn event_identity_renders_through_logfmt() {
     let subscriber = tracing_subscriber::registry().with(layer);
 
     tracing::subscriber::with_default(subscriber, || {
-        emit(LogfmtRendered {
+        Instrumentation::noop().emit(LogfmtRendered {
             outcome: Outcome::Ok,
             machine_id: "machine-1".to_string(),
         });
@@ -824,14 +836,14 @@ fn one_family_backs_two_events() {
         machine: String,
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(FetchFailed {
+        metrics.instrumentation().emit(FetchFailed {
             stage: FamilyStage::Fetch,
             outcome: Outcome::Error,
             url: "https://example.invalid".to_string(),
         });
-        emit(PersistFailed {
+        metrics.instrumentation().emit(PersistFailed {
             stage: FamilyStage::Persist,
             outcome: Outcome::Error,
             machine: "machine-7".to_string(),
@@ -923,8 +935,8 @@ fn a_histogram_family_converts_the_observation() {
     // 250ms recorded in the family's declared milliseconds, not seconds.
     assert!((Event::observation(&event) - 250.0).abs() < f64::EPSILON);
 
-    let metrics = MetricsCapture::start();
-    emit(event);
+    let metrics = MetricsCapture::owned();
+    metrics.instrumentation().emit(event);
     assert!(
         metrics
             .render()
@@ -959,14 +971,15 @@ fn an_absent_optional_context_field_leaves_no_key() {
         always: String,
     }
 
+    let instrumentation = Instrumentation::noop();
     let logs = capture_logs(|| {
-        emit(OptionalContext {
+        instrumentation.emit(OptionalContext {
             outcome: Outcome::Error,
             peer: Some(IpAddr::from([10, 0, 0, 5])),
             error: Some("boom".to_string()),
             always: "here".to_string(),
         });
-        emit(OptionalContext {
+        instrumentation.emit(OptionalContext {
             outcome: Outcome::Ok,
             peer: None,
             error: None,
@@ -996,13 +1009,13 @@ fn an_absent_optional_context_field_leaves_no_key() {
     // Each optional field stands on its own: one being absent says nothing
     // about the other.
     let mixed = capture_logs(|| {
-        emit(OptionalContext {
+        instrumentation.emit(OptionalContext {
             outcome: Outcome::Error,
             peer: Some(IpAddr::from([10, 0, 0, 9])),
             error: None,
             always: "here".to_string(),
         });
-        emit(OptionalContext {
+        instrumentation.emit(OptionalContext {
             outcome: Outcome::Error,
             peer: None,
             error: Some("only the error".to_string()),
@@ -1074,17 +1087,17 @@ fn enum_event_renders_each_variant_with_its_own_fields() {
         Verified {},
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(EnumEvent::Applied {
+        metrics.instrumentation().emit(EnumEvent::Applied {
             host: "host-1".to_string(),
         });
-        emit(EnumEvent::ApplyFailed {
+        metrics.instrumentation().emit(EnumEvent::ApplyFailed {
             outcome: Outcome::Error,
             host: "host-2".to_string(),
             error: "boom".to_string(),
         });
-        emit(EnumEvent::Verified {});
+        metrics.instrumentation().emit(EnumEvent::Verified {});
     });
 
     // `Verified` is metric-only, so only two records.
@@ -1113,7 +1126,11 @@ fn enum_event_renders_each_variant_with_its_own_fields() {
     }
 
     // Zero-series initialization takes any Event, including one variant of an enum.
-    assert!(initialize_counter_series(&EnumEvent::Verified {}));
+    assert!(
+        metrics
+            .instrumentation()
+            .initialize_counter_series(&EnumEvent::Verified {})
+    );
 }
 
 /// A family-backed enum Event: the family owns the metric and its label
@@ -1164,16 +1181,16 @@ fn family_backed_enum_event_shares_one_metric() {
         },
     }
 
-    let metrics = MetricsCapture::start();
+    let metrics = MetricsCapture::owned();
     let logs = capture_logs(|| {
-        emit(GroupA::Ok {
+        metrics.instrumentation().emit(GroupA::Ok {
             host: "h1".to_string(),
         });
-        emit(GroupA::Failed {
+        metrics.instrumentation().emit(GroupA::Failed {
             host: "h2".to_string(),
             error: "boom".to_string(),
         });
-        emit(GroupB::Failed {
+        metrics.instrumentation().emit(GroupB::Failed {
             outcome: Outcome::Error,
             detail: "d".to_string(),
         });
@@ -1273,8 +1290,8 @@ fn histogram_family_enum_records_each_variants_observation() {
             < f64::EPSILON
     );
 
-    let metrics = MetricsCapture::start();
-    emit(failed);
+    let metrics = MetricsCapture::owned();
+    metrics.instrumentation().emit(failed);
     assert!(
         metrics
             .render()
@@ -1381,15 +1398,19 @@ fn a_gauge_event_holds_the_latest_observation() {
         MetricKind::Gauge { unit: "" }
     );
 
-    let metrics = MetricsCapture::start();
-    emit(PoolSizeObserved { members: 7 });
+    let metrics = MetricsCapture::owned();
+    metrics
+        .instrumentation()
+        .emit(PoolSizeObserved { members: 7 });
     assert_eq!(
         metrics.gauge_value("carbide_test_matrix_pool_members", &[]),
         7.0
     );
 
     // A level, not a total: the second emit replaces the first.
-    emit(PoolSizeObserved { members: 3 });
+    metrics
+        .instrumentation()
+        .emit(PoolSizeObserved { members: 3 });
     assert_eq!(
         metrics.gauge_value("carbide_test_matrix_pool_members", &[]),
         3.0
@@ -1425,8 +1446,8 @@ fn a_gauge_converts_through_its_unit_suffix() {
     // 2500ms observed as 2.5 seconds, per the name's suffix.
     assert!((Event::observation(&event) - 2.5).abs() < f64::EPSILON);
 
-    let metrics = MetricsCapture::start();
-    emit(event);
+    let metrics = MetricsCapture::owned();
+    metrics.instrumentation().emit(event);
     assert_eq!(
         metrics.gauge_value("carbide_test_matrix_refresh_window_seconds", &[]),
         2.5

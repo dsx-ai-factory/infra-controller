@@ -14,20 +14,33 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr};
+use std::str::FromStr;
+use std::time::Duration;
 
 use ::rpc::forge as rpc;
+use carbide_resource_pool::{
+    Allocation, FOREGROUND_ATTACHMENT_TIMEOUT, ResourcePoolBackendError, ResourcePoolRegistryError,
+    database_transaction,
+};
+use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::vpc::VpcId;
 use db::resource_pool::ResourcePoolDatabaseError;
-use db::{AnnotatedSqlxError, DatabaseError, ObjectColumnFilter, network_segment};
+use db::vpc::VpcRowLock;
+use db::{DatabaseError, ObjectColumnFilter, network_segment};
 use ipnetwork::IpNetwork;
 use model::network_prefix::NewNetworkPrefix;
 use model::network_segment::{
     NetworkSegment, NetworkSegmentControllerState, NetworkSegmentSearchConfig, NetworkSegmentType,
-    NewNetworkSegment,
+    NewNetworkSegment, VLAN_ALLOCATION_SLOT, VNI_ALLOCATION_SLOT,
 };
+use model::resource_pool::{OwnerType, ResourcePool, ValueType};
+use model::site_prefix::SitePrefixLifecycleState;
 use model::vpc::VpcVirtualizationTypeCapabilities;
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgConnection;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::api::{Api, log_request_data};
@@ -125,6 +138,7 @@ pub(crate) async fn create(
 
     let request = request.into_inner();
 
+    let requested_id = request.id;
     let new_network_segment = NewNetworkSegment::try_from(request)?;
 
     // Only actual ::Tenant segments need to be contained within site
@@ -160,13 +174,178 @@ pub(crate) async fn create(
         }
     }
 
+    let requires_external_preparation =
+        SegmentAllocations::requires_external_preparation(api, new_network_segment.segment_type);
+    // Admission uses the usual database connection and lock waits. The provider
+    // deadline starts after this check, when a reservation can exist.
     let mut txn = api.txn_begin().await?;
-    db::tenant_prefix_overlap::lock_checks(txn.as_mut()).await?;
-
-    let allocate_svi_ip = if let Some(vpc_id) = new_network_segment.vpc_id {
-        let vpcs = db::vpc::find_by(
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    let allocate_svi_ip =
+        validate_creation(api, &mut txn, &new_network_segment, VpcRowLock::None).await?;
+    ensure_requested_id_available(&mut txn, requested_id).await?;
+    let (native_txn, allocations) = if requires_external_preparation {
+        txn.commit().await?;
+        let allocations =
+            match SegmentAllocations::prepare_external(api, &new_network_segment).await {
+                Ok(allocations) => allocations,
+                Err(failure) => {
+                    return Err(failure
+                        .into_create_status(api, requested_id, &new_network_segment)
+                        .await);
+                }
+            };
+        (None, allocations)
+    } else {
+        (
+            Some(txn),
+            SegmentAllocations::entity_transaction(&new_network_segment),
+        )
+    };
+    let segment_id = new_network_segment.id;
+    let mut committing = false;
+    let completion = async {
+        let (mut txn, allocate_svi_ip) = match native_txn {
+            Some(txn) => (txn, allocate_svi_ip),
+            None => {
+                let mut txn = database_transaction(&api.database_connection).await?;
+                db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+                let allocate_svi_ip =
+                    validate_creation(api, &mut txn, &new_network_segment, VpcRowLock::Mutation)
+                        .await?;
+                (txn, allocate_svi_ip)
+            }
+        };
+        if requires_external_preparation {
+            ensure_requested_id_available(&mut txn, requested_id).await?;
+        }
+        let network_segment = save_validated_segment(
+            api,
             &mut txn,
+            new_network_segment,
+            false,
+            allocate_svi_ip,
+            &allocations,
+        )
+        .await?;
+        let prefixes = network_segment
+            .prefixes
+            .iter()
+            .map(|prefix| prefix.prefix)
+            .collect::<Vec<_>>();
+        db::dns::ensure_reverse_zones(&prefixes, &mut txn).await?;
+        committing = true;
+        txn.commit().await?;
+        Ok::<_, CarbideError>(network_segment)
+    };
+    let result = if requires_external_preparation {
+        allocations.complete(api, completion).await
+    } else {
+        completion.await
+    };
+    match result {
+        Ok(segment) => Ok(Response::new(segment.into())),
+        Err(error) => {
+            allocations.cancel(api).await;
+            let mut status = Status::from(error);
+            if requested_id.is_none()
+                && (committing
+                    || matches!(
+                        status.code(),
+                        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+                    ))
+            {
+                // A commit can finish after the RPC is interrupted. Give the caller the ID
+                // it otherwise receives only in a successful create response.
+                let mitigation = format!(
+                    "Check whether network segment {segment_id} was created before retrying. Use this same segment ID if you retry."
+                );
+                crate::errors::insert_ascii_metadata(
+                    &mut status,
+                    "nico-error-mitigation",
+                    &mitigation,
+                );
+            }
+            Err(status)
+        }
+    }
+}
+
+/// Bound connection acquisition and SQL together when completing a provider-backed create.
+pub(crate) async fn segment_sql_until<T>(
+    api: &Api,
+    deadline: Instant,
+    operation: &'static str,
+    sql: impl Future<Output = CarbideResult<T>>,
+) -> CarbideResult<T> {
+    match api
+        .cancel_token
+        .run_until_cancelled(tokio::time::timeout_at(deadline, sql))
+        .await
+    {
+        Some(Ok(Err(error))) if error.pg_sqlstate().as_deref() == Some("57014") => {
+            // PostgreSQL uses the same code for a statement timeout and an operator cancellation.
+            tracing::warn!(operation, %error, "PostgreSQL cancelled the segment database operation");
+            Err(ResourcePoolBackendError::DeadlineExceeded { operation }.into())
+        }
+        Some(Ok(result)) => result,
+        Some(Err(_)) => Err(ResourcePoolBackendError::DeadlineExceeded { operation }.into()),
+        None => Err(ResourcePoolBackendError::Cancelled { operation }.into()),
+    }
+}
+
+/// A caller-supplied ID identifies a duplicate only once its segment has committed.
+async fn ensure_requested_id_available(
+    txn: &mut db::Transaction<'_>,
+    requested_id: Option<NetworkSegmentId>,
+) -> CarbideResult<()> {
+    if let Some(id) = requested_id
+        && db::network_segment::segment_id_exists(txn.as_mut(), id).await?
+    {
+        return Err(CarbideError::AlreadyFoundError {
+            kind: "NetworkSegment",
+            id: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Check public VPC, SitePrefix, and persistence rules under the overlap lock.
+/// Returns whether this VPC/segment combination needs SVI allocation.
+async fn validate_creation(
+    api: &Api,
+    txn: &mut db::Transaction<'_>,
+    ns: &NewNetworkSegment,
+    row_lock: VpcRowLock,
+) -> CarbideResult<bool> {
+    if ns.segment_type == NetworkSegmentType::Tenant
+        && !api.runtime_config.site_fabric_prefixes.is_empty()
+    {
+        // A rolling config change can retire a root still present in this
+        // replica's allowlist. Lock its persisted coverage through insertion.
+        db::site_prefix::lock_operator_managed_site_prefix_attachments(txn).await?;
+        for prefix in &ns.prefixes {
+            let roots = db::site_prefix::find_legacy_operator_managed_for_vpc_prefix_attachment(
+                txn,
+                prefix.prefix,
+            )
+            .await?;
+            if !roots
+                .iter()
+                .any(|root| root.status.lifecycle_state == SitePrefixLifecycleState::Ready)
+            {
+                return Err(CarbideError::FailedPrecondition(format!(
+                    "the network prefix {} has no ready containing operator-managed SitePrefix",
+                    prefix.prefix
+                )));
+            }
+        }
+    }
+
+    let allocate_svi_ip = if let Some(vpc_id) = ns.vpc_id {
+        let vpcs = db::vpc::find_by_with_lock(
+            txn,
             ObjectColumnFilter::One(db::vpc::IdColumn, &vpc_id),
+            row_lock,
         )
         .await?;
 
@@ -180,27 +359,40 @@ pub(crate) async fn create(
         // and SVI allocation are both expressed as capability checks
         // on the VPC's virtualization type; see `model::vpc::capability`.
         virtualization_type
-            .ensure_supports_segment(&new_network_segment)
+            .ensure_supports_segment(ns)
             .map_err(CarbideError::from)?;
-        virtualization_type.allocates_svi_for(&new_network_segment)
+        virtualization_type.allocates_svi_for(ns)
     } else {
         false
     };
 
-    if let Some(vpc_id) = new_network_segment.vpc_id {
-        let prefixes = new_network_segment
+    if let Some(vpc_id) = ns.vpc_id {
+        let prefixes = ns
             .prefixes
             .iter()
             .map(|prefix| prefix.prefix)
             .collect::<Vec<_>>();
-        reject_vpc_prefix_overlaps(&mut txn, &prefixes, Some(vpc_id)).await?;
+        reject_vpc_prefix_overlaps(txn, &prefixes, Some(vpc_id)).await?;
     }
 
-    let network_segment = save(api, &mut txn, new_network_segment, false, allocate_svi_ip).await?;
+    validate_segment_persistence(txn, ns).await?;
+    Ok(allocate_svi_ip)
+}
 
-    txn.commit().await?;
-
-    Ok(Response::new(network_segment.into()))
+/// The database accepts a supplied gateway only strictly inside an IPv4 prefix.
+/// Create allows an omitted gateway. Add-prefix requires one for IPv4.
+fn validate_gateway(prefix: IpNetwork, gateway: IpAddr) -> CarbideResult<()> {
+    if !prefix.is_ipv4() {
+        return Err(CarbideError::InvalidArgument(
+            "gateway is not accepted for an IPv6 prefix".into(),
+        ));
+    }
+    if prefix.prefix() == 32 || !prefix.contains(gateway) {
+        return Err(CarbideError::InvalidArgument(
+            "an IPv4 prefix requires an IPv4 gateway within the prefix".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Checks CIDR syntax, reservation and gateway/relay fields before opening a
@@ -225,7 +417,7 @@ fn parse_added_prefix(
             "prefix must not have host bits set".to_string(),
         ));
     }
-    // PostgreSQL requires strict gateway containment; a /32 equals its gateway.
+    // An added IPv4 prefix requires a gateway, which cannot fit inside a /32.
     if prefix.is_ipv4() && prefix.prefix() == 32 {
         return Err(CarbideError::InvalidArgument(
             "an IPv4 prefix must be shorter than /32 to contain its gateway".to_string(),
@@ -242,19 +434,14 @@ fn parse_added_prefix(
         .map(str::parse)
         .transpose()
         .map_err(|_| CarbideError::InvalidArgument("invalid gateway address".to_string()))?;
-    match (prefix.is_ipv4(), gateway) {
-        (true, Some(address)) if address.is_ipv4() && prefix.contains(address) => {}
-        (true, _) => {
+    match gateway {
+        Some(address) => validate_gateway(prefix, address)?,
+        None if prefix.is_ipv4() => {
             return Err(CarbideError::InvalidArgument(
-                "an IPv4 prefix requires an IPv4 gateway within the prefix".to_string(),
+                "an IPv4 prefix requires an IPv4 gateway within the prefix".to_owned(),
             ));
         }
-        (false, Some(_)) => {
-            return Err(CarbideError::InvalidArgument(
-                "gateway is not accepted for an IPv6 prefix".to_string(),
-            ));
-        }
-        (false, None) => {}
+        None => {}
     }
     // DHCP advertises this as the client router. /31 point-to-point links use
     // both endpoints, but ordinary IPv4 networks cannot use either as a gateway.
@@ -304,7 +491,7 @@ pub(crate) async fn add_prefix(
     let mut txn = api.txn_begin().await?;
     // Read only after `lock_checks`: another prefix writer must not commit an
     // overlap between the probe and insert, or leave this request a stale family.
-    db::tenant_prefix_overlap::lock_checks(txn.as_mut()).await?;
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     let segment = db::network_segment::find_by(
         &mut txn,
         ObjectColumnFilter::One(network_segment::IdColumn, &segment_id),
@@ -386,10 +573,10 @@ pub(crate) async fn add_prefix(
             // Keep backstop constraints diagnostic even for writers outside the
             // overlap guard. The normal range/family probes reject first.
             let constraint = match &error {
-                DatabaseError::Sqlx(AnnotatedSqlxError {
-                    source: sqlx::Error::Database(error),
-                    ..
-                }) => error.constraint(),
+                DatabaseError::Sqlx(error) => error
+                    .source
+                    .as_database_error()
+                    .and_then(|error| error.constraint()),
                 _ => None,
             };
             if db::network_prefix::is_overlap_constraint(constraint) {
@@ -429,7 +616,7 @@ pub(crate) async fn attach_to_vpc(
     let vpc_id = vpc_id.ok_or(CarbideError::MissingArgument("vpc_id"))?;
 
     let mut txn = api.txn_begin().await?;
-    db::tenant_prefix_overlap::lock_checks(txn.as_mut()).await?;
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
 
     let vpcs = db::vpc::find_by_with_lock(
         txn.as_mut(),
@@ -505,7 +692,7 @@ pub(crate) async fn delete(
     // Read the prefix list after any append commits, so deletion removes every
     // reverse zone rather than acting on a pre-append snapshot. Reuse the
     // existing overlap lock/order; deletes also wait for its site-wide readers.
-    db::tenant_prefix_overlap::lock_checks(txn.as_mut()).await?;
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
 
     let mut segments = db::network_segment::find_by(
         &mut txn,
@@ -527,9 +714,8 @@ pub(crate) async fn delete(
 
     db::network_segment::mark_as_deleted(&segment, &mut txn).await?;
 
-    // A network's reverse-DNS zone exists only because the network does, so it
-    // is dropped with the segment -- the inverse of the create-time hook in
-    // `save`.
+    // Release the reverse zones created by ensure_reverse_zones when this
+    // segment was saved. Other segments can still share a zone.
     let prefixes = segment
         .prefixes
         .iter()
@@ -578,9 +764,8 @@ pub(crate) async fn find_state_histories(
         );
     }
 
-    let mut txn = api.txn_begin().await?;
     let results = db::state_history::find_by_object_ids(
-        &mut txn,
+        api.pg_pool(),
         db::state_history::StateHistoryTableId::NetworkSegment,
         &segment_ids,
     )
@@ -596,84 +781,69 @@ pub(crate) async fn find_state_histories(
         );
     }
 
-    txn.commit().await?;
     Ok(tonic::Response::new(response))
 }
 
-/// `save` is the single-segment persistence path used by the
-/// `CreateNetworkSegment` handler. It writes the segment, performs its resource
-/// allocations, and creates every reverse-DNS zone derived from the persisted
-/// prefixes before the caller commits. The segment and its zones therefore
-/// become visible together, and a zone failure rolls the segment back as well.
-/// These rows support rollback to zone-backed DNS; derived PTR lookup ignores
-/// them and does not claim authority over their reverse zones.
-///
-/// Startup uses [`save_without_reverse_zones`] instead. It persists every
-/// configured segment first, resolves config drift through the stored
-/// `network_def.segment_id` links, then acquires the complete sorted zone-lock
-/// set once before creating any missing zones.
-pub(crate) async fn save(
+/// Validate and save a startup segment as Ready. The caller holds the overlap lock
+/// and creates the reverse zones for everything saved in its transaction.
+pub(crate) async fn save_initial_segment(
     api: &Api,
-    txn: &mut PgTransaction<'_>,
+    txn: &mut db::Transaction<'_>,
     ns: NewNetworkSegment,
-    set_to_ready: bool,
     allocate_svi_ip: bool,
+    allocations: &SegmentAllocations<'_>,
 ) -> Result<NetworkSegment, CarbideError> {
-    let network_segment =
-        save_without_reverse_zones(api, txn, ns, set_to_ready, allocate_svi_ip).await?;
-    let prefixes = network_segment
-        .prefixes
-        .iter()
-        .map(|network_prefix| network_prefix.prefix)
-        .collect::<Vec<_>>();
-    db::dns::ensure_reverse_zones(&prefixes, txn).await?;
-    Ok(network_segment)
+    validate_segment_persistence(txn, &ns).await?;
+    save_validated_segment(api, txn, ns, true, allocate_svi_ip, allocations).await
 }
 
-/// `save_without_reverse_zones` performs the segment write, resource-pool
-/// allocations, and optional SVI allocation without updating DNS.
-///
-/// [`save`] follows it immediately with one segment's DNS update.
-/// [`crate::db_init::create_initial_networks`] uses it for configured segments
-/// and the static-assignments anchor so startup can update all reverse zones
-/// once, in the same transaction and with a stable lock order. Any other caller
-/// must arrange the matching DNS update before committing.
-///
-/// Callers hold the overlap transaction lock through validation and persistence.
-pub(crate) async fn save_without_reverse_zones(
+/// Persist a validated segment and its allocations in the same transaction.
+/// The caller updates reverse DNS before committing.
+async fn save_validated_segment(
     api: &Api,
-    txn: &mut PgTransaction<'_>,
+    txn: &mut db::Transaction<'_>,
     mut ns: NewNetworkSegment,
     set_to_ready: bool,
     allocate_svi_ip: bool,
+    allocations: &SegmentAllocations<'_>,
 ) -> Result<NetworkSegment, CarbideError> {
-    if let Some(domain_id) = ns.subdomain_id {
-        db::dns::domain::lock_live_for_reference(txn.as_mut(), domain_id).await?;
-    }
-
-    let prefixes = ns
-        .prefixes
-        .iter()
-        .map(|prefix| prefix.prefix)
-        .collect::<Vec<_>>();
-    for prefix in &prefixes {
-        if !db::network_prefix::containing_prefix(txn.as_mut(), &prefix.to_string())
-            .await?
-            .is_empty()
-        {
-            return Err(CarbideError::InvalidArgument(
-                "prefix overlaps with an existing one".to_string(),
+    match (ns.segment_type, &allocations.overlay) {
+        (NetworkSegmentType::Underlay, None) => {}
+        (
+            _,
+            Some(OverlayAllocations {
+                network_segment_id,
+                prepared,
+            }),
+        ) if ns.segment_type != NetworkSegmentType::Underlay && *network_segment_id == ns.id => {
+            ns.vlan_id = Some(
+                allocate_segment_value(
+                    api,
+                    &ns,
+                    &api.common_pools.ethernet.pool_vlan_id,
+                    VLAN_ALLOCATION_SLOT,
+                    txn,
+                    prepared.as_ref().map(|pair| &pair.vlan),
+                )
+                .await?,
+            );
+            ns.vni = Some(
+                allocate_segment_value(
+                    api,
+                    &ns,
+                    &api.common_pools.ethernet.pool_vni,
+                    VNI_ALLOCATION_SLOT,
+                    txn,
+                    prepared.as_ref().map(|pair| &pair.vni),
+                )
+                .await?,
+            );
+        }
+        _ => {
+            return Err(CarbideError::internal(
+                "network segment allocations do not match the segment being saved".to_owned(),
             ));
         }
-    }
-    // Configured networks also need these checks: scoped prefixes must not
-    // overlap direct prefixes. Bootstrap still permits global VPC parents;
-    // the RPC's attached-segment rule above is intentionally stricter.
-    reject_vpc_prefix_overlaps(txn.as_mut(), &prefixes, None).await?;
-
-    if ns.segment_type != NetworkSegmentType::Underlay {
-        ns.vlan_id = Some(allocate_vlan_id(api, txn, &ns.name).await?);
-        ns.vni = Some(allocate_vni(api, txn, &ns.name).await?);
     }
     let initial_state = if set_to_ready {
         NetworkSegmentControllerState::Ready
@@ -682,10 +852,14 @@ pub(crate) async fn save_without_reverse_zones(
     };
     let mut network_segment = match db::network_segment::persist(ns, txn, initial_state).await {
         Ok(segment) => segment,
-        Err(DatabaseError::Sqlx(AnnotatedSqlxError {
-            source: sqlx::Error::Database(e),
-            ..
-        })) if db::network_prefix::is_overlap_constraint(e.constraint()) => {
+        Err(DatabaseError::Sqlx(error))
+            if db::network_prefix::is_overlap_constraint(
+                error
+                    .source
+                    .as_database_error()
+                    .and_then(|error| error.constraint()),
+            ) =>
+        {
             return Err(CarbideError::InvalidArgument(
                 "prefix overlaps with an existing one".to_string(),
             ));
@@ -716,103 +890,567 @@ pub(crate) async fn save_without_reverse_zones(
     Ok(network_segment)
 }
 
-/// Allocate a value from the vni resource pool.
-///
-/// If the pool exists but is empty or has en error, return that.
-async fn allocate_vni(
-    api: &Api,
-    txn: &mut PgConnection,
-    owner_id: &str,
-) -> Result<i32, CarbideError> {
-    match db::resource_pool::allocate(
-        &api.common_pools.ethernet.pool_vni,
-        txn,
-        model::resource_pool::OwnerType::NetworkSegment,
-        owner_id,
-        None,
-    )
-    .await
-    {
-        Ok(val) => Ok(val),
-        Err(
-            error @ ResourcePoolDatabaseError::ResourcePool(
-                model::resource_pool::ResourcePoolError::Empty,
-            ),
-        ) => {
-            db::resource_pool::emit_allocation_failure(
-                &api.instrumentation,
-                api.common_pools.ethernet.pool_vni.value_type,
-                owner_id,
-                false,
-                "vni",
-                &error,
-            );
-            Err(CarbideError::ResourceExhausted("pool vni".to_string()))
+/// Checks persisted prefixes and the forward domain under the overlap lock.
+/// Remote RPC creation runs this before provider work and repeats it at save.
+pub(crate) async fn validate_segment_persistence(
+    txn: &mut db::Transaction<'_>,
+    ns: &NewNetworkSegment,
+) -> CarbideResult<()> {
+    if let Some(domain_id) = ns.subdomain_id {
+        db::dns::domain::lock_live_for_reference(txn.as_mut(), domain_id).await?;
+    }
+
+    let mut prefixes = Vec::with_capacity(ns.prefixes.len());
+    for prefix in &ns.prefixes {
+        if let Some(gateway) = prefix.gateway {
+            validate_gateway(prefix.prefix, gateway)?;
         }
-        Err(err) => {
-            db::resource_pool::emit_allocation_failure(
-                &api.instrumentation,
-                api.common_pools.ethernet.pool_vni.value_type,
-                owner_id,
-                false,
-                "vni",
-                &err,
-            );
-            Err(err.into())
+        prefixes.push(prefix.prefix);
+        if !db::network_prefix::containing_prefix(txn.as_mut(), &prefix.prefix.to_string())
+            .await?
+            .is_empty()
+        {
+            return Err(CarbideError::InvalidArgument(
+                "prefix overlaps with an existing one".to_string(),
+            ));
+        }
+    }
+    // Configured networks also need these checks: scoped prefixes must not
+    // overlap direct prefixes. Bootstrap still permits global VPC parents;
+    // the RPC's attached-segment rule above is intentionally stricter.
+    reject_vpc_prefix_overlaps(txn.as_mut(), &prefixes, None).await?;
+
+    Ok(())
+}
+
+/// Holds the VLAN and VNI reservations used to save a segment. Dropping a pair
+/// leaves its saved requests for recovery after their attachment deadlines.
+/// Underlay does not request values from either pool.
+pub(crate) struct SegmentAllocations<'a> {
+    overlay: Option<OverlayAllocations<'a>>,
+}
+
+struct OverlayAllocations<'a> {
+    network_segment_id: NetworkSegmentId,
+    prepared: Option<PreparedOverlayAllocations<'a>>,
+}
+
+struct PreparedOverlayAllocations<'a> {
+    vlan: Allocation<'a, i16>,
+    vni: Allocation<'a, i32>,
+    completion_deadline: Instant,
+}
+
+// Final attachment and configured startup SQL phases use the same five-second cap.
+pub(crate) const SEGMENT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
+// Both registry reads and provider preparations share the attachment window,
+// leaving SEGMENT_COMPLETION_TIMEOUT for the final transaction.
+const SEGMENT_PREPARATION_TIMEOUT: Duration =
+    FOREGROUND_ATTACHMENT_TIMEOUT.saturating_sub(SEGMENT_COMPLETION_TIMEOUT);
+const SEGMENT_PREPARATION_OPERATION: &str = "network segment allocation preparation";
+
+/// Retains the exhausted pool for the RPC diagnostic and startup cleanup check.
+#[derive(Debug)]
+pub(crate) struct SegmentPreparationError<'a> {
+    pub(crate) error: CarbideError,
+    pub(crate) exhausted_pool: Option<&'a str>,
+}
+
+impl SegmentPreparationError<'_> {
+    /// A competing create can commit after admission. Check its segment ID before
+    /// reporting a slot conflict. A pending reservation alone keeps its original status.
+    async fn into_create_status(
+        self,
+        api: &Api,
+        requested_id: Option<NetworkSegmentId>,
+        ns: &NewNetworkSegment,
+    ) -> Status {
+        if let Some(id) = requested_id
+            && self.error.is_pool_owner_slot_conflict()
+        {
+            let lookup =
+                async {
+                    let mut txn = database_transaction(&api.database_connection).await?;
+                    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+                    match ensure_requested_id_available(&mut txn, Some(id)).await {
+                        Err(duplicate @ CarbideError::AlreadyFoundError { .. }) => {
+                            // Check the committed winner in the same order as admission.
+                            // A pending reservation has no segment or prefix to compare.
+                            let conflict =
+                                match validate_creation(api, &mut txn, ns, VpcRowLock::Mutation)
+                                    .await
+                                {
+                                    Ok(_) => duplicate,
+                                    Err(error @ CarbideError::DBError(_)) => return Err(error),
+                                    Err(admission_error) => admission_error,
+                                };
+                            return Ok(Some(conflict));
+                        }
+                        result => result?,
+                    }
+                    txn.commit().await?;
+                    Ok(None)
+                };
+            let deadline = Instant::now() + SEGMENT_COMPLETION_TIMEOUT;
+            match segment_sql_until(api, deadline, "network segment ID lookup", lookup).await {
+                Ok(Some(error)) | Err(error @ CarbideError::ResourcePoolCancelled { .. }) => {
+                    return error.into();
+                }
+                Err(error) => {
+                    tracing::warn!(%id, %error, "Could not confirm a duplicate network segment ID after an allocation conflict")
+                }
+                Ok(None) => {}
+            }
+        }
+        let mut status = Status::from(self.error);
+        if let Some(pool) = self.exhausted_pool {
+            let text = status
+                .metadata()
+                .get("nico-error-text")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_else(|| status.message());
+            let text = format!("resource pool `{pool}`: {text}");
+            crate::errors::insert_ascii_metadata(&mut status, "nico-error-text", &text);
+        }
+        status
+    }
+}
+
+impl From<CarbideError> for SegmentPreparationError<'_> {
+    fn from(error: CarbideError) -> Self {
+        Self {
+            error,
+            exhausted_pool: None,
         }
     }
 }
 
-/// Allocate a value from the vlan id resource pool.
-///
-/// If the pool exists but is empty or has en error, return that.
-async fn allocate_vlan_id(
-    api: &Api,
-    txn: &mut PgConnection,
-    owner_id: &str,
-) -> Result<i16, CarbideError> {
-    match db::resource_pool::allocate(
-        &api.common_pools.ethernet.pool_vlan_id,
-        txn,
-        model::resource_pool::OwnerType::NetworkSegment,
-        owner_id,
-        None,
-    )
-    .await
-    {
-        Ok(val) => Ok(val),
-        Err(
-            error @ ResourcePoolDatabaseError::ResourcePool(
-                model::resource_pool::ResourcePoolError::Empty,
-            ),
-        ) => {
-            db::resource_pool::emit_allocation_failure(
-                &api.instrumentation,
-                api.common_pools.ethernet.pool_vlan_id.value_type,
-                owner_id,
-                false,
-                "vlan_id",
-                &error,
-            );
-            Err(CarbideError::ResourceExhausted("pool vlan_id".to_string()))
+impl From<SegmentPreparationError<'_>> for CarbideError {
+    fn from(failure: SegmentPreparationError<'_>) -> Self {
+        failure.error
+    }
+}
+
+impl<'a> SegmentAllocations<'a> {
+    /// An overlay needs preparation if either its VLAN or its VNI is reserved
+    /// outside the segment transaction. An uncached pool can resolve only to Integrated.
+    pub(crate) fn requires_external_preparation(
+        api: &Api,
+        segment_type: NetworkSegmentType,
+    ) -> bool {
+        segment_type != NetworkSegmentType::Underlay
+            && [
+                api.common_pools.ethernet.pool_vlan_id.name(),
+                api.common_pools.ethernet.pool_vni.name(),
+            ]
+            .into_iter()
+            .any(|name| {
+                api.resource_pool_registry
+                    .get(name)
+                    .is_some_and(|pool| pool.backend.requires_external_preparation())
+            })
+    }
+
+    /// Prepare the overlay reservations after external admission releases its transaction.
+    pub(crate) async fn prepare_external(
+        api: &'a Api,
+        ns: &NewNetworkSegment,
+    ) -> Result<Self, SegmentPreparationError<'a>> {
+        Self::prepare_with_timeout(api, ns, SEGMENT_PREPARATION_TIMEOUT).await
+    }
+
+    /// Shorten the pair budget in tests while using the normal provider transport and cleanup.
+    #[cfg(test)]
+    pub(crate) async fn prepare_with_test_timeout(
+        api: &'a Api,
+        ns: &NewNetworkSegment,
+        timeout: Duration,
+    ) -> Result<Self, SegmentPreparationError<'a>> {
+        Self::prepare_with_timeout(api, ns, timeout).await
+    }
+
+    async fn prepare_with_timeout(
+        api: &'a Api,
+        ns: &NewNetworkSegment,
+        timeout: Duration,
+    ) -> Result<Self, SegmentPreparationError<'a>> {
+        let deadline = Instant::now() + timeout;
+        let cancel = api.cancel_token.child_token();
+        let preparation =
+            Self::prepare_pair(api, ns, &cancel, deadline + SEGMENT_COMPLETION_TIMEOUT);
+        tokio::pin!(preparation);
+        let interruption = tokio::select! {
+            biased;
+            _ = api.cancel_token.cancelled() => ResourcePoolBackendError::Cancelled {
+                operation: SEGMENT_PREPARATION_OPERATION,
+            },
+            _ = tokio::time::sleep_until(deadline) => ResourcePoolBackendError::DeadlineExceeded {
+                operation: SEGMENT_PREPARATION_OPERATION,
+            },
+            result = &mut preparation => return result,
+        };
+        cancel.cancel();
+        // Let both slots record cancellation within one final SQL window. If SQL
+        // stays blocked, recovery expires the saved foreground requests by ID.
+        let cleanup = async {
+            match preparation.await {
+                Ok(unused) => unused.cancel(api).await,
+                Err(failure) if failure.exhausted_pool.is_some() => return Some(failure),
+                Err(_) => {}
+            }
+            None
+        };
+        let cleanup_deadline = deadline.min(Instant::now()) + SEGMENT_COMPLETION_TIMEOUT;
+        match tokio::time::timeout_at(cleanup_deadline, cleanup).await {
+            // Startup can wait for the specific pool if preparation observed a
+            // shortage just before its cleanup ran into the deadline.
+            Ok(Some(shortage)) if !api.cancel_token.is_cancelled() => return Err(shortage),
+            Err(_) => {
+                tracing::warn!(network_segment_id = %ns.id, "Cleanup timed out for network segment reservations")
+            }
+            _ => {}
         }
-        Err(err) => {
-            db::resource_pool::emit_allocation_failure(
-                &api.instrumentation,
-                api.common_pools.ethernet.pool_vlan_id.value_type,
-                owner_id,
-                false,
-                "vlan_id",
-                &err,
-            );
-            Err(err.into())
+        Err(CarbideError::from(interruption).into())
+    }
+
+    async fn prepare_pair(
+        api: &'a Api,
+        ns: &NewNetworkSegment,
+        cancel: &CancellationToken,
+        completion_deadline: Instant,
+    ) -> Result<Self, SegmentPreparationError<'a>> {
+        let vlan = prepare_segment_allocation(
+            api,
+            ns,
+            &api.common_pools.ethernet.pool_vlan_id,
+            VLAN_ALLOCATION_SLOT,
+            cancel,
+        )
+        .await
+        .map_err(|error| SegmentPreparationError {
+            exhausted_pool: error
+                .is_pool_exhausted()
+                .then_some(api.common_pools.ethernet.pool_vlan_id.name()),
+            error,
+        })?;
+        // Check a provider VLAN before requesting a VNI. Integrated assigns its
+        // value later, in the transaction that saves the segment.
+        let vlan_validation = vlan
+            .value()
+            .map(|value| validate_vlan_assignment(*value, vlan.route_target_policy()))
+            .transpose();
+        if let Err(error) = vlan_validation {
+            if let Err(cleanup_error) = vlan.cancel(&api.database_connection).await {
+                tracing::error!(
+                    network_segment_id = %ns.id, slot = VLAN_ALLOCATION_SLOT,
+                    error = %cleanup_error, "could not cancel invalid segment VLAN allocation",
+                );
+            }
+            return Err(error.into());
+        }
+        let vni = match prepare_segment_allocation(
+            api,
+            ns,
+            &api.common_pools.ethernet.pool_vni,
+            VNI_ALLOCATION_SLOT,
+            cancel,
+        )
+        .await
+        {
+            Ok(vni) => vni,
+            Err(error) => {
+                // Keep the VNI error even if the VLAN stays locked through the
+                // last cleanup window. Recovery can cancel that original VLAN by ID.
+                match tokio::time::timeout_at(
+                    completion_deadline,
+                    vlan.cancel(&api.database_connection),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(cleanup_error)) => tracing::error!(
+                        network_segment_id = %ns.id, error = %cleanup_error,
+                        "Could not cancel segment VLAN after VNI preparation failed",
+                    ),
+                    Err(_) => tracing::warn!(
+                        network_segment_id = %ns.id,
+                        "Cleanup timed out for segment VLAN after VNI preparation failed",
+                    ),
+                }
+                return Err(SegmentPreparationError {
+                    exhausted_pool: error
+                        .is_pool_exhausted()
+                        .then_some(api.common_pools.ethernet.pool_vni.name()),
+                    error,
+                });
+            }
+        };
+        let validation = vni
+            .value()
+            .map(|value| super::vni::validate(*value, vni.route_target_policy()))
+            .transpose();
+        let allocations = Self {
+            overlay: Some(OverlayAllocations {
+                network_segment_id: ns.id,
+                prepared: Some(PreparedOverlayAllocations {
+                    vlan,
+                    vni,
+                    completion_deadline,
+                }),
+            }),
+        };
+        if let Err(error) = validation {
+            allocations.cancel(api).await;
+            return Err(error.into());
+        }
+        Ok(allocations)
+    }
+
+    pub(crate) fn underlay() -> Self {
+        Self { overlay: None }
+    }
+
+    /// Select and allocate each slot only when saving in the entity transaction.
+    /// Admission and VLAN failures precede any VNI lookup on this path.
+    pub(crate) fn entity_transaction(ns: &NewNetworkSegment) -> Self {
+        Self {
+            overlay: (ns.segment_type != NetworkSegmentType::Underlay).then_some(
+                OverlayAllocations {
+                    network_segment_id: ns.id,
+                    prepared: None,
+                },
+            ),
         }
     }
+
+    /// Shares the final SQL policy between API and configured creation. The
+    /// conservative deadline starts before the first registry lookup, so final
+    /// attachment cannot use time already spent preparing either value. If the
+    /// deadline passes after COMMIT is sent, callers that supplied an ID can
+    /// look it up. A generated ID may be unavailable after a lost response.
+    /// A committed attachment protects its allocation from cancellation.
+    pub(crate) async fn complete<T>(
+        &self,
+        api: &Api,
+        completion: impl Future<Output = CarbideResult<T>>,
+    ) -> CarbideResult<T> {
+        let transaction_deadline = Instant::now() + SEGMENT_COMPLETION_TIMEOUT;
+        let deadline = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.prepared.as_ref())
+            .map(|prepared| prepared.completion_deadline)
+            .map_or(transaction_deadline, |deadline| {
+                deadline.min(transaction_deadline)
+            });
+        segment_sql_until(
+            api,
+            deadline,
+            "network segment creation completion",
+            completion,
+        )
+        .await
+    }
+
+    /// Best-effort cancellation preserves each cleanup failure's segment and slot.
+    /// The saved foreground deadlines let recovery finish if this caller is dropped.
+    pub(crate) async fn cancel(&self, api: &Api) {
+        if let Some(OverlayAllocations {
+            network_segment_id,
+            prepared: Some(PreparedOverlayAllocations { vlan, vni, .. }),
+        }) = &self.overlay
+        {
+            let log_failure = |slot, result| {
+                if let Err(error) = result {
+                    tracing::error!(%network_segment_id, slot, %error, "could not save cancellation of segment allocation");
+                }
+            };
+            let (vlan, vni) = tokio::join!(
+                vlan.cancel(&api.database_connection),
+                vni.cancel(&api.database_connection),
+            );
+            log_failure(VLAN_ALLOCATION_SLOT, vlan);
+            log_failure(VNI_ALLOCATION_SLOT, vni);
+        }
+    }
+}
+
+fn validate_vlan_assignment(
+    value: i16,
+    route_target_policy: Option<&model::resource_pool::remote::ProviderRouteTargetPolicy>,
+) -> CarbideResult<()> {
+    super::vni::reject_route_target_policy(route_target_policy)?;
+    if !(1..=4094).contains(&value) {
+        return Err(CarbideError::internal(format!(
+            "VLAN provider returned `{value}`; expected a value between 1 and 4094"
+        )));
+    }
+    Ok(())
+}
+
+async fn prepare_segment_allocation<'a, T>(
+    api: &'a Api,
+    ns: &NewNetworkSegment,
+    pool: &'a ResourcePool<T>,
+    slot: &'static str,
+    cancel: &CancellationToken,
+) -> CarbideResult<Allocation<'a, T>>
+where
+    T: ToString + FromStr + Send + Sync + 'static,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    let selected = cancel
+        .run_until_cancelled(async {
+            if api.resource_pool_registry.get(pool.name()).is_some() {
+                return api
+                    .resource_pool_registry
+                    .select_for_allocation(&mut api.db_reader(), pool)
+                    .await;
+            }
+            // Bound an uncached registry lookup on the server as well. Dropping
+            // the client wait alone can leave the connection busy in PostgreSQL.
+            let mut txn = database_transaction(&api.database_connection).await?;
+            let selected = api
+                .resource_pool_registry
+                .select_for_allocation(&mut txn, pool)
+                .await?;
+            txn.commit().await?;
+            Ok(selected)
+        })
+        .await
+        .ok_or_else(|| {
+            CarbideError::from(ResourcePoolBackendError::Cancelled {
+                operation: SEGMENT_PREPARATION_OPERATION,
+            })
+        })?
+        .map_err(|error| allocation_error(api, pool.value_type, &ns.name, slot, error))?;
+    selected
+        .prepare_allocation(
+            &api.database_connection,
+            OwnerType::NetworkSegment,
+            &ns.id.to_string(),
+            slot,
+            None,
+            cancel,
+        )
+        .await
+        .map(|allocation| allocation.with_integrated_owner(&ns.name))
+        .map_err(|error| allocation_error(api, pool.value_type, &ns.name, slot, error))
+}
+
+async fn allocate_segment_value<'a, T>(
+    api: &'a Api,
+    ns: &NewNetworkSegment,
+    pool: &'a ResourcePool<T>,
+    slot: &'static str,
+    txn: &mut db::Transaction<'_>,
+    prepared: Option<&Allocation<'a, T>>,
+) -> CarbideResult<T>
+where
+    T: ToString + FromStr + Clone + Send + Sync + 'static,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    let result = match prepared {
+        Some(allocation) => allocation.allocate(txn).await,
+        None => {
+            let selected = api
+                .resource_pool_registry
+                .select_for_allocation(&mut *txn, pool)
+                .await
+                .map_err(|error| allocation_error(api, pool.value_type, &ns.name, slot, error))?;
+            selected
+                .allocate_in_transaction(txn, OwnerType::NetworkSegment, &ns.name, None)
+                .await
+        }
+    };
+    result.map_err(|error| allocation_error(api, pool.value_type, &ns.name, slot, error))
+}
+
+fn allocation_error(
+    api: &Api,
+    value_type: ValueType,
+    integrated_owner: &str,
+    slot: &str,
+    error: ResourcePoolBackendError,
+) -> CarbideError {
+    // Preserve Integrated lifecycle metrics and pool-specific public text.
+    // Remote errors use the shared provider error mapping.
+    let error = match error {
+        ResourcePoolBackendError::Integrated(error) => error,
+        ResourcePoolBackendError::Registry(ResourcePoolRegistryError::Database(error)) => {
+            error.into()
+        }
+        error => return error.into(),
+    };
+    db::resource_pool::emit_allocation_failure(
+        &api.instrumentation,
+        value_type,
+        integrated_owner,
+        false,
+        slot,
+        &error,
+    );
+    if matches!(
+        &error,
+        ResourcePoolDatabaseError::ResourcePool(model::resource_pool::ResourcePoolError::Empty)
+    ) {
+        return CarbideError::ResourceExhausted(format!("pool {slot}"));
+    }
+    error.into()
 }
 
 #[cfg(test)]
-mod add_prefix_validation_tests {
+mod tests {
+    use carbide_test_support::Outcome::{FailsWith, Yields};
+    use carbide_test_support::{Case, check_cases};
+    use model::resource_pool::remote::{ProviderRouteTargetMode, ProviderRouteTargetPolicy};
+
     use super::*;
+
+    #[test]
+    fn validates_provider_vlan_assignments() {
+        check_cases(
+            [
+                Case {
+                    scenario: "first usable VLAN",
+                    input: (1, None),
+                    expect: Yields(()),
+                },
+                Case {
+                    scenario: "last usable VLAN",
+                    input: (4094, None),
+                    expect: Yields(()),
+                },
+                Case {
+                    scenario: "priority tag is not a VLAN",
+                    input: (0, None),
+                    expect: FailsWith(tonic::Code::Internal),
+                },
+                Case {
+                    scenario: "reserved tag is not a VLAN",
+                    input: (4095, None),
+                    expect: FailsWith(tonic::Code::Internal),
+                },
+                Case {
+                    scenario: "segment VLANs cannot apply provider route targets",
+                    input: (
+                        42,
+                        Some(ProviderRouteTargetPolicy {
+                            mode: ProviderRouteTargetMode::Preserve,
+                            imports: None,
+                            exports: None,
+                            peer_identity: Vec::new(),
+                        }),
+                    ),
+                    expect: FailsWith(tonic::Code::FailedPrecondition),
+                },
+            ],
+            |(value, policy)| {
+                validate_vlan_assignment(value, policy.as_ref())
+                    .map_err(|error| tonic::Status::from(error).code())
+            },
+        );
+    }
 
     /// Invalid caller data must fail before a database transaction. Each row
     /// protects a different syntax or cross-field validation boundary.

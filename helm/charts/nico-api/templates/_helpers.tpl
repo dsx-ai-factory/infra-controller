@@ -38,6 +38,11 @@ app.kubernetes.io/name: {{ include "nico-api.name" . }}
 app.kubernetes.io/component: api
 {{- end }}
 
+{{/* Identify one observer credential request and Secret per namespaced DPUCluster. */}}
+{{- define "nico-api.serviceVpcObserverCredentialName" -}}
+{{- printf "nico-service-vpc-observer-%s" (. | sha256sum | trunc 16) -}}
+{{- end -}}
+
 {{/*
 Global image reference
 */}}
@@ -257,6 +262,7 @@ enabled with a non-empty (and non-null) objectTypes list.
   "hostname" .Values.hostname
   "machineStateController" .Values.machineStateController
   "namespaceOverride" .Values.namespaceOverride
+  "powerShelfStateController" .Values.powerShelfStateController
   "releaseNamespace" .Release.Namespace
   "rms" .Values.rms
   "service" .Values.service

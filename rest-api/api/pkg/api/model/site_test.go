@@ -330,11 +330,9 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 		Capabilities                  *APISiteCapabilitiesUpdateRequest
 	}
 	tests := []struct {
-		name       string
-		fields     fields
-		isProvider bool
-		isTenant   bool
-		wantErr    bool
+		name    string
+		fields  fields
+		wantErr bool
 	}{
 		{
 			name: "validate update request success when requested by Provider",
@@ -344,8 +342,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				SerialConsoleHostname:  cutil.GetPtr("nico.acme.com"),
 				RenewRegistrationToken: cutil.GetPtr(true),
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name:    "validate update request success, no changes",
@@ -360,8 +357,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				SerialConsoleIdleTimeout:      cutil.GetPtr(10),
 				SerialConsoleMaxSessionLength: cutil.GetPtr(20),
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request failure, invalid serial console params specified",
@@ -369,54 +365,21 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				SerialConsoleIdleTimeout:      cutil.GetPtr(-1),
 				SerialConsoleMaxSessionLength: cutil.GetPtr(0),
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Tenant serial console param specified by Provider",
 			fields: fields{
 				IsSerialConsoleSSHKeysEnabled: cutil.GetPtr(true),
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request success, serial console host name can be cleared",
 			fields: fields{
 				SerialConsoleHostname: cutil.GetPtr(""),
 			},
-			isProvider: true,
-			wantErr:    false,
-		},
-		{
-			name: "validate update request failure, Tenant configuring this value is no longer supported",
-			fields: fields{
-				IsSerialConsoleSSHKeysEnabled: cutil.GetPtr(true),
-			},
-			isTenant: true,
-			wantErr:  true,
-		},
-		{
-			name: "validate update request failure, Tenant changing Provider specific attributes not allowed",
-			fields: fields{
-				Name:                   cutil.GetPtr("test-site"),
-				Description:            cutil.GetPtr("Test Site Description"),
-				SerialConsoleHostname:  cutil.GetPtr("nico.acme.com"),
-				IsSerialConsoleEnabled: cutil.GetPtr(true),
-				RenewRegistrationToken: cutil.GetPtr(true),
-			},
-			isTenant: true,
-			wantErr:  true,
-		},
-		{
-			name: "validate update request failure, Tenant configuring capabilities not allowed",
-			fields: fields{
-				Capabilities: &APISiteCapabilitiesUpdateRequest{
-					NativeNetworking: cutil.GetPtr(true),
-				},
-			},
-			isTenant: true,
-			wantErr:  true,
+			wantErr: false,
 		},
 		{
 			name: "validate update request success, Provider configuring capabilities",
@@ -425,8 +388,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					NativeNetworking: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request success, Provider enabling DPS power management",
@@ -435,8 +397,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					DPSPowerManagement: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request success, Provider disabling DPS power management",
@@ -445,8 +406,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					DPSPowerManagement: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    false,
+			wantErr: false,
 		},
 		{
 			name: "validate update request failure, Provider disabling inventory-managed Flow",
@@ -455,8 +415,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					Flow: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider enabling inventory-managed Flow",
@@ -465,8 +424,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					Flow: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider disabling inventory capability",
@@ -475,8 +433,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					VpcSlaac: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider enabling inventory capability",
@@ -485,8 +442,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					VpcSlaac: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider disabling inventory-managed NVLink partition",
@@ -495,8 +451,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					NVLinkPartition: cutil.GetPtr(false),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 		{
 			name: "validate update request failure, Provider enabling inventory-managed NVLink partition",
@@ -505,8 +460,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 					NVLinkPartition: cutil.GetPtr(true),
 				},
 			},
-			isProvider: true,
-			wantErr:    true,
+			wantErr: true,
 		},
 	}
 	for _, tt := range tests {
@@ -522,7 +476,7 @@ func TestAPISiteUpdateRequest_Validate(t *testing.T) {
 				IsSerialConsoleSSHKeysEnabled: tt.fields.IsSerialConsoleSSHKeysEnabled,
 				Capabilities:                  tt.fields.Capabilities,
 			}
-			err := asur.Validate(tt.isProvider, tt.isTenant)
+			err := asur.Validate()
 
 			if tt.wantErr {
 				require.Error(t, err)

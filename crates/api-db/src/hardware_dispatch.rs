@@ -11,9 +11,12 @@ use sqlx::types::Json;
 use crate::db_read::DbReader;
 use crate::{DatabaseError, DatabaseResult};
 
+// Serialized `ManagedHostState` tag used by the host ownership projections.
+const NIC_FIRMWARE_UPDATING: &str = "nicfirmwareupdating";
+
 /// Resolve a host or a DPU's non-BMC host attachment. Unattached targets have
-/// no host to reserve; ambiguous attachments must not select an arbitrary host.
-async fn owning_host(
+/// no owning host; ambiguous attachments must not select an arbitrary host.
+pub async fn owning_host(
     db: impl DbReader<'_>,
     machine_id: MachineId,
 ) -> DatabaseResult<Option<HostMachineId>> {
@@ -32,12 +35,44 @@ async fn owning_host(
         [] => Ok(None),
         [host] => Ok(Some(*host)),
         _ => Err(DatabaseError::FailedPrecondition(
-            "MLX command requires one unambiguous host attachment".into(),
+            "hardware command requires one unambiguous host attachment".into(),
         )),
     }
 }
 
-/// Reserve before enqueue and commit before awaiting Scout. Only the dispatch
+/// Synchronous administrator power is refused for every admitted NIC phase or an
+/// unsettled queued reboot, even after queueing is disabled. An MLX dispatch retains
+/// its existing administrator-power behavior. The caller checks the target and host in
+/// one snapshot; reverse-order exclusion requires durable ownership at the sender.
+pub async fn check_admin_power(db: impl DbReader<'_>, host: HostMachineId) -> DatabaseResult<()> {
+    let query = "SELECT controller_state->>'state', hardware_dispatch FROM machines WHERE id = $1";
+    let (state, dispatch): (String, Option<Json<HardwareDispatch>>) = sqlx::query_as(query)
+        .bind(host)
+        .fetch_optional(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "host",
+            id: host.to_string(),
+        })?;
+    if state == NIC_FIRMWARE_UPDATING {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "NIC firmware work already owns host {host}"
+        )));
+    }
+    if let Some(dispatch) = dispatch
+        && dispatch.is_pending()
+        && matches!(dispatch.owner, HardwareDispatchOwner::InstanceReboot { .. })
+    {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "host {host} has an unfinished instance reboot {}",
+            dispatch.token
+        )));
+    }
+    Ok(())
+}
+
+/// Reserve before enqueue and commit before sending to hardware. Only the dispatch
 /// column is written, so no state-history lock is needed. The host row lock
 /// serializes with NIC ownership and other command reservations; typed loading
 /// prevents malformed saved evidence from being overwritten as completed.
@@ -48,8 +83,10 @@ pub async fn begin(
     token: uuid::Uuid,
     owner: &HardwareDispatchOwner,
 ) -> DatabaseResult<Option<HostMachineId>> {
-    let HardwareDispatchOwner::MlxAdmin { machine_id, .. } = owner;
-    let machine_id = *machine_id;
+    let machine_id = match owner {
+        HardwareDispatchOwner::MlxAdmin { machine_id, .. } => *machine_id,
+        HardwareDispatchOwner::InstanceReboot { machine_id, .. } => (*machine_id).into(),
+    };
     let Some(host) = owning_host(&mut *txn, machine_id).await? else {
         return Ok(None);
     };
@@ -66,7 +103,7 @@ pub async fn begin(
             id: host.to_string(),
         });
     };
-    if state == "nicfirmwareupdating" {
+    if state == NIC_FIRMWARE_UPDATING {
         return Err(DatabaseError::FailedPrecondition(
             "NIC firmware work already owns this host".into(),
         ));
@@ -102,14 +139,14 @@ pub async fn begin(
 /// Find the saved command by its token, independently of current attachments.
 /// Returns None for an absent token; duplicate stored tokens fail closed.
 pub async fn find(
-    db: &mut PgConnection,
+    conn: impl DbReader<'_>,
     token: uuid::Uuid,
 ) -> DatabaseResult<Option<(HostMachineId, HardwareDispatch)>> {
     let query = "SELECT id, hardware_dispatch FROM machines
                  WHERE hardware_dispatch->>'token' = $1 ORDER BY id LIMIT 2";
     let mut matches: Vec<(HostMachineId, Json<HardwareDispatch>)> = sqlx::query_as(query)
         .bind(token.to_string())
-        .fetch_all(db)
+        .fetch_all(conn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
     match matches.len() {
@@ -147,6 +184,52 @@ pub async fn settle(
         .is_some())
 }
 
+/// Record an ordinary reboot attempt only while the exact pending request still owns the host.
+/// On retry, retain the earliest known attempt for matching delayed restart evidence.
+/// The caller holds its Instance and Machine locks and has rechecked the prepared BMC target.
+/// Returns the updated record, or None when the request changed or already settled.
+pub async fn record_instance_reboot_attempt(
+    txn: &mut PgConnection,
+    host: HostMachineId,
+    current: &HardwareDispatch,
+    reservation: chrono::Duration,
+) -> DatabaseResult<Option<HardwareDispatch>> {
+    let mut next = current.clone();
+    let HardwareDispatchOwner::InstanceReboot {
+        first_attempt_at,
+        last_attempt_at,
+        reconcile_after,
+        ..
+    } = &mut next.owner
+    else {
+        return Err(DatabaseError::FailedPrecondition(
+            "expected an instance reboot request".into(),
+        ));
+    };
+    if reservation <= chrono::Duration::zero() {
+        return Err(DatabaseError::FailedPrecondition(
+            "reboot reservation must be positive".into(),
+        ));
+    }
+    let now = crate::machine::database_now(&mut *txn).await?;
+    if first_attempt_at.is_none() {
+        *first_attempt_at = *last_attempt_at;
+    }
+    *last_attempt_at = Some(now);
+    *reconcile_after = Some(now + reservation);
+    let query = "UPDATE machines SET hardware_dispatch = $3
+                 WHERE id = $1 AND hardware_dispatch = $2
+                   AND hardware_dispatch->>'settled_at' IS NULL RETURNING hardware_dispatch";
+    Ok(sqlx::query_scalar::<_, Json<HardwareDispatch>>(query)
+        .bind(host)
+        .bind(Json(current))
+        .bind(Json(next))
+        .fetch_optional(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?
+        .map(|record| record.0))
+}
+
 /// Check current host exclusion while the caller holds its machine-row lock.
 /// An unknown command remains pending until its exact sender settles it.
 /// Returns false when the host or its pending record is absent.
@@ -161,6 +244,61 @@ pub async fn has_pending(db: impl DbReader<'_>, host: HostMachineId) -> Database
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Restore the prior checkpoint after a reboot attempt positively reported no mutation.
+/// Keep earlier uncertain evidence, and reject a changed owner or a different request.
+pub async fn restore_instance_reboot_attempt(
+    txn: &mut PgConnection,
+    host: HostMachineId,
+    current: &HardwareDispatch,
+    previous: &HardwareDispatch,
+) -> DatabaseResult<()> {
+    let mut next = current.clone();
+    let HardwareDispatchOwner::InstanceReboot {
+        first_attempt_at,
+        last_attempt_at,
+        reconcile_after,
+        ..
+    } = &mut next.owner
+    else {
+        return Err(DatabaseError::FailedPrecondition(
+            "expected an instance reboot request".into(),
+        ));
+    };
+    let HardwareDispatchOwner::InstanceReboot {
+        first_attempt_at: previous_first_attempt,
+        last_attempt_at: previous_attempt,
+        reconcile_after: previous_reservation,
+        ..
+    } = &previous.owner
+    else {
+        return Err(DatabaseError::FailedPrecondition(
+            "expected an instance reboot request".into(),
+        ));
+    };
+    *first_attempt_at = *previous_first_attempt;
+    *last_attempt_at = *previous_attempt;
+    *reconcile_after = *previous_reservation;
+    if next != *previous {
+        return Err(DatabaseError::FailedPrecondition(
+            "instance reboot ownership changed".into(),
+        ));
+    }
+    let query = "UPDATE machines SET hardware_dispatch = $3 WHERE id = $1 AND hardware_dispatch = $2 AND hardware_dispatch->>'settled_at' IS NULL";
+    let result = sqlx::query(query)
+        .bind(host)
+        .bind(Json(current))
+        .bind(Json(next))
+        .execute(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if result.rows_affected() != 1 {
+        return Err(DatabaseError::FailedPrecondition(
+            "instance reboot ownership changed".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use model::hardware_dispatch::MlxAdminCommand;
@@ -168,6 +306,8 @@ mod tests {
     use sqlx::PgPool;
 
     use super::*;
+    use crate::TransactionVending as _;
+    use crate::db_read::PgPoolReader;
 
     /// Keep the stored command independent of an API or Scout connection.
     fn owner(machine_id: MachineId) -> HardwareDispatchOwner {
@@ -180,7 +320,7 @@ mod tests {
     /// Use ordinary machine creation so snapshot loading sees a valid Ready
     /// host, while the additive nullable column starts without a command.
     async fn seed_host(pool: &PgPool, host: HostMachineId) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         crate::machine::create(
             txn.as_mut(),
             None,
@@ -191,6 +331,159 @@ mod tests {
         )
         .await
         .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    /// Neither a stale checkpoint nor a settled request can authorize another attempt.
+    #[crate::sqlx_test]
+    async fn instance_reboot_attempt_preserves_newer_and_settled_records(pool: PgPool) {
+        let host = *model::test_support::machine_snapshot::host_machine_id();
+        seed_host(&pool, host).await;
+        let token = uuid::Uuid::new_v4();
+        let owner = HardwareDispatchOwner::InstanceReboot {
+            machine_id: host,
+            instance_id: carbide_uuid::instance::InstanceId::new(),
+            bmc: model::bmc_info::BmcInfo {
+                ip: Some("192.0.2.10".parse().unwrap()),
+                mac: Some("02:00:00:00:00:01".parse().unwrap()),
+                ..Default::default()
+            },
+            first_attempt_at: None,
+            last_attempt_at: None,
+            reconcile_after: None,
+        };
+        let mut txn = pool.begin().await.unwrap();
+        begin(txn.as_mut(), token, &owner).await.unwrap();
+        // An older unsent request lacks both optional keys. Even an explicit JSON
+        // null would prevent the first checkpoint from matching that stored owner.
+        let stored: serde_json::Value =
+            sqlx::query_scalar("SELECT hardware_dispatch FROM machines WHERE id = $1")
+                .bind(host)
+                .fetch_one(txn.as_mut())
+                .await
+                .unwrap();
+        let stored_owner = &stored["owner"]["InstanceReboot"];
+        assert!(stored_owner.get("first_attempt_at").is_none());
+        assert!(stored_owner.get("reconcile_after").is_none());
+        let queued = find(txn.as_mut(), token).await.unwrap().unwrap().1;
+        txn.commit().await.unwrap();
+
+        let mut txn = pool.begin().await.unwrap();
+        let attempted = record_instance_reboot_attempt(
+            txn.as_mut(),
+            host,
+            &queued,
+            chrono::Duration::minutes(9),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        // A previously read request cannot replace the committed attempt checkpoint.
+        let mut txn = pool.begin().await.unwrap();
+        assert!(
+            record_instance_reboot_attempt(
+                txn.as_mut(),
+                host,
+                &queued,
+                chrono::Duration::minutes(9)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            find(txn.as_mut(), token).await.unwrap().unwrap().1,
+            attempted
+        );
+        // A third send must retain the first checkpoint. If the third send is
+        // known to have been skipped, restore the entire second checkpoint.
+        let checkpoint = |record: &HardwareDispatch| match record.owner {
+            HardwareDispatchOwner::InstanceReboot {
+                first_attempt_at,
+                last_attempt_at: Some(last),
+                ..
+            } => (first_attempt_at, last),
+            _ => panic!("expected an attempted instance reboot"),
+        };
+        let (first_saved, first) = checkpoint(&attempted);
+        assert_eq!(first_saved, None);
+        let reservation = chrono::Duration::minutes(9);
+        let second = record_instance_reboot_attempt(txn.as_mut(), host, &attempted, reservation)
+            .await
+            .unwrap()
+            .unwrap();
+        let (second_first, second_last) = checkpoint(&second);
+        assert_eq!(second_first, Some(first));
+        assert_ne!(second_last, first);
+        let third = record_instance_reboot_attempt(txn.as_mut(), host, &second, reservation)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = find(txn.as_mut(), token).await.unwrap().unwrap().1;
+        assert_eq!(saved, third);
+        assert_eq!(checkpoint(&saved).0, Some(first));
+        restore_instance_reboot_attempt(txn.as_mut(), host, &third, &second)
+            .await
+            .unwrap();
+        assert_eq!(find(txn.as_mut(), token).await.unwrap().unwrap().1, second);
+        // Rolling back the first retry must also clear the earliest-attempt field.
+        restore_instance_reboot_attempt(txn.as_mut(), host, &second, &attempted)
+            .await
+            .unwrap();
+        assert_eq!(
+            find(txn.as_mut(), token).await.unwrap().unwrap().1,
+            attempted
+        );
+        let second = record_instance_reboot_attempt(txn.as_mut(), host, &attempted, reservation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            settle(txn.as_mut(), host, token, &second.owner)
+                .await
+                .unwrap()
+        );
+        let settled = find(txn.as_mut(), token).await.unwrap().unwrap().1;
+        txn.commit().await.unwrap();
+
+        // Even an exact copy of the pre-settlement checkpoint must not reopen work.
+        let mut txn = pool.begin().await.unwrap();
+        assert!(
+            record_instance_reboot_attempt(
+                txn.as_mut(),
+                host,
+                &second,
+                chrono::Duration::minutes(9)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            restore_instance_reboot_attempt(txn.as_mut(), host, &second, &attempted)
+                .await
+                .is_err()
+        );
+        let wrong_owner = HardwareDispatch {
+            owner: HardwareDispatchOwner::MlxAdmin {
+                machine_id: host.into(),
+                command: MlxAdminCommand::ConfigSet,
+            },
+            ..attempted.clone()
+        };
+        assert!(
+            record_instance_reboot_attempt(
+                txn.as_mut(),
+                host,
+                &wrong_owner,
+                chrono::Duration::minutes(9)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(find(txn.as_mut(), token).await.unwrap().unwrap().1, settled);
         txn.commit().await.unwrap();
     }
 
@@ -207,7 +500,7 @@ mod tests {
         assert!(before.status.hardware_dispatch.is_none());
         let sender = owner(host.into());
         let token = uuid::Uuid::new_v4();
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         assert_eq!(begin(txn.as_mut(), token, &sender).await?, Some(host));
         txn.commit().await?;
 
@@ -222,7 +515,7 @@ mod tests {
         assert_eq!(saved.token, token);
         assert_eq!(saved.owner, sender);
         assert!(saved.is_pending());
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         assert!(matches!(
             begin(txn.as_mut(), uuid::Uuid::new_v4(), &sender).await,
             Err(DatabaseError::FailedPrecondition(_))
@@ -241,16 +534,16 @@ mod tests {
             (token, &other_machine),
             (uuid::Uuid::new_v4(), &sender),
         ] {
-            let mut txn = pool.begin().await?;
+            let mut txn = pool.txn_begin().await?;
             assert!(!settle(txn.as_mut(), host, candidate, sender).await?);
             txn.commit().await?;
             let mut conn = pool.acquire().await?;
-            assert_eq!(find(&mut conn, token).await?.unwrap().1, saved);
+            assert_eq!(find(&mut *conn, token).await?.unwrap().1, saved);
         }
 
         // Exact completion permits one replacement, but delayed completion of
         // the old request cannot release that newer command.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         assert!(settle(txn.as_mut(), host, token, &sender).await?);
         let settled = find(txn.as_mut(), token).await?.unwrap().1;
         assert!(!settle(txn.as_mut(), host, token, &sender).await?);
@@ -260,7 +553,7 @@ mod tests {
         assert!(!settle(txn.as_mut(), host, token, &sender).await?);
         txn.commit().await?;
         let mut conn = pool.acquire().await?;
-        let retained = find(&mut conn, replacement).await?.unwrap().1;
+        let retained = find(&mut *conn, replacement).await?.unwrap().1;
         assert_eq!(retained.token, replacement);
         assert!(retained.is_pending());
         Ok(())
@@ -282,7 +575,7 @@ mod tests {
             .bind(Json(state))
             .execute(&pool)
             .await?;
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         assert!(matches!(
             begin(txn.as_mut(), uuid::Uuid::new_v4(), &owner(host.into())).await,
             Err(DatabaseError::FailedPrecondition(_))
@@ -307,7 +600,7 @@ mod tests {
         seed_host(&pool, host).await;
         let sender = owner(host.into());
         let token = uuid::Uuid::new_v4();
-        let mut first = pool.begin().await.unwrap();
+        let mut first = pool.txn_begin().await.unwrap();
         let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(first.as_mut())
             .await
@@ -317,7 +610,7 @@ mod tests {
         let second_pool = pool.clone();
         let second_owner = sender.clone();
         let waiter = tokio::spawn(async move {
-            let mut second = second_pool.begin().await.unwrap();
+            let mut second = second_pool.txn_begin().await.unwrap();
             let result = begin(second.as_mut(), uuid::Uuid::new_v4(), &second_owner).await;
             second.rollback().await.unwrap();
             result
@@ -325,7 +618,7 @@ mod tests {
         // PostgreSQL's lock wait proves the competing command has reached the
         // actual reserve query before allowing the first owner to commit.
         crate::test_support::postgres::wait_for_blocked_query(
-            &pool,
+            &mut PgPoolReader::from(pool.clone()),
             blocker,
             "SELECT controller_state->>'state', hardware_dispatch",
         )
@@ -337,7 +630,7 @@ mod tests {
             .unwrap();
         assert!(matches!(result, Err(DatabaseError::FailedPrecondition(_))));
         let mut conn = pool.acquire().await.unwrap();
-        let retained = find(&mut conn, token).await.unwrap().unwrap().1;
+        let retained = find(&mut *conn, token).await.unwrap().unwrap().1;
         assert_eq!(retained.token, token);
         assert_eq!(retained.owner, sender);
         assert!(retained.is_pending());

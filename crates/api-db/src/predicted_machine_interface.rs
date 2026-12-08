@@ -49,7 +49,7 @@ impl ColumnInfo<'_> for MacAddressColumn {
 }
 
 pub async fn find_by<'a, C: ColumnInfo<'a, TableType = PredictedMachineInterface>>(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     filter: ObjectColumnFilter<'a, C>,
 ) -> Result<Vec<PredictedMachineInterface>, DatabaseError> {
     let mut query = FilterableQueryBuilder::new(format!(
@@ -59,7 +59,7 @@ pub async fn find_by<'a, C: ColumnInfo<'a, TableType = PredictedMachineInterface
     .filter(&filter);
     query
         .build_query_as()
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query.sql(), e))
 }
@@ -73,8 +73,8 @@ pub async fn set_boot_interface_id(
     mac_address: MacAddress,
     boot_interface_id: &str,
 ) -> Result<(), DatabaseError> {
-    let query =
-        "UPDATE predicted_machine_interfaces SET boot_interface_id = $1 WHERE mac_address = $2";
+    let query = "UPDATE predicted_machine_interfaces SET boot_interface_id = $1 \
+                 WHERE mac_address = $2 AND boot_interface_id IS DISTINCT FROM $1";
     sqlx::query(query)
         .bind(boot_interface_id)
         .bind(mac_address)
@@ -134,22 +134,23 @@ pub async fn delete(
 /// All predicted interfaces for a machine -- the boot-interface candidates a
 /// host offers while it awaits its first DHCP lease.
 pub async fn find_by_machine_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_id: &carbide_uuid::machine::MachineId,
 ) -> Result<Vec<PredictedMachineInterface>, DatabaseError> {
-    find_by(txn, ObjectColumnFilter::One(MachineIdColumn, machine_id)).await
+    find_by(conn, ObjectColumnFilter::One(MachineIdColumn, machine_id)).await
 }
 
 pub async fn find_by_mac_address(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     mac_address: MacAddress,
 ) -> Result<Option<PredictedMachineInterface>, DatabaseError> {
-    Ok(
-        find_by(txn, ObjectColumnFilter::One(MacAddressColumn, &mac_address))
-            .await?
-            .into_iter()
-            .next(),
+    Ok(find_by(
+        conn,
+        ObjectColumnFilter::One(MacAddressColumn, &mac_address),
     )
+    .await?
+    .into_iter()
+    .next())
 }
 
 /// Returns the machine IDs owning predictions for the requested MACs.
@@ -257,6 +258,7 @@ mod test_bulk_host_interfaces {
     use carbide_uuid::machine::{MachineIdSource, MachineType};
 
     use super::*;
+    use crate::TransactionVending as _;
 
     #[crate::sqlx_test]
     async fn bulk_host_interface_predictions_preserve_omitted_ids(
@@ -267,7 +269,7 @@ mod test_bulk_host_interfaces {
             [0x91; 32],
             MachineType::Host,
         );
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
             .bind(machine_id)
             .execute(txn.as_mut())
@@ -302,10 +304,67 @@ mod test_bulk_host_interfaces {
         txn.rollback().await?;
         let mut connection = pool.acquire().await?;
         assert!(
-            find_by_mac_address(&mut connection, macs[0])
+            find_by_mac_address(&mut *connection, macs[0])
                 .await?
                 .is_none()
         );
+        Ok(())
+    }
+
+    /// Site Explorer refreshes the boot interface id of every pending
+    /// prediction on every pass, inside one transaction. An unchanged id must
+    /// not write or lock the row.
+    #[crate::sqlx_test]
+    async fn set_boot_interface_id_leaves_unchanged_prediction_unlocked(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const BOOT_INTERFACE_ID: &str = "NIC.Slot.1-1";
+
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x92; 32],
+            MachineType::Host,
+        );
+        let mac = MacAddress::new([2, 0, 0, 0, 0x92, 1]);
+
+        let mut setup_txn = pool.txn_begin().await?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(machine_id)
+            .execute(setup_txn.as_mut())
+            .await?;
+        let prediction = create(
+            NewPredictedMachineInterface {
+                machine_id: &machine_id,
+                mac_address: mac,
+                expected_network_segment_type:
+                    model::network_segment::NetworkSegmentType::HostInband,
+                boot_interface_id: Some(BOOT_INTERFACE_ID),
+                primary_interface: true,
+            },
+            setup_txn.as_mut(),
+        )
+        .await?;
+        setup_txn.commit().await?;
+
+        let mut explorer_txn = pool.txn_begin().await?;
+        // Same id as the stored prediction: the update must not lock it.
+        set_boot_interface_id(explorer_txn.as_mut(), mac, BOOT_INTERFACE_ID).await?;
+
+        let mut promotion_txn = pool.txn_begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(promotion_txn.as_mut())
+            .await?;
+        // DHCP promotion deletes the same prediction and must not wait.
+        delete(&prediction, promotion_txn.as_mut()).await?;
+        promotion_txn.commit().await?;
+
+        let mut connection = pool.acquire().await?;
+        assert!(
+            find_by_mac_address(&mut *connection, mac).await?.is_none(),
+            "the promotion must delete the prediction"
+        );
+
+        explorer_txn.rollback().await?;
         Ok(())
     }
 }

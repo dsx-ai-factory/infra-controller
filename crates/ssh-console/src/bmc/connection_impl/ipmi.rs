@@ -40,9 +40,9 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::bmc::client_pool::BmcPoolMetrics;
 use crate::bmc::connection_impl::echo_connected_message;
 use crate::bmc::connection_impl::ipmi::CancelPhase::WaitingForReady;
+use crate::bmc::console_spec::EscapeSeq;
 use crate::bmc::message_proxy::{ExecReply, ToBmcMessage, ToFrontendMessage};
 use crate::bmc::pending_output_line::PendingOutputLine;
-use crate::bmc::vendor::IPMITOOL_ESCAPE_SEQUENCE;
 use crate::config::Config;
 use crate::io_util::{
     self, PtyAllocError, set_controlling_terminal_on_exec, write_data_to_async_fd,
@@ -648,8 +648,10 @@ impl IpmitoolMessageProxy {
             ToBmcMessage::ChannelMsg(
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, ext: _ },
             ) => {
-                let (data, escape_pending) = IPMITOOL_ESCAPE_SEQUENCE
-                    .filter_escape_sequences(data.as_ref(), self.escape_was_pending);
+                let (data, escape_pending) = self
+                    .connection_details
+                    .escape_filter
+                    .filter(data.as_ref(), self.escape_was_pending);
                 self.escape_was_pending = escape_pending;
                 ToBmcMessage::ChannelMsg(ChannelMsg::Data {
                     data: data.into_owned().into(),
@@ -757,7 +759,7 @@ impl IpmitoolMessageProxy {
             Ok(())
         } else {
             Err(PowerResetError::Failure {
-                output: String::from_utf8_lossy(&output.stderr).to_string(),
+                output: String::from_utf8_lossy(&output.stderr).into_owned(),
             })
         }
     }
@@ -873,6 +875,7 @@ pub(in crate::bmc) struct ConnectionDetails {
     pub(in crate::bmc) addr: SocketAddr,
     pub(in crate::bmc) user: String,
     pub(in crate::bmc) password: String,
+    pub(in crate::bmc) escape_filter: EscapeSeq,
 }
 
 impl Debug for ConnectionDetails {
@@ -1094,8 +1097,11 @@ mod tests {
             to_frontend_tx,
             ready_tx: Some(ready_tx),
             metrics: Arc::new(BmcPoolMetrics::for_test(
-                &opentelemetry::global::meter("ssh-console-ipmi-test"),
-                carbide_instrument::Instrumentation::global(),
+                &opentelemetry::metrics::MeterProvider::meter(
+                    &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+                    "ssh-console-ipmi-test",
+                ),
+                carbide_instrument::Instrumentation::noop(),
             )),
             sol_session_operational: false,
             escape_was_pending: false,
@@ -1267,6 +1273,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 1623),
             user: "admin".to_string(),
             password: "password".to_string(),
+            escape_filter: EscapeSeq::None,
         }
     }
 
@@ -1281,6 +1288,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 623),
             user: "admin".to_string(),
             password: "hunter2".to_string(),
+            escape_filter: EscapeSeq::None,
         };
         let mut command = tokio::process::Command::new("ipmitool");
 

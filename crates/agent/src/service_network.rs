@@ -52,7 +52,9 @@ pub(super) fn validate_and_build_ports(
     let inventory = match config.service_vpc_slot_inventory.as_ref() {
         Some(inventory) => inventory,
         None if config.service_interfaces.is_empty() => return Ok(Vec::new()),
-        None => eyre::bail!("service interfaces require a fixed-slot inventory"),
+        None => {
+            eyre::bail!("service interfaces require a fixed-slot inventory");
+        }
     };
 
     // Validate configured topology even when no endpoint currently occupies a slot.
@@ -127,28 +129,34 @@ pub(super) fn validate_and_build_ports(
         })?;
 
         match slot_vpcs.get(&interface.slot_index) {
-            Some(existing) if *existing != vpc_id => eyre::bail!(
-                "service slot {} is bound to both VPC {existing} and VPC {vpc_id}",
-                interface.slot_index
-            ),
+            Some(existing) if *existing != vpc_id => {
+                eyre::bail!(
+                    "service slot {} is bound to both VPC {existing} and VPC {vpc_id}",
+                    interface.slot_index
+                );
+            }
             _ => {
                 slot_vpcs.insert(interface.slot_index, vpc_id);
             }
         }
         match vpc_slots.get(&vpc_id) {
-            Some(existing) if *existing != interface.slot_index => eyre::bail!(
-                "service VPC {vpc_id} is bound to both slot {existing} and slot {}",
-                interface.slot_index
-            ),
+            Some(existing) if *existing != interface.slot_index => {
+                eyre::bail!(
+                    "service VPC {vpc_id} is bound to both slot {existing} and slot {}",
+                    interface.slot_index
+                );
+            }
             _ => {
                 vpc_slots.insert(vpc_id, interface.slot_index);
             }
         }
         match vni_vpcs.get(&interface.vpc_vni) {
-            Some(existing) if *existing != vpc_id => eyre::bail!(
-                "service VNI {} is associated with both VPC {existing} and VPC {vpc_id}",
-                interface.vpc_vni
-            ),
+            Some(existing) if *existing != vpc_id => {
+                eyre::bail!(
+                    "service VNI {} is associated with both VPC {existing} and VPC {vpc_id}",
+                    interface.vpc_vni
+                );
+            }
             _ => {
                 vni_vpcs.insert(interface.vpc_vni, vpc_id);
             }
@@ -235,6 +243,7 @@ pub(super) fn validate_and_build_ports(
                 ipv6_port_config: (!ipv6_addresses.is_empty()).then_some(nvue::Ipv6PortConfig {
                     gateway_cidrs: ipv6_addresses,
                     svi_ip: None,
+                    // Service IPv6 uses static /127 peers and an explicit pod route instead of RA.
                     router_advertisement: None,
                 }),
                 vpc_prefixes: interface.vpc_prefixes,
@@ -397,8 +406,11 @@ fn validate_service_interface_fields(
 }
 
 /// Parses a canonical point-to-point prefix into the HBN address and the existing exact DHCP
-/// reservation model so both consumers agree on base+0 and base+1.
-fn parse_service_link(link_prefix: &str) -> eyre::Result<(IpNetwork, ServiceLink)> {
+/// reservation model so DHCP, HBN, and static IPAM agree on base+0 and base+1.
+///
+/// # Arguments
+/// * `link_prefix` - Canonical /31 or /127 allocated by Core for one service endpoint.
+pub(super) fn parse_service_link(link_prefix: &str) -> eyre::Result<(IpNetwork, ServiceLink)> {
     let prefix = link_prefix
         .parse::<IpNetwork>()
         .wrap_err_with(|| format!("invalid service link prefix {link_prefix}"))?;

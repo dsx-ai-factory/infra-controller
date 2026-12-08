@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::DerefMut;
 use std::str::FromStr;
 
@@ -328,7 +328,7 @@ pub async fn find(
 /// Converts decoded snapshot rows to InstanceSnapshots, batch-loading OS
 /// definitions as needed.
 async fn resolve_snapshots_from_json_rows(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     rows: Vec<(Json<InstanceSnapshotPgJson>,)>,
 ) -> Result<Vec<InstanceSnapshot>, DatabaseError> {
     let pg_jsons: Vec<InstanceSnapshotPgJson> = rows.into_iter().map(|(json,)| json.0).collect();
@@ -342,7 +342,7 @@ async fn resolve_snapshots_from_json_rows(
     let os_by_id: std::collections::HashMap<uuid::Uuid, OsRow> = if os_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
-        operating_system::get_many(&mut *txn, &os_ids)
+        operating_system::get_many(conn, &os_ids)
             .await?
             .into_iter()
             .map(|r| (r.id, r))
@@ -519,6 +519,42 @@ pub async fn find_by_id_for_update(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Locks normalized addresses before the Instance so cleanup can validate evidence without
+/// reversing allocation's lock order. Callers must acquire these locks before Machine row locks.
+pub async fn find_by_id_for_service_vpc_reclamation(
+    txn: &mut PgConnection,
+    id: InstanceId,
+) -> Result<Option<InstanceForUpdate>, DatabaseError> {
+    // Preserve the address-before-Instance order before callers inspect cleanup evidence.
+    instance_address::lock_addresses_for_instance(&mut *txn, id).await?;
+    find_by_id_for_update(txn, id).await
+}
+
+/// Locks existing attached and retained endpoint DPUs in Machine ID order before shared-selector
+/// writes, matching later host-network updates. Callers must hold the Instance and host row locks
+/// first and require endpoint rows before accepting cleanup evidence.
+pub async fn lock_service_vpc_dpus(
+    txn: &mut PgConnection,
+    host_id: HostMachineId,
+    endpoint_dpu_ids: &[DpuMachineId],
+) -> DatabaseResult<()> {
+    // Match the network writer's complete group, including BMC interface associations.
+    let query = r#"
+        SELECT m.id FROM machines AS m
+        WHERE m.id != $1
+          AND (m.id IN (SELECT id FROM machine_group_member_ids($1)) OR m.id = ANY($2))
+        ORDER BY m.id COLLATE "C"
+        FOR UPDATE OF m
+    "#;
+    sqlx::query(query)
+        .bind(host_id)
+        .bind(endpoint_dpu_ids)
+        .execute(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
+}
+
 pub async fn find_id_by_machine_id(
     db: impl DbReader<'_>,
     machine_id: &MachineId,
@@ -531,14 +567,17 @@ pub async fn find_id_by_machine_id(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-pub async fn find_by_machine_id(
-    txn: &mut PgConnection,
+pub async fn find_by_machine_id<DB>(
+    conn: &mut DB,
     machine_id: &MachineId,
-) -> Result<Option<InstanceSnapshot>, DatabaseError> {
-    let Some(instance_id) = find_id_by_machine_id(&mut *txn, machine_id).await? else {
+) -> Result<Option<InstanceSnapshot>, DatabaseError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    let Some(instance_id) = find_id_by_machine_id(&mut *conn, machine_id).await? else {
         return Ok(None);
     };
-    find_by_id(txn, instance_id).await
+    find_by_id(conn, instance_id).await
 }
 
 /// Locks and returns the live `Instance` assigned to one `Machine`.
@@ -575,20 +614,23 @@ pub async fn find_live_by_machine_id_for_update(
     Ok(Some(instance))
 }
 
-pub async fn find_by_machine_ids(
-    txn: &mut PgConnection,
+pub async fn find_by_machine_ids<DB>(
+    conn: &mut DB,
     machine_ids: &[&HostMachineId],
-) -> Result<Vec<InstanceSnapshot>, DatabaseError> {
+) -> Result<Vec<InstanceSnapshot>, DatabaseError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
     if machine_ids.is_empty() {
         return Ok(Vec::new());
     }
     let query = "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)";
     let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = sqlx::query_as(query)
         .bind(machine_ids)
-        .fetch_all(&mut *txn)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    resolve_snapshots_from_json_rows(&mut *txn, rows).await
+    resolve_snapshots_from_json_rows(&mut *conn, rows).await
 }
 
 /// Returns the current DPU/VPC memberships owned by service-interface records.
@@ -667,7 +709,7 @@ pub async fn highest_retained_service_vpc_slot(
           AND attachment->>'id' = service_interface->>'attachment_id'
     "#;
     let highest: Option<i64> = sqlx::query_scalar(query)
-        .bind(service_id.to_string())
+        .bind(sqlx::types::Text(service_id))
         .fetch_one(txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
@@ -690,11 +732,14 @@ pub async fn highest_retained_service_vpc_slot(
 ///
 /// Soft-deleted instances remain results because their attachment cleanup is
 /// still outstanding until physical instance deletion completes.
-pub async fn find_by_extension_service(
-    txn: &mut PgConnection,
+pub async fn find_by_extension_service<DB>(
+    conn: &mut DB,
     service_id: ExtensionServiceId,
     version: Option<ConfigVersion>,
-) -> Result<Vec<InstanceSnapshot>, DatabaseError> {
+) -> Result<Vec<InstanceSnapshot>, DatabaseError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
     let mut builder = sqlx::QueryBuilder::new(
         r#"SELECT row_to_json(i.*) FROM instances i
             WHERE EXISTS (
@@ -703,20 +748,20 @@ pub async fn find_by_extension_service(
                 WHERE cfg->>'service_id' =
         "#,
     );
-    builder.push_bind(service_id.to_string());
+    builder.push_bind(sqlx::types::Text(service_id));
 
     if let Some(version) = version {
         builder.push(" AND cfg->>'version' = ");
-        builder.push_bind(version.to_string());
+        builder.push_bind(version);
     }
     builder.push(")");
 
     let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = builder
         .build_query_as()
-        .fetch_all(&mut *txn)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| DatabaseError::query(builder.sql().as_str(), e))?;
-    resolve_snapshots_from_json_rows(txn, rows).await
+    resolve_snapshots_from_json_rows(conn, rows).await
 }
 
 /// Returns true if any non-deleted instance has this logical partition ID in
@@ -735,7 +780,7 @@ pub async fn any_instance_referencing_nvlink_logical_partition(
           )
     )"#;
     sqlx::query_scalar(query)
-        .bind(logical_partition_id.to_string())
+        .bind(sqlx::types::Text(logical_partition_id))
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
@@ -750,7 +795,7 @@ pub async fn any_instance_referencing_nvlink_logical_partition(
 /// once even when several configurations or interfaces contain the same
 /// reference.
 pub async fn count_network_segment_references(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     segment_id: &NetworkSegmentId,
 ) -> Result<usize, DatabaseError> {
     let mut builder = sqlx::QueryBuilder::new("SELECT count(*) FROM instances WHERE ");
@@ -758,7 +803,7 @@ pub async fn count_network_segment_references(
 
     let reference_count: i64 = builder
         .build_query_scalar()
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::query(builder.sql(), e))?;
 
@@ -768,7 +813,7 @@ pub async fn count_network_segment_references(
 /// Counts instances whose current service endpoints or current/pending host
 /// configuration refer to `vpc_id`.
 pub async fn count_vpc_references(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     vpc_id: &VpcId,
 ) -> Result<usize, DatabaseError> {
     let mut builder = sqlx::QueryBuilder::new("SELECT count(*) FROM instances WHERE ");
@@ -776,7 +821,7 @@ pub async fn count_vpc_references(
 
     let reference_count: i64 = builder
         .build_query_scalar()
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::query(builder.sql(), e))?;
 
@@ -924,6 +969,7 @@ pub async fn update_config(
     let mut os_ipxe_script = String::new();
     let os_user_data = config.os.user_data;
     let mut os_image_id = None;
+    let mut os_external_boot_id = None;
     let operating_system_id = match &config.os.variant {
         OperatingSystemVariant::Ipxe(ipxe) => {
             os_ipxe_script = ipxe.ipxe_script.clone();
@@ -934,13 +980,19 @@ pub async fn update_config(
             None
         }
         OperatingSystemVariant::OperatingSystemId(id) => Some(*id),
+        OperatingSystemVariant::External(id) => {
+            os_external_boot_id = Some(*id);
+            None
+        }
     };
 
+    // An External host never reaches NICo's iPXE to consume the one-time flag.
     let query = "UPDATE instances SET config_version=$1,
             operating_system_id=$2, os_ipxe_script=$3, os_user_data=$4, os_always_boot_with_ipxe=$5, os_phone_home_enabled=$6,
             os_image_id=$7, keyset_ids=$8,
             name=$9, description=$10, labels=$11::json, network_security_group_id=$14,
-            power_profile=$15
+            power_profile=$15, os_external_boot_id=$16,
+            use_custom_pxe_on_boot = use_custom_pxe_on_boot AND $16::uuid IS NULL
             WHERE id=$12 AND config_version=$13 AND deleted IS NULL
             RETURNING id";
     let query_result: Result<(InstanceId,), _> = sqlx::query_as(query)
@@ -959,6 +1011,7 @@ pub async fn update_config(
         .bind(expected_version)
         .bind(config.network_security_group_id)
         .bind(config.power_profile)
+        .bind(os_external_boot_id)
         .fetch_one(&mut *txn)
         .await;
 
@@ -992,6 +1045,7 @@ pub async fn update_os(
     let mut os_ipxe_script = String::new();
     let os_user_data = os.user_data;
     let mut os_image_id = None;
+    let mut os_external_boot_id = None;
     let operating_system_id = match &os.variant {
         OperatingSystemVariant::Ipxe(ipxe) => {
             os_ipxe_script = ipxe.ipxe_script.clone();
@@ -1002,10 +1056,17 @@ pub async fn update_os(
             None
         }
         OperatingSystemVariant::OperatingSystemId(id) => Some(*id),
+        OperatingSystemVariant::External(id) => {
+            os_external_boot_id = Some(*id);
+            None
+        }
     };
 
+    // An External host never reaches NICo's iPXE to consume the one-time flag.
     let query = "UPDATE instances SET config_version=$1,
-            operating_system_id=$2, os_ipxe_script=$3, os_user_data=$4, os_always_boot_with_ipxe=$5, os_phone_home_enabled=$6, os_image_id=$7
+            operating_system_id=$2, os_ipxe_script=$3, os_user_data=$4, os_always_boot_with_ipxe=$5, os_phone_home_enabled=$6, os_image_id=$7,
+            os_external_boot_id=$10,
+            use_custom_pxe_on_boot = use_custom_pxe_on_boot AND $10::uuid IS NULL
             WHERE id=$8 AND config_version=$9 AND deleted IS NULL
             RETURNING id";
     let query_result: Result<(InstanceId,), _> = sqlx::query_as(query)
@@ -1018,6 +1079,7 @@ pub async fn update_os(
         .bind(os_image_id)
         .bind(instance_id)
         .bind(expected_version)
+        .bind(os_external_boot_id)
         .fetch_one(&mut *txn)
         .await;
 
@@ -1088,7 +1150,7 @@ pub async fn trigger_update_network_config_request(
     instance_id: &InstanceId,
     current: &InstanceNetworkConfig,
     requested: &InstanceNetworkConfig,
-    txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    txn: &mut crate::Transaction<'_>,
 ) -> Result<(), DatabaseError> {
     let mut network_config_request = InstanceNetworkConfigUpdate {
         old_config: current.clone(),
@@ -1162,6 +1224,8 @@ pub struct InstanceServiceNetworkVersions {
 /// The write requires a live Instance whose expected configuration versions,
 /// `extension_services_config`, and `network_config` still match.
 /// `increment_versions` advances both configuration versions when true and preserves them when false.
+/// Newly terminating service endpoints record their chain exclusions in the same transaction.
+/// Callers must roll back the transaction on error and take any address locks before calling.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_service_network_config(
     txn: &mut PgConnection,
@@ -1300,9 +1364,9 @@ async fn update_service_network_config_inner(
           AND (NOT $10 OR deleted IS NULL)
           AND extension_services_config=$8::jsonb
           AND network_config=$9::jsonb
-        RETURNING id
+        RETURNING machine_id
     "#;
-    let updated_id: Option<InstanceId> = sqlx::query_scalar(query)
+    let updated_machine_id: Option<HostMachineId> = sqlx::query_scalar(query)
         .bind(next_extension_version)
         .bind(Json(new_extension_config))
         .bind(next_network_version)
@@ -1317,17 +1381,156 @@ async fn update_service_network_config_inner(
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
 
-    if updated_id.is_none() && require_live {
+    if updated_machine_id.is_none() && require_live {
         ensure_live_for_config_update(txn, instance_id).await?;
     }
 
-    Ok(match updated_id {
+    if let Some(machine_id) = updated_machine_id {
+        // Record every new retirement with its fixed-DPU exclusion so registration repair that reads
+        // selectors after the removal generations commit retains the exclusion.
+        let exclusions = new_network_config
+            .service_interfaces
+            .iter()
+            .filter_map(|endpoint| {
+                let attachment =
+                    new_extension_config
+                        .service_configs
+                        .iter()
+                        .find(|attachment| {
+                            attachment.id == Some(endpoint.attachment_id)
+                                && attachment.removed.is_some()
+                        })?;
+                expected_extension_config
+                    .service_configs
+                    .iter()
+                    .any(|previous| previous.id == attachment.id && previous.removed.is_none())
+                    .then_some((
+                        attachment.service_id,
+                        endpoint.interface_ordinal,
+                        endpoint.slot_index,
+                        endpoint.dpu_id,
+                    ))
+            })
+            .collect::<BTreeSet<_>>();
+        if !exclusions.is_empty() {
+            // Host-group writes may follow this combined write, so acquire the host and all
+            // attached or retained endpoint DPUs before touching shared selector rows.
+            crate::machine::lock_by_id_for_update(&mut *txn, &machine_id.into()).await?;
+            let endpoint_dpu_ids = new_network_config
+                .service_interfaces
+                .iter()
+                .map(|endpoint| endpoint.dpu_id)
+                .collect::<Vec<_>>();
+            lock_service_vpc_dpus(txn, machine_id, &endpoint_dpu_ids).await?;
+            let service_ids = exclusions
+                .iter()
+                .map(|(service_id, _, _, _)| *service_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let mut selectors = crate::extension_service::find_chain_selectors_with_lock(
+                txn,
+                &service_ids,
+                crate::extension_service::ChainSelectorLock::Exclusive,
+            )
+            .await?
+            .into_iter()
+            .map(|selector| {
+                (
+                    (
+                        selector.service_id,
+                        selector.interface_ordinal,
+                        selector.slot,
+                    ),
+                    selector,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+            for (service_id, interface_ordinal, slot, dpu_id) in exclusions {
+                let key = (service_id, interface_ordinal, slot);
+                match crate::extension_service::try_update_chain_exclusion(
+                    txn,
+                    service_id,
+                    interface_ordinal,
+                    slot,
+                    dpu_id,
+                    selectors.get(&key).map(|selector| selector.version),
+                    crate::extension_service::ServiceVpcChainExclusion::Exclude,
+                )
+                .await?
+                {
+                    ConditionalWrite::Applied(selector) => {
+                        selectors.insert(key, selector);
+                    }
+                    // An absent selector can be created by another host after the locked read.
+                    // Return an error so callers roll back the removal rather than publish it without its exclusion.
+                    ConditionalWrite::NotApplied(_) => {
+                        return Err(DatabaseError::FailedPrecondition(
+                            "service chain selector changed during termination; retry the request"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(match updated_machine_id {
         Some(_) => ConditionalWrite::Applied(InstanceServiceNetworkVersions {
             extension_services: next_extension_version,
             network: next_network_version,
         }),
         None => ConditionalWrite::NotApplied(InstanceServiceNetworkNotCurrent),
     })
+}
+
+/// Marks every current networked attachment as removed under the Instance lock and advances both
+/// configuration versions so release, reset, and force-delete retain allocations until observed
+/// cleanup.
+///
+/// Returns false when the Instance is absent or every networked attachment is already terminating.
+/// Callers must roll back the transaction on error because configuration changes can precede an
+/// exclusion failure.
+pub async fn terminate_service_vpc_attachments(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+    removed_at: DateTime<Utc>,
+) -> Result<bool, DatabaseError> {
+    // Termination changes only Instance configurations and selectors; address rows remain owned
+    // until final reclamation, so release may already hold the Instance lock here.
+    let Some(current) = find_by_id_for_update(&mut *txn, instance_id).await? else {
+        return Ok(false);
+    };
+    let Some(terminating) =
+        model::instance::config::extension_services::terminate_networked_attachments(
+            &current.extension_services_config,
+            &current.network_config,
+            removed_at,
+        )
+    else {
+        return Ok(false);
+    };
+
+    // Allow recovery after soft deletion while keeping user-requested writes live-only.
+    match update_service_network_config_inner(
+        txn,
+        instance_id,
+        current.extension_services_config_version,
+        &current.extension_services_config,
+        &terminating,
+        current.network_config_version,
+        &current.network_config,
+        &current.network_config,
+        true,
+        false,
+    )
+    .await?
+    {
+        ConditionalWrite::Applied(_) => Ok(true),
+        ConditionalWrite::NotApplied(_) => Err(DatabaseError::FailedPrecondition(
+            "service VPC configuration changed during termination; retry the request".to_owned(),
+        )),
+    }
 }
 
 /// Reports that reclamation did not apply because the Instance is absent, either configuration
@@ -1337,22 +1540,15 @@ async fn update_service_network_config_inner(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceVpcReclamationNotCurrent;
 
-/// Supplies the post-cleanup host memberships needed to release a final shared DPU/VPC loopback.
-/// The caller must derive these memberships from the same network configuration version passed to
-/// reclamation.
-pub struct ServiceVpcLoopbackReleaseContext<'a> {
-    /// Resource pools containing the loopback allocation released with the database row.
-    pub common_pools: &'a model::resource_pool::common::CommonPools,
-    /// Host memberships that still require exact DPU/VPC loopbacks after endpoint removal.
-    pub retained_host_memberships: &'a HashSet<(DpuMachineId, VpcId)>,
-}
-
 /// Reclaims one nonempty terminating attachment only when its extension-service and network
-/// configuration versions and exact persisted service-interface set still match; callers must validate
-/// current external cleanup observations in the same transaction before committing an applied result.
+/// configuration versions and exact persisted service-interface set still match; callers must
+/// validate current external cleanup observations in the same transaction before committing an
+/// applied result. Applied reclamation advances both configuration versions, invalidating
+/// observations from before cleanup.
 ///
-/// `loopback_release = None` leaves shared DPU/VPC loopbacks unchanged; `Some` releases a candidate
-/// only when no remaining service interface or supplied host membership still requires it.
+/// Read the retained host memberships under the Instance lock from the network version
+/// being reclaimed. An empty set checks only remaining service interfaces. Passing
+/// `None` skips loopback cleanup. Release the IPs in the returned associations before commit.
 pub async fn reclaim_service_vpc_attachment(
     txn: &mut PgConnection,
     instance_id: InstanceId,
@@ -1360,11 +1556,13 @@ pub async fn reclaim_service_vpc_attachment(
     expected_extension_version: ConfigVersion,
     expected_network_version: ConfigVersion,
     expected_endpoints: &[InstanceServiceInterfaceConfig],
-    loopback_release: Option<ServiceVpcLoopbackReleaseContext<'_>>,
-) -> Result<ConditionalWrite<(), ServiceVpcReclamationNotCurrent>, DatabaseError> {
-    // Address rows precede the Instance row in every deletion path, matching concurrent allocation.
-    instance_address::lock_addresses_for_instance(&mut *txn, instance_id).await?;
-    let Some(locked) = find_by_id_for_update(&mut *txn, instance_id).await? else {
+    retained_host_memberships: Option<&HashSet<(DpuMachineId, VpcId)>>,
+) -> Result<
+    ConditionalWrite<Vec<model::vpc::VpcDpuLoopback>, ServiceVpcReclamationNotCurrent>,
+    DatabaseError,
+> {
+    // Share the prelock used while the controller validates cleanup evidence.
+    let Some(locked) = find_by_id_for_service_vpc_reclamation(&mut *txn, instance_id).await? else {
         return Ok(ConditionalWrite::NotApplied(
             ServiceVpcReclamationNotCurrent,
         ));
@@ -1409,8 +1607,8 @@ pub async fn reclaim_service_vpc_attachment(
         || attachment_endpoints != expected_attachment_endpoints
         // A VPC-local record retains its attachment: removing the attachment here
         // would leave the record dangling, and snapshot loading rejects a dangling
-        // identity, making the instance unreadable. The VPC-local reclaim path
-        // removes the record and the attachment together instead.
+        // identity, making the instance unreadable. Reclaiming the attachment requires
+        // removing its VPC-local records as well.
         || locked
             .network_config
             .vpc_local_interfaces
@@ -1454,7 +1652,7 @@ pub async fn reclaim_service_vpc_attachment(
         expected_network_version,
         &locked.network_config,
         &new_network_config,
-        false,
+        true,
         false,
     )
     .await?
@@ -1491,18 +1689,19 @@ pub async fn reclaim_service_vpc_attachment(
         crate::network_segment::mark_as_deleted(&segment, &mut *txn).await?;
     }
 
-    if let Some(loopback_release) = loopback_release {
-        crate::vpc_dpu_loopback::release_unretained_instance_loopbacks(
-            loopback_release.common_pools,
-            &mut *txn,
-            instance_id,
-            &candidate_memberships,
-            loopback_release.retained_host_memberships,
-        )
-        .await?;
-    }
-
-    Ok(ConditionalWrite::Applied(()))
+    let removed = match retained_host_memberships {
+        Some(retained) => {
+            crate::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
+                &mut *txn,
+                instance_id,
+                &candidate_memberships,
+                retained,
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
+    Ok(ConditionalWrite::Applied(removed))
 }
 
 /// `update_extension_services_config` replaces attachments only when both
@@ -1587,7 +1786,7 @@ pub async fn update_extension_services_config(
 /// (126k binds) would fail outright. `batch_persist` chunks the INSERT into
 /// sub-batches of `BIND_LIMIT / BATCH_PERSIST_BINDS_PER_ROW` rows, all issued
 /// on the caller's transaction so the write stays all-or-nothing.
-const BATCH_PERSIST_BINDS_PER_ROW: usize = 28;
+const BATCH_PERSIST_BINDS_PER_ROW: usize = 29;
 
 /// Batch insert for multiple instances.
 /// This is optimized for inserting many instances in a single database operation.
@@ -1635,7 +1834,8 @@ pub async fn batch_persist<'a>(
                         nvlink_config_version,
                         spx_config,
                         spx_config_version,
-                        power_profile
+                        power_profile,
+                        os_external_boot_id
                     )
                     SELECT 
                             vals.id, vals.machine_id, vals.operating_system_id, vals.os_user_data, vals.os_ipxe_script,
@@ -1644,11 +1844,11 @@ pub async fn batch_persist<'a>(
                             vals.ib_config::json, vals.ib_config_version, vals.keyset_ids, 
                             vals.os_phone_home_enabled, vals.name, vals.description, 
                             vals.labels::json, vals.config_version, vals.hostname, 
-                            vals.network_security_group_id, true,
+                            vals.network_security_group_id, vals.os_external_boot_id IS NULL,
                             vals.instance_type_id, vals.extension_services_config::json, 
                             vals.extension_services_config_version, vals.nvlink_config::json, 
                             vals.nvlink_config_version, vals.spx_config::json, vals.spx_config_version,
-                            vals.power_profile
+                            vals.power_profile, vals.os_external_boot_id
                     FROM (VALUES ";
 
     let expected_count = values.len() as u64;
@@ -1663,6 +1863,7 @@ pub async fn batch_persist<'a>(
             let mut os_ipxe_script = String::new();
             let os_user_data = value.config.os.user_data.clone();
             let mut os_image_id: Option<uuid::Uuid> = None;
+            let mut os_external_boot_id = None;
             let operating_system_id = match &value.config.os.variant {
                 OperatingSystemVariant::Ipxe(ipxe) => {
                     os_ipxe_script = ipxe.ipxe_script.clone();
@@ -1673,12 +1874,16 @@ pub async fn batch_persist<'a>(
                     None
                 }
                 OperatingSystemVariant::OperatingSystemId(id) => Some(*id),
+                OperatingSystemVariant::External(id) => {
+                    os_external_boot_id = Some(*id);
+                    None
+                }
             };
 
             separated.push("(");
             separated.push_bind_unseparated(value.instance_id);
             separated.push_unseparated(",");
-            separated.push_bind_unseparated(value.machine_id.to_string());
+            separated.push_bind_unseparated(value.machine_id);
             separated.push_unseparated(",");
             separated.push_bind_unseparated(operating_system_id);
             separated.push_unseparated(",");
@@ -1744,6 +1949,8 @@ pub async fn batch_persist<'a>(
             separated.push_bind_unseparated(value.spx_config_version);
             separated.push_unseparated(",");
             separated.push_bind_unseparated(&value.config.power_profile);
+            separated.push_unseparated(",");
+            separated.push_bind_unseparated(os_external_boot_id);
             separated.push_unseparated(")");
         }
 
@@ -1753,7 +1960,7 @@ pub async fn batch_persist<'a>(
                        description, labels, config_version, hostname, network_security_group_id,
                        instance_type_id, extension_services_config, extension_services_config_version,
                        nvlink_config, nvlink_config_version, spx_config, spx_config_version,
-                       power_profile)
+                       power_profile, os_external_boot_id)
             INNER JOIN machines m ON m.id = vals.machine_id
                 AND (vals.instance_type_id IS NULL OR m.instance_type_id = vals.instance_type_id)");
 
@@ -2035,9 +2242,9 @@ pub async fn batch_update_spx_config(
 /// Deletes an instance and all normalized address allocations it owns.
 ///
 /// Address rows are locked before the instance row to preserve the allocation
-/// lock order. Callers must not enter while holding the instance lock. Current
-/// service-VPC memberships return [`DatabaseError::FailedPrecondition`] without
-/// deleting either the instance or its addresses.
+/// lock order. Callers must not enter while holding Instance or Machine row locks. Current
+/// service-VPC memberships or pending force deletion before `ForceDeletion` return
+/// [`DatabaseError::FailedPrecondition`] without deleting either the instance or its addresses.
 pub async fn delete(instance_id: InstanceId, txn: &mut PgConnection) -> DatabaseResult<()> {
     delete_instance_records(instance_id, txn, true).await
 }
@@ -2061,9 +2268,27 @@ async fn delete_instance_records(
     // Preserve the address-before-instance lock order used by allocation and
     // partial host cleanup, then prevent endpoint creation while checking.
     instance_address::lock_addresses_for_instance(&mut *txn, instance_id).await?;
-    let _locked_instance = find_by_id_for_update(&mut *txn, instance_id).await?;
+    let locked_instance = find_by_id_for_update(&mut *txn, instance_id).await?;
 
     if require_empty_service_memberships {
+        // A stale release or reset pass must not remove the Instance retained by graceful
+        // force deletion. Keep the host locked until deletion or rejection completes.
+        if let Some(instance) = &locked_instance {
+            let query = "SELECT force_delete_requires_admin_ack IS NOT NULL
+                    AND controller_state != $2::jsonb
+                FROM machines WHERE id = $1 FOR UPDATE";
+            let pending_force_delete: Option<bool> = sqlx::query_scalar(query)
+                .bind(instance.machine_id)
+                .bind(Json(model::machine::ManagedHostState::ForceDeletion))
+                .fetch_optional(&mut *txn)
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+            if pending_force_delete == Some(true) {
+                return Err(DatabaseError::FailedPrecondition(format!(
+                    "instance {instance_id} is retained while graceful force deletion is pending"
+                )));
+            }
+        }
         let service_memberships = find_service_vpc_memberships(&mut *txn, instance_id).await?;
         if !service_memberships.is_empty() {
             return Err(DatabaseError::FailedPrecondition(format!(
@@ -2125,6 +2350,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::TransactionVending as _;
+    use crate::db_read::PgPoolReader;
     use crate::test_support::postgres::wait_for_blocked_query;
 
     const INSTANCE_IPXE_SCRIPT: &str = "#!ipxe boot-from-instance-columns";
@@ -2156,14 +2383,17 @@ mod tests {
             (FNN_ASN.to_string(), integer_pool()),
             (VPC_DPU_LOOPBACK.to_string(), address_pool("203.0.113.0/29")),
         ]);
-        let mut txn = pool.begin().await.expect("begin loopback pool setup");
+        let mut txn = pool.txn_begin().await.expect("begin loopback pool setup");
         crate::resource_pool::define_all_from(txn.as_mut(), &definitions)
             .await
             .expect("define loopback test pools");
         txn.commit().await.expect("commit loopback pool setup");
-        crate::resource_pool::create_common_pools(pool.clone(), HashSet::new())
-            .await
-            .expect("create common loopback pools")
+        crate::resource_pool::create_common_pools(
+            &mut PgPoolReader::from(pool.clone()),
+            HashSet::new(),
+        )
+        .await
+        .expect("create common loopback pools")
     }
 
     struct ServiceVpcReclamationFixture {
@@ -2252,7 +2482,8 @@ mod tests {
             txn,
             &dpu_id,
             &vpc_id,
-            &carbide_instrument::Instrumentation::global(),
+            None,
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await
         .expect("allocate target service loopback");
@@ -2490,7 +2721,7 @@ mod tests {
         let chunk_size = BIND_LIMIT / BATCH_PERSIST_BINDS_PER_ROW;
         let row_count = chunk_size + 1; // one row past the first chunk boundary
 
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let machine_ids = seed_machines(&mut txn, row_count).await;
         let config = minimal_instance_config();
         let values: Vec<NewInstance> = machine_ids
@@ -2519,7 +2750,7 @@ mod tests {
     /// zero-row `VALUES (...)` clause (which is invalid SQL).
     #[crate::sqlx_test]
     async fn batch_persist_handles_empty_batch(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let snapshots = batch_persist(Vec::new(), &mut txn).await.unwrap();
         assert!(snapshots.is_empty());
     }
@@ -2533,7 +2764,7 @@ mod tests {
     /// OS is soft-deleted and filtered out by the join's `o.deleted IS NULL`.
     #[crate::sqlx_test]
     async fn unmatched_os_join_decodes_as_none(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
 
         let no_os_ref = seed_instance(&mut txn, 0x42, None).await;
 
@@ -2595,7 +2826,10 @@ mod tests {
     /// legacy attachments.
     #[crate::sqlx_test]
     async fn legacy_attachments_with_omitted_or_null_ids_remain_writable(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.expect("begin legacy attachment setup");
+        let mut txn = pool
+            .txn_begin()
+            .await
+            .expect("begin legacy attachment setup");
         let instance_id = seed_instance(txn.as_mut(), 0x4a, None).await;
         let legacy = serde_json::json!({
             "service_configs": [
@@ -2641,7 +2875,10 @@ mod tests {
 
         // Lock and reload the predecessor row as a current writer would before
         // changing its attachment configuration.
-        let mut txn = pool.begin().await.expect("begin current attachment update");
+        let mut txn = pool
+            .txn_begin()
+            .await
+            .expect("begin current attachment update");
         find_by_id_for_update(txn.as_mut(), instance_id)
             .await
             .expect("lock older attachment")
@@ -2713,7 +2950,7 @@ mod tests {
         pool: sqlx::PgPool,
     ) {
         // Seed separate live instances for the writer contract and historical JSON comparisons.
-        let mut setup = pool.begin().await.expect("begin service-network setup");
+        let mut setup = pool.txn_begin().await.expect("begin service-network setup");
         let instance_id = seed_instance(setup.as_mut(), 0x4b, None).await;
         let compatibility_instance_id = seed_instance(setup.as_mut(), 0x4c, None).await;
         setup.commit().await.expect("commit service-network setup");
@@ -2835,7 +3072,8 @@ mod tests {
             assert_eq!(compatibility_baseline.config.network, compatibility_network);
 
             // Compare the current model against raw historical JSON without changing either configuration version.
-            let mut compatibility_writer = pool.begin().await.expect("begin compatibility writer");
+            let mut compatibility_writer =
+                pool.txn_begin().await.expect("begin compatibility writer");
             let outcome = update_service_network_config(
                 compatibility_writer.as_mut(),
                 compatibility_instance_id,
@@ -2902,7 +3140,7 @@ mod tests {
         for (scenario, expected_network) in significant_value_cases {
             // Compare against the same raw row and configuration versions while varying one expected value.
             let mut mismatched_writer = pool
-                .begin()
+                .txn_begin()
                 .await
                 .expect("begin historical mismatch writer");
             assert_eq!(
@@ -2953,7 +3191,7 @@ mod tests {
 
             // The compatibility predicate must reject malformed JSON as a mismatched network configuration.
             let mut invalid_writer = pool
-                .begin()
+                .txn_begin()
                 .await
                 .expect("begin invalid-shape compatibility writer");
             assert_eq!(
@@ -3002,7 +3240,7 @@ mod tests {
             .await
             .expect("seed historical automatic network JSON");
         let mut automatic_writer = pool
-            .begin()
+            .txn_begin()
             .await
             .expect("begin historical automatic-network writer");
 
@@ -3042,7 +3280,7 @@ mod tests {
 
         // Current automatic networking cannot compare equal to a row that also claims legacy false.
         let mut conflicting_auto_writer = pool
-            .begin()
+            .txn_begin()
             .await
             .expect("begin conflicting automatic-network writer");
         assert_eq!(
@@ -3128,7 +3366,7 @@ mod tests {
         // Apply both configurations and explicitly roll back the transaction, proving neither
         // configuration nor configuration version can escape an aborted caller transaction.
         let mut rolled_back = pool
-            .begin()
+            .txn_begin()
             .await
             .expect("begin rolled-back service-network write");
         assert!(matches!(
@@ -3170,7 +3408,7 @@ mod tests {
         );
 
         // Write the attachment and service interface through one conditional database statement.
-        let mut writer = pool.begin().await.expect("begin service-network write");
+        let mut writer = pool.txn_begin().await.expect("begin service-network write");
         let applied = update_service_network_config(
             writer.as_mut(),
             instance_id,
@@ -3222,7 +3460,7 @@ mod tests {
         for (scenario, extension_version, network_version) in stale_generation_cases {
             // Retry with current configurations and exactly one stale configuration version.
             let mut stale = pool
-                .begin()
+                .txn_begin()
                 .await
                 .expect("begin stale service-network write");
             assert_eq!(
@@ -3284,7 +3522,7 @@ mod tests {
         for (scenario, expected_extension_config, expected_network_config) in stale_document_cases {
             // Attempt to restore both baseline configurations without advancing either current configuration version.
             let mut stale = pool
-                .begin()
+                .txn_begin()
                 .await
                 .expect("begin stale service-network document write");
             assert_eq!(
@@ -3337,7 +3575,7 @@ mod tests {
     async fn service_network_writer_rejects_same_generation_cleanup_race(pool: sqlx::PgPool) {
         // Persist a terminating attachment whose observed cleanup may remove it without advancing
         // `extension_services_config_version`.
-        let mut setup = pool.begin().await.expect("begin cleanup-race setup");
+        let mut setup = pool.txn_begin().await.expect("begin cleanup-race setup");
         let instance_id = seed_instance(setup.as_mut(), 0x4e, None).await;
         let terminating_attachment = InstanceExtensionServiceConfig {
             id: Some(uuid::Uuid::new_v4()),
@@ -3364,7 +3602,7 @@ mod tests {
         // Hold the cleanup update open so the competing writer reads the committed predecessor and
         // then waits while attempting to write its replacement.
         let cleaned_config = InstanceExtensionServicesConfig::default();
-        let mut cleanup = pool.begin().await.expect("begin observed cleanup");
+        let mut cleanup = pool.txn_begin().await.expect("begin observed cleanup");
         assert_eq!(
             update_extension_services_config(
                 cleanup.as_mut(),
@@ -3395,7 +3633,7 @@ mod tests {
 
         // Commit cleanup only after the writer reaches its final conditional update.
         let competing_writer = async {
-            let mut writer = pool.begin().await.expect("begin competing writer");
+            let mut writer = pool.txn_begin().await.expect("begin competing writer");
             let outcome = update_service_network_config(
                 writer.as_mut(),
                 instance_id,
@@ -3413,8 +3651,12 @@ mod tests {
             outcome
         };
         let release_cleanup = async {
-            wait_for_blocked_query(&pool, cleanup_pid, "SET extension_services_config_version")
-                .await;
+            wait_for_blocked_query(
+                &mut PgPoolReader::from(pool.clone()),
+                cleanup_pid,
+                "SET extension_services_config_version",
+            )
+            .await;
             cleanup.commit().await.expect("commit observed cleanup");
         };
         let (outcome, ()) = tokio::join!(competing_writer, release_cleanup);
@@ -3448,7 +3690,7 @@ mod tests {
         // Seed one terminating attachment and one active attachment with independent resources.
         let common_pools = service_vpc_loopback_pools(&pool).await;
         let mut txn = pool
-            .begin()
+            .txn_begin()
             .await
             .expect("begin service-VPC reclamation setup");
         let fixture = seed_service_vpc_reclamation_fixture(txn.as_mut(), &common_pools).await;
@@ -3574,6 +3816,106 @@ mod tests {
             .expect("rollback rejected reclamation fixture");
     }
 
+    /// Rejects a missing service loopback promptly while its live Instance is locked, without
+    /// consuming pool capacity, so reverse lock order cannot deadlock network rendering.
+    /// Existing loopbacks remain readable during the same contention and need no Instance lock.
+    #[crate::sqlx_test]
+    async fn service_loopback_allocation_rejects_busy_instance_without_waiting(pool: sqlx::PgPool) {
+        // The missing survivor loopback drives admission; other fields supply persisted endpoints.
+        let common_pools = service_vpc_loopback_pools(&pool).await;
+        let mut setup = pool
+            .txn_begin()
+            .await
+            .expect("begin service loopback setup");
+        let fixture = seed_service_vpc_reclamation_fixture(setup.as_mut(), &common_pools).await;
+        // Reclamation fixtures are deleted; make this Instance live so rejection proves contention.
+        sqlx::query("UPDATE instances SET deleted = NULL WHERE id = $1")
+            .bind(fixture.instance_id)
+            .execute(setup.as_mut())
+            .await
+            .expect("restore live Instance for busy admission");
+        let instance = find_by_id(setup.as_mut(), fixture.instance_id)
+            .await
+            .expect("read live Instance")
+            .expect("service Instance exists");
+        setup.commit().await.expect("commit service loopback setup");
+        let initial_pool = crate::resource_pool::stats(&pool, VPC_DPU_LOOPBACK)
+            .await
+            .expect("read initial loopback capacity");
+
+        // Hold the writer's Instance lock before the reader attempts either lookup.
+        let mut writer = pool
+            .txn_begin()
+            .await
+            .expect("begin concurrent Instance writer");
+        find_by_id_for_update(writer.as_mut(), fixture.instance_id)
+            .await
+            .expect("lock live Instance")
+            .expect("live Instance remains present");
+        let mut reader = pool.txn_begin().await.expect("begin loopback reader");
+        let instrumentation = carbide_instrument::Instrumentation::noop();
+        let (existing, missing) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let existing = crate::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
+                &common_pools,
+                reader.as_mut(),
+                &fixture.dpu_id,
+                &fixture.vpc_id,
+                Some(&instance),
+                &instrumentation,
+            )
+            .await;
+            let missing = crate::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
+                &common_pools,
+                reader.as_mut(),
+                &fixture.dpu_id,
+                &fixture.survivor_endpoint.vpc_id,
+                Some(&instance),
+                &instrumentation,
+            )
+            .await;
+            (existing, missing)
+        })
+        .await
+        .expect("loopback admission must not wait for the Instance writer");
+
+        // An existing value bypasses admission; a missing value reports a retry before allocation.
+        assert_eq!(
+            existing.expect("read existing loopback"),
+            fixture.target_loopback,
+        );
+        assert!(matches!(missing, Err(DatabaseError::FailedPrecondition(_))));
+
+        // Reload both loopback rows and capacity while the writer stays locked, before rollback can
+        // hide an unexpected allocation.
+        let missing_loopback = crate::vpc_dpu_loopback::find(
+            reader.as_mut(),
+            &fixture.dpu_id,
+            &fixture.survivor_endpoint.vpc_id,
+        )
+        .await
+        .expect("read missing loopback after rejection");
+        assert!(missing_loopback.is_none());
+        assert_eq!(
+            crate::vpc_dpu_loopback::find(reader.as_mut(), &fixture.dpu_id, &fixture.vpc_id)
+                .await
+                .expect("read retained loopback")
+                .expect("existing loopback remains")
+                .loopback_ip,
+            fixture.target_loopback,
+        );
+        assert_eq!(
+            crate::resource_pool::stats(reader.as_mut(), VPC_DPU_LOOPBACK)
+                .await
+                .expect("read unchanged loopback capacity"),
+            initial_pool,
+        );
+        reader
+            .rollback()
+            .await
+            .expect("roll back rejected loopback reader");
+        writer.rollback().await.expect("release Instance writer");
+    }
+
     /// Verifies reclamation keeps a VPC/DPU loopback while host networking retains the same
     /// membership because the host interface still depends on that loopback allocation.
     #[crate::sqlx_test]
@@ -3581,7 +3923,7 @@ mod tests {
         // Seed a terminating service interface whose loopback can also be retained by host networking.
         let common_pools = service_vpc_loopback_pools(&pool).await;
         let mut txn = pool
-            .begin()
+            .txn_begin()
             .await
             .expect("begin retained-loopback reclamation setup");
         let fixture = seed_service_vpc_reclamation_fixture(txn.as_mut(), &common_pools).await;
@@ -3596,14 +3938,11 @@ mod tests {
                 fixture.baseline.extension_services_config_version,
                 fixture.baseline.network_config_version,
                 std::slice::from_ref(&fixture.endpoint),
-                Some(ServiceVpcLoopbackReleaseContext {
-                    common_pools: &common_pools,
-                    retained_host_memberships: &retained_host_memberships,
-                }),
+                Some(&retained_host_memberships),
             )
             .await
             .expect("reclaim while host membership remains"),
-            ConditionalWrite::Applied(())
+            ConditionalWrite::Applied(Vec::new())
         );
 
         // The VPC/DPU loopback row and its pool allocation remain available to host networking.
@@ -3633,15 +3972,335 @@ mod tests {
             .expect("rollback retained-loopback reclamation fixture");
     }
 
+    /// Commits each newly terminating endpoint's exclusion with both configuration versions so
+    /// later registration repair can read the exclusion before machine-controller reconciliation.
+    #[crate::sqlx_test]
+    async fn service_vpc_termination_commits_exclusions_with_removal_generations(
+        pool: sqlx::PgPool,
+    ) {
+        // Start a live Instance with two active attachments and complete retained allocations.
+        let common_pools = service_vpc_loopback_pools(&pool).await;
+        let mut setup = pool
+            .txn_begin()
+            .await
+            .expect("begin atomic termination setup");
+        let fixture = seed_service_vpc_reclamation_fixture(setup.as_mut(), &common_pools).await;
+        let mut active_attachments = fixture.attachments.clone();
+        active_attachments.service_configs[0].removed = None;
+        sqlx::query("UPDATE instances SET deleted=NULL, extension_services_config=$2 WHERE id=$1")
+            .bind(fixture.instance_id)
+            .bind(Json(&active_attachments))
+            .execute(setup.as_mut())
+            .await
+            .expect("make both service attachments active");
+        for (service_id, name) in [
+            // The target already has another DPU's exclusion, which retirement must preserve.
+            (fixture.service_id, "retiring-target"),
+            // The survivor gains its first exclusion only when release terminates it below.
+            (fixture.survivor_service_id, "retiring-survivor"),
+        ] {
+            sqlx::query(
+                "INSERT INTO extension_services (id, type, name, dpu_target) \
+                 VALUES ($1, 'dpf_helm_chart', $2, 'all')",
+            )
+            .bind(service_id)
+            .bind(name)
+            .execute(setup.as_mut())
+            .await
+            .expect("seed selector service foreign key");
+        }
+        let sibling_dpu = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x6d; 32],
+            MachineType::Dpu,
+        )
+        .try_into()
+        .expect("sibling DPU ID");
+        assert!(matches!(
+            crate::extension_service::try_update_chain_exclusion(
+                setup.as_mut(),
+                fixture.service_id,
+                fixture.endpoint.interface_ordinal,
+                fixture.endpoint.slot_index,
+                sibling_dpu,
+                None,
+                crate::extension_service::ServiceVpcChainExclusion::Exclude,
+            )
+            .await
+            .expect("seed sibling exclusion"),
+            ConditionalWrite::Applied(_)
+        ));
+        setup
+            .commit()
+            .await
+            .expect("commit atomic termination setup");
+        let active = find_by_id(&pool, fixture.instance_id)
+            .await
+            .expect("find active attachments")
+            .expect("fixture Instance");
+
+        // Detach only the target through the shared writer used by tenant configuration updates.
+        let mut detached_attachments = active.config.extension_services.clone();
+        detached_attachments.service_configs[0].removed = Some(Utc::now());
+        let mut detach = pool.txn_begin().await.expect("begin target detach");
+        assert!(matches!(
+            update_service_network_config(
+                detach.as_mut(),
+                fixture.instance_id,
+                active.extension_services_config_version,
+                &active.config.extension_services,
+                &detached_attachments,
+                active.network_config_version,
+                &active.config.network,
+                &active.config.network,
+                true,
+            )
+            .await
+            .expect("detach target with exclusion"),
+            ConditionalWrite::Applied(_)
+        ));
+        // Independent reads must see neither the uncommitted removal nor its new DPU exclusion.
+        let before_commit = find_by_id(&pool, fixture.instance_id)
+            .await
+            .expect("find attachments before detach commit")
+            .expect("fixture Instance");
+        assert_eq!(
+            before_commit.config.extension_services,
+            active.config.extension_services
+        );
+        let before_commit_selectors =
+            crate::extension_service::find_chain_selectors(&pool, fixture.service_id)
+                .await
+                .expect("find exclusions before detach commit");
+        assert_eq!(
+            before_commit_selectors[0].excluded_dpu_ids,
+            vec![sibling_dpu]
+        );
+        detach.commit().await.expect("commit target detach");
+
+        // Fresh reads must show removal generations and the target exclusion without a controller pass.
+        let detached = find_by_id(&pool, fixture.instance_id)
+            .await
+            .expect("find detached attachments")
+            .expect("fixture Instance");
+        assert_eq!(detached.config.extension_services, detached_attachments);
+        assert_eq!(
+            detached.network_config_version.version_nr(),
+            active.network_config_version.version_nr() + 1
+        );
+        assert_eq!(
+            detached.extension_services_config_version.version_nr(),
+            active.extension_services_config_version.version_nr() + 1
+        );
+        let target_selectors =
+            crate::extension_service::find_chain_selectors(&pool, fixture.service_id)
+                .await
+                .expect("find committed target exclusions");
+        assert_eq!(target_selectors.len(), 1);
+        assert_eq!(target_selectors[0].excluded_dpu_ids.len(), 2);
+        assert!(target_selectors[0].excluded_dpu_ids.contains(&sibling_dpu));
+        assert!(
+            target_selectors[0]
+                .excluded_dpu_ids
+                .contains(&fixture.dpu_id)
+        );
+        assert!(
+            crate::extension_service::find_chain_selectors(&pool, fixture.survivor_service_id)
+                .await
+                .expect("find untouched survivor selectors")
+                .is_empty()
+        );
+
+        // Release adds the survivor's exclusion through the shared writer and retains the target's.
+        let mut release = pool.txn_begin().await.expect("begin survivor termination");
+        assert!(
+            terminate_service_vpc_attachments(release.as_mut(), fixture.instance_id, Utc::now())
+                .await
+                .expect("terminate active survivor")
+        );
+        release.commit().await.expect("commit survivor termination");
+        let terminated = find_by_id(&pool, fixture.instance_id)
+            .await
+            .expect("find terminated attachments")
+            .expect("fixture Instance");
+        assert!(
+            terminated
+                .config
+                .extension_services
+                .service_configs
+                .iter()
+                .all(|attachment| attachment.removed.is_some())
+        );
+        assert_eq!(
+            terminated.network_config_version.version_nr(),
+            detached.network_config_version.version_nr() + 1
+        );
+        assert_eq!(
+            terminated.extension_services_config_version.version_nr(),
+            detached.extension_services_config_version.version_nr() + 1
+        );
+        assert_eq!(
+            crate::extension_service::find_chain_selectors(&pool, fixture.service_id)
+                .await
+                .expect("find retained target exclusions"),
+            target_selectors
+        );
+        let survivor_selectors =
+            crate::extension_service::find_chain_selectors(&pool, fixture.survivor_service_id)
+                .await
+                .expect("find committed survivor exclusion");
+        assert_eq!(survivor_selectors.len(), 1);
+        assert_eq!(survivor_selectors[0].excluded_dpu_ids, vec![fixture.dpu_id]);
+
+        // Repeated release must preserve both committed generations and retained selector versions.
+        let mut repeated = pool.txn_begin().await.expect("begin repeated termination");
+        assert!(
+            !terminate_service_vpc_attachments(repeated.as_mut(), fixture.instance_id, Utc::now())
+                .await
+                .expect("repeat already committed termination")
+        );
+        repeated
+            .commit()
+            .await
+            .expect("commit repeated termination");
+        let unchanged = find_by_id(&pool, fixture.instance_id)
+            .await
+            .expect("find repeated termination")
+            .expect("fixture Instance");
+        assert_eq!(
+            unchanged.network_config_version,
+            terminated.network_config_version
+        );
+        assert_eq!(
+            unchanged.extension_services_config_version,
+            terminated.extension_services_config_version
+        );
+        assert_eq!(
+            crate::extension_service::find_chain_selectors(&pool, fixture.survivor_service_id)
+                .await
+                .expect("find unchanged survivor exclusion"),
+            survivor_selectors
+        );
+    }
+
+    /// Retains the Instance and its normalized addresses while graceful force deletion is pending,
+    /// allowing only terminal `ForceDeletion` or explicit orphan consent to remove them, preventing
+    /// stale controller cleanup.
+    #[crate::sqlx_test]
+    async fn deletion_respects_pending_force_delete_intent(pool: sqlx::PgPool) {
+        let cases = [
+            // A recorded false still means force deletion began, so ordinary cleanup must wait.
+            (0x70, false, false, false),
+            // The terminal force-delete transaction owns deletion after graceful cleanup completes.
+            (0x71, true, false, true),
+            // Explicit orphan consent preserves its administrative bypass before terminal state.
+            (0x72, false, true, true),
+        ];
+        for (machine_seed, terminal, orphan_override, should_delete) in cases {
+            // Vary terminal state and orphan consent while retaining force-delete intent in every case.
+            let mut setup = pool
+                .txn_begin()
+                .await
+                .expect("begin pending deletion setup");
+            let instance_id = seed_instance(setup.as_mut(), machine_seed, None).await;
+            let instance = find_by_id(setup.as_mut(), instance_id)
+                .await
+                .expect("find pending deletion fixture")
+                .expect("fixture Instance");
+            let state = if terminal {
+                model::machine::ManagedHostState::ForceDeletion
+            } else {
+                model::machine::ManagedHostState::Ready
+            };
+            // Record force-delete intent without opting into the Admin-network acknowledgement wait.
+            sqlx::query(
+                "UPDATE machines SET force_delete_requires_admin_ack=false, controller_state=$2 \
+                 WHERE id=$1",
+            )
+            .bind(instance.machine_id)
+            .bind(Json(state))
+            .execute(setup.as_mut())
+            .await
+            .expect("record force-delete intent and state");
+
+            // Add one normalized address so rejection must preserve more than the Instance row.
+            let vpc_id = crate::test_support::vpc::insert_vpc(
+                setup.as_mut(),
+                &format!("pending-force-delete-{machine_seed}"),
+            )
+            .await;
+            let segment_id = NetworkSegmentId::new();
+            sqlx::query(
+                "INSERT INTO network_segments (id, name, version, vpc_id) \
+                 VALUES ($1, $2, 'V1-T0', $3)",
+            )
+            .bind(segment_id)
+            .bind(format!("pending-force-delete-{machine_seed}"))
+            .bind(vpc_id)
+            .execute(setup.as_mut())
+            .await
+            .expect("seed pending deletion segment");
+            sqlx::query(
+                "INSERT INTO instance_addresses \
+                    (instance_id, address, prefix, segment_id, vpc_id) \
+                 VALUES ($1, '192.0.2.1'::inet, '192.0.2.0/31'::cidr, $2, $3)",
+            )
+            .bind(instance_id)
+            .bind(segment_id)
+            .bind(vpc_id)
+            .execute(setup.as_mut())
+            .await
+            .expect("seed pending deletion address");
+            setup.commit().await.expect("commit pending deletion setup");
+
+            // Exercise both production deletion entrypoints against the durable marker.
+            let mut deletion = pool.txn_begin().await.expect("begin guarded deletion");
+            let outcome = if orphan_override {
+                force_delete(instance_id, deletion.as_mut()).await
+            } else {
+                delete(instance_id, deletion.as_mut()).await
+            };
+            if should_delete {
+                outcome.expect("administrative deletion is permitted");
+            } else {
+                assert!(matches!(outcome, Err(DatabaseError::FailedPrecondition(_))));
+            }
+            deletion
+                .commit()
+                .await
+                .expect("commit guarded deletion result");
+
+            // Find after commit so a successful return cannot hide deletion or retention in storage.
+            assert_eq!(
+                find_by_id(&pool, instance_id)
+                    .await
+                    .expect("find guarded deletion result")
+                    .is_none(),
+                should_delete
+            );
+
+            // Reload the address after commit to detect deletion before the pending-intent guard.
+            let persisted_addresses = instance_address::find_all_by_instance_id_and_segment_id(
+                &pool,
+                &instance_id,
+                &segment_id,
+            )
+            .await
+            .expect("find guarded deletion addresses");
+            assert_eq!(persisted_addresses.len(), usize::from(!should_delete));
+        }
+    }
+
     /// Verifies final reclamation removes only the matched terminating attachment, service
-    /// interface, Instance address, network segment, retained slot, and VPC/DPU loopback while
-    /// preserving the active attachment and both configuration versions.
+    /// interface, Instance address, retained slot, and VPC/DPU loopback and marks its network
+    /// segment deleted while preserving the active attachment and advancing both configuration
+    /// versions to reject stale evidence.
     #[crate::sqlx_test]
     async fn service_vpc_reclamation_removes_target_and_preserves_survivor(pool: sqlx::PgPool) {
         // Seed one terminating target and one active survivor with independent persisted resources.
         let common_pools = service_vpc_loopback_pools(&pool).await;
         let mut txn = pool
-            .begin()
+            .txn_begin()
             .await
             .expect("begin final service-VPC reclamation setup");
         let fixture = seed_service_vpc_reclamation_fixture(txn.as_mut(), &common_pools).await;
@@ -3658,7 +4317,7 @@ mod tests {
             Some(1)
         );
 
-        // Reclaim without a retained host membership so the final target loopback can be released.
+        // Reclaim without a retained host membership so the final target association can be removed.
         let retained_host_memberships = HashSet::new();
         assert_eq!(
             reclaim_service_vpc_attachment(
@@ -3668,14 +4327,15 @@ mod tests {
                 fixture.baseline.extension_services_config_version,
                 fixture.baseline.network_config_version,
                 std::slice::from_ref(&fixture.endpoint),
-                Some(ServiceVpcLoopbackReleaseContext {
-                    common_pools: &common_pools,
-                    retained_host_memberships: &retained_host_memberships,
-                }),
+                Some(&retained_host_memberships),
             )
             .await
             .expect("reclaim exact service-VPC attachment"),
-            ConditionalWrite::Applied(())
+            ConditionalWrite::Applied(vec![model::vpc::VpcDpuLoopback::new(
+                fixture.dpu_id,
+                fixture.vpc_id,
+                fixture.target_loopback
+            )])
         );
 
         // Reload every affected row and both configuration versions to prove exact cleanup.
@@ -3692,12 +4352,16 @@ mod tests {
             vec![fixture.survivor_endpoint.clone()]
         );
         assert_eq!(
-            reclaimed.extension_services_config_version,
-            fixture.baseline.extension_services_config_version
+            reclaimed.extension_services_config_version.version_nr(),
+            fixture
+                .baseline
+                .extension_services_config_version
+                .version_nr()
+                + 1
         );
         assert_eq!(
-            reclaimed.network_config_version,
-            fixture.baseline.network_config_version
+            reclaimed.network_config_version.version_nr(),
+            fixture.baseline.network_config_version.version_nr() + 1
         );
         assert_eq!(
             crate::instance_address::count_by_segment_id(txn.as_mut(), &fixture.segment_id)
@@ -3743,20 +4407,9 @@ mod tests {
         assert!(
             crate::vpc_dpu_loopback::find(txn.as_mut(), &fixture.dpu_id, &fixture.vpc_id)
                 .await
-                .expect("read released service-only loopback")
+                .expect("read removed service-only loopback")
                 .is_none()
         );
-        let released_pool_entry =
-            crate::resource_pool::find_value(txn.as_mut(), &fixture.target_loopback.to_string())
-                .await
-                .expect("read released service-only loopback allocation")
-                .into_iter()
-                .find(|entry| entry.pool_name == VPC_DPU_LOOPBACK)
-                .expect("released loopback remains in its resource pool");
-        assert_eq!(released_pool_entry.state.0, ResourcePoolEntryState::Free);
-
-        // Roll back after reloading the Instance configurations, addresses, segments, retained slot,
-        // and loopback allocation.
         txn.rollback().await.expect("rollback reclamation fixture");
     }
 
@@ -3817,13 +4470,13 @@ mod tests {
         ];
 
         for (case_name, machine_seed, stale_update, row_state) in cases {
-            let mut setup = pool.begin().await.unwrap();
+            let mut setup = pool.txn_begin().await.unwrap();
             let instance_id = seed_instance(&mut setup, machine_seed, None).await;
             setup.commit().await.unwrap();
 
             let stale_snapshot = find_by_id(&pool, instance_id).await.unwrap().unwrap();
             let expected_version = stale_snapshot.config_version;
-            let mut prepare = pool.begin().await.unwrap();
+            let mut prepare = pool.txn_begin().await.unwrap();
             let persisted_version = match row_state {
                 RowState::Deleted => {
                     mark_as_deleted(instance_id, prepare.as_mut())
@@ -3848,7 +4501,7 @@ mod tests {
             };
             prepare.commit().await.unwrap();
 
-            let mut update = pool.begin().await.unwrap();
+            let mut update = pool.txn_begin().await.unwrap();
             let error = match stale_update {
                 StaleUpdate::Config => {
                     update_config(
@@ -3925,7 +4578,7 @@ mod tests {
             [0x49; 32],
             MachineType::Host,
         );
-        let mut setup = pool.begin().await.unwrap();
+        let mut setup = pool.txn_begin().await.unwrap();
         let instance_id = seed_instance(&mut setup, 0x48, None).await;
         sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
             .bind(unassigned_machine_id)
@@ -3934,7 +4587,7 @@ mod tests {
             .unwrap();
         setup.commit().await.unwrap();
 
-        let mut reader = pool.begin().await.unwrap();
+        let mut reader = pool.txn_begin().await.unwrap();
         assert!(
             find_live_by_machine_id_for_update(reader.as_mut(), &unassigned_machine_id)
                 .await
@@ -3948,7 +4601,7 @@ mod tests {
             .expect("the machine should have an assigned instance");
         assert_eq!(instance.id, instance_id);
 
-        let mut deletion = pool.begin().await.unwrap();
+        let mut deletion = pool.txn_begin().await.unwrap();
         sqlx::query("SET LOCAL lock_timeout = '100ms'")
             .execute(deletion.as_mut())
             .await
@@ -3968,13 +4621,13 @@ mod tests {
         deletion.rollback().await.unwrap();
         reader.rollback().await.unwrap();
 
-        let mut deletion = pool.begin().await.unwrap();
+        let mut deletion = pool.txn_begin().await.unwrap();
         mark_as_deleted(instance_id, deletion.as_mut())
             .await
             .unwrap();
         deletion.commit().await.unwrap();
 
-        let mut reader = pool.begin().await.unwrap();
+        let mut reader = pool.txn_begin().await.unwrap();
         let error = find_live_by_machine_id_for_update(reader.as_mut(), &machine_id)
             .await
             .expect_err("a deleted instance must not be returned for writes");
@@ -3989,7 +4642,7 @@ mod tests {
     /// deletion completes the asynchronous termination workflow.
     #[crate::sqlx_test]
     async fn network_reference_counts_retain_soft_deleted_instances(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let instance_id = seed_instance(&mut txn, 0x44, None).await;
         let segment_id = NetworkSegmentId::new();
         let vpc_id = VpcId::new();
@@ -4078,7 +4731,7 @@ mod tests {
     async fn network_reference_counts_include_service_interfaces(pool: sqlx::PgPool) {
         // Give both current owners and the historical pending fixture distinct
         // resource IDs so a partial or broad union cannot satisfy the assertions.
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let instance_id = seed_instance(&mut txn, 0x48, None).await;
         let active_segment_id = NetworkSegmentId::new();
         let active_vpc_id = VpcId::new();
@@ -4286,7 +4939,7 @@ mod tests {
     async fn service_endpoint_and_normalized_address_guard_network_deletion(pool: sqlx::PgPool) {
         // Build the late-cleanup state in which the service endpoint is the
         // target VPC and segment's only remaining owner.
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let instance_id = seed_instance(txn.as_mut(), 0x4c, None).await;
         let segment_id = NetworkSegmentId::new();
         let vpc_id = VpcId::new();
@@ -4488,7 +5141,7 @@ mod tests {
     #[crate::sqlx_test]
     async fn delete_serializes_with_service_endpoint_writers(pool: sqlx::PgPool) {
         // Seed an endpoint-capable instance for the writer-first transaction.
-        let mut setup = pool.begin().await.unwrap();
+        let mut setup = pool.txn_begin().await.unwrap();
         let writer_wins_id = seed_instance(&mut setup, 0x4b, None).await;
         let writer_wins_segment = NetworkSegmentId::new();
         let writer_wins_vpc = VpcId::new();
@@ -4557,7 +5210,7 @@ mod tests {
         writer_network
             .service_interfaces
             .push(writer_wins_endpoint.clone());
-        let mut writer = pool.begin().await.unwrap();
+        let mut writer = pool.txn_begin().await.unwrap();
         instance_address::lock_table_for_allocation(writer.as_mut())
             .await
             .unwrap();
@@ -4586,7 +5239,7 @@ mod tests {
             .await
             .unwrap();
         let blocked_delete = async {
-            let mut txn = pool.begin().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
             let error = delete(writer_wins_id, txn.as_mut())
                 .await
                 .expect_err("committed endpoint must defeat deletion");
@@ -4594,7 +5247,12 @@ mod tests {
             error
         };
         let release_writer = async {
-            wait_for_blocked_query(&pool, writer_pid, "FROM instance_addresses").await;
+            wait_for_blocked_query(
+                &mut PgPoolReader::from(pool.clone()),
+                writer_pid,
+                "FROM instance_addresses",
+            )
+            .await;
             writer.commit().await.unwrap();
         };
         let (error, ()) = tokio::join!(blocked_delete, release_writer);
@@ -4609,7 +5267,7 @@ mod tests {
             retained.config.network.service_interfaces,
             vec![writer_wins_endpoint]
         );
-        let mut readback = pool.begin().await.unwrap();
+        let mut readback = pool.txn_begin().await.unwrap();
         let retained_addresses = instance_address::find_all_by_instance_id_and_segment_id(
             readback.as_mut(),
             &writer_wins_id,
@@ -4636,7 +5294,7 @@ mod tests {
 
         // Delete a second instance inside an uncommitted transaction, then
         // prove a stale endpoint writer wakes only after deletion commits.
-        let mut setup = pool.begin().await.unwrap();
+        let mut setup = pool.txn_begin().await.unwrap();
         let delete_wins_id = seed_instance(&mut setup, 0x4c, None).await;
         setup.commit().await.unwrap();
         let delete_wins_baseline = find_by_id(&pool, delete_wins_id).await.unwrap().unwrap();
@@ -4659,14 +5317,14 @@ mod tests {
                 mac_address: MacAddress::new([0x02, 0, 0, 0, 0, 0x4c]),
                 internal_uuid: uuid::Uuid::new_v4(),
             });
-        let mut deletion = pool.begin().await.unwrap();
+        let mut deletion = pool.txn_begin().await.unwrap();
         delete(delete_wins_id, deletion.as_mut()).await.unwrap();
         let deletion_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(deletion.as_mut())
             .await
             .unwrap();
         let blocked_writer = async {
-            let mut txn = pool.begin().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
             instance_address::lock_table_for_allocation(txn.as_mut())
                 .await
                 .unwrap();
@@ -4683,7 +5341,12 @@ mod tests {
             error
         };
         let release_deletion = async {
-            wait_for_blocked_query(&pool, deletion_pid, "LOCK TABLE instance_addresses").await;
+            wait_for_blocked_query(
+                &mut PgPoolReader::from(pool.clone()),
+                deletion_pid,
+                "LOCK TABLE instance_addresses",
+            )
+            .await;
             deletion.commit().await.unwrap();
         };
         let (error, ()) = tokio::join!(blocked_writer, release_deletion);
@@ -4698,7 +5361,7 @@ mod tests {
     async fn delete_retains_service_owned_resources_until_endpoint_removal(pool: sqlx::PgPool) {
         // Build the guarded instance graph plus an unrelated owner whose address
         // must survive the endpoint-rejected deletion and later successful deletion.
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let instance_id = seed_instance(&mut txn, 0x4a, None).await;
         let segment_id = NetworkSegmentId::new();
         let vpc_id = VpcId::new();
@@ -4933,7 +5596,7 @@ mod tests {
     /// live, but one instance still contributes only one reference.
     #[crate::sqlx_test]
     async fn count_vpc_references_covers_every_config_location(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let vpc_id = VpcId::new();
         let segment_id = NetworkSegmentId::new();
         sqlx::query(
@@ -5021,7 +5684,7 @@ mod tests {
     /// when no tenant interface or address references it.
     #[crate::sqlx_test]
     async fn vpc_search_includes_service_interfaces(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let fixture_machine_seed = 0x49; // Only makes the fixture machine ID deterministic.
         let instance_id = seed_instance(&mut txn, fixture_machine_seed, None).await;
         let selected_vpc = VpcId::new();
@@ -5069,6 +5732,7 @@ mod tests {
 #[cfg(test)]
 mod count_ids_tests {
     use super::*;
+    use crate::TransactionVending as _;
 
     /// Seeds `n` instances for one tenant + instance type and returns the
     /// filter that selects exactly those instances.
@@ -5122,7 +5786,7 @@ mod count_ids_tests {
     #[crate::sqlx_test]
     async fn count_ids_matches_find_ids_len_without_materializing(pool: sqlx::PgPool) {
         const N: usize = 5;
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let filter = seed_instances(&mut txn, "count-ids-tenant", "count-ids-type", N).await;
 
         let ids = find_ids(&mut *txn, filter.clone()).await.unwrap();
@@ -5142,7 +5806,7 @@ mod count_ids_tests {
     /// `find_ids`: instances for a different tenant are not counted.
     #[crate::sqlx_test]
     async fn count_ids_respects_the_filter(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let filter = seed_instances(&mut txn, "tenant-a", "type-a", 3).await;
         // Rows sharing only ONE filter dimension: same tenant with another
         // type, and another tenant with the same type. The filter must exclude

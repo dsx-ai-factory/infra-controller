@@ -242,10 +242,6 @@ func (o *PowerAction) UnmarshalJSON(data []byte) (err error) {
 	requiredProperties := []string{
 		"status",
 		"operation",
-		"requested",
-		"initiator",
-		"graceful",
-		"chassisId",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -256,17 +252,22 @@ func (o *PowerAction) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"requested": {},
-		"initiator": {},
-		"graceful":  {},
-		"chassisId": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["requested"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "requested")
+	}
+	if _, exists := allProperties["initiator"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "initiator")
+	}
+	if _, exists := allProperties["graceful"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "graceful")
+	}
+	if _, exists := allProperties["chassisId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "chassisId")
 	}
 
 	varPowerAction := _PowerAction{}

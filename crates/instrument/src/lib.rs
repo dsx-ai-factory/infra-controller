@@ -22,7 +22,7 @@
 //! Declare the event as a struct next to the code that emits it:
 //!
 //! ```
-//! use carbide_instrument::{Event, LabelValue, Outcome, emit};
+//! use carbide_instrument::{Event, Instrumentation, LabelValue, Outcome};
 //!
 //! #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 //! enum Backend {
@@ -50,11 +50,13 @@
 //!     error: String, // high-cardinality -> the log line only
 //! }
 //!
-//! emit(PowerControlFailed {
+//! # fn record(instrumentation: &Instrumentation) {
+//! instrumentation.emit(PowerControlFailed {
 //!     backend: Backend::Rms,
 //!     outcome: Outcome::Error,
 //!     error: "deadline exceeded".to_string(),
 //! });
+//! # }
 //! ```
 //!
 //! The two knobs are independent: `log = off, metric = counter` counts a
@@ -74,8 +76,8 @@
 //! [`Instrumentation::global`] is a lazy compatibility alias for incremental
 //! migration to handles. All free recording functions delegate to that alias;
 //! install the global provider before the first metric recording. Log-only
-//! events do not initialize it. The RED helper and log-event counts remain
-//! process-global. This API does not install or propagate an ambient scope.
+//! events do not initialize it. RED helpers take an explicit handle; log-event
+//! counts remain process-global. This API does not propagate an ambient scope.
 //!
 //! # Cardinality is enforced by the types
 //!
@@ -156,7 +158,7 @@
 //! only its own identity, level, message, and context:
 //!
 //! ```
-//! use carbide_instrument::{Event, LabelValue, MetricFamily, Outcome, emit};
+//! use carbide_instrument::{Event, Instrumentation, LabelValue, MetricFamily, Outcome};
 //!
 //! #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 //! enum Stage {
@@ -192,11 +194,13 @@
 //!     error: String, // this event's own detail
 //! }
 //!
-//! emit(FetchFailed {
+//! # fn record(instrumentation: &Instrumentation) {
+//! instrumentation.emit(FetchFailed {
 //!     stage: Stage::Fetch,
 //!     outcome: Outcome::Error,
 //!     error: "deadline exceeded".to_string(),
 //! });
+//! # }
 //! ```
 //!
 //! The event still declares its `#[label]` fields, so its log line is
@@ -543,6 +547,10 @@ pub trait MetricFamily {
 /// global OpenTelemetry meter provider before the first metric recording;
 /// the compatibility instance retains that meter and its cached instruments.
 /// Use [`Instrumentation::emit`] to select an independently owned destination.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "implements the global compatibility API"
+)]
 pub fn emit<E: Event>(event: E) {
     Instrumentation::global().emit(event);
 }
@@ -552,6 +560,10 @@ pub fn emit<E: Event>(event: E) {
 ///
 /// Writes at most one log line per call, regardless of `count`. Non-counter events do not
 /// record a metric. See [`Instrumentation::emit_count`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "implements the global compatibility API"
+)]
 pub fn emit_count<E: Event>(event: E, count: u64) {
     Instrumentation::global().emit_count(event, count);
 }
@@ -562,6 +574,10 @@ pub fn emit_count<E: Event>(event: E, count: u64) {
 /// Returns `false` without registering anything for non-counter events.
 /// See [`Instrumentation::initialize_counter_series`].
 #[must_use = "a false result means the Event is not a counter"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "implements the global compatibility API"
+)]
 pub fn initialize_counter_series<E: Event>(event: &E) -> bool {
     Instrumentation::global().initialize_counter_series(event)
 }
@@ -706,8 +722,8 @@ mod tests {
 
     #[test]
     fn emit_count_records_the_explicit_counter_delta() {
-        let metrics = carbide_instrument::testing::MetricsCapture::start();
-        carbide_instrument::emit_count(WeightedCounterTest, 7);
+        let metrics = carbide_instrument::testing::MetricsCapture::owned();
+        metrics.instrumentation().emit_count(WeightedCounterTest, 7);
         assert_eq!(
             metrics.counter_delta("carbide_weighted_counter_test_total", &[]),
             7.0

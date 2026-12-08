@@ -18,6 +18,7 @@
 use carbide_test_support::Outcome::Yields;
 use carbide_test_support::{Case, check_cases_async};
 use carbide_uuid::power_shelf::{PowerShelfId, PowerShelfIdSource, PowerShelfType};
+use itertools::Itertools;
 use sqlx::FromRow;
 
 use super::PowerShelf;
@@ -148,12 +149,10 @@ async fn power_shelf_preserves_decode_errors_and_nullable_fields(pool: sqlx::PgP
     for case in std::iter::once(None).chain(cases.iter().map(Some)) {
         let selected_columns = columns
             .iter()
-            .map(|(column, value)| match case {
-                Some(case) if *column == case.column => case.projection.to_string(),
-                _ => format!("{value} AS {column}"),
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .format_with(", ", |(column, value), f| match case {
+                Some(case) if *column == case.column => f(&case.projection),
+                _ => f(&format_args!("{value} AS {column}")),
+            });
         let query = format!(
             "SELECT $1::text AS id,
                 '{{\"state\":\"ready\"}}'::jsonb AS controller_state,
@@ -165,6 +164,7 @@ async fn power_shelf_preserves_decode_errors_and_nullable_fields(pool: sqlx::PgP
                 NULL::jsonb AS power_shelf_reprovisioning_requested,
                 NULL::jsonb AS firmware_upgrade_status,
                 NULL::jsonb AS health_reports,
+                NULL::jsonb AS rack_firmware_reprovisioning_skip,
                 '{{}}'::jsonb AS labels, ''::text AS name, ''::text AS description,
                 'V1-T0'::text AS version, {selected_columns}"
         );
@@ -188,6 +188,7 @@ async fn power_shelf_preserves_decode_errors_and_nullable_fields(pool: sqlx::PgP
                 assert_eq!(power_shelf.power_shelf_maintenance_requested, None);
                 assert_eq!(power_shelf.power_shelf_reprovisioning_requested, None);
                 assert_eq!(power_shelf.firmware_upgrade_status, None);
+                assert_eq!(power_shelf.rack_firmware_reprovisioning_skip, None);
                 assert_eq!(power_shelf.health_reports, Default::default());
             }
         }
@@ -203,6 +204,7 @@ async fn power_shelf_preserves_lifecycle_json_decode_errors(pool: sqlx::PgPool) 
         "power_shelf_reprovisioning_requested",
         "firmware_upgrade_status",
         "health_reports",
+        "rack_firmware_reprovisioning_skip",
     ];
 
     // Only `status` supports JSON null. The other optional lifecycle fields
@@ -231,6 +233,11 @@ async fn power_shelf_preserves_lifecycle_json_decode_errors(pool: sqlx::PgPool) 
         ),
         ("health_reports=42", "health_reports", "42"),
         (
+            "rack_firmware_reprovisioning_skip=42",
+            "rack_firmware_reprovisioning_skip",
+            "42",
+        ),
+        (
             "controller_state_outcome=null",
             "controller_state_outcome",
             "null",
@@ -251,6 +258,11 @@ async fn power_shelf_preserves_lifecycle_json_decode_errors(pool: sqlx::PgPool) 
             "null",
         ),
         ("health_reports=null", "health_reports", "null"),
+        (
+            "rack_firmware_reprovisioning_skip=null",
+            "rack_firmware_reprovisioning_skip",
+            "null",
+        ),
     ];
     let pool = &pool;
 
@@ -261,17 +273,13 @@ async fn power_shelf_preserves_lifecycle_json_decode_errors(pool: sqlx::PgPool) 
             expect: Yields((format!("\"{column}\""), true)),
         }),
         |(invalid_column, invalid_json)| async move {
-            let projection = columns
-                .iter()
-                .map(|column| {
-                    if *column == invalid_column {
-                        format!("'{invalid_json}'::jsonb AS {column}")
-                    } else {
-                        format!("NULL::jsonb AS {column}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
+            let projection = columns.iter().format_with(", ", |column, f| {
+                if *column == invalid_column {
+                    f(&format_args!("'{invalid_json}'::jsonb AS {column}"))
+                } else {
+                    f(&format_args!("NULL::jsonb AS {column}"))
+                }
+            });
             let query = format!(
                 "SELECT '{{\"state\":\"ready\"}}'::jsonb AS controller_state,
                     '{{\"name\":\"projection-shelf\"}}'::jsonb AS config,

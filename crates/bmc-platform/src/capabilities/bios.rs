@@ -51,10 +51,71 @@ pub struct BiosStatus {
     pub differences: Vec<BiosDiff>,
 }
 
+/// Names the BIOS attributes a driver writes itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BiosAttributePattern {
+    /// Matches the attribute with exactly this name.
+    Exact(&'static str),
+    /// Matches every attribute whose name starts with this text.
+    Prefix(&'static str),
+    /// Matches every attribute whose name contains this text.
+    Contains(&'static str),
+}
+
+impl BiosAttributePattern {
+    pub fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Exact(pattern) => name == *pattern,
+            Self::Prefix(pattern) => name.starts_with(pattern),
+            Self::Contains(pattern) => name.contains(pattern),
+        }
+    }
+}
+
+/// The BIOS attributes drivers write themselves, which a profile never overrides.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FixedBiosSettings {
+    pub patterns: Vec<BiosAttributePattern>,
+}
+
+impl FixedBiosSettings {
+    pub fn new(patterns: impl IntoIterator<Item = BiosAttributePattern>) -> Self {
+        Self {
+            patterns: patterns.into_iter().collect(),
+        }
+    }
+
+    /// Whether any pattern matches the attribute `name`.
+    pub fn covers(&self, name: &str) -> bool {
+        self.patterns.iter().any(|pattern| pattern.matches(name))
+    }
+
+    /// Adds the patterns of `other` not already listed.
+    pub fn extend(&mut self, other: Self) {
+        for pattern in other.patterns {
+            if !self.patterns.contains(&pattern) {
+                self.patterns.push(pattern);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    pub fn covered_keys<'a, V>(&self, settings: &'a BTreeMap<String, V>) -> Vec<&'a str> {
+        settings
+            .keys()
+            .map(String::as_str)
+            .filter(|name| self.covers(name))
+            .collect()
+    }
+}
+
 /// BIOS setup for machine provisioning.
 ///
 /// Each driver knows the BIOS settings its platform needs; callers pass only
-/// their own profile for the model, which takes precedence. Every operation
+/// their own profile for the model, which never overrides them. Every operation
 /// defaults to delegating to [`Self::standard`], except
 /// [`Self::clear_uefi_password`], which goes through the driver's own
 /// [`Self::change_uefi_password`]; a driver implements only the operations its
@@ -68,8 +129,16 @@ pub trait Bios<B: Bmc>: Send + Sync {
     /// operation and returns `self`.
     fn standard(&self) -> &dyn Bios<B>;
 
+    /// The BIOS attributes this driver writes itself; the default is empty.
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::default()
+    }
+
     /// Stages the platform's BIOS settings and `profile` for the next reset,
-    /// including infinite boot on platforms that have the setting.
+    /// including infinite boot on platforms that have the setting and a TPM
+    /// clear on platforms whose setup clears the TPM. The BIOS performs a TPM
+    /// clear on the next boot and resets the request, so [`Self::status`] does
+    /// not compare it.
     ///
     /// `boot_interface` is the host interface boot order setup will put first,
     /// or `None` on a host without one; platforms whose boot order reads BIOS
@@ -141,5 +210,84 @@ pub trait Bios<B: Bmc>: Send + Sync {
     /// has no such setting or the BIOS does not report it.
     async fn infinite_boot_enabled(&self, cx: &OpCx<'_, B>) -> Result<Option<bool>, PlatformError> {
         self.standard().infinite_boot_enabled(cx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_test_support::value_scenarios;
+
+    use super::*;
+
+    fn fixed() -> FixedBiosSettings {
+        FixedBiosSettings::new([
+            BiosAttributePattern::Exact("BootMode"),
+            BiosAttributePattern::Prefix("IPv4HTTPSupport"),
+            BiosAttributePattern::Contains("DisableOptionROM"),
+        ])
+    }
+
+    #[test]
+    fn covers_matches_each_pattern_kind() {
+        value_scenarios!(run = |name: &str| fixed().covers(name);
+            "exact" {
+                "BootMode" => true,
+                "BootModeX" => false,
+                "XBootMode" => false,
+            }
+            "prefix" {
+                "IPv4HTTPSupport" => true,
+                "IPv4HTTPSupport_009F" => true,
+                "Old_IPv4HTTPSupport" => false,
+            }
+            "contains" {
+                "Pcie6DisableOptionROM" => true,
+                "Socket0Pcie6DisableOptionROM_1" => true,
+                "DisableOptionRO" => false,
+            }
+            "other" {
+                "NumaNodesPerSocket" => false,
+                "" => false,
+            }
+        );
+    }
+
+    #[test]
+    fn extend_adds_only_new_patterns() {
+        let mut settings = fixed();
+        settings.extend(FixedBiosSettings::new([
+            BiosAttributePattern::Exact("BootMode"),
+            BiosAttributePattern::Exact("SerialComm"),
+        ]));
+        assert_eq!(settings.patterns.len(), 4);
+        assert!(settings.covers("SerialComm"));
+        assert!(!FixedBiosSettings::default().covers("BootMode"));
+        assert!(FixedBiosSettings::default().is_empty());
+    }
+
+    #[test]
+    fn covered_keys_names_only_the_fixed_keys_in_order() {
+        let settings = BTreeMap::from([
+            ("BootMode".to_string(), Value::from("Uefi")),
+            ("IPv4HTTPSupport_009F".to_string(), Value::from("Enabled")),
+            ("NumaNodesPerSocket".to_string(), Value::from(4)),
+            (
+                "Socket1Pcie6DisableOptionROM".to_string(),
+                Value::from(true),
+            ),
+        ]);
+        assert_eq!(
+            fixed().covered_keys(&settings),
+            [
+                "BootMode",
+                "IPv4HTTPSupport_009F",
+                "Socket1Pcie6DisableOptionROM"
+            ]
+        );
+        assert!(
+            FixedBiosSettings::default()
+                .covered_keys(&settings)
+                .is_empty()
+        );
     }
 }
