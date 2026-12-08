@@ -1625,14 +1625,6 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 			return nil, nil
 		}
 
-		sxaDAO := cdbm.NewSpectrumXAttachmentDAO(mi.dbSession)
-		sxas, _, serr := sxaDAO.GetAll(ctx, tx, cdbm.SpectrumXAttachmentFilterInput{
-			InstanceIDs:    []uuid.UUID{instance.ID},
-			IncludeDeleted: true,
-		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if serr != nil {
-			return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to retrieve SpectrumX Attachments, DB error: %w", serr)
-		}
 		partition, perr := cdbm.NewSpectrumXPartitionDAO(mi.dbSession).Get(ctx, tx, reported.SpectrumXPartitionID, nil)
 		if perr != nil {
 			if perr == cdb.ErrDoesNotExist {
@@ -1645,11 +1637,24 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 			logger.Warn().Msg("unable to recover SpectrumX Attachment: SpectrumX Partition ownership or Site differs from Instance")
 			return nil, nil
 		}
+
+		sxaDAO := cdbm.NewSpectrumXAttachmentDAO(mi.dbSession)
+		sxas, _, serr := sxaDAO.GetAll(ctx, tx, cdbm.SpectrumXAttachmentFilterInput{
+			InstanceIDs:           []uuid.UUID{instance.ID},
+			SpectrumXPartitionIDs: []uuid.UUID{partition.ID},
+			Devices:               []string{reported.Device},
+			AttachmentTypes:       []string{string(reported.AttachmentType)},
+			IncludeDeleted:        true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to retrieve SpectrumX Attachments, DB error: %w", serr)
+		}
 		// A non-Deleting active row takes precedence over a Deleting duplicate of the same identity.
 		var active, deleted *cdbm.SpectrumXAttachment
 		for i := range sxas {
 			sxa := &sxas[i]
-			if sxa.Key() != reported.Key() {
+			// The filter has no device instance, so compare it here.
+			if sxa.DeviceInstance != reported.DeviceInstance {
 				continue
 			}
 			if sxa.Deleted == nil {
