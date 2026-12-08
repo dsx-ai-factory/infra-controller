@@ -280,13 +280,15 @@ pub async fn find_all(txn: impl DbReader<'_>) -> Result<Vec<ExploredEndpoint>, D
 /// LastExplorationError is completely nonexistent it is NULL; if it is there
 /// and indicates a null value it is 'null'.
 ///
-/// In-flight BFB recovery (`BfbPlatformPowercycle`, `BfbCopyInProgress`,
-/// `BfbInstallationWait`) is exempt from the refresh-wait and error checks. The
-/// DPU BMC is expected to fail exploration while the host is powered off or the
-/// DPU reboots, and none of these states reads the exploration report; each
-/// validates the DPU target identity itself. Excluding them would deadlock the
-/// pending host `PowerOn` and keep the copy/installation timeouts from firing.
-/// `BfbRecoveryNeeded`, the entry point, keeps the normal rules.
+/// The one exception is in-flight BFB recovery, which is selected even while
+/// waiting for a refresh or carrying an exploration error: `BfbPlatformPowercycle`
+/// in its `PowerOn` and `WaitingForDpuBmc` phases, `BfbCopyInProgress`, and
+/// `BfbInstallationWait`. The DPU BMC is expected to fail exploration while the
+/// host is powered off or the DPU reboots, and none of these states reads the
+/// exploration report; each validates the DPU target identity itself. Excluding
+/// them would deadlock the pending host `PowerOn` and keep the copy/installation
+/// timeouts from firing. The `PowerOff` phase, `BfbRecoveryNeeded` and every other
+/// state keep the normal rules.
 ///
 /// [`find_preingest_not_waiting_not_error`] and
 /// [`count_preingest_not_waiting_not_error`] both build their queries from
@@ -294,9 +296,13 @@ pub async fn find_all(txn: impl DbReader<'_>) -> Result<Vec<ExploredEndpoint>, D
 const PREINGEST_NOT_WAITING_NOT_ERROR_WHERE: &str = "(preingestion_state IS NULL OR preingestion_state->'state' != '\"complete\"')
                             AND ((waiting_for_explorer_refresh = false
                                   AND (exploration_report->'LastExplorationError' IS NULL OR exploration_report->'LastExplorationError' = 'null'))
-                                 OR preingestion_state->>'state' IN ('bfbplatformpowercycle', 'bfbcopyinprogress', 'bfbinstallationwait'))";
+                                 OR (preingestion_state->>'state' = 'bfbplatformpowercycle'
+                                     AND preingestion_state->>'phase' IN ('poweron', 'waitingfordpubmc'))
+                                 OR preingestion_state->>'state' IN ('bfbcopyinprogress', 'bfbinstallationwait'))";
 
 /// find_preingest_not_waiting gets everything that is still in preingestion that isn't waiting for site explorer to refresh it again and isn't in an error state.
+/// In-flight BFB recovery is the exception and is returned even when waiting or
+/// errored; see [`PREINGEST_NOT_WAITING_NOT_ERROR_WHERE`] for the exact states.
 pub async fn find_preingest_not_waiting_not_error(
     txn: impl DbReader<'_>,
 ) -> Result<Vec<ExploredEndpoint>, DatabaseError> {
@@ -319,7 +325,9 @@ pub async fn find_preingest_not_waiting_not_error(
 }
 
 /// Counts the endpoints still in preingestion that are neither waiting for a
-/// site-explorer refresh nor in an error state.
+/// site-explorer refresh nor in an error state, plus the in-flight BFB recovery
+/// rows that are selected regardless (see
+/// [`PREINGEST_NOT_WAITING_NOT_ERROR_WHERE`]).
 ///
 /// Callers that only need the number of such endpoints (e.g. a metric gauge)
 /// use this instead of `find_preingest_not_waiting_not_error(..).len()`: it runs
@@ -1645,7 +1653,7 @@ mod tests {
 
     /// In-flight BFB recovery states stay selectable after a DPU exploration
     /// failure (the DPU BMC is expected to be unreachable); every other errored
-    /// row, including `BfbRecoveryNeeded`, stays excluded.
+    /// row, including `PowerOff` and `BfbRecoveryNeeded`, stays excluded.
     #[crate::sqlx_test]
     async fn in_flight_bfb_recovery_is_selected_despite_exploration_error(pool: sqlx::PgPool) {
         use model::site_explorer::BfbPlatformPowercyclePhase as Phase;
@@ -1660,7 +1668,7 @@ mod tests {
         let cases = [
             ("10.0.2.1", powercycle(Phase::PowerOn), true),
             ("10.0.2.2", powercycle(Phase::WaitingForDpuBmc), true),
-            ("10.0.2.3", powercycle(Phase::PowerOff), true),
+            ("10.0.2.3", powercycle(Phase::PowerOff), false),
             (
                 "10.0.2.4",
                 PreingestionState::BfbCopyInProgress {
