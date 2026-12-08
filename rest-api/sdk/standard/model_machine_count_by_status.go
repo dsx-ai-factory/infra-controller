@@ -37,7 +37,7 @@ type MachineCountByStatus struct {
 	// Number of Machines in Error status
 	Error int32 `json:"error"`
 	// Number of Machines in Decommissioning status
-	Decommissioning int32 `json:"decommissioning"`
+	Decommissioning *int32 `json:"decommissioning,omitempty"`
 	// Number of Machines in Decommissioned status
 	Decommissioned int32 `json:"decommissioned"`
 	// Number of Machines in Maintenance status
@@ -52,7 +52,7 @@ type _MachineCountByStatus MachineCountByStatus
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineCountByStatus(total int32, initializing int32, reset int32, inUse int32, ready int32, error_ int32, decommissioning int32, decommissioned int32, maintenance int32, unknown int32) *MachineCountByStatus {
+func NewMachineCountByStatus(total int32, initializing int32, reset int32, inUse int32, ready int32, error_ int32, decommissioned int32, maintenance int32, unknown int32) *MachineCountByStatus {
 	this := MachineCountByStatus{}
 	this.Total = total
 	this.Initializing = initializing
@@ -60,7 +60,6 @@ func NewMachineCountByStatus(total int32, initializing int32, reset int32, inUse
 	this.InUse = inUse
 	this.Ready = ready
 	this.Error = error_
-	this.Decommissioning = decommissioning
 	this.Decommissioned = decommissioned
 	this.Maintenance = maintenance
 	this.Unknown = unknown
@@ -219,28 +218,36 @@ func (o *MachineCountByStatus) SetError(v int32) {
 	o.Error = v
 }
 
-// GetDecommissioning returns the Decommissioning field value
+// GetDecommissioning returns the Decommissioning field value if set, zero value otherwise.
 func (o *MachineCountByStatus) GetDecommissioning() int32 {
-	if o == nil {
+	if o == nil || IsNil(o.Decommissioning) {
 		var ret int32
 		return ret
 	}
-
-	return o.Decommissioning
+	return *o.Decommissioning
 }
 
-// GetDecommissioningOk returns a tuple with the Decommissioning field value
+// GetDecommissioningOk returns a tuple with the Decommissioning field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *MachineCountByStatus) GetDecommissioningOk() (*int32, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Decommissioning) {
 		return nil, false
 	}
-	return &o.Decommissioning, true
+	return o.Decommissioning, true
 }
 
-// SetDecommissioning sets field value
+// HasDecommissioning returns a boolean if a field has been set.
+func (o *MachineCountByStatus) HasDecommissioning() bool {
+	if o != nil && !IsNil(o.Decommissioning) {
+		return true
+	}
+
+	return false
+}
+
+// SetDecommissioning gets a reference to the given int32 and assigns it to the Decommissioning field.
 func (o *MachineCountByStatus) SetDecommissioning(v int32) {
-	o.Decommissioning = v
+	o.Decommissioning = &v
 }
 
 // GetDecommissioned returns the Decommissioned field value
@@ -331,7 +338,9 @@ func (o MachineCountByStatus) ToMap() (map[string]interface{}, error) {
 	toSerialize["inUse"] = o.InUse
 	toSerialize["ready"] = o.Ready
 	toSerialize["error"] = o.Error
-	toSerialize["decommissioning"] = o.Decommissioning
+	if !IsNil(o.Decommissioning) {
+		toSerialize["decommissioning"] = o.Decommissioning
+	}
 	toSerialize["decommissioned"] = o.Decommissioned
 	toSerialize["maintenance"] = o.Maintenance
 	toSerialize["unknown"] = o.Unknown
@@ -361,7 +370,6 @@ func (o *MachineCountByStatus) decodeOneOfVariant(data []byte) error {
 		"inUse",
 		"ready",
 		"error",
-		"decommissioning",
 		"decommissioned",
 		"maintenance",
 		"unknown",

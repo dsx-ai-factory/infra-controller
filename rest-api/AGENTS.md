@@ -547,7 +547,7 @@ as `oneOf` with the `$ref` and `{ type: 'null' }`.
 
 | Response attribute case | OpenAPI `required` | OpenAPI `'null'` | `sdk/standard/` field |
 | --- | --- | --- | --- |
-| New attribute on existing schema, non-nil Go value (`bool`, `string`, `[]`, `{}`, `APILabels`) | No (older Sites omit key) | No (never sends `null`) | `*T` (or slice/map) + `Has*()` |
+| New attribute on existing schema, non-nil Go value (`bool`, `string`, `[]`, `{}`, `APILabels`) | No (older Sites omit key) | No (unless an earlier supported release sent `null`) | `*T` (or slice/map) + `Has*()` |
 | New attribute on existing schema, nilable Go pointer (`*string`, `*APIFoo`, no `omitempty`) | No (older Sites omit key) | Yes (sends `null` when unset) | `Nullable*` + `Has*()` |
 | Sent by every supported release (or brand-new schema), non-nil Go value, never `null` in `v2.0` onward | Yes | No | `T` |
 | Sent by every supported release (or brand-new schema), nilable pointer or legacy-`null` collection | Yes | Yes | `Nullable*` (or slice/map) |
@@ -558,7 +558,7 @@ as `oneOf` with the `$ref` and `{ type: 'null' }`.
   while earlier releases in supported upgrade paths (`v2.0` onward) omit the
   key. Existing attributes sent by every supported release remain `required`.
   Leaving a new attribute out of `required` already generates `*T` and `Has*()`
-  in `sdk/standard/`; add `'null'` only when new servers can also send `"key": null`
+  in `sdk/standard/`; add `'null'` only when a supported release can send `"key": null`
   (otherwise `sdk/standard/` wraps a non-null scalar in `Nullable*` instead of
   `*T`). Record the property under its introducing release in
   [Issue #10061](https://github.com/dsx-ai-factory/infra-controller/issues/10061)

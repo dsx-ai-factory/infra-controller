@@ -56,7 +56,7 @@ type DpuMachine struct {
 	// Physical placement of the DPU Machine within its Rack, when known
 	PlacementInRack NullablePlacementInRack `json:"placementInRack"`
 	// LLDP neighbors observed on the DPU ports, as last reported by the DPU agent. Empty when the DPU has not reported any neighbors.
-	LldpNeighbors []MachineLldpNeighbor `json:"lldpNeighbors"`
+	LldpNeighbors []MachineLldpNeighbor `json:"lldpNeighbors,omitempty"`
 }
 
 type _DpuMachine DpuMachine
@@ -65,7 +65,7 @@ type _DpuMachine DpuMachine
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewDpuMachine(id string, infrastructureProviderId string, siteId string, hostMachineId string, dpuAgentVersion string, bmcInfo NullableMachineBMCInfo, dmiData NullableMachineDMIData, interfaces []DpuMachineInterface, softwareComponents []DpuMachineSoftwareComponent, health NullableMachineHealth, labels map[string]string, state string, dpuNetworkConfig DpuNetworkConfig, lastRebooted NullableTime, placementInRack NullablePlacementInRack, lldpNeighbors []MachineLldpNeighbor) *DpuMachine {
+func NewDpuMachine(id string, infrastructureProviderId string, siteId string, hostMachineId string, dpuAgentVersion string, bmcInfo NullableMachineBMCInfo, dmiData NullableMachineDMIData, interfaces []DpuMachineInterface, softwareComponents []DpuMachineSoftwareComponent, health NullableMachineHealth, labels map[string]string, state string, dpuNetworkConfig DpuNetworkConfig, lastRebooted NullableTime, placementInRack NullablePlacementInRack) *DpuMachine {
 	this := DpuMachine{}
 	this.Id = id
 	this.InfrastructureProviderId = infrastructureProviderId
@@ -82,7 +82,6 @@ func NewDpuMachine(id string, infrastructureProviderId string, siteId string, ho
 	this.DpuNetworkConfig = dpuNetworkConfig
 	this.LastRebooted = lastRebooted
 	this.PlacementInRack = placementInRack
-	this.LldpNeighbors = lldpNeighbors
 	return &this
 }
 
@@ -466,26 +465,34 @@ func (o *DpuMachine) SetPlacementInRack(v PlacementInRack) {
 	o.PlacementInRack.Set(&v)
 }
 
-// GetLldpNeighbors returns the LldpNeighbors field value
+// GetLldpNeighbors returns the LldpNeighbors field value if set, zero value otherwise.
 func (o *DpuMachine) GetLldpNeighbors() []MachineLldpNeighbor {
-	if o == nil {
+	if o == nil || IsNil(o.LldpNeighbors) {
 		var ret []MachineLldpNeighbor
 		return ret
 	}
-
 	return o.LldpNeighbors
 }
 
-// GetLldpNeighborsOk returns a tuple with the LldpNeighbors field value
+// GetLldpNeighborsOk returns a tuple with the LldpNeighbors field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *DpuMachine) GetLldpNeighborsOk() ([]MachineLldpNeighbor, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.LldpNeighbors) {
 		return nil, false
 	}
 	return o.LldpNeighbors, true
 }
 
-// SetLldpNeighbors sets field value
+// HasLldpNeighbors returns a boolean if a field has been set.
+func (o *DpuMachine) HasLldpNeighbors() bool {
+	if o != nil && !IsNil(o.LldpNeighbors) {
+		return true
+	}
+
+	return false
+}
+
+// SetLldpNeighbors gets a reference to the given []MachineLldpNeighbor and assigns it to the LldpNeighbors field.
 func (o *DpuMachine) SetLldpNeighbors(v []MachineLldpNeighbor) {
 	o.LldpNeighbors = v
 }
@@ -515,7 +522,9 @@ func (o DpuMachine) ToMap() (map[string]interface{}, error) {
 	toSerialize["dpuNetworkConfig"] = o.DpuNetworkConfig
 	toSerialize["lastRebooted"] = o.LastRebooted.Get()
 	toSerialize["placementInRack"] = o.PlacementInRack.Get()
-	toSerialize["lldpNeighbors"] = o.LldpNeighbors
+	if !IsNil(o.LldpNeighbors) {
+		toSerialize["lldpNeighbors"] = o.LldpNeighbors
+	}
 	return toSerialize, nil
 }
 
@@ -544,7 +553,6 @@ func (o *DpuMachine) decodeOneOfVariant(data []byte) error {
 		"labels",
 		"state",
 		"dpuNetworkConfig",
-		"lldpNeighbors",
 	}
 
 	allProperties := make(map[string]interface{})

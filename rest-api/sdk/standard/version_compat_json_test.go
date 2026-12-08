@@ -105,6 +105,8 @@ func TestCrossVersionResponse_UnmarshalJSON(t *testing.T) {
 		require.Len(t, instance.GetInterfaces(), 1)
 		assert.Empty(t, instance.GetInterfaces()[0].GetIpAddresses())
 		assert.False(t, instance.GetInterfaces()[0].HasIpPrefixes())
+		assert.False(t, instance.GetInterfaces()[0].HasInstanceTenantId())
+		assert.False(t, instance.GetInterfaces()[0].HasVpcTenantId())
 	})
 
 	t.Run("v2.0 ExpectedMachine with null isDpfEnabled, fallbackDPUSerialNumbers and labels", func(t *testing.T) {
@@ -168,6 +170,44 @@ func TestCrossVersionResponse_UnmarshalJSON(t *testing.T) {
 		managed, ok := block.GetManagedOk()
 		assert.False(t, ok)
 		assert.Nil(t, managed)
+	})
+
+	t.Run("v2.0 Rack, MachineMetadata and TaskReportV1Step omitting post-v2.0 fields", func(t *testing.T) {
+		var rack Rack
+		err := json.Unmarshal([]byte(`{
+			"id":"rack-01",
+			"name":"Rack 01",
+			"manufacturer":"NVIDIA",
+			"model":"GB200 NVL72",
+			"serialNumber":"SN-RACK-01",
+			"description":"Compute rack"
+		}`), &rack)
+		require.NoError(t, err)
+		assert.False(t, rack.HasOperationStatus())
+		assert.False(t, rack.HasOperationStatusDetails())
+		assert.False(t, rack.HasNvLinkDomainIds())
+		assert.False(t, rack.HasTaskStats())
+		assert.False(t, rack.HasHealth())
+
+		var metadata MachineMetadata
+		err = json.Unmarshal([]byte(`{}`), &metadata)
+		require.NoError(t, err)
+		assert.False(t, metadata.HasDmiData())
+		assert.False(t, metadata.HasBmcInfo())
+		assert.False(t, metadata.HasGpus())
+		assert.False(t, metadata.HasDisks())
+		assert.False(t, metadata.HasNetworkInterfaces())
+		assert.False(t, metadata.HasInfinibandInterfaces())
+		assert.False(t, metadata.HasLifecycleState())
+		assert.False(t, metadata.HasLldpNeighbors())
+
+		var step TaskReportV1Step
+		err = json.Unmarshal([]byte(`{"componentType":"Compute","status":"running"}`), &step)
+		require.NoError(t, err)
+		assert.False(t, step.HasTotalComponents())
+		assert.False(t, step.HasSucceededComponents())
+		assert.False(t, step.HasFailedComponents())
+		assert.False(t, step.HasTargets())
 	})
 }
 

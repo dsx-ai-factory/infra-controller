@@ -22917,7 +22917,6 @@ components:
       description: One component entry in a stored host firmware config response.
       required:
         - type
-        - driveModel
         - firmware
       properties:
         type:
@@ -23669,7 +23668,6 @@ components:
         - inUse
         - ready
         - error
-        - decommissioning
         - decommissioned
         - maintenance
         - unknown
@@ -24176,7 +24174,6 @@ components:
       required:
         - siteIds
         - targetedInstanceCreation
-        - crossTenantInterfaceCreation
       properties:
         siteIds:
           type: array
@@ -29659,8 +29656,6 @@ components:
       required:
         - id
         - instanceId
-        - instanceTenantId
-        - vpcTenantId
         - subnetId
         - vpcPrefixId
         - isPhysical
@@ -30427,11 +30422,6 @@ components:
         - model
         - serialNumber
         - description
-        - operationStatus
-        - operationStatusDetails
-        - nvLinkDomainIds
-        - taskStats
-        - health
       examples:
         - id: rack-01
           name: Rack-01
@@ -30688,8 +30678,6 @@ components:
       description: A single component difference found during rack validation
       required:
         - type
-        - id
-        - macAddress
       properties:
         type:
           type: string
@@ -30759,7 +30747,6 @@ components:
         - powerState
         - operationStatus
         - leakStatus
-        - health
       properties:
         id:
           type: string
@@ -30870,11 +30857,7 @@ components:
         - leakStatus
         - position
         - bmcs
-        - nvosPorts
         - rackId
-        - nvLinkDomainId
-        - taskStats
-        - health
       examples:
         - id: fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g
           operationStatus: Ready
@@ -34840,10 +34823,6 @@ components:
       required:
         - componentType
         - status
-        - totalComponents
-        - succeededComponents
-        - failedComponents
-        - targets
       properties:
         targets:
           type: array
@@ -36014,15 +35993,6 @@ components:
       title: MachineMetadata
       type: object
       description: Describes metadata for various Machine components. Every field is present; unavailable DMI, BMC, and lifecycle data is null, while unavailable inventory and LLDP collections are empty arrays.
-      required:
-        - dmiData
-        - bmcInfo
-        - gpus
-        - disks
-        - networkInterfaces
-        - infinibandInterfaces
-        - lifecycleState
-        - lldpNeighbors
       examples:
         - dmiData:
             boardName: 7Z23CTOLWB
@@ -42903,7 +42873,6 @@ components:
         - dpuNetworkConfig
         - lastRebooted
         - placementInRack
-        - lldpNeighbors
     DpuMachineSummary:
       title: DpuMachineSummary
       type: object
@@ -43002,7 +42971,6 @@ components:
         - dpuNetworkConfig
         - lastRebooted
         - placementInRack
-        - lldpNeighbors
     DpuMachineInterface:
       title: DpuMachineInterface
       type: object

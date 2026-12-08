@@ -710,14 +710,18 @@ API GET /v2/org/{org}/nico/dhcp-option-set the response property `items/site/cap
 API GET /v2/org/{org}/nico/dhcp-option-set the response property `items/site/capabilities/vpcSlaac` became optional for the status `200`
 API GET /v2/org/{org}/nico/dhcp-option-set/{dhcpOptionSetId} the response property `site/capabilities/dpsPowerManagement` became optional for the status `200`
 API GET /v2/org/{org}/nico/dhcp-option-set/{dhcpOptionSetId} the response property `site/capabilities/vpcSlaac` became optional for the status `200`
+API GET /v2/org/{org}/nico/domain/nvlink the response property `items/components/items/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/domain/nvlink the response property `items/components/items/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/domain/nvlink/{id} the response property `components/items/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/domain/nvlink/{id} the response property `components/items/leakHandlingStatus` became optional for the status `200`
 API GET /v2/org/{org}/nico/dpu the response property `items/labels` became nullable for the status `200`
+API GET /v2/org/{org}/nico/dpu the response property `items/lldpNeighbors` became optional for the status `200`
 API GET /v2/org/{org}/nico/dpu-extension-service the response property `items/deploymentType` became optional for the status `200`
 API GET /v2/org/{org}/nico/dpu-extension-service the response property `items/dpuTarget` became optional for the status `200`
 API GET /v2/org/{org}/nico/dpu-extension-service/{dpuExtensionServiceId} the response property `deploymentType` became optional for the status `200`
 API GET /v2/org/{org}/nico/dpu-extension-service/{dpuExtensionServiceId} the response property `dpuTarget` became optional for the status `200`
 API GET /v2/org/{org}/nico/dpu/{dpuMachineId} the response property `labels` became nullable for the status `200`
+API GET /v2/org/{org}/nico/dpu/{dpuMachineId} the response property `lldpNeighbors` became optional for the status `200`
 API GET /v2/org/{org}/nico/expected-machine response property `items/labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/expected-machine the response property `items/dpuPolicy` became optional for the status `200`
 API GET /v2/org/{org}/nico/expected-machine the response property `items/fallbackDPUSerialNumbers` became nullable for the status `200`
@@ -766,11 +770,14 @@ API GET /v2/org/{org}/nico/infiniband-partition response property `items/labels`
 API GET /v2/org/{org}/nico/infiniband-partition the response property `items/labels` became nullable for the status `200`
 API GET /v2/org/{org}/nico/infiniband-partition/{infiniBandPartitionId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/infiniband-partition/{infiniBandPartitionId} the response property `labels` became nullable for the status `200`
+API GET /v2/org/{org}/nico/infrastructure-provider/current/stats the response property `machine/decommissioning` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance response property `items/labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/instance the response property `items/dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/deploymentType` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance the response property `items/dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/dpuTarget` became optional for the status `200`
+API GET /v2/org/{org}/nico/instance the response property `items/interfaces/items/instanceTenantId` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance the response property `items/interfaces/items/ipAddresses` became nullable for the status `200`
 API GET /v2/org/{org}/nico/instance the response property `items/interfaces/items/ipPrefixes` became optional for the status `200`
+API GET /v2/org/{org}/nico/instance the response property `items/interfaces/items/vpcTenantId` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance the response property `items/labels` became nullable for the status `200`
 API GET /v2/org/{org}/nico/instance the response property `items/powerProfile` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance the response property `items/spectrumXAttachments` became optional for the status `200`
@@ -782,32 +789,55 @@ API GET /v2/org/{org}/nico/instance/type/{instanceTypeId} the response property 
 API GET /v2/org/{org}/nico/instance/{instanceId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/deploymentType` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/dpuTarget` became optional for the status `200`
+API GET /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/instanceTenantId` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/ipAddresses` became nullable for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/ipPrefixes` became optional for the status `200`
+API GET /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/vpcTenantId` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `labels` became nullable for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `powerProfile` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `spectrumXAttachments` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId} the response property `sshKeyGroupIds` became nullable for the status `200`
+API GET /v2/org/{org}/nico/instance/{instanceId}/interface the response property `items/instanceTenantId` became optional for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId}/interface the response property `items/ipAddresses` became nullable for the status `200`
 API GET /v2/org/{org}/nico/instance/{instanceId}/interface the response property `items/ipPrefixes` became optional for the status `200`
+API GET /v2/org/{org}/nico/instance/{instanceId}/interface the response property `items/vpcTenantId` became optional for the status `200`
+API GET /v2/org/{org}/nico/interface the response property `items/instanceTenantId` became optional for the status `200`
 API GET /v2/org/{org}/nico/interface the response property `items/ipAddresses` became nullable for the status `200`
 API GET /v2/org/{org}/nico/interface the response property `items/ipPrefixes` became optional for the status `200`
+API GET /v2/org/{org}/nico/interface the response property `items/vpcTenantId` became optional for the status `200`
 API GET /v2/org/{org}/nico/ipblock the response property `items/managed` became optional for the status `200`
 API GET /v2/org/{org}/nico/ipblock/{ipBlockId} the response property `managed` became optional for the status `200`
 API GET /v2/org/{org}/nico/ipblock/{ipBlockId}/derived the response property `items/managed` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine response property `items/labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/machine the response property `items/labels` became nullable for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/bmcInfo` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/disks` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/dmiData` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine the response property `items/metadata/gpus/items/deviceId` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/gpus` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine the response property `items/metadata/infinibandInterfaces/items/deviceId` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/infinibandInterfaces` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/lifecycleState` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/lldpNeighbors` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine the response property `items/metadata/networkInterfaces/items/deviceId` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine the response property `items/metadata/networkInterfaces` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine the response property `items/scoutVersion` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine/{machineId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/machine/{machineId} the response property `labels` became nullable for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/bmcInfo` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/disks` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/dmiData` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/gpus/items/deviceId` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/gpus` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/infinibandInterfaces/items/deviceId` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/infinibandInterfaces` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/lifecycleState` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/lldpNeighbors` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/networkInterfaces/items/deviceId` became optional for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId} the response property `metadata/networkInterfaces` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine/{machineId} the response property `scoutVersion` became optional for the status `200`
 API GET /v2/org/{org}/nico/machine/{machineId}/dpu the response property `items/labels` became nullable for the status `200`
+API GET /v2/org/{org}/nico/machine/{machineId}/dpu the response property `items/lldpNeighbors` became optional for the status `200`
 API GET /v2/org/{org}/nico/network-security-group response property `items/labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/network-security-group the response property `items/labels` became nullable for the status `200`
 API GET /v2/org/{org}/nico/network-security-group/{networkSecurityGroupId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
@@ -822,13 +852,37 @@ API GET /v2/org/{org}/nico/operating-system/{operatingSystemId} the response pro
 API GET /v2/org/{org}/nico/operating-system/{operatingSystemId} the response property `ipxeTemplateParameters` became optional for the status `200`
 API GET /v2/org/{org}/nico/operating-system/{operatingSystemId} the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/dpsPowerManagement` became optional for the status `200`
 API GET /v2/org/{org}/nico/operating-system/{operatingSystemId} the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/vpcSlaac` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack the response property `items/components/items/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/rack the response property `items/components/items/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack the response property `items/health` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack the response property `items/nvLinkDomainIds` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack the response property `items/operationStatusDetails` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack the response property `items/operationStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack the response property `items/taskStats` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/validation the response property `diffs/items/actual/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/rack/validation the response property `diffs/items/actual/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/validation the response property `diffs/items/expected/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/rack/validation the response property `diffs/items/expected/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/validation the response property `diffs/items/id` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/validation the response property `diffs/items/macAddress` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id} the response property `components/items/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/rack/{id} the response property `components/items/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id} the response property `health` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id} the response property `nvLinkDomainIds` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id} the response property `operationStatusDetails` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id} the response property `operationStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id} the response property `taskStats` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/failedComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/succeededComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/targets` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/totalComponents` became optional for the status `200`
 API GET /v2/org/{org}/nico/rack/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/targetResolution` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/validation the response property `diffs/items/actual/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/rack/{id}/validation the response property `diffs/items/actual/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/validation the response property `diffs/items/expected/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/rack/{id}/validation the response property `diffs/items/expected/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/validation the response property `diffs/items/id` became optional for the status `200`
+API GET /v2/org/{org}/nico/rack/{id}/validation the response property `diffs/items/macAddress` became optional for the status `200`
 API GET /v2/org/{org}/nico/site the response property `items/capabilities/dpsPowerManagement` became optional for the status `200`
 API GET /v2/org/{org}/nico/site the response property `items/capabilities/vpcSlaac` became optional for the status `200`
 API GET /v2/org/{org}/nico/site the response property `items/gpuStats` became optional for the status `200`
@@ -847,17 +901,47 @@ API GET /v2/org/{org}/nico/sshkeygroup the response property `items/siteAssociat
 API GET /v2/org/{org}/nico/sshkeygroup the response property `items/siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/vpcSlaac` became optional for the status `200`
 API GET /v2/org/{org}/nico/sshkeygroup/{sshKeyGroupId} the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/dpsPowerManagement` became optional for the status `200`
 API GET /v2/org/{org}/nico/sshkeygroup/{sshKeyGroupId} the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/vpcSlaac` became optional for the status `200`
+API GET /v2/org/{org}/nico/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/failedComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/succeededComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/targets` became optional for the status `200`
+API GET /v2/org/{org}/nico/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/totalComponents` became optional for the status `200`
 API GET /v2/org/{org}/nico/task the response property `items/report/allOf[subschema #1: TaskReportV1]/targetResolution` became optional for the status `200`
+API GET /v2/org/{org}/nico/task/{id} the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/failedComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/task/{id} the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/succeededComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/task/{id} the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/targets` became optional for the status `200`
+API GET /v2/org/{org}/nico/task/{id} the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/totalComponents` became optional for the status `200`
 API GET /v2/org/{org}/nico/task/{id} the response property `report/allOf[subschema #1: TaskReportV1]/targetResolution` became optional for the status `200`
+API GET /v2/org/{org}/nico/tenant/account the response property `items/siteCapabilities/items/crossTenantInterfaceCreation` became optional for the status `200`
 API GET /v2/org/{org}/nico/tenant/account the response property `items/siteCapabilities` became optional for the status `200`
+API GET /v2/org/{org}/nico/tenant/account/{accountId} the response property `siteCapabilities/items/crossTenantInterfaceCreation` became optional for the status `200`
 API GET /v2/org/{org}/nico/tenant/account/{accountId} the response property `siteCapabilities` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray the response property `items/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/tray the response property `items/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray the response property `items/nvLinkDomainId` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray the response property `items/nvosPorts` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray the response property `items/taskStats` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/validation the response property `diffs/items/actual/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/tray/validation the response property `diffs/items/actual/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/validation the response property `diffs/items/expected/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/tray/validation the response property `diffs/items/expected/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/validation the response property `diffs/items/id` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/validation the response property `diffs/items/macAddress` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id} the response property `health` became optional for the status `200`
 API GET /v2/org/{org}/nico/tray/{id} the response property `leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id} the response property `nvLinkDomainId` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id} the response property `nvosPorts` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id} the response property `taskStats` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/failedComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/succeededComponents` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/targets` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/totalComponents` became optional for the status `200`
 API GET /v2/org/{org}/nico/tray/{id}/task the response property `items/report/allOf[subschema #1: TaskReportV1]/targetResolution` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/validation the response property `diffs/items/actual/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/tray/{id}/validation the response property `diffs/items/actual/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/validation the response property `diffs/items/expected/health` became optional for the status `200`
 API GET /v2/org/{org}/nico/tray/{id}/validation the response property `diffs/items/expected/leakHandlingStatus` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/validation the response property `diffs/items/id` became optional for the status `200`
+API GET /v2/org/{org}/nico/tray/{id}/validation the response property `diffs/items/macAddress` became optional for the status `200`
 API GET /v2/org/{org}/nico/vpc response property `items/labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API GET /v2/org/{org}/nico/vpc the response property `items/labels` became nullable for the status `200`
 API GET /v2/org/{org}/nico/vpc the response property `items/powerResourceGroup` became optional for the status `200`
@@ -919,8 +1003,10 @@ API PATCH /v2/org/{org}/nico/instance/type/{instanceTypeId} the response propert
 API PATCH /v2/org/{org}/nico/instance/{instanceId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/deploymentType` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/dpuTarget` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/instanceTenantId` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/ipAddresses` became nullable for the status `200`
 API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/ipPrefixes` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `interfaces/items/vpcTenantId` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `labels` became nullable for the status `200`
 API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `powerProfile` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `spectrumXAttachments` became optional for the status `200`
@@ -928,9 +1014,17 @@ API PATCH /v2/org/{org}/nico/instance/{instanceId} the response property `sshKey
 API PATCH /v2/org/{org}/nico/ipblock/{ipBlockId} the response property `managed` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/machine/{machineId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `labels` became nullable for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/bmcInfo` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/disks` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/dmiData` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/gpus/items/deviceId` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/gpus` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/infinibandInterfaces/items/deviceId` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/infinibandInterfaces` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/lifecycleState` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/lldpNeighbors` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/networkInterfaces/items/deviceId` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `metadata/networkInterfaces` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/machine/{machineId} the response property `scoutVersion` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/network-security-group/{networkSecurityGroupId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
 API PATCH /v2/org/{org}/nico/network-security-group/{networkSecurityGroupId} the response property `labels` became nullable for the status `200`
@@ -946,6 +1040,7 @@ API PATCH /v2/org/{org}/nico/sku/{skuId} the response property `description` bec
 API PATCH /v2/org/{org}/nico/sku/{skuId} the response property `schemaVersion` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/sshkeygroup/{sshKeyGroupId} the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/dpsPowerManagement` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/sshkeygroup/{sshKeyGroupId} the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/vpcSlaac` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/tenant/account/{accountId} the response property `siteCapabilities/items/crossTenantInterfaceCreation` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/tenant/account/{accountId} the response property `siteCapabilities` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/vpc-prefix/{vpcPrefixId} the response property `labels` became optional for the status `200`
 API PATCH /v2/org/{org}/nico/vpc/{vpcId} response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `200`
@@ -1000,8 +1095,10 @@ API POST /v2/org/{org}/nico/infiniband-partition the response property `labels` 
 API POST /v2/org/{org}/nico/instance response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `201`
 API POST /v2/org/{org}/nico/instance the response property `dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/deploymentType` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance the response property `dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/dpuTarget` became optional for the status `201`
+API POST /v2/org/{org}/nico/instance the response property `interfaces/items/instanceTenantId` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance the response property `interfaces/items/ipAddresses` became nullable for the status `201`
 API POST /v2/org/{org}/nico/instance the response property `interfaces/items/ipPrefixes` became optional for the status `201`
+API POST /v2/org/{org}/nico/instance the response property `interfaces/items/vpcTenantId` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance the response property `labels` became nullable for the status `201`
 API POST /v2/org/{org}/nico/instance the response property `powerProfile` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance the response property `spectrumXAttachments` became optional for the status `201`
@@ -1009,8 +1106,10 @@ API POST /v2/org/{org}/nico/instance the response property `sshKeyGroupIds` beca
 API POST /v2/org/{org}/nico/instance/batch response property `items/labels` list-of-types was widened by adding types `null` to media type `application/json` of response `201`
 API POST /v2/org/{org}/nico/instance/batch the response property `items/dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/deploymentType` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance/batch the response property `items/dpuExtensionServiceDeployments/items/dpuExtensionService/oneOf[subschema #1: DpuExtensionServiceSummary]/dpuTarget` became optional for the status `201`
+API POST /v2/org/{org}/nico/instance/batch the response property `items/interfaces/items/instanceTenantId` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance/batch the response property `items/interfaces/items/ipAddresses` became nullable for the status `201`
 API POST /v2/org/{org}/nico/instance/batch the response property `items/interfaces/items/ipPrefixes` became optional for the status `201`
+API POST /v2/org/{org}/nico/instance/batch the response property `items/interfaces/items/vpcTenantId` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance/batch the response property `items/labels` became nullable for the status `201`
 API POST /v2/org/{org}/nico/instance/batch the response property `items/powerProfile` became optional for the status `201`
 API POST /v2/org/{org}/nico/instance/batch the response property `items/spectrumXAttachments` became optional for the status `201`
@@ -1034,7 +1133,12 @@ API POST /v2/org/{org}/nico/spectrumx-partition the response property `site/capa
 API POST /v2/org/{org}/nico/spectrumx-partition the response property `site/capabilities/vpcSlaac` became optional for the status `201`
 API POST /v2/org/{org}/nico/sshkeygroup the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/dpsPowerManagement` became optional for the status `201`
 API POST /v2/org/{org}/nico/sshkeygroup the response property `siteAssociations/items/site/oneOf[subschema #1: SiteSummary]/capabilities/vpcSlaac` became optional for the status `201`
+API POST /v2/org/{org}/nico/task/{id}/cancel the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/failedComponents` became optional for the status `202`
+API POST /v2/org/{org}/nico/task/{id}/cancel the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/succeededComponents` became optional for the status `202`
+API POST /v2/org/{org}/nico/task/{id}/cancel the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/targets` became optional for the status `202`
+API POST /v2/org/{org}/nico/task/{id}/cancel the response property `report/allOf[subschema #1: TaskReportV1]/stages/items/steps/items/totalComponents` became optional for the status `202`
 API POST /v2/org/{org}/nico/task/{id}/cancel the response property `report/allOf[subschema #1: TaskReportV1]/targetResolution` became optional for the status `202`
+API POST /v2/org/{org}/nico/tenant/account the response property `siteCapabilities/items/crossTenantInterfaceCreation` became optional for the status `201`
 API POST /v2/org/{org}/nico/tenant/account the response property `siteCapabilities` became optional for the status `201`
 API POST /v2/org/{org}/nico/vpc response property `labels` list-of-types was widened by adding types `null` to media type `application/json` of response `201`
 API POST /v2/org/{org}/nico/vpc the response property `labels` became nullable for the status `201`
@@ -1072,3 +1176,5 @@ API PUT /v2/org/{org}/nico/expected-switch/all response property `items/labels` 
 API PUT /v2/org/{org}/nico/expected-switch/all the response property `items/labels` became nullable for the status `200`
 API PUT /v2/org/{org}/nico/expected-switch/all the response property `items/nvosInterfaces` became optional for the status `200`
 API PUT /v2/org/{org}/nico/expected-switch/all the response property `items/nvosMacAddresses` became optional for the status `200`
+API PUT /v2/org/{org}/nico/firmware-config/host the response property `components/items/driveModel` became optional for the status `200`
+API PUT /v2/org/{org}/nico/firmware-config/host the response property `components/items/driveModel` became optional for the status `201`

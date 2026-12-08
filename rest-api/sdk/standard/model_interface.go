@@ -30,9 +30,9 @@ type Interface struct {
 	// ID of the associated Instance
 	InstanceId string `json:"instanceId"`
 	// ID of the Tenant that owns the associated Instance when it differs from the selected VPC or VPC Prefix owner; null when the owners match
-	InstanceTenantId NullableString `json:"instanceTenantId"`
+	InstanceTenantId NullableString `json:"instanceTenantId,omitempty"`
 	// ID of the Tenant that owns the selected VPC or VPC Prefix when it differs from the Instance owner; null when the owners match
-	VpcTenantId NullableString `json:"vpcTenantId"`
+	VpcTenantId NullableString `json:"vpcTenantId,omitempty"`
 	// ID of the associated Subnet
 	SubnetId NullableString `json:"subnetId"`
 	// ID of the VPC Prefix explicitly selected by the caller
@@ -73,12 +73,10 @@ type _Interface Interface
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewInterface(id string, instanceId string, instanceTenantId NullableString, vpcTenantId NullableString, subnetId NullableString, vpcPrefixId NullableString, isPhysical bool, device NullableString, deviceInstance NullableInt32, virtualFunctionId NullableInt32, macAddress NullableString, ipAddresses []string, requestedIpAddress NullableString, inlineRoutingProfile NullableInterfaceInlineRoutingProfile, status InterfaceStatus, created time.Time, updated time.Time) *Interface {
+func NewInterface(id string, instanceId string, subnetId NullableString, vpcPrefixId NullableString, isPhysical bool, device NullableString, deviceInstance NullableInt32, virtualFunctionId NullableInt32, macAddress NullableString, ipAddresses []string, requestedIpAddress NullableString, inlineRoutingProfile NullableInterfaceInlineRoutingProfile, status InterfaceStatus, created time.Time, updated time.Time) *Interface {
 	this := Interface{}
 	this.Id = id
 	this.InstanceId = instanceId
-	this.InstanceTenantId = instanceTenantId
-	this.VpcTenantId = vpcTenantId
 	this.SubnetId = subnetId
 	this.VpcPrefixId = vpcPrefixId
 	this.IsPhysical = isPhysical
@@ -151,18 +149,16 @@ func (o *Interface) SetInstanceId(v string) {
 	o.InstanceId = v
 }
 
-// GetInstanceTenantId returns the InstanceTenantId field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetInstanceTenantId returns the InstanceTenantId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Interface) GetInstanceTenantId() string {
-	if o == nil || o.InstanceTenantId.Get() == nil {
+	if o == nil || IsNil(o.InstanceTenantId.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.InstanceTenantId.Get()
 }
 
-// GetInstanceTenantIdOk returns a tuple with the InstanceTenantId field value
+// GetInstanceTenantIdOk returns a tuple with the InstanceTenantId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetInstanceTenantIdOk() (*string, bool) {
@@ -172,23 +168,40 @@ func (o *Interface) GetInstanceTenantIdOk() (*string, bool) {
 	return o.InstanceTenantId.Get(), o.InstanceTenantId.IsSet()
 }
 
-// SetInstanceTenantId sets field value
+// HasInstanceTenantId returns a boolean if a field has been set.
+func (o *Interface) HasInstanceTenantId() bool {
+	if o != nil && o.InstanceTenantId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetInstanceTenantId gets a reference to the given NullableString and assigns it to the InstanceTenantId field.
 func (o *Interface) SetInstanceTenantId(v string) {
 	o.InstanceTenantId.Set(&v)
 }
 
-// GetVpcTenantId returns the VpcTenantId field value
-// If the value is explicit nil, the zero value for string will be returned
+// SetInstanceTenantIdNil sets the value for InstanceTenantId to be an explicit nil
+func (o *Interface) SetInstanceTenantIdNil() {
+	o.InstanceTenantId.Set(nil)
+}
+
+// UnsetInstanceTenantId ensures that no value is present for InstanceTenantId, not even an explicit nil
+func (o *Interface) UnsetInstanceTenantId() {
+	o.InstanceTenantId.Unset()
+}
+
+// GetVpcTenantId returns the VpcTenantId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Interface) GetVpcTenantId() string {
-	if o == nil || o.VpcTenantId.Get() == nil {
+	if o == nil || IsNil(o.VpcTenantId.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.VpcTenantId.Get()
 }
 
-// GetVpcTenantIdOk returns a tuple with the VpcTenantId field value
+// GetVpcTenantIdOk returns a tuple with the VpcTenantId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Interface) GetVpcTenantIdOk() (*string, bool) {
@@ -198,9 +211,28 @@ func (o *Interface) GetVpcTenantIdOk() (*string, bool) {
 	return o.VpcTenantId.Get(), o.VpcTenantId.IsSet()
 }
 
-// SetVpcTenantId sets field value
+// HasVpcTenantId returns a boolean if a field has been set.
+func (o *Interface) HasVpcTenantId() bool {
+	if o != nil && o.VpcTenantId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetVpcTenantId gets a reference to the given NullableString and assigns it to the VpcTenantId field.
 func (o *Interface) SetVpcTenantId(v string) {
 	o.VpcTenantId.Set(&v)
+}
+
+// SetVpcTenantIdNil sets the value for VpcTenantId to be an explicit nil
+func (o *Interface) SetVpcTenantIdNil() {
+	o.VpcTenantId.Set(nil)
+}
+
+// UnsetVpcTenantId ensures that no value is present for VpcTenantId, not even an explicit nil
+func (o *Interface) UnsetVpcTenantId() {
+	o.VpcTenantId.Unset()
 }
 
 // GetSubnetId returns the SubnetId field value
@@ -640,8 +672,12 @@ func (o Interface) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["instanceId"] = o.InstanceId
-	toSerialize["instanceTenantId"] = o.InstanceTenantId.Get()
-	toSerialize["vpcTenantId"] = o.VpcTenantId.Get()
+	if o.InstanceTenantId.IsSet() {
+		toSerialize["instanceTenantId"] = o.InstanceTenantId.Get()
+	}
+	if o.VpcTenantId.IsSet() {
+		toSerialize["vpcTenantId"] = o.VpcTenantId.Get()
+	}
 	toSerialize["subnetId"] = o.SubnetId.Get()
 	toSerialize["vpcPrefixId"] = o.VpcPrefixId.Get()
 	if !IsNil(o.VpcId) {
@@ -705,12 +741,6 @@ func (o *Interface) decodeOneOfVariant(data []byte) error {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
-	}
-	if _, exists := allProperties["instanceTenantId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "instanceTenantId")
-	}
-	if _, exists := allProperties["vpcTenantId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "vpcTenantId")
 	}
 	if _, exists := allProperties["subnetId"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "subnetId")
