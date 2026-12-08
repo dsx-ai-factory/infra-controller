@@ -92,6 +92,8 @@ fn provisioning_mock_with_dpu_count(
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -133,6 +135,8 @@ async fn test_missing_dpf_credential_retries_registration(pool: sqlx::PgPool) {
             ))
         }
     });
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -226,6 +230,8 @@ fn source_deployment_mock_with_phase_reader(
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -843,6 +849,8 @@ fn capturing_mock(
             Ok(())
         });
 
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -948,6 +956,8 @@ async fn test_gb200_b3240_pair_uses_specialized_deployment_from_report_or_rack(p
     expect_dpf_service_inventory(&mut mock);
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     let registered_deployments_for_mock = registered_deployments.clone();
     mock.expect_register_dpu_node().returning(move |info| {
         registered_deployments_for_mock
@@ -1165,6 +1175,8 @@ async fn test_gb200_deployment_migration_requires_every_dpu(pool: sqlx::PgPool) 
     expect_dpf_service_inventory(&mut mock);
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     let released_holds_for_mock = released_holds.clone();
     mock.expect_release_maintenance_hold().returning(move |_| {
@@ -1920,6 +1932,8 @@ async fn test_mixed_dpu_deployment_types_fail_without_registration(pool: sqlx::P
         registered_devices_for_mock.fetch_add(1, Ordering::SeqCst);
         Ok(())
     });
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     let registered_nodes_for_mock = registered_nodes.clone();
     mock.expect_register_dpu_node().returning(move |_| {
         registered_nodes_for_mock.fetch_add(1, Ordering::SeqCst);
