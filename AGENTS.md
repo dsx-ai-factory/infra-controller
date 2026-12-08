@@ -220,6 +220,12 @@ unchecked-name exemptions remain as documented.
 These are documentation checks. Apply every relevant check before requesting
 review. Document the complete contract, including conditions and failure paths.
 
+- Before marking a documentation finding as blocking, check the surrounding
+  instructions at the reviewed revision. State the conditions that trigger the
+  issue and its concrete consequence, such as a failed step, an incorrect
+  operator decision, or a violated requirement. Cite the implementation,
+  observed output, or documented requirement that supports the finding.
+  Treat readability improvements without such a consequence as optional.
 - Verify interface spelling/case, requiredness, defaults, formats/units/bounds,
   accepted values, mutual exclusions/interactions, global/subcommand position,
   required order, omission/fallback behavior, output, side effects, errors, and
