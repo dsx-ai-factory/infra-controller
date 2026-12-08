@@ -241,6 +241,13 @@ review. Document the complete contract, including conditions and failure paths.
   this section. Lint the entire destination file for Markdown changes. For
   commands and procedures, verify the output or downstream behavior the
   documentation promises.
+- In a follow-up documentation review, use the original required findings as
+  the checklist. Verify each at the new revision and report which findings are
+  resolved, still open, or withdrawn. For each newly discovered blocker, cite
+  evidence and explain its consequence. Preserve the priority of optional
+  findings unless new evidence changes their consequence. If the author applied
+  a faulty suggestion you posted, acknowledge the error in the original thread
+  and provide one verified replacement.
 - Never edit a generated reference. Change interface sources, regenerate every
   affected output, and prove they stay in sync. For admin CLI help, follow
   [CLI generation](crates/admin-cli/AGENTS.md#documentation).
