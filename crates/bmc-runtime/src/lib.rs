@@ -37,7 +37,9 @@ pub use credentials::{
     CredentialLease, CredentialRequest, CredentialRequestError, RuntimeAuthMode,
     RuntimeCredentialProvider, StoredRootCredentials,
 };
-pub use endpoint::{BmcRef, BmcRefError, ConnectedBmc, ExploredBmcRefError};
-pub use error::{ConnectError, DriverConnectorError, ExploredConnectError};
+pub use endpoint::{BmcRef, BmcRefError, ConnectedBmc, ExploredBmcRefError, console_spec};
+pub use error::{
+    ConnectError, DriverConnectorError, ExploredConnectError, ExploredConsoleSpecError,
+};
 pub use identity::platform_identity;
 pub use ipmi::EndpointIpmiOps;

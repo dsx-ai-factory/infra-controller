@@ -234,6 +234,7 @@ fn scout_pci_report(host_config: &ManagedHostConfig, winning_mac: MacAddress) ->
             numa_node: 0,
             description: Some("DPU-backed host interface".to_string()),
             slot: Some(format!("0000:{bus:02x}:00.0")),
+            device_id: None,
         });
     }
     hardware_info
@@ -363,7 +364,6 @@ fn scout_test_allocation_request(
             network: Some(single_interface_network_config(segment_id)),
             infiniband: None,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             dpu_extension_services: None,
             nvlink: None,
             spxconfig: None,
@@ -400,7 +400,6 @@ async fn allocated_host_for_secure_discovery(
             network: Some(single_interface_network_config(segment_id)),
             infiniband: None,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             dpu_extension_services: None,
             nvlink: None,
             spxconfig: None,
@@ -2133,7 +2132,7 @@ async fn test_dpu_discovery_rolls_back_when_a_new_group_member_is_busy(
     .await?;
     db::machine::create(
         setup.as_mut(),
-        Some(&env.common_pools),
+        Some((&env.common_pools, &env.api.instrumentation)),
         &member_id,
         ManagedHostState::Ready,
         None,
@@ -2188,7 +2187,6 @@ async fn test_dpu_discovery_rolls_back_when_a_new_group_member_is_busy(
     assert!(target_before.loopback_ip.is_some() && target_before.loopback_ip_v6.is_none());
     assert!(member_before.loopback_ip.is_some() && member_before.loopback_ip_v6.is_some());
     let machine_ids = [host_id, target_id, member_id];
-    let history_ids = machine_ids.map(|id| id.to_string());
     let interface_ids = [target_interface.id, target_link.id, member_interface_id];
     let prefix_snapshot = || async {
         sqlx::query_scalar::<_, serde_json::Value>(
@@ -2210,12 +2208,18 @@ async fn test_dpu_discovery_rolls_back_when_a_new_group_member_is_busy(
         .bind(machine_ids.as_slice())
         .bind(interface_ids.as_slice())
         .bind(target_id)
-        .bind(history_ids.as_slice())
+        .bind(machine_ids.as_slice())
         .bind(LOOPBACK_IP_V6)
         .fetch_one(&env.pool)
         .await
     };
     let prefix_before = prefix_snapshot().await?;
+    assert!(
+        prefix_before["history"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "snapshot must include the machine history protected by rollback"
+    );
     let pool_before = db::resource_pool::stats(&env.pool, LOOPBACK_IP_V6).await?;
 
     // A passes group admission before its fresh allocation INSERT waits here.

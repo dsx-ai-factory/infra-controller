@@ -23,11 +23,13 @@
 //! their code when they hold a [`ConnectedBmc`] instead.
 
 mod accounts;
+mod attestation;
 mod bios;
 mod bmc_control;
 mod connector;
 mod convert;
 mod dpu;
+mod firmware;
 mod lockdown;
 mod power;
 mod secure_boot;
@@ -36,6 +38,7 @@ mod storage;
 mod super_nic;
 
 pub use accounts::{BackendAccountBmc, BackendAccounts};
+pub use attestation::{BackendAttestation, BackendEvidenceProgress, BackendPendingTask};
 pub use bios::BackendBios;
 pub use bmc_control::BackendBmcControl;
 use bmc_runtime::ConnectedBmc;
@@ -43,6 +46,7 @@ use carbide_redfish::nv_redfish::RedfishBmc;
 pub use connector::{BmcConnectError, BmcConnector};
 pub use convert::platform_error;
 pub use dpu::BackendDpu;
+pub use firmware::BackendFirmware;
 use libredfish::Redfish;
 pub use lockdown::BackendLockdown;
 pub use power::BackendPower;

@@ -23,6 +23,7 @@ type ExpectedMachine struct {
 	Sku                      *standard.Sku              `json:"sku,omitempty"`
 	MachineID                *string                    `json:"machineId"`
 	Machine                  *standard.MachineSummary   `json:"machine,omitempty"`
+	DpuPolicy                string                     `json:"dpuPolicy"`
 	Labels                   map[string]string          `json:"labels"`
 	RetainBmcCredentials     bool                       `json:"retainBmcCredentials"`
 	Created                  time.Time                  `json:"created"`
@@ -67,6 +68,7 @@ type ExpectedMachineCreateRequest struct {
 	ChassisSerialNumber      string                     `json:"chassisSerialNumber"`
 	FallbackDPUSerialNumbers []string                   `json:"fallbackDPUSerialNumbers"`
 	Interfaces               []ExpectedMachineInterface `json:"interfaces"`
+	DpuPolicy                *string                    `json:"dpuPolicy"`
 	Labels                   map[string]string          `json:"labels"`
 	RetainBmcCredentials     *bool                      `json:"retainBmcCredentials"`
 }
@@ -83,6 +85,7 @@ type ExpectedMachineUpdateRequest struct {
 	FallbackDPUSerialNumbers []string                   `json:"fallbackDPUSerialNumbers"`
 	Interfaces               []ExpectedMachineInterface `json:"interfaces"`
 	SkuID                    *string                    `json:"skuId"`
+	DpuPolicy                *string                    `json:"dpuPolicy"`
 	Labels                   map[string]string          `json:"labels"`
 	RetainBmcCredentials     *bool                      `json:"retainBmcCredentials"`
 }
@@ -182,33 +185,24 @@ func NewExpectedMachineManager(client *Client) ExpectedMachineManager {
 
 func expectedMachineFromStandard(api standard.ExpectedMachine) ExpectedMachine {
 	em := ExpectedMachine{
+		ID:                       api.Id,
+		BmcMacAddress:            api.BmcMacAddress,
+		ChassisSerialNumber:      api.ChassisSerialNumber,
 		FallbackDPUSerialNumbers: api.FallbackDPUSerialNumbers,
 		Interfaces:               expectedMachineInterfacesFromStandard(api.Interfaces),
 		Labels:                   api.Labels,
 		Sku:                      api.Sku,
 		Machine:                  api.Machine,
-		RetainBmcCredentials:     api.GetRetainBmcCredentials(),
-	}
-	if api.Id != nil {
-		em.ID = *api.Id
-	}
-	if api.BmcMacAddress != nil {
-		em.BmcMacAddress = *api.BmcMacAddress
-	}
-	if api.ChassisSerialNumber != nil {
-		em.ChassisSerialNumber = *api.ChassisSerialNumber
+		DpuPolicy:                api.DpuPolicy,
+		RetainBmcCredentials:     api.RetainBmcCredentials,
+		Created:                  api.Created,
+		Updated:                  api.Updated,
 	}
 	if api.SkuId.IsSet() {
 		em.SkuID = api.SkuId.Get()
 	}
 	if api.MachineId.IsSet() {
 		em.MachineID = api.MachineId.Get()
-	}
-	if api.Created != nil {
-		em.Created = *api.Created
-	}
-	if api.Updated != nil {
-		em.Updated = *api.Updated
 	}
 	return em
 }
@@ -230,6 +224,9 @@ func toStandardExpectedMachineCreateRequest(request ExpectedMachineCreateRequest
 	}
 	if request.RetainBmcCredentials != nil {
 		apiReq.RetainBmcCredentials.Set(request.RetainBmcCredentials)
+	}
+	if request.DpuPolicy != nil {
+		apiReq.DpuPolicy.Set(request.DpuPolicy)
 	}
 	return apiReq
 }
@@ -260,6 +257,10 @@ func toStandardExpectedMachineUpdateRequest(request ExpectedMachineUpdateRequest
 	}
 	if request.RetainBmcCredentials != nil {
 		apiReq.RetainBmcCredentials.Set(request.RetainBmcCredentials)
+	}
+	// Omitted stays unset so PATCH preserves the stored policy.
+	if request.DpuPolicy != nil {
+		apiReq.DpuPolicy.Set(request.DpuPolicy)
 	}
 	return apiReq
 }

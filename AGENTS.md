@@ -29,6 +29,10 @@ already rejects it, preserve the rejection there. Preserve others' work. Do not 
 Never commit secrets or local environment files; keep local secrets in
 gitignored `.local_envrc` and follow [secret scanning](CONTRIBUTING.md#secret-scanning).
 
+When creating a commit, use the [human contributor's Git identity](CONTRIBUTING.md#ai-submitted-pull-requests).
+Omit AI agents from `Co-authored-by` trailers in commit messages and PR
+descriptions, which become squash commit messages.
+
 When asked to update agent guidance, add only durable repository constraints or
 required workflows that apply beyond a single PR. A review incident may reveal
 such a constraint; record the general rule, not the incident. State its scope,
@@ -211,6 +215,26 @@ direction/protocol, series type, units, and every label; do not hand-edit genera
 catalogue rows. HELP text, emitted series, and catalogue must agree. Legacy
 unchecked-name exemptions remain as documented.
 
+## Release notes
+
+Verify release inclusion against the published tag or the selected release
+candidate for a draft.
+
+- Before writing an individual entry, check whether the change belongs in a
+  numbered release's notes or draft in `fern/changelog/`. Add it there when
+  inclusion is verified. Use the Unreleased entry when the destination release
+  is unconfirmed.
+- For every backport of a change that warrants a release note, verify inclusion
+  in the target release and add or update its entry in that release's notes,
+  even if the backport PR contains no release note. Name the first patch version
+  that includes the backport when it ships in a patch release.
+- Before preparing notes for a release, scan all existing notes in
+  `fern/changelog/`, including standalone and Unreleased entries. Consolidate
+  applicable items into the numbered release notes and remove standalone draft
+  URLs and their anchor aliases.
+- Link to published numbered release pages. When moving one of those pages, add
+  a redirect and preserve its anchors.
+
 ## Documentation review
 
 These are documentation checks. Apply every relevant check before requesting
@@ -246,9 +270,11 @@ review. Document the complete contract, including conditions and failure paths.
   `rg -n --fixed-strings '<literal>' README.md crates/ rest-api/ docs/ book/ helm/ helm-prereqs/`.
   Reconcile every conflicting hit or link to one canonical explanation. Preserve
   required implementation/issue links in the final document at the exact review head.
-- Register new/moved public pages in `docs/index.yml`; add redirects for moved or
-  removed public URLs in `fern/docs.yml`. Current releases belong in
-  `fern/changelog/`; do not modify legacy `rest-api/CHANGELOG.md` or its entry order.
+- Register new/moved public pages in `docs/index.yml`. Add redirects in
+  `fern/docs.yml` for moved or removed public URLs outside the changelog. For
+  changelog redirects, follow [Release notes](#release-notes). Current releases
+  belong in `fern/changelog/`; do not modify legacy `rest-api/CHANGELOG.md` or
+  its entry order.
 - Search changed prose for `currently`, `today`, `for now`, `temporarily`, and
   `draft`. Tie each claim to a release, deliberate support boundary, or full
   tracking URL; a bare issue number or review-history note is insufficient.

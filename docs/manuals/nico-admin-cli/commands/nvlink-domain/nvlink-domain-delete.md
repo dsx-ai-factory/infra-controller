@@ -4,8 +4,8 @@
 
 ## NAME
 
-nico-admin-cli-nvlink-domain-delete - Delete a declaration and release
-its members without changing hardware
+nico-admin-cli-nvlink-domain-delete - Request deletion of a domain; its
+positions remain reserved until cleanup
 
 ## SYNOPSIS
 
@@ -15,7 +15,14 @@ nico-admin-cli nvlink-domain delete [-h|--help] <ID>
 
 ## DESCRIPTION
 
-Delete a declaration and release its members without changing hardware
+Request deletion of a domain; its positions remain reserved until
+cleanup
+
+Legacy declarations without controller state are removed immediately. In
+Created or Discovering, the controller removes the domain and releases
+its positions on reconciliation. Use nico-admin-cli nvlink-domain show
+`<ID>` to check for removal. The error nvlink_domain not found: `<ID>`
+means the declaration has been removed.
 
 ## OPTIONS
 

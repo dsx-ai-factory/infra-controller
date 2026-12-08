@@ -1,4 +1,5 @@
 {% extends "detail_base.html" %}
+{% import "common_ui.html" as common %}
 {% import "detail_ui.html" as ui %}
 
 {% block title %}Explored Endpoint {{ endpoint.address }}{% endblock %}
@@ -36,12 +37,12 @@
 {% endif %}
 
 <div class="tab-nav">
-	<button class="tab-button active" data-tab="overview">Overview</button>
+	<button class="tab-button active" data-tab="overview">{% call common::tab_icon("overview") %}{% endcall %}<span>Overview</span></button>
 	{% if endpoint.report.is_some() %}
-	<button class="tab-button" data-tab="systems">Systems</button>
-	<button class="tab-button" data-tab="managers">Managers</button>
-	<button class="tab-button" data-tab="chassis">Chassis</button>
-	<button class="tab-button" data-tab="services">Services</button>
+	<button class="tab-button" data-tab="systems">{% call common::tab_icon("systems") %}{% endcall %}<span>Systems</span></button>
+	<button class="tab-button" data-tab="managers">{% call common::tab_icon("managers") %}{% endcall %}<span>Managers</span></button>
+	<button class="tab-button" data-tab="chassis">{% call common::tab_icon("chassis") %}{% endcall %}<span>Chassis</span></button>
+	<button class="tab-button" data-tab="firmware">{% call common::tab_icon("firmware") %}{% endcall %}<span>Firmware</span></button>
 	{% endif %}
 	<div class="tab-indicator"></div>
 </div>
@@ -67,8 +68,7 @@
 		</div>
 		{% if let Some(fields) = preingestion_fields %}
 		<div class="{% if preingestion_name == "Failed" %}entity-summary-alert{% else %}entity-summary-note{% endif %}">
-			<span class="entity-summary-label">{{ preingestion_name }}</span>
-			<code>{{ fields }}</code>
+			<pre><code>{{ fields }}</code></pre>
 		</div>
 		{% endif %}
 		{% if has_exploration_error %}
@@ -145,7 +145,7 @@
 		{% set bmc_ip = endpoint.address.clone() %}
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">Power</div>
+				<div class="config-card-title">{% call common::action_icon("power") %}{% endcall %}<span>Power</span></div>
 			</div>
 			<p class="action-card-description">Last reboot {{ endpoint.last_redfish_reboot }}<br>Last powercycle {{ endpoint.last_redfish_powercycle }}</p>
 			{% include "power_control.html" %}
@@ -158,7 +158,7 @@
 
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">BMC Reset</div>
+				<div class="config-card-title">{% call common::action_icon("reset") %}{% endcall %}<span>BMC Reset</span></div>
 			</div>
 			<p class="action-card-description">Last Redfish reset {{ endpoint.last_redfish_bmc_reset }}<br>Last IPMI reset {{ endpoint.last_ipmitool_bmc_reset }}</p>
 			{% include "bmc_reset.html" %}
@@ -171,7 +171,7 @@
 
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">Credentials</div>
+				<div class="config-card-title">{% call common::action_icon("credentials") %}{% endcall %}<span>Credentials</span></div>
 				<span class="bubble {% if credentials_set == "Configured" %}success{% else %}error{% endif %}">{{ credentials_set }}</span>
 			</div>
 			<p class="action-card-description">Delete this endpoint's BMC credentials from Vault.</p>
@@ -183,7 +183,7 @@
 
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">Exploration</div>
+				<div class="config-card-title">{% call common::action_icon("exploration") %}{% endcall %}<span>Exploration</span></div>
 				<span class="bubble {% if endpoint.exploration_requested %}warning{% endif %}">{% if endpoint.exploration_requested %}Queued{% else %}Not queued{% endif %}</span>
 			</div>
 			<p class="action-card-description">Prioritize this endpoint in the next Site Explorer run.</p>
@@ -196,7 +196,7 @@
 		{% if !has_machine %}
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">Remediation</div>
+				<div class="config-card-title">{% call common::action_icon("remediation") %}{% endcall %}<span>Remediation</span></div>
 				<span class="bubble {% if pause_remediation %}warning{% else %}success{% endif %}">{% if pause_remediation %}Paused{% else %}Active{% endif %}</span>
 			</div>
 			{% if pause_remediation %}
@@ -220,7 +220,7 @@
 		{% if secure_boot_status != "Unknown" %}
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">Secure Boot</div>
+				<div class="config-card-title">{% call common::action_icon("secure-boot") %}{% endcall %}<span>Secure Boot</span></div>
 				<span class="bubble {% if secure_boot_status == "Disabled" %}success{% else %}error{% endif %}">{{ secure_boot_status }}</span>
 			</div>
 			<p class="action-card-description">Reboot required to take effect.</p>
@@ -239,7 +239,7 @@
 		{% if lockdown_status != "Unknown" %}
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">Lockdown</div>
+				<div class="config-card-title">{% call common::action_icon("lockdown") %}{% endcall %}<span>Lockdown</span></div>
 				<span class="bubble {% if lockdown_status == "Enabled" %}success{% else if lockdown_status == "Partial" %}warning{% else %}error{% endif %}">{{ lockdown_status }}</span>
 			</div>
 			<p class="action-card-description">Reboot required to take effect.</p>
@@ -264,7 +264,7 @@
 
 		<div class="config-card action-card">
 			<div class="config-card-header">
-				<div class="config-card-title">Boot Interface<span class="config-card-help" tabindex="0" role="button" aria-label="Boot Interface description">?<span class="config-card-tooltip">Re-applies this host's resolved boot interface (MAC + Redfish interface id): the machine's designated primary interface once managed, or site-explorer's automatic default before that. Use it to restore boot setup when the boot MAC is no longer reported by Redfish, e.g. after a DPU was switched to NIC mode.</span></span></div>
+				<div class="config-card-title">{% call common::action_icon("boot-interface") %}{% endcall %}<span>Boot Interface</span><span class="config-card-help" tabindex="0" role="button" aria-label="Boot Interface description">?<span class="config-card-tooltip">Re-applies this host's resolved boot interface (MAC + Redfish interface id): the machine's designated primary interface once managed, or site-explorer's automatic default before that. Use it to restore boot setup when the boot MAC is no longer reported by Redfish, e.g. after a DPU was switched to NIC mode.</span></span></div>
 			</div>
 			<p class="action-card-description">Reboot required to take effect.</p>
 			<form id="restore_boot_interface" method="POST" action="/admin/explored-endpoint/{{ endpoint.address }}/restore-boot-interface">
@@ -497,8 +497,8 @@
 	{% endfor %}
 </div>
 
-<!-- Services Tab -->
-<div class="tab-content" id="tab-services">
+<!-- Firmware Tab -->
+<div class="tab-content" id="tab-firmware">
 	{% for service in report.service %}
 	<section class="entity-summary">
 		<h3 class="entity-summary-title">Service {{ service.id }}</h3>

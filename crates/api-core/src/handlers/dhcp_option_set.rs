@@ -174,7 +174,7 @@ pub(crate) async fn delete(
     let tenant_organization_id = parse_tenant(&req.tenant_organization_id)?;
 
     let mut txn = api.txn_begin().await?;
-    // Lock the set so it cannot be attached between the check and the delete.
+    // Lock the set so an instance cannot start booting from it between the check and the delete.
     if dhcp_option_set::find_by_ids(
         &mut txn,
         std::slice::from_ref(&id),
@@ -190,9 +190,9 @@ pub(crate) async fn delete(
         }
         .into());
     }
-    if dhcp_option_set::is_in_use(&mut txn, &id).await? {
+    if dhcp_option_set::is_used_for_external_boot(&mut txn, &id).await? {
         return Err(CarbideError::FailedPrecondition(format!(
-            "DhcpOptionSet {id} is in use by an instance or VPC; detach it before deleting"
+            "DhcpOptionSet {id} is an instance's external boot; change that instance's OS before deleting the set"
         ))
         .into());
     }

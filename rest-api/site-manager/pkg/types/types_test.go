@@ -6,11 +6,14 @@ package types
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestSiteGetResponse(t *testing.T) {
+	expiry := time.Date(2026, time.October, 6, 0, 0, 0, 0, time.UTC)
+
 	testCases := []struct {
 		name     string
 		response SiteGetResponse
@@ -27,7 +30,7 @@ func TestSiteGetResponse(t *testing.T) {
 				"bootstrapstate": "",
 				"controlplanestatus": "",
 				"otp": "",
-				"otpexpiry": ""
+				"otpexpiry": null
 			}`,
 		},
 		{
@@ -40,7 +43,7 @@ func TestSiteGetResponse(t *testing.T) {
 				BootstrapState:     "AwaitHandshake",
 				ControlPlaneStatus: "Ready",
 				OTP:                "test-otp",
-				OTPExpiry:          "2026-10-06 00:00:00 +0000 UTC",
+				OTPExpiry:          &expiry,
 			},
 			wantJSON: `{
 				"siteuuid": "e89a0525-193e-4e25-b88e-96fd90d2357f",
@@ -50,7 +53,7 @@ func TestSiteGetResponse(t *testing.T) {
 				"bootstrapstate": "AwaitHandshake",
 				"controlplanestatus": "Ready",
 				"otp": "test-otp",
-				"otpexpiry": "2026-10-06 00:00:00 +0000 UTC"
+				"otpexpiry": "2026-10-06T00:00:00Z"
 			}`,
 		},
 	}

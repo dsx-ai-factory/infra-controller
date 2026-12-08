@@ -17,7 +17,8 @@
 use std::ffi::OsStr;
 
 use carbide_utils::cmd::TokioCmd;
-use scout::CarbideClientError;
+
+use crate::CarbideClientError;
 
 pub(super) async fn run_prog<I, S>(command: S, args: I) -> Result<String, CarbideClientError>
 where

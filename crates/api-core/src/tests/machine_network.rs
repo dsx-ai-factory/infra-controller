@@ -123,6 +123,7 @@ async fn replace_service_vpc_endpoints(
 }
 
 mod authentication;
+mod remote_loopbacks;
 
 async fn set_use_admin_network_changed(
     env: &api_fixtures::TestEnv,
@@ -1133,8 +1134,11 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
     );
 }
 
-/// Verifies BF4 Generic cannot borrow Astra configuration while configured Astra returns its known empty inventory.
-/// This prevents the configured service-VPC slot count from advertising listeners that provisioning never configured on that DPU.
+/// Verifies BF4 Generic cannot borrow Astra configuration while configured Astra returns its fixed slots.
+/// Per-deployment classification prevents an unconfigured target from advertising another deployment's inventory.
+///
+/// # Arguments
+/// * `pool` stores the configured and unconfigured deployment fixtures in an isolated database.
 #[crate::sqlx_test]
 async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::PgPool) {
     // Retain global capacity with only the BF4 Astra deployment configured.
@@ -1157,7 +1161,7 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
             dpu_machine_id: Some(managed_host.dpu().id),
         }))
         .await
-        .expect_err("unconfigured BF4 Generic must not inherit BF3 slots");
+        .expect_err("unconfigured BF4 Generic must not inherit Astra slots");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(
         error
@@ -1165,7 +1169,7 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
             .contains("no DPUDeployment is configured for Bf4Generic")
     );
 
-    // The configured Astra class remains a known excluded platform with empty inventory.
+    // Configured Astra reports the same canonical slot names that its initialization provisions.
     let astra_host = super::instance::create_bf4_astra_host(&env, 0x62).await;
     let astra_response = env
         .api
@@ -1175,12 +1179,21 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
         .await
         .unwrap()
         .into_inner();
-    assert!(
+    assert_eq!(
         astra_response
             .service_vpc_slot_inventory
             .expect("configured Astra carries known inventory")
-            .slots
-            .is_empty()
+            .slots,
+        vec![
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 0,
+                hbn_interface_name: "iface_svc_0".to_string()
+            },
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 1,
+                hbn_interface_name: "iface_svc_1".to_string()
+            },
+        ]
     );
 }
 
@@ -1315,6 +1328,7 @@ async fn test_managed_host_network_config(pool: sqlx::PgPool) {
     // The default fixture omits `lo-ip-v6`, which must preserve the existing IPv4-only response.
     let mut config = api_fixtures::get_config();
     config.dhcpv6_server_preference = Some(0);
+    config.nico_pxe_service_url = Some("http://Boot.Example:8080/".to_string());
     let env =
         api_fixtures::create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config))
             .await;
@@ -1346,6 +1360,10 @@ async fn test_managed_host_network_config(pool: sqlx::PgPool) {
         "sites without lo-ip-v6 must remain IPv4-only"
     );
     assert_eq!(response.dhcpv6_server_preference, Some(0));
+    assert_eq!(
+        response.nico_pxe_service_url.as_deref(),
+        Some("http://Boot.Example:8080/")
+    );
 
     let admin_interface = response.admin_interface.expect("admin interface");
     assert!(admin_interface.ipv6_interface_config.is_none());
@@ -1434,6 +1452,7 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
         .unwrap()
         .into_inner();
     let admin_interface = response.admin_interface.expect("admin interface");
+    assert_eq!(response.nico_pxe_service_url, None);
     let ipv4 = persisted_ipv4.to_string();
     let ipv6 = persisted_ipv6.to_string();
     let ipv4_host_route = format!("{ipv4}/32");
@@ -1528,18 +1547,16 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
     let mut snapshot = managed_host.snapshot(&mut txn).await;
     let booturl = None;
     let (non_fnn_admin_interface, _) = crate::ethernet_virtualization::admin_network(
-        txn.as_mut(),
+        &mut txn,
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
             fnn_enabled: false,
             l3_only: false,
-            common_pools: &env.common_pools,
             booturl: &booturl,
-            use_vpc_vrf_loopback: false,
             routing_profile: None,
         },
-        &env.api.instrumentation,
+        &mut crate::vpc_dpu_loopback::RenderLoopbacks::new(&env.api, dpu_machine_id, false),
     )
     .await
     .unwrap();
@@ -1570,18 +1587,16 @@ async fn test_managed_host_network_config_projects_dual_stack_admin_addresses(po
     assert_eq!(active_interface.addresses, vec![persisted_ipv6]);
     let mut txn = env.db_txn().await;
     let error = crate::ethernet_virtualization::admin_network(
-        txn.as_mut(),
+        &mut txn,
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
             fnn_enabled: true,
             l3_only: false,
-            common_pools: &env.common_pools,
             booturl: &booturl,
-            use_vpc_vrf_loopback: false,
             routing_profile: None,
         },
-        &env.api.instrumentation,
+        &mut crate::vpc_dpu_loopback::RenderLoopbacks::new(&env.api, dpu_machine_id, false),
     )
     .await
     .unwrap_err();
@@ -1793,18 +1808,16 @@ async fn test_managed_host_network_config_supports_ipv6_only_admin(pool: sqlx::P
     let mut txn = env.db_txn().await;
     let snapshot = managed_host.snapshot(&mut txn).await;
     let error = crate::ethernet_virtualization::admin_network(
-        txn.as_mut(),
+        &mut txn,
         &snapshot,
         &dpu_machine_id,
         crate::ethernet_virtualization::AdminNetworkOptions {
             fnn_enabled: false,
             l3_only: false,
-            common_pools: &env.common_pools,
             booturl: &None,
-            use_vpc_vrf_loopback: false,
             routing_profile: None,
         },
-        &env.api.instrumentation,
+        &mut crate::vpc_dpu_loopback::RenderLoopbacks::new(&env.api, dpu_machine_id, false),
     )
     .await
     .unwrap_err();
@@ -2374,6 +2387,7 @@ async fn service_vpc_network_status_persists_without_an_instance_version(pool: s
     // Stable identity and VPC NSG metadata drive persistence; all other status fields provide
     // the existing machine acknowledgement and health inputs required by the handler.
     let applied = rpc::forge::ServiceVpcNetworkStatusObservation {
+        network_config_version: None,
         interfaces: vec![rpc::forge::ServiceVpcInterfaceStatusObservation {
             internal_uuid: Some(uuid::uuid!("40000000-0000-0000-0000-000000000001").into()), // Keep UUID validation satisfied before replacement.
             network_security_group: Some(rpc::forge::NetworkSecurityGroupStatus {
@@ -2418,6 +2432,7 @@ async fn service_vpc_network_status_persists_without_an_instance_version(pool: s
             "present empty",
             Some(rpc::forge::ServiceVpcNetworkStatusObservation::default()),
             Some(ServiceVpcNetworkStatusObservation {
+                network_config_version: None,
                 interfaces: vec![], // Distinguish successful empty evidence from omission.
             }),
         ),
@@ -2425,6 +2440,7 @@ async fn service_vpc_network_status_persists_without_an_instance_version(pool: s
         (
             "malformed report",
             Some(rpc::forge::ServiceVpcNetworkStatusObservation {
+                network_config_version: None,
                 interfaces: vec![rpc::forge::ServiceVpcInterfaceStatusObservation::default()], // Isolate the required-UUID failure (no NSG is attached).
             }),
             None,
@@ -2496,6 +2512,95 @@ async fn service_vpc_network_status_persists_without_an_instance_version(pool: s
             .interfaces;
         assert_eq!(inventory_after, inventory_before, "{scenario}");
     }
+}
+
+#[crate::sqlx_test]
+async fn test_record_dpu_network_status_stores_only_changed_dhcp_timestamps(pool: sqlx::PgPool) {
+    use carbide_test_support::Outcome::Yields;
+    use carbide_test_support::{Case, check_cases_async};
+
+    let env = api_fixtures::create_test_env(pool).await;
+    let host = api_fixtures::site_explorer::new_mock_host_awaiting_discovery(
+        &env,
+        env.managed_host_config(),
+    )
+    .await
+    .unwrap();
+    let interface_id = host
+        .host_dhcp_response
+        .as_ref()
+        .unwrap()
+        .machine_interface_id
+        .unwrap();
+    sqlx::query("UPDATE machine_interfaces SET last_dhcp = NULL WHERE id = $1")
+        .bind(interface_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let observed_at = SystemTime::now();
+    let dpu_machine_id = host.dpu_machine_ids[&0];
+    let env = &env;
+
+    // Cases run in order against the same row, starting from the previous value.
+    // `ctid` detects tuple replacement through the handler; the DB test covers locks.
+    check_cases_async(
+        [
+            Case {
+                scenario: "first observation replaces NULL",
+                input: "2026-12-01T00:00:00.123456789Z",
+                expect: Yields(("2026-12-01T00:00:00.123457+00:00".to_string(), true)),
+            },
+            Case {
+                scenario: "repeated observation leaves the tuple unchanged",
+                input: "2026-12-01T00:00:00.123456789Z",
+                expect: Yields(("2026-12-01T00:00:00.123457+00:00".to_string(), false)),
+            },
+            Case {
+                scenario: "one microsecond newer replaces the tuple",
+                input: "2026-12-01T00:00:00.123458Z",
+                expect: Yields(("2026-12-01T00:00:00.123458+00:00".to_string(), true)),
+            },
+            Case {
+                scenario: "older changed observation is still stored",
+                input: "2026-11-30T23:00:00Z",
+                expect: Yields(("2026-11-30T23:00:00+00:00".to_string(), true)),
+            },
+        ],
+        |timestamp| async move {
+            let before: String =
+                sqlx::query_scalar("SELECT ctid::text FROM machine_interfaces WHERE id = $1")
+                    .bind(interface_id)
+                    .fetch_one(&env.pool)
+                    .await
+                    .map_err(|error| format!("read tuple before report: {error}"))?;
+            env.api
+                .record_dpu_network_status(tonic::Request::new(DpuNetworkStatus {
+                    dpu_machine_id: Some(dpu_machine_id),
+                    dpu_agent_version: Some(dpu::TEST_DPU_AGENT_VERSION.to_string()),
+                    observed_at: Some(observed_at.into()),
+                    dpu_health: Some(rpc::health::HealthReport {
+                        source: "forge-dpu-agent".to_string(),
+                        ..Default::default()
+                    }),
+                    last_dhcp_requests: vec![rpc::forge::LastDhcpRequest {
+                        host_interface_id: Some(interface_id),
+                        timestamp: timestamp.to_string(),
+                    }],
+                    ..Default::default()
+                }))
+                .await
+                .map_err(|error| format!("record DPU network status: {error}"))?;
+            let (stored, after): (chrono::DateTime<chrono::Utc>, String) = sqlx::query_as(
+                "SELECT last_dhcp, ctid::text FROM machine_interfaces WHERE id = $1",
+            )
+            .bind(interface_id)
+            .fetch_one(&env.pool)
+            .await
+            .map_err(|error| format!("read timestamp and tuple after report: {error}"))?;
+            Ok::<_, String>((stored.to_rfc3339(), before != after))
+        },
+    )
+    .await;
 }
 
 #[crate::sqlx_test]
@@ -4629,43 +4734,71 @@ async fn service_vpc_local_vpcs_preserve_policy_and_rollback(pool: sqlx::PgPool)
     // Persist both endpoints in creation order so the later prefix failure follows the first loopback allocation.
     replace_service_vpc_endpoints(&env, instance.id, &endpoints).await;
 
+    let pool_name = env.common_pools.ethernet.pool_vpc_dpu_loopback_ip.name();
+    let loopback_pool_state = || async {
+        let inventory: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(entry) FROM resource_pool entry WHERE name = $1 ORDER BY id",
+        )
+        .bind(pool_name)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        let receipts: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(allocation) FROM resource_pool_allocations allocation
+             WHERE pool_name = $1 ORDER BY allocation_id",
+        )
+        .bind(pool_name)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        let mut associations = Vec::new();
+        for endpoint in &endpoints {
+            let address = db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
+                .await
+                .unwrap()
+                .map(|row| row.loopback_ip);
+            associations.push(address);
+        }
+        (inventory, receipts, associations)
+    };
+    let before = loopback_pool_state().await;
+    assert!(before.2.iter().all(Option::is_none));
+
+    // An Instance update holds the service membership stable. Until it commits,
+    // rendering must reject the busy membership before allocating either address.
+    let mut writer = env.db_txn().await;
+    db::instance::find_by_id_for_update(writer.as_mut(), instance.id)
+        .await
+        .unwrap()
+        .expect("service instance exists");
+    let get = || {
+        env.api.get_managed_host_network_config(tonic::Request::new(
+            ManagedHostNetworkConfigRequest {
+                dpu_machine_id: Some(managed_host.dpu_ids[1]),
+            },
+        ))
+    };
+    let busy = tokio::time::timeout(std::time::Duration::from_secs(5), get())
+        .await
+        .expect("the renderer must return while the writer holds the instance")
+        .expect_err("a concurrent service update prevents allocation");
+    assert_eq!(busy.code(), tonic::Code::FailedPrecondition);
+    assert!(busy.message().contains(&format!(
+        "network configuration for instance {} is busy or changed",
+        instance.id
+    )));
+    assert_eq!(loopback_pool_state().await, before);
+    writer.rollback().await.unwrap();
+
     // Hide only the later endpoint's VPC prefix while preserving its endpoint/network-prefix IDs.
     sqlx::query("UPDATE network_vpc_prefixes SET deleted = NOW() WHERE id = $1")
         .bind(endpoints[1].vpc_prefix_id)
         .execute(&env.pool)
         .await
         .unwrap();
-    let pool_name = env.common_pools.ethernet.pool_vpc_dpu_loopback_ip.name();
-    let pool_before: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(entry) FROM resource_pool entry WHERE name = $1 ORDER BY id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    let allocations_before: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(allocation) FROM resource_pool_allocations allocation
-         WHERE pool_name = $1 ORDER BY allocation_id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    for endpoint in &endpoints {
-        assert!(
-            db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
 
     // The second endpoint's diagnostic proves rendering progressed beyond the first allocation.
-    let error = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
-            dpu_machine_id: Some(managed_host.dpu_ids[1]),
-        }))
+    let error = get()
         .await
         .expect_err("later endpoint failure must withhold the entire response");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
@@ -4675,31 +4808,7 @@ async fn service_vpc_local_vpcs_preserve_policy_and_rollback(pool: sqlx::PgPool)
     )));
 
     // Reload the loopback pool, allocation records, and VPC/DPU loopback rows to prove the failed response left no allocation changes.
-    let pool_after: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(entry) FROM resource_pool entry WHERE name = $1 ORDER BY id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    let allocations_after: Vec<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(allocation) FROM resource_pool_allocations allocation
-         WHERE pool_name = $1 ORDER BY allocation_id",
-    )
-    .bind(pool_name)
-    .fetch_all(&env.pool)
-    .await
-    .unwrap();
-    assert_eq!(pool_after, pool_before);
-    assert_eq!(allocations_after, allocations_before);
-    for endpoint in &endpoints {
-        assert!(
-            db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
+    assert_eq!(loopback_pool_state().await, before);
 
     // Restore the later prefix before retrying both independently selected VPCs.
     sqlx::query("UPDATE network_vpc_prefixes SET deleted = NULL WHERE id = $1")
@@ -4707,14 +4816,7 @@ async fn service_vpc_local_vpcs_preserve_policy_and_rollback(pool: sqlx::PgPool)
         .execute(&env.pool)
         .await
         .unwrap();
-    let response = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
-            dpu_machine_id: Some(managed_host.dpu_ids[1]),
-        }))
-        .await
-        .unwrap()
-        .into_inner();
+    let response = get().await.unwrap().into_inner();
     assert_eq!(response.service_interfaces.len(), 2);
     assert!(response.tenant_interfaces.is_empty());
 

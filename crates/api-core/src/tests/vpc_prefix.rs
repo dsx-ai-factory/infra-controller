@@ -1064,6 +1064,7 @@ async fn exact_overlap_requires_one_matching_vni_allocation_per_vpc(
                 }
                 assert_eq!(
                     db::resource_pool::release(
+                        &env.api.instrumentation,
                         internal_pool,
                         &mut txn,
                         active_vni,
@@ -2107,7 +2108,6 @@ async fn test_deleted_vpc_prefix_cannot_allocate_new_instance_interface(
                 network: Some(single_interface_network_config_with_vpc_prefix(id)),
                 infiniband: None,
                 network_security_group_id: None,
-                dhcp_option_set_id: None,
                 dpu_extension_services: None,
                 nvlink: None,
                 spxconfig: None,

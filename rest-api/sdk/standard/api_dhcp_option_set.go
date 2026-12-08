@@ -45,7 +45,7 @@ func (r ApiCreateDhcpOptionSetRequest) Execute() (*DhcpOptionSet, *http.Response
 /*
 CreateDhcpOptionSet Create DHCP Option Set
 
-Create a DHCP Option Set for Tenant on a Registered Site. At least one boot URL or DNS server must be specified.
+Create a DHCP Option Set for Tenant on a Registered Site. An IPv4 or IPv6 boot URL must be specified; hosts get no boot URL for an IP family without one.
 
 Org must have a Tenant entity with access to the Site. User must have authorization role with `TENANT_ADMIN` suffix.
 
@@ -825,7 +825,7 @@ UpdateDhcpOptionSet Update DHCP Option Set
 
 Org must have a Tenant entity. DHCP Option Set must belong to Tenant. User must have authorization role with `TENANT_ADMIN` suffix.
 
-Omitted attributes keep their current value. Within `ipv4` and `ipv6`, an empty `bootUrl` (`""`) or `dnsServers` (`[]`) clears that value.
+Omitted attributes keep their current value. Within `ipv4` and `ipv6`, an empty `bootUrl` (`""`) or `dnsServers` (`[]`) clears that value. The DHCP Option Set must keep an IPv4 or IPv6 boot URL.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org

@@ -153,11 +153,12 @@ pub async fn update(
         })
 }
 
-/// Returns whether any live instance or VPC uses the DhcpOptionSet.
-pub async fn is_in_use(conn: impl DbReader<'_>, id: &DhcpOptionSetId) -> DatabaseResult<bool> {
-    let query =
-        "SELECT EXISTS (SELECT 1 FROM instances WHERE dhcp_option_set_id = $1 AND deleted IS NULL)
-            OR EXISTS (SELECT 1 FROM vpcs WHERE dhcp_option_set_id = $1 AND deleted IS NULL)";
+/// Returns whether any instance, including one still terminating, boots from the DhcpOptionSet.
+pub async fn is_used_for_external_boot(
+    conn: impl DbReader<'_>,
+    id: &DhcpOptionSetId,
+) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (SELECT 1 FROM instances WHERE os_external_boot_id = $1)";
     sqlx::query_scalar(query)
         .bind(id)
         .fetch_one(conn)

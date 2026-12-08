@@ -135,9 +135,8 @@ The following invariants apply to every fabric.
 
 - **Per-fabric synchronisation status.** Each instance's `InstanceStatus`
   exposes a per-fabric `configs_synced` field that is `true` only when the
-  observed fabric state matches the desired configuration. The aggregate
-  `configs_synced` field is the logical AND of all per-fabric fields and gates
-  the instance's `Ready` state.
+  observed fabric state matches the desired configuration.
+  The aggregate `configs_synced` field is the logical AND of all per-fabric fields, the extension services `configs_synced` field, and the instance configuration acknowledgement from the DPU agents, and gates the instance's `Ready` state. Refer to [`Fmds`](../architecture/health/health_probe_ids.md#fmds) for the acknowledgement.
 - **Provisioning blocks on isolation convergence.** During initial
   provisioning, the instance state machine waits until every requested fabric
   has applied the desired configuration before the instance is marked `Ready`.

@@ -368,6 +368,7 @@ impl TestEnv {
     /// test environment
     pub(in crate::tests) fn machine_state_handler_services(&self) -> MachineStateHandlerServices {
         MachineStateHandlerServices {
+            resource_pool_registry: Arc::new(self.api.resource_pool_registry.clone()),
             instrumentation: self.api.instrumentation.clone(),
             db_pool: self.pool.clone(),
             db_reader: self.pool.clone().into(),
@@ -1716,6 +1717,7 @@ async fn create_test_env_with_overrides_inner(
     let machine_controller = machine_controller_builder
         .services(
             MachineStateHandlerServices {
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
                 instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 db_reader: db_pool.clone().into(),
@@ -1771,7 +1773,6 @@ async fn create_test_env_with_overrides_inner(
             SpdmStateHandlerServices {
                 instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
-                redfish_client_pool: redfish_sim.clone(),
                 bmc_connector: BmcConnector::Libredfish(redfish_sim.clone()),
             }
             .into(),
@@ -1830,7 +1831,9 @@ async fn create_test_env_with_overrides_inner(
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
             }
             .into(),
         )

@@ -16,7 +16,6 @@
  */
 
 use ::rpc::MachineDiscoveryReporter;
-use carbide_host_support::hardware_enumeration::enumerate_hardware;
 use carbide_host_support::registration;
 use carbide_host_support::registration::RegistrationError;
 use carbide_uuid::machine::MachineId;
@@ -24,7 +23,8 @@ use tracing::info;
 use tss_esapi::Context;
 use tss_esapi::handles::KeyHandle;
 
-use crate::{CarbideClientError, attestation as attest, platform, tpm};
+use crate::platform::ScoutPlatform;
+use crate::{CarbideClientError, attestation as attest, tpm};
 
 // Sentinel MAC reported by udev for Mellanox SFs and VFs that have no real MAC
 // address. Mirrors carbide_network::MELLANOX_SF_VF_MAC_ADDRESS_IN without
@@ -47,14 +47,89 @@ fn is_auxiliary_interface(nic: &::rpc::machine_discovery::NetworkInterface) -> b
     is_sf_or_vf_mac || is_vf_path
 }
 
-pub(super) async fn run(
+/// Startup and standalone Discovery can retry in place. A running Scout
+/// returns to the control loop before retrying an aborted quote.
+#[derive(Clone, Copy)]
+pub(super) enum Registration {
+    Initial,
+    StandaloneDiscovery,
+    ServiceDiscovery,
+}
+
+impl Registration {
+    pub(super) async fn run(
+        self,
+        platform: &dyn ScoutPlatform,
+        forge_api: &str,
+        root_ca: &str,
+        machine_interface_id: Option<uuid::Uuid>,
+        retry: &registration::DiscoveryRetry,
+        tpm_path: &str,
+    ) -> Result<(MachineId, Option<uuid::Uuid>), CarbideClientError> {
+        self.with_retries(retry, || {
+            info!("Trying to register the machine");
+            register_once(
+                platform,
+                forge_api,
+                root_ca.to_owned(),
+                machine_interface_id,
+                retry,
+                tpm_path,
+            )
+        })
+        .await
+    }
+
+    async fn with_retries<T, F>(
+        self,
+        retry: &registration::DiscoveryRetry,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T, CarbideClientError>
+    where
+        F: Future<Output = Result<T, CarbideClientError>>,
+    {
+        if matches!(self, Self::ServiceDiscovery) {
+            return attempt().await;
+        }
+        tryhard::retry_fn(attempt)
+            .retries(retry.max)
+            .custom_backoff(|_, error: &CarbideClientError| {
+                tracing::error!(%error, "Failed to register machine");
+                let aborted_quote = matches!(error, CarbideClientError::AttestQuoteAborted(_));
+                let retry_initial = matches!(self, Self::Initial)
+                    && error
+                        .to_string()
+                        .to_lowercase()
+                        .contains("attestation failed");
+                if aborted_quote || retry_initial {
+                    info!(retry_delay_seconds = retry.secs, "Retrying registration");
+                    tryhard::RetryPolicy::Delay(std::time::Duration::from_secs(retry.secs))
+                } else {
+                    tryhard::RetryPolicy::Break
+                }
+            })
+            .await
+    }
+}
+
+fn quote_error(error: RegistrationError) -> CarbideClientError {
+    match error {
+        RegistrationError::TonicStatusError(status) if status.code() == tonic::Code::Aborted => {
+            CarbideClientError::AttestQuoteAborted(status)
+        }
+        error => error.into(),
+    }
+}
+
+async fn register_once(
+    platform: &dyn ScoutPlatform,
     forge_api: &str,
     root_ca: String,
     machine_interface_id: Option<uuid::Uuid>,
     retry: &registration::DiscoveryRetry,
     tpm_path: &str,
 ) -> Result<(MachineId, Option<uuid::Uuid>), CarbideClientError> {
-    let mut hardware_info = enumerate_hardware()?;
+    let mut hardware_info = platform.inventory()?;
     hardware_info
         .network_interfaces
         .retain(|nic| !is_auxiliary_interface(nic));
@@ -62,7 +137,7 @@ pub(super) async fn run(
 
     // Missing TPM EK material must not be treated as DPU detection. DPUs are
     // identified from platform SMBIOS data, not from TPM availability.
-    let is_dpu = !platform::is_host();
+    let is_dpu = !platform.is_host();
 
     if machine_interface_id.is_none() && !is_dpu {
         return Err(CarbideClientError::GenericError(
@@ -77,7 +152,7 @@ pub(super) async fn run(
 
     // A host with no TPM cannot attest, so gate on actual TPM presence (not just is_dpu) and skip
     // the flow rather than hard failing in create_context_from_path.
-    let do_attestation = !is_dpu && tpm::tpm_present(tpm_path);
+    let do_attestation = !is_dpu && platform.has_tpm(tpm_path);
     if !is_dpu && !do_attestation {
         tracing::warn!(
             tpm_path = ?tpm_path,
@@ -217,7 +292,8 @@ pub(super) async fn run(
                 retry.clone(),
                 &quote_request,
             )
-            .await?
+            .await
+            .map_err(quote_error)?
             {
                 return Err(RegistrationError::AttestationFailed.into());
             }
@@ -233,6 +309,69 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn registration_restarts_from_discovery_only_for_retryable_outcomes() {
+        let quote_abort = || {
+            quote_error(RegistrationError::TonicStatusError(tonic::Status::aborted(
+                "new quote required",
+            )))
+        };
+        let discovery_abort = || {
+            RegistrationError::TonicStatusError(tonic::Status::aborted("discovery aborted")).into()
+        };
+        let invalid_quote = || {
+            quote_error(RegistrationError::TonicStatusError(
+                tonic::Status::invalid_argument("invalid quote"),
+            ))
+        };
+        let rejected = || RegistrationError::AttestationFailed.into();
+        let retry = registration::DiscoveryRetry { secs: 0, max: 1 };
+        type FirstError = fn() -> CarbideClientError;
+        let cases: [(Registration, FirstError, u32); 7] = [
+            (Registration::Initial, quote_abort, 2),
+            (Registration::StandaloneDiscovery, quote_abort, 2),
+            (Registration::ServiceDiscovery, quote_abort, 1),
+            (Registration::Initial, discovery_abort, 1),
+            (Registration::Initial, invalid_quote, 1),
+            (Registration::Initial, rejected, 2),
+            (Registration::StandaloneDiscovery, rejected, 1),
+        ];
+        for (registration, first_error, expected_attempts) in cases {
+            let mut discovery_attempts = 0;
+            let result = registration
+                .with_retries(&retry, || {
+                    discovery_attempts += 1;
+                    std::future::ready(if discovery_attempts == 1 {
+                        Err(first_error())
+                    } else {
+                        Ok(discovery_attempts)
+                    })
+                })
+                .await;
+            assert_eq!(discovery_attempts, expected_attempts);
+            assert_eq!(result.ok(), (expected_attempts == 2).then_some(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_quote_aborts_exhaust_configured_retries() {
+        let retry = registration::DiscoveryRetry { secs: 0, max: 2 };
+        let mut attempts = 0;
+        let error = Registration::StandaloneDiscovery
+            .with_retries(&retry, || {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(quote_error(
+                    RegistrationError::TonicStatusError(tonic::Status::aborted(
+                        "new quote required",
+                    )),
+                )))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, 3);
+        assert!(matches!(error, CarbideClientError::AttestQuoteAborted(_)));
+    }
+
     fn pci(path: &str) -> Option<PciDeviceProperties> {
         Some(PciDeviceProperties {
             vendor: "Mellanox Technologies".to_string(),
@@ -241,6 +380,7 @@ mod tests {
             numa_node: 0,
             description: None,
             slot: Some("0000:08:00.0".to_string()),
+            device_id: None,
         })
     }
 

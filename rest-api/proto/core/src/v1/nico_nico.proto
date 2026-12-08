@@ -23,6 +23,13 @@ import "site_explorer_nico.proto";
 
 option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
 
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 service Forge {
   // What version of NICo is this service running? Matches `--version` command line.
   rpc Version(VersionRequest) returns (BuildInfo);
@@ -283,6 +290,8 @@ service Forge {
   // rpc StreamInstanceEvents(UUID) returns (stream InstanceEvent);
 
   /* Power Control */
+  // Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+  // force deletion, before changing boot settings, approving updates, or rebooting.
   rpc InvokeInstancePower(InstancePowerRequest) returns (InstancePowerResult);
 
   rpc ForgeAgentControl(ForgeAgentControlRequest) returns (ForgeAgentControlResponse);
@@ -423,17 +432,31 @@ service Forge {
   // The attached-Instance override removes the attached Instance control-plane
   // record without first requesting a graceful workload shutdown. Force-delete
   // cleanup may forcibly restart the host.
-  // By default, cleanup does not wait for DPU network acknowledgement. Set
-  // wait_for_instance_dpu to request Admin networking when an Instance exists
-  // and retain the records until every attached DPU acknowledges it. While
-  // waiting, return all_done=false; poll to finish deletion. An unreachable DPU
-  // can block an opted-in deletion indefinitely, and omitting the option on a
-  // retry does not cancel an already-recorded wait.
+  // By default, retained Service VPC endpoints defer deletion until the machine
+  // controller observes placement withdrawal, current DPU network configuration,
+  // and ServiceChain isolation for every endpoint DPU. The Instance and its
+  // allocations remain retained before ForceDeletion while cleanup and active
+  // DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+  // every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+  // A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+  // unless allow_delete_with_orphaned_dpf_crds is set.
+  // Without retained Service VPC endpoints, cleanup does not wait for DPU network
+  // acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+  // when an Instance exists to require every attached DPU to acknowledge Admin
+  // networking. It also applies when allowing orphaned DPF resources.
+  // While cleanup or acknowledgement is pending, return all_done=false; callers
+  // must poll to finish deletion. Unavailable DPUs or DPF observers can block
+  // Service VPC cleanup indefinitely. An unavailable DPU can also block the
+  // optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+  // does not cancel an already-recorded wait.
   // Only servers supporting this option enforce the recorded wait. An older
   // server can complete cleanup without acknowledgement, including on a retry.
-  // The request remains in ForceDeletion across API restarts and cannot be canceled.
-  // Returning to Admin stops tenant networking through the DPUs, but does not shut
-  // down or wipe the tenant's operating system. A later PXE boot runs discovery again.
+  // Pending deletion survives API restarts and cannot be canceled. A later poll
+  // enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+  // Acknowledging Admin networking does not confirm Service VPC endpoint
+  // withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+  // bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+  // tenant's operating system. A later PXE boot runs discovery again.
   //
   // Due to the not well defined state that hosts are in after calling this command,
   // it should not be used by Tenants or Site Providers to release instances. Those
@@ -513,8 +536,11 @@ service Forge {
   // Trigger a reset of a managed host: tear down its Instance and DPF
   // resources, then re-ingest it from DPU discovery.
   // With an Instance present, retain it and its network resources until every
-  // DPU attached to the host acknowledges Admin networking. An unreachable DPU
-  // keeps the reset waiting; hosts without an Instance skip this network wait.
+  // DPU attached to the host acknowledges Admin networking and retained Service
+  // VPC endpoints complete placement withdrawal, required network acknowledgements,
+  // and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+  // keep the reset waiting indefinitely. Hosts without an Instance skip this
+  // network wait.
   rpc TriggerManagedHostReset(ManagedHostResetRequest) returns (google.protobuf.Empty);
   // List managed hosts waiting for reset
   rpc ListManagedHostsWaitingForReset(ManagedHostResetListRequest) returns (ManagedHostResetListResponse);
@@ -701,13 +727,15 @@ service Forge {
   rpc DeleteAllExpectedRacks(google.protobuf.Empty) returns (google.protobuf.Empty);
 
   // Administrator-managed NVLink domain inventory
-  // Declare immutable membership by rack index, slot index, and component type.
+  // Declare immutable membership and initialize the Domain controller in Created.
   // This does not configure hardware, resolve positions against RackGroup members,
   // or validate physical NVLink connectivity. A missing RackGroup returns NOT_FOUND.
   // Positions already claimed by another domain return ALREADY_EXISTS.
   rpc CreateNvLinkDomain(CreateNvLinkDomainRequest) returns (NvLinkDomain);
-  // Delete an unadopted declaration and release its positions; no hardware operations occur.
-  // Controller-owned domains are marked for asynchronous deletion and retain their positions.
+  // Declarations without controller state are removed immediately. In Created or Discovering,
+  // the controller removes the domain and releases its positions on reconciliation.
+  // Until removal, the declaration blocks changes to its group's racks, deletion of its group,
+  // and site-wide ExpectedRackGroup replacement or erase.
   // Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
   rpc DeleteNvLinkDomain(NvLinkDomainRequest) returns (google.protobuf.Empty);
   rpc GetNvLinkDomain(NvLinkDomainRequest) returns (NvLinkDomain);
@@ -734,6 +762,8 @@ service Forge {
   rpc DeleteAllExpectedRackGroups(google.protobuf.Empty) returns (google.protobuf.Empty);
 
   // Perform Attestation Procedure for Measured Boot
+  // ABORTED means the hardware profile could not be confirmed while saving the quote.
+  // No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
   rpc AttestQuote	(AttestQuoteRequest) returns (AttestQuoteResponse);
 
   //
@@ -2488,8 +2518,8 @@ message VpcConfig {
   // boundary. Core reports this field explicitly. An absent value indicates a
   // response from a Core version that predates SLAAC support.
   optional bool slaac_enabled = 10;
-  // DHCP option set used by hosts in this VPC unless an instance sets its own.
-  optional string dhcp_option_set_id = 11;
+  reserved 11;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
   // Private DNS zone this VPC holds, as an FQDN including the trailing dot.
   // Unset means that the VPC holds no private DNS zone.
   optional string private_dns_zone = 12;
@@ -2609,8 +2639,8 @@ message VpcCreationRequest {
   // SLAAC. Core evaluates this value only during VPC creation.
   // `VpcUpdateRequest` cannot change the resulting policy.
   optional bool slaac_enabled = 20;
-  // DHCP option set used by hosts in this VPC unless an instance sets its own.
-  optional string dhcp_option_set_id = 21;
+  reserved 21;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
 }
 
 enum VpcVirtualizationType {
@@ -2669,9 +2699,8 @@ message VpcUpdateRequest {
   // preserve the current association, send an empty string to remove it, or
   // send a non-empty value to replace it.
   optional string power_resource_group = 20;
-  // DHCP option set used by hosts in this VPC unless an instance sets its own.
-  // Omitting it or sending an empty string removes the set; a non-empty value replaces it.
-  optional string dhcp_option_set_id = 21;
+  reserved 21;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
 }
 
 message VpcUpdateResult {
@@ -3060,6 +3089,11 @@ message PowerShelfStatus {
   repeated HealthSourceOrigin health_sources = 8;
   // Lifecycle related status
   LifecycleStatus lifecycle = 9;
+  // Last request skipped because rack firmware reprovisioning was disabled.
+  // Cleared when a subsequent enabled rack reprovisioning request is admitted.
+  // Until then it stays set even after a later rack operation succeeds, so
+  // read it with `requested_at`.
+  PowerShelfRackReprovisioningSkip rack_firmware_reprovisioning_skip = 10;
 }
 
 // Describe a PowerShelf configuration and status
@@ -3540,8 +3574,10 @@ message ExpectedRackGroupMember {
   string manufacturer = 2;
   // Non-blank external inventory identifier.
   string id = 3;
-  // Required in declarations; absent in legacy records. Zero is valid.
-  optional uint32 cartridge_index = 4;
+  reserved 4;
+  reserved "cartridge_index";
+  // Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+  optional uint32 position = 5;
 }
 
 message ExpectedRackGroupRequest {
@@ -3841,7 +3877,9 @@ message InstancePowerRequest {
 // crossing the retry window afterward does not revoke that attempt. Reconciliation waits
 // for the original sender's saved worker reservation, independent of a replacement
 // controller's timeout. Attempted records without that reservation need intervention.
-// Supported fresh restart logs can settle the request without another send, including after that retry window.
+// After a retry, a supported restart logged after the earliest saved attempt can settle
+// the request without another send, even after the retry window expires. If only the
+// latest attempt was saved, its timestamp is the lower bound for restart evidence.
 // Queued controller errors appear in HostState.state_reason; an interrupted or
 // timed-out iteration can leave the request pending with diagnostics only in
 // controller logs and metrics. Disabling the queue does not cancel saved requests.
@@ -4010,6 +4048,8 @@ message InstanceOperatingSystemConfig {
     // Reference any operating system definition by ID (any variant except OS image).
     // On read the actual variant (iPXE / ipxe_os_definition) is resolved from the row.
     common.OperatingSystemId operating_system_id = 4;
+    // Boot from a tenant DHCP option set's boot URL. This choice always runs on every boot.
+    ExternalBoot external = 5;
   }
 
   // If this flag is set to `true` the instance will not transition to a Ready state until
@@ -4037,6 +4077,12 @@ message InstanceOperatingSystemConfig {
   bool run_provisioning_instructions_on_every_boot = 12;
   // tenant cloud-init script for any type of OS, preferred
   optional string user_data = 13;
+}
+
+// Boots from the boot URL of a tenant's DHCP option set.
+message ExternalBoot {
+  // The set must belong to the instance's tenant and have a boot URL.
+  common.DhcpOptionSetId dhcp_option_set_id = 1;
 }
 
 message InlineIpxe {
@@ -4088,9 +4134,8 @@ message InstanceConfig {
   // and a non-empty value replaces it.
   optional string power_profile = 26;
 
-  // DHCP option set for this instance; overrides the VPC's option set per field.
-  // On update, omitting it or sending an empty string removes the set.
-  optional string dhcp_option_set_id = 27;
+  reserved 27;  // was: optional string dhcp_option_set_id
+  reserved "dhcp_option_set_id";
 }
 
 // Desired network configuration for an instance
@@ -4286,8 +4331,8 @@ message InstanceStatus {
   InstanceDpuExtensionServicesStatus dpu_extension_services = 22;
   // Whether all configurations related to an instance are in-sync.
   // This is a logical AND for the settings of all sub-configurations.
-  // At this time it equals `InstanceNetworkStatus::configs_synced`,
-  // but might in the future also include readiness for other subsystems.
+  // It combines network, InfiniBand, extension-service, NVLink, and SPX
+  // synchronization with the Instance configuration version check.
   SyncState configs_synced = 101;
 
   // This indicates if updates are pending for the instance
@@ -5583,6 +5628,9 @@ message DhcpRecord {
 
   // Per site NTP server IPs
   repeated string ntp_servers = 13;
+
+  // DNS servers for this record; empty uses the DHCP server's configured servers.
+  repeated string dns_servers = 16;
 }
 
 message NetworkSegmentList {
@@ -5824,6 +5872,10 @@ message ManagedHostNetworkConfigResponse {
   // field by default, preserving the DHCPv6 protocol preference of zero. An
   // explicitly configured zero remains present.
   optional uint32 dhcpv6_server_preference = 25;
+
+  // Optional site-wide PXE service URL for the agent's DHCP configuration.
+  // Omission supplies no URL. Preserve configured strings, including empty values.
+  optional string nico_pxe_service_url = 26;
 
   // Enable nico DHCP on HBN.
   // Deprecated: It is always enabled now.
@@ -6180,6 +6232,9 @@ message FlatInterfaceConfig {
 
   // A UUID used to associate a network status with an interface config.
   optional common.UUID internal_uuid = 108;
+
+  // DHCP values from the instance's External DHCP option set.
+  DhcpOptions tenant_dhcp_options = 109;
 }
 
 message FlatInterfaceRoutingProfile {
@@ -6246,7 +6301,7 @@ message DpuAgentUpgradePolicyResponse {
 }
 
 message AdminForceDeleteMachineRequest {
-  // UUID, IP address, host name or MAC address of either the host or DPU to force delete
+  // Machine ID, IP address, MAC address, or hostname of either the host or DPU to force delete
   string host_query = 1;
 
   // Should we delete oob_net0 and host interfaces?
@@ -6285,7 +6340,11 @@ message AdminForceDeleteMachineRequest {
 
   // When true and an Instance exists, request Admin networking and wait for
   // every attached DPU to acknowledge it before removing the Instance and
-  // Machines. Defaults to false: preserve cleanup without DPU acknowledgement.
+  // Machines, including when allow_delete_with_orphaned_dpf_crds is true.
+  // Defaults to false; Service VPC cleanup still requires its current network
+  // evidence unless allow_delete_with_orphaned_dpf_crds bypasses that cleanup.
+  // Without Service VPC endpoints or a recorded wait, false permits deletion
+  // without DPU acknowledgement.
   // A new deletion without an Instance does not wait, even when true. Once
   // recorded, the wait survives retries, omission of this option, and later
   // removal of the Instance. An unreachable DPU can leave deletion pending
@@ -6365,8 +6424,14 @@ message DecommissionManagedHostResponse {
 // Response to AdminForceDeleteMachine call
 // Describes which resources have been released
 message AdminForceDeleteMachineResponse {
-  // True when deletion has completed. False while an opted-in deletion waits for
-  // DPU Admin-network acknowledgement; poll AdminForceDeleteMachine to resume.
+  // True when Core deletion has completed. False while default Service VPC
+  // endpoint cleanup or a recorded DPU Admin-network acknowledgement is pending.
+  // Host DPF cleanup also waits for DPUNode, DPUDevice, DPU, and NICo-owned BMC
+  // credential Secret removal when per-DPU BMC credentials are supported, unless
+  // allow_delete_with_orphaned_dpf_crds is set. Older DPF versions attempt
+  // DPUNode and DPUDevice deletion without confirming absence.
+  // Service VPC cleanup runs before ForceDeletion. Poll AdminForceDeleteMachine
+  // to resume and finish deletion.
   bool all_done = 1;
 
   string managed_host_machine_id = 11;
@@ -6521,6 +6586,70 @@ message BMCMetaDataGetRequest {
   optional BmcEndpointRequest bmc_endpoint_request = 4;
 }
 
+// Bytes the console client must filter out before forwarding input to the BMC.
+message ConsoleEscapeSequence {
+  oneof sequence {
+    // Single escape byte (0..=255).
+    uint32 single = 1;
+    // Two-byte escape sequence.
+    ConsoleEscapePair pair = 2;
+  }
+}
+
+message ConsoleEscapePair {
+  // Leading escape byte (0..=255).
+  uint32 lead = 1;
+  // Non-empty set of alternative second bytes (not a multi-byte suffix).
+  bytes trailing = 2;
+}
+
+// Recovery commands run when the shell answers the activation command with trigger.
+message ConsoleFallback {
+  // Non-empty shell output that triggers the fallback.
+  bytes trigger = 1;
+  // Non-empty list of non-empty commands sent in order.
+  repeated bytes commands = 2;
+}
+
+message SshShellConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+  // Non-empty command typed at the shell prompt to attach to the console.
+  bytes activate = 2;
+  optional ConsoleFallback fallback = 3;
+  // Non-empty shell prompt to wait for before sending activate.
+  bytes prompt = 4;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 5;
+}
+
+message SshDirectConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+}
+
+message IpmiSolConsoleSpec {
+  // Nonzero UDP port (1..=65535).
+  uint32 port = 1;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 2;
+}
+
+message NoConsoleSpec {
+  string reason = 1;
+}
+
+message ConsoleSpec {
+  // Required transport definition.
+  oneof transport {
+    SshShellConsoleSpec ssh_shell = 1;
+    SshDirectConsoleSpec ssh_direct = 2;
+    IpmiSolConsoleSpec ipmi_sol = 3;
+    // Explicitly marks the endpoint as having no console transport (no vendor fallback).
+    NoConsoleSpec none = 4;
+  }
+}
+
 message BMCMetaDataGetResponse {
   string ip = 1;
   string user = 2;
@@ -6528,10 +6657,16 @@ message BMCMetaDataGetResponse {
   string mac = 4;
   optional uint32 port = 5;
   optional uint32 ssh_port = 6;
+  // Generic IPMI port advertised by ManagerNetworkProtocol.IPMI.
   optional uint32 ipmi_port = 7;
   optional string vendor = 8;
   // SSH port for the managed system's serial console, not the manager CLI.
   optional uint32 serial_console_ssh_port = 9;
+  // Driver-defined console transport when bmc_backend is "drivers".
+  // Omitted under bmc_backend = "libredfish" (client falls back to vendor detection).
+  optional ConsoleSpec console_spec = 10;
+  // IPMI SOL port for the managed system's serial console.
+  optional uint32 serial_console_ipmi_port = 11;
 }
 
 message MachineCredentialsUpdateRequest {
@@ -6980,6 +7115,11 @@ message CloudInitInstructions {
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 4;
   optional string pxe_url_override = 5;
+  // MAC addresses of the host NICs behind the instance's physical
+  // interfaces, in instance interface order, without duplicates. Virtual
+  // functions are excluded. Empty when the API sends none; nico-pxe
+  // then serves its name-based default network-config.
+  repeated string physical_interface_mac_addresses = 6;
 }
 
 // Specifies whether a network interface is physical network function (PF)
@@ -7032,9 +7172,11 @@ message DpuNetworkStatus {
   optional bytes lldp_snapshot_fingerprint = 19;
   // Service interfaces from a successfully reconciled network response, independent
   // of instance_network_config_version. Omission supplies no service applied evidence.
-  // A present empty report acknowledges a configuration with no service interfaces.
-  // Missing or malformed identities, duplicate identities, or invalid NSG metadata
-  // discard the complete service report without rejecting host acknowledgement.
+  // A present empty report replaces this DPU's service-interface observations with an empty set.
+  // Attachment lifecycle decisions that use this report also require its network_config_version
+  // to match the current Instance network generation.
+  // Missing or malformed identities, duplicate identities, invalid NSG metadata, or a malformed
+  // service-network generation discard the complete service report without rejecting host acknowledgement.
   optional ServiceVpcNetworkStatusObservation service_vpc_network_observation = 20;
 }
 
@@ -7043,6 +7185,13 @@ message DpuNetworkStatus {
 message ServiceVpcNetworkStatusObservation {
   // Complete replacement of the reporting DPU's service-interface observations.
   repeated ServiceVpcInterfaceStatusObservation interfaces = 1;
+  // Instance network generation fetched with these interfaces, including an empty removal set.
+  // With live HBN application enabled, reported only after HBN application
+  // and successful DHCP submission for that response. Local-development
+  // `container-exec` with `skip-reload = true` in `[hbn]` can report after
+  // saving HBN configuration and successful DHCP submission without applying HBN.
+  // Omission supplies no service-network generation evidence for attachment lifecycle decisions.
+  optional string network_config_version = 2;
 }
 
 // Identifies one applied service interface within the reporting DPU.
@@ -9964,6 +10113,10 @@ message AstraAttachmentStatus {
   AstraStatus status = 9;
   optional AstraAttachmentVf attachment_vf = 10;
   optional AstraAttachmentOvs attachment_ovs = 11;
+  // Host IPv4 address Weave assigned to this attachment, as reported by
+  // ListVirtualNetworkAttachments. Absent when Weave reported none, including
+  // an attachment whose virtual network carries an IPv6 subnet instead.
+  optional string host_ipv4 = 12;
 }
 
 enum AstraPhase {
@@ -10085,6 +10238,11 @@ message NVLinkLogicalPartitionConfig {
   Metadata metadata = 1;
   // The ID of tenant that NVLPartition belong to
   string tenant_organization_id = 2;
+  // When true, each physical partition of this logical partition is created with a
+  // multicast groups limit proportional to the number of GPUs assigned to it in that
+  // NVLink domain, instead of the flat default. Unset on create means false; unset on
+  // update leaves the stored value unchanged.
+  optional bool scale_multicast_with_gpu_count = 3;
 }
 
 // Describe the status and applied configuration of an Logical Partition
@@ -10234,14 +10392,18 @@ enum HostFirmwareComponentType {
   HOST_FIRMWARE_COMPONENT_TYPE_GPU = 9;
   HOST_FIRMWARE_COMPONENT_TYPE_CX7 = 10;
   HOST_FIRMWARE_COMPONENT_TYPE_DRIVE = 11;
+  // ConnectX-8 firmware identity. UpsertHostFirmwareConfig does not support
+  // Cx8 component updates or ordering entries.
+  HOST_FIRMWARE_COMPONENT_TYPE_CX8 = 12;
 }
 
-// One component in an upgrade ordering.
+// One host firmware component, including its model when it is a drive.
 message HostFirmwareComponentRef {
   HostFirmwareComponentType type = 1;
-  // The drive's Redfish Drive.Model as site explorer records it: without
-  // surrounding whitespace, at most 96 bytes. Required for
-  // HOST_FIRMWARE_COMPONENT_TYPE_DRIVE and rejected for other types.
+  // The drive's Redfish Drive.Model as site explorer records it: nonempty,
+  // without surrounding whitespace, at most 96 bytes. Set only for
+  // HOST_FIRMWARE_COMPONENT_TYPE_DRIVE; requests require it for that type
+  // and reject it for other types.
   optional string drive_model = 2;
 }
 
@@ -11506,13 +11668,15 @@ message ComponentConfigureSwitchCertificateResponse {
   repeated ComponentResult results = 1;
 }
 
-// Reset operations supported by the component manager. Only SDN factory reset
-// and NVOS factory reset are implemented.
+// Reset operations supported by the component manager.
 enum ComponentResetAction {
   COMPONENT_RESET_ACTION_UNSPECIFIED = 0;
   // Reset the management controller on a compute, switch, or power shelf tray.
+  // Uses the vendor-default BMC reset, without host power cycling or factory reset.
+  // Dispatched directly, without a maintenance request or tracked job.
   COMPONENT_RESET_ACTION_BMC_RESET = 1;
   // Restore management-controller defaults on a compute, switch, or power shelf tray.
+  // Not implemented.
   COMPONENT_RESET_ACTION_BMC_FACTORY_RESET = 2;
   // Initiate NVOS factory reset and reboot the switch; switch targets only.
   COMPONENT_RESET_ACTION_NVOS_FACTORY_RESET = 3;
@@ -11522,8 +11686,14 @@ enum ComponentResetAction {
 
 message ComponentResetRequest {
   // Required, non-empty explicit targets. Duplicates are InvalidArgument.
-  // Only switch IDs and switch BMC MACs are supported in this version. MACs can
-  // target expected inventory before ingestion; malformed MACs fail per device.
+  // BMC reset accepts all selectors; SDN/NVOS factory resets require switch targets.
+  // MACs can target discovered interfaces before ingestion using stored or expected
+  // credentials; malformed MACs fail per device. Every switch reset action requires
+  // BMC and NVOS endpoints and credentials, including before ingestion. Credentials
+  // come from Vault with expected-switch inventory as fallback; missing information
+  // fails per device.
+  // MAC-targeted BMC reset results echo
+  // the requested MAC; ID-targeted results include the ID and resolved MAC.
   oneof target {
     common.MachineIdList machine_ids = 1;
     SwitchIdList switch_ids = 2;
@@ -11535,23 +11705,30 @@ message ComponentResetRequest {
   // Required; unspecified or unknown values are InvalidArgument.
   ComponentResetAction action = 7;
   // Optional NVL certificate-domain selector, only valid for SDN factory reset.
-  // Omission uses the RMS configured domain. This is not a DNS suffix; an
+  // Omission uses the configured default domain. This is not a DNS suffix; an
   // explicitly empty or whitespace-only value is InvalidArgument.
   optional string domain_name = 8;
 }
 
 message ComponentResetResponse {
-  // One result per requested device, in request order. SUCCESS means the reset
+  // One result per requested device, in request order. For BMC reset, SUCCESS
+  // means the command was accepted, not that the controller has recovered.
+  // BMC reset has no durable job reference; status is a successful no-op. A failed command
+  // response does not prove the reset was not applied; do not blindly resubmit.
+  // For SDN/NVOS factory resets, SUCCESS means the reset
   // was accepted and its reference recorded. OUTCOME_UNKNOWN means the reset may
-  // have started, including when RMS accepted it but NICo could not record its
+  // have started, including when it was accepted but NICo could not record its
   // reference; do not automatically resubmit. INVALID_ARGUMENT means the target
-  // could not be prepared or RMS rejected it before dispatch. NOT_FOUND means the
+  // could not be prepared or the request was rejected before dispatch. NOT_FOUND means the
   // target or its credentials could not be resolved. A non-SUCCESS result leaves
   // the previous recorded reference in place.
   repeated ComponentResult results = 1;
 }
 
 message GetComponentResetStatusRequest {
+  // BMC reset returns SUCCESS/COMPLETED without checking inventory, contacting the
+  // controller, or requiring a prior submission. This no-op does not verify recovery.
+  // BMC factory reset returns Unimplemented; only SDN/NVOS resets have tracked status.
   // Required, non-empty explicit targets, with the same selection and duplicate
   // rules as ComponentResetRequest. MAC status lookup requires no credentials.
   oneof target {
@@ -11562,7 +11739,7 @@ message GetComponentResetStatusRequest {
     MacAddressList switch_bmc_macs = 5;
     MacAddressList power_shelf_pmc_macs = 6;
   }
-  // Required; selects the tracked reset of this action, not the latest action.
+  // Required; for SDN/NVOS selects the tracked reset of this action, not the latest action.
   ComponentResetAction action = 7;
 }
 
@@ -11575,7 +11752,10 @@ enum ComponentResetState {
 }
 
 message ComponentResetStatus {
-  // Observation of the latest successfully recorded accepted reset reference,
+  // For BMC reset, SUCCESS/COMPLETED is an untracked no-op; malformed MACs return
+  // INVALID_ARGUMENT/UNKNOWN. Results echo IDs as supplied; valid MACs use the
+  // canonical formatting produced after parsing. Malformed MACs are echoed as supplied.
+  // For SDN/NVOS, observation of the latest successfully recorded accepted reset reference,
   // including per-device correlation and diagnostics. This may describe an
   // earlier reset than a subsequent failed or unknown submission attempt.
   // No reference is NOT_FOUND/UNKNOWN; it does not prove no reset occurred.
@@ -12424,10 +12604,11 @@ message ManagedHostResetRequest {
 
   // Operator acknowledgment that resetting an assigned host destroys the live
   // tenant instance and its data. The server rejects a Set on an assigned host
-  // unless this is set. This does not bypass the Admin network acknowledgement.
+  // unless this is set. This does not bypass the Admin network acknowledgement
+  // or Service VPC endpoint cleanup.
   bool allow_reset_with_instance = 4;
   // Skip host cleanup after the live instance is deleted, not the Admin
-  // network acknowledgement required before deletion.
+  // network acknowledgement or Service VPC endpoint cleanup required before deletion.
   bool ignore_cleanup = 5;
 }
 
@@ -13336,6 +13517,15 @@ message NvLinkDomain {
   optional string name = 3;
   // Members sorted by rack index, slot index, and component type.
   repeated NvLinkDomainMember members = 4;
+  // Observed controller status. Absent for declarations without lifecycle state.
+  NvLinkDomainStatus status = 5;
+  // Time Core accepted deletion. Member positions remain claimed until removal.
+  google.protobuf.Timestamp deleted = 6;
+}
+
+message NvLinkDomainStatus {
+  // State JSON, state version and last controller outcome, as in RackStatus.
+  LifecycleStatus lifecycle = 1;
 }
 
 message NvLinkDomainMember {
@@ -13382,7 +13572,8 @@ message NvLinkDomainList {
   repeated NvLinkDomain domains = 1;
 }
 
-// At least one value must be set; boot URLs must use http or https. Unset values keep NICo's default.
+// An IPv4 or IPv6 boot URL is required, and a family without one gets no boot URL. Boot URLs must
+// use http or https.
 message DhcpOptions {
   DhcpOptionsV4 v4 = 1;
   DhcpOptionsV6 v6 = 2;
@@ -13936,6 +14127,12 @@ message MachineStateList {
   repeated MachineStateSummary machines = 1;
 }
 
+// Last rack reprovisioning request skipped by a power shelf controller.
+message PowerShelfRackReprovisioningSkip {
+  google.protobuf.Timestamp requested_at = 1;
+  string reason = 2;
+}
+
 // --- Component firmware details ---
 
 // Selects 1-64 unique managed IDs of one kind. Missing target, empty or oversized
@@ -14155,6 +14352,10 @@ message ComponentHostFirmwareExpectation {
   string component = 1;
   // Existing default version, preserved exactly.
   string version = 2;
+  // Typed form of component, including the exact drive model. An unknown
+  // configured component uses HOST_FIRMWARE_COMPONENT_TYPE_UNSPECIFIED.
+  // Older producers or proxies can omit this field; component remains available.
+  HostFirmwareComponentRef component_ref = 3;
 }
 
 // Logical comparison rows in backend order, including duplicates and empty lists.
@@ -14216,7 +14417,8 @@ message ComponentStoredFirmwareActions {
 
 // Selected target facts; payloads, URLs and stored failure text never appear.
 message ComponentFirmwareWorkTarget {
-  // Always selected; an absent leaf field means unknown recorded metadata.
+  // Always selected; an absent leaf field means unknown recorded metadata
+  // or an object ID withheld for safe display.
   oneof target {
     // Host firmware controller work.
     ComponentHostFirmwareTarget host = 1;
@@ -14227,24 +14429,28 @@ message ComponentFirmwareWorkTarget {
   }
 }
 
-// Target frozen by the host controller, not a later effective default.
+// Host target recorded for this action, independent of a later effective default.
 message ComponentHostFirmwareTarget {
   // Existing configuration component spelling, including drive-model selectors;
-  // absent when the phase has no known component.
+  // absent when this action has no known component.
   optional string component = 1;
-  // Frozen target version; absent when the phase did not record one.
+  // Recorded target version; absent when this action did not record one.
   optional string version = 2;
+  // Typed form of component. Absent when this action has no known component,
+  // or when an older producer or proxy omits this field.
+  HostFirmwareComponentRef component_ref = 3;
 }
 
 // Firmware object identity only; never inline JSON or an artifact location.
 message ComponentFirmwareObjectTarget {
-  // Recorded Id/object_id, or absent for unavailable/malformed target metadata.
+  // Recorded Id/object_id; absent when unknown, malformed, or withheld for
+  // safe display.
   optional string object_id = 1;
 }
 
 // Selected recorded NVOS target metadata.
 message ComponentNvosFirmwareTarget {
-  // Recorded firmware-object ID, if known.
+  // Recorded firmware-object ID; absent when unknown or withheld for safe display.
   optional string object_id = 1;
   // Recorded NVOS version, if known.
   optional string version = 2;
