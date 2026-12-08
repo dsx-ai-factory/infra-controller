@@ -1724,8 +1724,9 @@ pub struct PeriodicLogConfig {
     #[serde(with = "humantime_serde")]
     pub logs_collection_interval: Duration,
 
-    /// Interval between complete log service discovery refreshes. Defaults to
-    /// 30 minutes. An incomplete discovery pass retries on the next collection poll.
+    /// Interval between log service discovery refreshes. Defaults to 30 minutes.
+    /// A pass that fails on a retryable error is retried on the next collection
+    /// poll; routes the BMC does not serve are skipped until the next interval.
     #[serde(with = "humantime_serde")]
     pub state_refresh_interval: Duration,
 
