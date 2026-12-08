@@ -72,7 +72,7 @@ network:
   forgeOverlayPrefixes: [10.10.64.0/22]
   segments:                        # every other segment: prefix, gateway, MTU; the comment names the site-yaml key it is compared with
     admin:           { prefix: 10.10.60.0/24, gateway: 10.10.60.1, mtu: 9000 }        # forgeAdminNetworkPrefix
-    controlPlaneOob: { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }    # forgeControlPlaneIpmiPrefixes
+    controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]    # forgeControlPlaneIpmiPrefixes
     managedHostBmc:                                                                   # forgeManagedHostIpmiSwitches
       - { switchName: dc1-m01-ipmitor-01, prefix: 10.10.250.0/25, gateway: 10.10.250.1, mtu: 1500 }
       - { switchName: dc1-m02-ipmitor-01, prefix: 10.10.250.128/25, gateway: 10.10.250.129, mtu: 1500 }
