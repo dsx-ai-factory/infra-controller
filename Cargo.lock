@@ -861,6 +861,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
  "url",
 ]
 
@@ -8528,11 +8529,10 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1e4a7bf9a7ea269a5d7a3bdf27b935638c77297c442e744d0d849449370186c"
+checksum = "76b4a3e1ef6fcb220b80b383cb2c708d78afc0188d2a144f6fd192cbe235fc3c"
 dependencies = [
- "futures-core",
  "futures-util",
  "nv-redfish-bmc-http",
  "nv-redfish-core",
@@ -8546,32 +8546,31 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-bmc-http"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e187e123ee1df480fdc7722e86efd39e84539c5548e4eae295c6abad45003ff9"
+checksum = "0f3065ba457f5f78afd66b950444c4f02eeeeeed0ff06e23a2992707d78639a1"
 dependencies = [
  "bytes",
- "futures-core",
  "futures-util",
  "http",
  "nv-redfish-core",
- "reqwest 0.12.28",
+ "percent-encoding",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sse-stream",
- "time",
  "tokio",
  "tokio-util",
  "url",
- "uuid",
+ "webpki-root-certs",
 ]
 
 [[package]]
 name = "nv-redfish-core"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eccb48644cc42e3e5c6bb49e3e3892ebdf93887e7690283123c3b806069f1ca6"
+checksum = "73f28dacf569e3e681f8d5dc5daece3d0d06c09f02eb2a03ef612376ba84dcb9"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -8585,15 +8584,14 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-csdl-compiler"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad96edbb7b8bdf07309cab584008b6cd83c50f53fbc67323b3df95186533f9f3"
+checksum = "e7c4b9f1bd919caa0a8d4a1690a6f841fe689821f72bc40aa7fa08c6a253686d"
 dependencies = [
  "clap",
- "clap_derive",
  "prettyplease",
  "proc-macro2",
- "quick-xml 0.38.4",
+ "quick-xml 0.42.0",
  "quote",
  "serde",
  "syn 2.0.117",
@@ -8603,9 +8601,9 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-dispatcher"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0348da99833843c3ef79ac634b10e566606fd4ccfa27bfa26035fa979e010c9b"
+checksum = "bf61cbd6eac0f1f13a8f9be6b4aa094b3eda83e1f23db1ebfd2a41984c4cf4dc"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -8613,9 +8611,9 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-quirks"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3013caab4f3aa20144e7d8e87eaa87eb7730da4aa904add6940da5f61b3cc3ac"
+checksum = "f76eecab3f58d0a94d9902942ede7d1c892be3f0a3bc719d19ca2953aacde2db"
 dependencies = [
  "futures-util",
  "nv-redfish-core",
@@ -8626,18 +8624,18 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-schema"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dde0dc0195625ceca17c3d89d2fc72479d2137d030c97b897c09f5310b030f93"
+checksum = "37471df723e571dd1c88e1d90b6133f7b9a724083a85e0a476837fc8ee14b5ab"
 dependencies = [
  "glob",
 ]
 
 [[package]]
 name = "nv-redfish-server-core"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d7df3130441a8b4521c8a481beac08b16e4f8e54eb78b30e98dddbf6deb65ee"
+checksum = "a91481aeffe508dfed24aafb8ecf7b9986fdc9353175247b3cab974994e6c9db"
 dependencies = [
  "serde",
  "serde_json",
@@ -9814,9 +9812,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.38.4"
+version = "0.39.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
+checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
 dependencies = [
  "memchr",
  "serde",
@@ -9824,9 +9822,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.39.4"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
  "serde",
@@ -13279,9 +13277,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.11"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
 ]
