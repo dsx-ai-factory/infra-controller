@@ -2331,7 +2331,16 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 
 		// Get the instance subnets record from the db
 		ifcDAO := cdbm.NewInterfaceDAO(uih.dbSession)
-		retifc, _, derr = ifcDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}}, cdbp.PageInput{}, []string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName})
+		retifc, _, derr = ifcDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+			cdbp.PageInput{
+				OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+			},
+			[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
+		)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving Instance Subnets Details from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Instance Subnets for Instance", nil)
@@ -2339,10 +2348,10 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 
 		// Get the ssh key group instance associations record from the db
 		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
-		skgias, _, derr := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+		skgias, _, derr := skgiaDAO.GetAll(ctx, tx, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
 			SiteIDs:     []uuid.UUID{instance.Site.ID},
 			InstanceIDs: []uuid.UUID{instance.ID},
-		}, cdbp.PageInput{}, []string{cdbm.SSHKeyGroupRelationName})
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving ssh key group instance association Details from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
@@ -2426,8 +2435,21 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return timeoutResp()
 	}
 
-	// A reboot leaves the Instance's SpectrumX Attachments untouched, so load them rather
-	// than returning an empty array that contradicts the GET immediately afterward.
+	// A reboot leaves the Instance's InfiniBand Interfaces, SpectrumX Attachments,
+	// NVLink Interfaces and DPU Extension Service Deployments untouched, so load them
+	// rather than returning empty arrays that contradict the GET immediately afterward.
+	ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
+	ibIfcs, _, ibErr := ibifcDAO.GetAll(reqCtx, nil, cdbm.InfiniBandInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{ui.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.InfiniBandPartitionRelationName})
+	if ibErr != nil {
+		logger.Error().Err(ibErr).Msg("error retrieving InfiniBand Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance InfiniBand Interfaces for Instance", nil)
+	}
+
 	sxaDAO := cdbm.NewSpectrumXAttachmentDAO(uih.dbSession)
 	sxas, _, serr := sxaDAO.GetAll(reqCtx, nil, cdbm.SpectrumXAttachmentFilterInput{
 		InstanceIDs: []uuid.UUID{ui.ID},
@@ -2440,8 +2462,32 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance", nil)
 	}
 
+	nvlDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
+	nvlIfcs, _, nvlErr := nvlDAO.GetAll(reqCtx, nil, cdbm.NVLinkInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{ui.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, nil)
+	if nvlErr != nil {
+		logger.Error().Err(nvlErr).Msg("error retrieving NVLink Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance NVLink interfaces for Instance", nil)
+	}
+
+	desdDAO := cdbm.NewDpuExtensionServiceDeploymentDAO(uih.dbSession)
+	desds, _, desdErr := desdDAO.GetAll(reqCtx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{
+		InstanceIDs: []uuid.UUID{ui.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.DpuExtensionServiceDeploymentOrderByDefault, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.DpuExtensionServiceRelationName})
+	if desdErr != nil {
+		logger.Error().Err(desdErr).Msg("error retrieving DPU Extension Service Deployments for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service Deployments for instance", nil)
+	}
+
 	// Create response
-	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, nil, sxas, nil, nil, dbskgs, ssds)
+	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, ibIfcs, sxas, desds, nvlIfcs, dbskgs, ssds)
 	if ui.NetworkSecurityGroupID == nil {
 		err = AttachVpcNsgPropagationDetailsToApiInstance(c, reqCtx, logger, uih.dbSession, ui, retifc, apiInstance)
 		if err != nil {
@@ -3033,6 +3079,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			requestedSxpIDs = append(requestedSxpIDs, partitionID)
 		}
 	}
+	sxpByID := make(map[uuid.UUID]*cdbm.SpectrumXPartition, len(requestedSxpIDs))
 	if len(requestedSxpIDs) > 0 {
 		requestedSxps, _, sxpErr := cdbm.NewSpectrumXPartitionDAO(uih.dbSession).GetAll(ctx, nil, cdbm.SpectrumXPartitionFilterInput{
 			SpectrumXPartitionIDs: requestedSxpIDs,
@@ -3042,9 +3089,8 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Partitions from DB by IDs", nil)
 		}
 
-		sxpByID := make(map[uuid.UUID]cdbm.SpectrumXPartition, len(requestedSxps))
-		for _, sxp := range requestedSxps {
-			sxpByID[sxp.ID] = sxp
+		for i := range requestedSxps {
+			sxpByID[requestedSxps[i].ID] = &requestedSxps[i]
 		}
 
 		for _, partitionID := range requestedSxpIDs {
@@ -3841,10 +3887,10 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 
 		// Get the existing ssh key group instance associations records from the db
 		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
-		skgias, _, derr := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+		skgias, _, derr := skgiaDAO.GetAll(ctx, tx, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
 			SiteIDs:     []uuid.UUID{site.ID},
 			InstanceIDs: []uuid.UUID{instanceID},
-		}, cdbp.PageInput{}, []string{cdbm.SSHKeyGroupRelationName})
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving ssh key group instance association Details from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
@@ -3969,7 +4015,16 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// OrderAscending is our best-effort to make sure we send
 		// NICo the interfaces in the order it originally received them
 		// so the config doesn't get rejected.
-		existingIfcs, _, derr = ifcDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}}, cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending}}, []string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName})
+		existingIfcs, _, derr = ifcDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+			cdbp.PageInput{
+				OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+			},
+			[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
+		)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve current Ethernet Interfaces details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current Ethernet Interfaces for Instance, DB error", nil)
@@ -4098,13 +4153,23 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			existingIfcs = unmatchedIfcs
 		default:
 			newdbIfcs = existingIfcs
+			existingIfcs = nil
 		}
 
 		// Create new InfiniBand Interface records in the DB if specified in request
 		ibiDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
 
 		// OrderAscending is our best-effort to make sure we send NICo the interfaces in the order it originally received them. so the config doesn't get rejected
-		existingIbIfcs, _, derr = ibiDAO.GetAll(ctx, tx, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}}, cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending}}, nil)
+		existingIbIfcs, _, derr = ibiDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}},
+			cdbp.PageInput{
+				OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+			},
+			[]string{cdbm.InfiniBandPartitionRelationName},
+		)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve InfinibandInterface details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infiniband Interfaces for Instance, DB error", nil)
@@ -4170,6 +4235,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 					logger.Error().Err(err).Msg("failed to create Infiniband Interface record in DB")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Infiniband Interface for Instance, DB error", nil)
 				}
+				dbibifc.InfiniBandPartition = ibpIDMap[ibpID]
 				newIbIfcs = append(newIbIfcs, *dbibifc)
 			}
 
@@ -4210,7 +4276,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}, cdbp.PageInput{
 			OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
 			Limit:   cutil.GetPtr(cdbp.TotalLimit),
-		}, nil)
+		}, []string{cdbm.SpectrumXPartitionRelationName})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve SpectrumX Attachment details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance, DB error", nil)
@@ -4280,6 +4346,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 							}
 						}
 
+						updated.SpectrumXPartition = existing.SpectrumXPartition
 						newOrExistingSxAs = append(newOrExistingSxAs, *updated)
 						continue
 					}
@@ -4307,6 +4374,9 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			if derr != nil {
 				logger.Error().Err(derr).Msg("failed to create SpectrumX Attachment records in DB")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create SpectrumX Attachments for Instance, DB error", nil)
+			}
+			for i := range createdSxAs {
+				createdSxAs[i].SpectrumXPartition = sxpByID[createdSxAs[i].SpectrumXPartitionID]
 			}
 			newOrExistingSxAs = append(newOrExistingSxAs, createdSxAs...)
 
