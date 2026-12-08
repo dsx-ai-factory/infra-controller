@@ -265,25 +265,8 @@ where
         result?.resolve(database, cancel).await
     }
 
-    /// Save a synchronous allocation request alongside the caller's creation ID
-    /// and locks. Commit before [`PreparedAllocationRequest::resolve`]. Remote
-    /// attachment expires sixty seconds after this transaction's database clock;
-    /// only this foreground attempt may attach it. Integrated preparation does
-    /// no I/O. The caller bounds and commits this transaction.
-    pub async fn prepare_foreground_request(
-        &self,
-        txn: &mut db::Transaction<'_>,
-        owner_type: OwnerType,
-        owner_id: &str,
-        slot: &str,
-        requested: Option<T>,
-    ) -> Result<PreparedAllocationRequest<'a, T>, ResourcePoolBackendError> {
-        self.prepare_foreground_selected_request(txn, owner_type, owner_id, slot, requested.into())
-            .await
-    }
-
-    /// Keep the foreground deadline shared by convenience and caller-owned
-    /// preparation. Integrated never stores or uses a completion authority.
+    /// Keep the foreground deadline shared by convenience preparation.
+    /// Integrated never stores or uses a completion authority.
     async fn prepare_foreground_selected_request(
         &self,
         txn: &mut db::Transaction<'_>,
