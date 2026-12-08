@@ -74,11 +74,11 @@ const (
 
 // ExpectedRackGroupMember declares a device by its external identity.
 type ExpectedRackGroupMember struct {
-	// CartridgeIndex is unspecified when nil; zero is valid.
-	CartridgeIndex *uint32                     `json:"cartridgeIndex"`
-	Type           ExpectedRackGroupMemberType `json:"type"`
-	Manufacturer   string                      `json:"manufacturer"`
-	ID             string                      `json:"id"`
+	// Position is the rack-unit (U) position; nil means unknown and zero is valid.
+	Position     *uint32                     `json:"position"`
+	Type         ExpectedRackGroupMemberType `json:"type"`
+	Manufacturer string                      `json:"manufacturer"`
+	ID           string                      `json:"id"`
 }
 
 func (member ExpectedRackGroupMember) Validate() error {
@@ -98,7 +98,7 @@ func (member ExpectedRackGroupMember) ToProto() *corev1.ExpectedRackGroupMember 
 	if member.Type == ExpectedRackGroupMemberTypeNVSwitch {
 		coreType = "Switch"
 	}
-	return &corev1.ExpectedRackGroupMember{Type: coreType, Manufacturer: member.Manufacturer, Id: member.ID, CartridgeIndex: member.CartridgeIndex}
+	return &corev1.ExpectedRackGroupMember{Type: coreType, Manufacturer: member.Manufacturer, Id: member.ID, Position: member.Position}
 }
 
 func (member *ExpectedRackGroupMember) FromProto(value *corev1.ExpectedRackGroupMember) error {
@@ -113,7 +113,7 @@ func (member *ExpectedRackGroupMember) FromProto(value *corev1.ExpectedRackGroup
 	default:
 		return fmt.Errorf("unsupported Core rack group member type %q", value.GetType())
 	}
-	*member = ExpectedRackGroupMember{Type: memberType, Manufacturer: value.GetManufacturer(), ID: value.GetId(), CartridgeIndex: value.CartridgeIndex}
+	*member = ExpectedRackGroupMember{Type: memberType, Manufacturer: value.GetManufacturer(), ID: value.GetId(), Position: value.Position}
 	return nil
 }
 

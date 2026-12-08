@@ -4,7 +4,9 @@
  */
 
 use async_trait::async_trait;
-use bmc_platform::{DriverOutcome, OpCx, PlatformError, Power};
+use bmc_platform::{
+    BiosAttributePattern, DriverOutcome, FixedBiosSettings, OpCx, PlatformError, Power,
+};
 use nv_redfish::core::{ActionError, Bmc};
 use nv_redfish::resource::{PowerState, ResetType};
 use serde_json::json;
@@ -18,6 +20,8 @@ use crate::resources::{RedfishResourcesExt as _, attribute_map};
 /// iDRAC has no AC-cycle action; the BIOS `PowerCycleRequest` job runs during
 /// the next reset, so the reset issued after staging it performs the cycle.
 pub(crate) struct IdracPower;
+
+const POWER_CYCLE_REQUEST: &str = "PowerCycleRequest";
 
 /// Refused while the BIOS still restricts UEFI variable access, which a host
 /// lockdown leaves in place until the next reboot after unlocking.
@@ -35,7 +39,7 @@ where
     }
     let staged = dell::stage_bios_attributes(
         cx,
-        &attribute_map([("PowerCycleRequest", json!("FullPowerCycle"))]),
+        &attribute_map([(POWER_CYCLE_REQUEST, json!("FullPowerCycle"))]),
     )
     .await?;
     let reset = match cx
@@ -57,6 +61,10 @@ where
 {
     fn standard(&self) -> &dyn Power<B> {
         &StandardPower
+    }
+
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new([BiosAttributePattern::Exact(POWER_CYCLE_REQUEST)])
     }
 
     async fn ac_power_cycle_supported(&self, _cx: &OpCx<'_, B>) -> Result<bool, PlatformError> {

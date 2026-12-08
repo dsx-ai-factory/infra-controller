@@ -1773,7 +1773,6 @@ async fn create_test_env_with_overrides_inner(
             SpdmStateHandlerServices {
                 instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
-                redfish_client_pool: redfish_sim.clone(),
                 bmc_connector: BmcConnector::Libredfish(redfish_sim.clone()),
             }
             .into(),
@@ -1832,7 +1831,9 @@ async fn create_test_env_with_overrides_inner(
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
             }
             .into(),
         )

@@ -15,7 +15,7 @@ use nv_redfish::update_service::{
 use serde_json::{Value, json};
 
 use crate::firmware::standard::StandardFirmware;
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 use crate::resources::RedfishResourcesExt as _;
 
 /// Supermicro: the component's resource is the update target, BIOS and BMC
@@ -71,8 +71,7 @@ impl<B: Bmc> Firmware<B> for SmcFirmware {
         cx: &OpCx<'_, B>,
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         let (target, oem) = target(cx, upload.component).await?;
         let mut parameters = MultipartUpdateParameters::builder().with_targets(vec![target]);
         if let Some(oem) = oem {

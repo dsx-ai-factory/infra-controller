@@ -700,6 +700,7 @@ stateDiagram-v2
     state bv_validation_context <<choice>>
 
     state "Validation/RebootHost" as Validation_V_RebootHost
+    state "Validation/MachineValidating" as Validation_V_MachineValidating
     state "HostInit/Discovered" as HostInit_HI_Discovered
 
     HostInitState_HI_WFL_WaitForDPUUp --> BV_MatchingSku
@@ -732,7 +733,8 @@ stateDiagram-v2
     BV_MatchingSku --> bv_validation_context : BOM validation disabled OR (SKU Present and matched)
     BV_VerifyingSku --> bv_validation_context : SKU diff is empty
 
-    bv_validation_context --> Validation_V_RebootHost : Machine validation context present
+    bv_validation_context --> Validation_V_RebootHost : All other cases with a validation context
+    bv_validation_context --> Validation_V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     bv_validation_context --> HostInit_HI_Discovered : No machine validation context
 ```
 
@@ -755,7 +757,8 @@ stateDiagram-v2
     state Failed
 
     Ready --> V_RebootHost : validation is requested
-    BomValidating_bv_validation_context --> V_RebootHost : Machine validation context present
+    BomValidating_bv_validation_context --> V_RebootHost : All other cases with a validation context
+    BomValidating_bv_validation_context --> V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     V_RebootHost --> V_MachineValidating : Validation enabled
     V_RebootHost --> HostInit_HI_Discovered : Validation skipped, no Cleanup NIC readiness qualification obligation
     V_RebootHost --> HostInit_HI_WaitingForPlatformConfiguration : Validation skipped, Cleanup NIC readiness qualification required
@@ -1234,11 +1237,14 @@ stateDiagram-v2
     Assigned_A_WaitingForNetworkReconfig --> C_Init
     state "NicFirmwareUpdating/Pending" as C_NicPending
     C_Init --> C_NicPending : Deprovision cleanup, NIC check required
-    C_Init --> C_SEB_UnlockHost : NIC check completed or not required, Boss controller present
-    C_Init --> C_HostCleanup : NIC check completed or not required, no Boss controller
+    C_Init --> C_SEB_SecureEraseBoss : Initial discovery, BOSS has drives or drive count is unknown
+    C_Init --> C_SEB_UnlockHost : Reset or deprovision after any required NIC check, BOSS has drives or drive count is unknown
+    C_Init --> C_HostCleanup : NIC check completed or not required, no BOSS controller or BOSS reports zero drives
 
-    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss
-    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion
+    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss : Otherwise, continue with the saved controller ID
+    C_SEB_UnlockHost --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
+    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : Otherwise, submit erase for the saved controller ID
+    C_SEB_SecureEraseBoss --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
     C_SEB_WaitForJobCompletion --> C_HostCleanup : Job success
     C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job fail
     C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : Wait job to complete
@@ -1246,11 +1252,11 @@ stateDiagram-v2
     C_SEB_HandleJobFailure --> C_SEB_SecureEraseBoss : Retry
     C_SEB_HandleJobFailure --> C_SEB_HandleJobFailure : Power cycle (Off / On)
     C_HostCleanup --> C_HostCleanup : Wait for cleanup
-    C_HostCleanup --> C_SBV_CreateBossVolume : if Boss controller present
+    C_HostCleanup --> C_SBV_CreateBossVolume : if BOSS cleanup ran
     state c_return_context <<choice>>
     state "HostInit/WaitingForDiscovery" as C_InitialDiscovery
     state "Reset/DeletingCrs" as C_Reset
-    C_HostCleanup --> c_return_context : No Boss controller
+    C_HostCleanup --> c_return_context : No BOSS controller or BOSS reports zero drives
 
     C_SBV_CreateBossVolume --> C_SBV_WaitForJobScheduled
     C_SBV_WaitForJobScheduled --> C_SBV_RebootHost

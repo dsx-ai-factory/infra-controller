@@ -142,9 +142,9 @@ func (o *ActionConfig) SetPollInterval(v string) {
 	o.PollInterval = &v
 }
 
-// GetParameters returns the Parameters field value if set, zero value otherwise.
+// GetParameters returns the Parameters field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ActionConfig) GetParameters() map[string]interface{} {
-	if o == nil || IsNil(o.Parameters) {
+	if o == nil {
 		var ret map[string]interface{}
 		return ret
 	}
@@ -191,7 +191,7 @@ func (o ActionConfig) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.PollInterval) {
 		toSerialize["pollInterval"] = o.PollInterval
 	}
-	if !IsNil(o.Parameters) {
+	if o.Parameters != nil {
 		toSerialize["parameters"] = o.Parameters
 	}
 	return toSerialize, nil
