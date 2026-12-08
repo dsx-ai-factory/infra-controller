@@ -1210,8 +1210,14 @@ The `external-secrets` release installs the chart version pinned in
 `ClusterSecretStore` and `ClusterExternalSecret` objects as `v1beta1`, and Helm
 cannot upgrade a release whose recorded objects the API server no longer serves.
 
-Before making any cluster changes, `setup.sh` stops when the installed
-`external-secrets` chart is older than 0.16.2 and the pinned chart is newer.
+Before making any cluster changes, `setup.sh` stops when:
+
+- the `external-secrets` release has a pending Helm operation;
+- the installed `external-secrets` chart is older than 0.16.2 and the pinned
+  chart is newer; or
+- the installed `external-secrets` chart is newer than 0.16.2 and the
+  `nico-prereqs` release still records `v1beta1` objects. Refer to
+  [ESO already past 0.16.2](#eso-already-past-0162).
 
 ESO 0.16.2 serves both `v1beta1` and `v1`, so upgrade to it first, keeping the
 release's values. Before running the upgrade, verify that none of the ESO CRDs
@@ -1235,6 +1241,32 @@ Then rerun `setup.sh`. When the `nico-prereqs` release manifest still contains
 the `external-secrets` sync, which rewrites them as `v1`, and syncs it again after
 ESO is upgraded. A fresh install, or a `nico-prereqs` release that already
 records `v1`, skips the extra sync.
+
+### ESO already past 0.16.2
+
+If ESO was upgraded past 0.16.2 before `nico-prereqs` moved to `v1`, do not
+downgrade ESO: the newer chart may already have migrated the CRDs. Instead,
+rewrite the API versions recorded in the `nico-prereqs` release with the
+[helm-mapkubeapis](https://github.com/helm/helm-mapkubeapis) plugin. It adds a
+new release revision whose manifest uses `v1`; it does not change the live
+objects.
+
+```bash
+cat > eso-v1.yaml <<'EOF'
+mappings:
+  - deprecatedAPI: "apiVersion: external-secrets.io/v1beta1\nkind: ClusterSecretStore\n"
+    newAPI: "apiVersion: external-secrets.io/v1\nkind: ClusterSecretStore\n"
+    removedInVersion: "v1.0"
+  - deprecatedAPI: "apiVersion: external-secrets.io/v1beta1\nkind: ClusterExternalSecret\n"
+    newAPI: "apiVersion: external-secrets.io/v1\nkind: ClusterExternalSecret\n"
+    removedInVersion: "v1.0"
+EOF
+helm plugin install https://github.com/helm/helm-mapkubeapis
+helm mapkubeapis nico-prereqs --namespace nico-system --mapfile eso-v1.yaml
+```
+
+Confirm that `helm get manifest nico-prereqs -n nico-system` no longer
+contains `external-secrets.io/v1beta1`, then rerun `setup.sh`.
 
 ## What gets deployed
 
