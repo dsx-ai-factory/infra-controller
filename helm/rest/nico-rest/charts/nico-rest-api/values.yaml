@@ -213,6 +213,8 @@ config:
 
 # -- Extra container environment, name->value. Values are rendered as strings.
 # Mainly for OTEL_* variables. CONFIG_FILE_PATH is chart-managed and rejected.
+# SSL_CERT_FILE is chart-managed and rejected only when caBundle is set; with an
+# empty caBundle it can be set here.
 extraEnv: {}
 
 ## caBundle is a PEM-encoded CA certificate (or concatenated bundle) that the API

@@ -93,7 +93,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.securityContext.fsGroup
-          value: 1000680000
+          value: 1000000
       - matchRegex:
           path: spec.template.spec.initContainers[-1].command[2]
-          pattern: 'chgrp -R 1000680000 /forge-boot-artifacts/blobs/internal'
+          pattern: 'chgrp -R 1000000 /forge-boot-artifacts/blobs/internal'
