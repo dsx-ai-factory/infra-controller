@@ -717,8 +717,9 @@ default of on, which is what puts those realm roles into the token.
      --username tenant-admin@acme-corp.example
    ```
 
-   To avoid passing the flag each time, set `auth.oidc.client_id: acme-corp-cli` in the
-   Tenant's config file.
+   Successful sign-in saves `auth.oidc.client_id` in the Tenant's config file. If
+   the Keycloak hostname is unreachable from your workstation, follow
+   [the earlier sign-in setup](#how-a-human-user-signs-in).
 
 5. Check the lifetime of the token `nicocli` stored. `exp` minus `iat` equals the
    issued lifetime in seconds, which Keycloak can shorten to fit the remaining
