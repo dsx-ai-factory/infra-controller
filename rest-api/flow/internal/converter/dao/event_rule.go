@@ -88,6 +88,7 @@ func EventRuleBindingTo(
 	}
 
 	return &dbmodel.EventRuleBinding{
+		Revision:  binding.Revision,
 		ID:        binding.ID,
 		RuleID:    binding.RuleID,
 		EventType: string(binding.EventType),
@@ -107,6 +108,7 @@ func EventRuleBindingFrom(
 	}
 
 	binding := &eventrule.Binding{
+		Revision:  dbBinding.Revision,
 		ID:        dbBinding.ID,
 		RuleID:    dbBinding.RuleID,
 		EventType: eventrule.Type(dbBinding.EventType),

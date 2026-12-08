@@ -16,7 +16,11 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // fakeProxyConn implements grpc.ClientConnInterface for transcoder tests. It
@@ -27,6 +31,8 @@ type fakeProxyConn struct {
 	lastRequest proto.Message
 	setValue    string
 	replyBytes  []byte
+	// A newer Site Agent may know enum names absent from REST's descriptors.
+	replyDescriptor protoreflect.MessageDescriptor
 }
 
 func (f *fakeProxyConn) Invoke(_ context.Context, method string, request, reply any, _ ...grpc.CallOption) error {
@@ -38,6 +44,9 @@ func (f *fakeProxyConn) Invoke(_ context.Context, method string, request, reply 
 	msg, ok := reply.(proto.Message)
 	if !ok {
 		return errors.New("reply is not a proto.Message")
+	}
+	if f.replyDescriptor != nil {
+		*msg.(*dynamicpb.Message) = *dynamicpb.NewMessage(f.replyDescriptor)
 	}
 	if f.replyBytes != nil {
 		return proto.Unmarshal(f.replyBytes, msg)
@@ -104,6 +113,68 @@ func TestResolveProxyMethod(t *testing.T) {
 }
 
 func TestInvokeProxyJSONConn(t *testing.T) {
+	t.Run("Flow condition enums survive newer Site Agent descriptors", func(t *testing.T) {
+		file := protodesc.ToFileDescriptorProto((&flowv1.EventRule{}).ProtoReflect().Descriptor().ParentFile())
+		futureNames := map[string]string{
+			"EventResourceType": "EVENT_RESOURCE_TYPE_FUTURE",
+			"EventRuleSeverity": "EVENT_RULE_SEVERITY_FUTURE",
+			"ComponentType":     "COMPONENT_TYPE_FUTURE",
+		}
+		for _, enum := range file.EnumType {
+			name, ok := futureNames[enum.GetName()]
+			if ok {
+				enum.Value = append(enum.Value, &descriptorpb.EnumValueDescriptorProto{Name: proto.String(name), Number: proto.Int32(999)})
+			}
+		}
+		newer, err := protodesc.NewFile(file, protoregistry.GlobalFiles)
+		require.NoError(t, err)
+		for enum, name := range futureNames {
+			require.Equal(t, name, string(newer.Enums().ByName(protoreflect.Name(enum)).Values().ByNumber(999).Name()))
+		}
+
+		for _, tc := range []struct {
+			name      string
+			condition *flowv1.EventRuleActionCondition
+		}{
+			{
+				name: "only unrecognized values",
+				condition: &flowv1.EventRuleActionCondition{
+					ResourceKinds:  []flowv1.EventResourceType{999},
+					Severities:     []flowv1.EventRuleSeverity{999},
+					ComponentTypes: []flowv1.ComponentType{999},
+				},
+			},
+			{
+				name: "known and unrecognized values retain order",
+				condition: &flowv1.EventRuleActionCondition{
+					ResourceKinds:  []flowv1.EventResourceType{flowv1.EventResourceType_EVENT_RESOURCE_TYPE_COMPONENT, 999},
+					Severities:     []flowv1.EventRuleSeverity{999, flowv1.EventRuleSeverity_EVENT_RULE_SEVERITY_CRITICAL},
+					ComponentTypes: []flowv1.ComponentType{flowv1.ComponentType_COMPONENT_TYPE_COMPUTE, 999},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reply := &flowv1.ListEventRulesResponse{Rules: []*flowv1.EventRule{{
+					Id:   &flowv1.UUID{Id: "550e8400-e29b-41d4-a716-446655440000"},
+					Name: "Future condition", EventType: "hardware.leak.detected",
+					Actions: []*flowv1.EventRuleAction{{Name: "record", Condition: tc.condition, Spec: &flowv1.EventRuleAction_Noop{Noop: &flowv1.EventRuleNoopAction{}}}},
+				}}}
+				binaryReply, err := proto.Marshal(reply)
+				require.NoError(t, err)
+				conn := &fakeProxyConn{replyBytes: binaryReply, replyDescriptor: newer.Messages().ByName("ListEventRulesResponse")}
+				response, err := invokeProxyJSONConn(t.Context(), conn, grpcproxy.Flow, "QueryEventRules", nil)
+				require.NoError(t, err)
+
+				// REST's older decoder must receive every value, including those
+				// the newer Agent would otherwise serialize using unknown names.
+				var decoded flowv1.ListEventRulesResponse
+				err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(response, &decoded)
+				require.NoError(t, err)
+				require.True(t, proto.Equal(reply, &decoded), "condition values were lost: %s", response)
+			})
+		}
+	})
+
 	// REST decodes the dynamic proxy's JSON using its own generated Flow bindings.
 	// Exercise that boundary so missing descriptors cannot silently discard external
 	// identities, their availability, or the imported Core observation.
@@ -228,7 +299,6 @@ func TestInvokeProxyJSONConn(t *testing.T) {
 		require.Contains(t, string(response), `"rackExternalId"`)
 		// Literal names protect the JSON contract even if both generated ends drift.
 		require.Contains(t, string(response), `"componentRef"`)
-		require.Contains(t, string(response), `"HOST_FIRMWARE_COMPONENT_TYPE_CX8"`)
 		require.Contains(t, string(response), `"driveModel"`)
 		require.Contains(t, string(response), `"ACME Disk"`)
 		var decoded flowv1.GetTrayFirmwareDetailsResponse

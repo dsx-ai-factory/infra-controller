@@ -64,6 +64,10 @@ type Store interface {
 	GetRackByID(ctx context.Context, id uuid.UUID, withComponents bool) (*rack.Rack, error)
 	GetRackByExternalID(ctx context.Context, externalID string, withComponents bool) (*rack.Rack, error)
 	GetRacksByIDs(ctx context.Context, ids []uuid.UUID, withComponents bool) ([]*rack.Rack, error)
+	// GetRackExternalIDs accepts duplicate canonical UUIDs and rejects zero UUIDs.
+	// Missing or retired Racks and empty external IDs are omitted. Empty input
+	// returns an empty map without querying; database and cancellation errors are returned.
+	GetRackExternalIDs(ctx context.Context, rackIDs []uuid.UUID) (map[uuid.UUID]string, error)
 	GetRacksByIDsIncludingDeleted(ctx context.Context, ids []uuid.UUID, withComponents bool) ([]*rack.Rack, error)
 	GetRackBySerial(ctx context.Context, manufacturer string, serial string, withComponents bool) (*rack.Rack, error)
 	GetRackByIdentifier(ctx context.Context, identifier identifier.Identifier, withComponents bool) (*rack.Rack, error)

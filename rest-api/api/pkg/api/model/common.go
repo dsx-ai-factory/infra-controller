@@ -3,9 +3,25 @@
 
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+
+	validation "github.com/go-ozzo/ozzo-validation/v4"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
+)
+
+// noNULTextRule protects request text while leaving optional empty values valid.
+var noNULTextRule = validation.NewStringRule(func(value string) bool {
+	return flowvalidation.ValidateText(value) == nil
+}, "must not contain NUL bytes")
 
 const (
+	// unknownEnumValue marks a response enum unrecognized by this REST version.
+	unknownEnumValue = "Unknown"
+
 	// DeletionRequestAcceptedMessage is returned when an asynchronous delete has
 	// been accepted for processing.
 	DeletionRequestAcceptedMessage = "Deletion request was accepted"
@@ -39,4 +55,19 @@ func (labels APILabels) MarshalJSON() ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	return json.Marshal(map[string]string(labels))
+}
+
+func timePtrToProto(t *time.Time) *timestamppb.Timestamp {
+	if t == nil {
+		return nil
+	}
+	return timestamppb.New(*t)
+}
+
+func timePtrFromProto(t *timestamppb.Timestamp) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.AsTime().UTC()
+	return &v
 }

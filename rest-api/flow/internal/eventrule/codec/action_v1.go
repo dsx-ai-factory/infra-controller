@@ -50,28 +50,6 @@ type noopSpecV1 struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-func marshalActionV1(action eventrule.Action) (json.RawMessage, error) {
-	persisted := actionV1{
-		Version:   actionVersionV1,
-		Name:      action.Name,
-		Type:      string(action.Spec.Type()),
-		Condition: actionConditionToV1(action.Condition),
-	}
-
-	spec, err := marshalActionSpecV1(action.Spec)
-	if err != nil {
-		return nil, err
-	}
-	persisted.Spec = spec
-
-	encoded, err := json.Marshal(persisted)
-	if err != nil {
-		return nil, fmt.Errorf("encode event policy action v1: %w", err)
-	}
-
-	return encoded, nil
-}
-
 func unmarshalActionV1(data json.RawMessage) (eventrule.Action, error) {
 	var persisted actionV1
 	if err := decodeStrict(data, &persisted); err != nil {
@@ -162,13 +140,18 @@ func marshalActionSpecV1(spec eventrule.ActionSpec) (json.RawMessage, error) {
 			return nil, fmt.Errorf("encode submit_task operation v1: %w", err)
 		}
 
+		strategy := string(typed.TargetStrategy)
+		if typed.TargetStrategy == eventrule.TargetStrategySource {
+			// Preserve the v1 token; the enclosing action version determines reader compatibility.
+			strategy = "component"
+		}
 		return json.Marshal(submitTaskSpecV1{
 			Operation: taskOperationV1{
 				Type:    typed.Operation.Type().String(),
 				Code:    typed.Operation.CodeString(),
 				Payload: operationPayload,
 			},
-			TargetStrategy:   string(typed.TargetStrategy),
+			TargetStrategy:   strategy,
 			ConflictStrategy: string(typed.ConflictStrategy),
 			Description:      typed.Description,
 		})
@@ -220,9 +203,13 @@ func unmarshalActionSpecV1(
 			)
 		}
 
+		strategy := eventrule.TargetStrategy(persisted.TargetStrategy)
+		if persisted.TargetStrategy == "component" {
+			strategy = eventrule.TargetStrategySource
+		}
 		return &eventrule.SubmitTask{
 			Operation:        operation,
-			TargetStrategy:   eventrule.TargetStrategy(persisted.TargetStrategy),
+			TargetStrategy:   strategy,
 			ConflictStrategy: eventrule.ConflictStrategy(persisted.ConflictStrategy),
 			Description:      persisted.Description,
 		}, nil

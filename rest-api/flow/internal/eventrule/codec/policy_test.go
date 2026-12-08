@@ -4,6 +4,8 @@
 package codec_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -14,26 +16,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPolicyV1Fixture(t *testing.T) {
-	data, err := os.ReadFile("testdata/policy_v1_all_actions.json")
-	require.NoError(t, err)
+func TestUnmarshalPolicy(t *testing.T) {
+	t.Run("v1 action fixture", func(t *testing.T) {
+		data, err := os.ReadFile("testdata/policy_v1_all_actions.json")
+		require.NoError(t, err)
+		tests := []struct {
+			name string
+			data []byte
+		}{
+			{name: "legacy component token", data: data},
+			{name: "source token", data: bytes.ReplaceAll(data, []byte(`"targetStrategy": "component"`), []byte(`"targetStrategy": "source"`))},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				policy, err := codec.UnmarshalPolicy(test.data)
+				require.NoError(t, err)
+				require.Equal(t, fullPolicy(), policy)
+			})
+		}
 
-	policy, err := codec.UnmarshalPolicy(data)
-	require.NoError(t, err)
-	require.Equal(t, fullPolicy(), policy)
+	})
+	t.Run("v1 no-op fixture", func(t *testing.T) {
+		data, err := os.ReadFile("testdata/policy_v1_without_dedupe.json")
+		require.NoError(t, err)
+
+		policy, err := codec.UnmarshalPolicy(data)
+		require.NoError(t, err)
+		require.Len(t, policy.Actions, 1)
+		require.Equal(t, "noop", policy.Actions[0].Name)
+
+	})
+	t.Run("invalid data", testUnmarshalPolicyInvalidData)
 }
 
-func TestPolicyV1NoopFixture(t *testing.T) {
-	data, err := os.ReadFile("testdata/policy_v1_without_dedupe.json")
-	require.NoError(t, err)
-
-	policy, err := codec.UnmarshalPolicy(data)
-	require.NoError(t, err)
-	require.Len(t, policy.Actions, 1)
-	require.Equal(t, "noop", policy.Actions[0].Name)
-}
-
-func TestPolicyRoundTrip(t *testing.T) {
+func TestMarshalPolicy(t *testing.T) {
 	tests := map[string]eventrule.Policy{
 		"empty":        {},
 		"with actions": fullPolicy(),
@@ -42,6 +58,20 @@ func TestPolicyRoundTrip(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			encoded, err := codec.MarshalPolicy(policy)
 			require.NoError(t, err)
+			var stored struct {
+				Version int `json:"version"`
+				Actions []struct {
+					Version int `json:"version"`
+				} `json:"actions"`
+			}
+			require.NoError(t, json.Unmarshal(encoded, &stored))
+			require.Equal(t, 1, stored.Version)
+			for _, action := range stored.Actions {
+				require.Equal(t, 2, action.Version)
+			}
+			if len(policy.Actions) > 0 {
+				require.Contains(t, string(encoded), `"targetStrategy":"component"`)
+			}
 			roundTripped, err := codec.UnmarshalPolicy(encoded)
 			require.NoError(t, err)
 			require.Equal(t, policy, roundTripped)
@@ -49,7 +79,7 @@ func TestPolicyRoundTrip(t *testing.T) {
 	}
 }
 
-func TestPolicyRejectsUnknownVersionsAndFields(t *testing.T) {
+func testUnmarshalPolicyInvalidData(t *testing.T) {
 	tests := map[string]string{
 		"policy version": `{"version":2,"actions":[]}`,
 		"removed dedupe field": `{
@@ -60,7 +90,7 @@ func TestPolicyRejectsUnknownVersionsAndFields(t *testing.T) {
 		"action version": `{
 			"version":1,
 			"actions":[
-				{"version":2,"name":"noop","type":"noop","condition":{},"spec":{}}
+				{"version":3,"name":"noop","type":"noop","condition":{},"spec":{}}
 			]
 		}`,
 		"policy field": `{"version":1,"actions":[],"unknown":true}`,
@@ -70,6 +100,17 @@ func TestPolicyRejectsUnknownVersionsAndFields(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := codec.UnmarshalPolicy([]byte(data))
 			require.Error(t, err)
+			if name == "action version" || name == "policy version" {
+				var unsupported *codec.UnsupportedVersionError
+				require.ErrorAs(t, err, &unsupported)
+				if name == "action version" {
+					require.Equal(t, "event action", unsupported.Format)
+					require.Equal(t, 3, unsupported.Version)
+				} else {
+					require.Equal(t, "event policy", unsupported.Format)
+					require.Equal(t, 2, unsupported.Version)
+				}
+			}
 		})
 	}
 }
@@ -87,7 +128,7 @@ func fullPolicy() eventrule.Policy {
 					Operation: &operations.PowerControlTaskInfo{
 						Operation: operations.PowerOperationForcePowerOff,
 					},
-					TargetStrategy:   eventrule.TargetStrategyComponent,
+					TargetStrategy:   eventrule.TargetStrategySource,
 					ConflictStrategy: eventrule.ConflictStrategyQueue,
 					Description:      "power off",
 				},
