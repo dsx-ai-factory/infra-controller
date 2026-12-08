@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings, without_keys};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings};
 use crate::resources::RedfishResourcesExt as _;
 
 /// NVIDIA DGX Viking: AMI firmware naming the password `AdminPassword`; BIOS
@@ -82,6 +82,12 @@ where
         .map_err(|error| cx.map_redfish_error(error))
 }
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        exact(ATTRIBUTES).chain([TPM_OPERATION, TPM_SUPPORT].map(BiosAttributePattern::Exact)),
+    )
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for VikingBios
 where
@@ -91,10 +97,8 @@ where
         &StandardBios
     }
 
-    fn fixed_settings(&self) -> FixedBiosSettings {
-        FixedBiosSettings::new(
-            exact(ATTRIBUTES).chain([TPM_OPERATION, TPM_SUPPORT].map(BiosAttributePattern::Exact)),
-        )
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     async fn apply(
@@ -104,7 +108,7 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        let settings = without_keys(expected(ATTRIBUTES, &current, profile), &tpm_clear());
+        let settings = expected(ATTRIBUTES, &current, profile, &reserved());
         cx.stage_bios_attributes(&settings.attributes).await
     }
 
@@ -117,7 +121,7 @@ where
         let current = cx.current_bios_settings().await?;
         Ok(compare(
             &current,
-            &without_keys(expected(ATTRIBUTES, &current, profile), &tpm_clear()),
+            &expected(ATTRIBUTES, &current, profile, &reserved()),
         ))
     }
 

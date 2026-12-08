@@ -273,8 +273,8 @@ where
     /// The union of the fixed BIOS attributes of the BIOS, lockdown, console
     /// and boot order drivers. An unsupported capability adds nothing; one
     /// whose driver cannot be resolved is an error.
-    pub fn fixed_bios_attributes(&self) -> Result<FixedBiosSettings, UnresolvedCapabilities> {
-        self.drivers.fixed_bios_attributes()
+    pub fn reserved_bios_attributes(&self) -> Result<FixedBiosSettings, UnresolvedCapabilities> {
+        self.drivers.reserved_bios_attributes()
     }
 
     /// Returns the unconnected endpoint metadata.

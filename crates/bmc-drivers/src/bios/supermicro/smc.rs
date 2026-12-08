@@ -96,6 +96,17 @@ fn enabled_in_board_spelling(name: &str, reported: &Value) -> Result<Value, Plat
     }
 }
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        ATTRIBUTES
+            .iter()
+            .map(|(prefix, _)| *prefix)
+            .chain(ENABLED_IN_BOARD_SPELLING.iter().copied())
+            .chain([UEFI_PASSWORD_NAME, PENDING_OPERATION])
+            .map(BiosAttributePattern::Prefix),
+    )
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for SmcBios
 where
@@ -105,15 +116,8 @@ where
         &StandardBios
     }
 
-    fn fixed_settings(&self) -> FixedBiosSettings {
-        FixedBiosSettings::new(
-            ATTRIBUTES
-                .iter()
-                .map(|(prefix, _)| *prefix)
-                .chain(ENABLED_IN_BOARD_SPELLING.iter().copied())
-                .chain([UEFI_PASSWORD_NAME, PENDING_OPERATION])
-                .map(BiosAttributePattern::Prefix),
-        )
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     async fn apply(
@@ -123,8 +127,8 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        cx.stage_bios_attributes(&with_profile(expected_settings(&current)?, profile).attributes)
-            .await
+        let expected = with_profile(expected_settings(&current)?, profile, &reserved());
+        cx.stage_bios_attributes(&expected.attributes).await
     }
 
     async fn status(
@@ -136,7 +140,7 @@ where
         let current = cx.current_bios_settings().await?;
         Ok(compare(
             &current,
-            &with_profile(expected_settings(&current)?, profile),
+            &with_profile(expected_settings(&current)?, profile, &reserved()),
         ))
     }
 
@@ -287,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_settings_win_over_the_profile() {
+    fn reserved_attributes_win_over_the_profile() {
         let current: BiosSettings = serde_json::from_value(json!({"attributes": {
             "IPv4HTTPSupport_009F": "Disabled",
             "QuietBoot_0001": true,
@@ -303,7 +307,11 @@ mod tests {
         }}))
         .expect("profile");
 
-        let wanted = with_profile(expected_settings(&current).expect("expected"), &profile);
+        let wanted = with_profile(
+            expected_settings(&current).expect("expected"),
+            &profile,
+            &reserved(),
+        );
 
         assert_eq!(
             wanted.attributes,

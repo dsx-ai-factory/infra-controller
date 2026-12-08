@@ -30,7 +30,7 @@ const REDFISH_ENABLE: &str = "RedfishEnable";
 
 #[async_trait]
 impl<B: Bmc> Lockdown<B> for VikingLockdown {
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::new(
             [
                 KCS_INTERFACE_DISABLE,

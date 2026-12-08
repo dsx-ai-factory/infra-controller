@@ -81,7 +81,7 @@ pub struct LockdownStatus {
 #[async_trait]
 pub trait Lockdown<B: Bmc>: Send + Sync {
     /// The BIOS attributes this driver writes itself; the default is empty.
-    fn bios_attributes(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::default()
     }
 

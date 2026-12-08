@@ -130,7 +130,7 @@ pub trait Bios<B: Bmc>: Send + Sync {
     fn standard(&self) -> &dyn Bios<B>;
 
     /// The BIOS attributes this driver writes itself; the default is empty.
-    fn fixed_settings(&self) -> FixedBiosSettings {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::default()
     }
 

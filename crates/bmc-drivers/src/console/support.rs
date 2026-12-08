@@ -238,7 +238,7 @@ mod tests {
                 .setup(&cx)
                 .await
                 .unwrap_or_else(|error| panic!("{scenario}: {error}"));
-            assert_bios_writes_covered(&bmc, &driver.bios_attributes(), scenario);
+            assert_bios_writes_covered(&bmc, &driver.reserved_bios_attributes(), scenario);
         }
     }
 

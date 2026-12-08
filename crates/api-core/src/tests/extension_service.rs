@@ -3531,6 +3531,9 @@ async fn test_retained_endpoint_defers_shrunk_slots_until_capacity_drains(
         .expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
     initial_mock
+        .expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
+    initial_mock
         .expect_register_dpu_node()
         .returning(|_| Ok(()));
     initial_mock
@@ -9823,6 +9826,8 @@ async fn test_rejected_helm_placement_observation_does_not_advance_readiness(
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -9981,6 +9986,8 @@ async fn test_helm_target_placement_status_and_detach(
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
