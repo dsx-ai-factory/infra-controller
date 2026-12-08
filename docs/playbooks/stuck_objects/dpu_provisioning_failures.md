@@ -71,12 +71,12 @@ backend maps both Redfish `Reset` and `PoweringOn` to the controller's
 For a persistent stall, collect the raw Redfish `PowerState`, the BMC firmware
 version, `BootProgress` if available, and timestamped boot console output.
 The controller logs `trigger_location` with `DPU restart failed` or
-`DPU restart blocked`. In `DPUInitializing/Init`, once all DPUs have completed
+`DPU restart blocked`. In `DPUInitializing/Init`, after all DPUs have completed
 discovery, NICo checks each peer before the group restart on a multi-DPU host.
 If a peer blocks the restart, NICo defers the entire group. For a BMC connection
 or power-state read failure, the `dpu_machine_id` field in the
 `DPU restart blocked` log identifies the peer.
-See [issue #9539](https://github.com/dsx-ai-factory/infra-controller/issues/9539).
+Refer to [issue #9539](https://github.com/dsx-ai-factory/infra-controller/issues/9539).
 
 If an NVIDIA BlueField-2 DPU remains in `DPUInitializing/Init` and exposes
 `ib0` and `ib1` instead of Ethernet interfaces, use
