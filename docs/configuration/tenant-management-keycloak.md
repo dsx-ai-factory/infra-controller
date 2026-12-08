@@ -651,9 +651,10 @@ carries, which new clients do not inherit. Without it, the user's first request 
 `401 Failed to retrieve or create user record, DB error`. Client credentials clients do not
 need the mapper, because NICo keys a service account on the token's `sub` claim instead.
 
-Users keep the realm roles they already hold, such as `acme-corp:TENANT_ADMIN`, so the new
-client needs no role assignment. Leave the client's **Full scope allowed** setting at its
-default of on, which is what puts those realm roles into the token.
+Users keep the realm roles they already hold, such as `acme-corp:TENANT_ADMIN`.
+This example uses **Full scope allowed**, so the token can also include roles the
+user holds in other organizations. The client controls the token lifetime. NICo
+uses the realm roles to authorize requests.
 
 1. Open an admin session and create the client with the lifetime already set. Keycloak
    generates the client secret, and `-i` prints the new client's UUID:
