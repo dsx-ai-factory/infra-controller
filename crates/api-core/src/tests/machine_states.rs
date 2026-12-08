@@ -3358,6 +3358,7 @@ async fn test_wait_for_bios_job_scheduled_skips_reboot_for_completed_job(pool: s
                     bios_job_id: Some(TEST_BIOS_JOB_ID.to_string()),
                     bios_config_state: BiosConfigState::WaitForBiosJobScheduled,
                     retry_count: RETRY_COUNT,
+                    applied_at: None,
                 },
             },
         },
@@ -3374,6 +3375,7 @@ async fn test_wait_for_bios_job_scheduled_skips_reboot_for_completed_job(pool: s
         &ManagedHostState::HostInit {
             machine_state: MachineState::PollingBiosSetup {
                 retry_count: RETRY_COUNT,
+                bios_applied_at: None,
             },
         }
     );
@@ -3405,7 +3407,10 @@ async fn test_polling_bios_setup_stuck_enters_handle_bios_job_failure(pool: sqlx
         &env,
         host_id,
         &ManagedHostState::HostInit {
-            machine_state: MachineState::PollingBiosSetup { retry_count: 0 },
+            machine_state: MachineState::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: None,
+            },
         },
         16,
     )
@@ -3426,6 +3431,7 @@ async fn test_polling_bios_setup_stuck_enters_handle_bios_job_failure(pool: sqlx
                             power_state: PowerState::Off,
                             ..
                         },
+                        applied_at: None,
                     },
                 },
             }
@@ -3454,6 +3460,7 @@ async fn test_hpc_polling_bios_setup_stuck_enters_handle_bios_job_failure(pool: 
             instance_state: InstanceState::HostPlatformConfiguration {
                 platform_config_state: HostPlatformConfigurationState::PollingBiosSetup {
                     retry_count: 0,
+                    bios_applied_at: None,
                 },
             },
         },
@@ -3477,6 +3484,7 @@ async fn test_hpc_polling_bios_setup_stuck_enters_handle_bios_job_failure(pool: 
                                 power_state: PowerState::Off,
                                 ..
                             },
+                            applied_at: None,
                         },
                     },
                 },
@@ -3573,7 +3581,10 @@ async fn test_polling_bios_setup_full_recovery_reruns_machine_setup_and_succeeds
         &env,
         host_id,
         &ManagedHostState::HostInit {
-            machine_state: MachineState::PollingBiosSetup { retry_count: 0 },
+            machine_state: MachineState::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: None,
+            },
         },
         16,
     )
@@ -7494,7 +7505,10 @@ async fn test_legacy_http_boot_wait_migrates_to_shared_bios_repair(pool: sqlx::P
             matches!(
                 host.current_state(),
                 ManagedHostState::HostInit {
-                    machine_state: MachineState::PollingBiosSetup { retry_count: 1 },
+                    machine_state: MachineState::PollingBiosSetup {
+                        retry_count: 1,
+                        bios_applied_at: Some(_),
+                    },
                 }
             ),
             "the legacy wait should carry its retry count into shared BIOS polling, got: {:?}",
@@ -7857,6 +7871,7 @@ async fn test_validation_bios_setup_exhaustion_completes_active_validation(pool:
                 machine_validation: MachineValidatingState::PollingBootBiosSetup {
                     validation_id,
                     retry_count: 3,
+                    bios_applied_at: None,
                 },
             },
         },
@@ -7925,7 +7940,10 @@ async fn test_polling_bios_setup_exhausted_enters_failed_and_recovers_when_bios_
         &env,
         host_id,
         &ManagedHostState::HostInit {
-            machine_state: MachineState::PollingBiosSetup { retry_count: 3 },
+            machine_state: MachineState::PollingBiosSetup {
+                retry_count: 3,
+                bios_applied_at: None,
+            },
         },
         16,
     )
@@ -7991,6 +8009,7 @@ async fn test_hpc_polling_bios_setup_exhausted_enters_failed_and_recovers_when_b
             instance_state: InstanceState::HostPlatformConfiguration {
                 platform_config_state: HostPlatformConfigurationState::PollingBiosSetup {
                     retry_count: 3,
+                    bios_applied_at: None,
                 },
             },
         },

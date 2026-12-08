@@ -565,6 +565,16 @@ async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::
     }
 }
 
+fn host_bios_applied_at(state: &ManagedHostState) -> Option<chrono::DateTime<Utc>> {
+    let ManagedHostState::DPUReprovision { dpu_states } = state else {
+        return None;
+    };
+    dpu_states.states.values().find_map(|state| match state {
+        ReprovisionState::WaitingForHostBiosJob { bios_config_info } => bios_config_info.applied_at,
+        _ => None,
+    })
+}
+
 #[crate::sqlx_test]
 async fn test_dpu_reprovision_host_boot_repair_runs_machine_setup_when_bios_not_setup(
     pool: sqlx::PgPool,
@@ -585,6 +595,8 @@ async fn test_dpu_reprovision_host_boot_repair_runs_machine_setup_when_bios_not_
     );
 
     let dpu = dpu_machine.next_iteration_machine(&env).await;
+    let applied_at = host_bios_applied_at(dpu.current_state());
+    assert!(applied_at.is_some(), "{:?}", dpu.current_state());
     assert_eq!(
         dpu.current_state(),
         &mh.new_dpu_reprovision_state(ReprovisionState::WaitingForHostBiosJob {
@@ -592,6 +604,7 @@ async fn test_dpu_reprovision_host_boot_repair_runs_machine_setup_when_bios_not_
                 bios_job_id: None,
                 bios_config_state: BiosConfigState::RebootHost,
                 retry_count: 0,
+                applied_at,
             },
         })
     );
@@ -599,7 +612,10 @@ async fn test_dpu_reprovision_host_boot_repair_runs_machine_setup_when_bios_not_
     let dpu = dpu_machine.next_iteration_machine(&env).await;
     assert_eq!(
         dpu.current_state(),
-        &mh.new_dpu_reprovision_state(ReprovisionState::PollingHostBiosSetup { retry_count: 0 })
+        &mh.new_dpu_reprovision_state(ReprovisionState::PollingHostBiosSetup {
+            retry_count: 0,
+            bios_applied_at: applied_at,
+        })
     );
 
     let actions = env
@@ -636,6 +652,8 @@ async fn test_dpu_reprovision_viking_repairs_bios_before_boot_order_skip(pool: s
     );
 
     let dpu = dpu_machine.next_iteration_machine(&env).await;
+    let applied_at = host_bios_applied_at(dpu.current_state());
+    assert!(applied_at.is_some(), "{:?}", dpu.current_state());
     assert_eq!(
         dpu.current_state(),
         &mh.new_dpu_reprovision_state(ReprovisionState::WaitingForHostBiosJob {
@@ -643,6 +661,7 @@ async fn test_dpu_reprovision_viking_repairs_bios_before_boot_order_skip(pool: s
                 bios_job_id: None,
                 bios_config_state: BiosConfigState::RebootHost,
                 retry_count: 0,
+                applied_at,
             },
         })
     );
@@ -650,7 +669,10 @@ async fn test_dpu_reprovision_viking_repairs_bios_before_boot_order_skip(pool: s
     let dpu = dpu_machine.next_iteration_machine(&env).await;
     assert_eq!(
         dpu.current_state(),
-        &mh.new_dpu_reprovision_state(ReprovisionState::PollingHostBiosSetup { retry_count: 0 })
+        &mh.new_dpu_reprovision_state(ReprovisionState::PollingHostBiosSetup {
+            retry_count: 0,
+            bios_applied_at: applied_at,
+        })
     );
 
     env.redfish_sim.set_is_bios_setup(true);

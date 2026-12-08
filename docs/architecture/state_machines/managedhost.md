@@ -628,7 +628,7 @@ stateDiagram-v2
     HI_WaitingForBiosJob --> HI_WBJ_HandleBiosJobFailure : BIOS job failed
     HI_WaitingForBiosJob --> Failed : Retry budget exhausted (BiosSetupFailed)
     HI_WBJ_HandleBiosJobFailure --> HI_WaitingForPlatformConfiguration : Power off + BMC reset + power on
-    HI_PollingBiosSetup --> HI_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after the BIOS reboot
+    HI_PollingBiosSetup --> HI_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after this BIOS attempt
     HI_PollingBiosSetup --> HI_WBJ_HandleBiosJobFailure : BIOS not setup > 15 min, retry budget left
     HI_PollingBiosSetup --> Failed : BIOS not setup > 15 min, retry budget exhausted (BiosSetupFailed)
     HI_PollingBiosSetup --> HI_SBO_SetBootOrder : BIOS is setup AND (host booted OR documented compatibility fallback OR settle timeout)
@@ -679,7 +679,7 @@ stateDiagram-v2
     Ready --> HI_USS_UnlockHost : Need setup BIOS password
 ```
 
-`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after the BIOS reboot, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
+`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after this BIOS attempt, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
 
 ## BOM Validation State Details (BomValidating)
 
@@ -981,7 +981,7 @@ stateDiagram-v2
     A_HPC_WaitingForBiosJob --> A_HPC_WBJ_HandleBiosJobFailure : BIOS job failed
     A_HPC_WaitingForBiosJob --> A_Failed : Retry budget exhausted (BiosSetupFailed)
     A_HPC_WBJ_HandleBiosJobFailure --> A_HPC_ConfigureBios : Power off + BMC reset + power on
-    A_HPC_PollingBiosSetup --> A_HPC_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after the BIOS reboot
+    A_HPC_PollingBiosSetup --> A_HPC_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after this BIOS attempt
     A_HPC_PollingBiosSetup --> A_HPC_WBJ_HandleBiosJobFailure : BIOS not setup > 15 min, retry budget left
     A_HPC_PollingBiosSetup --> A_Failed : BIOS not setup > 15 min, retry budget exhausted (BiosSetupFailed)
     A_HPC_PollingBiosSetup --> A_HPC_SBO_SetBootOrder : BIOS is setup AND (host booted OR documented compatibility fallback OR settle timeout)
@@ -997,7 +997,7 @@ stateDiagram-v2
     A_Failed --> A_HPC_SBO_SetBootOrder : BiosSetupFailed AND is_bios_setup ok
 ```
 
-`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after the BIOS reboot, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
+`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after this BIOS attempt, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
 
 ### Network Readiness Gates
 

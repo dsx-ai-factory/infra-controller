@@ -4,7 +4,7 @@ tags: ["unreleased", "machine-controller", "bios"]
 
 ## BIOS setup waits for the host to boot — unreleased
 
-When the settle check applies, `PollingBiosSetup` now completes once the host's Redfish `BootProgress` shows `OSBootStarted` or `OSRunning` after the BIOS reboot. The compatibility fallbacks below and the settle timeout can also advance the step. Previously it could complete while the BMC was still applying the settings with extra power cycles, and the DPU-wait state then restarted the DPU in the middle of its boot.
+When the settle check applies, `PollingBiosSetup` now completes once the host's Redfish `BootProgress` shows `OSBootStarted` or `OSRunning` after this BIOS attempt, judged against when NICo applied the settings and any reboot NICo requested after that. A boot from before the attempt does not count, even when the reboot record is older or missing. The compatibility fallbacks below and the settle timeout can also advance the step. Previously it could complete while the BMC was still applying the settings with extra power cycles, and the DPU-wait state then restarted the DPU in the middle of its boot.
 
 The compatibility fallbacks skip the wait on a successful read where `BootProgress` is missing, has no `LastState`, or is `OEM`, or shows `OSBootStarted` or `OSRunning` without a valid `LastStateTime`. A `LastState` of `None` waits, and a failed `BootProgress` read keeps polling until the settle timeout.
 

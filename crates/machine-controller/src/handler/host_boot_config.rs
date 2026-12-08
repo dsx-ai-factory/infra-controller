@@ -33,6 +33,7 @@
 use bmc_backend::BackendBmc;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
+use chrono::{DateTime, Utc};
 use model::machine::{
     BiosConfigInfo, ManagedHostStateSnapshot, SetBootOrderInfo, SetBootOrderState,
 };
@@ -66,6 +67,7 @@ pub(super) enum HostBootConfigStage {
     },
     PollingBiosSetup {
         retry_count: u32,
+        bios_applied_at: Option<DateTime<Utc>>,
     },
     SetBootOrder {
         set_boot_order_info: SetBootOrderInfo,
@@ -282,6 +284,7 @@ pub(super) async fn run_host_boot_config_stage(
         }
         HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
             let retry_count = bios_config_info.retry_count;
+            let bios_applied_at = bios_config_info.applied_at;
             match advance_bios_config_job(ctx, bmc, mh_snapshot, bios_config_info).await? {
                 BiosConfigJobAdvanceOutcome::Continue(bios_config_info) => {
                     Ok(HostBootConfigOutcome::Continue(
@@ -289,7 +292,10 @@ pub(super) async fn run_host_boot_config_stage(
                     ))
                 }
                 BiosConfigJobAdvanceOutcome::Done => Ok(HostBootConfigOutcome::Continue(
-                    HostBootConfigStage::PollingBiosSetup { retry_count },
+                    HostBootConfigStage::PollingBiosSetup {
+                        retry_count,
+                        bios_applied_at,
+                    },
                 )),
                 BiosConfigJobAdvanceOutcome::Failed { failure } => {
                     Ok(HostBootConfigOutcome::Failed { failure })
@@ -304,7 +310,10 @@ pub(super) async fn run_host_boot_config_stage(
                 }
             }
         }
-        HostBootConfigStage::PollingBiosSetup { retry_count } => {
+        HostBootConfigStage::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => {
             let boot_interface =
                 resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target).await?;
             let boot_interface = boot_interface.into_target();
@@ -313,6 +322,7 @@ pub(super) async fn run_host_boot_config_stage(
                 bmc,
                 mh_snapshot,
                 retry_count,
+                bios_applied_at,
                 boot_interface.as_ref(),
             )
             .await?
@@ -586,7 +596,10 @@ mod tests {
 
         change_observed_boot_interface(&mut mh_snapshot, "40:00:00:00:00:01");
         assert!(matches!(
-            run_stage!(HostBootConfigStage::PollingBiosSetup { retry_count: 0 }),
+            run_stage!(HostBootConfigStage::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: None,
+            }),
             HostBootConfigOutcome::Continue(HostBootConfigStage::SetBootOrder { .. }),
         ));
 
@@ -732,7 +745,10 @@ mod tests {
                     &bmc,
                     &mh_snapshot,
                     Some(&explicit_target),
-                    HostBootConfigStage::PollingBiosSetup { retry_count: 0 },
+                    HostBootConfigStage::PollingBiosSetup {
+                        retry_count: 0,
+                        bios_applied_at: None,
+                    },
                 )
                 .await
                 .unwrap()
@@ -827,7 +843,10 @@ mod tests {
             oem_last_state: None,
         }));
         assert!(matches!(
-            run_stage!(HostBootConfigStage::PollingBiosSetup { retry_count: 0 }),
+            run_stage!(HostBootConfigStage::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: None,
+            }),
             HostBootConfigOutcome::Wait(_),
         ));
 
@@ -837,9 +856,106 @@ mod tests {
             oem_last_state: None,
         }));
         assert!(matches!(
-            run_stage!(HostBootConfigStage::PollingBiosSetup { retry_count: 0 }),
+            run_stage!(HostBootConfigStage::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: None,
+            }),
             HostBootConfigOutcome::Continue(HostBootConfigStage::SetBootOrder { .. }),
         ));
+    }
+
+    #[tokio::test]
+    async fn polling_bios_setup_ignores_a_boot_from_before_this_bios_attempt() {
+        let booted_before_attempt = chrono::Utc::now() - chrono::Duration::hours(1);
+        let unrelated_reboot = booted_before_attempt - chrono::Duration::hours(1);
+        for last_reboot_requested in [Some(unrelated_reboot), None] {
+            let redfish_sim = Arc::new(RedfishSim::default());
+            let redfish_client = redfish_sim
+                .create_client("bios-attempt-settle", None, RedfishAuth::Anonymous, None)
+                .await
+                .unwrap();
+            let bmc = BackendBmc::Libredfish(redfish_client);
+            redfish_sim.set_machine_setup_bios_job_id(Some("bios-job".to_string()));
+            let mut services = test_services(redfish_sim.clone());
+            let mut metrics = MachineMetrics::default();
+            let mut pending_db_writes = DbWriteBatch::new();
+            let mut ctx = StateHandlerContext {
+                deadline: tokio::time::Instant::now()
+                    + services
+                        .site_config
+                        .machine_state_controller
+                        .controller
+                        .max_object_handling_time,
+                services: &mut services,
+                metrics: &mut metrics,
+                pending_db_writes: &mut pending_db_writes,
+            };
+            let mut mh_snapshot = managed_host_state_snapshot();
+            mh_snapshot.host_snapshot.status.last_reboot_requested =
+                last_reboot_requested.map(|time| MachineLastRebootRequested {
+                    time,
+                    ..MachineLastRebootRequested::default()
+                });
+            let explicit_target = BootInterfaceTarget::Pair(MachineBootInterface {
+                mac_address: "10:00:00:00:00:01".parse().unwrap(),
+                interface_id: "NIC.Slot.5-1".to_string(),
+            });
+            let reachability_params = reachability_params();
+            macro_rules! run_stage {
+                ($stage:expr) => {
+                    run_host_boot_config_stage(
+                        &mut ctx,
+                        &reachability_params,
+                        &bmc,
+                        &mh_snapshot,
+                        Some(&explicit_target),
+                        $stage,
+                    )
+                    .await
+                    .unwrap()
+                };
+            }
+            let os_running_since = |time: chrono::DateTime<chrono::Utc>| {
+                Some(BootProgress {
+                    last_state: Some(BootProgressTypes::OSRunning),
+                    last_state_time: Some(time.to_rfc3339()),
+                    oem_last_state: None,
+                })
+            };
+
+            let HostBootConfigOutcome::Continue(HostBootConfigStage::WaitingForBiosJob {
+                bios_config_info,
+            }) = run_stage!(HostBootConfigStage::ConfigureBios { retry_count: 0 })
+            else {
+                panic!("a BMC that returns a BIOS job must wait for it");
+            };
+            redfish_sim.set_job_state_sequence(vec![JobState::Completed]);
+            let HostBootConfigOutcome::Continue(
+                polling @ HostBootConfigStage::PollingBiosSetup { .. },
+            ) = run_stage!(HostBootConfigStage::WaitingForBiosJob { bios_config_info })
+            else {
+                panic!("a BIOS job that completes before it is scheduled goes straight to polling");
+            };
+
+            redfish_sim.set_boot_progress(os_running_since(booted_before_attempt));
+            assert!(
+                matches!(run_stage!(polling.clone()), HostBootConfigOutcome::Wait(_)),
+                "a boot from before this BIOS attempt must not finish the step \
+                 (last reboot requested: {last_reboot_requested:?})"
+            );
+
+            redfish_sim.set_boot_progress(os_running_since(
+                chrono::Utc::now() + chrono::Duration::seconds(1),
+            ));
+            assert!(
+                matches!(
+                    run_stage!(polling),
+                    HostBootConfigOutcome::Continue(HostBootConfigStage::SetBootOrder { .. })
+                ),
+                "a boot after this BIOS attempt finishes the step \
+                 (last reboot requested: {last_reboot_requested:?})"
+            );
+        }
     }
 
     #[test]

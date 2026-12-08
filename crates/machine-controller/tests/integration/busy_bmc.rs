@@ -252,14 +252,23 @@ async fn configure_bios_against_a_busy_bmc(pool: PgPool) {
     }
 
     env.run_single_iteration().await;
+    let state = mh.host.machine().await.state.value;
+    let applied_at = match &state {
+        ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForBiosJob { bios_config_info },
+        } => bios_config_info.applied_at,
+        _ => None,
+    };
+    assert!(applied_at.is_some(), "{state:?}");
     assert_eq!(
-        mh.host.machine().await.state.value,
+        state,
         ManagedHostState::HostInit {
             machine_state: MachineState::WaitingForBiosJob {
                 bios_config_info: BiosConfigInfo {
                     bios_job_id: None,
                     bios_config_state: BiosConfigState::RebootHost,
                     retry_count: 0,
+                    applied_at,
                 },
             },
         }
@@ -270,7 +279,10 @@ async fn configure_bios_against_a_busy_bmc(pool: PgPool) {
     assert_eq!(
         mh.host.machine().await.state.value,
         ManagedHostState::HostInit {
-            machine_state: MachineState::PollingBiosSetup { retry_count: 0 },
+            machine_state: MachineState::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: applied_at,
+            },
         }
     );
     assert_eq!(*resets.lock().unwrap(), ["ForceRestart"]);

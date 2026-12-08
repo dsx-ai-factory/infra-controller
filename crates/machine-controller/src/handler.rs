@@ -5022,13 +5022,17 @@ async fn handle_dpu_reprovision(
             )
             .await
         }
-        ReprovisionState::PollingHostBiosSetup { retry_count } => {
+        ReprovisionState::PollingHostBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => {
             handle_dpu_reprovision_host_boot_config_stage(
                 ctx,
                 state,
                 reachability_params,
                 HostBootConfigStage::PollingBiosSetup {
                     retry_count: *retry_count,
+                    bios_applied_at: *bios_applied_at,
                 },
             )
             .await
@@ -5266,9 +5270,13 @@ async fn handle_dpu_reprovision_host_boot_config_stage(
                 HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
                     ReprovisionState::WaitingForHostBiosJob { bios_config_info }
                 }
-                HostBootConfigStage::PollingBiosSetup { retry_count } => {
-                    ReprovisionState::PollingHostBiosSetup { retry_count }
-                }
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => ReprovisionState::PollingHostBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
                 HostBootConfigStage::SetBootOrder {
                     set_boot_order_info,
                 } => ReprovisionState::SetHostBootOrder {
@@ -7758,9 +7766,13 @@ fn ready_boot_config_state_from_stage(stage: HostBootConfigStage) -> ReadyBootCo
         HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
             ReadyBootConfigState::WaitingForBiosJob { bios_config_info }
         }
-        HostBootConfigStage::PollingBiosSetup { retry_count } => {
-            ReadyBootConfigState::PollingBiosSetup { retry_count }
-        }
+        HostBootConfigStage::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => ReadyBootConfigState::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        },
         HostBootConfigStage::SetBootOrder {
             set_boot_order_info,
         } => ReadyBootConfigState::SetBootOrder {
@@ -8328,7 +8340,10 @@ async fn handle_ready_boot_config(
             )
             .await
         }
-        ReadyBootConfigState::PollingBiosSetup { retry_count } => {
+        ReadyBootConfigState::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => {
             let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
             handle_ready_boot_config_stage(
                 ctx,
@@ -8337,7 +8352,10 @@ async fn handle_ready_boot_config(
                 &bmc,
                 desired,
                 post_lock_verification_retry_count,
-                HostBootConfigStage::PollingBiosSetup { retry_count },
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
             )
             .await
         }
@@ -8886,9 +8904,13 @@ async fn handle_host_init_boot_config_stage(
                 HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
                     MachineState::WaitingForBiosJob { bios_config_info }
                 }
-                HostBootConfigStage::PollingBiosSetup { retry_count } => {
-                    MachineState::PollingBiosSetup { retry_count }
-                }
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => MachineState::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
                 HostBootConfigStage::SetBootOrder {
                     set_boot_order_info,
                 } => MachineState::SetBootOrder {
@@ -9450,7 +9472,10 @@ impl StateHandler for HostMachineStateHandler {
                     )
                     .await
                 }
-                MachineState::PollingBiosSetup { retry_count } => {
+                MachineState::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => {
                     let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
                     handle_host_init_boot_config_stage(
                         ctx,
@@ -9459,6 +9484,7 @@ impl StateHandler for HostMachineStateHandler {
                         &bmc,
                         HostBootConfigStage::PollingBiosSetup {
                             retry_count: *retry_count,
+                            bios_applied_at: *bios_applied_at,
                         },
                     )
                     .await
@@ -15384,9 +15410,13 @@ async fn handle_instance_host_boot_config_stage(
                 HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
                     HostPlatformConfigurationState::WaitingForBiosJob { bios_config_info }
                 }
-                HostBootConfigStage::PollingBiosSetup { retry_count } => {
-                    HostPlatformConfigurationState::PollingBiosSetup { retry_count }
-                }
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => HostPlatformConfigurationState::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
                 HostBootConfigStage::SetBootOrder {
                     set_boot_order_info,
                 } => HostPlatformConfigurationState::SetBootOrder {
@@ -15724,14 +15754,20 @@ async fn handle_instance_host_platform_config(
             )
             .await;
         }
-        HostPlatformConfigurationState::PollingBiosSetup { retry_count } => {
+        HostPlatformConfigurationState::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => {
             let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
             return handle_instance_host_boot_config_stage(
                 ctx,
                 mh_snapshot,
                 reachability_params,
                 &bmc,
-                HostBootConfigStage::PollingBiosSetup { retry_count },
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
             )
             .await;
         }
@@ -17104,7 +17140,10 @@ mod tests {
             ReadyBootConfigState::UnlockHost {
                 unlock_host_state: UnlockHostState::RebootHost,
             },
-            ReadyBootConfigState::PollingBiosSetup { retry_count: 0 },
+            ReadyBootConfigState::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: None,
+            },
             set_boot_order(SetBootOrderState::WaitForSetBootOrderJobCompletion),
             ReadyBootConfigState::LockHost {
                 post_lock_action: Some(ReadyBootConfigPostLockAction::Convergence {
