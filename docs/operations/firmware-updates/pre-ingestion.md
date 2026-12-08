@@ -243,9 +243,11 @@ repeat the activation reset unless `firmware_global.no_reset_retries` is set.
 A Redfish firmware task that ends in `Exception`, `Interrupted`, `Killed`, or
 `Cancelled` is a failed push. NICo refreshes inventory, evaluates the component
 again, and repeats the upload if it is still needed. NICo allows
-`firmware_global.max_firmware_upgrade_retries` retries for each endpoint
-(default `5`). When the first push and all retries have failed, the endpoint
-moves to `Failed`.
+`firmware_global.max_firmware_upgrade_retries` retries per endpoint for an
+update of one component to one target version (default `5`). The failed-push
+count survives Core restarts. A different component or target version starts
+with a fresh budget. When the first push and all retries for that update have
+failed, the endpoint moves to `Failed`.
 
 Rack compute pre-ingestion retries unavailable SOT downloads, BMC credentials,
 artifact-token credentials, RMS status reads, and submission failures that occur
