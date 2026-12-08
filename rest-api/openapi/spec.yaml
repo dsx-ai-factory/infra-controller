@@ -24010,7 +24010,7 @@ components:
     SiteConfig:
       title: SiteConfig
       type: object
-      description: Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds. Every attribute is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable.
+      description: Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds, with positive sub-second values rounded up. Every attribute is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable.
       properties:
         sitename:
           type:
@@ -24100,6 +24100,7 @@ components:
           type:
             - integer
             - 'null'
+          format: uint32
           minimum: 0
           maximum: 255
           readOnly: true
@@ -24273,6 +24274,7 @@ components:
           type:
             - integer
             - 'null'
+          format: uint32
           minimum: 1
           maximum: 256
           readOnly: true
@@ -24354,7 +24356,7 @@ components:
           description: Number of consecutive HTTP `401` or `403` responses from a BMC after which Core stops attempting session logins to that BMC. Core applies at least `1`.
         bmcMaxSessionsPerCaller:
           type: integer
-          format: int64
+          format: uint64
           minimum: 0
           readOnly: true
           description: Maximum number of outstanding Redfish sessions per calling service identity on one BMC. Core applies at least `1`.

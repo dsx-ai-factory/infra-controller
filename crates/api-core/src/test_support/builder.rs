@@ -355,10 +355,14 @@ impl TestApiBuilder {
             .nmxc_client_pool
             .unwrap_or_else(|| Arc::new(NmxcSimClient::default()));
 
+        let site_config = runtime_config
+            .site_config(DeclaredObjects::resolve(&runtime_config, None))
+            .expect("valid test site_config");
+
         Api {
             instrumentation: self.instrumentation,
             dpf_sdk: self.dpf_sdk,
-            declared_objects: DeclaredObjects::resolve(&runtime_config, None),
+            site_config,
             runtime_config,
             credential_manager,
             certificate_provider,

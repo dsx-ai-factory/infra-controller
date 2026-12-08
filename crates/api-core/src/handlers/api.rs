@@ -38,11 +38,7 @@ pub(crate) fn get_site_config(
     request: Request<rpc::GetSiteConfigRequest>,
 ) -> Result<Response<rpc::SiteConfig>, Status> {
     log_request_data(&request);
-
-    let site_config = api
-        .runtime_config
-        .site_config(api.declared_objects.clone())?;
-    Ok(Response::new(site_config))
+    Ok(Response::new(api.site_config.clone()))
 }
 
 pub(crate) async fn version(

@@ -20,7 +20,7 @@ import (
 // checks if the SiteConfig type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &SiteConfig{}
 
-// SiteConfig Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds. Every attribute is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable.
+// SiteConfig Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds, with positive sub-second values rounded up. Every attribute is read-only. A value changes only when Core is restarted with a changed config file or `CARBIDE_API_` environment variable.
 type SiteConfig struct {
 	// Human-readable name of the Site. Null when the config does not set it.
 	Sitename NullableString `json:"sitename,omitempty"`
@@ -49,7 +49,7 @@ type SiteConfig struct {
 	// NTP server addresses used for BMC time configuration and announced through DHCP. Empty when none are configured.
 	NtpServers []string `json:"ntpServers,omitempty"`
 	// DHCPv6 Preference value that DPU DHCP servers send in ADVERTISE messages. Clients prefer a larger value. Null when the config does not set it, which leaves the option out of the message.
-	Dhcpv6ServerPreference NullableInt32 `json:"dhcpv6ServerPreference,omitempty"`
+	Dhcpv6ServerPreference NullableUint32 `json:"dhcpv6ServerPreference,omitempty"`
 	// IPv4 and IPv6 prefixes in CIDR notation that the config declares as FNN blackhole routes when `vpcIsolationBehavior` is `MutualIsolation`. Null when the config does not set the key, in which case Core derives the routes from `siteFabricPrefixes` and the Site prefixes in use. An empty list declares that no blackhole routes are installed.
 	SiteFabricNullRoutes []string `json:"siteFabricNullRoutes,omitempty"`
 	// Whether Tenant prefix overlap checks are enabled
@@ -103,7 +103,7 @@ type SiteConfig struct {
 	// How long Core keeps retrying the first database connection at startup, in seconds. `0` fails on the first attempt.
 	DatabaseStartupRetryTimeout *int64 `json:"databaseStartupRetryTimeout,omitempty"`
 	// Number of flows that may hold an open transaction while waiting on the admin segment advisory locks. Null when the config does not set it, in which case the `ADMIN_LOCK_ADMISSION` environment variable applies, then `16`.
-	AdminLockAdmissionPermits NullableInt32 `json:"adminLockAdmissionPermits,omitempty"`
+	AdminLockAdmissionPermits NullableUint32 `json:"adminLockAdmissionPermits,omitempty"`
 	// Maximum number of IDs or names that one find-by-IDs style Core request accepts
 	MaxFindByIds *uint32 `json:"maxFindByIds,omitempty"`
 	// Whether an unknown config field prevents Core from starting
@@ -131,7 +131,7 @@ type SiteConfig struct {
 	// Number of consecutive HTTP `401` or `403` responses from a BMC after which Core stops attempting session logins to that BMC. Core applies at least `1`.
 	BmcSessionLockoutThreshold *uint32 `json:"bmcSessionLockoutThreshold,omitempty"`
 	// Maximum number of outstanding Redfish sessions per calling service identity on one BMC. Core applies at least `1`.
-	BmcMaxSessionsPerCaller *int64 `json:"bmcMaxSessionsPerCaller,omitempty"`
+	BmcMaxSessionsPerCaller *uint64 `json:"bmcMaxSessionsPerCaller,omitempty"`
 	// Client that BMC operations run through. `Libredfish` uses libredfish clients, `Drivers` uses the drivers selected for each BMC.
 	BmcBackend *string `json:"bmcBackend,omitempty"`
 	// gRPC endpoint of the SSH console service. Null when the config does not set it, in which case console log streaming is unavailable.
@@ -655,9 +655,9 @@ func (o *SiteConfig) SetNtpServers(v []string) {
 }
 
 // GetDhcpv6ServerPreference returns the Dhcpv6ServerPreference field value if set, zero value otherwise (both if not set or set to explicit null).
-func (o *SiteConfig) GetDhcpv6ServerPreference() int32 {
+func (o *SiteConfig) GetDhcpv6ServerPreference() uint32 {
 	if o == nil || IsNil(o.Dhcpv6ServerPreference.Get()) {
-		var ret int32
+		var ret uint32
 		return ret
 	}
 	return *o.Dhcpv6ServerPreference.Get()
@@ -666,7 +666,7 @@ func (o *SiteConfig) GetDhcpv6ServerPreference() int32 {
 // GetDhcpv6ServerPreferenceOk returns a tuple with the Dhcpv6ServerPreference field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *SiteConfig) GetDhcpv6ServerPreferenceOk() (*int32, bool) {
+func (o *SiteConfig) GetDhcpv6ServerPreferenceOk() (*uint32, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -682,8 +682,8 @@ func (o *SiteConfig) HasDhcpv6ServerPreference() bool {
 	return false
 }
 
-// SetDhcpv6ServerPreference gets a reference to the given NullableInt32 and assigns it to the Dhcpv6ServerPreference field.
-func (o *SiteConfig) SetDhcpv6ServerPreference(v int32) {
+// SetDhcpv6ServerPreference gets a reference to the given NullableUint32 and assigns it to the Dhcpv6ServerPreference field.
+func (o *SiteConfig) SetDhcpv6ServerPreference(v uint32) {
 	o.Dhcpv6ServerPreference.Set(&v)
 }
 
@@ -1574,9 +1574,9 @@ func (o *SiteConfig) SetDatabaseStartupRetryTimeout(v int64) {
 }
 
 // GetAdminLockAdmissionPermits returns the AdminLockAdmissionPermits field value if set, zero value otherwise (both if not set or set to explicit null).
-func (o *SiteConfig) GetAdminLockAdmissionPermits() int32 {
+func (o *SiteConfig) GetAdminLockAdmissionPermits() uint32 {
 	if o == nil || IsNil(o.AdminLockAdmissionPermits.Get()) {
-		var ret int32
+		var ret uint32
 		return ret
 	}
 	return *o.AdminLockAdmissionPermits.Get()
@@ -1585,7 +1585,7 @@ func (o *SiteConfig) GetAdminLockAdmissionPermits() int32 {
 // GetAdminLockAdmissionPermitsOk returns a tuple with the AdminLockAdmissionPermits field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *SiteConfig) GetAdminLockAdmissionPermitsOk() (*int32, bool) {
+func (o *SiteConfig) GetAdminLockAdmissionPermitsOk() (*uint32, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -1601,8 +1601,8 @@ func (o *SiteConfig) HasAdminLockAdmissionPermits() bool {
 	return false
 }
 
-// SetAdminLockAdmissionPermits gets a reference to the given NullableInt32 and assigns it to the AdminLockAdmissionPermits field.
-func (o *SiteConfig) SetAdminLockAdmissionPermits(v int32) {
+// SetAdminLockAdmissionPermits gets a reference to the given NullableUint32 and assigns it to the AdminLockAdmissionPermits field.
+func (o *SiteConfig) SetAdminLockAdmissionPermits(v uint32) {
 	o.AdminLockAdmissionPermits.Set(&v)
 }
 
@@ -2099,9 +2099,9 @@ func (o *SiteConfig) SetBmcSessionLockoutThreshold(v uint32) {
 }
 
 // GetBmcMaxSessionsPerCaller returns the BmcMaxSessionsPerCaller field value if set, zero value otherwise.
-func (o *SiteConfig) GetBmcMaxSessionsPerCaller() int64 {
+func (o *SiteConfig) GetBmcMaxSessionsPerCaller() uint64 {
 	if o == nil || IsNil(o.BmcMaxSessionsPerCaller) {
-		var ret int64
+		var ret uint64
 		return ret
 	}
 	return *o.BmcMaxSessionsPerCaller
@@ -2109,7 +2109,7 @@ func (o *SiteConfig) GetBmcMaxSessionsPerCaller() int64 {
 
 // GetBmcMaxSessionsPerCallerOk returns a tuple with the BmcMaxSessionsPerCaller field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *SiteConfig) GetBmcMaxSessionsPerCallerOk() (*int64, bool) {
+func (o *SiteConfig) GetBmcMaxSessionsPerCallerOk() (*uint64, bool) {
 	if o == nil || IsNil(o.BmcMaxSessionsPerCaller) {
 		return nil, false
 	}
@@ -2125,8 +2125,8 @@ func (o *SiteConfig) HasBmcMaxSessionsPerCaller() bool {
 	return false
 }
 
-// SetBmcMaxSessionsPerCaller gets a reference to the given int64 and assigns it to the BmcMaxSessionsPerCaller field.
-func (o *SiteConfig) SetBmcMaxSessionsPerCaller(v int64) {
+// SetBmcMaxSessionsPerCaller gets a reference to the given uint64 and assigns it to the BmcMaxSessionsPerCaller field.
+func (o *SiteConfig) SetBmcMaxSessionsPerCaller(v uint64) {
 	o.BmcMaxSessionsPerCaller = &v
 }
 

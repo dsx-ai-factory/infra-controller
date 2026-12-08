@@ -347,6 +347,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     // and VPCs here, then create them once the API has its required pools.
     let pool_config = resolve_resource_pool_config(&carbide_config, initial_objects.as_ref())?;
     let declared_objects = DeclaredObjects::resolve(&carbide_config, initial_objects.as_ref());
+    let site_config = carbide_config.site_config(declared_objects)?;
     let seed_data = if carbide_config.listen_only {
         tracing::info!("Not populating initial seed data in database, as listen_only=true");
         None
@@ -918,7 +919,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         bmc_proxy_passthrough,
         bmc_session_manager,
         runtime_config: carbide_config.clone(),
-        declared_objects,
+        site_config,
         scout_stream_registry: ConnectionRegistry::new(),
         rms_client: rms_client.clone(),
         nmxc_client_pool: shared_nmxc_pool.clone(),
@@ -1566,7 +1567,8 @@ fn resolve_resource_pool_config(
     let legacy_pools = carbide_config.pools.as_ref();
 
     // Check both sources before merging. A duplicate in the other file must not
-    // hide an invalid backend reference or a remote selection.
+    // hide an invalid backend reference, a remote selection or an unreadable
+    // range bound.
     for source in [initial_pools, legacy_pools].into_iter().flatten() {
         for (name, pool) in source {
             resolve_pool_selection(
@@ -1576,6 +1578,15 @@ fn resolve_resource_pool_config(
                 pool.backend.as_deref(),
                 pool.remote_pool.as_deref(),
             )?;
+            for range in &pool.definition.ranges {
+                range
+                    .inclusive_bounds(pool.definition.pool_type)
+                    .map_err(|error| {
+                        model::ConfigValidationError::invalid_value(format!(
+                            "pools.{name}.ranges cannot be reported: {error}"
+                        ))
+                    })?;
+            }
         }
     }
     let pools = SeedData::merge_objects(
@@ -1609,6 +1620,15 @@ fn resolve_resource_pool_config(
             fabric.backend.as_deref(),
             fabric.remote_pool.as_deref(),
         )?;
+        for range in &fabric.pkeys {
+            range
+                .inclusive_bounds(model::resource_pool::ResourcePoolType::Integer)
+                .map_err(|error| {
+                    model::ConfigValidationError::invalid_value(format!(
+                        "ib_fabrics.{fabric_id}.pkeys cannot be reported: {error}"
+                    ))
+                })?;
+        }
         if !ib_enabled {
             continue;
         }
@@ -4410,7 +4430,8 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
             .to_string();
         assert!(error.contains("conflicts with the PKey pool"), "{error}");
 
-        // A disabled fabric still validates its explicitly configured selectors.
+        // A disabled fabric still validates its explicitly configured selectors
+        // and PKey range bounds.
         config
             .ib_fabrics
             .get_mut(DEFAULT_IB_FABRIC_NAME)
@@ -4423,6 +4444,77 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
         assert!(
             error.contains("requires remote_pool to equal its logical name"),
             "{error}"
+        );
+
+        carbide_test_support::value_scenarios!(
+            run = |(listen_only, fabric_end, legacy_start, initial_override)| {
+                let mut test_config = minimal_carbide_config();
+                test_config.pools = Some(HashMap::new());
+                test_config.resource_pool_backends.insert(
+                    "fabric-local".to_owned(),
+                    ResourcePoolBackendConfig::Integrated,
+                );
+                test_config.listen_only = listen_only;
+                test_config.ib_config = Some(carbide_ib_fabric::config::IBFabricConfig {
+                    enabled: false,
+                    ..Default::default()
+                });
+                if let Some(end) = fabric_end {
+                    test_config.ib_fabrics = HashMap::from([(
+                        DEFAULT_IB_FABRIC_NAME.to_owned(),
+                        carbide_ib_fabric::config::IbFabricDefinition {
+                            pkeys: vec![model::resource_pool::Range {
+                                start: "0x0001".to_owned(),
+                                end: end.to_owned(),
+                                auto_assign: true,
+                            }],
+                            ..fabric.clone()
+                        },
+                    )]);
+                }
+                if let Some(start) = legacy_start {
+                    test_config.pools = Some(HashMap::from([(
+                        "vni".to_owned(),
+                        ResourcePoolDef {
+                            pool_type: ResourcePoolType::Integer,
+                            ranges: vec![model::resource_pool::Range {
+                                start: start.to_owned(),
+                                end: "10".to_owned(),
+                                auto_assign: true,
+                            }],
+                            prefix: None,
+                            delegate_prefix_len: None,
+                        }
+                        .into(),
+                    )]));
+                }
+                let initial = initial_override.then(|| InitialObjectsConfig {
+                    pools: Some(HashMap::from([(
+                        "vni".to_owned(),
+                        ResourcePoolDef {
+                            pool_type: ResourcePoolType::Integer,
+                            ranges: vec![model::resource_pool::Range {
+                                start: "1".to_owned(),
+                                end: "10".to_owned(),
+                                auto_assign: true,
+                            }],
+                            prefix: None,
+                            delegate_prefix_len: None,
+                        }
+                        .into(),
+                    )])),
+                    networks: None,
+                    vpcs: None,
+                });
+                resolve_resource_pool_config(&test_config, initial.as_ref())
+                    .expect_err("unreadable range bound must fail startup preflight")
+                    .to_string()
+            };
+            "dormant, listen-only and shadowed pool ranges are validated at startup" {
+                (false, Some("not-a-pkey"), None, false) => "invalid value: ib_fabrics.default.pkeys cannot be reported: range bound `not-a-pkey` is not a valid Integer value".to_owned(),
+                (true, None, Some("bad"), false) => "invalid value: pools.vni.ranges cannot be reported: range bound `bad` is not a valid Integer value".to_owned(),
+                (false, None, Some("bad"), true) => "invalid value: pools.vni.ranges cannot be reported: range bound `bad` is not a valid Integer value".to_owned(),
+            }
         );
     }
 

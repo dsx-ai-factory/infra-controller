@@ -5207,7 +5207,7 @@ impl CarbideConfig {
     pub(crate) fn site_config(
         &self,
         declared_objects: DeclaredObjects,
-    ) -> Result<rpc::forge::SiteConfig, CarbideError> {
+    ) -> Result<rpc::forge::SiteConfig, model::ConfigValidationError> {
         // Secrets must not leave the process.
         let value = self.redacted();
         Ok(rpc::forge::SiteConfig {
@@ -5342,7 +5342,9 @@ impl CarbideConfig {
                 .map(|(name, pool)| {
                     let key = format!("pools.{name}.ranges");
                     rpc::forge::SiteConfigPool::try_from((name, pool)).map_err(|error| {
-                        CarbideError::internal(format!("{key} cannot be reported: {error}"))
+                        model::ConfigValidationError::invalid_value(format!(
+                            "{key} cannot be reported: {error}"
+                        ))
                     })
                 })
                 .try_collect()?,

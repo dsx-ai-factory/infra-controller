@@ -146,6 +146,47 @@ func TestSkuComponentReplacementRejected(t *testing.T) {
 	}
 }
 
+func TestCoreProxyRPCRejected_GetSiteConfig(t *testing.T) {
+	unknownMethod := fmt.Errorf("%w: %q on %q", client.ErrUnknownProxyMethod, "GetSiteConfig", "forge.Forge")
+	unknownCoreMethod := fmt.Errorf("%w: %q", errors.New("unknown NICo Core method"), "GetSiteConfig")
+	otherUnknownMethod := fmt.Errorf("%w: %q on %q", client.ErrUnknownProxyMethod, "ReplaceSkuComponents", "forge.Forge")
+
+	cases := []struct {
+		name     string
+		err      error
+		rejected bool
+	}{
+		{
+			name:     "older shared Site Agent has no GetSiteConfig descriptor",
+			err:      skuProxyActivityError("InvokeCoreGRPCOnSite", unknownMethod),
+			rejected: true,
+		},
+		{
+			name:     "older Core-only Site Agent has no GetSiteConfig descriptor",
+			err:      skuProxyActivityError("InvokeCoreGRPCOnSite", unknownCoreMethod),
+			rejected: true,
+		},
+		{
+			name:     "newer Site Agent adds a typed GetSiteConfig descriptor rejection",
+			err:      skuProxyActivityError("InvokeCoreGRPCOnSite", temporal.NewNonRetryableApplicationError(unknownMethod.Error(), swe.ErrTypeNICoUnimplemented, unknownMethod)),
+			rejected: true,
+		},
+		{
+			name: "descriptor rejection for another method is not matched",
+			err:  skuProxyActivityError("InvokeCoreGRPCOnSite", otherUnknownMethod),
+		},
+		{
+			name: "handler PermissionDenied stays forbidden",
+			err:  skuProxyActivityError("InvokeCoreGRPCOnSite", swe.WrapErr(status.Error(codes.PermissionDenied, "caller is not permitted"))),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.rejected, coreProxyRPCRejected(tc.err, "GetSiteConfig"))
+		})
+	}
+}
+
 // skuProxyActivityError reproduces Temporal's activity failure envelope around
 // the Agent's serialized error, including conversion of Go errors to
 // ApplicationErrors. The classifier receives the typed causes that REST sees.

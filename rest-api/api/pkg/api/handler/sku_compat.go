@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"fmt"
 	"slices"
 
 	"go.temporal.io/sdk/temporal"
@@ -14,12 +15,19 @@ import (
 
 // skuComponentReplacementRejected recognizes failures that happen before
 // `ReplaceSkuComponents` runs. The capability probe and mutation can reach
-// different Agent or Core versions during an upgrade, so a positive probe
+// different Site Agent or Core versions during an upgrade, so a positive probe
 // alone does not rule out these rejections. Other failures may follow a
 // completed mutation and must not trigger another replacement.
-// Keep these checks while REST supports sites that lack the new RPC, including
-// v2.0 Agents with the Core-only proxy and v2.2.2 Agents with the shared proxy.
 func skuComponentReplacementRejected(err error) bool {
+	return coreProxyRPCRejected(err, "ReplaceSkuComponents")
+}
+
+// coreProxyRPCRejected recognizes `InvokeCoreGRPCOnSite` failures that happen
+// before the named `forge.Forge` RPC runs because the Site Agent or Core
+// predates the RPC. Keep these checks while REST supports Sites that lack the
+// RPC, including `v2.0` Site Agents with the Core-only proxy and `v2.2.2` Site
+// Agents with the shared proxy.
+func coreProxyRPCRejected(err error, methodName string) bool {
 	apiErr, ok := err.(*cutil.APIError)
 	if ok {
 		err = apiErr.Unwrap()
@@ -80,9 +88,9 @@ func skuComponentReplacementRejected(err error) bool {
 		return false
 	}
 	switch appErr.Message() {
-	case `unknown proxied gRPC method: "ReplaceSkuComponents" on "forge.Forge"`:
+	case fmt.Sprintf(`unknown proxied gRPC method: %q on "forge.Forge"`, methodName):
 		return cause.Message() == "unknown proxied gRPC method"
-	case `unknown NICo Core method: "ReplaceSkuComponents"`:
+	case fmt.Sprintf(`unknown NICo Core method: %q`, methodName):
 		return cause.Message() == "unknown NICo Core method"
 	default:
 		return false

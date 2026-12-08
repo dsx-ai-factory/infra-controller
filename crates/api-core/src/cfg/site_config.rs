@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 use carbide_ib_fabric::config::{IBFabricConfig, IbFabricDefinition, UfmAuthMode};
 use itertools::Itertools;
+use model::ConfigValidationError;
 use model::network_segment::NetworkDefinition;
 use model::resource_pool::define::{ResourcePoolConfig, ResourcePoolType};
 use model::vpc::VpcDefinition;
@@ -31,7 +32,6 @@ use super::file::{
     AdminFnnConfig, CarbideConfig, FnnConfig, InitialObjectsConfig, NetworkSecurityGroupConfig,
 };
 use super::resource_pool::ResourcePoolBackendConfig;
-use crate::CarbideError;
 
 /// The pools, networks and VPCs this instance loaded from the main
 /// configuration file and the initial objects file.
@@ -110,10 +110,10 @@ pub(super) fn ib_config_to_rpc(config: IBFabricConfig) -> forge::SiteConfigIbCon
 pub(super) fn ib_fabric_to_rpc(
     name: String,
     fabric: IbFabricDefinition,
-) -> Result<forge::SiteConfigIbFabric, CarbideError> {
+) -> Result<forge::SiteConfigIbFabric, ConfigValidationError> {
     let pkeys = forge::SiteConfigRange::from_declared(fabric.pkeys, ResourcePoolType::Integer)
         .map_err(|error| {
-            CarbideError::internal(format!(
+            ConfigValidationError::invalid_value(format!(
                 "ib_fabrics.{name}.pkeys cannot be reported: {error}"
             ))
         })?;
@@ -194,7 +194,7 @@ impl From<AdminFnnConfig> for forge::SiteConfigFnnAdminVpc {
 }
 
 impl TryFrom<NetworkSecurityGroupConfig> for forge::SiteConfigNetworkSecurityGroup {
-    type Error = CarbideError;
+    type Error = ConfigValidationError;
 
     fn try_from(config: NetworkSecurityGroupConfig) -> Result<Self, Self::Error> {
         Ok(Self {
@@ -206,7 +206,7 @@ impl TryFrom<NetworkSecurityGroupConfig> for forge::SiteConfigNetworkSecurityGro
                 .enumerate()
                 .map(|(index, rule)| {
                     rule.try_into().map_err(|error: RpcDataConversionError| {
-                        CarbideError::internal(format!(
+                        ConfigValidationError::invalid_value(format!(
                             "network_security_group.policy_overrides[{index}] cannot be reported: {error}"
                         ))
                     })
@@ -760,8 +760,8 @@ mod tests {
                     .unwrap_or_default()
             };
             "the error names the declaring key" {
-                (Some(("0x1", "pkey")), None) => "internal error: ib_fabrics.default.pkeys cannot be reported: range bound `pkey` is not a valid Integer value".to_string(),
-                (None, Some(("one", "10"))) => "internal error: pools.vni.ranges cannot be reported: range bound `one` is not a valid Integer value".to_string(),
+                (Some(("0x1", "pkey")), None) => "invalid value: ib_fabrics.default.pkeys cannot be reported: range bound `pkey` is not a valid Integer value".to_string(),
+                (None, Some(("one", "10"))) => "invalid value: pools.vni.ranges cannot be reported: range bound `one` is not a valid Integer value".to_string(),
             }
         );
     }
