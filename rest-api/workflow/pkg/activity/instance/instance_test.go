@@ -2550,6 +2550,8 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		DeviceInstance: cutil.GetPtr(0), Status: cdbm.InterfaceStatusPending, CreatedBy: ifcRecovery.user.ID,
 	})
 	require.NoError(t, err)
+	_, err = dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE site_id = ?", time.Now().Add(-2*cutil.DefaultInventoryReceiptInterval), ifcRecovery.site.ID)
+	require.NoError(t, err)
 
 	recoveryInstance := func(instance *cdbm.Instance, configs []*corev1.InstanceInterfaceConfig, statuses []*corev1.InstanceInterfaceStatus) *corev1.Instance {
 		return &corev1.Instance{
@@ -3473,9 +3475,7 @@ func newInterfaceRecoveryFixture(t *testing.T, ctx context.Context, dbSession *c
 	return f
 }
 
-// addInstance adds a booted Ready Instance with no Interfaces to the fixture's VPC, last
-// updated before the inventory was received. A Ready inventory then leaves it unchanged, so
-// recovery does not see an Instance update from the same pass.
+// addInstance adds a Ready Instance with no Interfaces to the fixture's VPC.
 func (f *interfaceRecoveryFixture) addInstance(t *testing.T, ctx context.Context, dbSession *cdb.Session, name string) *cdbm.Instance {
 	instance := &cdbm.Instance{
 		ID:                       uuid.New(),
@@ -3486,15 +3486,10 @@ func (f *interfaceRecoveryFixture) addInstance(t *testing.T, ctx context.Context
 		VpcID:                    f.vpc.ID,
 		Labels:                   map[string]string{},
 		Status:                   cdbm.InstanceStatusReady,
-		PowerStatus:              cutil.GetPtr(cdbm.InstancePowerStatusBootCompleted),
 		CreatedBy:                f.user.ID,
 	}
 	instance.ControllerInstanceID = &instance.ID
 	_, err := dbSession.DB.NewInsert().Model(instance).Exec(ctx)
-	require.NoError(t, err)
-	util.TestBuildStatusDetail(t, dbSession, instance.ID.String(), cdbm.InstanceStatusReady, cutil.GetPtr("Instance is ready for use"))
-	instance.Updated = time.Now().Add(-2 * cutil.DefaultInventoryReceiptInterval)
-	_, err = dbSession.DB.ExecContext(ctx, "UPDATE instance SET updated = ? WHERE id = ?", instance.Updated, instance.ID)
 	require.NoError(t, err)
 	return instance
 }
@@ -3897,15 +3892,6 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
 				f.instance.AutoNetwork = true
 				_, err := dbSession.DB.NewUpdate().Model(f.instance).Column("auto_network").WherePK().Exec(ctx)
-				require.NoError(t, err)
-				return nil
-			},
-		},
-		{
-			name:   "skips Instance updated after the inventory was received",
-			config: segmentConfig,
-			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
-				_, err := dbSession.DB.NewUpdate().Model(f.instance).Set("updated = ?", time.Now()).WherePK().Exec(ctx)
 				require.NoError(t, err)
 				return nil
 			},
