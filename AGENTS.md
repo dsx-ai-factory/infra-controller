@@ -230,6 +230,11 @@ review. Document the complete contract, including conditions and failure paths.
   or test target and compare actual `--help`. Verify API, configuration,
   environment-variable, and state contracts through schemas, handlers, or
   exercised output. If any answer is unknown, stop and ask the owner.
+- Before posting an inline documentation suggestion, apply its exact replacement
+  to a scratch copy at the reviewed revision and run the applicable checks in
+  this section. Lint the entire destination file for Markdown changes. For
+  commands and procedures, verify the output or downstream behavior the
+  documentation promises.
 - Never edit a generated reference. Change interface sources, regenerate every
   affected output, and prove they stay in sync. For admin CLI help, follow
   [CLI generation](crates/admin-cli/AGENTS.md#documentation).
