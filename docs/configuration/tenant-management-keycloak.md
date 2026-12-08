@@ -810,9 +810,8 @@ realm loses them.
 The bundled Keycloak imports `helm-prereqs/keycloak/realm-configmap.yaml` with
 `--import-realm`, which imports only a realm that does not already exist. **Editing that
 file and re-running `setup.sh` does not change an existing realm.** To fold a Tenant org
-into the reproducible baseline, add its roles, identities, and any client token-lifetime
-attributes (see [Setting a Tenant's Token Lifetime](#setting-a-tenants-token-lifetime)) to
-the file and re-import from a clean state:
+into the reproducible baseline, add its roles and identities to the file and re-import
+from a clean state:
 
 ```bash
 helm-prereqs/keycloak/clean.sh
