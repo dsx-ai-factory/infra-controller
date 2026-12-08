@@ -18,9 +18,11 @@
 use chrono::Utc;
 use db::TransactionVending as _;
 use health_report::HealthReport;
+use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{
-    BomValidating, BomValidatingContext, MachineState, MachineValidatingState, ManagedHostState,
-    ManagedHostStateSnapshot, ValidationState,
+    BomValidating, BomValidatingContext, MachineLastRebootRequestedMode, MachineState,
+    MachineValidatingState, MachineValidationContext, ManagedHostState, ManagedHostStateSnapshot,
+    ValidationState,
 };
 use model::sku::diff_skus;
 use sqlx::PgConnection;
@@ -29,6 +31,7 @@ use state_controller::state_handler::{
 };
 
 use crate::context::{MachineStateHandlerContextObjects, MachineStateHandlerServices};
+use crate::handler::machine_validation::first_validating_state;
 use crate::handler::{
     HostHandlerParams, discovered_after_state_transition, trigger_reboot_if_needed,
 };
@@ -394,6 +397,7 @@ async fn advance_to_waiting_for_sku_assignment(
 
 async fn advance_to_machine_validating(
     mut txn: db::Transaction<'static>,
+    host_handler_params: &HostHandlerParams,
     mh_snapshot: &ManagedHostStateSnapshot,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     // transitioning to machine validating with a None context is a bug.
@@ -416,11 +420,41 @@ async fn advance_to_machine_validating(
     )
     .await?;
     let validation_id = validation.id;
+    // Host cleanup already restarted the host into the scout image that
+    // validation uses; wait for that boot instead of restarting it again.
+    // Read the row under the lock that boot reports take, so none is missed.
+    let restart_pending = context == MachineValidationContext::Cleanup
+        && host_handler_params.machine_validation_config.enabled
+        && db::machine::find_one(
+            txn.as_mut(),
+            &mh_snapshot.host_snapshot.id,
+            MachineSearchConfig {
+                for_update: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .is_some_and(|host| {
+            host.status.last_reboot_requested.is_some_and(|request| {
+                request.mode == MachineLastRebootRequestedMode::Reboot
+                    && host
+                        .status
+                        .last_reboot_time
+                        .is_none_or(|booted| booted < request.time)
+            })
+        });
+    let machine_validation = if restart_pending {
+        first_validating_state(
+            context.to_string(),
+            validation_id,
+            host_handler_params.machine_validation_config.enabled,
+        )
+    } else {
+        MachineValidatingState::RebootHost { validation_id }
+    };
     Ok(
         StateHandlerOutcome::transition(ManagedHostState::Validation {
-            validation_state: ValidationState::MachineValidation {
-                machine_validation: MachineValidatingState::RebootHost { validation_id },
-            },
+            validation_state: ValidationState::MachineValidation { machine_validation },
         })
         .with_txn(txn),
     )
@@ -442,7 +476,7 @@ async fn skip_bom_validation_and_advance(
         "Skipping BOM validation"
     );
 
-    advance_to_machine_validating(txn, mh_snapshot).await
+    advance_to_machine_validating(txn, host_handler_params, mh_snapshot).await
 }
 
 pub(crate) async fn handle_bom_validation_state(
@@ -481,7 +515,7 @@ pub(crate) async fn handle_bom_validation_state(
                         db::machine::assign_sku(&mut txn, &mh_snapshot.host_snapshot.id, &sku.id)
                             .await?;
                         // finding a match uses the same check as verifying the sku, so consider it verified.
-                        advance_to_machine_validating(txn, mh_snapshot).await
+                        advance_to_machine_validating(txn, host_handler_params, mh_snapshot).await
                     } else {
                         advance_to_waiting_for_sku_assignment(txn, mh_snapshot, host_handler_params)
                             .await
@@ -599,14 +633,14 @@ pub(crate) async fn handle_bom_validation_state(
 
                 if diffs.is_empty() {
                     clear_sku_validation_report(&mut txn, mh_snapshot).await?;
-                    advance_to_machine_validating(txn, mh_snapshot).await
+                    advance_to_machine_validating(txn, host_handler_params, mh_snapshot).await
                 } else if should_allow_allocation_on_validation_failure(host_handler_params) {
                     tracing::info!(
                         machine_id=%mh_snapshot.host_snapshot.id,
                         sku_id=%mh_snapshot.host_snapshot.config.hw_sku.as_deref().unwrap_or_default(),
                         "SKU mismatch, but allow_allocation_on_validation_failure is true, proceeding to machine validation"
                     );
-                    advance_to_machine_validating(txn, mh_snapshot).await
+                    advance_to_machine_validating(txn, host_handler_params, mh_snapshot).await
                 } else {
                     let health_report = HealthReport::sku_mismatch(diffs);
                     db::machine::update_sku_validation_health_report(
@@ -653,7 +687,7 @@ pub(crate) async fn handle_bom_validation_state(
                         sku_id=%mh_snapshot.host_snapshot.config.hw_sku.as_deref().unwrap_or_default(),
                         "SKU verification failed, but allow_allocation_on_validation_failure is true, proceeding to machine validation"
                     );
-                    advance_to_machine_validating(txn, mh_snapshot).await
+                    advance_to_machine_validating(txn, host_handler_params, mh_snapshot).await
                 } else {
                     // Stay in failed state, waiting for manual intervention
                     Ok(StateHandlerOutcome::do_nothing().with_txn(txn))
@@ -717,7 +751,7 @@ pub(crate) async fn handle_bom_validation_state(
                             sku_id=%sku_id,
                             "Assigned SKU does not exist, but allow_allocation_on_validation_failure is true, proceeding to machine validation"
                         );
-                        advance_to_machine_validating(txn, mh_snapshot).await
+                        advance_to_machine_validating(txn, host_handler_params, mh_snapshot).await
                     } else {
                         Ok(StateHandlerOutcome::wait(
                             "Assigned SKU does not exist. Create the SKU or assign a different one"

@@ -16,4 +16,4 @@
  */
 mod cmdrun;
 mod scrabbing;
-pub(super) use scrabbing::{run, run_no_api};
+pub(super) use scrabbing::{do_cleanup, run_no_api};

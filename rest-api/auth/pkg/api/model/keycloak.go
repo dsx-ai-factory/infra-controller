@@ -12,6 +12,10 @@ import (
 
 const (
 	validationCommonErrorField = "__all__"
+
+	// PKCE code verifier length bounds from RFC 7636 section 4.1
+	codeVerifierMinLength = 43
+	codeVerifierMaxLength = 128
 )
 
 // APILoginRequest represents the request body for the login endpoint, handles both authentication initiation and token exchange
@@ -72,7 +76,10 @@ func (rtr *APIRefreshTokenRequest) Validate() error {
 type APICallbackRequest struct {
 	Code        string `json:"code"`
 	RedirectURI string `json:"redirectUri"`
-	State       string `json:"state"`
+	// State is the value the login response returned and Keycloak echoed back
+	State string `json:"state"`
+	// CodeVerifier is the PKCE verifier the login response returned
+	CodeVerifier string `json:"codeVerifier"`
 }
 
 func (cr *APICallbackRequest) Validate() error {
@@ -80,15 +87,23 @@ func (cr *APICallbackRequest) Validate() error {
 		validation.Field(&cr.Code, validation.Required.Error("code is required")),
 		validation.Field(&cr.RedirectURI, validation.Required.Error("redirectUri is required"), validationIs.URL.Error("redirectUri must be a valid URL")),
 		validation.Field(&cr.State, validation.Required.Error("state is required")),
+		validation.Field(&cr.CodeVerifier,
+			validation.Required.Error("codeVerifier is required"),
+			validation.Length(codeVerifierMinLength, codeVerifierMaxLength).Error("codeVerifier must be 43 to 128 characters")),
 	)
 }
 
 // APILoginResponse represents the response for initiating the authentication flow
 type APILoginResponse struct {
-	AuthURL   string `json:"authURL"`
-	State     string `json:"state"`
-	IDP       string `json:"idp"`
-	RealmName string `json:"realmName"`
+	AuthURL string `json:"authURL"`
+	// State is echoed back by Keycloak and must be sent to the callback endpoint
+	State string `json:"state"`
+	// CodeVerifier is the PKCE verifier for this login. The caller keeps it in
+	// the browser session that started the login and sends it to the callback
+	// endpoint. It must never reach the browser's URL.
+	CodeVerifier string `json:"codeVerifier"`
+	IDP          string `json:"idp"`
+	RealmName    string `json:"realmName"`
 }
 
 // APITokenResponse represents the response returned from Callback handler and RefreshToken handler

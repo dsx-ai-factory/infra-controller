@@ -364,14 +364,21 @@ fn lifecycle_dpf(state: Arc<Mutex<LifecycleDpfState>>) -> Arc<dyn DpfOperations>
     Arc::new(sdk)
 }
 
-/// Starts Core with one provisioned slot and explicit overlap and IPv4 admission so a restart can
+/// Starts Core with one provisioned slot and explicit overlap and family admission so a restart can
 /// change admission policy while retaining accepted endpoint inventory and external DPF state.
 /// Callers must create network segments only for the initial Core fixture on a pool.
+///
+/// # Arguments
+/// * `pool` - Database that retains accepted endpoints across Core restarts.
+/// * `state` - Simulated DPF resources and observations retained across Core restarts.
+/// * `allow_overlap` - Whether to admit service VPCs that overlap the host VPC.
+/// * `enabled_families` - Families admitted by BF3; an empty slice disables new attachments.
+/// * `create_network_segments` - Whether to create the initial Admin and underlay network fixtures.
 async fn lifecycle_env(
     pool: PgPool,
     state: Arc<Mutex<LifecycleDpfState>>,
     allow_overlap: bool,
-    enable_ipv4: bool,
+    enabled_families: &[rpc::ServiceVpcAddressFamily],
     create_network_segments: bool,
 ) -> TestEnv {
     let mut config = get_config();
@@ -380,16 +387,18 @@ async fn lifecycle_env(
     config.dpu_config.service_vpc_slot_count = 1; // Keep shared-VPC members in slot zero.
     config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2; // Admit both members.
     config.dpu_config.allow_service_vpc_tenant_overlap = allow_overlap; // Change admission across restart.
-    // Vary IPv4 admission without changing already accepted endpoint inventory.
+    // Vary family admission without changing already accepted endpoint inventory.
     config
         .dpf
         .deployments
         .bf3
-        .service_vpc_enabled_address_families =
-        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
-            .into_iter()
-            .filter(|_| enable_ipv4)
-            .collect();
+        .service_vpc_enabled_address_families = [
+        model::extension_service::ServiceVpcAddressFamily::Ipv4,
+        model::extension_service::ServiceVpcAddressFamily::Ipv6,
+    ]
+    .into_iter()
+    .filter(|family| enabled_families.contains(&(*family).into()))
+    .collect();
     let mut overrides = TestEnvOverrides::with_config(config)
         .with_dpf_sdk(lifecycle_dpf(state))
         .with_fnn_config(None);
@@ -424,9 +433,32 @@ impl LifecycleFixture {
         service_count: usize,
         allow_overlap: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_families(
+            pool,
+            dpu_count,
+            &vec![rpc::ServiceVpcAddressFamily::Ipv4; service_count],
+            allow_overlap,
+        )
+        .await
+    }
+
+    /// Allocates selected service families through the public API so convergence tests use real reservations.
+    ///
+    /// # Arguments
+    /// * `pool` - Database used by the host, registration, and Instance fixtures.
+    /// * `dpu_count` - Number of target DPUs with host networking.
+    /// * `families` - One registered service per entry, preserving caller service order and
+    ///   admitting only those families on BF3.
+    /// * `allow_overlap` - Whether to select the host VPC and enable service/tenant overlap admission.
+    async fn new_with_families(
+        pool: PgPool,
+        dpu_count: usize,
+        families: &[rpc::ServiceVpcAddressFamily],
+        allow_overlap: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let state = Arc::new(Mutex::new(LifecycleDpfState::default()));
-        let env = lifecycle_env(pool, state.clone(), allow_overlap, true, true).await;
-        // Create tenant FNN segments and IPv4 capacity before AllocateInstance validates networking.
+        let env = lifecycle_env(pool, state.clone(), allow_overlap, families, true).await;
+        // Create tenant FNN segments and service capacity before AllocateInstance validates networking.
         create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
         create_fixture_tenant(&env, "best_org").await?;
         let mut segments = Vec::new();
@@ -453,6 +485,16 @@ impl LifecycleFixture {
             "10.239.0.0/27".parse()?,
         )
         .await;
+        // Supply IPv6 capacity only for tests that allocate static /127 service endpoints.
+        if families.contains(&rpc::ServiceVpcAddressFamily::Ipv6) {
+            create_tenant_overlay_prefix_with_prefix(
+                &env,
+                service_vpc_id,
+                "lifecycle IPv6 link capacity",
+                "fd42:239::/123".parse()?,
+            )
+            .await;
+        }
         // Capture the DPF-ingested host's DPU locators for the allocation's host interfaces.
         let host = create_service_vpc_test_host_with_dpu_count(&env, dpu_count).await?;
         let mut txn = env.db_txn().await;
@@ -469,9 +511,14 @@ impl LifecycleFixture {
         txn.rollback().await?;
         // Mark registrations Ready before public allocation checks DPF service admission.
         let mut services = Vec::new();
-        for index in 0..service_count {
-            let service =
-                create_networked_dpf_service(&env, &format!("lifecycle-service-{index}")).await?;
+        for (index, family) in families.iter().enumerate() {
+            let service = create_networked_dpf_service_with_target_and_family(
+                &env,
+                &format!("lifecycle-service-{index}"),
+                rpc::DpuExtensionServiceDpuTarget::All,
+                *family,
+            )
+            .await?;
             mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
             services.push(service);
         }
@@ -541,6 +588,11 @@ impl LifecycleFixture {
     ///
     /// Callers must query retired endpoints' addresses separately to verify reclamation; an empty
     /// expected set checks only service_interfaces.
+    ///
+    /// # Arguments
+    /// * `self` - Fixture supplying the Instance ID and database pool for persisted allocation reads.
+    /// * `expected` - Ordered service_interfaces expected in storage; an empty slice checks that no
+    ///   endpoints remain without querying retired endpoints' address allocations.
     async fn allocations(
         &self,
         expected: &[InstanceServiceInterfaceConfig],
@@ -561,6 +613,10 @@ impl LifecycleFixture {
             assert_eq!(
                 persisted_address_allocations[0].prefix,
                 endpoint.link_prefix
+            );
+            assert_eq!(
+                persisted_address_allocations[0].address,
+                db::instance_address::service_address_for_prefix(endpoint.link_prefix)?
             );
             assert!(
                 stored
@@ -770,6 +826,273 @@ impl LifecycleFixture {
             .map(|service| service.deployment_status)
             .collect()
     }
+}
+
+/// Keeps IPv6 Pending until the exact service-network acknowledgement arrives, then reports Running
+/// with the persisted /127 allocation, proving activation uses production family admission.
+///
+/// # Arguments
+/// * `pool` - Database that retains the Instance allocation and controller acknowledgements.
+#[crate::sqlx_test]
+async fn ipv6_activation_requires_service_network_acknowledgement(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Allocate only an IPv6 service while the remaining fixture supplies FNN and DPF prerequisites.
+    let fixture = Box::pin(LifecycleFixture::new_with_families(
+        pool,
+        1,
+        &[rpc::ServiceVpcAddressFamily::Ipv6],
+        false,
+    ))
+    .await?;
+    let dpu_id = fixture.host.dpu_ids[0];
+    fixture.request_tenant_generation().await?;
+
+    // Publish outer acknowledgements without the nested service report to isolate its requirement.
+    fixture.acknowledge(dpu_id, false).await?;
+    fixture
+        .env
+        .run_machine_state_controller_iteration_no_requeue()
+        .await;
+    assert_eq!(
+        fixture.public_states().await,
+        vec![rpc::DpuExtensionServiceDeploymentStatus::DpuExtensionServicePending as i32]
+    );
+    let pending = fixture.observations().await?;
+    assert_eq!(pending.len(), 1);
+    // Converged DPF evidence must not replace the missing service-network acknowledgement.
+    assert!(pending[0].placement_observed);
+    assert_eq!(pending[0].chain_status, ServiceVpcChainStatus::Converged);
+    assert!(!pending[0].network_acknowledged);
+
+    // Acknowledge the exact service UUID set and generation before the controller activates Running.
+    let delivered = fixture.acknowledge(dpu_id, true).await?;
+    fixture
+        .env
+        .run_machine_state_controller_iteration_no_requeue()
+        .await;
+    assert_eq!(
+        fixture.public_states().await,
+        vec![rpc::DpuExtensionServiceDeploymentStatus::DpuExtensionServiceRunning as i32]
+    );
+    let persisted = db::instance::find_by_id(&fixture.env.pool, fixture.instance_id)
+        .await?
+        .expect("IPv6 Instance remains stored");
+    let [endpoint] = persisted.config.network.service_interfaces.as_slice() else {
+        panic!("exactly one IPv6 service endpoint");
+    };
+    assert_eq!(endpoint.link_prefix, "fd42:239::/127".parse()?);
+    assert_eq!(
+        delivered.service_interfaces[0].link_prefix,
+        endpoint.link_prefix.to_string()
+    );
+    let evidence = fixture.observations().await?;
+    assert_eq!(evidence.len(), 1);
+    assert!(
+        evidence[0].network_acknowledged
+            && evidence[0].chain_status == ServiceVpcChainStatus::Converged
+    );
+    fixture.allocations(std::slice::from_ref(endpoint)).await?;
+    Ok(())
+}
+
+/// Reattaches IPv6 through a public complete-config update after cleanup and persists a new
+/// attachment, /127 endpoint, and normalized address so update admission is qualified independently
+/// of initial allocation.
+/// Retains the registration MAC across attachments so reattachment uses the registered service
+/// identity.
+///
+/// # Arguments
+/// * `pool` - Database that retains the IPv6 registration and Instance through cleanup and reattachment.
+#[crate::sqlx_test]
+async fn ipv6_update_reattaches_with_a_new_persisted_endpoint(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Admit only IPv6 while the fixture supplies the host's FNN and DPF prerequisites.
+    let fixture = Box::pin(LifecycleFixture::new_with_families(
+        pool,
+        1,
+        &[rpc::ServiceVpcAddressFamily::Ipv6],
+        false,
+    ))
+    .await?;
+    let dpu_id = fixture.host.dpu_ids[0];
+
+    // Converge the initial endpoint before completing the separately tested host boot prerequisite.
+    fixture.request_tenant_generation().await?;
+    fixture.acknowledge(dpu_id, true).await?;
+    fixture
+        .env
+        .run_machine_state_controller_iteration_no_requeue()
+        .await;
+    assert_eq!(
+        fixture.public_states().await,
+        vec![rpc::DpuExtensionServiceDeploymentStatus::DpuExtensionServiceRunning as i32]
+    );
+    let initial = db::instance::find_by_id(&fixture.env.pool, fixture.instance_id)
+        .await?
+        .expect("IPv6 Instance remains stored");
+    let [original] = initial.config.network.service_interfaces.as_slice() else {
+        panic!("exactly one original IPv6 endpoint");
+    };
+
+    // Complete host boot before removing the attachment through the public update API.
+    fixture.finish_host_boot().await?;
+    fixture.select(&[]).await?;
+    for _ in 0..3 {
+        fixture.acknowledge(dpu_id, true).await?;
+        fixture
+            .env
+            .run_machine_state_controller_iteration_no_requeue()
+            .await;
+    }
+
+    // Require completed cleanup so the next update creates an attachment instead of retaining one.
+    let cleaned = fixture.allocations(&[]).await?;
+    assert!(cleaned.config.extension_services.service_configs.is_empty());
+    // Check the original segment before reattachment so a new endpoint cannot hide retained addresses.
+    assert!(
+        db::instance_address::find_all_by_instance_id_and_segment_id(
+            &fixture.env.pool,
+            &fixture.instance_id,
+            &original.network_segment_id,
+        )
+        .await?
+        .is_empty()
+    );
+
+    // Reattach publicly; select reloads FindInstancesByIds to verify the committed caller selection.
+    fixture.select(&[(0, fixture.service_vpc_id)]).await?;
+    let persisted = db::instance::find_by_id(&fixture.env.pool, fixture.instance_id)
+        .await?
+        .expect("reattached IPv6 Instance remains stored");
+    let [endpoint] = persisted.config.network.service_interfaces.as_slice() else {
+        panic!("exactly one reattached IPv6 endpoint");
+    };
+
+    // New identities and a stored /127 address distinguish successful allocation from a stale retry.
+    assert_ne!(endpoint.attachment_id, original.attachment_id);
+    assert_ne!(endpoint.internal_uuid, original.internal_uuid);
+    // Keep the registration MAC so the new attachment still addresses the registered service.
+    assert_eq!(endpoint.mac_address, original.mac_address);
+    assert_eq!(endpoint.dpu_id, dpu_id);
+    assert_eq!(endpoint.vpc_id, fixture.service_vpc_id);
+    assert!(endpoint.link_prefix.is_ipv6());
+    assert_eq!(endpoint.link_prefix.prefix(), 127);
+    // Require another /127 because the original generated prefix remains allocated in this fixture.
+    assert_ne!(endpoint.link_prefix, original.link_prefix);
+    fixture.allocations(std::slice::from_ref(endpoint)).await?;
+    Ok(())
+}
+
+/// Removes a converged IPv6 service from a shared slot while retaining the IPv4 endpoint and address,
+/// preventing family-specific teardown from resetting the surviving service's allocation.
+///
+/// # Arguments
+/// * `pool` - Database that retains both service allocations through IPv6 cleanup.
+#[crate::sqlx_test]
+async fn mixed_family_cleanup_preserves_ipv4_endpoint(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Place both families in one service VPC so they must share the fixed slot.
+    let fixture = Box::pin(LifecycleFixture::new_with_families(
+        pool,
+        1,
+        &[
+            rpc::ServiceVpcAddressFamily::Ipv4,
+            rpc::ServiceVpcAddressFamily::Ipv6,
+        ],
+        false,
+    ))
+    .await?;
+    let dpu_id = fixture.host.dpu_ids[0];
+    fixture.request_tenant_generation().await?;
+    fixture.acknowledge(dpu_id, true).await?;
+    fixture
+        .env
+        .run_machine_state_controller_iteration_no_requeue()
+        .await;
+    assert_eq!(
+        fixture.public_states().await,
+        vec![rpc::DpuExtensionServiceDeploymentStatus::DpuExtensionServiceRunning as i32; 2]
+    );
+    let initial = db::instance::find_by_id(&fixture.env.pool, fixture.instance_id)
+        .await?
+        .expect("mixed-family Instance");
+    let survivor = initial
+        .config
+        .network
+        .service_interfaces
+        .iter()
+        .find(|endpoint| endpoint.link_prefix.is_ipv4())
+        .expect("IPv4 endpoint")
+        .clone();
+    let retiring = initial
+        .config
+        .network
+        .service_interfaces
+        .iter()
+        .find(|endpoint| endpoint.link_prefix.is_ipv6())
+        .expect("IPv6 endpoint")
+        .clone();
+    assert_eq!(survivor.slot_index, retiring.slot_index);
+
+    // Capture the stored IPv4 address before withdrawal so cleanup must preserve its exact value.
+    let original_survivor_allocations =
+        db::instance_address::find_all_by_instance_id_and_segment_id(
+            &fixture.env.pool,
+            &fixture.instance_id,
+            &survivor.network_segment_id,
+        )
+        .await?;
+    assert_eq!(original_survivor_allocations.len(), 1);
+
+    // Finish the host boot prerequisite before the public attachment update withdraws IPv6.
+    fixture.finish_host_boot().await?;
+    fixture.select(&[(0, fixture.service_vpc_id)]).await?;
+    for _ in 0..3 {
+        fixture.acknowledge(dpu_id, true).await?;
+        fixture
+            .env
+            .run_machine_state_controller_iteration_no_requeue()
+            .await;
+    }
+
+    // Reload allocations and evidence to prove reclamation retains IPv4 and removes only IPv6.
+    fixture.allocations(std::slice::from_ref(&survivor)).await?;
+    let retained_service_allocations = db::instance_address::find_all_by_segment_ids(
+        &fixture.env.pool,
+        &[survivor.network_segment_id, retiring.network_segment_id],
+    )
+    .await?;
+    assert_eq!(retained_service_allocations.len(), 1);
+    assert_eq!(
+        (
+            retained_service_allocations[0].instance_id,
+            retained_service_allocations[0].segment_id,
+            retained_service_allocations[0].address,
+        ),
+        (
+            fixture.instance_id,
+            survivor.network_segment_id,
+            original_survivor_allocations[0].address,
+        ),
+    );
+    let delivered = fixture.acknowledge(dpu_id, true).await?;
+    assert_eq!(delivered.service_interfaces.len(), 1);
+    assert_eq!(
+        delivered.service_interfaces[0].internal_uuid,
+        Some(survivor.internal_uuid.into())
+    );
+    fixture
+        .env
+        .run_machine_state_controller_iteration_no_requeue()
+        .await;
+    assert_eq!(
+        fixture.public_states().await,
+        vec![rpc::DpuExtensionServiceDeploymentStatus::DpuExtensionServiceRunning as i32]
+    );
+    Ok(())
 }
 
 /// Keeps a healthy refresh Running, but persists Pending for changed DPUDevice placement before
@@ -2239,7 +2562,7 @@ async fn shared_slot_cleanup(
     // Restart Core with overlap and IPv4 admission disabled and a replacement Node mapping; neither
     // may discard accepted allocations or replace the original Node baseline retained in PostgreSQL.
     let pool = fixture.env.pool.clone();
-    fixture.env = lifecycle_env(pool, fixture.state.clone(), false, false, false).await;
+    fixture.env = lifecycle_env(pool, fixture.state.clone(), false, &[], false).await;
     fixture.host.api = fixture.env.api.clone();
     // Clear the exclusion fault before replacing the Node to isolate the retained Node UID requirement.
     {
@@ -2621,7 +2944,14 @@ async fn shared_slot_cleanup(
 
     // Re-enable admission only after the accepted endpoints finish cleanup under disabled IPv4 policy.
     let pool = fixture.env.pool.clone();
-    fixture.env = lifecycle_env(pool, fixture.state.clone(), false, true, false).await;
+    fixture.env = lifecycle_env(
+        pool,
+        fixture.state.clone(),
+        false,
+        &[rpc::ServiceVpcAddressFamily::Ipv4],
+        false,
+    )
+    .await;
     fixture.host.api = fixture.env.api.clone();
     assert_eq!(
         db::extension_service::find_chain_selectors(&fixture.env.pool, second_id).await?,
@@ -2991,7 +3321,14 @@ async fn cleanup_bypass_survives_stale_completion_and_restart(
         state.chain_requests.clear();
     }
     let pool = fixture.env.pool.clone();
-    fixture.env = lifecycle_env(pool, fixture.state.clone(), false, true, false).await;
+    fixture.env = lifecycle_env(
+        pool,
+        fixture.state.clone(),
+        false,
+        &[rpc::ServiceVpcAddressFamily::Ipv4],
+        false,
+    )
+    .await;
     fixture.host.api = fixture.env.api.clone();
     let removal_delivery = fixture.acknowledge(dpu_id, true).await?;
     assert!(removal_delivery.service_interfaces.is_empty());
@@ -3069,7 +3406,14 @@ async fn host_network_change_invalidates_inflight_service_cleanup(
     let service_id = fixture.services[0].service_id.parse()?;
     // Enable overlap for a public host move from its original VPC into the service-only VPC.
     let pool = fixture.env.pool.clone();
-    fixture.env = lifecycle_env(pool, fixture.state.clone(), true, true, false).await;
+    fixture.env = lifecycle_env(
+        pool,
+        fixture.state.clone(),
+        true,
+        &[rpc::ServiceVpcAddressFamily::Ipv4],
+        false,
+    )
+    .await;
     fixture.host.api = fixture.env.api.clone();
     let pending_host_segment = create_tenant_network_segment(
         &fixture.env.api,

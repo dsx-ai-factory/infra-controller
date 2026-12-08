@@ -104,6 +104,10 @@ mod endpoint_exploration_report_ext;
 mod explored_endpoint_ext;
 use explored_endpoint_ext::ExploredEndpointExt;
 pub use explored_endpoint_ext::get_sys_image_version;
+mod expected_interface_reconciler;
+mod expected_inventory;
+use expected_interface_reconciler::ExpectedInterfaceReconciler;
+pub use expected_interface_reconciler::{try_apply_expected_interface, try_preallocate_one};
 pub mod explored_endpoint_index;
 mod managed_host;
 mod rack_order;
@@ -111,12 +115,8 @@ use carbide_uuid::rack::RackId;
 use db::ObjectColumnFilter;
 use db::work_lock_manager::WorkLockManagerHandle;
 pub use managed_host::is_endpoint_in_managed_host;
-use model::expected_machine::{
-    ExpectedInterface, ExpectedInterfaceIpAllocation, ExpectedMachine, ExpectedMachineRequest,
-    HostDpuPolicy,
-};
+use model::expected_machine::HostDpuPolicy;
 use model::firmware::FirmwareComponentType;
-use model::network_segment::NetworkSegmentType;
 use model::rack::Rack;
 pub mod config;
 pub mod errors;
@@ -128,6 +128,7 @@ use self::metrics::{
     DpuMigrationSignal, PairingBlockerReason, SiteExplorerIterationFinished,
     exploration_error_to_metric_label,
 };
+use crate::expected_inventory::ExpectedInventory;
 use crate::explored_endpoint_index::ExploredEndpointIndex;
 
 /// Return whether a HostInband row can be treated as a Redfish endpoint.
@@ -582,6 +583,7 @@ pub struct SiteExplorer {
     work_lock_manager_handle: WorkLockManagerHandle,
     inventory_creator: InventoryCreator,
     host_reconciler: HostReconciler,
+    expected_interface_reconciler: ExpectedInterfaceReconciler,
     machine_location_reconciler: MachineLocationReconciler,
     boot_order_tracker: BootOrderTracker,
     /// Backstops the persisted BMC-reset timestamps for the reset rate limit,
@@ -639,6 +641,11 @@ impl SiteExplorer {
 
         SiteExplorer {
             instrumentation: instrumentation.clone(),
+            expected_interface_reconciler: ExpectedInterfaceReconciler::new(
+                database_connection.clone(),
+                explorer_config.retained_boot_interface_window,
+                instrumentation.clone(),
+            ),
             host_reconciler: HostReconciler::new(
                 database_connection.clone(),
                 explorer_config.retained_boot_interface_window,
@@ -1174,8 +1181,35 @@ impl SiteExplorer {
             })?;
 
         let update_explored_endpoints_start = Instant::now();
-        let (expected_endpoint_index, explored_this_run) = self
-            .update_explored_endpoints(metrics, &run_context, &sitewide_bmc_password)
+        let expected_load_start = Instant::now();
+        let expected = ExpectedInventory::load(&self.database_connection).await?;
+        metrics.record_phase_latency(
+            "update_explored_endpoints_expected_load",
+            expected_load_start.elapsed(),
+        );
+        metrics.record_expected_inventory_counts(&expected);
+        let sku_device_types = expected
+            .load_sku_device_types(&self.database_connection)
+            .await?;
+        metrics.record_expected_inventory_skus(&expected, sku_device_types);
+        let reconcile_start = Instant::now();
+        self.expected_interface_reconciler
+            .reconcile(&expected, &run_context.suppressed_bmc_macs)
+            .await;
+        metrics.record_phase_latency(
+            "update_explored_endpoints_preallocate",
+            reconcile_start.elapsed(),
+        );
+        let (expected_endpoint_index, load_metrics) =
+            ExploredEndpointIndex::load(&self.database_connection, expected).await?;
+        metrics.record_endpoint_index_load(load_metrics);
+        let explored_this_run = self
+            .update_explored_endpoints(
+                &expected_endpoint_index,
+                metrics,
+                &run_context,
+                &sitewide_bmc_password,
+            )
             .await?;
         let ExploredThisRun {
             endpoints: explored_this_run,
@@ -1858,304 +1892,14 @@ impl SiteExplorer {
         })
     }
 
-    /// Returns the endpoint index and the addresses explored in this run.
+    /// Returns the addresses probed and the reports refreshed in this run.
     async fn update_explored_endpoints(
         &self,
+        index: &ExploredEndpointIndex,
         metrics: &mut SiteExplorationMetrics,
         run_context: &SiteExplorerRunContext,
         sitewide_bmc_password: &SiteWideBmcPassword,
-    ) -> SiteExplorerResult<(ExploredEndpointIndex, ExploredThisRun)> {
-        let load_start = Instant::now();
-
-        let underlay_segments = db::network_segment::list_segment_ids(
-            &self.database_connection,
-            Some(NetworkSegmentType::Underlay),
-        )
-        .await?;
-        // A BMC that shares the host network is preallocated on a HostInband segment so scan
-        // those too, but only for BMC interfaces. The host in-band NIC also DHCPs onto a
-        // HostInband segment with no machine_id and must never be treated as a Redfish endpoint.
-        let host_inband_segments = db::network_segment::list_segment_ids(
-            &self.database_connection,
-            Some(NetworkSegmentType::HostInband),
-        )
-        .await?;
-        let explored_endpoints =
-            db::explored_endpoints::find_all(&self.database_connection).await?;
-        let expected_switches = db::expected_switch::find_all(&self.database_connection).await?;
-        let expected_machines = db::expected_machine::find_all(&self.database_connection).await?;
-        let expected_power_shelves =
-            db::expected_power_shelf::find_all(&self.database_connection).await?;
-
-        // Load SKU information for expected machines to record metrics
-        let sku_ids: Vec<&str> = expected_machines
-            .iter()
-            .filter_map(|em| em.data.sku_id.as_deref())
-            .collect();
-        let skus = db::sku::find(&self.database_connection, &sku_ids).await?;
-
-        metrics.record_phase_latency("update_explored_endpoints_load", load_start.elapsed());
-
-        let explored_endpoint_count = explored_endpoints.len();
-        let expected_switch_count = expected_switches.len();
-        let expected_machine_count = expected_machines.len();
-        let expected_power_shelf_count = expected_power_shelves.len();
-        metrics.record_update_explored_endpoints_count(
-            "explored_endpoints_loaded",
-            explored_endpoint_count,
-        );
-        metrics.record_update_explored_endpoints_count("expected_switches", expected_switch_count);
-        metrics.record_update_explored_endpoints_count("expected_machines", expected_machine_count);
-        metrics.record_update_explored_endpoints_count(
-            "expected_power_shelves",
-            expected_power_shelf_count,
-        );
-
-        // Create a map of sku_id -> device_type for quick lookup
-        let sku_device_types: HashMap<String, Option<String>> = skus
-            .into_iter()
-            .map(|sku| (sku.id, sku.device_type))
-            .collect();
-
-        // Record Expected Machine metrics and create initial Fixed
-        // reservations. DHCP inserts Retained allocations as `Static`; later
-        // inventory passes leave existing allocation types unchanged.
-        let preallocate_start = Instant::now();
-        for expected_machine in &expected_machines {
-            let device_type = expected_machine
-                .data
-                .sku_id
-                .as_ref()
-                .and_then(|sku_id| sku_device_types.get(sku_id))
-                .and_then(|dt| dt.as_deref());
-            metrics.increment_expected_machines_sku_count(
-                expected_machine.data.sku_id.as_deref(),
-                device_type,
-            );
-
-            if run_context
-                .suppressed_bmc_macs
-                .contains(&expected_machine.bmc_mac_address)
-            {
-                tracing::info!(
-                    bmc_mac_address = %expected_machine.bmc_mac_address,
-                    "Skipping network reservation preallocation for suppressed expected machine",
-                );
-                continue;
-            }
-
-            // Compatibility columns may be the only Host BMC configuration on
-            // rows created before the nested role existed. Resolve that one
-            // declaration in memory, then skip any stored entry at the BMC
-            // identity so Site Explorer applies its policy exactly once.
-            let host_bmc = expected_machine.effective_host_bmc();
-            try_apply_expected_interface(
-                self,
-                expected_machine,
-                &host_bmc,
-                self.config.retained_boot_interface_window,
-            )
-            .await;
-            for nic in expected_machine.data.interfaces.iter().filter(|interface| {
-                !interface.role.is_dpu_loopback()
-                    && interface.mac_address != Some(expected_machine.bmc_mac_address)
-            }) {
-                try_apply_expected_interface(
-                    self,
-                    expected_machine,
-                    nic,
-                    self.config.retained_boot_interface_window,
-                )
-                .await;
-            }
-        }
-
-        for expected_switch in &expected_switches {
-            if run_context
-                .suppressed_bmc_macs
-                .contains(&expected_switch.bmc_mac_address)
-            {
-                tracing::info!(
-                    bmc_mac_address = %expected_switch.bmc_mac_address,
-                    "Skipping network reservation preallocation for suppressed expected switch",
-                );
-                continue;
-            }
-
-            if let Some(bmc_ip) = expected_switch.bmc_ip_address {
-                try_preallocate_one(
-                    &self.database_connection,
-                    expected_switch.bmc_mac_address,
-                    bmc_ip,
-                    InterfaceType::Bmc,
-                    "expected_switch BMC",
-                    self.config.retained_boot_interface_window,
-                )
-                .await;
-            }
-            // NVOS static IP: handler-side validation pairs `nvos_ip_address` with
-            // exactly one `nvos_interfaces` entry (the single wired NVOS port).
-            // Re-check here, with the failure case being a
-            // log and skip for this pass.
-            if let Some(nvos_ip) = expected_switch.nvos_ip_address {
-                match expected_switch.nvos_mac_addresses().as_slice() {
-                    [nvos_mac] => {
-                        try_preallocate_one(
-                            &self.database_connection,
-                            *nvos_mac,
-                            nvos_ip,
-                            InterfaceType::Data,
-                            "expected_switch NVOS",
-                            self.config.retained_boot_interface_window,
-                        )
-                        .await;
-                    }
-                    macs => {
-                        tracing::warn!(
-                            bmc_mac_address = %expected_switch.bmc_mac_address,
-                            nvos_ip_address = %nvos_ip,
-                            nvos_mac_address_count = macs.len(),
-                            "Skipping NVOS preallocation: nvos_ip_address requires exactly one nvos_interfaces entry"
-                        );
-                    }
-                }
-            }
-        }
-
-        for expected_power_shelf in &expected_power_shelves {
-            if run_context
-                .suppressed_bmc_macs
-                .contains(&expected_power_shelf.bmc_mac_address)
-            {
-                tracing::info!(
-                    bmc_mac_address = %expected_power_shelf.bmc_mac_address,
-                    "Skipping network reservation preallocation for suppressed expected power shelf",
-                );
-                continue;
-            }
-
-            if let Some(bmc_ip) = expected_power_shelf.bmc_ip_address {
-                try_preallocate_one(
-                    &self.database_connection,
-                    expected_power_shelf.bmc_mac_address,
-                    bmc_ip,
-                    InterfaceType::Bmc,
-                    "expected_power_shelf BMC",
-                    self.config.retained_boot_interface_window,
-                )
-                .await;
-            }
-        }
-        metrics.record_phase_latency(
-            "update_explored_endpoints_preallocate",
-            preallocate_start.elapsed(),
-        );
-
-        let expected_count = expected_machines.len();
-        let expected_host_bmc_macs = expected_machines
-            .iter()
-            .map(|machine| machine.bmc_mac_address)
-            .collect::<HashSet<_>>();
-        let expected_bmc_macs = expected_machines
-            .iter()
-            .map(|machine| machine.bmc_mac_address)
-            // A DpuBmc interface is the Redfish endpoint of a DPU declared on
-            // its host.
-            .chain(
-                expected_machines
-                    .iter()
-                    .flat_map(|machine| &machine.data.interfaces)
-                    .filter(|interface| {
-                        interface.role == model::expected_machine::ExpectedInterfaceRole::DpuBmc
-                    })
-                    .filter_map(|interface| interface.mac_address),
-            )
-            .chain(
-                expected_switches
-                    .iter()
-                    .map(|switch| switch.bmc_mac_address),
-            )
-            .chain(
-                expected_power_shelves
-                    .iter()
-                    .map(|power_shelf| power_shelf.bmc_mac_address),
-            )
-            .collect::<HashSet<_>>();
-        let expected_non_redfish_interface_macs = expected_machines
-            .iter()
-            .flat_map(|machine| &machine.data.interfaces)
-            .filter(|interface| {
-                // Both declarations identify the OS/admin MAC, including when
-                // only loopback intent is supplied. Redfish uses DpuBmc.
-                matches!(
-                    interface.role,
-                    model::expected_machine::ExpectedInterfaceRole::DpuOs
-                        | model::expected_machine::ExpectedInterfaceRole::DpuLoopback
-                )
-            })
-            .filter_map(|interface| interface.mac_address)
-            .chain(
-                expected_switches
-                    .iter()
-                    .flat_map(|switch| switch.nvos_mac_addresses()),
-            )
-            // An explicit BMC identity wins if legacy data assigns the same
-            // MAC address to both a BMC and an OS interface.
-            .filter(|mac_address| !expected_bmc_macs.contains(mac_address))
-            .collect::<HashSet<_>>();
-
-        // Tenant and Admin segments are never Redfish discovery networks. The
-        // Underlay may contain DPU OS and switch NVOS data interfaces, so keep
-        // their explicit MACs out of the scan unless a MAC is also an expected
-        // BMC identity. Host remains the compatibility default for legacy
-        // ExpectedMachine entries, and DPU BMC interfaces remain eligible.
-        //
-        // Load interfaces after allocation reconciliation so this iteration
-        // also sees newly-created fixed reservations.
-        let interface_load_start = Instant::now();
-        let interfaces = db::machine_interface::find_all(&self.database_connection).await?;
-        metrics.record_phase_latency(
-            "update_explored_endpoints_interface_load",
-            interface_load_start.elapsed(),
-        );
-
-        let build_index_start = Instant::now();
-        let scannable_interfaces: Vec<MachineInterfaceSnapshot> = interfaces
-            .into_iter()
-            .filter(|iface| {
-                let underlay = underlay_segments.contains(&iface.segment_id)
-                    && should_scan_underlay_interface_for_redfish(
-                        iface,
-                        &expected_non_redfish_interface_macs,
-                    );
-                // Host data interfaces also DHCP on HostInband. Only scan BMC
-                // rows plus an anonymous row at an ExpectedMachine BMC identity,
-                // which covers historical rows that were left typed as Data.
-                let host_inband = host_inband_segments.contains(&iface.segment_id)
-                    && should_scan_host_inband_interface_for_redfish(
-                        iface,
-                        &expected_host_bmc_macs,
-                    );
-                underlay || host_inband
-            })
-            .collect();
-        let scannable_interface_count = scannable_interfaces.len();
-        metrics.record_update_explored_endpoints_count(
-            "scannable_interfaces",
-            scannable_interface_count,
-        );
-
-        // Start an index of all scannable interfaces, expected machines, expected power shelves, and expected switches.
-        let index = ExploredEndpointIndex::builder(explored_endpoints, scannable_interfaces)
-            .with_expected_machines(expected_machines)
-            .with_expected_switches(expected_switches)
-            .with_expected_power_shelves(expected_power_shelves)
-            .build();
-        metrics.record_phase_latency(
-            "update_explored_endpoints_build_index",
-            build_index_start.elapsed(),
-        );
-
+    ) -> SiteExplorerResult<ExploredThisRun> {
         // If a previously explored endpoint is not part of `MachineInterfaces` anymore,
         // we can delete knowledge about it. Otherwise we might try to refresh the
         // information about the endpoint
@@ -2234,7 +1978,7 @@ impl SiteExplorer {
             candidates,
             unexplored_endpoints,
             self.config.explorations_per_run as usize,
-            &expected_bmc_macs,
+            index.expected_bmc_macs(),
             self.config.exploration_timeouts_before_prevent_allocations,
         );
         for (kind, count) in plan.counts() {
@@ -2277,10 +2021,6 @@ impl SiteExplorer {
             self.config.concurrent_explorations,
         ));
 
-        // Record the difference between the total expected machine count and
-        // the number of expected machines we've actually "seen."
-        metrics.endpoint_explorations_expected_machines_missing_overall_count =
-            expected_count - index.all_matched_expected_machines().len();
         let fw_config_snapshot = self
             .endpoint_exploration_service
             .firmware_config_snapshot()
@@ -2545,7 +2285,7 @@ impl SiteExplorer {
             remediate_start.elapsed(),
         );
 
-        Ok((index, explored_this_run))
+        Ok(explored_this_run)
     }
 
     /// Records one terminal BMC-reset attempt. `bmc_reset_count` remains the
@@ -3336,197 +3076,6 @@ impl SiteExplorer {
         } else {
             HostIngestDecision::Skip { blocker: None }
         })
-    }
-}
-
-/// `try_preallocate_one` reconciles one generic fixed-address reservation in
-/// its own transaction.
-///
-/// Site Explorer uses this for switch NVOS and switch/power-shelf BMC
-/// configuration. ExpectedMachine interfaces use
-/// [`try_apply_expected_interface`] because their role and segment guard also
-/// need to be applied. Database operations are idempotent, and a failure is
-/// logged without stopping the wider reconciliation pass.
-///
-/// This is `pub` so tests can drive a single (mac, ip, interface_type)
-/// preallocation directly without needing to create a full `SiteExplorer`.
-pub async fn try_preallocate_one(
-    pool: &PgPool,
-    mac: MacAddress,
-    ip: IpAddr,
-    interface_type: InterfaceType,
-    kind: &'static str,
-    retained_window: Option<chrono::Duration>,
-) {
-    let mut txn = match pool.txn_begin().await {
-        Ok(t) => t,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac,
-                ip_address = %ip,
-                kind,
-                "Site-explorer preallocation: txn_begin failed"
-            );
-            return;
-        }
-    };
-    let result = match interface_type {
-        InterfaceType::Bmc => {
-            db::machine_interface::preallocate_bmc_machine_interface(
-                txn.as_pgconn(),
-                mac,
-                ip,
-                retained_window,
-            )
-            .await
-        }
-        InterfaceType::Data => {
-            db::machine_interface::preallocate_machine_interface(
-                txn.as_pgconn(),
-                mac,
-                ip,
-                retained_window,
-            )
-            .await
-        }
-    };
-    match result {
-        Ok(()) => {
-            if let Err(error) = txn.commit().await {
-                tracing::warn!(
-                    %error,
-                    mac_address = %mac,
-                    ip_address = %ip,
-                    kind,
-                    "Site-explorer preallocation: commit failed"
-                );
-            }
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac,
-                ip_address = %ip,
-                kind,
-                "Site-explorer preallocation skipped"
-            );
-        }
-    }
-}
-
-/// `try_apply_expected_interface` applies the allocation policy for one
-/// configured or compatibility-derived expected interface.
-///
-/// Fixed reservations apply only before that family's first stateful
-/// allocation. Dynamic and Retained allocations are created by DHCP, so
-/// neither requires reconciliation here.
-///
-/// Each interface gets its own transaction so one invalid reservation cannot
-/// stop Site Explorer from processing the remaining expected inventory.
-///
-/// The captured `expected_machine` must identify a stored row. Its declaration
-/// is revalidated under a lock held through the address write and commit.
-/// Deleted or changed declarations are skipped; the next inventory pass reads
-/// the new configuration.
-pub async fn try_apply_expected_interface(
-    transactions: &impl db::TransactionVending,
-    expected_machine: &ExpectedMachine,
-    expected_interface: &ExpectedInterface,
-    retained_window: Option<chrono::Duration>,
-) {
-    // Cerebro-only declarations are stored until name-to-MAC resolution is implemented.
-    let Some(mac_address) = expected_interface.mac_address else {
-        return;
-    };
-    if expected_interface.resolved_ip_allocation() != ExpectedInterfaceIpAllocation::Fixed {
-        return;
-    }
-    let mut txn = match transactions.txn_begin().await {
-        Ok(txn) => txn,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac_address,
-                "Site-explorer expected-interface allocation: txn_begin failed"
-            );
-            return;
-        }
-    };
-
-    // The inventory snapshot was read earlier. Keep this
-    // lock through allocation so an edit or deletion cannot commit between
-    // validating the declaration and writing a `Static` address.
-    let current = match db::expected_machine::find_for_update(
-        txn.as_pgconn(),
-        &ExpectedMachineRequest {
-            id: expected_machine.id,
-            bmc_mac_address: None,
-        },
-    )
-    .await
-    {
-        Ok(Some(current)) => current,
-        Ok(None) => {
-            txn.rollback_or_log("expected machine deleted before allocation")
-                .await;
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                expected_machine_id = ?expected_machine.id,
-                mac_address = %mac_address,
-                "Site-explorer expected-interface allocation: configuration lookup failed"
-            );
-            txn.rollback_or_log("expected interface allocation lookup failed")
-                .await;
-            return;
-        }
-    };
-
-    let declaration_matches = if mac_address == current.bmc_mac_address {
-        current.effective_host_bmc() == *expected_interface
-    } else {
-        current.data.interfaces.contains(expected_interface)
-    };
-    // Replace-all can reuse an ID for a different BMC MAC. That must not
-    // authorize a declaration captured for the previous owner.
-    if current.bmc_mac_address != expected_machine.bmc_mac_address || !declaration_matches {
-        tracing::debug!(
-            expected_machine_id = ?expected_machine.id,
-            mac_address = %mac_address,
-            "Site-explorer expected-interface allocation: owner or declaration changed, skipping"
-        );
-        txn.rollback_or_log("expected owner or interface declaration changed before allocation")
-            .await;
-        return;
-    }
-
-    let result = db::machine_interface::preallocate_expected_machine_interface(
-        txn.as_pgconn(),
-        expected_interface,
-        retained_window,
-    )
-    .await;
-
-    match result {
-        Ok(()) => {
-            if let Err(error) = txn.commit().await {
-                tracing::warn!(
-                    %error,
-                    mac_address = %mac_address,
-                    "Site-explorer expected-interface allocation: commit failed"
-                );
-            }
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                mac_address = %mac_address,
-                "Site-explorer expected-interface allocation skipped"
-            );
-        }
     }
 }
 
