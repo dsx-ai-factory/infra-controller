@@ -214,7 +214,7 @@ impl FirmwareGlobal {
     pub fn max_concurrent_bfb_copies_default() -> usize {
         10
     }
-    pub fn multipart_upload_timeout_default() -> std::time::Duration {
+    pub(crate) fn multipart_upload_timeout_default() -> std::time::Duration {
         std::time::Duration::from_mins(60)
     }
 }

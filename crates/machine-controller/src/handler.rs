@@ -467,6 +467,7 @@ impl MachineStateHandlerBuilder {
         self
     }
 
+    /// Sets the timeout for one Redfish multipart firmware upload.
     pub fn multipart_upload_timeout(
         mut self,
         multipart_upload_timeout: std::time::Duration,
