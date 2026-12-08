@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -42,18 +41,11 @@ pub(crate) async fn check(
     expected: &[rpc::forge::AstraMultiplaneInterface],
     sysfs_network_dir: &Path,
 ) {
-    let unique_expected = expected
-        .iter()
-        .map(|port| port.logical_ifname.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
-    if expected.len() != EXPECTED_FABRIC_PLANE_PORTS
-        || unique_expected != EXPECTED_FABRIC_PLANE_PORTS
-    {
+    if expected.len() != EXPECTED_FABRIC_PLANE_PORTS {
         record_check_failure(
             hr,
             format!(
-                "Expected {EXPECTED_FABRIC_PLANE_PORTS} distinct DPU fabric plane ports, found {} entries ({unique_expected} distinct)",
+                "Expected {EXPECTED_FABRIC_PLANE_PORTS} DPU fabric plane ports, found {}",
                 expected.len()
             ),
         );
@@ -359,9 +351,7 @@ mod tests {
                 id: probe_id("DpuFabricPlanePortCheck"),
                 target: None,
                 in_alert_since: None,
-                message:
-                    "Expected 32 distinct DPU fabric plane ports, found 1 entries (1 distinct)"
-                        .to_string(),
+                message: "Expected 32 DPU fabric plane ports, found 1".to_string(),
                 tenant_message: None,
                 classifications: vec![],
             }]
