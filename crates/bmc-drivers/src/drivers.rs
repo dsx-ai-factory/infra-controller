@@ -272,6 +272,7 @@ drivers! {
         DellIdracFirmware = "dell-idrac-firmware" => firmware::dell::idrac::IdracFirmware,
         LenovoGb300Firmware = "lenovo-gb300-firmware" => firmware::lenovo::gb300::Gb300Firmware,
         LenovoXccFirmware = "lenovo-xcc-firmware" => firmware::lenovo::xcc::XccFirmware,
+        NvidiaBlueFieldFirmware = "nvidia-bluefield-firmware" => firmware::nvidia::bluefield::BlueFieldFirmware,
         NvidiaOpenBmcFirmware = "nvidia-openbmc-firmware" => firmware::nvidia::openbmc::OpenBmcFirmware,
         NvidiaVikingFirmware = "nvidia-viking-firmware" => firmware::nvidia::viking::VikingFirmware,
         SupermicroSmcFirmware = "supermicro-smc-firmware" => firmware::supermicro::smc::SmcFirmware,

@@ -16,11 +16,13 @@
  */
 
 use bmc_drivers::CatalogError;
-use bmc_platform::{DriverOutcome, Firmware, FirmwareComponent, FirmwareFile, PlatformError};
+use bmc_platform::{
+    DriverOutcome, Firmware, FirmwareComponent, FirmwareFile, ImageUpdate, PlatformError,
+};
 use bmc_runtime::BoundDriver;
 use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::model::service_root::RedfishVendor;
-use libredfish::model::update_service::ComponentType;
+use libredfish::model::update_service::{ComponentType, TransferProtocolType};
 use libredfish::{Redfish, RedfishError};
 use tokio::fs::File;
 
@@ -78,6 +80,7 @@ impl BackendFirmware<'_> {
             FirmwareComponent::PcieRetimer(num) => ComponentType::PCIeRetimer { num },
             FirmwareComponent::HgxBmc => ComponentType::HGXBMC,
             FirmwareComponent::Unknown => ComponentType::Unknown,
+            FirmwareComponent::DpuOs => return Err(PlatformError::Unsupported),
         };
         let task = match client
             .update_firmware_multipart(&file.path, file.apply_immediately, file.timeout, component)
@@ -99,6 +102,28 @@ impl BackendFirmware<'_> {
         task.map(|task_id| DriverOutcome::accepted(redfish_task(&task_id)))
             .map_err(platform_error)
     }
+
+    /// See [`Firmware::simple_update`]. libredfish installs only a DPU OS
+    /// image, as the BlueField firmware driver sends it, and returns the Task
+    /// it started.
+    pub async fn simple_update(
+        &self,
+        update: &ImageUpdate,
+    ) -> Result<DriverOutcome, PlatformError> {
+        match self {
+            Self::Libredfish(client) if update.component == FirmwareComponent::DpuOs => client
+                .update_firmware_simple_update(
+                    &update.image_uri,
+                    vec!["redfish/v1/UpdateService/FirmwareInventory/DPU_OS".to_string()],
+                    TransferProtocolType::HTTP,
+                )
+                .await
+                .map(|task| DriverOutcome::accepted(redfish_task(&task.id)))
+                .map_err(platform_error),
+            Self::Libredfish(_) => Err(PlatformError::Unsupported),
+            Self::Drivers(firmware) => firmware.simple_update(update).await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,7 +139,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_libredfish_multipart_upload_is_tracked_as_its_task() {
+    async fn libredfish_uploads_are_tracked_as_their_tasks() {
         let sim = Arc::new(RedfishSim::default());
         sim.set_firmware_upload_delay(Duration::ZERO);
         let access = BmcAccessInfo {
@@ -123,10 +148,9 @@ mod tests {
             mac_address: MacAddress::new([2, 0, 0, 0, 0, 2]),
         };
         let bmc = BackendBmc::from(sim.client_by_info(&access).await.expect("sim client"));
+        let firmware = bmc.firmware().expect("firmware");
 
-        let outcome = bmc
-            .firmware()
-            .expect("firmware")
+        let multipart = firmware
             .multipart_update(&FirmwareFile {
                 path: "unused-by-simulator".into(),
                 component: FirmwareComponent::Bmc,
@@ -134,7 +158,15 @@ mod tests {
                 timeout: Duration::from_secs(5),
             })
             .await;
+        let simple = firmware
+            .simple_update(&ImageUpdate {
+                image_uri: "http://images.invalid/forge.bfb".to_string(),
+                component: FirmwareComponent::DpuOs,
+            })
+            .await;
 
-        assert_eq!(outcome, Ok(DriverOutcome::accepted(redfish_task("0"))));
+        let task = Ok(DriverOutcome::accepted(redfish_task("0")));
+        assert_eq!(multipart, task, "multipart");
+        assert_eq!(simple, task, "SimpleUpdate of a DPU OS image");
     }
 }
