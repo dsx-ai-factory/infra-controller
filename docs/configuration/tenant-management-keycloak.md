@@ -672,8 +672,9 @@ default of on, which is what puts those realm roles into the token.
    echo "$CLIENT_UUID"
    ```
 
-   To extend an existing dedicated client instead, find its UUID and run the `update`
-   command from the previous procedure.
+   To extend an existing dedicated client, find its UUID and run the `update`
+   command from the previous procedure. If the client already has the `oidc_id`
+   mapper described below, continue to the sign-in steps.
 
 2. Add the `oidc_id` mapper to the client:
 
