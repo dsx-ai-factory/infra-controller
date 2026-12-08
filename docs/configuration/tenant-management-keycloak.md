@@ -721,9 +721,10 @@ default of on, which is what puts those realm roles into the token.
    Tenant's config file.
 
 5. Check the lifetime of the token `nicocli` stored. `exp` minus `iat` equals the
-   configured lifespan. The command reads `auth.oidc.token` from the config file and
-   decodes the payload. JWT segments use the URL-safe base64 alphabet, so `tr` converts it
-   and `awk` restores the padding before decoding:
+   issued lifetime in seconds, which Keycloak can shorten to fit the remaining
+   session time. The command reads `auth.oidc.token` from the Tenant config file.
+   JWT segments use the URL-safe base64 alphabet, so `tr` converts it and `awk`
+   restores the padding before decoding:
 
    ```bash
    TENANT_TOKEN=$(awk '$1 == "token:" {print $2}' ~/.nico/acme-corp.yaml)
