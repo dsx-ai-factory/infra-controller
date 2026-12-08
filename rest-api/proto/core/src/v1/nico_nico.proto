@@ -3562,7 +3562,7 @@ message ExpectedRackGroupMember {
   string id = 3;
   reserved 4;
   reserved "cartridge_index";
-  // Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+  // Optional rack-unit (U) position. Zero is valid.
   optional uint32 position = 5;
 }
 
