@@ -51,9 +51,7 @@ use libredfish::Redfish;
 pub use lockdown::BackendLockdown;
 pub use power::BackendPower;
 pub use secure_boot::BackendSecureBoot;
-pub use status::{
-    idrac_job, idrac_outcome, libredfish_operation_status, redfish_task, redfish_task_id,
-};
+pub use status::{idrac_job, idrac_outcome, libredfish_operation_status, redfish_task};
 pub use storage::BackendStorage;
 pub use super_nic::BackendSuperNic;
 
