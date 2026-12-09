@@ -172,6 +172,7 @@ impl RpcTryFrom<ManagedHostStateSnapshot> for Option<rpc::Instance> {
                     .map(|cert| BASE64_STANDARD.encode(cert.into_bytes()))
             }),
             nvlink_config_version: instance.nvlink_config_version.version_string(),
+            spx_config_version: instance.spx_config_version.version_string(),
         }))
     }
 }
