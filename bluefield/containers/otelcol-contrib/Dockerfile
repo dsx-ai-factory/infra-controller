@@ -32,14 +32,14 @@
 # its libraries are present (see journaldreceiver/examples/container/README.md
 # in opentelemetry-collector-contrib).
 
-ARG GO_VERSION=1.27.3
+ARG GO_IMAGE=golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
 ARG OTELCOL_VERSION=0.155.0
 ARG CRICTL_VERSION=1.34.0
 
 # ---------------------------------------------------------------------------
 # Builder (host-native Go, cross-compiles to arm64)
 # ---------------------------------------------------------------------------
-FROM golang:${GO_VERSION} AS builder
+FROM ${GO_IMAGE} AS builder
 
 ARG OTELCOL_VERSION
 
