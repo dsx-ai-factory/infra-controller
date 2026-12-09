@@ -201,13 +201,35 @@ pub(crate) fn configure(runner: Runner) {
     let _ = SHARED.set(runner);
 }
 
-/// The runner a check uses: the one the command line configured, else the defaults.
-#[allow(
-    dead_code,
-    reason = "the first check that runs a command on another host calls it"
-)]
+/// The runner a check uses: the one the command line configured, else the defaults. A test that
+/// runs a whole check sets its own with [`with_test_runner`].
 pub(crate) fn shared() -> Runner {
+    #[cfg(test)]
+    if let Some(runner) = TEST_RUNNER.with(|slot| slot.borrow().clone()) {
+        return runner;
+    }
     SHARED.get().cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RUNNER: std::cell::RefCell<Option<Runner>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `runner` as [`shared`] on this thread, so a test of a check does not depend on the
+/// one process-wide runner, which is set once.
+#[cfg(test)]
+pub(crate) fn with_test_runner<T>(runner: Runner, f: impl FnOnce() -> T) -> T {
+    /// Clears the override when `f` returns or panics, so a failed test leaves nothing behind.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RUNNER.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    TEST_RUNNER.with(|slot| *slot.borrow_mut() = Some(runner));
+    let _reset = Reset;
+    f()
 }
 
 /// The most of the output of `ssh -V` that is read.
@@ -853,6 +875,16 @@ mod tests {
 
     fn run_local(argv: &[&str]) -> Result<Output, RunError> {
         Runner::default().run(&Target::Local, argv, None)
+    }
+
+    /// A test that panics inside `with_test_runner` does not leave its runner for the next one.
+    #[test]
+    fn a_panic_clears_the_test_runner() {
+        let result = std::panic::catch_unwind(|| {
+            with_test_runner(Runner::default(), || panic!("a failing test"))
+        });
+        assert!(result.is_err());
+        assert!(TEST_RUNNER.with(|slot| slot.borrow().is_none()));
     }
 
     /// A stand-in `ssh`: a script in `dir` that runs `body`.
