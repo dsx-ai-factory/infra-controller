@@ -3889,6 +3889,7 @@ name = "carbide-spdm-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bmc-backend",
  "bmc-platform",
  "carbide-api-db",
