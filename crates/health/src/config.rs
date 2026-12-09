@@ -744,11 +744,27 @@ pub struct OtlpTargetConfig {
     /// Maximum number of entries waiting in each signal queue for this target.
     ///
     /// Logs and metrics have independent queues of this size. When a queue is
-    /// full, inserting a new identity drops its oldest entry. The active export
-    /// batch is bounded separately by `batch_size`. Defaults to 32,768 and must
-    /// be greater than zero.
+    /// full, inserting a new identity drops its oldest entry; the metric queue
+    /// drops the oldest entry of one shard, see `metric_queue_shards`. The
+    /// active export batch is bounded separately by `batch_size`. Defaults to
+    /// 32,768 and must be greater than zero.
     #[serde(default = "OtlpTargetConfig::default_queue_capacity")]
     pub queue_capacity: usize,
+
+    /// Number of independently locked shards that hold this target's metric
+    /// queue.
+    ///
+    /// Entries are assigned to shards by identity, so collectors on different
+    /// threads seldom wait for each other when they enqueue. Entries leave a
+    /// shard in arrival order, the shards are exported from in turn, and a
+    /// full queue drops the oldest entry of the new identity's shard. With one
+    /// shard the whole metric queue is exported in arrival order and drops its
+    /// oldest entry. Omit to use one shard for every 1,024 entries of
+    /// `queue_capacity`, at least one and at most 64. Must be greater than
+    /// zero and no greater than `queue_capacity`. The log queue is not
+    /// sharded.
+    #[serde(default)]
+    pub metric_queue_shards: Option<NonZeroUsize>,
 
     /// Maximum encoded size, in bytes, of one export request.
     ///
@@ -799,6 +815,8 @@ impl OtlpTargetConfig {
     pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 32_768;
     pub(crate) const DEFAULT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
     pub(crate) const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 4;
+    const DEFAULT_ENTRIES_PER_METRIC_QUEUE_SHARD: usize = 1024;
+    const DEFAULT_MAX_METRIC_QUEUE_SHARDS: usize = 64;
 
     fn default_batch_size() -> usize {
         512
@@ -806,6 +824,21 @@ impl OtlpTargetConfig {
 
     fn default_queue_capacity() -> usize {
         Self::DEFAULT_QUEUE_CAPACITY
+    }
+
+    /// The shard count of a metric queue whose `metric_queue_shards` is
+    /// omitted.
+    pub(crate) fn default_metric_queue_shards(queue_capacity: usize) -> NonZeroUsize {
+        let shards = (queue_capacity / Self::DEFAULT_ENTRIES_PER_METRIC_QUEUE_SHARD)
+            .min(Self::DEFAULT_MAX_METRIC_QUEUE_SHARDS);
+
+        NonZeroUsize::new(shards).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// The number of shards that hold this target's metric queue.
+    pub(crate) fn metric_queue_shard_count(&self) -> NonZeroUsize {
+        self.metric_queue_shards
+            .unwrap_or_else(|| Self::default_metric_queue_shards(self.queue_capacity))
     }
 
     fn default_max_request_bytes() -> usize {
@@ -829,6 +862,15 @@ impl OtlpTargetConfig {
 
         if self.queue_capacity == 0 {
             return Err(format!("{path}.queue_capacity must be greater than 0"));
+        }
+
+        if self
+            .metric_queue_shards
+            .is_some_and(|shards| shards.get() > self.queue_capacity)
+        {
+            return Err(format!(
+                "{path}.metric_queue_shards must not be greater than queue_capacity"
+            ));
         }
 
         if self.max_request_bytes == 0 {
@@ -3335,6 +3377,7 @@ mod tests {
             queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
             max_concurrent_exports: OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+            metric_queue_shards: None,
             flush_interval: Duration::from_secs(2),
             include_diagnostics: false,
             include_alert_details: false,
@@ -4235,6 +4278,37 @@ include_diagnostics = true
     }
 
     #[test]
+    fn metric_queue_shard_count_follows_the_setting_or_the_queue_capacity() {
+        value_scenarios!(run = |(queue_capacity, metric_queue_shards): (usize, usize)| {
+            OtlpTargetConfig {
+                queue_capacity,
+                metric_queue_shards: NonZeroUsize::new(metric_queue_shards),
+                ..otlp_target("http://site.example:4317")
+            }
+            .metric_queue_shard_count()
+            .get()
+        };
+            "omitted: one shard for every 1,024 entries" {
+                (1, 0) => 1,
+                (2047, 0) => 1,
+                (2048, 0) => 2,
+                (OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY, 0) => 32,
+            }
+
+            "omitted: at most 64 shards" {
+                (65 * 1024, 0) => 64,
+                (1_048_576, 0) => 64,
+            }
+
+            "configured" {
+                (OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY, 1) => 1,
+                (1_048_576, 256) => 256,
+                (16, 16) => 16,
+            }
+        );
+    }
+
+    #[test]
     fn otlp_target_list_parses_independent_settings() {
         let otlp: OtlpSinkConfig = Figment::new()
             .merge(Toml::string(
@@ -4246,6 +4320,7 @@ endpoint = "https://site.example:4317"
 endpoint = "https://central.example:4317"
 batch_size = 1024
 queue_capacity = 2048
+metric_queue_shards = 4
 flush_interval = "5s"
 include_diagnostics = true
 include_alert_details = true
@@ -4275,6 +4350,8 @@ reload_interval = "30s"
         assert_eq!(targets[0].flush_interval, Duration::from_secs(2));
         assert_eq!(targets[1].batch_size, 1024);
         assert_eq!(targets[1].queue_capacity, 2048);
+        assert_eq!(targets[0].metric_queue_shards, None);
+        assert_eq!(targets[1].metric_queue_shards, NonZeroUsize::new(4));
         assert_eq!(targets[1].flush_interval, Duration::from_secs(5));
         assert!(targets[1].include_diagnostics);
         assert!(!targets[0].include_alert_details);
@@ -4353,6 +4430,27 @@ reload_interval = "30s"
                 IndexedOtlpTarget {
                     index: 2,
                     target: OtlpTargetConfig {
+                        queue_capacity: 8,
+                        metric_queue_shards: NonZeroUsize::new(8),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => Yields(()),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 8,
+                        metric_queue_shards: NonZeroUsize::new(9),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => FailsWith(
+                    "sinks.otlp.targets[2].metric_queue_shards must not be greater than queue_capacity"
+                        .to_string()
+                ),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
                         max_request_bytes: 0,
                         ..otlp_target("http://site.example:4317")
                     },
@@ -4364,6 +4462,7 @@ reload_interval = "30s"
                     index: 2,
                     target: OtlpTargetConfig {
                         max_concurrent_exports: 0,
+                        metric_queue_shards: None,
                         ..otlp_target("http://site.example:4317")
                     },
                 } => FailsWith(
@@ -4546,6 +4645,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: false,
                             include_alert_details: false,
@@ -4588,6 +4688,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: true,
                             include_alert_details: false,
@@ -4610,6 +4711,7 @@ reload_interval = "30s"
                                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                                 max_concurrent_exports:
                                     OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                                metric_queue_shards: None,
                                 flush_interval: Duration::from_secs(2),
                                 include_diagnostics: false,
                                 include_alert_details: false,
@@ -4622,6 +4724,7 @@ reload_interval = "30s"
                                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                                 max_concurrent_exports:
                                     OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                                metric_queue_shards: None,
                                 flush_interval: Duration::from_secs(2),
                                 include_diagnostics: true,
                                 include_alert_details: false,
@@ -4672,6 +4775,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: false,
                             include_alert_details: false,

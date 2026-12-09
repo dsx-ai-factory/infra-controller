@@ -151,9 +151,20 @@ endpoint = "http://localhost:4317"
 batch_size = 512
 # Maximum entries waiting in each of this target's independent log and metric
 # queues. The oldest entry is dropped when a full queue receives a new event
-# identity. Must be greater than zero. Default: 32768. Changes require a service
-# restart.
+# identity; the metric queue drops the oldest entry of one shard, see
+# metric_queue_shards. Must be greater than zero. Default: 32768. Changes
+# require a service restart.
 queue_capacity = 32768
+# Number of independently locked shards that hold this target's metric queue.
+# Entries are assigned to shards by identity, so collectors on different threads
+# seldom wait for each other when they enqueue. Entries leave a shard in arrival
+# order, the shards are exported from in turn, and a full queue drops the oldest
+# entry of the new identity's shard. With 1 the whole metric queue is exported in
+# arrival order and drops its oldest entry. Must be greater than zero and no
+# greater than queue_capacity. Default: one shard for every 1024 entries of
+# queue_capacity, at least 1 and at most 64 (32 for the default capacity). The
+# log queue is not sharded. Changes require a service restart.
+# metric_queue_shards = 32
 # Maximum encoded size, in bytes, of one export request. A larger batch, or one
 # the target rejects with RESOURCE_EXHAUSTED, is split and sent in parts; a
 # single record is always sent on its own. Must be greater than zero. Default:
