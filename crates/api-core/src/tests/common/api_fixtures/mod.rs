@@ -23,6 +23,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bmc_backend::BmcConnector;
 use carbide_extension_service_controller::context::{
     ExtensionServiceStateHandlerServices, ServiceVpcRegistrationConfig,
@@ -239,6 +241,9 @@ pub(in crate::tests) struct TestEnvOverrides {
 
     pub(in crate::tests) nras_appraisal_status: Option<Arc<StdMutex<EarStatus>>>,
     pub(in crate::tests) nras_appraisal_error_details:
+        Option<Arc<StdMutex<Option<serde_json::Value>>>>,
+    /// None echoes each submitted nonce; a JSON null omits the returned nonce claim.
+    pub(in crate::tests) nras_appraisal_nonce_override:
         Option<Arc<StdMutex<Option<serde_json::Value>>>>,
     pub(in crate::tests) vpc_prefixes_drain_period: Option<chrono::Duration>,
     pub(in crate::tests) dhcp_lease_expiry_handling: Option<bool>,
@@ -1235,6 +1240,7 @@ pub(in crate::tests) async fn create_test_env_with_host_inband(db_pool: sqlx::Pg
 pub(in crate::tests) struct VerifierSimImpl {
     appraisal_status: Arc<StdMutex<EarStatus>>,
     appraisal_error_details: Arc<StdMutex<Option<serde_json::Value>>>,
+    appraisal_nonce_override: Arc<StdMutex<Option<serde_json::Value>>>,
 }
 
 #[async_trait::async_trait]
@@ -1248,28 +1254,33 @@ impl Verifier for VerifierSimImpl {
         _nras_config: &nras::Config,
         state: &VerifierResponseJwt,
     ) -> Result<EarClaims, NrasError> {
-        // The simulator passes submitted labels through its opaque response so each
-        // controller iteration receives the appraisal for the device it requested.
-        let labels: Vec<String> = serde_json::from_str(state.as_ref()).unwrap();
+        // Preserve each submitted label and nonce so the controller can bind the
+        // appraisal to the device and request it is processing.
+        let devices: Vec<(String, String)> = serde_json::from_str(state.as_ref()).unwrap();
         let status = match *self.appraisal_status.lock().unwrap() {
             EarStatus::Affirming => "affirming",
             EarStatus::Warning => "warning",
             EarStatus::Contraindicated => "contraindicated",
         };
         let error_details = self.appraisal_error_details.lock().unwrap().clone();
+        let nonce_override = self.appraisal_nonce_override.lock().unwrap().clone();
         // Omit optional attester data so controller tests also exercise sparse appraisals.
-        let submods: serde_json::Map<String, serde_json::Value> = labels
+        let submods: serde_json::Map<String, serde_json::Value> = devices
             .into_iter()
-            .map(|label| {
-                (
-                    label,
-                    serde_json::json!({
-                        "eat_profile": "simulated-ear",
-                        "ear_status": status,
-                        "ear_verifier_claims": {},
-                        "ear_nvidia_error_details": error_details,
-                    }),
-                )
+            .map(|(label, nonce)| {
+                let mut appraisal = serde_json::json!({
+                    "eat_profile": "simulated-ear",
+                    "ear_status": status,
+                    "ear_verifier_claims": {},
+                    "ear_nvidia_error_details": error_details,
+                });
+                // Fault injection changes only the returned claim, leaving the request intact.
+                match &nonce_override {
+                    Some(serde_json::Value::Null) => {}
+                    Some(value) => appraisal["eat_nonce"] = value.clone(),
+                    None => appraisal["eat_nonce"] = serde_json::json!(nonce),
+                }
+                (label, appraisal)
             })
             .collect();
         Ok(serde_json::from_value(serde_json::json!({
@@ -1298,8 +1309,14 @@ impl VerifierClient for VerifierClientSim {
         device_info: Vec<DeviceAttestationInfo>,
     ) -> Result<VerifierResponseJwt, NrasError> {
         // This test double bypasses cryptography; NRAS crate tests cover signatures.
-        let labels: Vec<_> = device_info.into_iter().map(|info| info.device_id).collect();
-        Ok(serde_json::to_string(&labels).unwrap().into())
+        let devices: Vec<_> = device_info
+            .into_iter()
+            .map(|info| {
+                let nonce = URL_SAFE_NO_PAD.encode(hex::decode(info.nonce).unwrap());
+                (info.device_id, nonce)
+            })
+            .collect();
+        Ok(serde_json::to_string(&devices).unwrap().into())
     }
 }
 
@@ -1688,6 +1705,9 @@ async fn create_test_env_with_overrides_inner(
             .unwrap_or_else(|| Arc::new(StdMutex::new(EarStatus::Affirming))),
         appraisal_error_details: overrides
             .nras_appraisal_error_details
+            .unwrap_or_else(|| Arc::new(StdMutex::new(None))),
+        appraisal_nonce_override: overrides
+            .nras_appraisal_nonce_override
             .unwrap_or_else(|| Arc::new(StdMutex::new(None))),
     };
 

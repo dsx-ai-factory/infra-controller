@@ -17,6 +17,8 @@
 
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bmc_backend::{
     BackendAttestation, BackendBmc, BackendEvidenceProgress, BackendPendingTask, BmcConnectError,
 };
@@ -799,6 +801,23 @@ impl StateHandler for SpdmAttestationStateHandler {
                 if processed_response.ear_status == EarStatus::Affirming
                     && device_result.ear_status == EarStatus::Affirming
                 {
+                    // Bind an affirming appraisal to this request before accepting it.
+                    // EAR device nonces encode the original bytes as unpadded Base64url.
+                    let expected_nonce = URL_SAFE_NO_PAD.encode(snapshot.nonce_bytes());
+                    if device_result
+                        .eat_nonce
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        != Some(expected_nonce.as_str())
+                    {
+                        // A result for another request cannot satisfy this job's attestation.
+                        return Ok(StateHandlerOutcome::transition(
+                            SpdmAttestationState::Failed(
+                                "NRAS response nonce does not match the attestation request"
+                                    .to_string(),
+                            ),
+                        ));
+                    }
                     Ok(StateHandlerOutcome::transition(
                         SpdmAttestationState::ApplyAppraisalPolicy,
                     ))
