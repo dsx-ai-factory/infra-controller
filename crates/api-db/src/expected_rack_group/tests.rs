@@ -203,7 +203,7 @@ fn group(id: &str) -> ExpectedRackGroup {
 }
 
 #[crate::sqlx_test]
-async fn legacy_members_require_positions_only_when_replaced(
+async fn members_can_be_replaced_without_positions(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool.txn_begin().await?;
@@ -223,13 +223,10 @@ async fn legacy_members_require_positions_only_when_replaced(
     update(&mut txn, &legacy).await?;
     let mut replacement = legacy.clone();
     replacement.racks[0].members[0].id = "replacement".into();
-    assert!(matches!(
-        update(&mut txn, &replacement).await,
-        Err(DatabaseError::InvalidArgument(_))
-    ));
+    update(&mut txn, &replacement).await?;
     assert_eq!(
-        find_by_rack_group_id(&mut txn, &legacy.rack_group_id).await?,
-        Some(legacy)
+        find_by_rack_group_id(&mut txn, &replacement.rack_group_id).await?,
+        Some(replacement.clone())
     );
     replacement.racks[0].members[0].position = Some(0);
     update(&mut txn, &replacement).await?;

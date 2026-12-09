@@ -24,7 +24,7 @@ var _ MappedNullable = &ExpectedRackGroupMember{}
 
 // ExpectedRackGroupMember External device identity; the case-sensitive tuple (type, manufacturer, id) is unique within a group.
 type ExpectedRackGroupMember struct {
-	// Rack-unit (U) position, or null for a legacy member without a position.
+	// Rack-unit (U) position, or null when unknown.
 	Position NullableUint32 `json:"position,omitempty"`
 	// Case-sensitive REST rack component type. NVSwitch maps to Switch in Core.
 	Type string `json:"type"`

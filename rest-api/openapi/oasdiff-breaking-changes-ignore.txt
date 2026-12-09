@@ -703,12 +703,6 @@ API PUT /v2/org/{org}/nico/firmware-config/host the `ordering/items/` response's
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `200` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `201` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
 
-# RackGroup members use rack U position instead of cartridgeIndex.
-API POST /v2/org/{org}/nico/expected-rack-group added the new required request property `racks/items/members/items/position`
-API PUT /v2/org/{org}/nico/expected-rack-group added the new required request property `expectedRackGroups/items/racks/items/members/items/position`
-API PUT /v2/org/{org}/nico/expected-rack-group/all added the new required request property `expectedRackGroups/items/racks/items/members/items/position`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added the new required request property `racks/items/members/items/position`
-
 # Response pointer fields already serialize null when unset; align the OpenAPI contracts across oasdiff v1.21 and v1.27.
 API GET /v2/org/{org}/nico/audit added `#/components/schemas/User, subschema #2` to the `items/user` response property `oneOf` list for the response status `200`
 API GET /v2/org/{org}/nico/audit/{auditEntryId} added `#/components/schemas/User, subschema #2` to the `user` response property `oneOf` list for the response status `200`
