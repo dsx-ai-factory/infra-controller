@@ -70,6 +70,10 @@ tests:
     set:
       certificate:
         enabled: false
+      # Without an issued certificate there is no ca.crt to verify callers
+      # against, which the default mode refuses to start without.
+      authorization:
+        mode: DISABLED
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args

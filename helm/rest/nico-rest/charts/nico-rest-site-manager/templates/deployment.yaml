@@ -18,12 +18,21 @@
 {{- if and .Values.authorization.clientCaSecretName .Values.authorization.clientCaFile }}
 {{- fail "authorization.clientCaSecretName and clientCaFile are mutually exclusive" }}
 {{- end }}
-{{- $clientCaFile := ternary "/etc/client-ca/ca.crt" .Values.authorization.clientCaFile (not (empty .Values.authorization.clientCaSecretName)) }}
-{{- if and (ne .Values.authorization.mode "DISABLED") (empty $clientCaFile) }}
-{{- fail (printf "authorization.mode %s needs authorization.clientCaSecretName or authorization.clientCaFile to verify callers, or DISABLED to serve them unauthenticated" .Values.authorization.mode) }}
+{{/*
+The callers are signed by global.certificate.issuerRef, the same issuer that
+signs this listener, so the ca.crt beside the serving certificate in /etc/tls
+already verifies them and needs no Secret of its own. Only usable while this
+chart issues that certificate; a Secret supplied from outside need not carry a
+ca.crt at all. Either authorization value overrides it.
+*/}}
+{{- $clientCaFile := .Values.authorization.clientCaFile }}
+{{- if .Values.authorization.clientCaSecretName }}
+{{- $clientCaFile = "/etc/client-ca/ca.crt" }}
+{{- else if and (empty $clientCaFile) .Values.certificate.enabled }}
+{{- $clientCaFile = "/etc/tls/ca.crt" }}
 {{- end }}
-{{- if and (eq .Values.authorization.mode "ENFORCE") (empty .Values.authorization.allowedIdentities) }}
-{{- fail "authorization.mode ENFORCE needs at least one authorization.allowedIdentities entry" }}
+{{- if and (ne .Values.authorization.mode "DISABLED") (empty $clientCaFile) }}
+{{- fail (printf "authorization.mode %s needs authorization.clientCaSecretName or authorization.clientCaFile to verify callers, since certificate.enabled is false and the chart has no issued CA to fall back on, or DISABLED to serve them unauthenticated" .Values.authorization.mode) }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -86,7 +95,7 @@ spec:
             - name: SITE_AUTH_MODE
               value: {{ .Values.authorization.mode | quote }}
             - name: SITE_AUTH_ALLOWED_IDENTITIES
-              value: {{ join "," .Values.authorization.allowedIdentities | quote }}
+              value: {{ include "nico-rest-site-manager.allowedIdentities" . | fromYamlArray | join "," | quote }}
             - name: SITE_AUTH_CLIENT_CA_FILE
               value: {{ $clientCaFile | quote }}
           {{- with .Values.extraEnv }}

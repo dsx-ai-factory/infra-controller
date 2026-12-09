@@ -10,11 +10,24 @@ metadata:
     {{- include "nico-rest-workflow.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- if .Values.secrets.dbCreds }}
     {{- $config := deepCopy .Values.config -}}
+    {{- if .Values.secrets.dbCreds -}}
     {{- $_ := set $config.db "passwordPath" "/var/secrets/db/password" -}}
     {{- $_ := unset $config.db "password" -}}
+    {{- end -}}
+    {{- /*
+    Server trust and client identity are mounted from separate Secrets, so a
+    worker can verify Site Manager without presenting an identity to it. The
+    paths come from config.siteManager.tls and both deployments mount each
+    Secret where they point. When client identity is disabled, these two paths
+    are omitted.
+    */ -}}
+    {{- $tls := (default dict (get (default dict $config.siteManager) "tls")) -}}
+    {{- if and $tls (not .Values.clientCertificate.enabled) -}}
+    {{- $_ := unset $tls "certPath" -}}
+    {{- $_ := unset $tls "keyPath" -}}
+    {{- if not $tls -}}
+    {{- $_ := unset $config.siteManager "tls" -}}
+    {{- end -}}
+    {{- end -}}
     {{- $config | toYaml | nindent 4 }}
-    {{- else }}
-    {{- .Values.config | toYaml | nindent 4 }}
-    {{- end }}

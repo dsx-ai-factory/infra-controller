@@ -48,7 +48,7 @@ func rejectingIdentity(ran *bool) echo.MiddlewareFunc {
 	}
 }
 
-func TestInitSiteManagerServerRouteGating(t *testing.T) {
+func TestInitSiteManagerServer(t *testing.T) {
 	systemRoutes := []api.Route{
 		{Path: "/healthz", Method: http.MethodGet, Handler: okHandler{}},
 	}
@@ -60,6 +60,9 @@ func TestInitSiteManagerServerRouteGating(t *testing.T) {
 	tests := []struct {
 		name string
 		path string
+		// withoutAuthorizer builds the server with no identity middleware to
+		// apply, as a deployment that has no client CA yet does.
+		withoutAuthorizer bool
 		// wantIdentity is whether the identity middleware gates the route.
 		wantIdentity bool
 	}{
@@ -76,12 +79,21 @@ func TestInitSiteManagerServerRouteGating(t *testing.T) {
 			name: "system route stays open to probes",
 			path: "/healthz",
 		},
+		{
+			name:              "gated route is served when there is no authorizer",
+			path:              "/v1/site",
+			withoutAuthorizer: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var ran bool
-			e := InitSiteManagerServer(metricsNamespace(), systemRoutes, siteRoutes, rejectingIdentity(&ran))
+			var identity echo.MiddlewareFunc
+			if !tt.withoutAuthorizer {
+				identity = rejectingIdentity(&ran)
+			}
+			e := InitSiteManagerServer(metricsNamespace(), systemRoutes, siteRoutes, identity)
 
 			method := http.MethodPost
 			if tt.path == "/healthz" {
@@ -100,24 +112,9 @@ func TestInitSiteManagerServerRouteGating(t *testing.T) {
 	}
 }
 
-func TestInitSiteManagerServerWithoutIdentity(t *testing.T) {
-	siteRoutes := []api.Route{
-		{Name: "gated", Path: "/v1/site", Method: http.MethodPost, Handler: okHandler{}, RequireIdentity: true},
-	}
-
-	// Without an authorizer the gated route is served unauthenticated, which
-	// is the behavior of a deployment that has no client CA yet.
-	e := InitSiteManagerServer(metricsNamespace(), nil, siteRoutes, nil)
-
-	rec := httptest.NewRecorder()
-	e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/site", nil))
-
-	assert.Equal(t, http.StatusNoContent, rec.Code)
-}
-
-// TestSiteRoutesRequireIdentity pins which of the production Site routes are
-// reachable without a client certificate.
-func TestSiteRoutesRequireIdentity(t *testing.T) {
+// TestNewSiteRoutes pins which of the production Site routes are reachable
+// without a client certificate.
+func TestNewSiteRoutes(t *testing.T) {
 	open := map[string]bool{}
 	for _, route := range api.NewSiteRoutes(nil, 0, nil) {
 		require.NotContains(t, open, route.Name, "duplicate route name")

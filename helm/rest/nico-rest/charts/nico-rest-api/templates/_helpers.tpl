@@ -28,6 +28,15 @@ app.kubernetes.io/component: api
 {{ .Values.global.image.repository }}/{{ .Values.image.name }}:{{ .Values.global.image.tag }}
 {{- end }}
 
+{{/*
+The SPIFFE identity this service presents to Site Manager, which authorizes its
+callers by the workload URI in their client certificate. Derived from the
+shared trust domain so it matches the allowlist the parent chart builds.
+*/}}
+{{- define "nico-rest-api.clientIdentity" -}}
+{{- default (printf "spiffe://%s/%s/sa/%s" (default "nico.local" (.Values.global.spiffe | default dict).trustDomain) (include "nico-rest-api.namespace" .) (include "nico-rest-api.name" .)) .Values.clientCertificate.spiffeID -}}
+{{- end -}}
+
 {{- define "nico-rest-api.validateAuth" -}}
 {{- if and (not .Values.config.keycloak.enabled) (not .Values.config.issuers) -}}
 {{- fail "Either keycloak must be enabled or at least one JWT issuer must be configured in config.issuers" -}}

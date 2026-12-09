@@ -12,11 +12,25 @@ metadata:
     {{- include "nico-rest-api.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- if .Values.secrets.dbCreds }}
     {{- $config := deepCopy .Values.config -}}
+    {{- if .Values.secrets.dbCreds -}}
     {{- $_ := set $config.db "passwordPath" "/var/secrets/db/password" -}}
     {{- $_ := unset $config.db "password" -}}
+    {{- end -}}
+    {{- /*
+    Server trust and client identity are mounted from separate Secrets, so a
+    deployment can verify Site Manager without presenting an identity to it.
+    Disabling the site manager or the client identity will result in these
+    being omitted.
+    */ -}}
+    {{- $tls := (default dict (get (default dict $config.siteManager) "tls")) -}}
+    {{- if and $tls (not .Values.config.siteManager.enabled) -}}
+    {{- $_ := unset $config.siteManager "tls" -}}
+    {{- else if and $tls (not .Values.clientCertificate.enabled) -}}
+    {{- $_ := unset $tls "certPath" -}}
+    {{- $_ := unset $tls "keyPath" -}}
+    {{- if not $tls -}}
+    {{- $_ := unset $config.siteManager "tls" -}}
+    {{- end -}}
+    {{- end -}}
     {{- $config | toYaml | nindent 4 }}
-    {{- else }}
-    {{- .Values.config | toYaml | nindent 4 }}
-    {{- end }}

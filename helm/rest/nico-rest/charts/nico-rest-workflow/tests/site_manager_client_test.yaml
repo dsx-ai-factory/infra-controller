@@ -1,0 +1,311 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: workflow identity for Site Manager
+templates:
+  - client-certificate.yaml
+  - configmap.yaml
+  - deployment-cloud-worker.yaml
+  - deployment-site-worker.yaml
+release:
+  namespace: nico-rest
+set:
+  # Provided by the nico-rest parent chart at render time; set here so the
+  # Deployment and Certificate templates render standalone under
+  # helm-unittest. The issuerRef is the one the parent supplies.
+  global.image.repository: nvcr.io/example
+  global.image.tag: test
+  global.image.pullPolicy: IfNotPresent
+  global.imagePullSecrets: []
+  global.certificate.issuerRef:
+    name: nico-rest-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+tests:
+  - it: issues a client-only SPIFFE certificate
+    template: client-certificate.yaml
+    asserts:
+      - equal:
+          path: spec.secretName
+          value: nico-rest-workflow-client-tls
+      - equal:
+          path: spec.usages
+          value: [client auth]
+      - equal:
+          path: spec.uris
+          value: [spiffe://nico.local/nico-rest/sa/nico-rest-workflow]
+      - equal:
+          path: spec.issuerRef
+          value: {name: nico-rest-ca-issuer, kind: ClusterIssuer, group: cert-manager.io}
+
+  - it: derives the identity from the shared trust domain
+    template: client-certificate.yaml
+    set:
+      global.spiffe.trustDomain: example.test
+    asserts:
+      - equal:
+          path: spec.uris
+          value: [spiffe://example.test/nico-rest/sa/nico-rest-workflow]
+
+  - it: takes an explicit identity verbatim
+    template: client-certificate.yaml
+    set:
+      clientCertificate.spiffeID: spiffe://nico.local/nico-rest/sa/other
+    asserts:
+      - equal:
+          path: spec.uris
+          value: [spiffe://nico.local/nico-rest/sa/other]
+
+  # The config names files the deployments project, so the two move together.
+  - it: points the client at the mounted identity and trust
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'siteManager:\n  svcEndpoint: [^\n]+\n  tls:\n    caPath: /var/secrets/site-manager-ca/ca.crt\n    certPath: /var/secrets/site-manager-client/tls.crt\n    keyPath: /var/secrets/site-manager-client/tls.key'
+
+  # Only the cloud worker configures a Site Manager client, so it is the only
+  # one given an identity to present.
+  - it: projects the identity into the cloud worker
+    template: deployment-cloud-worker.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: site-manager-client
+            mountPath: /var/secrets/site-manager-client
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-client
+            secret:
+              secretName: nico-rest-workflow-client-tls
+              items:
+                - key: tls.crt
+                  path: tls.crt
+                - key: tls.key
+                  path: tls.key
+
+  # The site worker runs the same binary but configures no Site Manager
+  # client, so neither path is ever read there and neither Secret is mounted.
+  - it: mounts no Site Manager material into the site worker
+    template: deployment-site-worker.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-client
+            secret:
+              secretName: nico-rest-workflow-client-tls
+              items:
+                - key: tls.crt
+                  path: tls.crt
+                - key: tls.key
+                  path: tls.key
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: site-manager-client
+            mountPath: /var/secrets/site-manager-client
+            readOnly: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-ca
+            secret:
+              secretName: ca-signing-secret
+              items:
+                - key: tls.crt
+                  path: ca.crt
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: site-manager-ca
+            mountPath: /var/secrets/site-manager-ca
+            readOnly: true
+
+  # One setting drives both the config and the mount, so an operator who
+  # repoints a path does not have to touch either deployment to match.
+  - it: mounts each Secret where the configured paths point
+    set:
+      config.siteManager.tls.caPath: /etc/pki/trust/site-manager.pem
+      config.siteManager.tls.certPath: /etc/pki/identity/client.pem
+      config.siteManager.tls.keyPath: /etc/pki/identity/client-key.pem
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: site-manager-ca
+            mountPath: /etc/pki/trust
+            readOnly: true
+        template: deployment-cloud-worker.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-ca
+            secret:
+              secretName: ca-signing-secret
+              items:
+                - key: tls.crt
+                  path: site-manager.pem
+        template: deployment-cloud-worker.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: site-manager-client
+            mountPath: /etc/pki/identity
+            readOnly: true
+        template: deployment-cloud-worker.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-client
+            secret:
+              secretName: nico-rest-workflow-client-tls
+              items:
+                - key: tls.crt
+                  path: client.pem
+                - key: tls.key
+                  path: client-key.pem
+        template: deployment-cloud-worker.yaml
+
+  # The CA comes from the issuer's own Secret, not from the client Secret, and
+  # only the certificate is projected so the signing key stays put.
+  - it: mounts the server CA from its own Secret
+    template: deployment-cloud-worker.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: site-manager-ca
+            mountPath: /var/secrets/site-manager-ca
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-ca
+            secret:
+              secretName: ca-signing-secret
+              items:
+                - key: tls.crt
+                  path: ca.crt
+
+  - it: takes an overridden server CA Secret
+    template: deployment-cloud-worker.yaml
+    set:
+      siteManagerCa.secretName: other-ca
+      siteManagerCa.key: ca.crt
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-ca
+            secret:
+              secretName: other-ca
+              items:
+                - key: ca.crt
+                  path: ca.crt
+
+  # Verifying the endpoint does not depend on presenting an identity to it, so
+  # the CA stays configured when no client certificate is issued.
+  - it: keeps the server CA when no client certificate is issued
+    set:
+      clientCertificate.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: client-certificate.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n    caPath: /var/secrets/site-manager-ca/ca.crt'
+        template: configmap.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '/var/secrets/site-manager-client'
+        template: configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-client
+            secret:
+              secretName: nico-rest-workflow-client-tls
+        template: deployment-cloud-worker.yaml
+
+  # An operator who injects the bundle another way names it themselves, so the
+  # chart neither mounts a Secret nor overwrites that path.
+  - it: mounts no CA when the Secret is cleared
+    set:
+      siteManagerCa.secretName: ""
+      config.siteManager.tls.caPath: /etc/ssl/certs/ca-bundle.crt
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n    caPath: /etc/ssl/certs/ca-bundle.crt'
+        template: configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-ca
+          any: true
+        template: deployment-cloud-worker.yaml
+
+  # Emptying the paths is how a deployment opts out of TLS entirely; the
+  # service reads that as unverified and unidentified rather than as a missing
+  # file. A null would not do it, since Helm restores the chart defaults.
+  - it: mounts nothing and names nothing when the paths are emptied
+    set:
+      siteManagerCa.secretName: ""
+      clientCertificate.enabled: false
+      config.siteManager.tls.caPath: ""
+      config.siteManager.tls.certPath: ""
+      config.siteManager.tls.keyPath: ""
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '/var/secrets/site-manager'
+        template: configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-ca
+          any: true
+        template: deployment-cloud-worker.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: site-manager-client
+          any: true
+        template: deployment-cloud-worker.yaml
+
+  # The operator mounted these themselves, so the chart defaults must not
+  # replace them.
+  - it: preserves explicit TLS paths
+    set:
+      config.siteManager.tls.caPath: /etc/pki/site-manager/ca.crt
+      config.siteManager.tls.certPath: /etc/pki/site-manager/tls.crt
+      config.siteManager.tls.keyPath: /etc/pki/site-manager/tls.key
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  tls:\n    caPath: /etc/pki/site-manager/ca.crt\n    certPath: /etc/pki/site-manager/tls.crt\n    keyPath: /etc/pki/site-manager/tls.key'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '/var/secrets/site-manager'
+
+  # The database password is injected into the same deep copy of the config.
+  - it: keeps the database password path alongside the client TLS paths
+    set:
+      secrets.dbCreds: db-creds
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'passwordPath: /var/secrets/db/password'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  password:'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n    caPath: /var/secrets/site-manager-ca/ca.crt'

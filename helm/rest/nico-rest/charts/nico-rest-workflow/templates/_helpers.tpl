@@ -21,6 +21,66 @@ app.kubernetes.io/name: nico-rest-workflow
 {{ .Values.global.image.repository }}/{{ .Values.image.name }}:{{ .Values.global.image.tag }}
 {{- end }}
 
+{{/*
+The SPIFFE identity this service presents to Site Manager, which authorizes its
+callers by the workload URI in their client certificate. Derived from the
+shared trust domain so it matches the allowlist the parent chart builds.
+*/}}
+{{- define "nico-rest-workflow.clientIdentity" -}}
+{{- default (printf "spiffe://%s/%s/sa/%s" (default "nico.local" (.Values.global.spiffe | default dict).trustDomain) (include "nico-rest-workflow.namespace" .) (include "nico-rest-workflow.name" .)) .Values.clientCertificate.spiffeID -}}
+{{- end -}}
+
+{{/*
+Server trust and client identity come from separate Secrets, so a deployment
+can verify Site Manager without presenting an identity to it. Both are mounted
+only into the cloud worker: it is the one that configures a Site Manager
+client, and the site worker runs the same binary without ever reading either
+path.
+*/}}
+{{- define "nico-rest-workflow.siteManagerCaVolumeMount" -}}
+{{- if .Values.siteManagerCa.secretName -}}
+- name: site-manager-ca
+  mountPath: {{ dir .Values.config.siteManager.tls.caPath }}
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "nico-rest-workflow.siteManagerCaVolume" -}}
+{{- if .Values.siteManagerCa.secretName -}}
+# The CA that signs Site Manager's listener, which is what verifies that
+# endpoint. Only the certificate is projected.
+- name: site-manager-ca
+  secret:
+    secretName: {{ .Values.siteManagerCa.secretName }}
+    items:
+      - key: {{ .Values.siteManagerCa.key }}
+        path: {{ base .Values.config.siteManager.tls.caPath }}
+{{- end }}
+{{- end -}}
+
+{{- define "nico-rest-workflow.siteManagerClientVolumeMount" -}}
+{{- if .Values.clientCertificate.enabled -}}
+- name: site-manager-client
+  mountPath: {{ dir .Values.config.siteManager.tls.certPath }}
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "nico-rest-workflow.siteManagerClientVolume" -}}
+{{- if .Values.clientCertificate.enabled -}}
+# This service's identity for Site Manager, under the names
+# config.siteManager.tls reads.
+- name: site-manager-client
+  secret:
+    secretName: {{ .Values.clientCertificate.secretName }}
+    items:
+      - key: tls.crt
+        path: {{ base .Values.config.siteManager.tls.certPath }}
+      - key: tls.key
+        path: {{ base .Values.config.siteManager.tls.keyPath }}
+{{- end }}
+{{- end -}}
+
 {{- define "nico-rest-workflow.dbCredsVolumeMount" -}}
 {{- if .Values.secrets.dbCreds }}
 - name: db-creds
