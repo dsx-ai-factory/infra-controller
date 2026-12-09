@@ -684,10 +684,17 @@ func (mv ManageVpc) UpdateVpcMetadata(ctx context.Context, siteID uuid.UUID, tc 
 		TaskQueue: queue.SiteTaskQueue,
 	}
 
+	var ifVersionMatch *string
+	controllerVersion := controllerVpc.GetVersion()
+	if controllerVersion != "" {
+		ifVersionMatch = &controllerVersion
+	}
+
 	// Carry the persisted NSG and default NVLink Logical Partition associations
 	// while syncing metadata because Core treats omitted fields as detachment.
 	updateVpcRequest := &corev1.VpcUpdateRequest{
 		Id:                              &corev1.VpcId{Value: vpc.ID.String()},
+		IfVersionMatch:                  ifVersionMatch,
 		NetworkSecurityGroupId:          vpc.NetworkSecurityGroupID,
 		DefaultNvlinkLogicalPartitionId: vpc.ToProto().GetConfig().GetDefaultNvlinkLogicalPartitionId(),
 		Metadata: &corev1.Metadata{

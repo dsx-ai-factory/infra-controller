@@ -385,8 +385,7 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 
 	var vpc *cdbm.Vpc
 	var ssd *cdbm.StatusDetail
-	controllerVpc := &corev1.Vpc{}
-	controllerVpcModel := &cdbm.Vpc{}
+	var statusDetails []cdbm.StatusDetail
 
 	// timeoutResp signals a post-rollback handler so TerminateWorkflow runs
 	// after the DB transaction unwinds.
@@ -480,6 +479,7 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		wid := we.GetID()
 		logger.Info().Str("Workflow ID", wid).Msg("executed synchronous create VPC workflow")
 
+		controllerVpc := &corev1.Vpc{}
 		wferr = we.Get(wfCtx, controllerVpc)
 		if wferr != nil {
 			var timeoutErr *tp.TimeoutError
@@ -498,6 +498,8 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		}
 		vpcCreatedInCore = true
 
+		statusDetails = []cdbm.StatusDetail{*ssd}
+		controllerVpcModel := &cdbm.Vpc{}
 		controllerVpcModel.FromProto(controllerVpc)
 		if controllerVpcModel.RoutingProfile != nil {
 			updatedVpc, derr := vpcDAO.Update(ctx, tx, cdbm.VpcUpdateInput{
@@ -509,6 +511,42 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to persist Core-resolved VPC routing profile", nil)
 			}
 			vpc = updatedVpc
+		}
+
+		activeVni := controllerVpcModel.ActiveVni
+		effectiveRoutingProfile := controllerVpcModel.EffectiveRoutingProfile
+		if activeVni != nil || effectiveRoutingProfile != nil {
+			uvpcInput := cdbm.VpcUpdateInput{
+				VpcID:                   vpc.ID,
+				ActiveVni:               activeVni,
+				EffectiveRoutingProfile: effectiveRoutingProfile,
+			}
+			if activeVni != nil {
+				uvpcInput.Status = cutil.GetPtr(cdbm.VpcStatusReady)
+			}
+			updatedVpc, derr := vpcDAO.Update(ctx, tx, uvpcInput)
+			if derr != nil {
+				logger.Error().Err(derr).Msg("error persisting controller-reported VPC VNI and effective routing profile")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to persist controller-reported VPC state", nil)
+			}
+			vpc = updatedVpc
+
+			if activeVni != nil {
+				readySsd, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{
+					EntityID: vpc.ID.String(),
+					Status:   cdbm.VpcStatusReady,
+					Message:  cutil.GetPtr("VPC is ready for use"),
+				})
+				if derr != nil {
+					logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for VPC", nil)
+				}
+				if readySsd == nil {
+					logger.Error().Msg("Status Detail DB entry not returned from Create")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to get new Status Detail for VPC", nil)
+				}
+				statusDetails = append(statusDetails, *readySsd)
+			}
 		}
 
 		logger.Info().Str("Workflow ID", wid).Msg("completed synchronous create VPC workflow")
@@ -533,40 +571,6 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		// Core may have committed the VPC before the wait timed out, so keep any
 		// newly created DPS resource group rather than deleting a live VPC's group.
 		return timeoutResp()
-	}
-
-	statusDetails := []cdbm.StatusDetail{*ssd}
-
-	// Make a best-effort attempt to cache the remaining controller-reported
-	// state for the response. The resolved routing profile was committed above.
-	activeVni := controllerVpcModel.ActiveVni
-	effectiveRoutingProfile := controllerVpcModel.EffectiveRoutingProfile
-	if activeVni != nil || effectiveRoutingProfile != nil {
-		uvpcInput := cdbm.VpcUpdateInput{
-			VpcID:                   vpc.ID,
-			ActiveVni:               activeVni,
-			EffectiveRoutingProfile: effectiveRoutingProfile,
-		}
-		if activeVni != nil {
-			uvpcInput.Status = cutil.GetPtr(cdbm.VpcStatusReady)
-		}
-		updatedVpc, err := vpcDAO.Update(ctx, nil, uvpcInput)
-		if err != nil {
-			logger.Error().Err(err).Msg("error while caching controller-reported VPC VNI and effective routing profile")
-		} else {
-			vpc = updatedVpc
-
-			if activeVni != nil {
-				ssd, err = sdDAO.Create(ctx, nil, cdbm.StatusDetailCreateInput{EntityID: vpc.ID.String(), Status: cdbm.VpcStatusReady, Message: cutil.GetPtr("VPC is ready for use")})
-				if err != nil {
-					logger.Error().Err(err).Msg("error creating Status Detail DB entry")
-				} else if ssd == nil {
-					logger.Error().Err(err).Msg("unexpected nil Status Detail returned from DB")
-				} else {
-					statusDetails = append(statusDetails, *ssd)
-				}
-			}
-		}
 	}
 
 	apiVpc := model.NewAPIVpc(*vpc, statusDetails, tenantCanViewEffectiveRoutingProfile)
