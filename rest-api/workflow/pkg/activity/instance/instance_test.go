@@ -4753,12 +4753,42 @@ func TestManageInstance_UpdateInstanceMetadata(t *testing.T) {
 		PowerProfile: cutil.GetPtr("high-performance"),
 	}
 
+	promotedConfig := proto.Clone(fullConfig).(*corev1.InstanceConfig)
+	promotedConfig.Network = &corev1.InstanceNetworkConfig{
+		Interfaces: []*corev1.InstanceInterfaceConfig{
+			fullConfig.Network.Interfaces[0],
+			{
+				FunctionType:      corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+				VirtualFunctionId: cutil.GetPtr(uint32(1)),
+				NetworkSegmentId:  &corev1.NetworkSegmentId{Value: uuid.NewString()},
+			},
+		},
+	}
+
+	syncedNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_SYNCED,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_SYNCED,
+		},
+	}
+
+	pendingNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_PENDING,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_PENDING,
+		},
+	}
+
 	tests := []struct {
 		name                   string
 		dbDescription          *string
 		dbLabels               map[string]string
 		configVersion          string
 		reportedConfig         *corev1.InstanceConfig
+		reportedStatus         *corev1.InstanceStatus
+		expectDeferred         bool
+		followUpConfig         *corev1.InstanceConfig
+		followUpStatus         *corev1.InstanceStatus
 		expectedConfig         *corev1.InstanceConfig
 		expectedIfVersionMatch *string
 	}{
@@ -4768,12 +4798,31 @@ func TestManageInstance_UpdateInstanceMetadata(t *testing.T) {
 			dbLabels:               map[string]string{"env": "prod"},
 			configVersion:          "V5-T1761856992374052",
 			reportedConfig:         fullConfig,
+			reportedStatus:         syncedNetworkStatus,
 			expectedConfig:         fullConfig,
 			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
 		},
 		{
 			name:           "omits IfVersionMatch and defaults nil Config when absent",
 			expectedConfig: &corev1.InstanceConfig{},
+		},
+		{
+			name:                   "defers staged network snapshot until Network reports SYNCED with promoted Interfaces",
+			dbDescription:          cutil.GetPtr("updated-description"),
+			dbLabels:               map[string]string{"env": "prod"},
+			configVersion:          "V5-T1761856992374052",
+			reportedConfig:         fullConfig,
+			reportedStatus:         pendingNetworkStatus,
+			expectDeferred:         true,
+			followUpConfig:         promotedConfig,
+			followUpStatus:         syncedNetworkStatus,
+			expectedConfig:         promotedConfig,
+			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
+		},
+		{
+			name:           "defers metadata sync when Network config is present without Network status",
+			reportedConfig: fullConfig,
+			expectDeferred: true,
 		},
 	}
 
@@ -4804,6 +4853,7 @@ func TestManageInstance_UpdateInstanceMetadata(t *testing.T) {
 				Id:            &corev1.InstanceId{Value: fx.instance.ControllerInstanceID.String()},
 				ConfigVersion: tt.configVersion,
 				Config:        tt.reportedConfig,
+				Status:        tt.reportedStatus,
 				Metadata: &corev1.Metadata{
 					Name:        "stale-site-name",
 					Description: "stale-site-description",
@@ -4813,9 +4863,20 @@ func TestManageInstance_UpdateInstanceMetadata(t *testing.T) {
 				},
 			}
 
+			temporalClient := &tmocks.Client{}
+			if tt.expectDeferred {
+				err := fx.manager.UpdateInstanceMetadata(ctx, fx.site.ID, temporalClient, fx.instance.ID, controllerInstance)
+				require.NoError(t, err)
+				temporalClient.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				if tt.followUpConfig == nil {
+					return
+				}
+				controllerInstance.Config = tt.followUpConfig
+				controllerInstance.Status = tt.followUpStatus
+			}
+
 			workflowRun := &tmocks.WorkflowRun{}
 			workflowRun.On("GetID").Return("test-workflow-id")
-			temporalClient := &tmocks.Client{}
 			var capturedRequest *corev1.InstanceConfigUpdateRequest
 			temporalClient.Mock.On(
 				"ExecuteWorkflow",

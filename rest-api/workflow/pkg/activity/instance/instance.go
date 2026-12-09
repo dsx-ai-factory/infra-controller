@@ -2149,6 +2149,18 @@ func (mi ManageInstance) UpdateInstanceMetadata(ctx context.Context, siteID uuid
 
 	logger.Info().Msg("starting activity")
 
+	// Core stages Ethernet Interface updates in update_network_config_request while
+	// advancing ConfigVersion, so Config.Network still reports the old Interfaces until
+	// the state machine promotes them and advances NetworkConfigVersion without changing
+	// ConfigVersion. Defer metadata sync until Status.Network reports SYNCED so a delayed
+	// snapshot cannot pass IfVersionMatch and roll back the promoted Interfaces.
+	networkStatus := controllerInstance.GetStatus().GetNetwork()
+	if (networkStatus != nil && networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED) ||
+		(controllerInstance.GetConfig().GetNetwork() != nil && networkStatus == nil) {
+		logger.Info().Msg("deferring Instance metadata update while network configuration is unsynced")
+		return nil
+	}
+
 	instanceDAO := cdbm.NewInstanceDAO(mi.dbSession)
 	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, nil, false)
 	if err != nil {
