@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use carbide_instrument::Instrumentation;
@@ -36,13 +37,13 @@ pub(super) struct ExploredEndpointCandidates<'a> {
 impl<'a> ExploredEndpointCandidates<'a> {
     pub(super) fn new(
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &'a HashMap<IpAddr, ExploredEndpoint>,
         suppressions: &SiteExplorerSuppressions,
         instrumentation: &Instrumentation,
     ) -> Self {
         let mut stale_endpoints = Vec::new();
-        let mut candidates: Vec<Candidate<'_>> =
-            Vec::with_capacity(index.explored_endpoints().len());
-        for (address, endpoint) in index.explored_endpoints() {
+        let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(explored_endpoints.len());
+        for (address, endpoint) in explored_endpoints {
             match index.underlay_interface(address) {
                 Some(iface) => {
                     if suppressions.should_skip_periodic_probe(

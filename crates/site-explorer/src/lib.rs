@@ -1072,15 +1072,28 @@ impl SiteExplorer {
             "update_explored_endpoints_preallocate",
             reconcile_start.elapsed(),
         );
+        let report_load_start = Instant::now();
+        let explored_endpoints =
+            db::explored_endpoints::find_all(&self.database_connection).await?;
+        let report_load_duration = report_load_start.elapsed();
         let (expected_endpoint_index, load_metrics) =
             ExploredEndpointIndex::load(&self.database_connection, expected).await?;
-        metrics.record_endpoint_index_load(load_metrics);
+        metrics.record_endpoint_index_load(
+            load_metrics,
+            report_load_duration,
+            explored_endpoints.len(),
+        );
+        let explored_endpoints = explored_endpoints
+            .into_iter()
+            .map(|endpoint| (endpoint.address, endpoint))
+            .collect::<HashMap<_, _>>();
 
         let ExploredEndpointCandidates {
             eligible: exploration_candidates,
             stale_addresses: stale_endpoints,
         } = ExploredEndpointCandidates::new(
             &expected_endpoint_index,
+            &explored_endpoints,
             &suppressions,
             &self.instrumentation,
         );
@@ -1102,6 +1115,7 @@ impl SiteExplorer {
         let explored_this_run = self
             .update_explored_endpoints(
                 &expected_endpoint_index,
+                &explored_endpoints,
                 exploration_candidates,
                 metrics,
                 &suppressions,
@@ -1769,6 +1783,7 @@ impl SiteExplorer {
     fn prepare_exploration_plan<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         suppressions: &SiteExplorerSuppressions,
     ) -> ExplorationPlan<'a> {
@@ -1776,7 +1791,7 @@ impl SiteExplorer {
         // we need to detect it. This includes both regular machines, PowerShelves
         // and Switches.
         let unexplored_endpoints = index
-            .get_unexplored_endpoints()
+            .get_unexplored_endpoints(explored_endpoints)
             .into_iter()
             .filter(|(address, iface)| {
                 !suppressions.should_skip_periodic_probe(
@@ -1799,13 +1814,15 @@ impl SiteExplorer {
     async fn update_explored_endpoints<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         metrics: &mut SiteExplorationMetrics,
         suppressions: &SiteExplorerSuppressions,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> SiteExplorerResult<ExploredThisRun> {
         let plan_start = Instant::now();
-        let plan = self.prepare_exploration_plan(index, candidates, suppressions);
+        let plan =
+            self.prepare_exploration_plan(index, explored_endpoints, candidates, suppressions);
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
