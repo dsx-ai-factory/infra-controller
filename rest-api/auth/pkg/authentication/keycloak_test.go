@@ -32,6 +32,7 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
 	tmocks "go.temporal.io/sdk/mocks"
+	"golang.org/x/oauth2"
 )
 
 // Valid bearer tokens for integration and mock tests
@@ -69,6 +70,38 @@ func TestNewKeycloakAuthService(t *testing.T) {
 	assert.NotNil(t, service)
 	assert.Equal(t, keycloakConfig, service.config)
 	assert.NotNil(t, service.client)
+}
+
+// requireAuthURL asserts the authorization endpoint and every query parameter
+// of a login response, independent of query order, and that the returned state
+// validates with the returned code verifier.
+func requireAuthURL(t *testing.T, service *KeycloakAuthService, response *model.APILoginResponse, email, redirectURI string) {
+	t.Helper()
+
+	parsedURL, err := url.Parse(response.AuthURL)
+	require.NoError(t, err)
+	assert.Equal(t, service.config.ExternalBaseURL+"/realms/"+service.config.Realm+"/protocol/openid-connect/auth",
+		parsedURL.Scheme+"://"+parsedURL.Host+parsedURL.Path)
+
+	wantQuery := url.Values{
+		"client_id":             {service.config.ClientID},
+		"response_type":         {"code"},
+		"scope":                 {"openid"},
+		"kc_idp_hint":           {response.IDP},
+		"login_hint":            {email},
+		"state":                 {response.State},
+		"code_challenge":        {oauth2.S256ChallengeFromVerifier(response.CodeVerifier)},
+		"code_challenge_method": {"S256"},
+	}
+	if redirectURI != "" {
+		wantQuery.Set("redirect_uri", redirectURI)
+	}
+	assert.Equal(t, wantQuery, parsedURL.Query())
+
+	// The verifier is returned to the caller only, never placed in the URL.
+	require.NotEmpty(t, response.CodeVerifier)
+	assert.NotContains(t, response.AuthURL, response.CodeVerifier)
+	assert.NoError(t, service.ValidateOAuthState(response.State, redirectURI, response.CodeVerifier))
 }
 
 // TestKeycloakAuthService_InitiateAuthFlow_WithMock demonstrates complete mocking
@@ -222,6 +255,7 @@ func TestKeycloakAuthService_InitiateAuthFlow_WithMock(t *testing.T) {
 				assert.Equal(t, tt.wantRealmName, authResponse.RealmName)
 				assert.Contains(t, authResponse.AuthURL, tt.wantIDP)
 				assert.Contains(t, authResponse.AuthURL, "john.doe%40testorg.com")
+				requireAuthURL(t, service, authResponse, tt.email, tt.redirectURI)
 			}
 		})
 	}
@@ -297,7 +331,7 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 		name           string
 		email          string
 		redirectURI    string
-		wantResponse   *model.APILoginResponse
+		validateResp   func(*testing.T, *KeycloakAuthService, *model.APILoginResponse)
 		wantErr        bool
 		expectedErrMsg string
 	}{
@@ -305,11 +339,10 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 			name:        "successful auth flow initiation",
 			email:       "john.doe@testorg.com",
 			redirectURI: "http://localhost:3000/callback",
-			wantResponse: &model.APILoginResponse{
-				AuthURL:   testServer.URL + "/realms/nico/protocol/openid-connect/auth?client_id=test-client&kc_idp_hint=testorg-idp&login_hint=john.doe%40testorg.com&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&response_type=code&scope=openid",
-				State:     "",
-				IDP:       "testorg-idp",
-				RealmName: "nico",
+			validateResp: func(t *testing.T, service *KeycloakAuthService, response *model.APILoginResponse) {
+				assert.Equal(t, "testorg-idp", response.IDP)
+				assert.Equal(t, "nico", response.RealmName)
+				requireAuthURL(t, service, response, "john.doe@testorg.com", "http://localhost:3000/callback")
 			},
 			wantErr: false,
 		},
@@ -317,7 +350,6 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 			name:           "invalid email format",
 			email:          "invalid-email",
 			redirectURI:    "http://localhost:3000/callback",
-			wantResponse:   nil,
 			wantErr:        true,
 			expectedErrMsg: "invalid email format: invalid-email",
 		},
@@ -325,7 +357,6 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 			name:           "IDP not found for domain",
 			email:          "john.doe@unknown.com",
 			redirectURI:    "http://localhost:3000/callback",
-			wantResponse:   nil,
 			wantErr:        true,
 			expectedErrMsg: "failed to find identity provider for domain unknown.com",
 		},
@@ -333,11 +364,10 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 			name:        "no redirect URI provided",
 			email:       "john.doe@testorg.com",
 			redirectURI: "",
-			wantResponse: &model.APILoginResponse{
-				AuthURL:   testServer.URL + "/realms/nico/protocol/openid-connect/auth?client_id=test-client&kc_idp_hint=testorg-idp&login_hint=john.doe%40testorg.com&response_type=code&scope=openid",
-				State:     "",
-				IDP:       "testorg-idp",
-				RealmName: "nico",
+			validateResp: func(t *testing.T, service *KeycloakAuthService, response *model.APILoginResponse) {
+				assert.Equal(t, "testorg-idp", response.IDP)
+				assert.Equal(t, "nico", response.RealmName)
+				requireAuthURL(t, service, response, "john.doe@testorg.com", "")
 			},
 			wantErr: false,
 		},
@@ -363,7 +393,9 @@ func TestKeycloakAuthService_InitiateAuthFlow(t *testing.T) {
 				assert.Nil(t, response)
 			} else {
 				assert.NoError(t, err)
-				assert.Equal(t, tt.wantResponse, response)
+				if tt.validateResp != nil {
+					tt.validateResp(t, service, response)
+				}
 			}
 		})
 	}
@@ -375,6 +407,8 @@ func TestKeycloakAuthService_ExchangeCodeForTokens(t *testing.T) {
 		name           string
 		code           string
 		redirectURI    string
+		state          string
+		codeVerifier   string
 		wantResponse   *model.APITokenResponse
 		wantErr        bool
 		expectedErrMsg string
@@ -398,6 +432,26 @@ func TestKeycloakAuthService_ExchangeCodeForTokens(t *testing.T) {
 			wantResponse:   nil,
 			wantErr:        true,
 			expectedErrMsg: "failed to exchange authorization code",
+		},
+		{
+			name:           "invalid oauth state",
+			code:           "valid-auth-code",
+			redirectURI:    "http://localhost:3000/callback",
+			state:          "not-a-valid-state",
+			wantResponse:   nil,
+			wantErr:        true,
+			expectedErrMsg: "invalid oauth state",
+		},
+		{
+			// A code and state from one login must not pass with the verifier
+			// of another, even though the code itself is valid at Keycloak.
+			name:           "code verifier from another login",
+			code:           "valid-auth-code",
+			redirectURI:    "http://localhost:3000/callback",
+			codeVerifier:   oauth2.GenerateVerifier(),
+			wantResponse:   nil,
+			wantErr:        true,
+			expectedErrMsg: "invalid oauth state: code verifier mismatch",
 		},
 	}
 
@@ -438,7 +492,19 @@ func TestKeycloakAuthService_ExchangeCodeForTokens(t *testing.T) {
 
 			service := NewKeycloakAuthServiceWithClient(keycloakConfig, client)
 
-			response, err := service.ExchangeCodeForTokens(context.Background(), tt.code, tt.redirectURI, "")
+			loginVerifier := oauth2.GenerateVerifier()
+			state := tt.state
+			if state == "" {
+				generatedState, stateErr := service.generateOAuthState(tt.redirectURI, oauth2.S256ChallengeFromVerifier(loginVerifier))
+				require.NoError(t, stateErr)
+				state = generatedState
+			}
+			callbackVerifier := tt.codeVerifier
+			if callbackVerifier == "" {
+				callbackVerifier = loginVerifier
+			}
+
+			response, err := service.ExchangeCodeForTokens(context.Background(), tt.code, tt.redirectURI, state, callbackVerifier)
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -781,7 +847,7 @@ func TestKeycloakAuthService_Integration(t *testing.T) {
 		assert.Contains(t, authResponse.AuthURL, "testorg-idp")
 
 		// 2. Exchange code for tokens
-		tokenResponse, err := service.ExchangeCodeForTokens(context.Background(), "valid-auth-code", "http://localhost:3000/callback", "")
+		tokenResponse, err := service.ExchangeCodeForTokens(context.Background(), "valid-auth-code", "http://localhost:3000/callback", authResponse.State, authResponse.CodeVerifier)
 		assert.NoError(t, err)
 		assert.NotNil(t, tokenResponse)
 		assert.Equal(t, "test-access-token", tokenResponse.AccessToken)
@@ -1585,7 +1651,10 @@ func TestKeycloakAuthService_RealServerIntegration(t *testing.T) {
 
 		service := NewKeycloakAuthService(keycloakConfig)
 
-		tokenResponse, err := service.ExchangeCodeForTokens(context.Background(), "valid-auth-code", "http://localhost:3000/callback", "")
+		authResponse, err := service.InitiateAuthFlow(context.Background(), "john.doe@testorg.com", "http://localhost:3000/callback")
+		require.NoError(t, err)
+
+		tokenResponse, err := service.ExchangeCodeForTokens(context.Background(), "valid-auth-code", "http://localhost:3000/callback", authResponse.State, authResponse.CodeVerifier)
 		assert.NoError(t, err)
 		require.NotNil(t, tokenResponse)
 		assert.Equal(t, "test-access-token", tokenResponse.AccessToken)
@@ -1831,7 +1900,11 @@ func TestKeycloakAuthService_ErrorScenarios(t *testing.T) {
 
 		service := NewKeycloakAuthService(keycloakConfig)
 
-		tokenResponse, err := service.ExchangeCodeForTokens(context.Background(), "expired-code", "http://localhost:3000/callback", "")
+		codeVerifier := oauth2.GenerateVerifier()
+		state, stateErr := service.generateOAuthState("http://localhost:3000/callback", oauth2.S256ChallengeFromVerifier(codeVerifier))
+		require.NoError(t, stateErr)
+
+		tokenResponse, err := service.ExchangeCodeForTokens(context.Background(), "expired-code", "http://localhost:3000/callback", state, codeVerifier)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to exchange authorization code")
 		assert.Nil(t, tokenResponse)

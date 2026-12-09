@@ -1,4 +1,4 @@
-# Machine-a-tron Build and Deployment Guide <Badge intent="info">v2.1</Badge>
+# Machine-a-tron Build and Deployment Guide
 
 machine-a-tron is a bare-metal simulator for NICo testing. It hosts mock Data
 Processing Units (DPUs) and servers behind Redfish Baseboard Management
@@ -33,10 +33,13 @@ guide explains each step.
    `nico-api.dpf.rbacCreate: true` in the simulation values renders a Role in
    that namespace, and `[dpf] enabled = true` makes nico-api expect the CRDs
    at startup. nico-api also reads `status.version` of the
-   `DPFOperatorConfig` named `dpfoperatorconfig` at startup and exits when it
-   is missing. The running simulator creates that object and writes the
-   version. A nico-api that starts before the simulator restarts until the
-   version is there, and `setup.sh` fails after waiting 600 seconds for it.
+   `DPFOperatorConfig` named `dpfoperatorconfig` at startup. It exits when the
+   version is missing or lower than the one in
+   `helm-prereqs/dpf-versions.toml`. The running simulator creates that object
+   and writes the version of the revision it was built from, so build the
+   simulator from the same revision as Core. A nico-api that starts before the
+   simulator restarts until the version is there, and `setup.sh` fails after
+   waiting 600 seconds for it.
    The Makefile default `IMG=dpf-sim-controller:dev` is a local name that no
    cluster can pull, so pass the image explicitly:
 
@@ -274,9 +277,11 @@ so install the Secret before the chart. A generated password reaches the mocks
 the same way. `machineATron.hostBmcPassword` and
 `machineATron.dpuBmcPassword` override the looked-up value, and
 `machineATron.siteCredentialsSecret.name: ""` disables the lookup. With pinned
-passwords site-explorer logs in with the site root and never rotates a BMC. No
-per-BMC credential is written to Vault, and the factory defaults below are not
-consulted.
+passwords site-explorer logs in with the site root and never rotates a BMC. Its
+site-wide fallback stores the site root as the per-BMC credential
+(`try_sitewide_bmc_root_credentials` in
+`crates/site-explorer/src/bmc_endpoint_explorer.rs`), and the factory defaults
+below are not consulted.
 
 ### Factory Defaults for Override Mode
 
@@ -1034,8 +1039,9 @@ The next run then exhausts the pools. Two paths exist.
 
 The product path removes each machine with its DPF objects and per-BMC
 credential, then the remaining rows. `force-delete` is per machine, and
-`site-explorer delete` refuses an endpoint whose machine still exists, so run
-it after the machines are gone. Deleting interfaces records an invalidation
+`site-explorer delete` refuses an endpoint that still belongs to an ingested
+machine, switch, or power shelf, so remove the owning inventory before deleting
+its endpoint. Deleting interfaces records an invalidation
 that makes the `nico-dhcp` Kea pod restart on its next discovery, so the freed
 leases are served again without a manual restart:
 
@@ -1117,16 +1123,24 @@ gone. Rerun the loop until
 `kubectl get <kind> -n dpf-operator-system --no-headers | wc -l` prints 0 for
 each kind.
 
+After the custom resources for the reset are gone, list the Secrets in
+`dpf-operator-system` with the `carbide.nvidia.com/bmc-credential-device` label.
+For each affected simulated device, confirm that the label matches its device
+ID and that the Secret has a generated name of `<device-id>-initial` or
+`<device-id>-v<version>`. Delete those orphaned Secrets by name and verify they
+are gone before reusing the inventory. Keep `bmc-shared-password` and any
+Secrets unrelated to the reset.
+
 `make -C dev/k8s/dpf-sim-controller undeploy` removes the simulator itself and
 leaves the DPF CRDs and the `DPFOperatorConfig` in place.
 
 ### Per-BMC Vault Credentials
 
-With pinned passwords site-explorer writes no per-BMC credential. In Override
-Mode it rotates every BMC and stores `machines/bmc/<mac>/root` in Vault. A
-surviving entry makes site-explorer present the rotated password to a
-factory-fresh mock after a reset, which latches `AvoidLockout` on that
-endpoint. Delete the entries per MAC:
+With pinned passwords the per-BMC credential that site-explorer stores is the
+site root. In Override Mode it rotates every BMC and stores
+`machines/bmc/<mac>/root` in Vault. A surviving entry makes site-explorer
+present the rotated password to a factory-fresh mock after a reset, which
+latches `AvoidLockout` on that endpoint. Delete the entries per MAC:
 
 ```bash
 nico-admin-cli credential delete-bmc --kind=bmc-root --mac-address <mac>

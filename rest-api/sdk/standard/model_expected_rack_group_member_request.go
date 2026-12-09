@@ -30,8 +30,8 @@ type ExpectedRackGroupMemberRequest struct {
 	Manufacturer string `json:"manufacturer"`
 	// Non-blank external device identifier.
 	Id string `json:"id"`
-	// Required cartridge index. Zero is valid.
-	CartridgeIndex uint32 `json:"cartridgeIndex"`
+	// Optional rack-unit (U) position. Zero is valid.
+	Position NullableUint32 `json:"position,omitempty"`
 }
 
 type _ExpectedRackGroupMemberRequest ExpectedRackGroupMemberRequest
@@ -40,12 +40,11 @@ type _ExpectedRackGroupMemberRequest ExpectedRackGroupMemberRequest
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedRackGroupMemberRequest(type_ string, manufacturer string, id string, cartridgeIndex uint32) *ExpectedRackGroupMemberRequest {
+func NewExpectedRackGroupMemberRequest(type_ string, manufacturer string, id string) *ExpectedRackGroupMemberRequest {
 	this := ExpectedRackGroupMemberRequest{}
 	this.Type = type_
 	this.Manufacturer = manufacturer
 	this.Id = id
-	this.CartridgeIndex = cartridgeIndex
 	return &this
 }
 
@@ -129,28 +128,47 @@ func (o *ExpectedRackGroupMemberRequest) SetId(v string) {
 	o.Id = v
 }
 
-// GetCartridgeIndex returns the CartridgeIndex field value
-func (o *ExpectedRackGroupMemberRequest) GetCartridgeIndex() uint32 {
-	if o == nil {
+// GetPosition returns the Position field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *ExpectedRackGroupMemberRequest) GetPosition() uint32 {
+	if o == nil || IsNil(o.Position.Get()) {
 		var ret uint32
 		return ret
 	}
-
-	return o.CartridgeIndex
+	return *o.Position.Get()
 }
 
-// GetCartridgeIndexOk returns a tuple with the CartridgeIndex field value
+// GetPositionOk returns a tuple with the Position field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-func (o *ExpectedRackGroupMemberRequest) GetCartridgeIndexOk() (*uint32, bool) {
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *ExpectedRackGroupMemberRequest) GetPositionOk() (*uint32, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return &o.CartridgeIndex, true
+	return o.Position.Get(), o.Position.IsSet()
 }
 
-// SetCartridgeIndex sets field value
-func (o *ExpectedRackGroupMemberRequest) SetCartridgeIndex(v uint32) {
-	o.CartridgeIndex = v
+// HasPosition returns a boolean if a field has been set.
+func (o *ExpectedRackGroupMemberRequest) HasPosition() bool {
+	if o != nil && o.Position.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetPosition gets a reference to the given NullableUint32 and assigns it to the Position field.
+func (o *ExpectedRackGroupMemberRequest) SetPosition(v uint32) {
+	o.Position.Set(&v)
+}
+
+// SetPositionNil sets the value for Position to be an explicit nil
+func (o *ExpectedRackGroupMemberRequest) SetPositionNil() {
+	o.Position.Set(nil)
+}
+
+// UnsetPosition ensures that no value is present for Position, not even an explicit nil
+func (o *ExpectedRackGroupMemberRequest) UnsetPosition() {
+	o.Position.Unset()
 }
 
 func (o ExpectedRackGroupMemberRequest) MarshalJSON() ([]byte, error) {
@@ -166,7 +184,9 @@ func (o ExpectedRackGroupMemberRequest) ToMap() (map[string]interface{}, error) 
 	toSerialize["type"] = o.Type
 	toSerialize["manufacturer"] = o.Manufacturer
 	toSerialize["id"] = o.Id
-	toSerialize["cartridgeIndex"] = o.CartridgeIndex
+	if o.Position.IsSet() {
+		toSerialize["position"] = o.Position.Get()
+	}
 	return toSerialize, nil
 }
 
@@ -178,7 +198,6 @@ func (o *ExpectedRackGroupMemberRequest) UnmarshalJSON(data []byte) (err error) 
 		"type",
 		"manufacturer",
 		"id",
-		"cartridgeIndex",
 	}
 
 	allProperties := make(map[string]interface{})

@@ -16,14 +16,58 @@
  */
 //! Provisioning suppression shared by periodic scans and manual report refreshes.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 
-use carbide_instrument::{Event, LabelValue};
+use carbide_instrument::{Event, Instrumentation, LabelValue};
 use mac_address::MacAddress;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use sqlx::PgConnection;
 
 use crate::EndpointExplorationServiceError;
+
+/// BMC suppressions read once for a periodic Site Explorer iteration.
+pub(super) struct SiteExplorerSuppressions {
+    suppressed_bmc_macs: HashSet<MacAddress>,
+    dpf_provisioning_bmc_macs: HashSet<MacAddress>,
+}
+
+impl SiteExplorerSuppressions {
+    pub(super) fn new(
+        suppressed_bmc_macs: HashSet<MacAddress>,
+        dpf_provisioning_bmc_macs: HashSet<MacAddress>,
+    ) -> Self {
+        Self {
+            suppressed_bmc_macs,
+            dpf_provisioning_bmc_macs,
+        }
+    }
+
+    pub(super) fn suppressed_bmc_macs(&self) -> &HashSet<MacAddress> {
+        &self.suppressed_bmc_macs
+    }
+
+    /// Records why a candidate is skipped when suppression blocks its periodic probe.
+    pub(super) fn should_skip_periodic_probe(
+        &self,
+        bmc_ip_address: IpAddr,
+        bmc_mac_address: MacAddress,
+        instrumentation: &Instrumentation,
+    ) -> bool {
+        if !self.suppressed_bmc_macs.contains(&bmc_mac_address) {
+            return false;
+        }
+        if self.dpf_provisioning_bmc_macs.contains(&bmc_mac_address) {
+            record_deferred(
+                bmc_ip_address,
+                ExplorationRequest::Periodic,
+                instrumentation,
+            );
+        }
+        tracing::info!(%bmc_ip_address, %bmc_mac_address, "Skipping exploration of suppressed BMC");
+        true
+    }
+}
 
 /// The exploration entry point that observed provisioning suppression.
 #[derive(Clone, Copy, Debug, LabelValue)]

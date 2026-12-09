@@ -1064,6 +1064,7 @@ async fn exact_overlap_requires_one_matching_vni_allocation_per_vpc(
                 }
                 assert_eq!(
                     db::resource_pool::release(
+                        &env.api.instrumentation,
                         internal_pool,
                         &mut txn,
                         active_vni,

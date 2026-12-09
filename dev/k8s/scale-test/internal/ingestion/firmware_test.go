@@ -1669,8 +1669,10 @@ func TestFirmwareBackgroundTiming(t *testing.T) {
 	})
 }
 
+// TestFirmwareCatalog verifies admission, write recovery and refusal before update
+// windows open, so a catalog problem cannot start firmware work.
 func TestFirmwareCatalog(t *testing.T) {
-	for _, mode := range []string{"already target", "accepted", "lost", "absent", "pre-send proof", "conflict", "denied", "window denied", "dry", "false explicit", "unknown name", "duplicate", "empty catalog", "empty dry", "preflight shortfall", "post-write shortfall", "lost Lease", "unhealthy", "dry unhealthy", "already-target unhealthy", "unread catalog"} {
+	for _, mode := range []string{"already target", "accepted", "lost", "absent", "pre-send proof", "conflict", "denied", "window denied", "dry", "false explicit", "unknown name", "Cx8 companion", "duplicate", "empty catalog", "empty dry", "preflight shortfall", "post-write shortfall", "lost Lease", "unhealthy", "dry unhealthy", "already-target unhealthy", "unread catalog"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				site := firmwareFixture(2)
@@ -1686,6 +1688,11 @@ func TestFirmwareCatalog(t *testing.T) {
 					site.config.NicoAPI.FirmwareTargets[1].ExplicitStart = false
 				case "unknown name":
 					site.config.NicoAPI.FirmwareTargets[1].ComponentName = new("drive-unknown")
+				case "Cx8 companion":
+					// A stale BMC beside static Cx8 must not reach catalog writes or their retry.
+					site.config.NicoAPI.FirmwareTargets[1].ComponentName = new("cx8")
+					site.config.NicoAPI.FirmwareTargets[1].Component = probeapi.ComponentOther
+					site.runtimeOrdering = []corev1.HostFirmwareComponentType{corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_BMC}
 				case "duplicate":
 					site.config.NicoAPI.FirmwareTargets = append(site.config.NicoAPI.FirmwareTargets, site.config.NicoAPI.FirmwareTargets[0])
 				case "lost Lease":
@@ -1720,6 +1727,9 @@ func TestFirmwareCatalog(t *testing.T) {
 				sent := slices.Contains([]string{"accepted", "lost", "absent", "pre-send proof", "conflict", "denied", "empty catalog", "post-write shortfall"}, mode)
 				if len(site.catalogRequests) > 1 || (len(site.catalogRequests) == 1) != sent || !success && mode != "window denied" && site.writes != 0 || (mode == "dry" || mode == "empty dry") && site.writes != 0 {
 					t.Fatalf("catalog=%d windows=%d", len(site.catalogRequests), site.writes)
+				}
+				if mode == "Cx8 companion" && (out.Verdict != result.NotReady || !strings.Contains(strings.Join(out.Reasons, " "), "firmware catalog ordering includes unsupported Cx8")) {
+					t.Fatal("Cx8 catalog admitted or refusal cause lost", out.Verdict, out.Reasons)
 				}
 				var detail map[string]any
 				if e := json.Unmarshal(out.Detail, &detail); e != nil {

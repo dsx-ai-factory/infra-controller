@@ -8,13 +8,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bmc_platform::{DriverOutcome, Firmware, FirmwareUpload, OpCx, PlatformError};
+use bmc_platform::{
+    DriverOutcome, Firmware, FirmwareComponent, FirmwareUpload, ImageUpdate, OpCx, PlatformError,
+};
 use nv_redfish::core::Bmc;
 use nv_redfish::schema::software_inventory::SoftwareInventory;
-use nv_redfish::schema::update_service::UpdateServiceSimpleUpdateAction;
 use nv_redfish::update_service::MultipartUpdateParameters;
 
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 
 /// Standard Redfish inventory, SimpleUpdate, and multipart upload.
 pub(crate) struct StandardFirmware;
@@ -49,8 +50,7 @@ impl<B: Bmc> Firmware<B> for StandardFirmware {
         cx: &OpCx<'_, B>,
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         cx.multipart_upload(
             &service,
             upload,
@@ -60,18 +60,16 @@ impl<B: Bmc> Firmware<B> for StandardFirmware {
         .await
     }
 
-    /// Runs the advertised `UpdateService.SimpleUpdate` action.
+    /// Runs the advertised `UpdateService.SimpleUpdate` action, leaving the
+    /// target and transfer protocol to the image and its URI.
     async fn simple_update(
         &self,
         cx: &OpCx<'_, B>,
-        request: &UpdateServiceSimpleUpdateAction,
+        update: &ImageUpdate,
     ) -> Result<DriverOutcome, PlatformError> {
-        let service = cx.update_service().await?.raw();
-        let action = service
-            .actions
-            .as_ref()
-            .and_then(|actions| actions.simple_update.as_ref())
-            .ok_or(PlatformError::Unsupported)?;
-        cx.action(action, request).await
+        if update.component != FirmwareComponent::Unknown {
+            return Err(PlatformError::Unsupported);
+        }
+        cx.simple_update_action(&update.image_uri, None, None).await
     }
 }

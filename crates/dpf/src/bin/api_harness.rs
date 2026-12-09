@@ -741,6 +741,7 @@ async fn run_provisioning_flow(
     let node_info = DpuNodeInfo {
         node_id: node_id.to_string(),
         host_bmc_ip: host_bmc_ip_addr,
+        host_machine_id: String::new(),
         device_ids: dpus.iter().map(|d| d.device_name.clone()).collect(),
         deployment_type: DpuDeploymentType::Bf3,
     };

@@ -1,4 +1,5 @@
 {% extends "detail_base.html" %}
+{% import "common_ui.html" as common %}
 {% import "detail_ui.html" as ui %}
 
 {% block title %}Switch {{ id }}{% endblock %}
@@ -7,11 +8,11 @@
 
 {% block detail_content %}
 <div class="tab-nav">
-	<button class="tab-button active" data-tab="overview">Overview</button>
-	<button class="tab-button" data-tab="health">Health</button>
-	<button class="tab-button" data-tab="network">Network</button>
-	<button class="tab-button" data-tab="hardware">Hardware</button>
-	<button class="tab-button" data-tab="history">History</button>
+	<button class="tab-button active" data-tab="overview">{% call common::tab_icon("overview") %}{% endcall %}<span>Overview</span></button>
+	<button class="tab-button" data-tab="health">{% call common::tab_icon("health") %}{% endcall %}<span>Health</span></button>
+	<button class="tab-button" data-tab="network">{% call common::tab_icon("network") %}{% endcall %}<span>Network</span></button>
+	<button class="tab-button" data-tab="hardware">{% call common::tab_icon("hardware") %}{% endcall %}<span>Hardware</span></button>
+	<button class="tab-button" data-tab="history">{% call common::tab_icon("history") %}{% endcall %}<span>History</span></button>
 	<div class="tab-indicator"></div>
 </div>
 

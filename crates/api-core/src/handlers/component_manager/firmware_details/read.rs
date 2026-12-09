@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use ::rpc::forge::component_firmware_expected::Result as ExpectedResult;
@@ -616,6 +616,7 @@ fn host_expected(
             |(component, version)| rpc::ComponentHostFirmwareExpectation {
                 component: component.config_name().into_owned(),
                 version,
+                component_ref: Some(component.into()),
             },
         )
         .collect::<Vec<_>>();
@@ -764,7 +765,7 @@ async fn read_actual(
     let Some(cm) = &api.component_manager else {
         return installed_error(ErrorCode::Disabled, None);
     };
-    let core = crate::handlers::component_manager::standalone_compute_tray_manager(api);
+    let core = crate::handlers::component_manager::standalone_component_manager(api);
     let compute: &dyn ComputeTrayManager = if matches!(
         endpoint,
         ReadEndpoint::Compute {
@@ -1319,7 +1320,7 @@ fn expected_from_comparisons(
     }
 }
 
-/// Preserves sanitized projector fields without reinterpreting saved requests.
+/// Converts recorded actions without changing saved update requests.
 fn stored_actions(actions: StoredFirmwareActions) -> rpc::ComponentStoredFirmwareActions {
     rpc::ComponentStoredFirmwareActions {
         current: actions
@@ -1360,7 +1361,8 @@ fn stored_actions(actions: StoredFirmwareActions) -> rpc::ComponentStoredFirmwar
     }
 }
 
-/// Maps projector-selected target facts into the public work variant.
+/// Maps selected target facts into the public work variant. Current work and
+/// saved requests share this boundary so both omit unsafe object IDs.
 fn work_target(work: FirmwareWork) -> rpc::ComponentFirmwareWorkTarget {
     use rpc::component_firmware_work_target::Target;
     rpc::ComponentFirmwareWorkTarget {
@@ -1369,16 +1371,71 @@ fn work_target(work: FirmwareWork) -> rpc::ComponentFirmwareWorkTarget {
                 Target::Host(rpc::ComponentHostFirmwareTarget {
                     component: component.map(|component| component.config_name().into_owned()),
                     version,
+                    component_ref: component.map(Into::into),
                 })
             }
             FirmwareWork::FirmwareObject { object_id } => {
-                Target::FirmwareObject(rpc::ComponentFirmwareObjectTarget { object_id })
+                Target::FirmwareObject(rpc::ComponentFirmwareObjectTarget {
+                    object_id: object_id.and_then(displayable_firmware_object_id),
+                })
             }
             FirmwareWork::Nvos { object_id, version } => {
-                Target::Nvos(rpc::ComponentNvosFirmwareTarget { object_id, version })
+                Target::Nvos(rpc::ComponentNvosFirmwareTarget {
+                    object_id: object_id.and_then(displayable_firmware_object_id),
+                    version,
+                })
             }
         }),
     }
+}
+
+/// `displayable_firmware_object_id` returns the original ID when safe to display,
+/// or `None` to withhold only the ID. Callers retain the action and its other
+/// metadata; the saved ID used to execute updates is unchanged.
+///
+/// Inspection trims and unquotes once, following Flow's
+/// `isDisplayableFirmwareValue` policy. Unlike Go's JSON decoder, `serde_json`
+/// rejects unpaired UTF-16 escapes; those malformed quoted IDs stay withheld.
+fn displayable_firmware_object_id(object_id: String) -> Option<String> {
+    if object_id.is_empty() {
+        return None;
+    }
+
+    let inspected = object_id.trim();
+    let unquoted;
+    let inspected = if inspected.starts_with('"') {
+        unquoted = serde_json::from_str::<String>(inspected).ok()?;
+        unquoted.trim()
+    } else {
+        inspected
+    };
+
+    // Check the whole value so an invisible prefix cannot disguise inline JSON.
+    // Go's `url.Parse` rejects ASCII controls and colons in a relative first
+    // segment. The display policy also excludes valid URI schemes.
+    static PRIVATE_SYNTAX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"[\p{Cf}{}\[\]"/\\?@&#=:]"#)
+            .expect("firmware object ID display pattern is valid")
+    });
+    if PRIVATE_SYNTAX.is_match(inspected)
+        || inspected
+            .chars()
+            .any(|c| c.is_ascii_control() || (c.is_control() && !c.is_whitespace()))
+    {
+        return None;
+    }
+
+    // Flow rejects malformed URI escapes even when no scheme is present.
+    if inspected.split('%').skip(1).any(|suffix| {
+        !suffix
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return None;
+    }
+
+    Some(object_id)
 }
 
 /// Only fixed failure text crosses the public boundary. Free-form diagnostics

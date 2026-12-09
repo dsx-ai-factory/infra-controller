@@ -81,7 +81,7 @@ pub use sdk::{
     build_service_configuration, build_service_interface, build_service_nad,
     build_service_template, calculate_pf_total_sf, detached_dpu_service_interface_spec,
     dpu_cr_name, dpu_device_cr_name, dpu_node_cr_name, node_id_from_dpu_node_cr_name,
-    registered_dpu_service_chain_spec,
+    registered_dpu_service_chain_spec, with_dhcp_on_all_static_vfs,
 };
 pub use service_vpc_slot::{SERVICE_VPC_MTU, ServiceVpcSlots};
 pub use services::{DEFAULT_DOCA_HELM_REGISTRY, ServiceRegistryConfig};
@@ -95,15 +95,15 @@ pub use types::{
     DetachedServiceDaemonSet, DetachedServiceDaemonSetRollingUpdate,
     DetachedServiceDaemonSetUpdateStrategy, DpfDeletePreconditions, DpfInterceptBridge,
     DpfInterceptBridging, DpfInterfaceIdentity, DpfResourcePreconditions, DpuClusterIdentity,
-    DpuDeploymentType, DpuDeviceInfo, DpuErrorEvent, DpuEvent, DpuFailureObservation, DpuMismatch,
-    DpuNodeInfo, DpuPhase, DpuPhaseObservation, DpuReadyEvent, DpuServiceDaemonSetObservation,
-    DpuServiceHelmChartObservation, DpuServiceObservation, DpuServiceSecurityObservation,
-    DpuServiceVersion, InitDpfResourcesConfig, InitDpfResourcesConfigBuilder, MaintenanceEvent,
-    PF_TOTAL_SF_BF4_ASTRA_FUDGE, RebootRequiredEvent, ServiceChainSwitch, ServiceConfigPort,
-    ServiceConfigPortProtocol, ServiceDefinition, ServiceInterface, ServiceNAD,
-    ServiceNADResourceType, ServiceVpcChainIntent, ServiceVpcChainObservation,
-    ServiceVpcChainRequest, ServiceVpcChainRequestContext, ServiceVpcChainState,
-    ServiceVpcNodeIdentity, ServiceVpcResourceObservation,
+    DpuDeploymentType, DpuDeviceInfo, DpuDevicePlacementObservation, DpuErrorEvent, DpuEvent,
+    DpuFailureObservation, DpuMismatch, DpuNodeInfo, DpuPhase, DpuPhaseObservation, DpuReadyEvent,
+    DpuServiceDaemonSetObservation, DpuServiceHelmChartObservation, DpuServiceObservation,
+    DpuServiceSecurityObservation, DpuServiceVersion, InitDpfResourcesConfig,
+    InitDpfResourcesConfigBuilder, MaintenanceEvent, PF_TOTAL_SF_BF4_ASTRA_FUDGE,
+    RebootRequiredEvent, ServiceChainSwitch, ServiceConfigPort, ServiceConfigPortProtocol,
+    ServiceDefinition, ServiceInterface, ServiceNAD, ServiceNADResourceType, ServiceVpcChainIntent,
+    ServiceVpcChainObservation, ServiceVpcChainRequest, ServiceVpcChainRequestContext,
+    ServiceVpcChainState, ServiceVpcNodeIdentity, ServiceVpcResourceObservation,
 };
 pub use watcher::{DpuWatcher, DpuWatcherBuilder};
 

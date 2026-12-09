@@ -134,7 +134,7 @@ type APIExpectedRack struct {
 	// SiteID is the ID of the Site this rack belongs to
 	SiteID uuid.UUID `json:"siteId"`
 	// Site is the site information
-	Site *APISite `json:"site,omitempty"`
+	Site *APISiteSummary `json:"site,omitempty"`
 	// RackID is the operator-supplied identifier for the rack
 	RackID string `json:"rackId"`
 	// RackProfileID identifies the rack profile this rack conforms to
@@ -174,8 +174,7 @@ func NewAPIExpectedRack(dbModel *cdbm.ExpectedRack) *APIExpectedRack {
 	}
 
 	if dbModel.Site != nil {
-		site := NewAPISite(*dbModel.Site, []cdbm.StatusDetail{}, nil)
-		apier.Site = &site
+		apier.Site = NewAPISiteSummary(dbModel.Site)
 	}
 
 	return apier
@@ -201,6 +200,9 @@ func (rar *APIReplaceAllExpectedRacksRequest) Validate() error {
 	)
 	if err != nil {
 		return err
+	}
+	if rar.ExpectedRacks == nil {
+		return validation.Errors{"expectedRacks": errors.New(validationErrorValueRequired)}
 	}
 
 	// Validate every entry and ensure they all reference the same Site as the top-level SiteID

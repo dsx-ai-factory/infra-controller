@@ -181,7 +181,7 @@ fn group(id: &str) -> ExpectedRackGroup {
             ExpectedRackGroupRack {
                 rack_id: RackId::new("rack-02"),
                 members: vec![ExpectedRackGroupMember {
-                    cartridge_index: Some(0),
+                    position: Some(0),
                     device_type: model::rack_type::RackCapabilityType::Compute,
                     manufacturer: "NVIDIA".to_string(),
                     id: "device-01".to_string(),
@@ -203,26 +203,32 @@ fn group(id: &str) -> ExpectedRackGroup {
 }
 
 #[crate::sqlx_test]
-async fn legacy_members_require_indexes_only_when_replaced(
+async fn members_can_be_replaced_without_positions(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool.txn_begin().await?;
     let mut legacy = group("legacy");
-    legacy.racks[0].members[0].cartridge_index = None;
+    legacy.racks[0].members[0].position = None;
     create(&mut txn, &legacy).await?;
+    // Main's stored cartridge number is not a rack U position.
+    sqlx::query("UPDATE expected_rack_groups SET racks=jsonb_set(racks, '{0,members,0}', ((racks #> '{0,members,0}') - 'position') || '{\"cartridge_index\":7}'::jsonb) WHERE rack_group_id=$1")
+        .bind(&legacy.rack_group_id)
+        .execute(&mut *txn)
+        .await?;
+    assert_eq!(
+        find_by_rack_group_id(&mut txn, &legacy.rack_group_id).await?,
+        Some(legacy.clone())
+    );
     legacy.metadata.name = "renamed".into();
     update(&mut txn, &legacy).await?;
     let mut replacement = legacy.clone();
     replacement.racks[0].members[0].id = "replacement".into();
-    assert!(matches!(
-        update(&mut txn, &replacement).await,
-        Err(DatabaseError::InvalidArgument(_))
-    ));
+    update(&mut txn, &replacement).await?;
     assert_eq!(
-        find_by_rack_group_id(&mut txn, &legacy.rack_group_id).await?,
-        Some(legacy)
+        find_by_rack_group_id(&mut txn, &replacement.rack_group_id).await?,
+        Some(replacement.clone())
     );
-    replacement.racks[0].members[0].cartridge_index = Some(0);
+    replacement.racks[0].members[0].position = Some(0);
     update(&mut txn, &replacement).await?;
     txn.commit().await?;
     let mut txn = pool.txn_begin().await?;
@@ -240,7 +246,7 @@ async fn expected_rack_group_persistence(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool.txn_begin().await?;
     let mut expected = group("group-b");
-    expected.racks[0].members[0].cartridge_index = Some(0);
+    expected.racks[0].members[0].position = Some(0);
     create(&mut txn, &expected).await?;
     assert_eq!(
         find_by_rack_group_id(&mut txn, &expected.rack_group_id).await?,

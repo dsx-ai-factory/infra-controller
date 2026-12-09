@@ -33,14 +33,48 @@ use crate::db_read::DbReader;
 use crate::measured_boot::interface::common;
 use crate::measured_boot::interface::common::acquire_advisory_txn_lock;
 use crate::measured_boot::interface::profile::{
-    delete_profile_attr_records_for_id, delete_profile_record_for_id,
-    get_all_measurement_profile_records, get_machines_for_profile_id,
-    get_measurement_profile_attrs_for_profile_id, get_measurement_profile_record_by_attrs,
-    get_measurement_profile_record_by_id, get_measurement_profile_record_by_name,
-    insert_measurement_profile_attr_records, insert_measurement_profile_record,
-    rename_profile_for_profile_id, rename_profile_for_profile_name,
+    delete_profile_attr_records_for_id, delete_profile_record_for_id, get_all_measurement_profiles,
+    get_machines_for_profile_id, get_measurement_profile_attrs_for_profile_id,
+    get_measurement_profile_record_by_attrs, get_measurement_profile_record_by_id,
+    get_measurement_profile_record_by_name, insert_measurement_profile_attr_records,
+    insert_measurement_profile_record, rename_profile_for_profile_id,
+    rename_profile_for_profile_name,
 };
 use crate::{DatabaseError, DatabaseResult};
+
+/// Reports and promotions can evaluate the same profile concurrently. Changes
+/// to its revocations must have a stable set of committed reports to reconcile.
+/// Acquire the profile lock before writing reports or taking a bundle creation
+/// lock. Read matching bundles after acquiring it so committed changes are visible.
+pub(super) enum BundleAccess {
+    Evaluate,
+    ChangeRevocations,
+}
+
+impl BundleAccess {
+    pub(super) async fn lock(
+        self,
+        txn: &mut crate::Transaction<'_>,
+        profile_id: MeasurementSystemProfileId,
+    ) -> DatabaseResult<()> {
+        let query = match self {
+            Self::Evaluate => {
+                "SELECT profile_id FROM measurement_system_profiles WHERE profile_id = $1 FOR SHARE"
+            }
+            Self::ChangeRevocations => {
+                "SELECT profile_id FROM measurement_system_profiles WHERE profile_id = $1 FOR NO KEY UPDATE"
+            }
+        };
+        sqlx::query(query)
+            .bind(profile_id)
+            .fetch_one(txn.as_mut())
+            .await
+            .map_err(|error| {
+                DatabaseError::new("lock measured-boot profile for bundle matching", error)
+            })?;
+        Ok(())
+    }
+}
 
 pub async fn new(
     txn: &mut crate::Transaction<'_>,
@@ -72,9 +106,15 @@ pub async fn match_from_attrs_or_new(
     txn: &mut crate::Transaction<'_>,
     attrs: &HashMap<String, String>,
 ) -> DatabaseResult<MeasurementSystemProfile> {
-    match match_profile(txn.as_mut(), attrs).await? {
-        Some(profile_id) => Ok(load_from_id(txn, profile_id).await?),
-        None => Ok(new(txn, None, attrs).await?),
+    if let Some(profile) = match_from_attrs(txn, attrs).await? {
+        return Ok(profile);
+    }
+
+    // Another submission may create a matching profile while we wait.
+    acquire_advisory_txn_lock(txn, &attr_map_to_string(attrs)).await?;
+    match match_from_attrs(txn, attrs).await? {
+        Some(profile) => Ok(profile),
+        None => create_measurement_profile_locked(txn, common::generate_name()?, attrs).await,
     }
 }
 
@@ -191,11 +231,10 @@ pub async fn rename_for_name(
     from_info_and_attrs(info, attrs)
 }
 
-pub async fn get_all<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    get_all_profiles(txn).await
+/// `get_all` returns all profiles and their attributes from one database snapshot.
+/// Profiles without attributes have an empty `attrs`; neither list has a defined order.
+pub async fn get_all(db: impl DbReader<'_>) -> DatabaseResult<Vec<MeasurementSystemProfile>> {
+    get_all_profiles(db).await
 }
 
 /// get_machines gets a list of all MachineIds for a given
@@ -207,6 +246,18 @@ pub async fn get_machines(
     get_machines_for_profile_id(conn, profile.profile_id).await
 }
 
+/// An absent topology or missing DMI data cannot identify a hardware profile.
+pub(super) async fn match_topology(
+    txn: &mut crate::Transaction<'_>,
+    topology: Option<super::machine::CandidateMachineRecord>,
+) -> DatabaseResult<Option<MeasurementSystemProfileId>> {
+    let Some(attrs) = topology.and_then(|record| record.dmi_attributes()) else {
+        return Ok(None);
+    };
+    let attrs = super::interface::common::filter_machine_discovery_attrs(&attrs)?;
+    match_profile(txn, &attrs).await
+}
+
 /// match_profile takes a map of k/v pairs and returns a singular matching
 /// profile based on the exact k/v pairs and the number of pairs, should
 /// one exist.
@@ -214,7 +265,7 @@ pub async fn get_machines(
 /// The code is written as such to only allow one profile with the same set
 /// of attributes, so if two matching profiles end up existing, it's because
 /// someone was messing around in the tables (or there's a bug).
-async fn match_profile<DB>(
+pub(super) async fn match_profile<DB>(
     txn: &mut DB,
     attrs: &HashMap<String, String>,
 ) -> DatabaseResult<Option<MeasurementSystemProfileId>>
@@ -276,7 +327,14 @@ pub async fn create_measurement_profile(
     // whose hash key is generated by the attrs, ensuring that a duplicate
     // profile cannot be created during this time.
     acquire_advisory_txn_lock(txn, &attr_map_to_string(attrs)).await?;
+    create_measurement_profile_locked(txn, profile_name, attrs).await
+}
 
+async fn create_measurement_profile_locked(
+    txn: &mut crate::Transaction<'_>,
+    profile_name: String,
+    attrs: &HashMap<String, String>,
+) -> DatabaseResult<MeasurementSystemProfile> {
     if let Some(existing) = load_from_attrs(txn, attrs).await? {
         return Err(DatabaseError::AlreadyFoundError {
             kind: "MeasurementSystemProfile",
@@ -393,23 +451,11 @@ pub async fn delete_profile_for_name(
     delete_profile_for_id(txn, profile.profile_id).await
 }
 
-pub async fn get_all_profiles<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementSystemProfile>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let mut res: Vec<MeasurementSystemProfile> = Vec::new();
-    let mut infos = get_all_measurement_profile_records(&mut *txn).await?;
-    for info in infos.drain(..) {
-        let attrs =
-            get_measurement_profile_attrs_for_profile_id(&mut *txn, info.profile_id).await?;
-        res.push(MeasurementSystemProfile {
-            profile_id: info.profile_id,
-            name: info.name,
-            ts: info.ts,
-            attrs,
-        });
-    }
-    Ok(res)
+/// `get_all_profiles` loads the same complete profiles as [`get_all`] in one statement.
+pub async fn get_all_profiles(
+    db: impl DbReader<'_>,
+) -> DatabaseResult<Vec<MeasurementSystemProfile>> {
+    get_all_measurement_profiles(db).await
 }
 
 /// attr_map_to_string takes a hashmap of attribute key/val
