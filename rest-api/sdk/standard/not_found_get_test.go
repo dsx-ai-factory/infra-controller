@@ -49,13 +49,6 @@ func TestGetNotFoundErrorDecoding(t *testing.T) {
 				return response, err
 			},
 		},
-		{
-			name: "SSH Key list with missing SSH Key Group",
-			execute: func(client *APIClient) (*http.Response, error) {
-				_, response, err := client.SSHKeyAPI.GetAllSshKey(context.Background(), "test-org").SshKeyGroupId(missingID).Execute()
-				return response, err
-			},
-		},
 	}
 
 	for _, tt := range tests {

@@ -295,7 +295,7 @@ type ApiGetAllSshKeyRequest struct {
 	orderBy         *string
 }
 
-// Filter by SSH Key Group ID. Returns HTTP 404 if the group does not exist.
+// Filter by SSH Key Group ID. Returns HTTP 400 if the group does not exist.
 func (r ApiGetAllSshKeyRequest) SshKeyGroupId(sshKeyGroupId string) ApiGetAllSshKeyRequest {
 	r.sshKeyGroupId = &sshKeyGroupId
 	return r
@@ -458,17 +458,6 @@ func (a *SSHKeyAPIService) GetAllSshKeyExecute(r ApiGetAllSshKeyRequest) ([]SshK
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
-			var v NICoAPIError
-			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
-			if err != nil {
-				newErr.error = err.Error()
-				return localVarReturnValue, localVarHTTPResponse, newErr
-			}
-			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
-			newErr.model = v
-			return localVarReturnValue, localVarHTTPResponse, newErr
-		}
-		if localVarHTTPResponse.StatusCode == 404 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
