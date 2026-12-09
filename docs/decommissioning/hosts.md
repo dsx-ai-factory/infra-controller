@@ -32,18 +32,27 @@ Start decommissioning from `Ready` whenever possible. If an unassigned host is
 stuck in another state, you can request decommissioning when the host meets the
 prerequisites. A host in `ForceDeletion` is ineligible.
 
-Check `nico-admin-cli managed-host reset list` before starting. A reset with
-`Started At` shown as `Not Started` can still interrupt decommissioning. If
-decommissioning should take precedence, clear the queued request with
-`nico-admin-cli managed-host reset clear --machine <host-machine-id>`.
+Check `nico-admin-cli -a <api-url> managed-host reset list` before starting.
+A reset with `Started At` shown as `Not Started` can still interrupt
+decommissioning. To give decommissioning precedence, clear the queued request
+with `nico-admin-cli -a <api-url> managed-host reset clear --machine <host-machine-id>`.
 
 <Warning>
-Before decommissioning, record the host and DPU failure details and any relevant
-hardware job IDs. Earlier hardware operations can continue or retry after takeover
-and interfere with cleanup. Before force-deleting the host or releasing the
-hardware, verify the affected settings. If a host UEFI password change was in
-progress, verify directly on the host that the password is clear, even if NICo
-reports `Decommissioned`.
+Decommissioning from a non-`Ready` state is best-effort; proceed at your own risk.
+NICo does not reconcile or finish in-flight lifecycle work before taking over.
+Known risks include:
+
+- **Incomplete tenant cleanup:** Taking over before a released host returns to
+  `Ready` can leave tenant data on disk even after NICo reports `Decommissioned`.
+- **In-flight hardware and UEFI password jobs:** Earlier hardware operations can
+  continue or retry after takeover and interfere with cleanup. If a host UEFI
+  password change was in progress before NICo recorded it, NICo skips clearing
+  the password. Verify directly on the host that the password is clear.
+- **Cleared diagnostics:** Takeover clears recorded host and DPU failure details.
+  Record failure details and any relevant hardware job IDs before starting.
+
+Before force-deleting the host or releasing the hardware, complete the
+[post-decommissioning verification](#after-decommissioning).
 </Warning>
 
 Start the workflow with the stable host machine ID:
@@ -107,8 +116,11 @@ NICo performs these operations in order:
    lockdown; other supported vendors continue without that restart.
 1. Unlocks managed SuperNICs and waits for them to report an unlocked state.
 1. Resets the host BIOS/UEFI settings to factory defaults.
-1. Clears the host UEFI administrator password. If the platform schedules a
-   Redfish job, NICo restarts the host and waits for the job to complete.
+1. Clears the host UEFI administrator password when NICo has recorded setting
+   it. If the platform schedules a Redfish job, NICo restarts the host and waits
+   for the job to complete. For an earlier password change that was still in
+   progress, follow the [post-decommissioning verification](#after-decommissioning)
+   steps.
 1. Deletes DPF resources when DPF provisioned the host.
 1. Installs the vanilla `preingestion.bfb` on every DPU through Redfish and
    waits for each DPU to boot.

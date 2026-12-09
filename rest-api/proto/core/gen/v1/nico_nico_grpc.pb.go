@@ -979,6 +979,7 @@ type ForgeClient interface {
 	// addresses are never released.
 	AdminReleaseReservedAddresses(ctx context.Context, in *AdminReleaseReservedAddressesRequest, opts ...grpc.CallOption) (*AdminReleaseReservedAddressesResponse, error)
 	// Starts decommissioning an unassigned host and its attached DPUs.
+	// A host in ForceDeletion is ineligible.
 	// Every attached DPU must support Redfish BFB installation.
 	// A repeated request while the host is in Decommissioning preserves the current
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.
@@ -7966,6 +7967,7 @@ type ForgeServer interface {
 	// addresses are never released.
 	AdminReleaseReservedAddresses(context.Context, *AdminReleaseReservedAddressesRequest) (*AdminReleaseReservedAddressesResponse, error)
 	// Starts decommissioning an unassigned host and its attached DPUs.
+	// A host in ForceDeletion is ineligible.
 	// Every attached DPU must support Redfish BFB installation.
 	// A repeated request while the host is in Decommissioning preserves the current
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.

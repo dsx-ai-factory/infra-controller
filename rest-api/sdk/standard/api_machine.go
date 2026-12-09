@@ -206,7 +206,8 @@ func (r ApiDecommissionMachineRequest) Execute() (*MessageResponse, *http.Respon
 /*
 DecommissionMachine Decommission a Machine
 
-Start decommissioning a Machine that is not assigned to an Instance.
+Start decommissioning a Machine when it has no attached Instance and is
+outside Core's `ForceDeletion` state.
 Every attached DPU must support BFB installation through Redfish.
 A repeated request while the Machine is in Core's `Decommissioning` state
 preserves the current step. A new request from Core's `Failed` state starts

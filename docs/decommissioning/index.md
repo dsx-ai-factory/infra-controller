@@ -77,11 +77,17 @@ prerequisites. Resolve the reported problem, then monitor the device for progres
 
 If the workflow cannot recover automatically, resolve the failure and have the
 lifecycle owner verify that the blocked cleanup operation completed before
-manually advancing the controller state. If you force-delete and re-ingest the
-device, force-delete removes records and leaves unfinished cleanup outstanding.
-After re-ingestion, meet the prerequisites in the
+manually advancing the controller state.
+
+Before force-deleting a managed host during recovery, complete the applicable
+[sanitization and hardware checks](hosts.md#after-decommissioning). If required
+cleanup is still unverified, keep the host out of service and retain its
+control-plane records.
+
+If you force-delete and re-ingest a device, meet the prerequisites in the
 [procedure for your device](#choose-a-procedure) before requesting
-decommissioning again.
+decommissioning again. Force-delete removes records and leaves unfinished
+cleanup outstanding.
 
 ## Force-delete after decommissioning
 
