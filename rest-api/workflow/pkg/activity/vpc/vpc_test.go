@@ -985,7 +985,8 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 			}
 
 			staleControllerVpc := &corev1.Vpc{
-				Id: &corev1.VpcId{Value: vpc.ID.String()},
+				Id:      &corev1.VpcId{Value: vpc.ID.String()},
+				Version: "V1-T1",
 				Config: &corev1.VpcConfig{
 					NetworkSecurityGroupId: cutil.GetPtr(staleNetworkSecurityGroup.ID),
 				},
@@ -1012,6 +1013,8 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 			err = manager.UpdateVpcMetadata(ctx, site.ID, temporalClient, vpc.ID, staleControllerVpc)
 			require.NoError(t, err)
 			require.NotNil(t, capturedRequest)
+			require.NotNil(t, capturedRequest.IfVersionMatch)
+			assert.Equal(t, "V1-T1", *capturedRequest.IfVersionMatch)
 			assert.Equal(t, expectedNetworkSecurityGroupID, capturedRequest.NetworkSecurityGroupId)
 			require.NotNil(t, capturedRequest.DefaultNvlinkLogicalPartitionId)
 			assert.Equal(t, nvllp.ID.String(), capturedRequest.DefaultNvlinkLogicalPartitionId.Value)
