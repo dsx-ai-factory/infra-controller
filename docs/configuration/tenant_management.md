@@ -693,12 +693,16 @@ An instance in NICo is a bare-metal machine assigned to a tenant within a VPC. C
 | `--vpc-id` | yes | Parent VPC |
 | `--machine-id` | no | Pin to a specific machine (requires [targeted instance creation](#granting-targeted-instance-creation) on the tenant's account for that site) |
 | `--instance-type-id` | no | Pick from the pool of machines of this type (alternative to `--machine-id`) |
-| `--operating-system-id` | no | OS for PXE provisioning; see [Templated iPXE Operating Systems](templated-ipxe-operating-systems.md) |
+| `--operating-system-id` | conditional | ID of an operating system definition. Required when you omit `--ipxe-script` |
 | `--allow-unhealthy-machine` | no | Override health checks |
-| `--ipxe-script` | no | Custom iPXE script that can use [iPXE script variables](../provisioning/ipxe-script-variables.md). |
+| `--ipxe-script` | conditional | Custom iPXE script. Required and must be non-empty when you omit `--operating-system-id`. Refer to [iPXE script variables](../provisioning/ipxe-script-variables.md) |
 | `--user-data` | no | cloud-init style user data |
 | `--phone-home-enabled` | no | Whether to wait for the OS to phone home for `BootCompleted` |
 | `--network-security-group-id` | no | NSG to apply |
+
+Provide an operating system ID or a non-empty iPXE script. When you select an iPXE operating system and omit the script, NICo uses the script stored in the definition. A script supplied with that OS ID overrides the stored script. Image-based and templated iPXE operating systems reject a non-empty `--ipxe-script`.
+
+If you omit both inputs, the API returns HTTP 400 with a validation error on `operatingSystemId`.
 
 `interfaces[]` and `sshKeyGroupIds[]` are array-typed and must go through `--data` / `--data-file`.
 
@@ -712,6 +716,7 @@ nicocli instance create --data-file - <<'EOF'
   "tenantId": "<tenant-uuid>",
   "vpcId": "<vpc-uuid>",
   "instanceTypeId": "<instance-type-uuid>",
+  "operatingSystemId": "<os-uuid>",
   "interfaces": [
     {"vpcPrefixId": "<vpc-prefix-uuid>"}
   ],
@@ -729,14 +734,19 @@ nicocli tui
 > instance create
 ```
 
-1. **VPC** -- select the target VPC
-2. **Machine** -- select from machines in `Ready` state at the VPC's site
-3. **Instance name** -- unique name
-4. **Operating system** -- optional
-5. **Network resource** -- select a VPC Prefix for `FNN` or a Subnet for
-   `ETHERNET_VIRTUALIZER` (loops, can add more). `FLAT` VPCs attach the network
-   automatically and skip this prompt.
-6. **SSH key groups** -- optional, attaches SSH keys for serial-console access
+Follow these prompts in order:
+
+- **VPC.** Select the target VPC.
+- **Machine.** Select a machine in `Ready` at the VPC's site.
+- **Instance name.** Enter a unique name.
+- **Boot definition.** Select an existing operating system when offered, or enter an
+  iPXE script. To use a hosted script, enter `#!ipxe` on the first line and
+  `chain https://boot.example.com/menu.ipxe` on the next. Finish with a line containing
+  only `.`.
+- **Network resource.** Select a VPC Prefix for `FNN` or a Subnet for
+  `ETHERNET_VIRTUALIZER`. You can add more than one. `FLAT` VPCs attach the network
+  automatically and skip this prompt.
+- **SSH key groups.** Optionally attach SSH keys for serial-console access.
 
 For key registration, Site synchronization, and the connection procedure, see
 [SSH Console Setup and Access](ssh-console.md). The guide also covers updating
@@ -891,23 +901,30 @@ For creating multiple identical instances at once, use `instance batch-create`. 
 | `--instance-type-id` | yes | Shared across all instances in the batch (machine targeting is not available in batch mode) |
 | `--tenant-id` | yes | Owning tenant |
 | `--vpc-id` | yes | Parent VPC |
-| `--operating-system-id` | no | OS for PXE provisioning |
+| `--operating-system-id` | conditional | ID of an operating system definition. Required when you omit `--ipxe-script` |
 | `--topology-optimized` | no | Hint to schedule the batch close together on the fabric |
-| `--phone-home-enabled`, `--ipxe-script`, `--user-data`, `--network-security-group-id`, `--description`, `--always-boot-with-custom-ipxe` | no | Same semantics as `instance create` |
+| `--ipxe-script` | conditional | Required and must be non-empty when you omit `--operating-system-id`. The boot inputs follow the rules in [Launching an Instance](#launching-an-instance) |
+| `--phone-home-enabled`, `--user-data`, `--network-security-group-id`, `--description`, `--always-boot-with-custom-ipxe` | no | Same semantics as `instance create` |
 
-Non-interactive form:
+Non-interactive form for an `FNN` VPC using an existing operating system and a shared VPC prefix:
 
 ```bash
-nicocli instance batch-create \
-  --tenant-id <tenant-uuid> \
-  --vpc-id <vpc-uuid> \
-  --instance-type-id <instance-type-uuid> \
-  --name-prefix acme-worker \
-  --count 4 \
-  --topology-optimized=true
+nicocli instance batch-create --data-file - <<'EOF'
+{
+  "namePrefix": "acme-worker",
+  "count": 4,
+  "tenantId": "<tenant-uuid>",
+  "vpcId": "<vpc-uuid>",
+  "instanceTypeId": "<instance-type-uuid>",
+  "operatingSystemId": "<os-uuid>",
+  "interfaces": [
+    {"vpcPrefixId": "<vpc-prefix-uuid>"}
+  ]
+}
+EOF
 ```
 
-`interfaces[]` and `sshKeyGroupIds[]` are still array-typed and must go through `--data` / `--data-file` if you need to attach them at create time.
+Supply `interfaces[]` and any `sshKeyGroupIds[]` through `--data` or `--data-file`.
 
 For batches where each instance needs a different machine ID, OS, or interface set, call `instance create` in a loop instead -- batch-create only handles the homogeneous case.
 
@@ -1126,7 +1143,7 @@ The first instance is easiest via TUI because `interfaces[]` is array-typed:
 ```bash
 nicocli tui
 > instance create
-# VPC -> Machine -> name -> OS (optional) -> VPC prefix -> SSH key groups (optional)
+# VPC -> Machine -> name -> OS or iPXE script -> VPC prefix -> SSH key groups (optional)
 ```
 
 For automation, use `--data-file` -- see the Launching an Instance section above.
