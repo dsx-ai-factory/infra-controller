@@ -540,6 +540,14 @@ async fn failure_diagnostics_come_from_the_phase_observation() {
         };
         assert!(mock.dpus.is_empty(), "{}: the CR should be gone", case.name);
         assert_eq!(observation.phase, case.expected_phase, "{}", case.name);
+        assert_eq!(
+            observation
+                .latest_condition
+                .map(|condition| condition.type_),
+            Some("FirmwareReady".to_string()),
+            "{}",
+            case.name
+        );
         let failure = observation.failure.map(|failure| {
             serde_json::to_value(failure).expect("serialize the failure observation")
         });
