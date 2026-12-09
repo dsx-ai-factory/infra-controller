@@ -193,9 +193,13 @@ impl RejectionWindow {
 
     /// Returns the counts of the open window and starts an empty one.
     pub(super) fn close(&self) -> ClosedWindow {
-        let rejected = std::mem::replace(&mut *self.lock_rejected(), RejectedTally::new());
+        // Hold the lock across both reads so that no rejection lands between them.
+        let mut open = self.lock_rejected();
+        let rejected = std::mem::replace(&mut *open, RejectedTally::new());
+        let admitted = self.admitted.swap(0, Ordering::Relaxed);
+        drop(open);
         ClosedWindow {
-            admitted: self.admitted.swap(0, Ordering::Relaxed),
+            admitted,
             rejected: rejected.global + rejected.client + rejected.other,
             scope: rejected.dominant_scope(),
             top_services: rejected.services.top(TOP_ENTRY_COUNT),
