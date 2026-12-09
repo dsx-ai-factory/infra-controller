@@ -149,6 +149,13 @@ pub(super) struct ServiceAddresses {
     pub(super) nameservers: Vec<IpAddr>,
 }
 
+/// The PXE address families a DHCP config cannot be built without.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RequiredPxeFamilies {
+    pub(super) ipv4: bool,
+    pub(super) ipv6: bool,
+}
+
 /// Split a dual-stack address list into its IPv4 and IPv6 members.
 fn split_addresses_by_family(addresses: &[IpAddr]) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     addresses
@@ -1229,13 +1236,47 @@ pub(super) fn managed_host_ipv4_loopback(
     }
 }
 
-/// Whether DHCP for this config needs an IPv4 PXE address: the managed host has an IPv4
-/// loopback, so the DHCPv4 server config requires one.
-pub(super) fn dhcp_needs_ipv4_pxe(network_config: &rpc::ManagedHostNetworkConfigResponse) -> bool {
-    network_config
+/// The PXE address families `build_dhcp_server_config` requires for this config. A managed
+/// host with an IPv4 loopback needs an IPv4 address for DHCPv4. A host with an IPv6 loopback
+/// has no DHCPv4, so it needs an IPv6 address when host DHCP generates a boot URL.
+pub(super) fn dhcp_required_pxe_families(
+    network_config: &rpc::ManagedHostNetworkConfigResponse,
+) -> RequiredPxeFamilies {
+    match network_config
         .managed_host_config
         .as_ref()
-        .is_some_and(|config| matches!(managed_host_ipv4_loopback(config), Ok(Some(_))))
+        .map(managed_host_ipv4_loopback)
+    {
+        Some(Ok(Some(_))) => RequiredPxeFamilies {
+            ipv4: true,
+            ipv6: false,
+        },
+        Some(Ok(None)) => RequiredPxeFamilies {
+            ipv4: false,
+            ipv6: host_dhcp_generates_boot_url(network_config),
+        },
+        // Without a usable loopback the DHCP config fails before it reads a PXE address.
+        None | Some(Err(_)) => RequiredPxeFamilies::default(),
+    }
+}
+
+/// Whether host DHCP generates a boot URL from the PXE address for any interface. Host DHCP
+/// is off on a secondary DPU on the admin network, so its service listeners do not depend on
+/// `admin_interface.booturl`. Explicit interface boot URLs do not use the discovered PXE
+/// address, an explicitly empty URL disables boot URL generation, and an interface with
+/// tenant DHCP options never generates one.
+fn host_dhcp_generates_boot_url(network_config: &rpc::ManagedHostNetworkConfigResponse) -> bool {
+    if network_config.use_admin_network && !network_config.is_primary_dpu {
+        return false;
+    }
+    let interfaces = if network_config.use_admin_network {
+        network_config.admin_interface.as_slice()
+    } else {
+        network_config.tenant_interfaces.as_slice()
+    };
+    interfaces
+        .iter()
+        .any(|interface| interface.booturl.is_none() && interface.tenant_dhcp_options.is_none())
 }
 
 /// Build the same DHCP options for file and gRPC delivery.
@@ -1279,30 +1320,11 @@ fn build_dhcp_server_config(
             IpAddr::V4(_) => None,
         });
 
-    // Check interface boot URLs only when host DHCP is enabled so secondary-admin service
-    // listeners do not depend on `admin_interface.booturl`.
-    if (!network_config.use_admin_network || network_config.is_primary_dpu)
-        && pxe_ip_v4.is_none()
-        && pxe_ip_v6.is_none()
-    {
-        let interfaces = if network_config.use_admin_network {
-            network_config.admin_interface.as_slice()
-        } else {
-            network_config.tenant_interfaces.as_slice()
-        };
-        // Explicit interface boot URLs do not use the discovered PXE address;
-        // an explicitly empty URL disables boot URL generation, and an interface with tenant
-        // DHCP options never generates one.
-        // Keep requiring one if any interface still needs a generated URL.
-        if interfaces
-            .iter()
-            .any(|interface| interface.booturl.is_none() && interface.tenant_dhcp_options.is_none())
-        {
-            eyre::bail!(
-                "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
-                service_addrs.pxe_ips
-            );
-        }
+    if pxe_ip_v4.is_none() && pxe_ip_v6.is_none() && host_dhcp_generates_boot_url(network_config) {
+        eyre::bail!(
+            "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
+            service_addrs.pxe_ips
+        );
     }
 
     let mut dhcp_config = DhcpConfig::from_forge_dhcp_config(
@@ -4311,6 +4333,96 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// An IPv6-primary tenant config whose one interface has the given boot URL.
+    fn ipv6_primary_netconf(booturl: Option<&str>) -> rpc::ManagedHostNetworkConfigResponse {
+        let mut config = netconf(
+            VpcVirtualizationType::EthernetVirtualizer,
+            32,
+            24,
+            false,
+            None,
+            true,
+            false,
+        );
+        config.managed_host_config.as_mut().unwrap().loopback_ip = "2001:db8::1".to_string();
+        config.tenant_interfaces.truncate(1);
+        config.tenant_interfaces[0].booturl = booturl.map(str::to_string);
+        config.tenant_interfaces[0].tenant_dhcp_options = None;
+        config
+    }
+
+    #[test]
+    fn dhcp_requires_the_pxe_family_it_builds_with() {
+        let ipv4 = RequiredPxeFamilies {
+            ipv4: true,
+            ipv6: false,
+        };
+        let ipv6 = RequiredPxeFamilies {
+            ipv4: false,
+            ipv6: true,
+        };
+        let neither = RequiredPxeFamilies::default();
+
+        let ipv4_primary = netconf(
+            VpcVirtualizationType::EthernetVirtualizer,
+            32,
+            24,
+            false,
+            None,
+            true,
+            false,
+        );
+        let mut secondary_admin = ipv6_primary_netconf(None);
+        secondary_admin.use_admin_network = true;
+        secondary_admin.is_primary_dpu = false;
+        secondary_admin.admin_interface.as_mut().unwrap().booturl = None;
+        let mut no_loopback = ipv6_primary_netconf(None);
+        no_loopback.managed_host_config = None;
+
+        for (scenario, config, expected) in [
+            ("IPv4 loopback", ipv4_primary, ipv4),
+            (
+                "IPv6 loopback with a generated boot URL",
+                ipv6_primary_netconf(None),
+                ipv6,
+            ),
+            (
+                "IPv6 loopback with an explicit boot URL",
+                ipv6_primary_netconf(Some("http://[2001:db8::80]/boot.efi")),
+                neither,
+            ),
+            (
+                "secondary DPU on the admin network",
+                secondary_admin,
+                neither,
+            ),
+            ("no managed host config", no_loopback, neither),
+        ] {
+            assert_eq!(dhcp_required_pxe_families(&config), expected, "{scenario}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dhcp_gets_the_ipv6_pxe_address_found_after_an_ipv4_only_answer() -> eyre::Result<()> {
+        let v4: IpAddr = "192.0.2.80".parse()?;
+        let v6: Ipv6Addr = "2001:db8::80".parse()?;
+        let config = ipv6_primary_netconf(None);
+        let mut addrs = test_service_addresses();
+        addrs.pxe_ips = vec![v4];
+
+        let error = build_dhcp_server_config(&config, &addrs).expect_err("no IPv6 PXE address");
+        assert!(format!("{error:#}").contains("no address usable by this DPU"));
+
+        addrs
+            .retry_unresolved_pxe_with(dhcp_required_pxe_families(&config), || async move {
+                Ok(vec![v4, IpAddr::V6(v6)])
+            })
+            .await;
+        let dhcp = build_dhcp_server_config(&config, &addrs)?;
+        assert_eq!(dhcp.carbide_provisioning_server_ipv6, Some(v6));
         Ok(())
     }
 
