@@ -8973,8 +8973,15 @@ paths:
                         updated: '2019-08-24T14:15:22Z'
                     created: '2019-08-24T14:15:22Z'
                     updated: '2019-08-24T14:15:22Z'
+        '400':
+          description: The Instance Type ID is not a valid UUID, `includeRelation`, `includeMachineAssignment`, or `includeAllocationStats` is invalid, or the org has no Provider or Tenant record for the caller's role.
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       operationId: get-instance-type
       description: |-
         Get an Instance Type by ID.
@@ -20016,8 +20023,13 @@ paths:
                       fingerprint: CaK2yoj5fDOhf1swM2kFyjQrd3bwZfDYlWnVjBHgveQ
                       created: '2019-08-24T14:15:22Z'
                       updated: '2019-08-24T14:15:22Z'
+        '400':
+          description: Pagination or `includeRelation` query parameters are invalid, or `sshKeyGroupId` is not a valid UUID, does not exist, or belongs to a different Tenant.
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       operationId: get-all-ssh-key
       description: |-
         Retrieve all SSH Keys for the current Tenant.
@@ -20030,7 +20042,7 @@ paths:
             type: string
           in: query
           name: sshKeyGroupId
-          description: ID of the SSH Key Group
+          description: Filter by SSH Key Group ID. Returns HTTP 400 if the group does not exist.
         - schema:
             type: string
           in: query
@@ -20148,8 +20160,15 @@ paths:
                     fingerprint: CaK2yoj5fDOhf1swM2kFyjQrd3bwZfDYlWnVjBHgveQ
                     created: '2019-08-24T14:15:22Z'
                     updated: '2019-08-24T14:15:22Z'
+        '400':
+          description: The SSH Key ID is not a valid UUID, or `includeRelation` is invalid.
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       operationId: get-ssh-key
       description: |-
         Retrieve an SSH key for the current Tenant by ID
