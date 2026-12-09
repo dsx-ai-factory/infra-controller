@@ -793,11 +793,14 @@ impl StateHandler for SpdmAttestationStateHandler {
 
                 // The service preserves each submitted label. Require this device's
                 // appraisal as well as an affirming overall verdict before proceeding.
-                let device_result = processed_response.submods.get(device_id).ok_or_else(|| {
-                    SpdmHandlerError::NrasError(nras::NrasError::Jwt(
-                        "NRAS response is missing the requested device".to_string(),
-                    ))
-                })?;
+                let Some(device_result) = processed_response.submods.get(device_id) else {
+                    // A validated response without this appraisal cannot satisfy the job.
+                    return Ok(StateHandlerOutcome::transition(
+                        SpdmAttestationState::Failed(format!(
+                            "NRAS response is missing the requested device {device_id}"
+                        )),
+                    ));
+                };
                 if processed_response.ear_status == EarStatus::Affirming
                     && device_result.ear_status == EarStatus::Affirming
                 {

@@ -245,6 +245,9 @@ pub(in crate::tests) struct TestEnvOverrides {
     /// None echoes each submitted nonce; a JSON null omits the returned nonce claim.
     pub(in crate::tests) nras_appraisal_nonce_override:
         Option<Arc<StdMutex<Option<serde_json::Value>>>>,
+    /// Replaces top-level claims to exercise incomplete or unrecognised appraisals.
+    pub(in crate::tests) nras_appraisal_claim_overrides:
+        Option<Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>>,
     pub(in crate::tests) vpc_prefixes_drain_period: Option<chrono::Duration>,
     pub(in crate::tests) dhcp_lease_expiry_handling: Option<bool>,
 }
@@ -1241,6 +1244,7 @@ pub(in crate::tests) struct VerifierSimImpl {
     appraisal_status: Arc<StdMutex<EarStatus>>,
     appraisal_error_details: Arc<StdMutex<Option<serde_json::Value>>>,
     appraisal_nonce_override: Arc<StdMutex<Option<serde_json::Value>>>,
+    appraisal_claim_overrides: Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>,
 }
 
 #[async_trait::async_trait]
@@ -1257,11 +1261,13 @@ impl Verifier for VerifierSimImpl {
         // Preserve each submitted label and nonce so the controller can bind the
         // appraisal to the device and request it is processing.
         let devices: Vec<(String, String)> = serde_json::from_str(state.as_ref()).unwrap();
-        let status = match *self.appraisal_status.lock().unwrap() {
+        let status = match &*self.appraisal_status.lock().unwrap() {
             EarStatus::Affirming => "affirming",
             EarStatus::Warning => "warning",
             EarStatus::Contraindicated => "contraindicated",
-        };
+            EarStatus::Unknown(status) => status,
+        }
+        .to_string();
         let error_details = self.appraisal_error_details.lock().unwrap().clone();
         let nonce_override = self.appraisal_nonce_override.lock().unwrap().clone();
         // Omit optional attester data so controller tests also exercise sparse appraisals.
@@ -1283,7 +1289,7 @@ impl Verifier for VerifierSimImpl {
                 (label, appraisal)
             })
             .collect();
-        Ok(serde_json::from_value(serde_json::json!({
+        let mut claims = serde_json::json!({
             "eat_profile": "simulated-ear",
             "iss": "simulated-nras",
             "jti": "simulated-token",
@@ -1294,8 +1300,13 @@ impl Verifier for VerifierSimImpl {
             "ear_status": status,
             "ear_nvidia_inputs": {"digests": []},
             "submods": submods,
-        }))
-        .unwrap())
+        });
+        // Replace claims after constructing the normal response so the request remains intact.
+        claims
+            .as_object_mut()
+            .unwrap()
+            .extend(self.appraisal_claim_overrides.lock().unwrap().clone());
+        Ok(serde_json::from_value(claims).unwrap())
     }
 }
 
@@ -1709,6 +1720,7 @@ async fn create_test_env_with_overrides_inner(
         appraisal_nonce_override: overrides
             .nras_appraisal_nonce_override
             .unwrap_or_else(|| Arc::new(StdMutex::new(None))),
+        appraisal_claim_overrides: overrides.nras_appraisal_claim_overrides.unwrap_or_default(),
     };
 
     let spdm_swap = SwapHandler {

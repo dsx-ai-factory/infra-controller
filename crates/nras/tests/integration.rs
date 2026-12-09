@@ -314,31 +314,40 @@ fn signed_ear_validation_checks_structure_keys_signature_and_times() {
     let mut missing_claim = claims.clone();
     missing_claim.as_object_mut().unwrap().remove("iss");
     let mut malformed_submod = claims.clone();
-    malformed_submod["submods"]["gpu_0"]["ear_status"] = json!("unrecognised");
+    malformed_submod["submods"]["gpu_0"]["ear_status"] = json!(42);
+    let mut unknown_overall = claims.clone();
+    unknown_overall["ear_status"] = json!("unexpected-overall");
+    let mut unknown_submod = claims.clone();
+    unknown_submod["submods"]["gpu_0"]["ear_status"] = json!("unexpected-device");
+    let mut expired_unknown = unknown_overall.clone();
+    expired_unknown["exp"] = expired["exp"].clone();
     let mut warning = claims.clone();
     warning["ear_status"] = json!("warning");
     warning["submods"]["gpu_0"]["ear_status"] = json!("warning");
     let other_key = SignedEarFixture::new();
 
-    // Every case exercises the public validation boundary; failures must remain
-    // failures even when HTTP has already returned a successful response.
+    // Preserve unknown verdicts for policy rejection, while still requiring valid
+    // signatures and times before exposing any appraisal to the caller.
     scenarios!(run = |(token, validate_expiry): (String, bool)| {
         VerifierResponseJwt::from(token).validate_and_parse(&fixture, validate_expiry)
-            .map(|parsed| parsed.ear_status).map_err(drop)
+            .map(|parsed| (parsed.ear_status, parsed.submods["gpu_0"].ear_status.clone()))
+            .map_err(drop)
     };
         "valid signed results" {
-            (token, true) => Yields(EarStatus::Affirming),
-            (fixture.sign(&warning, Some(KEY_ID)), true) => Yields(EarStatus::Warning),
-            (fixture.sign(&expired, Some(KEY_ID)), false) => Yields(EarStatus::Affirming),
+            (token, true) => Yields((EarStatus::Affirming, EarStatus::Affirming)),
+            (fixture.sign(&warning, Some(KEY_ID)), true) => Yields((EarStatus::Warning, EarStatus::Warning)),
+            (fixture.sign(&expired, Some(KEY_ID)), false) => Yields((EarStatus::Affirming, EarStatus::Affirming)),
+            (fixture.sign(&unknown_overall, Some(KEY_ID)), true) => Yields((EarStatus::Unknown("unexpected-overall".to_string()), EarStatus::Affirming)),
+            (fixture.sign(&unknown_submod, Some(KEY_ID)), true) => Yields((EarStatus::Affirming, EarStatus::Unknown("unexpected-device".to_string()))),
         }
         "invalid JWTs and claims" {
             ("malformed-token".to_string(), true) => Fails,
             (fixture.sign(&claims, None), true) => Fails,
             (fixture.sign(&claims, Some("unknown-key")), true) => Fails,
-            (other_key.sign(&claims, Some(KEY_ID)), true) => Fails,
+            (other_key.sign(&unknown_overall, Some(KEY_ID)), true) => Fails,
             (fixture.sign(&missing_claim, Some(KEY_ID)), true) => Fails,
             (fixture.sign(&malformed_submod, Some(KEY_ID)), true) => Fails,
-            (fixture.sign(&expired, Some(KEY_ID)), true) => Fails,
+            (fixture.sign(&expired_unknown, Some(KEY_ID)), true) => Fails,
             (fixture.sign(&future, Some(KEY_ID)), false) => Fails,
         }
     );

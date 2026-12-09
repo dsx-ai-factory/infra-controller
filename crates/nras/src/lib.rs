@@ -123,7 +123,8 @@ impl AsRef<str> for VerifierResponseJwt {
 impl VerifierResponseJwt {
     /// Validates the ES384 signature, key identifier and not-before time, then parses the EAR.
     /// Expiry validation is optional; time checks allow the JWT library's 60-second clock skew.
-    /// A validated token can still carry a negative appraisal in [`EarClaims::ear_status`].
+    /// A validated token can still carry a negative or unrecognised appraisal in
+    /// [`EarClaims::ear_status`]; callers must check the overall and device verdicts.
     pub fn validate_and_parse(
         &self,
         keystore: &dyn KeyStore,
@@ -189,7 +190,7 @@ pub struct EarClaims {
 }
 
 /// An appraisal verdict, independent of HTTP success or JWT signature validity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EarStatus {
     /// Evidence supports the attester's trustworthiness.
@@ -198,6 +199,9 @@ pub enum EarStatus {
     Warning,
     /// Evidence does not support the attester's trustworthiness.
     Contraindicated,
+    /// An unrecognised verdict, retaining its text so callers can explain rejection.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// NVIDIA input-identification claims carried by an EAR.

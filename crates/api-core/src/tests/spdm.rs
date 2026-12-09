@@ -81,6 +81,8 @@ pub(in crate::tests) mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(nras::EarStatus::Affirming));
         let appraisal_error_details = std::sync::Arc::new(std::sync::Mutex::new(None));
         let appraisal_nonce_override = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let appraisal_claim_overrides =
+            std::sync::Arc::new(std::sync::Mutex::new(serde_json::Map::new()));
         let env = create_test_env_with_overrides(
             pool,
             TestEnvOverrides {
@@ -88,6 +90,7 @@ pub(in crate::tests) mod tests {
                 nras_appraisal_status: Some(appraisal_status.clone()),
                 nras_appraisal_error_details: Some(appraisal_error_details.clone()),
                 nras_appraisal_nonce_override: Some(appraisal_nonce_override.clone()),
+                nras_appraisal_claim_overrides: Some(appraisal_claim_overrides.clone()),
                 ..Default::default()
             },
         )
@@ -98,10 +101,11 @@ pub(in crate::tests) mod tests {
         // Exercise the controller's acceptance policy through persisted state,
         // leaving JWT signature and claim decoding coverage in the NRAS crate.
         let nonce_error = "NRAS response nonce does not match the attestation request";
-        for (scenario, verdict, error_details, nonce_override, expected_state) in [
+        for (scenario, verdict, error_details, nonce_override, claim_overrides, expected_state) in [
             (
                 "affirming with the submitted nonce",
                 nras::EarStatus::Affirming,
+                None,
                 None,
                 None,
                 SpdmAttestationState::ApplyAppraisalPolicy,
@@ -111,6 +115,7 @@ pub(in crate::tests) mod tests {
                 nras::EarStatus::Warning,
                 Some(serde_json::json!({"reason": "test appraisal warning"})),
                 Some(serde_json::Value::Null),
+                None,
                 SpdmAttestationState::Failed(format!(
                     "NRAS verification failed for {device_id}: overall=Warning, device=Warning; details={{\"reason\":\"test appraisal warning\"}}; result=simulated-token",
                 )),
@@ -120,8 +125,43 @@ pub(in crate::tests) mod tests {
                 nras::EarStatus::Contraindicated,
                 None,
                 None,
+                None,
                 SpdmAttestationState::Failed(format!(
                     "NRAS verification failed for {device_id}: overall=Contraindicated, device=Contraindicated; details=no appraisal details were provided; result=simulated-token",
+                )),
+            ),
+            (
+                "missing requested device",
+                nras::EarStatus::Affirming,
+                None,
+                None,
+                Some(serde_json::json!({"submods": {}})),
+                SpdmAttestationState::Failed(format!(
+                    "NRAS response is missing the requested device {device_id}",
+                )),
+            ),
+            (
+                "unrecognised overall verdict",
+                nras::EarStatus::Affirming,
+                None,
+                None,
+                Some(serde_json::json!({"ear_status": "unexpected-overall"})),
+                SpdmAttestationState::Failed(format!(
+                    "NRAS verification failed for {device_id}: overall=Unknown(\"unexpected-overall\"), device=Affirming; details=no appraisal details were provided; result=simulated-token",
+                )),
+            ),
+            (
+                "unrecognised device verdict",
+                nras::EarStatus::Affirming,
+                None,
+                None,
+                Some(serde_json::json!({"submods": {&device_id: {
+                    "eat_profile": "simulated-ear",
+                    "ear_status": "unexpected-device",
+                    "ear_verifier_claims": {},
+                }}})),
+                SpdmAttestationState::Failed(format!(
+                    "NRAS verification failed for {device_id}: overall=Affirming, device=Unknown(\"unexpected-device\"); details=no appraisal details were provided; result=simulated-token",
                 )),
             ),
             (
@@ -129,6 +169,7 @@ pub(in crate::tests) mod tests {
                 nras::EarStatus::Affirming,
                 None,
                 Some(serde_json::Value::Null),
+                None,
                 SpdmAttestationState::Failed(nonce_error.to_string()),
             ),
             (
@@ -136,6 +177,7 @@ pub(in crate::tests) mod tests {
                 nras::EarStatus::Affirming,
                 None,
                 Some(serde_json::json!(42)),
+                None,
                 SpdmAttestationState::Failed(nonce_error.to_string()),
             ),
             (
@@ -143,6 +185,7 @@ pub(in crate::tests) mod tests {
                 nras::EarStatus::Affirming,
                 None,
                 Some(serde_json::json!("invalid Base64url!")),
+                None,
                 SpdmAttestationState::Failed(nonce_error.to_string()),
             ),
             (
@@ -150,6 +193,7 @@ pub(in crate::tests) mod tests {
                 nras::EarStatus::Affirming,
                 None,
                 Some(serde_json::json!(URL_SAFE_NO_PAD.encode([0; 32]))),
+                None,
                 SpdmAttestationState::Failed(nonce_error.to_string()),
             ),
         ] {
@@ -191,13 +235,18 @@ pub(in crate::tests) mod tests {
             *appraisal_status.lock().unwrap() = verdict;
             *appraisal_error_details.lock().unwrap() = error_details;
             *appraisal_nonce_override.lock().unwrap() = nonce_override;
+            *appraisal_claim_overrides.lock().unwrap() = claim_overrides
+                .map(|claims: serde_json::Value| claims.as_object().unwrap().clone())
+                .unwrap_or_default();
             env.run_spdm_controller_iteration_no_requeue().await;
             let after = load().await;
             assert_eq!(after.state, expected_state, "{scenario}");
             assert_ne!(after.state_version, before.state_version, "{scenario}");
 
             // Restoring a valid response must not reopen a failed job during finalisation.
+            *appraisal_status.lock().unwrap() = nras::EarStatus::Affirming;
             *appraisal_nonce_override.lock().unwrap() = None;
+            appraisal_claim_overrides.lock().unwrap().clear();
             for _ in 0..2 {
                 env.run_spdm_controller_iteration_no_requeue().await;
             }
