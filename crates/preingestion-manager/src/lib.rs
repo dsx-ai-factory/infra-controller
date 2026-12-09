@@ -61,7 +61,6 @@ use db::explored_endpoints::EndpointReportNotCurrent;
 use db::work_lock_manager::WorkLockManagerHandle;
 use db::{DatabaseError, WithTransaction};
 use futures_util::FutureExt;
-use libredfish::Redfish;
 use model::DpuModel;
 use model::firmware::{Firmware, FirmwareComponent, FirmwareComponentType, FirmwareEntry};
 use model::rack_type::RackProfileConfig;
@@ -631,6 +630,23 @@ async fn one_endpoint(
 }
 
 impl PreingestionManagerStatic {
+    /// Whether the BMC at `address` answers an anonymous service-root read on
+    /// the port its machine interface records; the error says why it does not.
+    /// The read spends no login attempt, so it is safe to repeat while a BMC
+    /// restarts.
+    async fn bmc_answers(&self, address: IpAddr) -> Result<(), String> {
+        let access =
+            db::machine_interface::lookup_bmc_access_info(&self.database_connection, address, None)
+                .await
+                .map_err(|error| error.to_string())?;
+        let address = std::net::SocketAddr::new(address, access.port.unwrap_or(443));
+        self.bmc_connector
+            .anonymous_service_root(address)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// Connects to the BMC at `address` through the configured `bmc_backend`,
     /// loading its explored endpoint only for the drivers.
     async fn connect_bmc(&self, address: IpAddr) -> PreingestionManagerResult<BackendBmc> {
@@ -1923,23 +1939,8 @@ impl PreingestionManagerStatic {
                 Ok(false)
             }
             InitialBmcResetPhase::WaitForBmc => {
-                let redfish_client = match self
-                    .redfish_client_pool
-                    .create_client_for_ingested_host(endpoint.address, &self.database_connection)
-                    .await
-                {
-                    Ok(client) => client,
-                    Err(e) => {
-                        tracing::warn!(
-                            bmc_ip_address = %endpoint.address,
-                            error = %e,
-                            "Redfish connection failed; will retry waiting for BMC"
-                        );
-                        return Ok(false);
-                    }
-                };
-                match redfish_client.get_service_root().await {
-                    Ok(_) => {
+                match self.bmc_answers(endpoint.address).await {
+                    Ok(()) => {
                         // BMC is back. Wait for a fresh exploration before running
                         // checks, so pairing/ingestion reads the post-reset
                         // inventory (e.g. a DPU that reappeared), not the stale
@@ -3121,13 +3122,11 @@ impl PreingestionManagerStatic {
                 .await??;
             }
             BfbPlatformPowercyclePhase::WaitingForDpuBmc => {
+                // The fixed port, not the DPU's machine interface, so a DPU whose
+                // interface is gone still reaches validate_bfb_target to be rejected.
                 let dpu_addr = std::net::SocketAddr::new(address, 443);
-                match self
-                    .redfish_client_pool
-                    .probe_redfish_endpoint(dpu_addr)
-                    .await
-                {
-                    Ok(()) if post_install => {
+                match self.bmc_connector.anonymous_service_root(dpu_addr).await {
+                    Ok(_) if post_install => {
                         // Guard completion against a probe answered by a different device.
                         if self
                             .validate_bfb_target(endpoint, *host_bmc_ip)
@@ -3157,7 +3156,7 @@ impl PreingestionManagerStatic {
                         })
                         .await??;
                     }
-                    Ok(()) => {
+                    Ok(_) => {
                         tracing::info!(bmc_ip_address = %address, "DPU BMC online after host power-cycle, starting BFB copy");
                         self.start_bfb_copy(endpoint, *host_bmc_ip).await?;
                     }
@@ -3941,7 +3940,7 @@ fn firmware_platform_error(error: &PlatformError) -> String {
     match error {
         PlatformError::Bmc { status, .. } => format!("Redfish HTTP {status}"),
         PlatformError::Auth(error) => error.to_string(),
-        PlatformError::Unreachable => "Redfish connection failed".into(),
+        PlatformError::Unreachable { .. } => "Redfish connection failed".into(),
         PlatformError::Unsupported => "Redfish request unsupported".into(),
         _ => "Redfish request failed".into(),
     }
@@ -3953,34 +3952,6 @@ fn is_bfb_artifact(path: &Path) -> bool {
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("bfb"))
-}
-
-trait CreateClientForIngestedHost {
-    async fn create_client_for_ingested_host(
-        &self,
-        ip: IpAddr,
-        db_pool: &PgPool,
-    ) -> PreingestionManagerResult<Box<dyn Redfish>>;
-}
-
-impl CreateClientForIngestedHost for Arc<dyn RedfishClientPool> {
-    async fn create_client_for_ingested_host(
-        &self,
-        ip: IpAddr,
-        db_pool: &PgPool,
-    ) -> PreingestionManagerResult<Box<dyn Redfish>> {
-        let bmc_access_info =
-            db::machine_interface::lookup_bmc_access_info(db_pool, ip, None).await?;
-
-        self.client_by_info(&bmc_access_info)
-            .await
-            .map_err(|e| match e {
-                RedfishClientCreationError::RedfishError(e) => {
-                    PreingestionManagerError::RedfishError(e)
-                }
-                _ => PreingestionManagerError::internal(format!("{e}")),
-            })
-    }
 }
 
 /// Requests `reset_type` from `bmc`'s system.
