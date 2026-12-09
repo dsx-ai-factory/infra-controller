@@ -2151,6 +2151,14 @@ impl Forge for Api {
         crate::handlers::expected_machine::delete_all(self, request).await
     }
 
+    /// Handles the admin erase RPC so callers can explicitly override the deletion guard.
+    async fn delete_all_expected_machines_with_options(
+        &self,
+        request: Request<rpc::DeleteAllExpectedMachinesRequest>,
+    ) -> Result<Response<()>, Status> {
+        crate::handlers::expected_machine::delete_all_with_options(self, request).await
+    }
+
     async fn create_expected_machines(
         &self,
         request: Request<rpc::BatchExpectedMachineOperationRequest>,

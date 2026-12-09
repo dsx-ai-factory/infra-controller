@@ -108,6 +108,126 @@ async fn expected_machine_queries_survive_added_columns(
     Ok(())
 }
 
+/// Separates ordinary interface records from the two kinds of actual inventory,
+/// including when an explored interface also has an unrelated address.
+#[crate::sqlx_test]
+async fn expected_machine_actual_inventory_lookup(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use carbide_uuid::machine::{MachineIdSource, MachineInterfaceId, MachineType};
+    use carbide_uuid::network::NetworkSegmentId;
+    use model::allocation_type::AllocationType;
+
+    let mut txn = pool.txn_begin().await?;
+    let segment_id: NetworkSegmentId = sqlx::query_scalar(
+        "INSERT INTO network_segments (name, version)
+         VALUES ('actual-inventory', 'V1-T0') RETURNING id",
+    )
+    .fetch_one(&mut *txn)
+    .await?;
+    let machine_id = MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [0x55; 32],
+        MachineType::Host,
+    );
+    sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}')")
+        .bind(machine_id)
+        .execute(&mut *txn)
+        .await?;
+
+    let noncandidate: MacAddress = "00:11:22:33:44:50".parse()?;
+    let mut blocking = Vec::new();
+    for (name, suffix, has_machine, has_endpoint, second_address) in [
+        // An allocated address alone is not explored inventory.
+        ("address only", 51, false, false, false),
+        // An explored endpoint blocks even before a Machine is linked.
+        ("explored only", 52, false, true, false),
+        // A machine link suffices without an explored endpoint.
+        ("machine only", 53, true, false, false),
+        // An unrelated second address cannot hide the explored address.
+        ("explored with second address", 54, false, true, true),
+    ] {
+        let mac = MacAddress::new([0, 0x11, 0x22, 0x33, 0x44, suffix]);
+        let interface_id: MachineInterfaceId = sqlx::query_scalar(
+            "INSERT INTO machine_interfaces
+                (machine_id, segment_id, mac_address, hostname, primary_interface, association_type)
+             VALUES ($1, $2, $3, $4, false, $5::association_type) RETURNING id",
+        )
+        .bind(has_machine.then_some(machine_id))
+        .bind(segment_id)
+        .bind(mac)
+        .bind(format!("actual-inventory-{suffix}"))
+        .bind(if has_machine { "Machine" } else { "None" })
+        .fetch_one(&mut *txn)
+        .await?;
+        let address = IpAddr::from([192, 0, 2, suffix]);
+        crate::machine_interface_address::insert(
+            &mut txn,
+            interface_id,
+            address,
+            AllocationType::Dhcp,
+        )
+        .await?;
+        if has_endpoint {
+            sqlx::query(
+                "INSERT INTO explored_endpoints (address, exploration_report, version)
+                 VALUES ($1, '{}', 'v1')",
+            )
+            .bind(address)
+            .execute(&mut *txn)
+            .await?;
+        }
+        if second_address {
+            crate::machine_interface_address::insert(
+                &mut txn,
+                interface_id,
+                "2001:db8::55".parse()?,
+                AllocationType::Dhcp,
+            )
+            .await?;
+        }
+        let expected = if has_endpoint || has_machine {
+            blocking.push(mac);
+            vec![mac]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            find_macs_with_actual_inventory(&mut *txn, &[noncandidate, mac]).await?,
+            expected,
+            "{name}",
+        );
+    }
+    // The explored-only MAC also belongs to a machine on another segment.
+    // That second matching interface must not produce a duplicate blocker.
+    sqlx::query(
+        "WITH segment AS (
+             INSERT INTO network_segments (name, version)
+             VALUES ('second-actual-inventory-segment', 'V1-T0') RETURNING id
+         )
+         INSERT INTO machine_interfaces
+             (machine_id, segment_id, mac_address, hostname, primary_interface, association_type)
+         SELECT $1, id, $2, 'another-actual-inventory-interface', false, 'Machine'::association_type
+         FROM segment",
+    )
+    .bind(machine_id)
+    .bind(blocking[0])
+    .execute(&mut *txn)
+    .await?;
+    // Reverse and repeat candidates to verify result order is independent of input.
+    let candidates = blocking
+        .iter()
+        .rev()
+        .chain(&blocking)
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        find_macs_with_actual_inventory(&mut *txn, &candidates).await?,
+        blocking
+    );
+    Ok(())
+}
+
 async fn exercise_expected_machine_queries(
     connection: &mut PgConnection,
 ) -> Result<(), Box<dyn std::error::Error>> {

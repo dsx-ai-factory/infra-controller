@@ -5373,7 +5373,7 @@ paths:
       summary: Replace all Expected Machines
       operationId: replace-all-expected-machine
       description: |-
-        Replace the complete Expected Machine set for one Site. Entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
+        Replace the complete Expected Machine set for one Site. On success, entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
 
         For a BMC MAC retained in the replacement set, stored DPU loopbacks are preserved unless its `interfaces` include a `DpuLoopback` declaration (including one whose omitted role is preserved), or its `replaceDpuLoopbacks` is true. Either case replaces the complete loopback subset. Physical interfaces are always replaced; omitted or empty `interfaces` clears the physical subset.
 
@@ -5402,6 +5402,9 @@ paths:
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete replacement is rejected before mutation because it would also replace pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: One or more omitted BMC MACs still belong to machines or are linked to explored endpoints. The response lists up to 10 blocking BMC MACs and gives the total count if there are more. The entire replacement is rejected without changing the expected inventory.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
     delete:
@@ -5431,6 +5434,9 @@ paths:
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete deletion is rejected before mutation because it would also delete pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: One or more expected BMC MACs still belong to machines or are linked to explored endpoints. The response lists up to 10 blocking BMC MACs and gives the total count if there are more. No expected machines are deleted.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
   '/v2/org/{org}/nico/expected-machine/label/key':
@@ -5732,6 +5738,9 @@ paths:
         '409':
           description: An Expected Inventory mutation requiring exclusive access is already in progress for the same Site. This Expected Machine deletion is rejected before data is mutated and can be retried. Exclusive access is required for complete inventory replacements or deletions, batch Expected Machine creation, and batch Expected Machine updates that set chassis serial numbers. An earlier unconfirmed batch creation also blocks deletion of its reserved machine IDs. Wait for batch reconciliation before retrying those IDs.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: The BMC MAC still belongs to a machine or is linked to an explored endpoint. The response lists that blocking BMC MAC, and the expected machine is not deleted.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
   '/v2/org/{org}/nico/expected-machine/batch':

@@ -541,6 +541,67 @@ pub async fn find_for_update(
     Ok(machine)
 }
 
+/// Locks the selected expected machine and returns its stored MAC for the deletion guard.
+pub async fn find_mac_for_delete(
+    txn: &mut PgConnection,
+    req: &ExpectedMachineRequest,
+) -> DatabaseResult<MacAddress> {
+    let lock = "LOCK TABLE expected_machines IN ROW EXCLUSIVE MODE";
+    sqlx::query(lock)
+        .execute(&mut *txn)
+        .await
+        .map_err(|err| DatabaseError::query(lock, err))?;
+
+    let (mac, id) = if let Some(id) = req.id {
+        let query = "SELECT bmc_mac_address FROM expected_machines WHERE id=$1 FOR UPDATE";
+        let mac = sqlx::query_scalar(query)
+            .bind(id)
+            .fetch_optional(&mut *txn)
+            .await
+            .map_err(|err| DatabaseError::query(query, err))?;
+        (mac, id.to_string())
+    } else if let Some(mac) = req.bmc_mac_address {
+        let query =
+            "SELECT bmc_mac_address FROM expected_machines WHERE bmc_mac_address=$1 FOR UPDATE";
+        let stored_mac = sqlx::query_scalar(query)
+            .bind(mac)
+            .fetch_optional(&mut *txn)
+            .await
+            .map_err(|err| DatabaseError::query(query, err))?;
+        (stored_mac, mac.to_string())
+    } else {
+        return Err(DatabaseError::InvalidArgument(
+            "either id or bmc_mac_address must be provided".into(),
+        ));
+    };
+    mac.ok_or(DatabaseError::NotFoundError {
+        kind: "expected_machine",
+        id,
+    })
+}
+
+/// Lists distinct blocking BMC MACs in order so removal can report them consistently.
+pub async fn find_macs_with_actual_inventory(
+    conn: impl DbReader<'_>,
+    macs: &[MacAddress],
+) -> DatabaseResult<Vec<MacAddress>> {
+    let query = "SELECT DISTINCT mi.mac_address
+        FROM machine_interfaces mi
+        WHERE mi.mac_address = ANY($1)
+          AND (mi.machine_id IS NOT NULL OR EXISTS (
+            SELECT 1
+            FROM machine_interface_addresses mia
+            JOIN explored_endpoints ee ON ee.address = mia.address
+            WHERE mia.interface_id = mi.id
+          ))
+        ORDER BY mi.mac_address";
+    sqlx::query_scalar(query)
+        .bind(macs)
+        .fetch_all(conn)
+        .await
+        .map_err(|err| DatabaseError::query(query, err))
+}
+
 /// delete deletes an expected machine by id if provided, otherwise by bmc_mac_address.
 pub async fn delete(txn: &mut PgConnection, req: &ExpectedMachineRequest) -> DatabaseResult<()> {
     if let Some(id) = req.id {

@@ -433,6 +433,7 @@ impl InternalRBACRules {
         );
         x.perm("ReplaceAllExpectedMachines", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("DeleteAllExpectedMachines", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("DeleteAllExpectedMachinesWithOptions", vec![ForgeAdminCLI]);
         x.perm(
             "GetAllExpectedMachinesLinked",
             vec![ForgeAdminCLI, SiteAgent, Flow],

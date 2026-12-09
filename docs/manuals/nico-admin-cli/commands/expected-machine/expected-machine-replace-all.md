@@ -11,8 +11,8 @@ expected machines table with the entries from an inputted json file.
 
 ```text
 nico-admin-cli expected-machine replace-all
-<-f|--filename> [--extended] [--sort-by]
-[-h|--help]
+<-f|--filename> [--allow-delete-with-actual-inventory]
+[--extended] [--sort-by] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -32,6 +32,11 @@ Example json file: { "expected_machines": [ { "bmc_mac_address":
 ## OPTIONS
 
 `-f, --filename <FILENAME>`
+
+`--allow-delete-with-actual-inventory`
+
+Allow the file to omit an expected machine even if a machine or explored
+endpoint still exists for its BMC MAC.
 
 `--extended`
 
@@ -59,6 +64,7 @@ Print help (see a summary with '-h')
 
 ```sh
 nico-admin-cli expected-machine replace-all --filename ./expected-machines.json
+nico-admin-cli expected-machine replace-all --filename ./expected-machines.json --allow-delete-with-actual-inventory
 ```
 
 ---

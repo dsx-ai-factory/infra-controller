@@ -2475,6 +2475,10 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 
 func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 	t.Run("pending batch identity conflict", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "single delete") })
+	// A Core refusal keeps the requested row and identifies its BMC MAC.
+	t.Run("actual inventory prevents delete", func(t *testing.T) {
+		testExpectedMachineActualInventoryPrecondition(t, "single delete")
+	})
 	t.Run("complete mutation conflict", func(t *testing.T) {
 		testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "single delete"})
 	})

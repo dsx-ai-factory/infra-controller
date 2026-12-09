@@ -117,8 +117,9 @@ distinct from full-site replacement.
 Use full replacement only when the submitted set is the complete desired
 inventory for one resource type in one Site. Each request supplies a required
 top-level `siteId` UUID and an array of create-request objects; every entry must
-carry the same `siteId`. Entries not included in that set are deleted, and an
-explicit empty array clears the resource's expected records for the Site.
+carry the same `siteId`. On success, entries not included in that set are
+deleted, and an explicit empty array clears the resource's expected records for
+the Site.
 
 Paths below are relative to `/v2/org/{org}/nico`:
 
@@ -136,14 +137,17 @@ Always supply the array explicitly. The rack endpoint also treats a missing or
 
 Machine, switch, and power-shelf replacements accept at most 100 entries per
 request. Do not split a complete set into successive replacement calls: each
-call removes entries absent from that call, including entries from earlier
-calls. Use incremental operations for sets larger than the replacement limit.
+successful call removes entries absent from that call, including entries from
+earlier calls. Use incremental operations for sets larger than the replacement
+limit.
 
 When [replacing Expected Machines](api:PUT/v2/org/:org/nico/expected-machine/all),
 include every physical interface declaration you want to retain. Omitting
 `interfaces` or setting it to `null` or `[]` clears the physical interface
 declarations, including nested Host BMC declarations. The API reference
-describes the separate rules for retaining DPU loopbacks.
+describes the separate rules for retaining DPU loopbacks. The whole replacement
+is rejected if it would remove an entry that is
+[still linked to a machine or explored endpoint](#removing-expected-machines).
 
 Resource types are updated through separate requests, not one cross-resource
 transaction. Apply group declarations before racks, verify each response, and
@@ -193,8 +197,8 @@ query parameter.
 - [Delete all Expected Racks](api:DELETE/v2/org/:org/nico/expected-rack/all)
 - [Delete all Expected Rack Groups](api:DELETE/v2/org/:org/nico/expected-rack-group/all)
 
-Full replacement also removes records. An incomplete source can remove valid
-expectations.
+Successful full replacement also removes records. An incomplete source can
+remove valid expectations.
 
 Expected-inventory deletion is not a hardware decommission, power-off, or wipe
 request. Flow reconciles removed expectations, but removal is not evidence that
@@ -207,3 +211,21 @@ the authoritative source, using incremental operations or a complete replacement
 set. Restore groups before dependent racks, then verify component records,
 discovery, and health again. Read back REST identifiers after recreation rather
 than assuming an old record UUID can be reused.
+
+### Removing expected machines
+
+NICo refuses to remove an Expected Machine if its BMC MAC still belongs to a
+machine or is linked to an explored endpoint. This applies to single deletion,
+site-wide deletion, and replacement that omits the MAC. Keeping the same BMC
+MAC under a different expected-machine ID is not a removal.
+
+REST returns `412 Precondition Failed` and leaves the expected inventory
+unchanged. The response lists up to 10 blocking BMC MACs and gives the total
+count if there are more. A replacement or site-wide deletion is rejected as a
+whole. REST has no override.
+
+To remove an expectation while a machine or explored endpoint still exists
+for its BMC MAC, pass `--allow-delete-with-actual-inventory` to
+`nico-admin-cli expected-machine delete`, `replace-all`, or `erase`. The
+`erase` command still requires `--confirm`. The override does not delete the
+machine or explored endpoint.

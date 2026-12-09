@@ -52,7 +52,10 @@ impl Run for Args {
         }
 
         ctx.api_client
-            .replace_all_expected_machines(expected_machine_list.expected_machines)
+            .replace_all_expected_machines(
+                expected_machine_list.expected_machines,
+                self.allow_delete_with_actual_inventory,
+            )
             .await?;
         Ok(())
     }

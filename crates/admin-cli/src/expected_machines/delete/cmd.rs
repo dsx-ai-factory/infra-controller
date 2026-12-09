@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use color_eyre::eyre::WrapErr;
 use rpc::forge::ExpectedMachineRequest;
 
 use crate::rpc::ApiClient;
@@ -23,6 +24,10 @@ pub(super) async fn delete(
     request: ExpectedMachineRequest,
     api_client: &ApiClient,
 ) -> color_eyre::Result<()> {
-    api_client.0.delete_expected_machine(request).await?;
+    api_client
+        .0
+        .delete_expected_machine(request)
+        .await
+        .wrap_err("delete expected machine")?;
     Ok(())
 }

@@ -10,7 +10,8 @@ nico-admin-cli-expected-machine-erase - Erase all expected machines
 
 ```text
 nico-admin-cli expected-machine erase [--confirm]
-[--extended] [--sort-by] [-h|--help]
+[--allow-delete-with-actual-inventory] [--extended]
+[--sort-by] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -22,6 +23,11 @@ Erase all expected machines
 `--confirm`
 
 Required to erase all expected machine records.
+
+`--allow-delete-with-actual-inventory`
+
+Allow erase even if a machine or explored endpoint still exists for a
+BMC MAC.
 
 `--extended`
 
@@ -49,6 +55,7 @@ Print help (see a summary with '-h')
 
 ```sh
 nico-admin-cli expected-machine erase --confirm
+nico-admin-cli expected-machine erase --confirm --allow-delete-with-actual-inventory
 ```
 
 ---

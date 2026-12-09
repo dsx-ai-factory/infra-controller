@@ -1038,7 +1038,9 @@ with their expected records, plus their DHCP leases and pool allocations.
 The next run then exhausts the pools. Two paths exist.
 
 The product path removes each machine with its DPF objects and per-BMC
-credential, then the remaining rows. `force-delete` is per machine, and
+credential, then the remaining rows. The erase step passes
+`--allow-delete-with-actual-inventory` because an explored endpoint can still
+exist until the `site-explorer delete` step. `force-delete` is per machine, and
 `site-explorer delete` refuses an endpoint that still belongs to an ingested
 machine, switch, or power shelf, so remove the owning inventory before deleting
 its endpoint. Deleting interfaces records an invalidation
@@ -1049,7 +1051,7 @@ leases are served again without a manual restart:
 nico-admin-cli machine force-delete --machine <id> \
   --delete-interfaces --delete-bmc-interfaces --delete-bmc-credentials \
   --delete-bmc-suppressions --delete-retained-boot-interfaces
-nico-admin-cli expected-machine erase --confirm
+nico-admin-cli expected-machine erase --confirm --allow-delete-with-actual-inventory
 nico-admin-cli site-explorer delete --address <bmc-ip>
 ```
 

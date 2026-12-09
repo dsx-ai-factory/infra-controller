@@ -726,6 +726,10 @@ func testExpectedMachineRejectsRecreatedSKU(t *testing.T, mutation string) {
 
 func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 	t.Run("pending creation conflicts with replacement", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "replace all") })
+	// Omitting a live MAC returns 412 and preserves the entire prior set.
+	t.Run("actual inventory prevents replacement", func(t *testing.T) {
+		testExpectedMachineActualInventoryPrecondition(t, "replace all")
+	})
 	tests := []struct {
 		name string
 		run  func(*testing.T)

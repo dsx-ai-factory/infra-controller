@@ -3231,6 +3231,7 @@ async fn test_dhcp_v6_info_request_promotes_predicted_interface(
     expected.host_nics[0].fixed_ip = Some("2001:db8:b::55".into());
     env.api
         .replace_all_expected_machines(tonic::Request::new(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![expected],
         }))
         .await?;
@@ -3464,6 +3465,7 @@ async fn test_dhcp_v6_solicit_promotes_predicted_interface_by_link_address(
 
     env.api
         .replace_all_expected_machines(tonic::Request::new(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![rpc::forge::ExpectedMachine {
                 bmc_mac_address: bmc_mac.to_string(),
                 chassis_serial_number: "FIRST-FAMILY-CONFIGURATION".into(),
