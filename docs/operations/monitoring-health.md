@@ -96,6 +96,153 @@ env:
 
 Enable log collection only through the target site's deployment values.
 
+#### Sensor Selection
+
+Set the sensor path list as a string in the site's Helm values. The same list
+applies to every BMC that the hardware health service monitors. Before rollout,
+verify the patterns against the sensor paths for each BMC type at the site.
+
+```yaml
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__SENSORS__INCLUDE_SENSOR_PATHS: '["/redfish/v1/Chassis/*/Sensors/*Power*"]'
+```
+
+Apply the values to roll out new hardware health pods. The `NICO_HEALTH__`
+value takes precedence over the equivalent `CARBIDE_HEALTH__` value and the
+TOML setting. When a nonempty list matches no sensors on a BMC, hw-health skips
+sensor reads on that BMC and logs the following warning when it enters that state.
+
+```text
+Sensor path patterns matched no sensors. Skipping sensor reads
+```
+
+Set the list to `'[]'` to restore full sensor polling. See
+[pattern matching and health-report behavior](../architecture/redfish_workflow.md#sensor-collection).
+
+#### Hardware Health Shards
+
+By default, one pod polls every BMC endpoint of the site. Run the service as
+shards on a site that has more endpoints than one pod can poll. Each shard pod
+then polls only its share of the endpoints.
+
+Set `shards` to the number of pods:
+
+```yaml
+nico-hardware-health:
+  shards: 3
+```
+
+Set `shards` to a whole number from `1` through `2147483647`. The chart also
+accepts a quoted decimal integer such as `"3"`. The default, a missing value,
+and `null` each select one shard.
+
+With `shards` at `1`, the chart renders a Deployment. With `shards` above `1`,
+the chart renders a StatefulSet with the same name in place of the Deployment:
+
+- The StatefulSet has one pod for each shard, uses the `nico-hardware-health`
+  Service as its `serviceName`, and sets `podManagementPolicy` to `Parallel`.
+- The chart sets `NICO_HEALTH__SHARDS_COUNT` and `CARBIDE_HEALTH__SHARDS_COUNT`
+  to the value of `shards`. Both names are set because builds without the
+  `NICO_HEALTH__` prefix, such as release 2.4, read only the `CARBIDE_HEALTH__`
+  names.
+- Each pod takes its shard number from the ordinal at the end of its pod name,
+  for example `2` for `nico-hardware-health-2`. The pod starts the service with
+  that number in `NICO_HEALTH__SHARD` and `CARBIDE_HEALTH__SHARD`. A pod whose
+  name does not end in a number exits with an error.
+
+Racks are the unit of placement. The service assigns every endpoint of a rack
+to the same pod. It assigns an endpoint without a rack ID individually.
+
+Rendering fails in the following cases:
+
+- `shards` is outside the supported range or fails integer validation.
+- `shards` is above `1` and `replicas` is not `1`. The chart runs one pod for
+  each shard, so `replicas` cannot add pods.
+- `shards` is above `1` and `env` sets `POD_NAME` or a chart-managed shard setting.
+  The service treats `NICO_HEALTH__SHARD`, `NICO_HEALTH__SHARDS_COUNT`,
+  `CARBIDE_HEALTH__SHARD`, and `CARBIDE_HEALTH__SHARDS_COUNT` case-insensitively.
+
+With `shards` at `1`, the chart applies neither the `replicas` check nor the
+`env` check.
+
+Change the number of shards only through the `shards` value. A change restarts
+every pod and moves racks between pods, because the service assigns a rack by a
+hash of its ID modulo the number of shards. The StatefulSet replaces its pods
+one at a time. Until the last pod has restarted, the pods run with different
+shard counts, and a rack can be polled by two pods or by none. A change between
+`1` and a larger number replaces the Deployment with the StatefulSet, or the
+StatefulSet with the Deployment. Do not use `kubectl scale` on the StatefulSet.
+It changes the number of pods without changing `NICO_HEALTH__SHARDS_COUNT`, so
+either some racks have no pod or a new pod fails to start.
+
+When a node becomes unreachable, Kubernetes can leave its StatefulSet pod in
+place. The old collector might still be polling and reporting. If you suspect
+a network partition, restore connectivity or wait for the node to reconnect.
+Before manually releasing the shard ordinal, confirm that the old collector
+has stopped or that the node is fenced from both the BMCs and the reporting
+service. Delete the Node object only after confirming the node is permanently
+out of service. Reserve force deletion of the pod for recovery after that
+safety check. With `shards` at `1`, the Deployment can start a replacement pod
+on another node.
+
+Shards divide the collection work, not endpoint discovery. Each shard fetches
+the full endpoint list from its configured discovery sources, including
+`nico-api` when enabled, and then selects its share for collection. Rate limits
+such as `CARBIDE_HEALTH__RATE_LIMIT__BUCKET_BURST` apply separately to each pod.
+
+Enable the operational `serviceMonitor` or configure an equivalent scrape of
+`/metrics` on every shard pod. Run the checks after the rollout has converged.
+Select one site and one Hardware Health deployment with one scrape observation
+per pod. The examples use `site-a` and the `nico-hardware-health` job. Replace
+those labels with the values from your targets. On a site-local Prometheus
+that lacks the external `forge_site` label, omit that matcher.
+
+Use these signals to check shard assignment and detect duplicate sensor collection.
+
+- At startup, each pod logs `Started carbide-hw-health`. Check `shard` and
+  `shards_count` in the `config` field. All pods must report the configured
+  `shards_count`, and every ordinal from `0` through `shards_count - 1` must
+  appear exactly once among the current pods.
+- In each discovery pass, a pod logs `Discovered and sharded BMC endpoints`
+  with `endpoint_count`, the number of endpoints that it keeps. A pod that
+  keeps no endpoint logs `No endpoints assigned to this shard` instead.
+- The gauge `carbide_hardware_health_discovery_endpoints` reports, for each
+  pod, the number of fetched endpoints with `status="discovered"` and the
+  number of kept endpoints with `status="sharded"`. After all shards
+  successfully discover the same endpoint list, compare the total assigned
+  count with the discovered count. The two counts should match. This aggregate
+  check can miss a duplicated endpoint offset by a missing one.
+
+  ```promql
+  sum(carbide_hardware_health_discovery_endpoints{forge_site="site-a", job="nico-hardware-health", status="sharded"})
+  ```
+
+  ```promql
+  max(carbide_hardware_health_discovery_endpoints{forge_site="site-a", job="nico-hardware-health", status="discovered"})
+  ```
+
+- Each sensor collector exports `carbide_hardware_health_monitored_entities`
+  with the label `endpoint_key`. With one observation per pod, the following
+  query lists endpoint keys that have a sensor collector on more than one pod.
+  An empty result is expected. This check covers only endpoints that run a
+  sensor collector.
+
+  ```promql
+  count by (endpoint_key) (
+    carbide_hardware_health_monitored_entities{forge_site="site-a", job="nico-hardware-health", collector_type="sensor_collector"}
+  ) > 1
+  ```
+
+These metric names use the default metric prefix `carbide_hardware_health`.
+
+With one site selected, the **active endpoints** series in the **Monitored
+endpoints and entities** panel shows the largest active-endpoint count reported
+by any shard pod. For the site total after rollout, sum
+`carbide_hardware_health_active_endpoints` across that deployment, selecting
+one observation per shard pod. Use the target labels your scrape path provides,
+such as `pod` or `instance`.
+
 ### Hardware Health Service Configuration
 
 The hardware health service config example,
@@ -177,7 +324,8 @@ Collector defaults from the example config:
 | Sensor collector | `sensor_fetch_interval` | `"1m"` | Sensor polling cadence. |
 | Sensor collector | `rediscover_interval` | `"5m"` | Sensor inventory rediscovery cadence. |
 | Sensor collector | `state_refresh_interval` | `"30m"` | Broader BMC state refresh cadence. |
-| Sensor collector | `include_sensor_thresholds` | `true` | Include BMC threshold data when available. |
+| Sensor collector | `include_sensor_thresholds` | `true` | Export critical-threshold metric attributes and reading-range series. |
+| Sensor collector | `include_sensor_paths` | `[]` | Select sensor paths to poll. See [Sensor Selection](#sensor-selection). |
 | Entity discovery | `refresh_interval` | `"5m"` | Redfish entity inventory rediscovery cadence. |
 | Entity discovery | `discovery_concurrency` | `1` | Concurrent endpoint identity resolutions. |
 | Entity metrics collector | `fetch_interval` | `"2m"` | Entity metrics polling cadence. |
@@ -268,9 +416,10 @@ What it collects, per entity type discovered on the BMC:
 | `DriveMetrics` | Correctable/uncorrectable read and write I/O errors, bad blocks, power-on hours, read/write volume. |
 | `PowerSupplyMetrics` | Input voltage/current/power, output power, energy, frequency, temperature, fan speed. |
 
-Sensor-backed values (carrying a Redfish `DataSourceUri`) are skipped:
-the sensor collector already publishes them as `hw_sensor` series, so nothing
-is double-reported.
+The entity metrics collector skips sensor-backed values that carry a Redfish
+`DataSourceUri`. The sensor collector exports valid readings as `hw_sensor`
+series. Sensors excluded by `include_sensor_paths` are absent from both
+collectors' outputs.
 
 The entity metrics collector exports gauges named
 `{prefix}_hw_metric_{metric_type}_{unit}`. With the default

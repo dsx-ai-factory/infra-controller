@@ -187,7 +187,7 @@ Open `helm-prereqs/values/nico-core.yaml` and update the following values:
   | `sitename` | Short identifier matching `siteName` in `values.yaml` |
   | `initial_domain_name` | Base DNS domain for the site (e.g. `mysite.example.com`) |
   | `dhcp_servers` | List of DHCP server IPs reachable from bare-metal hosts, or `[]` |
-  | `ntp_servers` | List of enterprise NTP server IP addresses (IPv4 or IPv6) for BMC time setup, DHCPv4 option 42 (IPv4 entries), and DPU-local DHCPv6 option 56 (IPv6 entries), or `[]`. DHCP fallback applies independently to each address family when it has no valid site-configured entry |
+  | `ntp_servers` | IPv4 or IPv6 NTP addresses for BMC time setup, DHCP option 42 (IPv4 entries), and DPU-local DHCPv6 option 56 (IPv6 entries). If this list has no IPv4 address, Kea DHCPv4 needs at least one reachable IPv4 NTP address in `nico-dhcp.config.kea.hookParameters.ntpServer`. |
   | `site_fabric_prefixes` | CIDRs that are part of the site fabric. Under mutual isolation, ETV uses these CIDRs for its isolation ACL and omitted `site_fabric_null_routes` inherits them for FNN blackholes |
   | `site_fabric_null_routes` | Optional FNN isolation CIDRs. Omit to inherit `site_fabric_prefixes`. Set `[]` to install no null routes |
   | `deny_prefixes` | CIDRs instances must not reach (OOB, control plane, management) |
@@ -211,7 +211,7 @@ address fields. The `[pools.lo-ip]`, `[pools.vlan-id]`, and `[pools.vni]` ranges
 must be non-empty.
 
 <Tip>
-The following fields are safe to leave as empty arrays: `dhcp_servers` and `ntp_servers`. Keep required fields in the TOML block; optional network fields follow the initial network configuration requirements above.
+You can leave `dhcp_servers` empty. For `ntp_servers`, follow the DHCPv4 rule in the table above. Keep required fields in the TOML block; optional network fields follow the initial network configuration requirements above.
 </Tip>
 
 ### 3d. NICo REST source tree
@@ -350,29 +350,26 @@ For a certificate issued by a public CA instead, set `ingress.certificate.enable
 
 ### 3f. Review site-agent Config
 
-The defaults in `helm-prereqs/values/nico-site-agent.yaml` point at the Zalando-managed `nico-pg-cluster` (`DB_ADDR: nico-pg-cluster.postgres.svc.cluster.local`, `DB_DATABASE: nico_rest`), which is the same cluster used by `nico-rest-api`. No changes are needed for a standard deployment.
+Review `helm-prereqs/values/nico-site-agent.yaml` together with the defaults in `helm/rest/nico-rest-site-agent/values.yaml`:
 
-`DB_USER` and `DB_PASSWORD` are injected at runtime from the `db-creds` Kubernetes Secret (created by the `nico-rest-common` sub-chart during Phase 7g). The Secret is referenced via `secrets.dbCreds` in the site-agent values.
-
-For a non-standard database, override the connection config:
-
-```yaml
-secrets:
-  dbCreds: my-site-agent-db-secret   # Secret must have DB_USER and DB_PASSWORD keys
-
-envConfig:
-  DB_DATABASE: "my-database"
-  DB_ADDR: "my-postgres.my-namespace.svc.cluster.local"
-```
+- **Core gRPC:** Check `envConfig.CORE_GRPC_ADDRESS`, `envConfig.CORE_GRPC_SEC_OPT`, and the `CORE_GRPC_*` certificate paths. The prereq values target `nico-api.nico-system.svc.cluster.local:1079` with mTLS (`"2"`).
+- **Flow gRPC:** `setup.sh` always enables the Site Agent’s Flow gRPC client. The default endpoint is `flow.flow.svc.cluster.local:50051`. To override the endpoint, security mode, or certificate paths, set `envConfig.FLOW_GRPC_ADDRESS`, `envConfig.FLOW_GRPC_SEC_OPT`, or the corresponding `FLOW_GRPC_*` certificate paths under `envConfig`.
+- **Temporal:** Check `envConfig.TEMPORAL_HOST`, `envConfig.TEMPORAL_PORT`, the TLS settings, and the publish and subscribe namespaces and queues. `setup.sh` sets `CLUSTER_ID` and `TEMPORAL_SUBSCRIBE_NAMESPACE` from `NICO_SITE_UUID`, and sets `TEMPORAL_SUBSCRIBE_QUEUE` to `site`.
+- **Bootstrap:** The prereq values set `bootstrap.enabled` to `true`. Check `bootstrap.siteManager.address` and `bootstrap.siteManager.tlsSecret`. If the Secret named by `secrets.siteRegistration` is missing, the Helm hook registers the site with Site Manager and creates the Secret. The Site Agent mounts and reads it.
 
 ### 3g. Configure MetalLB
 
 MetalLB provides LoadBalancer IPs for NICo Core services (nico-api, DHCP, DNS, PXE, SSH console). Without it, those services stay in `<pending>` state and the site is unreachable.
 
 <Note>
-NICo includes a built-in NTP service (`nico-ntp`). This is a 3-replica chrony StatefulSet where each replica gets its own MetalLB VIP.
+The bundled `nico-ntp` service runs three chrony replicas by default. To expose them, set `nico-ntp.externalService.enabled: true` and assign one VIP per replica from your internal pool using `nico-ntp.externalService.perPodAnnotations`.
 
-To use the service, set `nico-ntp.externalService.enabled: true`, assign three VIPs from your internal pool via `nico-ntp.externalService.perPodAnnotations`, and set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of those same VIPs so DPUs receive them over DHCP. Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
+Kea DHCPv4 and DPU-local DHCPv4 both advertise the IPv4 addresses in `siteConfig.ntp_servers` through option 42 when that list contains IPv4 addresses. If the site list has no IPv4 address, configure the bundled IPv4 VIPs for each server that should advertise them:
+
+- **Kea DHCPv4:** Set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of the VIPs.
+- **DPU-local DHCPv4:** Point the DNS A records for `carbide-ntp.forge` at those VIPs.
+
+Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
 
 The DPU-local server prefers valid IPv6 entries in `siteConfig.ntp_servers` for DHCPv6 option 56. When none are configured, provide the service-discovered fallback through reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. Without an AAAA record, there is no service-discovered IPv6 NTP fallback; configured IPv6 entries and the independent IPv4 NTP path remain available.
 </Note>

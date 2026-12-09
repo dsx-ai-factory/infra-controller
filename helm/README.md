@@ -528,7 +528,7 @@ set `alternatePort: 0` to work around it.
 | nico-dhcp | Deployment | 67/UDP, 1089 (metrics) | Yes | ServiceMonitor |
 | nico-dns | StatefulSet | 53/TCP, 53/UDP | Yes | -- |
 | nico-dsx-exchange-consumer | Deployment | 9009 | Yes | ServiceMonitor |
-| nico-hardware-health | Deployment | 9009 (`/metrics`, `/telemetry`) | Yes | ServiceMonitor; optional telemetry ServiceMonitor (sensor data, off by default) |
+| nico-hardware-health | Deployment, or StatefulSet when `shards` is above 1 | 9009 (`/metrics`, `/telemetry`) | Yes | ServiceMonitor; optional telemetry ServiceMonitor (sensor data, off by default) |
 | nico-ntp | StatefulSet | 123/UDP | No | -- |
 | nico-pxe | Deployment | 8080 | Yes | ServiceMonitor |
 | nico-ssh-console-rs | Deployment | 22, 9009 (metrics) | Yes | ServiceMonitor |

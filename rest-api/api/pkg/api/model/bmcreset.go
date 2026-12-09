@@ -17,7 +17,7 @@ type APIMachineBMCResetRequest struct {
 // ToProto converts the APIMachineBMCResetRequest to a Core gRPC AdminBmcResetRequest
 func (ambrr *APIMachineBMCResetRequest) ToProto(machineID string) *corev1.AdminBmcResetRequest {
 	return &corev1.AdminBmcResetRequest{
-		MachineId:   &machineID,
+		MachineId:   &machineID, //nolint:staticcheck // Keep BMC reset requests compatible with older Core and site proxies.
 		UseIpmitool: ambrr.UseIpmiTool,
 	}
 }

@@ -28,8 +28,6 @@ use regex::Regex;
 use serde::Deserialize;
 use tracing::Instrument;
 
-use crate::cfg::Options;
-use crate::client::create_forge_client;
 use crate::deprovision::cmdrun;
 use crate::metrics::{ScoutStorageDeviceCleanup, StorageDeviceType};
 use crate::mlx_access::DirectMlxAccess;
@@ -984,6 +982,18 @@ async fn reset_ib_devices() -> Result<(), CarbideClientError> {
     .await
 }
 
+/// Recognize an explicit, settled rejection of P1 so cards without the setting can finish cleanup.
+fn p1_is_unsupported(error: &MlxRunnerError) -> bool {
+    const UNSUPPORTED_PARAMETER: &str = "doesn't support KEEP_IB_LINK_UP_P1 parameter";
+
+    let MlxRunnerError::CommandExecution { stdout, stderr, .. } = error else {
+        return false;
+    };
+    [stdout, stderr]
+        .into_iter()
+        .any(|output| output.contains(UNSUPPORTED_PARAMETER))
+}
+
 /// Keep exclusion across discovery and both configuration passes. The injected
 /// boundaries let tests prove refusal before enumeration and command settlement.
 async fn reset_ib_devices_with(
@@ -1006,13 +1016,24 @@ async fn reset_ib_devices_with(
         }
 
         for slot in &slots {
-            if let Err(error) = run_mlxconfig(slot, &["set", "KEEP_IB_LINK_UP_P1=1"]).await {
-                access.observe_error(&error);
-                return Err(CarbideClientError::GenericError(format!(
-                    "failed to set KEEP_IB_LINK_UP_P1 on IB device {slot}: {error}"
-                )));
+            match run_mlxconfig(slot, &["set", "KEEP_IB_LINK_UP_P1=1"]).await {
+                Ok(()) => {
+                    tracing::info!(device = %slot, "Set KEEP_IB_LINK_UP_P1=1 on IB device successfully");
+                }
+                Err(error) => {
+                    access.observe_error(&error);
+                    if !p1_is_unsupported(&error) {
+                        return Err(CarbideClientError::GenericError(format!(
+                            "failed to set KEEP_IB_LINK_UP_P1 on IB device {slot}: {error}"
+                        )));
+                    }
+                    tracing::warn!(
+                        device = %slot,
+                        %error,
+                        "IB device does not support KEEP_IB_LINK_UP_P1",
+                    );
+                }
             }
-            tracing::info!(device = %slot, "Set KEEP_IB_LINK_UP_P1=1 on IB device successfully");
 
             match run_mlxconfig(slot, &["set", "KEEP_IB_LINK_UP_P2=1"]).await {
                 Ok(()) => {
@@ -1070,7 +1091,7 @@ async fn run_ib_mlxconfig(slot: &str, args: &[&str]) -> Result<(), MlxRunnerErro
     Ok(())
 }
 
-async fn do_cleanup(
+pub(crate) async fn do_cleanup(
     machine_id: &MachineId,
     instrumentation: &Instrumentation,
 ) -> CarbideClientResult<rpc::MachineCleanupInfo> {
@@ -1193,25 +1214,6 @@ async fn do_cleanup(
     Ok(cleanup_result)
 }
 
-pub(crate) async fn run(
-    config: &Options,
-    machine_id: &MachineId,
-    instrumentation: &Instrumentation,
-) -> CarbideClientResult<()> {
-    tracing::info!("full deprovision starts.");
-    if !platform::is_host() {
-        tracing::info!("full deprovision skipped, we are not running on a host.");
-        // do not send API cleanup_machine_completed
-        return Ok(());
-    }
-    tracing::info!("Machine cleanup starting, we are running on a host.");
-    let info = do_cleanup(machine_id, instrumentation).await?;
-    let mut client = create_forge_client(config).await?;
-    let request = tonic::Request::new(info);
-    client.cleanup_machine_completed(request).await?;
-    Ok(())
-}
-
 pub(crate) async fn run_no_api(tpm_path: &str) -> Result<(), CarbideClientError> {
     if !platform::is_host() {
         tracing::info!("No cleanup needed on DPU.");
@@ -1223,8 +1225,9 @@ pub(crate) async fn run_no_api(tpm_path: &str) -> Result<(), CarbideClientError>
 
     tracing::info!("Skipping NVMe and HDD/SAS cleanup in no-api path; RESET owns storage cleanup.");
 
-    // P1 failure stops startup. Optional P2 rejection may continue only after
-    // its process has stopped; unknown completion keeps hardware access blocked.
+    // P1 failure stops startup unless the settled command reports P1 is unsupported.
+    // Optional P2 rejection may continue only after its process has stopped;
+    // unknown completion keeps hardware access blocked.
     reset_ib_devices().await?;
     tracing::debug!("IB devices reset OK");
     Ok(())
@@ -1425,6 +1428,112 @@ mod tests {
                     case.scenario
                 );
             }
+        }
+    }
+
+    /// Verify that only a completed P1 rejection for the missing setting may continue,
+    /// and that completed failures release the host claim even when cleanup fails.
+    #[tokio::test]
+    async fn ib_reset_tolerates_only_unsupported_p1() {
+        const UNSUPPORTED_P1: &str = "-E- The Device doesn't support KEEP_IB_LINK_UP_P1 parameter";
+
+        struct Case {
+            scenario: &'static str,
+            failed_args: &'static [&'static str],
+            stdout: &'static str,
+            stderr: &'static str,
+            expected_error: Option<&'static str>,
+            expected_command_count: usize,
+        }
+        let cases = [
+            // The missing setting in stdout must not block P2 or the next card.
+            Case {
+                scenario: "unsupported P1 in stdout",
+                failed_args: &["set", "KEEP_IB_LINK_UP_P1=1"],
+                stdout: UNSUPPORTED_P1,
+                stderr: "",
+                expected_error: None,
+                expected_command_count: 6,
+            },
+            // A tool version that reports the same rejection on stderr must also continue.
+            Case {
+                scenario: "unsupported P1 in stderr",
+                failed_args: &["set", "KEEP_IB_LINK_UP_P1=1"],
+                stdout: "",
+                stderr: UNSUPPORTED_P1,
+                expected_error: None,
+                expected_command_count: 6,
+            },
+            // Unrelated messages in one stream must not count as an unsupported P1 rejection.
+            Case {
+                scenario: "unrelated P1 mention in the same stream",
+                failed_args: &["set", "KEEP_IB_LINK_UP_P1=1"],
+                stdout: "-E- The Device doesn't support ANOTHER_SETTING parameter\n\
+                         failed while applying KEEP_IB_LINK_UP_P1",
+                stderr: "",
+                expected_error: Some("failed to set KEEP_IB_LINK_UP_P1 on IB device"),
+                expected_command_count: 3,
+            },
+            // The same diagnostic must not turn a reset failure into success.
+            Case {
+                scenario: "reset failure with unsupported P1 wording",
+                failed_args: &["reset"],
+                stdout: UNSUPPORTED_P1,
+                stderr: "",
+                expected_error: Some("failed to reset IB device"),
+                expected_command_count: 1,
+            },
+        ];
+        let all_commands = [
+            "first reset",
+            "second reset",
+            "first set KEEP_IB_LINK_UP_P1=1",
+            "first set KEEP_IB_LINK_UP_P2=1",
+            "second set KEEP_IB_LINK_UP_P1=1",
+            "second set KEEP_IB_LINK_UP_P2=1",
+        ];
+        for case in cases {
+            let (_root, config) = ib_reset_fixture();
+            let mut commands = Vec::new();
+            let result = reset_ib_devices_with(
+                &config,
+                || Ok(vec!["first".to_string(), "second".to_string()]),
+                async |slot: &str, args: &[&str]| {
+                    let command = format!("{slot} {}", args.join(" "));
+                    commands.push(command.clone());
+                    if slot == "first" && args == case.failed_args {
+                        return Err(MlxRunnerError::CommandExecution {
+                            command,
+                            exit_code: Some(1),
+                            stdout: case.stdout.to_string(),
+                            stderr: case.stderr.to_string(),
+                        });
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+
+            match (result, case.expected_error) {
+                (Ok(()), None) => {}
+                (Err(error), Some(expected)) => assert!(
+                    error.to_string().contains(expected),
+                    "{}: {error}",
+                    case.scenario
+                ),
+                (result, _) => panic!("{}: unexpected result: {result:?}", case.scenario),
+            }
+            assert_eq!(
+                commands,
+                all_commands[..case.expected_command_count],
+                "{}",
+                case.scenario
+            );
+            assert!(
+                !has_unresolved_firmware_claim(&config).unwrap(),
+                "{}",
+                case.scenario
+            );
         }
     }
 

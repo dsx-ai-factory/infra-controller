@@ -235,6 +235,44 @@ fn cached_suppression_report(details: &str) -> EndpointExplorationReport {
 }
 
 #[sqlx_test]
+async fn test_stale_endpoint_cleanup_preserves_power_shelves_without_interfaces(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let stale_ip = "192.0.2.10".parse()?;
+    let shelf_ip = "192.0.2.11".parse()?;
+    let bmc_report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let shelf_report = EndpointExplorationReport {
+        chassis: vec![Chassis {
+            id: "powershelf".into(),
+            ..Default::default()
+        }],
+        ..bmc_report.clone()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::insert(stale_ip, &bmc_report, false, &mut txn).await?;
+    db::explored_endpoints::insert(shelf_ip, &shelf_report, false, &mut txn).await?;
+    txn.commit().await?;
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 0,
+        create_machines: Arc::new(false.into()),
+        create_power_shelves: Arc::new(false.into()),
+        ..Default::default()
+    });
+    explorer.run_single_iteration().await?;
+
+    let retained = db::explored_endpoints::find_by_ips(&env.pool, vec![stale_ip, shelf_ip]).await?;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].address, shelf_ip);
+    assert_eq!(retained[0].report, shelf_report);
+    Ok(())
+}
+
+#[sqlx_test]
 async fn test_periodic_suppression_skips_every_candidate_class(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1346,7 +1384,7 @@ async fn test_suppression_acknowledgement_waits_for_in_flight_exploration(
 async fn test_exploration_failure_logs_error_once(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use carbide_instrument::testing::capture_logs;
+    use carbide_instrument::testing::capture_logs_on_current_thread;
     use carbide_test_support::value_scenarios;
     use model::machine_interface_address::MachineInterfaceAssociation;
 
@@ -1402,20 +1440,11 @@ async fn test_exploration_failure_logs_error_once(
         explorer.insert_endpoint_result(machine.ip.parse()?, Err(error.clone()));
     }
 
-    let (result, logs) = tokio::task::spawn_blocking(move || {
-        let mut result = None;
-        // Keep the subscriber active until the exploration runtime has shut down.
-        let logs = capture_logs(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("create site-explorer test runtime");
-            result = Some(runtime.block_on(explorer.run_single_iteration()));
-        });
-        (result.expect("site-explorer iteration ran"), logs)
-    })
-    .await?;
-    result?;
+    // Keep pooled connections on the test runtime for the report reads below.
+    let (guard, read_logs) = capture_logs_on_current_thread();
+    explorer.run_single_iteration().await?;
+    drop(guard);
+    let logs = read_logs();
     for machine in &machines {
         let report = db::explored_endpoints::find_report_by_ip(&env.pool, machine.ip.parse()?)
             .await?

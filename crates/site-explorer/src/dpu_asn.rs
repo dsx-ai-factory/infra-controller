@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use carbide_instrument::Instrumentation;
 use carbide_resource_pool::remote::RemoteResourcePoolError;
 use carbide_resource_pool::{
     Allocation, ResourcePoolBackendError, ResourcePoolRegistry, ResourcePoolWithBackend,
@@ -33,8 +34,8 @@ const REMOTE_BACKFILL_BUDGET: Duration = Duration::from_secs(60);
 
 /// Creation allocates only new DPUs and permits failure; backfill requires an existing row.
 #[derive(Clone, Copy)]
-enum FailurePolicy {
-    BestEffort,
+enum FailurePolicy<'a> {
+    BestEffort(&'a Instrumentation),
     Required,
 }
 
@@ -67,7 +68,7 @@ pub struct PreparedDpuAsn<'a> {
     registry: &'a ResourcePoolRegistry,
     pools: &'a CommonPools,
     preparation: AsnPreparation<'a>,
-    failure_policy: FailurePolicy,
+    failure_policy: FailurePolicy<'a>,
     cancel: CancellationToken,
 }
 
@@ -79,6 +80,7 @@ impl<'a> PreparedDpuAsn<'a> {
     /// Remote lookup shares five seconds, including acquisition and commit.
     /// Integrated lookup retains the database's ordinary timing limits.
     pub async fn prepare(
+        instrumentation: &'a Instrumentation,
         database: &PgPool,
         registry: &'a ResourcePoolRegistry,
         pools: &'a CommonPools,
@@ -91,7 +93,7 @@ impl<'a> PreparedDpuAsn<'a> {
             pools,
             machine_id,
             cancel,
-            FailurePolicy::BestEffort,
+            FailurePolicy::BestEffort(instrumentation),
         )
         .await
     }
@@ -104,7 +106,7 @@ impl<'a> PreparedDpuAsn<'a> {
         pools: &'a CommonPools,
         machine_id: MachineId,
         cancel: &CancellationToken,
-        failure_policy: FailurePolicy,
+        failure_policy: FailurePolicy<'a>,
     ) -> Result<Self, ResourcePoolBackendError> {
         let pool = &pools.ethernet.pool_fnn_asn;
         let owner_id = machine_id.to_string();
@@ -125,34 +127,34 @@ impl<'a> PreparedDpuAsn<'a> {
                 .get_or_load_backend(txn.as_pgconn(), pool.name())
                 .await?;
             let existing = identity.created().is_some();
-            let decision =
-                match (failure_policy, existing, remote) {
-                    (FailurePolicy::Required, false, _)
-                    | (FailurePolicy::BestEffort, true, false) => AsnLookup::Unneeded,
-                    _ if existing
-                        && db::machine::get_asn(txn.as_pgconn(), &machine_id)
-                            .await?
-                            .is_some() =>
+            let decision = match (failure_policy, existing, remote) {
+                (FailurePolicy::Required, false, _)
+                | (FailurePolicy::BestEffort(_), true, false) => AsnLookup::Unneeded,
+                _ if existing
+                    && db::machine::get_asn(txn.as_pgconn(), &machine_id)
+                        .await?
+                        .is_some() =>
+                {
+                    AsnLookup::Unneeded
+                }
+                _ => {
+                    if registry
+                        .find_owned(
+                            pool,
+                            txn.as_pgconn(),
+                            OwnerType::Machine,
+                            &owner_id,
+                            DPU_ASN_SLOT,
+                        )
+                        .await?
+                        .is_some()
                     {
+                        AsnLookup::Owned
+                    } else if matches!(failure_policy, FailurePolicy::BestEffort(_)) && existing {
                         AsnLookup::Unneeded
-                    }
-                    _ => {
-                        if registry
-                            .find_owned(
-                                pool,
-                                txn.as_pgconn(),
-                                OwnerType::Machine,
-                                &owner_id,
-                                DPU_ASN_SLOT,
-                            )
-                            .await?
-                            .is_some()
-                        {
-                            AsnLookup::Owned
-                        } else if matches!(failure_policy, FailurePolicy::BestEffort) && existing {
-                            AsnLookup::Unneeded
-                        } else if remote {
-                            let selected = registry
+                    } else if remote {
+                        let selected =
+                            registry
                                 .select(txn.as_pgconn(), pool)
                                 .await?
                                 .ok_or_else(|| {
@@ -161,12 +163,12 @@ impl<'a> PreparedDpuAsn<'a> {
                                         pool.name(),
                                     ))
                                 })?;
-                            AsnLookup::Remote(selected)
-                        } else {
-                            AsnLookup::Integrated
-                        }
+                        AsnLookup::Remote(selected)
+                    } else {
+                        AsnLookup::Integrated
                     }
-                };
+                }
+            };
             txn.commit().await?;
             Ok::<_, ResourcePoolBackendError>((identity, decision))
         };
@@ -389,7 +391,7 @@ impl<'a> PreparedDpuAsn<'a> {
 /// Keep creation's allocation failure nonfatal while preserving native diagnostics.
 /// Owning cancellation and backfill failures remain errors.
 fn handle_allocation_failure(
-    policy: FailurePolicy,
+    policy: FailurePolicy<'_>,
     pools: &CommonPools,
     owner_id: &str,
     error: ResourcePoolBackendError,
@@ -402,12 +404,16 @@ fn handle_allocation_failure(
         }
         .into());
     }
-    if matches!(policy, FailurePolicy::Required) || is_owning_cancellation(&error) {
+    let FailurePolicy::BestEffort(instrumentation) = policy else {
+        return Err(error.into());
+    };
+    if is_owning_cancellation(&error) {
         return Err(error.into());
     }
     match &error {
         ResourcePoolBackendError::Integrated(error) => {
             db::resource_pool::emit_best_effort_dpu_asn_allocation_failure(
+                instrumentation,
                 pools.ethernet.pool_fnn_asn.value_type,
                 owner_id,
                 error,

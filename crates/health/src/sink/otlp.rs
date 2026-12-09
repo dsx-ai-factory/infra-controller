@@ -177,7 +177,10 @@ impl OtlpSink {
             })?;
 
             let queue: Arc<OtlpQueue> = Arc::new(DedupQueue::bounded(capacity));
-            let metrics_queue: Arc<OtlpMetricsQueue> = Arc::new(DedupQueue::bounded(capacity));
+            let metrics_queue: Arc<OtlpMetricsQueue> = Arc::new(DedupQueue::sharded(
+                capacity,
+                config.metric_queue_shard_count(),
+            ));
 
             let target = ConfiguredOtlpTarget(config.endpoint.clone());
 
@@ -312,7 +315,10 @@ impl OtlpSink {
         Self {
             instrumentation: carbide_instrument::Instrumentation::noop(),
             queue: Arc::new(DedupQueue::bounded(capacity)),
-            metrics_queue: Arc::new(DedupQueue::bounded(capacity)),
+            metrics_queue: Arc::new(DedupQueue::sharded(
+                capacity,
+                OtlpTargetConfig::default_metric_queue_shards(capacity.get()),
+            )),
             replaced_total: Counter::new("bench_replaced", "bench").unwrap(),
             metrics_replaced_total: Counter::new("bench_metrics_replaced", "bench").unwrap(),
             target: ConfiguredOtlpTarget("bench".to_string()),
@@ -960,6 +966,7 @@ mod tests {
             queue_capacity: 4,
             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
             max_concurrent_exports: OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+            metric_queue_shards: None,
             flush_interval: Duration::from_secs(3600),
             include_diagnostics: false,
             include_alert_details: false,
@@ -1016,6 +1023,50 @@ mod tests {
                 "draining one instance must not change another instance's depth",
             );
         }
+    }
+
+    /// With the default shard count these samples would leave the queue in an
+    /// order unrelated to their arrival.
+    #[tokio::test]
+    async fn new_many_holds_the_metric_queue_in_the_configured_number_of_shards() {
+        let setup = metrics_endpoint::new_metrics_setup("otlp-queue-shards", "carbide", false)
+            .expect("test metric provider should initialize");
+        let manager =
+            MetricsManager::new("queue_shards_test").expect("metrics manager should initialize");
+        let sinks = OtlpSink::new_many(
+            &[OtlpTargetConfig {
+                endpoint: "http://shards.example:4317".to_string(),
+                batch_size: 512,
+                queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
+                max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
+                max_concurrent_exports: OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                metric_queue_shards: Some(NonZeroUsize::MIN),
+                flush_interval: Duration::from_secs(3600),
+                include_diagnostics: false,
+                include_alert_details: false,
+                tls: None,
+            }],
+            Arc::new(OpenBmcEventMapper),
+            &manager,
+            "queue_shards_test",
+            &mut SinkWorkers::default(),
+            &setup.meter,
+            &setup.instrumentation,
+        )
+        .expect("OTLP sinks should initialize");
+        let context = test_context();
+        let keys: Vec<_> = (0..64).map(|index| format!("sensor-{index}")).collect();
+
+        // Do not yield: the current-thread runtime keeps the drain idle while
+        // this test fills and empties its queue.
+        for key in &keys {
+            sinks[0].handle_event(&context, &metric_event_with(key, "temperature", "celsius"));
+        }
+
+        let queued: Vec<_> = std::iter::from_fn(|| sinks[0].metrics_queue.pop())
+            .map(|(_, queued)| queued.pair().1.key.clone())
+            .collect();
+        assert_eq!(queued, keys);
     }
 
     #[test]
@@ -1185,17 +1236,25 @@ mod tests {
             "{exposition}"
         );
 
-        let queued = std::iter::from_fn(|| otlp.metrics_queue.pop().map(|(_, sample)| sample))
-            .collect::<Vec<_>>();
+        // The metric queue does not order distinct identities.
+        let in_emitted_order = |queue: &OtlpMetricsQueue| {
+            let mut queued =
+                std::iter::from_fn(|| queue.pop().map(|(_, sample)| sample)).collect::<Vec<_>>();
+            queued.sort_by_key(|queued| {
+                samples
+                    .iter()
+                    .position(|(_, sample)| sample.key == queued.pair().1.key)
+            });
+            queued
+        };
+        let queued = in_emitted_order(&otlp.metrics_queue);
 
         let expected = build_metrics_export_request(&samples, 123, "health");
         let actual = build_queued_metrics_export_request(&queued, 123, "health");
 
         assert_eq!(queued.len(), 3);
 
-        let second_queued =
-            std::iter::from_fn(|| second_otlp.metrics_queue.pop().map(|(_, sample)| sample))
-                .collect::<Vec<_>>();
+        let second_queued = in_emitted_order(&second_otlp.metrics_queue);
 
         assert_eq!(second_queued.len(), 3);
         let second_export = build_queued_metrics_export_request(&second_queued, 123, "health");
@@ -1405,6 +1464,7 @@ mod tests {
                 queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                 max_concurrent_exports: OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                metric_queue_shards: None,
                 flush_interval: std::time::Duration::from_secs(2),
                 include_diagnostics: false,
                 include_alert_details: false,
@@ -1416,6 +1476,7 @@ mod tests {
                 queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                 max_concurrent_exports: OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                metric_queue_shards: None,
                 flush_interval: std::time::Duration::from_secs(2),
                 include_diagnostics: false,
                 include_alert_details: false,
@@ -1798,6 +1859,7 @@ mod tests {
                 queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                 max_concurrent_exports,
+                metric_queue_shards: None,
                 flush_interval,
                 include_diagnostics: false,
                 include_alert_details: false,
@@ -2028,6 +2090,7 @@ mod tests {
                 queue_capacity: 3,
                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                 max_concurrent_exports: 1,
+                metric_queue_shards: None,
                 flush_interval: Duration::from_secs(3600),
                 include_diagnostics: false,
                 include_alert_details: false,
@@ -2211,6 +2274,7 @@ mod tests {
                 queue_capacity: 3,
                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                 max_concurrent_exports: 2,
+                metric_queue_shards: None,
                 flush_interval: Duration::from_secs(3600),
                 include_diagnostics: false,
                 include_alert_details: false,
@@ -2436,6 +2500,7 @@ mod tests {
                     queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
                     max_request_bytes: case.max_request_bytes,
                     max_concurrent_exports: 1,
+                    metric_queue_shards: None,
                     flush_interval: Duration::from_secs(60),
                     include_diagnostics: false,
                     include_alert_details: false,

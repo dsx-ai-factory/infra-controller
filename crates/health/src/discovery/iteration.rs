@@ -830,6 +830,9 @@ mod tests {
 
         type Responses = Arc<StdMutex<Vec<(String, u16)>>>;
 
+        const SENSOR_ROOT: &str = "/redfish/v1/Chassis/powershelf/Sensors/";
+        const SELECTED_SENSOR: &str = "/redfish/v1/Chassis/powershelf/Sensors/Temp_1";
+
         // Record the status of every request the BMC answers, outside its
         // authentication layer.
         async fn record(
@@ -876,7 +879,6 @@ mod tests {
             counters
         }
 
-        let authenticated = |path: &str| !matches!(path, "/redfish/v1" | "/redfish/v1/");
         let wait_until = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| async move {
             tokio::time::timeout(Duration::from_secs(20), async {
                 while !done() {
@@ -921,6 +923,9 @@ mod tests {
         config.collectors.discovery.refresh_interval = Duration::from_millis(100);
         config.collectors.sensors = Configurable::Enabled(SensorCollectorConfig {
             sensor_fetch_interval: Duration::from_millis(100),
+            include_sensor_paths: Arc::new(vec![
+                SELECTED_SENSOR.parse().expect("valid sensor path"),
+            ]),
             ..Default::default()
         });
         let metrics = Arc::new(MetricsManager::new("cluster_rotation_iteration").unwrap());
@@ -946,15 +951,25 @@ mod tests {
                 !counters.is_empty() && counters.values().any(|count| *count >= 5)
             })
         };
+
         wait_until("collectors to iterate", started).await;
-        assert!(
-            responses
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(path, status)| authenticated(path) && *status < 300),
-            "collectors authenticate with the inventory credentials"
-        );
+
+        let selected_sensor_read = {
+            let responses = responses.clone();
+            Box::new(move || {
+                responses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(path, status)| path == SELECTED_SENSOR && *status < 300)
+            })
+        };
+
+        wait_until(
+            "a successful request for the selected sensor",
+            selected_sensor_read,
+        )
+        .await;
 
         // The inventory changes first, and then the BMC: the collectors keep
         // working on the credentials they hold until the BMC refuses them.
@@ -978,12 +993,13 @@ mod tests {
                     .is_some_and(|refused| {
                         after[refused + 1..]
                             .iter()
-                            .any(|(path, status)| authenticated(path) && *status < 300)
+                            .any(|(path, status)| path == SELECTED_SENSOR && *status < 300)
                     })
             })
         };
+
         wait_until(
-            "a refused request followed by an authenticated one",
+            "a refused request followed by a successful read of the selected sensor",
             recovered,
         )
         .await;
@@ -1003,5 +1019,12 @@ mod tests {
                 after[series]
             );
         }
+
+        assert!(
+            responses.lock().unwrap().iter().all(|(path, _)| {
+                path == SELECTED_SENSOR || path.strip_prefix(SENSOR_ROOT).is_none_or(str::is_empty)
+            }),
+            "running collectors should poll only the selected sensor"
+        );
     }
 }

@@ -285,6 +285,23 @@ impl PxeInstructions {
             .map_err(|e| CarbideError::internal(format!("failed to render iPXE script: {}", e)))
     }
 
+    /// Adds the host's serial console to a tenant iPXE script, unless the
+    /// script already names that console. The baud rate matches the Scout and
+    /// imager command lines; without one, Linux uses its 9600 baud default.
+    fn add_vendor_serial_console(mut tenant_ipxe: String, console: &str) -> String {
+        let vendor_serial_console = format!(" console={console}");
+        if !tenant_ipxe.contains(&vendor_serial_console) {
+            let idx = tenant_ipxe.find(" console=");
+            if let Some(x) = idx {
+                // insert correct serial console into custom ipxe before any other console=tty* specified
+                tenant_ipxe.insert_str(x, &format!("{vendor_serial_console},115200"));
+            } else {
+                // this is a strange ipxe script with no console=tty defined, leave it as is
+            }
+        }
+        tenant_ipxe
+    }
+
     pub(crate) async fn get_pxe_instructions(
         txn: &mut PgConnection,
         target: PxeInstructionsInput,
@@ -582,18 +599,7 @@ exit ||
 
                         let provisioning_script = match instance.config.os.variant {
                             model::os::OperatingSystemVariant::Ipxe(ipxe) => {
-                                let mut tenant_ipxe = ipxe.ipxe_script;
-                                let vendor_serial_console = format!(" console={console}");
-                                if !tenant_ipxe.contains(&vendor_serial_console) {
-                                    let idx = tenant_ipxe.find(" console=");
-                                    if let Some(x) = idx {
-                                        // insert correct serial console into custom ipxe before any other console=tty* specified
-                                        tenant_ipxe.insert_str(x, &vendor_serial_console);
-                                    } else {
-                                        // this is a strange ipxe script with no console=tty defined, leave it as is
-                                    }
-                                }
-                                tenant_ipxe
+                                Self::add_vendor_serial_console(ipxe.ipxe_script, console)
                             }
                             model::os::OperatingSystemVariant::OperatingSystemId(os_id) => {
                                 let row = db::operating_system::get(txn, os_id).await?;
@@ -708,5 +714,26 @@ mod tests {
         // also confirm lower -> upper while we're at it
         let mac_address: MacAddress = "aa:bb:cc:dd:ee:ff".parse().unwrap();
         assert_eq!("AA:BB:CC:DD:EE:FF".to_string(), format!("{mac_address}"));
+    }
+
+    #[test]
+    fn tenant_ipxe_vendor_serial_console() {
+        carbide_test_support::value_scenarios!(
+            run = |script: &str| super::PxeInstructions::add_vendor_serial_console(
+                script.to_string(),
+                "ttyS1",
+            );
+            "vendor console is inserted with a baud rate before the first console" {
+                "kernel imager.efi loglevel=7 console=ttyS0,115200 console=tty0" =>
+                    "kernel imager.efi loglevel=7 console=ttyS1,115200 console=ttyS0,115200 console=tty0".to_string(),
+            }
+            "a script that names the vendor console keeps its own options" {
+                "kernel imager.efi console=tty0 console=ttyS1,9600" =>
+                    "kernel imager.efi console=tty0 console=ttyS1,9600".to_string(),
+            }
+            "a script without a console is left as it is" {
+                "kernel imager.efi loglevel=7" => "kernel imager.efi loglevel=7".to_string(),
+            }
+        );
     }
 }

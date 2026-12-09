@@ -1840,8 +1840,8 @@ mod tests {
     #[test]
     fn an_external_observability_stack_passes_the_gate_without_the_switch() {
         let text = SAMPLE.replacen(
-            "  build-host: Yes\n",
-            "  build-host: Yes\n  observability: External stack\n",
+            "  observability: No pipeline",
+            "  observability: External stack",
             1,
         );
         let sd = parse(&text).expect("parses");

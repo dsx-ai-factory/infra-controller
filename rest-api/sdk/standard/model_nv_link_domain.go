@@ -255,9 +255,7 @@ func (o NVLinkDomain) ToMap() (map[string]interface{}, error) {
 	toSerialize["name"] = o.Name
 	toSerialize["topology"] = o.Topology.Get()
 	toSerialize["operationStatus"] = o.OperationStatus
-	if o.Components != nil {
-		toSerialize["components"] = o.Components
-	}
+	toSerialize["components"] = o.Components
 	return toSerialize, nil
 }
 
@@ -268,11 +266,8 @@ func (o *NVLinkDomain) UnmarshalJSON(data []byte) (err error) {
 	requiredProperties := []string{
 		"id",
 		"rackGroupId",
-		"nmxcClusterId",
 		"name",
-		"topology",
 		"operationStatus",
-		"components",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -287,6 +282,15 @@ func (o *NVLinkDomain) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["nmxcClusterId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "nmxcClusterId")
+	}
+	if _, exists := allProperties["topology"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "topology")
+	}
+	if _, exists := allProperties["components"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "components")
 	}
 
 	varNVLinkDomain := _NVLinkDomain{}

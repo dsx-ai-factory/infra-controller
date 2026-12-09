@@ -26,7 +26,7 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 struct Metrics {
     instrumentation: Instrumentation,
     registry: prometheus::Registry,
-    _provider: SdkMeterProvider,
+    provider: SdkMeterProvider,
 }
 
 impl Metrics {
@@ -42,7 +42,7 @@ impl Metrics {
         Self {
             instrumentation: Instrumentation::new(provider.meter("carbide-instrument")),
             registry,
-            _provider: provider,
+            provider,
         }
     }
 
@@ -371,7 +371,10 @@ fn red_metrics_are_isolated_and_clones_share_the_destination() {
     use carbide_instrument::red;
     use futures_util::FutureExt as _;
 
-    let global = MetricsCapture::start();
+    // Detect accidental RED recording through the compatibility provider.
+    let sentinel = Metrics::new();
+    opentelemetry::global::set_meter_provider(sentinel.provider.clone());
+    let global = MetricsCapture::for_registry(&sentinel.registry);
     let first = MetricsCapture::owned();
     let second = MetricsCapture::owned();
     let cloned = first.instrumentation().clone();

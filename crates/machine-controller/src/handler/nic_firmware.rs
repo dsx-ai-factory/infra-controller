@@ -15,6 +15,9 @@ use carbide_libmlx_model::firmware::operation::FirmwareOperationState;
 use chrono::{DateTime, Utc};
 use db::TransactionVending as _;
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::baseline::{
+    NicFirmwareVerification, VerifiedNicFirmware, observed_identity,
+};
 use model::machine::nic_firmware::{
     NicFirmwareActivation, NicFirmwareBaselineContinuation, NicFirmwareLockdownPolicy,
     NicFirmwareLockdownProgress, NicFirmwareLockdownResult, NicFirmwareLockdownStep,
@@ -403,18 +406,69 @@ pub(super) async fn handle(
                     "waiting for ordinary NIC inventory after activation".into(),
                 ));
             };
-            if let Err(reason) = accept_inventory(operation, observation, *not_before) {
-                return Ok(StateHandlerOutcome::wait(reason));
-            }
+            let cards = match accept_inventory(operation, observation, *not_before) {
+                Ok(cards) => cards,
+                Err(reason) => return Ok(StateHandlerOutcome::wait(reason)),
+            };
             let mut next = operation.clone();
             next.phase = NicFirmwarePhase::RestoringLockdown {
                 target_index: 0,
                 failure: None,
             };
             next.lockdown = NicFirmwareLockdownProgress::default();
-            Ok(StateHandlerOutcome::transition(
-                ManagedHostState::NicFirmwareUpdating { operation: next },
-            ))
+            let outcome = StateHandlerOutcome::transition(ManagedHostState::NicFirmwareUpdating {
+                operation: next,
+            });
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
+            let host = snapshot.host_snapshot.id;
+            db::machine::lock_controller_state(
+                &mut txn,
+                &host,
+                snapshot.host_snapshot.state.version,
+            )
+            .await?
+            .check_applied()?;
+            let still_current = db::nic_firmware::baseline::update_with_inventory(
+                &mut txn,
+                host,
+                |baseline, current| {
+                    // Publishing a new inventory does not advance the controller version.
+                    // Only save the collection we verified if it is still the current one.
+                    if current != Some(observation) {
+                        return false;
+                    }
+                    // Tenant firmware satisfies this allocation. Keep the saved
+                    // tenant-free image for a later release.
+                    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. }) {
+                        let ambiguous_macs = baseline
+                            .restoring
+                            .take()
+                            .filter(|prior| prior.operation_id == operation.operation_id)
+                            .map(|prior| prior.ambiguous_macs)
+                            .unwrap_or_default();
+                        baseline.restoring = Some(NicFirmwareVerification {
+                            operation_id: operation.operation_id.clone(),
+                            cards,
+                            ambiguous_macs,
+                        });
+                        baseline.note_ambiguous_macs(&observation.devices);
+                    }
+                    true
+                },
+            )
+            .await?;
+            if !still_current {
+                return Ok(StateHandlerOutcome::wait(
+                    "NIC inventory changed during firmware verification".into(),
+                )
+                .with_txn(txn));
+            }
+            Ok(outcome.with_txn(txn))
         }
         NicFirmwarePhase::RestoringLockdown {
             target_index,
@@ -434,12 +488,41 @@ pub(super) async fn handle(
             }
             match failure {
                 None => complete(snapshot, operation, ctx).await,
-                Some(reason) => Ok(transition(
-                    operation,
-                    NicFirmwarePhase::Failed {
-                        reason: reason.clone(),
-                    },
-                )),
+                Some(reason) => {
+                    // No later phase of this operation can approve the pending
+                    // inventory. Keep prior approvals and all possible writes.
+                    let host = snapshot.host_snapshot.id;
+                    let mut txn = ctx
+                        .services
+                        .db_pool
+                        .txn_begin()
+                        .await
+                        .map_err(StateHandlerError::from_transaction)?;
+                    db::machine::lock_controller_state(
+                        &mut txn,
+                        &host,
+                        snapshot.host_snapshot.state.version,
+                    )
+                    .await?
+                    .check_applied()?;
+                    db::nic_firmware::baseline::update(&mut txn, host, |baseline| {
+                        if baseline
+                            .restoring
+                            .as_ref()
+                            .is_some_and(|v| v.operation_id == operation.operation_id)
+                        {
+                            baseline.restoring = None;
+                        }
+                    })
+                    .await?;
+                    Ok(transition(
+                        operation,
+                        NicFirmwarePhase::Failed {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .with_txn(txn))
+                }
             }
         }
         NicFirmwarePhase::Failed { reason } => {
@@ -648,7 +731,7 @@ fn accept_inventory(
     operation: &NicFirmwareOperation,
     observation: &MlxDeviceObservation,
     not_before: DateTime<Utc>,
-) -> Result<(), String> {
+) -> Result<Vec<VerifiedNicFirmware>, String> {
     let received_at = observation
         .received_at
         .ok_or_else(|| "waiting for inventory with a Core receipt timestamp".to_string())?;
@@ -657,6 +740,7 @@ fn accept_inventory(
     if received_at <= not_before || observation.observed_at <= not_before {
         return Err("waiting for inventory collected after firmware activation".into());
     }
+    let mut cards = Vec::with_capacity(operation.targets.len());
     for target in &operation.targets {
         let index = target
             .selector
@@ -675,8 +759,15 @@ fn accept_inventory(
                 target.pci_name
             ));
         }
+        cards.push(VerifiedNicFirmware::from_inventory(
+            target,
+            observed_identity(&target.selector, &observation.devices),
+            device,
+            observation.observed_at,
+            received_at,
+        ));
     }
-    Ok(())
+    Ok(cards)
 }
 
 /// Resume the frozen lifecycle purpose only after all cards have converged and
@@ -723,6 +814,23 @@ async fn complete(
     )
     .await?
     .check_applied()?;
+    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. })
+        && !db::nic_firmware::baseline::update_with_inventory(
+            &mut txn,
+            snapshot.host_snapshot.id,
+            |baseline, latest| {
+                let devices = latest.map_or(&[][..], |report| report.devices.as_slice());
+                baseline.finish(&operation.operation_id, operation.targets.len(), devices)
+            },
+        )
+        .await?
+    {
+        // A later write or conflicting inventory requires fresh verification.
+        let not_before = db::machine::database_now(txn.as_pgconn()).await?;
+        return Ok(
+            transition(operation, NicFirmwarePhase::Reobserving { not_before }).with_txn(txn),
+        );
+    }
     Ok(StateHandlerOutcome::transition(continuation).with_txn(txn))
 }
 
@@ -839,7 +947,7 @@ mod tests {
                     expect: Outcome::Fails,
                 },
             ],
-            |report| accept_inventory(&operation(), &report, barrier),
+            |report| accept_inventory(&operation(), &report, barrier).map(drop),
         );
     }
 

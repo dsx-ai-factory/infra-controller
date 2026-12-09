@@ -865,7 +865,15 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
 
         let mut txn = env.pool.txn_begin().await?;
         assert_eq!(
-            db::resource_pool::release(&source_pool, &mut txn, 1, owner_type, owner_id).await?,
+            db::resource_pool::release(
+                &env.api.instrumentation,
+                &source_pool,
+                &mut txn,
+                1,
+                owner_type,
+                owner_id
+            )
+            .await?,
             db::ConditionalWrite::Applied(()),
         );
         txn.commit().await?;
@@ -877,7 +885,9 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
     let owner_type = model::resource_pool::OwnerType::NetworkSegment;
     let owner_id = "reserved-for-precedence-test";
     let mut txn = env.pool.txn_begin().await?;
-    db::resource_pool::allocate(vlan_pool, &mut txn, owner_type, owner_id, None).await?;
+    // The preceding failed request may still be rolling back its VLAN allocation.
+    // Reserve the known fixture value with a row-lock wait instead of SKIP LOCKED.
+    db::resource_pool::allocate_exact(vlan_pool, &mut txn, owner_type, owner_id, 1).await?;
     for query in [
         "DELETE FROM resource_pool WHERE name = $1",
         "DELETE FROM resource_pool_def WHERE name = $1",
@@ -933,7 +943,15 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
         if release_vlan {
             let mut txn = env.pool.txn_begin().await?;
             assert_eq!(
-                db::resource_pool::release(vlan_pool, &mut txn, 1, owner_type, owner_id).await?,
+                db::resource_pool::release(
+                    &env.api.instrumentation,
+                    vlan_pool,
+                    &mut txn,
+                    1,
+                    owner_type,
+                    owner_id
+                )
+                .await?,
                 db::ConditionalWrite::Applied(())
             );
             txn.commit().await?;
