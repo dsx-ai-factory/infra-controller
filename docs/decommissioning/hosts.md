@@ -38,16 +38,17 @@ decommissioning. To give decommissioning precedence, clear the queued request
 with `nico-admin-cli -a <api-url> managed-host reset clear --machine <host-machine-id>`.
 
 <Warning>
-Decommissioning from a non-`Ready` state is best-effort; proceed at your own risk.
+Decommissioning from a non-`Ready` state runs on a best-effort basis.
 NICo does not reconcile or finish in-flight lifecycle work before taking over.
 Known risks include:
 
 - **Incomplete tenant cleanup:** Taking over before a released host returns to
   `Ready` can leave tenant data on disk even after NICo reports `Decommissioned`.
 - **In-flight hardware and UEFI password jobs:** Earlier hardware operations can
-  continue or retry after takeover and interfere with cleanup. If a host UEFI
-  password change was in progress before NICo recorded it, NICo skips clearing
-  the password. Verify directly on the host that the password is clear.
+  continue or retry after takeover and interfere with cleanup. If NICo has no
+  record of setting the host UEFI password, it skips password clearing. If a
+  password job was in progress, wait for it to settle and verify directly on
+  the host that the password is clear.
 - **Cleared diagnostics:** Takeover clears recorded host and DPU failure details.
   Record failure details and any relevant hardware job IDs before starting.
 
@@ -168,8 +169,9 @@ verify directly on the host that the password is clear. If it remains set,
 have the lifecycle owner clear it and verify the result.
 
 Keep the host out of service and retain its records if you cannot verify
-sanitization, job completion, or affected settings. After the host reaches
-`Decommissioning/Decommissioned` and all applicable checks pass, follow
+sanitization, job completion, or affected settings. For a completed
+decommission, confirm the host has reached `Decommissioning/Decommissioned`
+and all applicable checks have passed. Then follow
 [Force-delete after decommissioning](index.md#force-delete-after-decommissioning)
 to remove its control-plane records.
 
