@@ -663,7 +663,7 @@ func (o *Subnet) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *Subnet) decodeOneOfVariant(data []byte) error {
+func (o *Subnet) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -722,7 +722,7 @@ func (o *Subnet) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSubnet := _Subnet{}
-	err = newStrictDecoder(data).Decode(&varSubnet)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSubnet)
 	if err != nil {
 		return err
 	}

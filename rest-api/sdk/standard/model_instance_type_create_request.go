@@ -299,7 +299,7 @@ func (o *InstanceTypeCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *InstanceTypeCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *InstanceTypeCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -321,7 +321,7 @@ func (o *InstanceTypeCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varInstanceTypeCreateRequest := _InstanceTypeCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varInstanceTypeCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstanceTypeCreateRequest)
 	if err != nil {
 		return err
 	}

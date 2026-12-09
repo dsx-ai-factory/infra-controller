@@ -163,7 +163,7 @@ func (o *FirmwareInstalledComponent) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareInstalledComponent) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareInstalledComponent) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -191,7 +191,7 @@ func (o *FirmwareInstalledComponent) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareInstalledComponent := _FirmwareInstalledComponent{}
-	err = newStrictDecoder(data).Decode(&varFirmwareInstalledComponent)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareInstalledComponent)
 	if err != nil {
 		return err
 	}

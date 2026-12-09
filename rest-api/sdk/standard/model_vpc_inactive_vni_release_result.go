@@ -215,7 +215,7 @@ func (o *VpcInactiveVniReleaseResult) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcInactiveVniReleaseResult) decodeOneOfVariant(data []byte) error {
+func (o *VpcInactiveVniReleaseResult) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"vpcId",
 		"version",
@@ -242,7 +242,7 @@ func (o *VpcInactiveVniReleaseResult) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcInactiveVniReleaseResult := _VpcInactiveVniReleaseResult{}
-	err = newStrictDecoder(data).Decode(&varVpcInactiveVniReleaseResult)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcInactiveVniReleaseResult)
 	if err != nil {
 		return err
 	}

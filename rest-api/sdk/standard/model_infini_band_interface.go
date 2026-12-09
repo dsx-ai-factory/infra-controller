@@ -416,7 +416,7 @@ func (o *InfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *InfiniBandInterface) decodeOneOfVariant(data []byte) error {
+func (o *InfiniBandInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"instanceId",
@@ -454,7 +454,7 @@ func (o *InfiniBandInterface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varInfiniBandInterface := _InfiniBandInterface{}
-	err = newStrictDecoder(data).Decode(&varInfiniBandInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfiniBandInterface)
 	if err != nil {
 		return err
 	}

@@ -129,7 +129,7 @@ func (o *MachineSpectrumXMultiplaneDPUStatus) UnmarshalJSON(data []byte) (err er
 	return err
 }
 
-func (o *MachineSpectrumXMultiplaneDPUStatus) decodeOneOfVariant(data []byte) error {
+func (o *MachineSpectrumXMultiplaneDPUStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"dpuMachineId",
 		"interfaces",
@@ -151,7 +151,7 @@ func (o *MachineSpectrumXMultiplaneDPUStatus) decodeOneOfVariant(data []byte) er
 	}
 
 	varMachineSpectrumXMultiplaneDPUStatus := _MachineSpectrumXMultiplaneDPUStatus{}
-	err = newStrictDecoder(data).Decode(&varMachineSpectrumXMultiplaneDPUStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSpectrumXMultiplaneDPUStatus)
 	if err != nil {
 		return err
 	}

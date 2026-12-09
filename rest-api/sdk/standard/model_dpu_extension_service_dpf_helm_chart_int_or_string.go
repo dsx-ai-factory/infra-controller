@@ -43,38 +43,47 @@ func StringAsDpuExtensionServiceDpfHelmChartIntOrString(v *string) DpuExtensionS
 func (dst *DpuExtensionServiceDpfHelmChartIntOrString) UnmarshalJSON(data []byte) error {
 	var err error
 	match := 0
-	// try to unmarshal data into Int32
-	err = decodeOneOfVariant(data, &dst.Int32)
-	if err == nil {
-		jsonInt32, _ := json.Marshal(dst.Int32)
-		if string(jsonInt32) == "{}" { // empty struct
-			dst.Int32 = nil
-		} else {
-			if err = validator.Validate(dst.Int32); err != nil {
+	// Match with unknown fields rejected first so variants that differ only by
+	// their properties stay distinct. When no variant matches, retry tolerating
+	// unknown fields so a property added by a newer server does not fail decoding.
+	for _, strict := range []bool{true, false} {
+		// try to unmarshal data into Int32
+		err = decodeOneOfVariant(data, &dst.Int32, strict)
+		if err == nil {
+			jsonInt32, _ := json.Marshal(dst.Int32)
+			if string(jsonInt32) == "{}" { // empty struct
 				dst.Int32 = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.Int32); err != nil {
+					dst.Int32 = nil
+				} else {
+					match++
+				}
 			}
-		}
-	} else {
-		dst.Int32 = nil
-	}
-
-	// try to unmarshal data into String
-	err = decodeOneOfVariant(data, &dst.String)
-	if err == nil {
-		jsonString, _ := json.Marshal(dst.String)
-		if string(jsonString) == "{}" { // empty struct
-			dst.String = nil
 		} else {
-			if err = validator.Validate(dst.String); err != nil {
+			dst.Int32 = nil
+		}
+
+		// try to unmarshal data into String
+		err = decodeOneOfVariant(data, &dst.String, strict)
+		if err == nil {
+			jsonString, _ := json.Marshal(dst.String)
+			if string(jsonString) == "{}" { // empty struct
 				dst.String = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.String); err != nil {
+					dst.String = nil
+				} else {
+					match++
+				}
 			}
+		} else {
+			dst.String = nil
 		}
-	} else {
-		dst.String = nil
+
+		if match > 0 {
+			break
+		}
 	}
 
 	if match > 1 { // more than 1 match

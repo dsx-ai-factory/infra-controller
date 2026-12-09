@@ -259,7 +259,7 @@ func (o *TrayHealthReportEntryRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TrayHealthReportEntryRequest) decodeOneOfVariant(data []byte) error {
+func (o *TrayHealthReportEntryRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"type",
@@ -283,7 +283,7 @@ func (o *TrayHealthReportEntryRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTrayHealthReportEntryRequest := _TrayHealthReportEntryRequest{}
-	err = newStrictDecoder(data).Decode(&varTrayHealthReportEntryRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTrayHealthReportEntryRequest)
 	if err != nil {
 		return err
 	}

@@ -187,7 +187,7 @@ func (o *ExploredInventory) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredInventory) decodeOneOfVariant(data []byte) error {
+func (o *ExploredInventory) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 	}
@@ -217,7 +217,7 @@ func (o *ExploredInventory) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredInventory := _ExploredInventory{}
-	err = newStrictDecoder(data).Decode(&varExploredInventory)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredInventory)
 	if err != nil {
 		return err
 	}

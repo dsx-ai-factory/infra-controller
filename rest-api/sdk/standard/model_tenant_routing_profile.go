@@ -129,7 +129,7 @@ func (o *TenantRoutingProfile) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TenantRoutingProfile) decodeOneOfVariant(data []byte) error {
+func (o *TenantRoutingProfile) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"defaultRoutingProfile",
 		"permittedRoutingProfiles",
@@ -151,7 +151,7 @@ func (o *TenantRoutingProfile) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTenantRoutingProfile := _TenantRoutingProfile{}
-	err = newStrictDecoder(data).Decode(&varTenantRoutingProfile)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantRoutingProfile)
 	if err != nil {
 		return err
 	}

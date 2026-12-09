@@ -218,7 +218,7 @@ func (o *OperatingSystemSiteAssociation) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *OperatingSystemSiteAssociation) decodeOneOfVariant(data []byte) error {
+func (o *OperatingSystemSiteAssociation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"status",
 		"created",
@@ -247,7 +247,7 @@ func (o *OperatingSystemSiteAssociation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varOperatingSystemSiteAssociation := _OperatingSystemSiteAssociation{}
-	err = newStrictDecoder(data).Decode(&varOperatingSystemSiteAssociation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOperatingSystemSiteAssociation)
 	if err != nil {
 		return err
 	}

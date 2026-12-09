@@ -331,7 +331,7 @@ func (o *MachineInfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineInfiniBandInterface) decodeOneOfVariant(data []byte) error {
+func (o *MachineInfiniBandInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -371,7 +371,7 @@ func (o *MachineInfiniBandInterface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineInfiniBandInterface := _MachineInfiniBandInterface{}
-	err = newStrictDecoder(data).Decode(&varMachineInfiniBandInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineInfiniBandInterface)
 	if err != nil {
 		return err
 	}

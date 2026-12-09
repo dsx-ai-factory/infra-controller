@@ -100,7 +100,7 @@ func (o *RackOperationStatusDetails) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *RackOperationStatusDetails) decodeOneOfVariant(data []byte) error {
+func (o *RackOperationStatusDetails) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"trayCountsByType",
 	}
@@ -121,7 +121,7 @@ func (o *RackOperationStatusDetails) decodeOneOfVariant(data []byte) error {
 	}
 
 	varRackOperationStatusDetails := _RackOperationStatusDetails{}
-	err = newStrictDecoder(data).Decode(&varRackOperationStatusDetails)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackOperationStatusDetails)
 	if err != nil {
 		return err
 	}

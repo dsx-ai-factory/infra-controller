@@ -185,7 +185,7 @@ func (o *InterfaceNetworkSecurityGroupConfig) UnmarshalJSON(data []byte) (err er
 	return err
 }
 
-func (o *InterfaceNetworkSecurityGroupConfig) decodeOneOfVariant(data []byte) error {
+func (o *InterfaceNetworkSecurityGroupConfig) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"version",
@@ -209,7 +209,7 @@ func (o *InterfaceNetworkSecurityGroupConfig) decodeOneOfVariant(data []byte) er
 	}
 
 	varInterfaceNetworkSecurityGroupConfig := _InterfaceNetworkSecurityGroupConfig{}
-	err = newStrictDecoder(data).Decode(&varInterfaceNetworkSecurityGroupConfig)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInterfaceNetworkSecurityGroupConfig)
 	if err != nil {
 		return err
 	}

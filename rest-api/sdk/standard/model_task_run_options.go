@@ -245,7 +245,7 @@ func (o *TaskRunOptions) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskRunOptions) decodeOneOfVariant(data []byte) error {
+func (o *TaskRunOptions) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"maxConcurrentTargets",
 	}
@@ -266,7 +266,7 @@ func (o *TaskRunOptions) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskRunOptions := _TaskRunOptions{}
-	err = newStrictDecoder(data).Decode(&varTaskRunOptions)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunOptions)
 	if err != nil {
 		return err
 	}

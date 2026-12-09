@@ -301,7 +301,7 @@ func (o *OperatingSystemIpxeArtifact) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *OperatingSystemIpxeArtifact) decodeOneOfVariant(data []byte) error {
+func (o *OperatingSystemIpxeArtifact) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"url",
@@ -324,7 +324,7 @@ func (o *OperatingSystemIpxeArtifact) decodeOneOfVariant(data []byte) error {
 	}
 
 	varOperatingSystemIpxeArtifact := _OperatingSystemIpxeArtifact{}
-	err = newStrictDecoder(data).Decode(&varOperatingSystemIpxeArtifact)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOperatingSystemIpxeArtifact)
 	if err != nil {
 		return err
 	}

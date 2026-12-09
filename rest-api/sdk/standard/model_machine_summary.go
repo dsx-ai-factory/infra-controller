@@ -307,7 +307,7 @@ func (o *MachineSummary) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineSummary) decodeOneOfVariant(data []byte) error {
+func (o *MachineSummary) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"controllerMachineId",
@@ -345,7 +345,7 @@ func (o *MachineSummary) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineSummary := _MachineSummary{}
-	err = newStrictDecoder(data).Decode(&varMachineSummary)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSummary)
 	if err != nil {
 		return err
 	}

@@ -101,7 +101,7 @@ func (o *ExploredBootOrder) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredBootOrder) decodeOneOfVariant(data []byte) error {
+func (o *ExploredBootOrder) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -123,7 +123,7 @@ func (o *ExploredBootOrder) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredBootOrder := _ExploredBootOrder{}
-	err = newStrictDecoder(data).Decode(&varExploredBootOrder)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredBootOrder)
 	if err != nil {
 		return err
 	}

@@ -241,7 +241,7 @@ func (o *RackValidationResult) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *RackValidationResult) decodeOneOfVariant(data []byte) error {
+func (o *RackValidationResult) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"diffs",
 		"totalDiffs",
@@ -267,7 +267,7 @@ func (o *RackValidationResult) decodeOneOfVariant(data []byte) error {
 	}
 
 	varRackValidationResult := _RackValidationResult{}
-	err = newStrictDecoder(data).Decode(&varRackValidationResult)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackValidationResult)
 	if err != nil {
 		return err
 	}

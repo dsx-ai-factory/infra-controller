@@ -278,7 +278,7 @@ func (o *Deprecation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *Deprecation) decodeOneOfVariant(data []byte) error {
+func (o *Deprecation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"takeActionBy",
 		"notice",
@@ -300,7 +300,7 @@ func (o *Deprecation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDeprecation := _Deprecation{}
-	err = newStrictDecoder(data).Decode(&varDeprecation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDeprecation)
 	if err != nil {
 		return err
 	}

@@ -177,7 +177,7 @@ func (o *NVLinkLogicalPartitionCreateRequest) UnmarshalJSON(data []byte) (err er
 	return err
 }
 
-func (o *NVLinkLogicalPartitionCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *NVLinkLogicalPartitionCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -199,7 +199,7 @@ func (o *NVLinkLogicalPartitionCreateRequest) decodeOneOfVariant(data []byte) er
 	}
 
 	varNVLinkLogicalPartitionCreateRequest := _NVLinkLogicalPartitionCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varNVLinkLogicalPartitionCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkLogicalPartitionCreateRequest)
 	if err != nil {
 		return err
 	}

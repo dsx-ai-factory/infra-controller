@@ -129,7 +129,7 @@ func (o *VpcRetainedVniAllocation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcRetainedVniAllocation) decodeOneOfVariant(data []byte) error {
+func (o *VpcRetainedVniAllocation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"poolName",
 		"vni",
@@ -151,7 +151,7 @@ func (o *VpcRetainedVniAllocation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcRetainedVniAllocation := _VpcRetainedVniAllocation{}
-	err = newStrictDecoder(data).Decode(&varVpcRetainedVniAllocation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcRetainedVniAllocation)
 	if err != nil {
 		return err
 	}

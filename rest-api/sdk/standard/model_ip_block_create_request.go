@@ -289,7 +289,7 @@ func (o *IpBlockCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *IpBlockCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *IpBlockCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -315,7 +315,7 @@ func (o *IpBlockCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varIpBlockCreateRequest := _IpBlockCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varIpBlockCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varIpBlockCreateRequest)
 	if err != nil {
 		return err
 	}

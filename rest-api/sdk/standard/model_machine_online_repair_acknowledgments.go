@@ -157,7 +157,7 @@ func (o *MachineOnlineRepairAcknowledgments) UnmarshalJSON(data []byte) (err err
 	return err
 }
 
-func (o *MachineOnlineRepairAcknowledgments) decodeOneOfVariant(data []byte) error {
+func (o *MachineOnlineRepairAcknowledgments) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"acceptDataCorruptionRisk",
 		"acceptRepairTeamAccess",
@@ -180,7 +180,7 @@ func (o *MachineOnlineRepairAcknowledgments) decodeOneOfVariant(data []byte) err
 	}
 
 	varMachineOnlineRepairAcknowledgments := _MachineOnlineRepairAcknowledgments{}
-	err = newStrictDecoder(data).Decode(&varMachineOnlineRepairAcknowledgments)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineOnlineRepairAcknowledgments)
 	if err != nil {
 		return err
 	}

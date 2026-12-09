@@ -269,7 +269,7 @@ func (o *MachineStatusBreakdown) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineStatusBreakdown) decodeOneOfVariant(data []byte) error {
+func (o *MachineStatusBreakdown) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"initializing",
@@ -296,7 +296,7 @@ func (o *MachineStatusBreakdown) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineStatusBreakdown := _MachineStatusBreakdown{}
-	err = newStrictDecoder(data).Decode(&varMachineStatusBreakdown)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineStatusBreakdown)
 	if err != nil {
 		return err
 	}

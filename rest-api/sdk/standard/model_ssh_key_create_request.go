@@ -177,7 +177,7 @@ func (o *SshKeyCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SshKeyCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *SshKeyCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"publicKey",
@@ -199,7 +199,7 @@ func (o *SshKeyCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSshKeyCreateRequest := _SshKeyCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varSshKeyCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSshKeyCreateRequest)
 	if err != nil {
 		return err
 	}

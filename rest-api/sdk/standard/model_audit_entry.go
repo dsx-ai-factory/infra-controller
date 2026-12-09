@@ -500,7 +500,7 @@ func (o *AuditEntry) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *AuditEntry) decodeOneOfVariant(data []byte) error {
+func (o *AuditEntry) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"endpoint",
@@ -543,7 +543,7 @@ func (o *AuditEntry) decodeOneOfVariant(data []byte) error {
 	}
 
 	varAuditEntry := _AuditEntry{}
-	err = newStrictDecoder(data).Decode(&varAuditEntry)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAuditEntry)
 	if err != nil {
 		return err
 	}

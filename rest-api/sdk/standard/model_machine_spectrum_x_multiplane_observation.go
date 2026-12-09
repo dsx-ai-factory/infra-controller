@@ -250,7 +250,7 @@ func (o *MachineSpectrumXMultiplaneObservation) UnmarshalJSON(data []byte) (err 
 	return err
 }
 
-func (o *MachineSpectrumXMultiplaneObservation) decodeOneOfVariant(data []byte) error {
+func (o *MachineSpectrumXMultiplaneObservation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"logicalName",
 		"revision",
@@ -284,7 +284,7 @@ func (o *MachineSpectrumXMultiplaneObservation) decodeOneOfVariant(data []byte) 
 	}
 
 	varMachineSpectrumXMultiplaneObservation := _MachineSpectrumXMultiplaneObservation{}
-	err = newStrictDecoder(data).Decode(&varMachineSpectrumXMultiplaneObservation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSpectrumXMultiplaneObservation)
 	if err != nil {
 		return err
 	}

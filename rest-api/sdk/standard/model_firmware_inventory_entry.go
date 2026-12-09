@@ -163,7 +163,7 @@ func (o *FirmwareInventoryEntry) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareInventoryEntry) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareInventoryEntry) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -191,7 +191,7 @@ func (o *FirmwareInventoryEntry) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareInventoryEntry := _FirmwareInventoryEntry{}
-	err = newStrictDecoder(data).Decode(&varFirmwareInventoryEntry)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareInventoryEntry)
 	if err != nil {
 		return err
 	}

@@ -545,7 +545,7 @@ func (o *DpuMachineSummary) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DpuMachineSummary) decodeOneOfVariant(data []byte) error {
+func (o *DpuMachineSummary) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"infrastructureProviderId",
@@ -596,7 +596,7 @@ func (o *DpuMachineSummary) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuMachineSummary := _DpuMachineSummary{}
-	err = newStrictDecoder(data).Decode(&varDpuMachineSummary)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuMachineSummary)
 	if err != nil {
 		return err
 	}

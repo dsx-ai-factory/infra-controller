@@ -129,7 +129,7 @@ func (o *NVLinkLogicalPartitionStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *NVLinkLogicalPartitionStats) decodeOneOfVariant(data []byte) error {
+func (o *NVLinkLogicalPartitionStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"totalGpus",
 		"totalDistinctInstances",
@@ -151,7 +151,7 @@ func (o *NVLinkLogicalPartitionStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varNVLinkLogicalPartitionStats := _NVLinkLogicalPartitionStats{}
-	err = newStrictDecoder(data).Decode(&varNVLinkLogicalPartitionStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkLogicalPartitionStats)
 	if err != nil {
 		return err
 	}

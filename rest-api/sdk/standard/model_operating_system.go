@@ -922,7 +922,7 @@ func (o *OperatingSystem) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *OperatingSystem) decodeOneOfVariant(data []byte) error {
+func (o *OperatingSystem) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -993,7 +993,7 @@ func (o *OperatingSystem) decodeOneOfVariant(data []byte) error {
 	}
 
 	varOperatingSystem := _OperatingSystem{}
-	err = newStrictDecoder(data).Decode(&varOperatingSystem)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOperatingSystem)
 	if err != nil {
 		return err
 	}

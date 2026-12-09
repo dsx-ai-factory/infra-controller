@@ -185,7 +185,7 @@ func (o *HostFirmwareUpgradeScript) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *HostFirmwareUpgradeScript) decodeOneOfVariant(data []byte) error {
+func (o *HostFirmwareUpgradeScript) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"url",
 		"sha256",
@@ -209,7 +209,7 @@ func (o *HostFirmwareUpgradeScript) decodeOneOfVariant(data []byte) error {
 	}
 
 	varHostFirmwareUpgradeScript := _HostFirmwareUpgradeScript{}
-	err = newStrictDecoder(data).Decode(&varHostFirmwareUpgradeScript)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareUpgradeScript)
 	if err != nil {
 		return err
 	}

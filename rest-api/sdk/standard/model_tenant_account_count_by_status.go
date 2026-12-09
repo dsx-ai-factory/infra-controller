@@ -213,7 +213,7 @@ func (o *TenantAccountCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TenantAccountCountByStatus) decodeOneOfVariant(data []byte) error {
+func (o *TenantAccountCountByStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"pending",
@@ -238,7 +238,7 @@ func (o *TenantAccountCountByStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTenantAccountCountByStatus := _TenantAccountCountByStatus{}
-	err = newStrictDecoder(data).Decode(&varTenantAccountCountByStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantAccountCountByStatus)
 	if err != nil {
 		return err
 	}

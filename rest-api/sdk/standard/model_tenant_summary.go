@@ -196,7 +196,7 @@ func (o *TenantSummary) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TenantSummary) decodeOneOfVariant(data []byte) error {
+func (o *TenantSummary) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"org",
 		"capabilities",
@@ -221,7 +221,7 @@ func (o *TenantSummary) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTenantSummary := _TenantSummary{}
-	err = newStrictDecoder(data).Decode(&varTenantSummary)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantSummary)
 	if err != nil {
 		return err
 	}

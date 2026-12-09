@@ -157,7 +157,7 @@ func (o *VpcPeeringCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcPeeringCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *VpcPeeringCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"vpc1Id",
 		"vpc2Id",
@@ -180,7 +180,7 @@ func (o *VpcPeeringCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcPeeringCreateRequest := _VpcPeeringCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varVpcPeeringCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPeeringCreateRequest)
 	if err != nil {
 		return err
 	}

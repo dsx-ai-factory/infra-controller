@@ -131,7 +131,7 @@ func (o *HealthProbeSuccess) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *HealthProbeSuccess) decodeOneOfVariant(data []byte) error {
+func (o *HealthProbeSuccess) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 	}
@@ -155,7 +155,7 @@ func (o *HealthProbeSuccess) decodeOneOfVariant(data []byte) error {
 	}
 
 	varHealthProbeSuccess := _HealthProbeSuccess{}
-	err = newStrictDecoder(data).Decode(&varHealthProbeSuccess)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHealthProbeSuccess)
 	if err != nil {
 		return err
 	}

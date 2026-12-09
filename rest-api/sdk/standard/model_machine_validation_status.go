@@ -157,7 +157,7 @@ func (o *MachineValidationStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineValidationStatus) decodeOneOfVariant(data []byte) error {
+func (o *MachineValidationStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"state",
 		"total",
@@ -180,7 +180,7 @@ func (o *MachineValidationStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineValidationStatus := _MachineValidationStatus{}
-	err = newStrictDecoder(data).Decode(&varMachineValidationStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineValidationStatus)
 	if err != nil {
 		return err
 	}

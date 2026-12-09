@@ -269,7 +269,7 @@ func (o *MachineInstanceTypeStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineInstanceTypeStats) decodeOneOfVariant(data []byte) error {
+func (o *MachineInstanceTypeStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -296,7 +296,7 @@ func (o *MachineInstanceTypeStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineInstanceTypeStats := _MachineInstanceTypeStats{}
-	err = newStrictDecoder(data).Decode(&varMachineInstanceTypeStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineInstanceTypeStats)
 	if err != nil {
 		return err
 	}

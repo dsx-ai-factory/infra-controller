@@ -313,7 +313,7 @@ func (o *TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation) UnmarshalJ
 	return err
 }
 
-func (o *TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation) decodeOneOfVariant(data []byte) error {
+func (o *TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"issuer",
 		"defaultAudience",
@@ -336,7 +336,7 @@ func (o *TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation) decodeOneO
 	}
 
 	varTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation := _TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation{}
-	err = newStrictDecoder(data).Decode(&varTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
 	if err != nil {
 		return err
 	}

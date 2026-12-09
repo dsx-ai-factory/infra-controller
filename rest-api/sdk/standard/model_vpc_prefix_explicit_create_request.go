@@ -219,7 +219,7 @@ func (o *VpcPrefixExplicitCreateRequest) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *VpcPrefixExplicitCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *VpcPrefixExplicitCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"vpcId",
@@ -243,7 +243,7 @@ func (o *VpcPrefixExplicitCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcPrefixExplicitCreateRequest := _VpcPrefixExplicitCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varVpcPrefixExplicitCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPrefixExplicitCreateRequest)
 	if err != nil {
 		return err
 	}

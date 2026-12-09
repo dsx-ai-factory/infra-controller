@@ -329,7 +329,7 @@ func (o *InstanceSpectrumXAttachmentCreateOrUpdateRequest) UnmarshalJSON(data []
 	return err
 }
 
-func (o *InstanceSpectrumXAttachmentCreateOrUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *InstanceSpectrumXAttachmentCreateOrUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"spectrumXPartitionId",
 		"device",
@@ -353,7 +353,7 @@ func (o *InstanceSpectrumXAttachmentCreateOrUpdateRequest) decodeOneOfVariant(da
 	}
 
 	varInstanceSpectrumXAttachmentCreateOrUpdateRequest := _InstanceSpectrumXAttachmentCreateOrUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varInstanceSpectrumXAttachmentCreateOrUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstanceSpectrumXAttachmentCreateOrUpdateRequest)
 	if err != nil {
 		return err
 	}

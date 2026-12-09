@@ -284,7 +284,7 @@ func (o *BatchUpdateRackPowerStateRequest) UnmarshalJSON(data []byte) (err error
 	return err
 }
 
-func (o *BatchUpdateRackPowerStateRequest) decodeOneOfVariant(data []byte) error {
+func (o *BatchUpdateRackPowerStateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"state",
@@ -306,7 +306,7 @@ func (o *BatchUpdateRackPowerStateRequest) decodeOneOfVariant(data []byte) error
 	}
 
 	varBatchUpdateRackPowerStateRequest := _BatchUpdateRackPowerStateRequest{}
-	err = newStrictDecoder(data).Decode(&varBatchUpdateRackPowerStateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBatchUpdateRackPowerStateRequest)
 	if err != nil {
 		return err
 	}

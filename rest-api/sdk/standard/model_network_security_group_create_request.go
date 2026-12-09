@@ -325,7 +325,7 @@ func (o *NetworkSecurityGroupCreateRequest) UnmarshalJSON(data []byte) (err erro
 	return err
 }
 
-func (o *NetworkSecurityGroupCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *NetworkSecurityGroupCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -347,7 +347,7 @@ func (o *NetworkSecurityGroupCreateRequest) decodeOneOfVariant(data []byte) erro
 	}
 
 	varNetworkSecurityGroupCreateRequest := _NetworkSecurityGroupCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varNetworkSecurityGroupCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNetworkSecurityGroupCreateRequest)
 	if err != nil {
 		return err
 	}

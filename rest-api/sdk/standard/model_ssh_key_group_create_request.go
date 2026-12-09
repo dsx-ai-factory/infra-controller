@@ -223,7 +223,7 @@ func (o *SshKeyGroupCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SshKeyGroupCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *SshKeyGroupCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 	}
@@ -244,7 +244,7 @@ func (o *SshKeyGroupCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSshKeyGroupCreateRequest := _SshKeyGroupCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varSshKeyGroupCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSshKeyGroupCreateRequest)
 	if err != nil {
 		return err
 	}

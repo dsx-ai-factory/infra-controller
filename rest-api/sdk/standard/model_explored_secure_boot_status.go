@@ -100,7 +100,7 @@ func (o *ExploredSecureBootStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredSecureBootStatus) decodeOneOfVariant(data []byte) error {
+func (o *ExploredSecureBootStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"isEnabled",
 	}
@@ -121,7 +121,7 @@ func (o *ExploredSecureBootStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredSecureBootStatus := _ExploredSecureBootStatus{}
-	err = newStrictDecoder(data).Decode(&varExploredSecureBootStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredSecureBootStatus)
 	if err != nil {
 		return err
 	}

@@ -543,7 +543,7 @@ func (o *DpuMachine) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DpuMachine) decodeOneOfVariant(data []byte) error {
+func (o *DpuMachine) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"infrastructureProviderId",
@@ -592,7 +592,7 @@ func (o *DpuMachine) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuMachine := _DpuMachine{}
-	err = newStrictDecoder(data).Decode(&varDpuMachine)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuMachine)
 	if err != nil {
 		return err
 	}

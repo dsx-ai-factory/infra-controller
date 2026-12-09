@@ -157,7 +157,7 @@ func (o *MachineGPUStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineGPUStats) decodeOneOfVariant(data []byte) error {
+func (o *MachineGPUStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"gpus",
@@ -180,7 +180,7 @@ func (o *MachineGPUStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineGPUStats := _MachineGPUStats{}
-	err = newStrictDecoder(data).Decode(&varMachineGPUStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineGPUStats)
 	if err != nil {
 		return err
 	}

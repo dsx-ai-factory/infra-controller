@@ -194,7 +194,7 @@ func (o *RetryPolicy) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *RetryPolicy) decodeOneOfVariant(data []byte) error {
+func (o *RetryPolicy) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"maxAttempts",
 		"initialInterval",
@@ -217,7 +217,7 @@ func (o *RetryPolicy) decodeOneOfVariant(data []byte) error {
 	}
 
 	varRetryPolicy := _RetryPolicy{}
-	err = newStrictDecoder(data).Decode(&varRetryPolicy)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRetryPolicy)
 	if err != nil {
 		return err
 	}

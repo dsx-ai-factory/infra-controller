@@ -274,7 +274,7 @@ func (o *NVLinkDomain) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *NVLinkDomain) decodeOneOfVariant(data []byte) error {
+func (o *NVLinkDomain) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"rackGroupId",
@@ -307,7 +307,7 @@ func (o *NVLinkDomain) decodeOneOfVariant(data []byte) error {
 	}
 
 	varNVLinkDomain := _NVLinkDomain{}
-	err = newStrictDecoder(data).Decode(&varNVLinkDomain)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkDomain)
 	if err != nil {
 		return err
 	}

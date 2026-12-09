@@ -157,7 +157,7 @@ func (o *FieldDiff) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FieldDiff) decodeOneOfVariant(data []byte) error {
+func (o *FieldDiff) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"fieldName",
 		"expectedValue",
@@ -180,7 +180,7 @@ func (o *FieldDiff) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFieldDiff := _FieldDiff{}
-	err = newStrictDecoder(data).Decode(&varFieldDiff)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFieldDiff)
 	if err != nil {
 		return err
 	}

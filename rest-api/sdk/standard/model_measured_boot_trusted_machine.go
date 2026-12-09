@@ -244,7 +244,7 @@ func (o *MeasuredBootTrustedMachine) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MeasuredBootTrustedMachine) decodeOneOfVariant(data []byte) error {
+func (o *MeasuredBootTrustedMachine) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"approvalId",
 		"machineId",
@@ -272,7 +272,7 @@ func (o *MeasuredBootTrustedMachine) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMeasuredBootTrustedMachine := _MeasuredBootTrustedMachine{}
-	err = newStrictDecoder(data).Decode(&varMeasuredBootTrustedMachine)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMeasuredBootTrustedMachine)
 	if err != nil {
 		return err
 	}

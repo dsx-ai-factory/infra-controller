@@ -101,7 +101,7 @@ func (o *TaskRunSiteRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskRunSiteRequest) decodeOneOfVariant(data []byte) error {
+func (o *TaskRunSiteRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -122,7 +122,7 @@ func (o *TaskRunSiteRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskRunSiteRequest := _TaskRunSiteRequest{}
-	err = newStrictDecoder(data).Decode(&varTaskRunSiteRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunSiteRequest)
 	if err != nil {
 		return err
 	}

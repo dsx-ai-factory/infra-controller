@@ -303,7 +303,7 @@ func (o *ExpectedRackCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExpectedRackCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *ExpectedRackCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"rackId",
@@ -325,7 +325,7 @@ func (o *ExpectedRackCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExpectedRackCreateRequest := _ExpectedRackCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varExpectedRackCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedRackCreateRequest)
 	if err != nil {
 		return err
 	}

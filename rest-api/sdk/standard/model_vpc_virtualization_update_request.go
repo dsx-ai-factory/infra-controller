@@ -101,7 +101,7 @@ func (o *VpcVirtualizationUpdateRequest) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *VpcVirtualizationUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *VpcVirtualizationUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"networkVirtualizationType",
 	}
@@ -122,7 +122,7 @@ func (o *VpcVirtualizationUpdateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcVirtualizationUpdateRequest := _VpcVirtualizationUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varVpcVirtualizationUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcVirtualizationUpdateRequest)
 	if err != nil {
 		return err
 	}

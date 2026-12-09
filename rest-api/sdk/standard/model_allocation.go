@@ -384,7 +384,7 @@ func (o *Allocation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *Allocation) decodeOneOfVariant(data []byte) error {
+func (o *Allocation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -417,7 +417,7 @@ func (o *Allocation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varAllocation := _Allocation{}
-	err = newStrictDecoder(data).Decode(&varAllocation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAllocation)
 	if err != nil {
 		return err
 	}

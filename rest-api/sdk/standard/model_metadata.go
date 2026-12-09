@@ -129,7 +129,7 @@ func (o *Metadata) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *Metadata) decodeOneOfVariant(data []byte) error {
+func (o *Metadata) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"version",
 		"buildTime",
@@ -151,7 +151,7 @@ func (o *Metadata) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMetadata := _Metadata{}
-	err = newStrictDecoder(data).Decode(&varMetadata)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMetadata)
 	if err != nil {
 		return err
 	}

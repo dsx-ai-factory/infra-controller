@@ -308,7 +308,7 @@ func (o *NVLinkDomainFirmwareUpdateRequest) UnmarshalJSON(data []byte) (err erro
 	return err
 }
 
-func (o *NVLinkDomainFirmwareUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *NVLinkDomainFirmwareUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -329,7 +329,7 @@ func (o *NVLinkDomainFirmwareUpdateRequest) decodeOneOfVariant(data []byte) erro
 	}
 
 	varNVLinkDomainFirmwareUpdateRequest := _NVLinkDomainFirmwareUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varNVLinkDomainFirmwareUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkDomainFirmwareUpdateRequest)
 	if err != nil {
 		return err
 	}

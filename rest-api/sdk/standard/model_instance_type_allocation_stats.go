@@ -250,7 +250,7 @@ func (o *InstanceTypeAllocationStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *InstanceTypeAllocationStats) decodeOneOfVariant(data []byte) error {
+func (o *InstanceTypeAllocationStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"assigned",
 		"total",
@@ -275,7 +275,7 @@ func (o *InstanceTypeAllocationStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varInstanceTypeAllocationStats := _InstanceTypeAllocationStats{}
-	err = newStrictDecoder(data).Decode(&varInstanceTypeAllocationStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstanceTypeAllocationStats)
 	if err != nil {
 		return err
 	}

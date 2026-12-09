@@ -157,7 +157,7 @@ func (o *DpuExtensionServiceCredentials) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *DpuExtensionServiceCredentials) decodeOneOfVariant(data []byte) error {
+func (o *DpuExtensionServiceCredentials) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"registryUrl",
 		"username",
@@ -180,7 +180,7 @@ func (o *DpuExtensionServiceCredentials) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuExtensionServiceCredentials := _DpuExtensionServiceCredentials{}
-	err = newStrictDecoder(data).Decode(&varDpuExtensionServiceCredentials)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceCredentials)
 	if err != nil {
 		return err
 	}

@@ -362,7 +362,7 @@ func (o *MachineCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineCountByStatus) decodeOneOfVariant(data []byte) error {
+func (o *MachineCountByStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"initializing",
@@ -391,7 +391,7 @@ func (o *MachineCountByStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineCountByStatus := _MachineCountByStatus{}
-	err = newStrictDecoder(data).Decode(&varMachineCountByStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineCountByStatus)
 	if err != nil {
 		return err
 	}

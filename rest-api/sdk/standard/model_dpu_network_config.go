@@ -916,7 +916,7 @@ func (o *DpuNetworkConfig) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DpuNetworkConfig) decodeOneOfVariant(data []byte) error {
+func (o *DpuNetworkConfig) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"asn",
 		"vniDevice",
@@ -1003,7 +1003,7 @@ func (o *DpuNetworkConfig) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuNetworkConfig := _DpuNetworkConfig{}
-	err = newStrictDecoder(data).Decode(&varDpuNetworkConfig)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuNetworkConfig)
 	if err != nil {
 		return err
 	}

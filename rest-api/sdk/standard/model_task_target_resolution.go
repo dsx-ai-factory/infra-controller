@@ -185,7 +185,7 @@ func (o *TaskTargetResolution) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskTargetResolution) decodeOneOfVariant(data []byte) error {
+func (o *TaskTargetResolution) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"executionMode",
 		"selected",
@@ -209,7 +209,7 @@ func (o *TaskTargetResolution) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskTargetResolution := _TaskTargetResolution{}
-	err = newStrictDecoder(data).Decode(&varTaskTargetResolution)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskTargetResolution)
 	if err != nil {
 		return err
 	}

@@ -325,7 +325,7 @@ func (o *OperationRule) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *OperationRule) decodeOneOfVariant(data []byte) error {
+func (o *OperationRule) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -354,7 +354,7 @@ func (o *OperationRule) decodeOneOfVariant(data []byte) error {
 	}
 
 	varOperationRule := _OperationRule{}
-	err = newStrictDecoder(data).Decode(&varOperationRule)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOperationRule)
 	if err != nil {
 		return err
 	}

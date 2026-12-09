@@ -414,7 +414,7 @@ func (o *SshKeyGroup) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SshKeyGroup) decodeOneOfVariant(data []byte) error {
+func (o *SshKeyGroup) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -450,7 +450,7 @@ func (o *SshKeyGroup) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSshKeyGroup := _SshKeyGroup{}
-	err = newStrictDecoder(data).Decode(&varSshKeyGroup)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSshKeyGroup)
 	if err != nil {
 		return err
 	}

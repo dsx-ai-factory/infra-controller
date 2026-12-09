@@ -214,7 +214,7 @@ func (o *IpBlockUsageStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *IpBlockUsageStats) decodeOneOfVariant(data []byte) error {
+func (o *IpBlockUsageStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"availableIPs",
 		"acquiredIPs",
@@ -241,7 +241,7 @@ func (o *IpBlockUsageStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varIpBlockUsageStats := _IpBlockUsageStats{}
-	err = newStrictDecoder(data).Decode(&varIpBlockUsageStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varIpBlockUsageStats)
 	if err != nil {
 		return err
 	}

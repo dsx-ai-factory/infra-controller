@@ -133,7 +133,7 @@ func (o *PlacementInRack) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *PlacementInRack) decodeOneOfVariant(data []byte) error {
+func (o *PlacementInRack) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -158,7 +158,7 @@ func (o *PlacementInRack) decodeOneOfVariant(data []byte) error {
 	}
 
 	varPlacementInRack := _PlacementInRack{}
-	err = newStrictDecoder(data).Decode(&varPlacementInRack)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPlacementInRack)
 	if err != nil {
 		return err
 	}

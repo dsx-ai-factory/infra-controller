@@ -157,7 +157,7 @@ func (o *InfrastructureProviderStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *InfrastructureProviderStats) decodeOneOfVariant(data []byte) error {
+func (o *InfrastructureProviderStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"machine",
 		"ipBlock",
@@ -180,7 +180,7 @@ func (o *InfrastructureProviderStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varInfrastructureProviderStats := _InfrastructureProviderStats{}
-	err = newStrictDecoder(data).Decode(&varInfrastructureProviderStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfrastructureProviderStats)
 	if err != nil {
 		return err
 	}

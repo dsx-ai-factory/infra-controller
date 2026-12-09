@@ -233,7 +233,7 @@ func (o *SubnetCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SubnetCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *SubnetCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"vpcId",
@@ -257,7 +257,7 @@ func (o *SubnetCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSubnetCreateRequest := _SubnetCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varSubnetCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSubnetCreateRequest)
 	if err != nil {
 		return err
 	}

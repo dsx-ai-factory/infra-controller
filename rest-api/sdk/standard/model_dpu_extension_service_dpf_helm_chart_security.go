@@ -138,7 +138,7 @@ func (o *DpuExtensionServiceDpfHelmChartSecurity) UnmarshalJSON(data []byte) (er
 	return err
 }
 
-func (o *DpuExtensionServiceDpfHelmChartSecurity) decodeOneOfVariant(data []byte) error {
+func (o *DpuExtensionServiceDpfHelmChartSecurity) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"privileged",
 	}
@@ -159,7 +159,7 @@ func (o *DpuExtensionServiceDpfHelmChartSecurity) decodeOneOfVariant(data []byte
 	}
 
 	varDpuExtensionServiceDpfHelmChartSecurity := _DpuExtensionServiceDpfHelmChartSecurity{}
-	err = newStrictDecoder(data).Decode(&varDpuExtensionServiceDpfHelmChartSecurity)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceDpfHelmChartSecurity)
 	if err != nil {
 		return err
 	}

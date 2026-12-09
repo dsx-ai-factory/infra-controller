@@ -185,7 +185,7 @@ func (o *TaskRunOutcomeCounts) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskRunOutcomeCounts) decodeOneOfVariant(data []byte) error {
+func (o *TaskRunOutcomeCounts) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"completed",
 		"failed",
@@ -209,7 +209,7 @@ func (o *TaskRunOutcomeCounts) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskRunOutcomeCounts := _TaskRunOutcomeCounts{}
-	err = newStrictDecoder(data).Decode(&varTaskRunOutcomeCounts)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunOutcomeCounts)
 	if err != nil {
 		return err
 	}

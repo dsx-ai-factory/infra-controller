@@ -217,7 +217,7 @@ func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcRoutingState) decodeOneOfVariant(data []byte) error {
+func (o *VpcRoutingState) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"vpcId",
 		"version",
@@ -246,7 +246,7 @@ func (o *VpcRoutingState) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcRoutingState := _VpcRoutingState{}
-	err = newStrictDecoder(data).Decode(&varVpcRoutingState)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcRoutingState)
 	if err != nil {
 		return err
 	}

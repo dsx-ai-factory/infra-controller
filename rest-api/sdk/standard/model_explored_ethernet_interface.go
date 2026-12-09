@@ -218,7 +218,7 @@ func (o *ExploredEthernetInterface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredEthernetInterface) decodeOneOfVariant(data []byte) error {
+func (o *ExploredEthernetInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -252,7 +252,7 @@ func (o *ExploredEthernetInterface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredEthernetInterface := _ExploredEthernetInterface{}
-	err = newStrictDecoder(data).Decode(&varExploredEthernetInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredEthernetInterface)
 	if err != nil {
 		return err
 	}

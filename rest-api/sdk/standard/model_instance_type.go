@@ -526,7 +526,7 @@ func (o *InstanceType) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *InstanceType) decodeOneOfVariant(data []byte) error {
+func (o *InstanceType) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -564,7 +564,7 @@ func (o *InstanceType) decodeOneOfVariant(data []byte) error {
 	}
 
 	varInstanceType := _InstanceType{}
-	err = newStrictDecoder(data).Decode(&varInstanceType)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstanceType)
 	if err != nil {
 		return err
 	}

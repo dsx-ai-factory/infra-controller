@@ -223,7 +223,7 @@ func (o *TenantIdentityTokenDelegation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TenantIdentityTokenDelegation) decodeOneOfVariant(data []byte) error {
+func (o *TenantIdentityTokenDelegation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"tokenEndpoint",
 		"subjectTokenAudience",
@@ -247,7 +247,7 @@ func (o *TenantIdentityTokenDelegation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTenantIdentityTokenDelegation := _TenantIdentityTokenDelegation{}
-	err = newStrictDecoder(data).Decode(&varTenantIdentityTokenDelegation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantIdentityTokenDelegation)
 	if err != nil {
 		return err
 	}

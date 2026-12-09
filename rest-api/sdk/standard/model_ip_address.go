@@ -129,7 +129,7 @@ func (o *IPAddress) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *IPAddress) decodeOneOfVariant(data []byte) error {
+func (o *IPAddress) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"addressFamily",
 		"address",
@@ -151,7 +151,7 @@ func (o *IPAddress) decodeOneOfVariant(data []byte) error {
 	}
 
 	varIPAddress := _IPAddress{}
-	err = newStrictDecoder(data).Decode(&varIPAddress)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varIPAddress)
 	if err != nil {
 		return err
 	}

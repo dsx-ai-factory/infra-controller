@@ -157,7 +157,7 @@ func (o *SiteMachineStatsByAllocation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SiteMachineStatsByAllocation) decodeOneOfVariant(data []byte) error {
+func (o *SiteMachineStatsByAllocation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"allocatedInUse",
 		"allocatedNotInUse",
@@ -180,7 +180,7 @@ func (o *SiteMachineStatsByAllocation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSiteMachineStatsByAllocation := _SiteMachineStatsByAllocation{}
-	err = newStrictDecoder(data).Decode(&varSiteMachineStatsByAllocation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteMachineStatsByAllocation)
 	if err != nil {
 		return err
 	}

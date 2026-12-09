@@ -308,7 +308,7 @@ func (o *ComponentDiff) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ComponentDiff) decodeOneOfVariant(data []byte) error {
+func (o *ComponentDiff) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"type",
 	}
@@ -329,7 +329,7 @@ func (o *ComponentDiff) decodeOneOfVariant(data []byte) error {
 	}
 
 	varComponentDiff := _ComponentDiff{}
-	err = newStrictDecoder(data).Decode(&varComponentDiff)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varComponentDiff)
 	if err != nil {
 		return err
 	}

@@ -282,7 +282,7 @@ func (o *NetworkSecurityGroupPropagationDetails) UnmarshalJSON(data []byte) (err
 	return err
 }
 
-func (o *NetworkSecurityGroupPropagationDetails) decodeOneOfVariant(data []byte) error {
+func (o *NetworkSecurityGroupPropagationDetails) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"objectId",
 		"detailedStatus",
@@ -314,7 +314,7 @@ func (o *NetworkSecurityGroupPropagationDetails) decodeOneOfVariant(data []byte)
 	}
 
 	varNetworkSecurityGroupPropagationDetails := _NetworkSecurityGroupPropagationDetails{}
-	err = newStrictDecoder(data).Decode(&varNetworkSecurityGroupPropagationDetails)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNetworkSecurityGroupPropagationDetails)
 	if err != nil {
 		return err
 	}

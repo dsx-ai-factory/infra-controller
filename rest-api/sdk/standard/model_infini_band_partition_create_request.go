@@ -214,7 +214,7 @@ func (o *InfiniBandPartitionCreateRequest) UnmarshalJSON(data []byte) (err error
 	return err
 }
 
-func (o *InfiniBandPartitionCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *InfiniBandPartitionCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -236,7 +236,7 @@ func (o *InfiniBandPartitionCreateRequest) decodeOneOfVariant(data []byte) error
 	}
 
 	varInfiniBandPartitionCreateRequest := _InfiniBandPartitionCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varInfiniBandPartitionCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfiniBandPartitionCreateRequest)
 	if err != nil {
 		return err
 	}

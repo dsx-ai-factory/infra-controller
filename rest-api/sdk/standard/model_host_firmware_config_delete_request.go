@@ -157,7 +157,7 @@ func (o *HostFirmwareConfigDeleteRequest) UnmarshalJSON(data []byte) (err error)
 	return err
 }
 
-func (o *HostFirmwareConfigDeleteRequest) decodeOneOfVariant(data []byte) error {
+func (o *HostFirmwareConfigDeleteRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"vendor",
@@ -180,7 +180,7 @@ func (o *HostFirmwareConfigDeleteRequest) decodeOneOfVariant(data []byte) error 
 	}
 
 	varHostFirmwareConfigDeleteRequest := _HostFirmwareConfigDeleteRequest{}
-	err = newStrictDecoder(data).Decode(&varHostFirmwareConfigDeleteRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareConfigDeleteRequest)
 	if err != nil {
 		return err
 	}

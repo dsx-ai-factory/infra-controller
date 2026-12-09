@@ -244,7 +244,7 @@ func (o *MeasuredBootTrustedProfile) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MeasuredBootTrustedProfile) decodeOneOfVariant(data []byte) error {
+func (o *MeasuredBootTrustedProfile) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"approvalId",
 		"profileId",
@@ -272,7 +272,7 @@ func (o *MeasuredBootTrustedProfile) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMeasuredBootTrustedProfile := _MeasuredBootTrustedProfile{}
-	err = newStrictDecoder(data).Decode(&varMeasuredBootTrustedProfile)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMeasuredBootTrustedProfile)
 	if err != nil {
 		return err
 	}

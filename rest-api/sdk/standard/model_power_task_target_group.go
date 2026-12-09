@@ -129,7 +129,7 @@ func (o *PowerTaskTargetGroup) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *PowerTaskTargetGroup) decodeOneOfVariant(data []byte) error {
+func (o *PowerTaskTargetGroup) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"type",
 		"componentIds",
@@ -151,7 +151,7 @@ func (o *PowerTaskTargetGroup) decodeOneOfVariant(data []byte) error {
 	}
 
 	varPowerTaskTargetGroup := _PowerTaskTargetGroup{}
-	err = newStrictDecoder(data).Decode(&varPowerTaskTargetGroup)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerTaskTargetGroup)
 	if err != nil {
 		return err
 	}

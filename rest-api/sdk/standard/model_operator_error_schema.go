@@ -159,7 +159,7 @@ func (o *OperatorErrorSchema) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *OperatorErrorSchema) decodeOneOfVariant(data []byte) error {
+func (o *OperatorErrorSchema) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"errorCode",
 		"text",
@@ -184,7 +184,7 @@ func (o *OperatorErrorSchema) decodeOneOfVariant(data []byte) error {
 	}
 
 	varOperatorErrorSchema := _OperatorErrorSchema{}
-	err = newStrictDecoder(data).Decode(&varOperatorErrorSchema)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOperatorErrorSchema)
 	if err != nil {
 		return err
 	}

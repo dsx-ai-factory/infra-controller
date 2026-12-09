@@ -241,7 +241,7 @@ func (o *SkuCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SkuCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *SkuCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"id",
@@ -264,7 +264,7 @@ func (o *SkuCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSkuCreateRequest := _SkuCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varSkuCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSkuCreateRequest)
 	if err != nil {
 		return err
 	}

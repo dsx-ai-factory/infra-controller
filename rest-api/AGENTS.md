@@ -584,10 +584,12 @@ as `oneOf` with the `$ref` and `{ type: 'null' }`.
 - **Lenient Go SDK decoding:** Templates in `openapi/templates/go/` keep
   `sdk/standard/` struct and enum `UnmarshalJSON` lenient on omitted keys, `null`
   values and unrecognized enum strings while `decodeOneOfVariant` preserves
-  required-field and unknown-field matching for `oneOf` schemas. Keep
-  `openapi/spec.yaml` accurate for supported wire responses rather than relying
-  on lenient Go decoding, because OpenAPI `required` and nullability still drive
-  generated Go field types, `Has*`/`Nullable*` helpers and non-Go clients.
+  required-field matching for `oneOf` schemas. `oneOf` decoding rejects unknown
+  fields first and tolerates them only when no variant matches, so a property
+  added by a newer server decodes without error. Keep `openapi/spec.yaml`
+  accurate for supported wire responses rather than relying on lenient Go
+  decoding, because OpenAPI `required` and nullability still drive generated Go
+  field types, `Has*`/`Nullable*` helpers and non-Go clients.
 
 ## Commits, PRs, and CI
 

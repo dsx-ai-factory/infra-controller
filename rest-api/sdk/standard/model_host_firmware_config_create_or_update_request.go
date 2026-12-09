@@ -259,7 +259,7 @@ func (o *HostFirmwareConfigCreateOrUpdateRequest) UnmarshalJSON(data []byte) (er
 	return err
 }
 
-func (o *HostFirmwareConfigCreateOrUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *HostFirmwareConfigCreateOrUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"vendor",
@@ -283,7 +283,7 @@ func (o *HostFirmwareConfigCreateOrUpdateRequest) decodeOneOfVariant(data []byte
 	}
 
 	varHostFirmwareConfigCreateOrUpdateRequest := _HostFirmwareConfigCreateOrUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varHostFirmwareConfigCreateOrUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareConfigCreateOrUpdateRequest)
 	if err != nil {
 		return err
 	}

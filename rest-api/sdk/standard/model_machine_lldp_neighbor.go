@@ -355,7 +355,7 @@ func (o *MachineLldpNeighbor) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineLldpNeighbor) decodeOneOfVariant(data []byte) error {
+func (o *MachineLldpNeighbor) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"macAddress",
 		"localPort",
@@ -387,7 +387,7 @@ func (o *MachineLldpNeighbor) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineLldpNeighbor := _MachineLldpNeighbor{}
-	err = newStrictDecoder(data).Decode(&varMachineLldpNeighbor)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineLldpNeighbor)
 	if err != nil {
 		return err
 	}

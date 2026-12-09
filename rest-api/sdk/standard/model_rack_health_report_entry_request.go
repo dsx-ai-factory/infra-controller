@@ -231,7 +231,7 @@ func (o *RackHealthReportEntryRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *RackHealthReportEntryRequest) decodeOneOfVariant(data []byte) error {
+func (o *RackHealthReportEntryRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"source",
@@ -254,7 +254,7 @@ func (o *RackHealthReportEntryRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varRackHealthReportEntryRequest := _RackHealthReportEntryRequest{}
-	err = newStrictDecoder(data).Decode(&varRackHealthReportEntryRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackHealthReportEntryRequest)
 	if err != nil {
 		return err
 	}

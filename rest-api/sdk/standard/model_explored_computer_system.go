@@ -328,7 +328,7 @@ func (o *ExploredComputerSystem) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredComputerSystem) decodeOneOfVariant(data []byte) error {
+func (o *ExploredComputerSystem) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"powerState",
@@ -371,7 +371,7 @@ func (o *ExploredComputerSystem) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredComputerSystem := _ExploredComputerSystem{}
-	err = newStrictDecoder(data).Decode(&varExploredComputerSystem)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredComputerSystem)
 	if err != nil {
 		return err
 	}

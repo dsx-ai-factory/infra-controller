@@ -477,7 +477,7 @@ func (o *EndpointExplorationReport) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *EndpointExplorationReport) decodeOneOfVariant(data []byte) error {
+func (o *EndpointExplorationReport) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"endpointType",
 		"firmwareVersions",
@@ -535,7 +535,7 @@ func (o *EndpointExplorationReport) decodeOneOfVariant(data []byte) error {
 	}
 
 	varEndpointExplorationReport := _EndpointExplorationReport{}
-	err = newStrictDecoder(data).Decode(&varEndpointExplorationReport)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varEndpointExplorationReport)
 	if err != nil {
 		return err
 	}

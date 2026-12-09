@@ -381,7 +381,7 @@ func (o *InstanceCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *InstanceCountByStatus) decodeOneOfVariant(data []byte) error {
+func (o *InstanceCountByStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"pending",
@@ -412,7 +412,7 @@ func (o *InstanceCountByStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varInstanceCountByStatus := _InstanceCountByStatus{}
-	err = newStrictDecoder(data).Decode(&varInstanceCountByStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstanceCountByStatus)
 	if err != nil {
 		return err
 	}

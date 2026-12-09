@@ -1043,7 +1043,7 @@ func (o *BatchInstanceCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *BatchInstanceCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *BatchInstanceCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"namePrefix",
 		"count",
@@ -1067,7 +1067,7 @@ func (o *BatchInstanceCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varBatchInstanceCreateRequest := _BatchInstanceCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varBatchInstanceCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBatchInstanceCreateRequest)
 	if err != nil {
 		return err
 	}

@@ -290,7 +290,7 @@ func (o *InfiniBandInterfaceCreateRequest) UnmarshalJSON(data []byte) (err error
 	return err
 }
 
-func (o *InfiniBandInterfaceCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *InfiniBandInterfaceCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"partitionId",
 		"device",
@@ -313,7 +313,7 @@ func (o *InfiniBandInterfaceCreateRequest) decodeOneOfVariant(data []byte) error
 	}
 
 	varInfiniBandInterfaceCreateRequest := _InfiniBandInterfaceCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varInfiniBandInterfaceCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfiniBandInterfaceCreateRequest)
 	if err != nil {
 		return err
 	}

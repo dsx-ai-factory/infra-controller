@@ -332,7 +332,7 @@ func (o *SiteCapabilities) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SiteCapabilities) decodeOneOfVariant(data []byte) error {
+func (o *SiteCapabilities) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"nativeNetworking",
 		"networkSecurityGroup",
@@ -357,7 +357,7 @@ func (o *SiteCapabilities) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSiteCapabilities := _SiteCapabilities{}
-	err = newStrictDecoder(data).Decode(&varSiteCapabilities)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteCapabilities)
 	if err != nil {
 		return err
 	}

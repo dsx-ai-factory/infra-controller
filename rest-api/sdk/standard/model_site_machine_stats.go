@@ -213,7 +213,7 @@ func (o *SiteMachineStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SiteMachineStats) decodeOneOfVariant(data []byte) error {
+func (o *SiteMachineStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"totalByStatus",
@@ -238,7 +238,7 @@ func (o *SiteMachineStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSiteMachineStats := _SiteMachineStats{}
-	err = newStrictDecoder(data).Decode(&varSiteMachineStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteMachineStats)
 	if err != nil {
 		return err
 	}

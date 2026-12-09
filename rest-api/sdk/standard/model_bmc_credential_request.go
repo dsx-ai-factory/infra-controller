@@ -231,7 +231,7 @@ func (o *BMCCredentialRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *BMCCredentialRequest) decodeOneOfVariant(data []byte) error {
+func (o *BMCCredentialRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"kind",
@@ -254,7 +254,7 @@ func (o *BMCCredentialRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varBMCCredentialRequest := _BMCCredentialRequest{}
-	err = newStrictDecoder(data).Decode(&varBMCCredentialRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBMCCredentialRequest)
 	if err != nil {
 		return err
 	}

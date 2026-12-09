@@ -191,7 +191,7 @@ func (o *FirmwareComparison) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareComparison) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareComparison) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"status",
 	}
@@ -221,7 +221,7 @@ func (o *FirmwareComparison) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareComparison := _FirmwareComparison{}
-	err = newStrictDecoder(data).Decode(&varFirmwareComparison)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareComparison)
 	if err != nil {
 		return err
 	}

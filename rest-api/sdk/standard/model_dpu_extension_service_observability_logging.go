@@ -101,7 +101,7 @@ func (o *DpuExtensionServiceObservabilityLogging) UnmarshalJSON(data []byte) (er
 	return err
 }
 
-func (o *DpuExtensionServiceObservabilityLogging) decodeOneOfVariant(data []byte) error {
+func (o *DpuExtensionServiceObservabilityLogging) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"path",
 	}
@@ -122,7 +122,7 @@ func (o *DpuExtensionServiceObservabilityLogging) decodeOneOfVariant(data []byte
 	}
 
 	varDpuExtensionServiceObservabilityLogging := _DpuExtensionServiceObservabilityLogging{}
-	err = newStrictDecoder(data).Decode(&varDpuExtensionServiceObservabilityLogging)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceObservabilityLogging)
 	if err != nil {
 		return err
 	}

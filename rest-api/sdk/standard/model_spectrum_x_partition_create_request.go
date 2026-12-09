@@ -262,7 +262,7 @@ func (o *SpectrumXPartitionCreateRequest) UnmarshalJSON(data []byte) (err error)
 	return err
 }
 
-func (o *SpectrumXPartitionCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *SpectrumXPartitionCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -284,7 +284,7 @@ func (o *SpectrumXPartitionCreateRequest) decodeOneOfVariant(data []byte) error 
 	}
 
 	varSpectrumXPartitionCreateRequest := _SpectrumXPartitionCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varSpectrumXPartitionCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSpectrumXPartitionCreateRequest)
 	if err != nil {
 		return err
 	}

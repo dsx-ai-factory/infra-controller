@@ -336,7 +336,7 @@ func (o *DeviceCredentialRotationStatus) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *DeviceCredentialRotationStatus) decodeOneOfVariant(data []byte) error {
+func (o *DeviceCredentialRotationStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"deviceMac",
 		"converged",
@@ -375,7 +375,7 @@ func (o *DeviceCredentialRotationStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDeviceCredentialRotationStatus := _DeviceCredentialRotationStatus{}
-	err = newStrictDecoder(data).Decode(&varDeviceCredentialRotationStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDeviceCredentialRotationStatus)
 	if err != nil {
 		return err
 	}

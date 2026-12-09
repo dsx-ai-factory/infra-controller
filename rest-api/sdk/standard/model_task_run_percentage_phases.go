@@ -101,7 +101,7 @@ func (o *TaskRunPercentagePhases) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskRunPercentagePhases) decodeOneOfVariant(data []byte) error {
+func (o *TaskRunPercentagePhases) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"phases",
 	}
@@ -122,7 +122,7 @@ func (o *TaskRunPercentagePhases) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskRunPercentagePhases := _TaskRunPercentagePhases{}
-	err = newStrictDecoder(data).Decode(&varTaskRunPercentagePhases)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunPercentagePhases)
 	if err != nil {
 		return err
 	}

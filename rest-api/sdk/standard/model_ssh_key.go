@@ -270,7 +270,7 @@ func (o *SshKey) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SshKey) decodeOneOfVariant(data []byte) error {
+func (o *SshKey) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -297,7 +297,7 @@ func (o *SshKey) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSshKey := _SshKey{}
-	err = newStrictDecoder(data).Decode(&varSshKey)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSshKey)
 	if err != nil {
 		return err
 	}

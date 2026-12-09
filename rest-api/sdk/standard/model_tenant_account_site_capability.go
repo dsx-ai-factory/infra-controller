@@ -166,7 +166,7 @@ func (o *TenantAccountSiteCapability) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TenantAccountSiteCapability) decodeOneOfVariant(data []byte) error {
+func (o *TenantAccountSiteCapability) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteIds",
 		"targetedInstanceCreation",
@@ -188,7 +188,7 @@ func (o *TenantAccountSiteCapability) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTenantAccountSiteCapability := _TenantAccountSiteCapability{}
-	err = newStrictDecoder(data).Decode(&varTenantAccountSiteCapability)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantAccountSiteCapability)
 	if err != nil {
 		return err
 	}

@@ -129,7 +129,7 @@ func (o *DpuExtensionServiceObservabilityPrometheus) UnmarshalJSON(data []byte) 
 	return err
 }
 
-func (o *DpuExtensionServiceObservabilityPrometheus) decodeOneOfVariant(data []byte) error {
+func (o *DpuExtensionServiceObservabilityPrometheus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"scrapeIntervalSeconds",
 		"endpoint",
@@ -151,7 +151,7 @@ func (o *DpuExtensionServiceObservabilityPrometheus) decodeOneOfVariant(data []b
 	}
 
 	varDpuExtensionServiceObservabilityPrometheus := _DpuExtensionServiceObservabilityPrometheus{}
-	err = newStrictDecoder(data).Decode(&varDpuExtensionServiceObservabilityPrometheus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceObservabilityPrometheus)
 	if err != nil {
 		return err
 	}

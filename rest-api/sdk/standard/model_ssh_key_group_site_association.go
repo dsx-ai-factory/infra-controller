@@ -218,7 +218,7 @@ func (o *SshKeyGroupSiteAssociation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SshKeyGroupSiteAssociation) decodeOneOfVariant(data []byte) error {
+func (o *SshKeyGroupSiteAssociation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"status",
 		"created",
@@ -247,7 +247,7 @@ func (o *SshKeyGroupSiteAssociation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSshKeyGroupSiteAssociation := _SshKeyGroupSiteAssociation{}
-	err = newStrictDecoder(data).Decode(&varSshKeyGroupSiteAssociation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSshKeyGroupSiteAssociation)
 	if err != nil {
 		return err
 	}

@@ -523,7 +523,7 @@ func (o *{{{classname}}}) UnmarshalJSON(data []byte) (err error) {
 {{/hasRequired}}
 {{/isAdditionalPropertiesTrue}}
 {{#hasRequired}}
-func (o *{{{classname}}}) decodeOneOfVariant(data []byte) error {
+func (o *{{{classname}}}) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 {{#requiredVars}}
 {{^isNullable}}
@@ -559,7 +559,7 @@ func (o *{{{classname}}}) decodeOneOfVariant(data []byte) error {
 {{/isAdditionalPropertiesTrue}}
 {{^isAdditionalPropertiesTrue}}
 	var{{{classname}}} := _{{{classname}}}{}
-	err = newStrictDecoder(data).Decode(&var{{{classname}}})
+	err = newOneOfVariantDecoder(data, strict).Decode(&var{{{classname}}})
 	if err != nil {
 		return err
 	}

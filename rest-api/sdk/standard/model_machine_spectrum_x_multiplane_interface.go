@@ -245,7 +245,7 @@ func (o *MachineSpectrumXMultiplaneInterface) UnmarshalJSON(data []byte) (err er
 	return err
 }
 
-func (o *MachineSpectrumXMultiplaneInterface) decodeOneOfVariant(data []byte) error {
+func (o *MachineSpectrumXMultiplaneInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"logicalName",
 		"rail",
@@ -275,7 +275,7 @@ func (o *MachineSpectrumXMultiplaneInterface) decodeOneOfVariant(data []byte) er
 	}
 
 	varMachineSpectrumXMultiplaneInterface := _MachineSpectrumXMultiplaneInterface{}
-	err = newStrictDecoder(data).Decode(&varMachineSpectrumXMultiplaneInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSpectrumXMultiplaneInterface)
 	if err != nil {
 		return err
 	}

@@ -203,7 +203,7 @@ func (o *CredentialRotationRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *CredentialRotationRequest) decodeOneOfVariant(data []byte) error {
+func (o *CredentialRotationRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"credentialType",
@@ -225,7 +225,7 @@ func (o *CredentialRotationRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varCredentialRotationRequest := _CredentialRotationRequest{}
-	err = newStrictDecoder(data).Decode(&varCredentialRotationRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varCredentialRotationRequest)
 	if err != nil {
 		return err
 	}

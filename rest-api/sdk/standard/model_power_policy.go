@@ -160,7 +160,7 @@ func (o *PowerPolicy) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *PowerPolicy) decodeOneOfVariant(data []byte) error {
+func (o *PowerPolicy) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"status",
 	}
@@ -187,7 +187,7 @@ func (o *PowerPolicy) decodeOneOfVariant(data []byte) error {
 	}
 
 	varPowerPolicy := _PowerPolicy{}
-	err = newStrictDecoder(data).Decode(&varPowerPolicy)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerPolicy)
 	if err != nil {
 		return err
 	}

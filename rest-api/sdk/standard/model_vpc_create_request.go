@@ -628,7 +628,7 @@ func (o *VpcCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *VpcCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -650,7 +650,7 @@ func (o *VpcCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcCreateRequest := _VpcCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varVpcCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcCreateRequest)
 	if err != nil {
 		return err
 	}

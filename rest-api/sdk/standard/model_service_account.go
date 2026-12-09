@@ -161,7 +161,7 @@ func (o *ServiceAccount) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ServiceAccount) decodeOneOfVariant(data []byte) error {
+func (o *ServiceAccount) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"enabled",
 	}
@@ -188,7 +188,7 @@ func (o *ServiceAccount) decodeOneOfVariant(data []byte) error {
 	}
 
 	varServiceAccount := _ServiceAccount{}
-	err = newStrictDecoder(data).Decode(&varServiceAccount)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varServiceAccount)
 	if err != nil {
 		return err
 	}

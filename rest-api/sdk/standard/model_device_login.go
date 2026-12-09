@@ -129,7 +129,7 @@ func (o *DeviceLogin) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DeviceLogin) decodeOneOfVariant(data []byte) error {
+func (o *DeviceLogin) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"username",
 		"password",
@@ -151,7 +151,7 @@ func (o *DeviceLogin) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDeviceLogin := _DeviceLogin{}
-	err = newStrictDecoder(data).Decode(&varDeviceLogin)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDeviceLogin)
 	if err != nil {
 		return err
 	}

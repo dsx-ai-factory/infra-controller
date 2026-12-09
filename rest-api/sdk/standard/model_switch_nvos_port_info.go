@@ -189,7 +189,7 @@ func (o *SwitchNvosPortInfo) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SwitchNvosPortInfo) decodeOneOfVariant(data []byte) error {
+func (o *SwitchNvosPortInfo) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"addresses",
 		"isPrimary",
@@ -217,7 +217,7 @@ func (o *SwitchNvosPortInfo) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSwitchNvosPortInfo := _SwitchNvosPortInfo{}
-	err = newStrictDecoder(data).Decode(&varSwitchNvosPortInfo)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSwitchNvosPortInfo)
 	if err != nil {
 		return err
 	}

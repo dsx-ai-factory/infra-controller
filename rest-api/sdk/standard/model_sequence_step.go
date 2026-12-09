@@ -388,7 +388,7 @@ func (o *SequenceStep) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SequenceStep) decodeOneOfVariant(data []byte) error {
+func (o *SequenceStep) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"componentType",
 		"stage",
@@ -411,7 +411,7 @@ func (o *SequenceStep) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSequenceStep := _SequenceStep{}
-	err = newStrictDecoder(data).Decode(&varSequenceStep)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSequenceStep)
 	if err != nil {
 		return err
 	}

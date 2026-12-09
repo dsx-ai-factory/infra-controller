@@ -157,7 +157,7 @@ func (o *DpuMachineSoftwareComponent) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DpuMachineSoftwareComponent) decodeOneOfVariant(data []byte) error {
+func (o *DpuMachineSoftwareComponent) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"version",
@@ -180,7 +180,7 @@ func (o *DpuMachineSoftwareComponent) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuMachineSoftwareComponent := _DpuMachineSoftwareComponent{}
-	err = newStrictDecoder(data).Decode(&varDpuMachineSoftwareComponent)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuMachineSoftwareComponent)
 	if err != nil {
 		return err
 	}

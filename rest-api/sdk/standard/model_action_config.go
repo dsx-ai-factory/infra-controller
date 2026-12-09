@@ -212,7 +212,7 @@ func (o *ActionConfig) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ActionConfig) decodeOneOfVariant(data []byte) error {
+func (o *ActionConfig) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 	}
@@ -233,7 +233,7 @@ func (o *ActionConfig) decodeOneOfVariant(data []byte) error {
 	}
 
 	varActionConfig := _ActionConfig{}
-	err = newStrictDecoder(data).Decode(&varActionConfig)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varActionConfig)
 	if err != nil {
 		return err
 	}

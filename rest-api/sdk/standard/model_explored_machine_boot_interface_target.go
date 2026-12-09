@@ -131,7 +131,7 @@ func (o *ExploredMachineBootInterfaceTarget) UnmarshalJSON(data []byte) (err err
 	return err
 }
 
-func (o *ExploredMachineBootInterfaceTarget) decodeOneOfVariant(data []byte) error {
+func (o *ExploredMachineBootInterfaceTarget) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -156,7 +156,7 @@ func (o *ExploredMachineBootInterfaceTarget) decodeOneOfVariant(data []byte) err
 	}
 
 	varExploredMachineBootInterfaceTarget := _ExploredMachineBootInterfaceTarget{}
-	err = newStrictDecoder(data).Decode(&varExploredMachineBootInterfaceTarget)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredMachineBootInterfaceTarget)
 	if err != nil {
 		return err
 	}

@@ -242,7 +242,7 @@ func (o *TrayPowerState) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TrayPowerState) decodeOneOfVariant(data []byte) error {
+func (o *TrayPowerState) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"type",
 		"actual",
@@ -272,7 +272,7 @@ func (o *TrayPowerState) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTrayPowerState := _TrayPowerState{}
-	err = newStrictDecoder(data).Decode(&varTrayPowerState)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTrayPowerState)
 	if err != nil {
 		return err
 	}

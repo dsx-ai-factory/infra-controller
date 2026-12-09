@@ -271,7 +271,7 @@ func (o *SshKeyGroupUpdateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SshKeyGroupUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *SshKeyGroupUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"version",
 	}
@@ -292,7 +292,7 @@ func (o *SshKeyGroupUpdateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSshKeyGroupUpdateRequest := _SshKeyGroupUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varSshKeyGroupUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSshKeyGroupUpdateRequest)
 	if err != nil {
 		return err
 	}

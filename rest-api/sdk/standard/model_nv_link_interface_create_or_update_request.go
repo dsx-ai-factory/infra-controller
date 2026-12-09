@@ -138,7 +138,7 @@ func (o *NVLinkInterfaceCreateOrUpdateRequest) UnmarshalJSON(data []byte) (err e
 	return err
 }
 
-func (o *NVLinkInterfaceCreateOrUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *NVLinkInterfaceCreateOrUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"nvLinkLogicalPartitionId",
 	}
@@ -159,7 +159,7 @@ func (o *NVLinkInterfaceCreateOrUpdateRequest) decodeOneOfVariant(data []byte) e
 	}
 
 	varNVLinkInterfaceCreateOrUpdateRequest := _NVLinkInterfaceCreateOrUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varNVLinkInterfaceCreateOrUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkInterfaceCreateOrUpdateRequest)
 	if err != nil {
 		return err
 	}

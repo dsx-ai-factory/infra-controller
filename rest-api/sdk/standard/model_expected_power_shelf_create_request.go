@@ -722,7 +722,7 @@ func (o *ExpectedPowerShelfCreateRequest) UnmarshalJSON(data []byte) (err error)
 	return err
 }
 
-func (o *ExpectedPowerShelfCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *ExpectedPowerShelfCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"bmcMacAddress",
@@ -745,7 +745,7 @@ func (o *ExpectedPowerShelfCreateRequest) decodeOneOfVariant(data []byte) error 
 	}
 
 	varExpectedPowerShelfCreateRequest := _ExpectedPowerShelfCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varExpectedPowerShelfCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedPowerShelfCreateRequest)
 	if err != nil {
 		return err
 	}

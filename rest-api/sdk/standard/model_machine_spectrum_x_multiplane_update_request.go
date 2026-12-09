@@ -408,7 +408,7 @@ func (o *MachineSpectrumXMultiplaneUpdateRequest) UnmarshalJSON(data []byte) (er
 	return err
 }
 
-func (o *MachineSpectrumXMultiplaneUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *MachineSpectrumXMultiplaneUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"maintenanceMode",
 	}
@@ -429,7 +429,7 @@ func (o *MachineSpectrumXMultiplaneUpdateRequest) decodeOneOfVariant(data []byte
 	}
 
 	varMachineSpectrumXMultiplaneUpdateRequest := _MachineSpectrumXMultiplaneUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varMachineSpectrumXMultiplaneUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSpectrumXMultiplaneUpdateRequest)
 	if err != nil {
 		return err
 	}

@@ -297,7 +297,7 @@ func (o *TenantIdentityReencryptSecretsResponse) UnmarshalJSON(data []byte) (err
 	return err
 }
 
-func (o *TenantIdentityReencryptSecretsResponse) decodeOneOfVariant(data []byte) error {
+func (o *TenantIdentityReencryptSecretsResponse) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"rowsExamined",
 		"rowsUpdated",
@@ -325,7 +325,7 @@ func (o *TenantIdentityReencryptSecretsResponse) decodeOneOfVariant(data []byte)
 	}
 
 	varTenantIdentityReencryptSecretsResponse := _TenantIdentityReencryptSecretsResponse{}
-	err = newStrictDecoder(data).Decode(&varTenantIdentityReencryptSecretsResponse)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantIdentityReencryptSecretsResponse)
 	if err != nil {
 		return err
 	}

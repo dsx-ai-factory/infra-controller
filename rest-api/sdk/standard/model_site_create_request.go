@@ -271,7 +271,7 @@ func (o *SiteCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SiteCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *SiteCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 	}
@@ -292,7 +292,7 @@ func (o *SiteCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSiteCreateRequest := _SiteCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varSiteCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteCreateRequest)
 	if err != nil {
 		return err
 	}

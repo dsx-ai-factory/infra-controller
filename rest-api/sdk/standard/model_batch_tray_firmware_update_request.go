@@ -530,7 +530,7 @@ func (o *BatchTrayFirmwareUpdateRequest) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *BatchTrayFirmwareUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *BatchTrayFirmwareUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -551,7 +551,7 @@ func (o *BatchTrayFirmwareUpdateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varBatchTrayFirmwareUpdateRequest := _BatchTrayFirmwareUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varBatchTrayFirmwareUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBatchTrayFirmwareUpdateRequest)
 	if err != nil {
 		return err
 	}

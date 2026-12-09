@@ -183,7 +183,7 @@ func (o *DpuReprovisionRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DpuReprovisionRequest) decodeOneOfVariant(data []byte) error {
+func (o *DpuReprovisionRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"mode",
 	}
@@ -204,7 +204,7 @@ func (o *DpuReprovisionRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuReprovisionRequest := _DpuReprovisionRequest{}
-	err = newStrictDecoder(data).Decode(&varDpuReprovisionRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuReprovisionRequest)
 	if err != nil {
 		return err
 	}

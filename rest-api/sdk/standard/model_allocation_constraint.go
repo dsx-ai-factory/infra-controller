@@ -439,7 +439,7 @@ func (o *AllocationConstraint) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *AllocationConstraint) decodeOneOfVariant(data []byte) error {
+func (o *AllocationConstraint) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"allocationId",
@@ -470,7 +470,7 @@ func (o *AllocationConstraint) decodeOneOfVariant(data []byte) error {
 	}
 
 	varAllocationConstraint := _AllocationConstraint{}
-	err = newStrictDecoder(data).Decode(&varAllocationConstraint)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAllocationConstraint)
 	if err != nil {
 		return err
 	}

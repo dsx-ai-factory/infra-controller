@@ -185,7 +185,7 @@ func (o *NetworkSecurityGroupStats) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *NetworkSecurityGroupStats) decodeOneOfVariant(data []byte) error {
+func (o *NetworkSecurityGroupStats) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"inUse",
 		"directVpcAttachmentCount",
@@ -209,7 +209,7 @@ func (o *NetworkSecurityGroupStats) decodeOneOfVariant(data []byte) error {
 	}
 
 	varNetworkSecurityGroupStats := _NetworkSecurityGroupStats{}
-	err = newStrictDecoder(data).Decode(&varNetworkSecurityGroupStats)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNetworkSecurityGroupStats)
 	if err != nil {
 		return err
 	}

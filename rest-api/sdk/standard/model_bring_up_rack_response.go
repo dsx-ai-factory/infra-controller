@@ -101,7 +101,7 @@ func (o *BringUpRackResponse) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *BringUpRackResponse) decodeOneOfVariant(data []byte) error {
+func (o *BringUpRackResponse) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"taskIds",
 	}
@@ -122,7 +122,7 @@ func (o *BringUpRackResponse) decodeOneOfVariant(data []byte) error {
 	}
 
 	varBringUpRackResponse := _BringUpRackResponse{}
-	err = newStrictDecoder(data).Decode(&varBringUpRackResponse)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBringUpRackResponse)
 	if err != nil {
 		return err
 	}

@@ -142,7 +142,7 @@ func (o *TaskRunFailureCountGate) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskRunFailureCountGate) decodeOneOfVariant(data []byte) error {
+func (o *TaskRunFailureCountGate) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"thresholdCount",
 	}
@@ -163,7 +163,7 @@ func (o *TaskRunFailureCountGate) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskRunFailureCountGate := _TaskRunFailureCountGate{}
-	err = newStrictDecoder(data).Decode(&varTaskRunFailureCountGate)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunFailureCountGate)
 	if err != nil {
 		return err
 	}

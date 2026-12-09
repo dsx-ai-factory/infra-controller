@@ -288,7 +288,7 @@ func (o *DhcpOptionSetCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DhcpOptionSetCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *DhcpOptionSetCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 		"siteId",
@@ -310,7 +310,7 @@ func (o *DhcpOptionSetCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDhcpOptionSetCreateRequest := _DhcpOptionSetCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varDhcpOptionSetCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDhcpOptionSetCreateRequest)
 	if err != nil {
 		return err
 	}

@@ -186,7 +186,7 @@ func (o *NvosInterface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *NvosInterface) decodeOneOfVariant(data []byte) error {
+func (o *NvosInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"macAddress",
 	}
@@ -207,7 +207,7 @@ func (o *NvosInterface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varNvosInterface := _NvosInterface{}
-	err = newStrictDecoder(data).Decode(&varNvosInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNvosInterface)
 	if err != nil {
 		return err
 	}

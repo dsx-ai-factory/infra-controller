@@ -331,7 +331,7 @@ func (o *MachineNetworkInterface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineNetworkInterface) decodeOneOfVariant(data []byte) error {
+func (o *MachineNetworkInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -371,7 +371,7 @@ func (o *MachineNetworkInterface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineNetworkInterface := _MachineNetworkInterface{}
-	err = newStrictDecoder(data).Decode(&varMachineNetworkInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineNetworkInterface)
 	if err != nil {
 		return err
 	}

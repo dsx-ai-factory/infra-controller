@@ -318,7 +318,7 @@ func (o *VpcEffectiveRoutingProfile) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcEffectiveRoutingProfile) decodeOneOfVariant(data []byte) error {
+func (o *VpcEffectiveRoutingProfile) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"routeTargetImports",
 		"routeTargetsOnExports",
@@ -347,7 +347,7 @@ func (o *VpcEffectiveRoutingProfile) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcEffectiveRoutingProfile := _VpcEffectiveRoutingProfile{}
-	err = newStrictDecoder(data).Decode(&varVpcEffectiveRoutingProfile)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcEffectiveRoutingProfile)
 	if err != nil {
 		return err
 	}

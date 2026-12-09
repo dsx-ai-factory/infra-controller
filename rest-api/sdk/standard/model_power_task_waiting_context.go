@@ -158,7 +158,7 @@ func (o *PowerTaskWaitingContext) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *PowerTaskWaitingContext) decodeOneOfVariant(data []byte) error {
+func (o *PowerTaskWaitingContext) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"activeConflicts",
 		"earlierWaiting",
@@ -183,7 +183,7 @@ func (o *PowerTaskWaitingContext) decodeOneOfVariant(data []byte) error {
 	}
 
 	varPowerTaskWaitingContext := _PowerTaskWaitingContext{}
-	err = newStrictDecoder(data).Decode(&varPowerTaskWaitingContext)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerTaskWaitingContext)
 	if err != nil {
 		return err
 	}

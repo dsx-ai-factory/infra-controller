@@ -620,7 +620,7 @@ func (o *DpuInterfaceConfig) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DpuInterfaceConfig) decodeOneOfVariant(data []byte) error {
+func (o *DpuInterfaceConfig) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"functionType",
 		"vlanId",
@@ -677,7 +677,7 @@ func (o *DpuInterfaceConfig) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuInterfaceConfig := _DpuInterfaceConfig{}
-	err = newStrictDecoder(data).Decode(&varDpuInterfaceConfig)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuInterfaceConfig)
 	if err != nil {
 		return err
 	}

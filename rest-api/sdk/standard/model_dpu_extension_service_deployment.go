@@ -281,7 +281,7 @@ func (o *DpuExtensionServiceDeployment) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DpuExtensionServiceDeployment) decodeOneOfVariant(data []byte) error {
+func (o *DpuExtensionServiceDeployment) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"version",
@@ -309,7 +309,7 @@ func (o *DpuExtensionServiceDeployment) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDpuExtensionServiceDeployment := _DpuExtensionServiceDeployment{}
-	err = newStrictDecoder(data).Decode(&varDpuExtensionServiceDeployment)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceDeployment)
 	if err != nil {
 		return err
 	}

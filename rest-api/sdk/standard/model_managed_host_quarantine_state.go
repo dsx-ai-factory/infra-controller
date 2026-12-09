@@ -138,7 +138,7 @@ func (o *ManagedHostQuarantineState) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ManagedHostQuarantineState) decodeOneOfVariant(data []byte) error {
+func (o *ManagedHostQuarantineState) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"mode",
 	}
@@ -159,7 +159,7 @@ func (o *ManagedHostQuarantineState) decodeOneOfVariant(data []byte) error {
 	}
 
 	varManagedHostQuarantineState := _ManagedHostQuarantineState{}
-	err = newStrictDecoder(data).Decode(&varManagedHostQuarantineState)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varManagedHostQuarantineState)
 	if err != nil {
 		return err
 	}

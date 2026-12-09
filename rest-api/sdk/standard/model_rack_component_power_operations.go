@@ -189,7 +189,7 @@ func (o *RackComponentPowerOperations) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *RackComponentPowerOperations) decodeOneOfVariant(data []byte) error {
+func (o *RackComponentPowerOperations) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"actions",
 		"tasks",
@@ -217,7 +217,7 @@ func (o *RackComponentPowerOperations) decodeOneOfVariant(data []byte) error {
 	}
 
 	varRackComponentPowerOperations := _RackComponentPowerOperations{}
-	err = newStrictDecoder(data).Decode(&varRackComponentPowerOperations)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackComponentPowerOperations)
 	if err != nil {
 		return err
 	}

@@ -157,7 +157,7 @@ func (o *BMCInfo) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *BMCInfo) decodeOneOfVariant(data []byte) error {
+func (o *BMCInfo) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"type",
 		"macAddress",
@@ -180,7 +180,7 @@ func (o *BMCInfo) decodeOneOfVariant(data []byte) error {
 	}
 
 	varBMCInfo := _BMCInfo{}
-	err = newStrictDecoder(data).Decode(&varBMCInfo)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBMCInfo)
 	if err != nil {
 		return err
 	}

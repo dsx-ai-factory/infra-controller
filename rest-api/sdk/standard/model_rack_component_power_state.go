@@ -212,7 +212,7 @@ func (o *RackComponentPowerState) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *RackComponentPowerState) decodeOneOfVariant(data []byte) error {
+func (o *RackComponentPowerState) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"type",
 		"actual",
@@ -239,7 +239,7 @@ func (o *RackComponentPowerState) decodeOneOfVariant(data []byte) error {
 	}
 
 	varRackComponentPowerState := _RackComponentPowerState{}
-	err = newStrictDecoder(data).Decode(&varRackComponentPowerState)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackComponentPowerState)
 	if err != nil {
 		return err
 	}

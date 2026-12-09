@@ -129,7 +129,7 @@ func (o *DNSDomainUpdateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DNSDomainUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *DNSDomainUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"defaultTtl",
@@ -151,7 +151,7 @@ func (o *DNSDomainUpdateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDNSDomainUpdateRequest := _DNSDomainUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varDNSDomainUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDNSDomainUpdateRequest)
 	if err != nil {
 		return err
 	}

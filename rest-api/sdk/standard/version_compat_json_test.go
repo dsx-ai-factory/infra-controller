@@ -302,4 +302,18 @@ func TestOneOfVariants_UnmarshalJSON(t *testing.T) {
 		err = json.Unmarshal([]byte(`{}`), &emptyObj)
 		require.Error(t, err)
 	})
+
+	t.Run("HostFirmwareOrderingEntry object form tolerates a property added by a newer server", func(t *testing.T) {
+		var entry HostFirmwareOrderingEntry
+		err := json.Unmarshal([]byte(`{"type":"Drive","driveModel":"ST24000NM005H","futureProperty":1}`), &entry)
+		require.NoError(t, err)
+		require.NotNil(t, entry.HostFirmwareComponentRef)
+		assert.Equal(t, HostFirmwareComponentType("Drive"), entry.HostFirmwareComponentRef.GetType())
+		assert.Equal(t, "ST24000NM005H", entry.HostFirmwareComponentRef.GetDriveModel())
+		assert.Nil(t, entry.HostFirmwareComponentType)
+
+		var missingRequired HostFirmwareOrderingEntry
+		err = json.Unmarshal([]byte(`{"driveModel":"ST24000NM005H","futureProperty":1}`), &missingRequired)
+		require.Error(t, err)
+	})
 }

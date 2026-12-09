@@ -142,7 +142,7 @@ func (o *TaskRunFailureRateGate) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskRunFailureRateGate) decodeOneOfVariant(data []byte) error {
+func (o *TaskRunFailureRateGate) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"thresholdPercent",
 	}
@@ -163,7 +163,7 @@ func (o *TaskRunFailureRateGate) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskRunFailureRateGate := _TaskRunFailureRateGate{}
-	err = newStrictDecoder(data).Decode(&varTaskRunFailureRateGate)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunFailureRateGate)
 	if err != nil {
 		return err
 	}

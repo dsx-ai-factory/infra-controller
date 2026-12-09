@@ -157,7 +157,7 @@ func (o *TenantIdentityReencryptFailure) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *TenantIdentityReencryptFailure) decodeOneOfVariant(data []byte) error {
+func (o *TenantIdentityReencryptFailure) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"organizationId",
 		"field",
@@ -180,7 +180,7 @@ func (o *TenantIdentityReencryptFailure) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTenantIdentityReencryptFailure := _TenantIdentityReencryptFailure{}
-	err = newStrictDecoder(data).Decode(&varTenantIdentityReencryptFailure)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantIdentityReencryptFailure)
 	if err != nil {
 		return err
 	}

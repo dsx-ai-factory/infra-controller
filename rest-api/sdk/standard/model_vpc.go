@@ -823,7 +823,7 @@ func (o *VPC) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VPC) decodeOneOfVariant(data []byte) error {
+func (o *VPC) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -883,7 +883,7 @@ func (o *VPC) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVPC := _VPC{}
-	err = newStrictDecoder(data).Decode(&varVPC)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVPC)
 	if err != nil {
 		return err
 	}

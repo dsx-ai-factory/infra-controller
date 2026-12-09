@@ -241,7 +241,7 @@ func (o *VpcCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcCountByStatus) decodeOneOfVariant(data []byte) error {
+func (o *VpcCountByStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"pending",
@@ -267,7 +267,7 @@ func (o *VpcCountByStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcCountByStatus := _VpcCountByStatus{}
-	err = newStrictDecoder(data).Decode(&varVpcCountByStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcCountByStatus)
 	if err != nil {
 		return err
 	}

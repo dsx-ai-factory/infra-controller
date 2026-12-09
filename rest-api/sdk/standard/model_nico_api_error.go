@@ -203,7 +203,7 @@ func (o *NICoAPIError) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *NICoAPIError) decodeOneOfVariant(data []byte) error {
+func (o *NICoAPIError) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"source",
 		"message",
@@ -225,7 +225,7 @@ func (o *NICoAPIError) decodeOneOfVariant(data []byte) error {
 	}
 
 	varNICoAPIError := _NICoAPIError{}
-	err = newStrictDecoder(data).Decode(&varNICoAPIError)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNICoAPIError)
 	if err != nil {
 		return err
 	}

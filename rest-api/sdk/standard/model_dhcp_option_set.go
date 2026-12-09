@@ -486,7 +486,7 @@ func (o *DhcpOptionSet) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DhcpOptionSet) decodeOneOfVariant(data []byte) error {
+func (o *DhcpOptionSet) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -520,7 +520,7 @@ func (o *DhcpOptionSet) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDhcpOptionSet := _DhcpOptionSet{}
-	err = newStrictDecoder(data).Decode(&varDhcpOptionSet)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDhcpOptionSet)
 	if err != nil {
 		return err
 	}

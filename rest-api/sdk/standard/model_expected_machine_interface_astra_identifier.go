@@ -149,7 +149,7 @@ func (o *ExpectedMachineInterfaceAstraIdentifier) UnmarshalJSON(data []byte) (er
 	return err
 }
 
-func (o *ExpectedMachineInterfaceAstraIdentifier) decodeOneOfVariant(data []byte) error {
+func (o *ExpectedMachineInterfaceAstraIdentifier) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"physicalName",
 	}
@@ -170,7 +170,7 @@ func (o *ExpectedMachineInterfaceAstraIdentifier) decodeOneOfVariant(data []byte
 	}
 
 	varExpectedMachineInterfaceAstraIdentifier := _ExpectedMachineInterfaceAstraIdentifier{}
-	err = newStrictDecoder(data).Decode(&varExpectedMachineInterfaceAstraIdentifier)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedMachineInterfaceAstraIdentifier)
 	if err != nil {
 		return err
 	}

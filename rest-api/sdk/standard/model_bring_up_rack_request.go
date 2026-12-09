@@ -256,7 +256,7 @@ func (o *BringUpRackRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *BringUpRackRequest) decodeOneOfVariant(data []byte) error {
+func (o *BringUpRackRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -277,7 +277,7 @@ func (o *BringUpRackRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varBringUpRackRequest := _BringUpRackRequest{}
-	err = newStrictDecoder(data).Decode(&varBringUpRackRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBringUpRackRequest)
 	if err != nil {
 		return err
 	}

@@ -137,7 +137,7 @@ func (o *ManagedHostNetworkConfig) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ManagedHostNetworkConfig) decodeOneOfVariant(data []byte) error {
+func (o *ManagedHostNetworkConfig) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"loopbackIp",
 	}
@@ -158,7 +158,7 @@ func (o *ManagedHostNetworkConfig) decodeOneOfVariant(data []byte) error {
 	}
 
 	varManagedHostNetworkConfig := _ManagedHostNetworkConfig{}
-	err = newStrictDecoder(data).Decode(&varManagedHostNetworkConfig)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varManagedHostNetworkConfig)
 	if err != nil {
 		return err
 	}

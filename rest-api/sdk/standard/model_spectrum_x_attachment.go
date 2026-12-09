@@ -513,7 +513,7 @@ func (o *SpectrumXAttachment) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SpectrumXAttachment) decodeOneOfVariant(data []byte) error {
+func (o *SpectrumXAttachment) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"instanceId",
@@ -557,7 +557,7 @@ func (o *SpectrumXAttachment) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSpectrumXAttachment := _SpectrumXAttachment{}
-	err = newStrictDecoder(data).Decode(&varSpectrumXAttachment)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSpectrumXAttachment)
 	if err != nil {
 		return err
 	}

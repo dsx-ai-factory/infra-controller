@@ -102,7 +102,7 @@ func (o *ExploredComputerSystemAttributes) UnmarshalJSON(data []byte) (err error
 	return err
 }
 
-func (o *ExploredComputerSystemAttributes) decodeOneOfVariant(data []byte) error {
+func (o *ExploredComputerSystemAttributes) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -124,7 +124,7 @@ func (o *ExploredComputerSystemAttributes) decodeOneOfVariant(data []byte) error
 	}
 
 	varExploredComputerSystemAttributes := _ExploredComputerSystemAttributes{}
-	err = newStrictDecoder(data).Decode(&varExploredComputerSystemAttributes)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredComputerSystemAttributes)
 	if err != nil {
 		return err
 	}

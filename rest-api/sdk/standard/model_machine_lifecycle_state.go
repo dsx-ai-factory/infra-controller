@@ -188,7 +188,7 @@ func (o *MachineLifecycleState) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineLifecycleState) decodeOneOfVariant(data []byte) error {
+func (o *MachineLifecycleState) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"value",
 		"isAboveSLA",
@@ -214,7 +214,7 @@ func (o *MachineLifecycleState) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineLifecycleState := _MachineLifecycleState{}
-	err = newStrictDecoder(data).Decode(&varMachineLifecycleState)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineLifecycleState)
 	if err != nil {
 		return err
 	}

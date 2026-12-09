@@ -388,7 +388,7 @@ func (o *TaskReportV1Step) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskReportV1Step) decodeOneOfVariant(data []byte) error {
+func (o *TaskReportV1Step) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"componentType",
 		"status",
@@ -410,7 +410,7 @@ func (o *TaskReportV1Step) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskReportV1Step := _TaskReportV1Step{}
-	err = newStrictDecoder(data).Decode(&varTaskReportV1Step)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskReportV1Step)
 	if err != nil {
 		return err
 	}

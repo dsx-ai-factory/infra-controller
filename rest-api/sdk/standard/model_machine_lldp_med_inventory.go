@@ -163,7 +163,7 @@ func (o *MachineLldpMedInventory) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineLldpMedInventory) decodeOneOfVariant(data []byte) error {
+func (o *MachineLldpMedInventory) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -191,7 +191,7 @@ func (o *MachineLldpMedInventory) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineLldpMedInventory := _MachineLldpMedInventory{}
-	err = newStrictDecoder(data).Decode(&varMachineLldpMedInventory)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineLldpMedInventory)
 	if err != nil {
 		return err
 	}

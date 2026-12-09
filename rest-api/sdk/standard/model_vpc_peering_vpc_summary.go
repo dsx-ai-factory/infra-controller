@@ -245,7 +245,7 @@ func (o *VpcPeeringVpcSummary) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcPeeringVpcSummary) decodeOneOfVariant(data []byte) error {
+func (o *VpcPeeringVpcSummary) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -275,7 +275,7 @@ func (o *VpcPeeringVpcSummary) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcPeeringVpcSummary := _VpcPeeringVpcSummary{}
-	err = newStrictDecoder(data).Decode(&varVpcPeeringVpcSummary)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPeeringVpcSummary)
 	if err != nil {
 		return err
 	}

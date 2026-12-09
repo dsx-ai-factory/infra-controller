@@ -101,7 +101,7 @@ func (o *FirmwareUpdateResponse) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareUpdateResponse) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareUpdateResponse) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"taskIds",
 	}
@@ -122,7 +122,7 @@ func (o *FirmwareUpdateResponse) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareUpdateResponse := _FirmwareUpdateResponse{}
-	err = newStrictDecoder(data).Decode(&varFirmwareUpdateResponse)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareUpdateResponse)
 	if err != nil {
 		return err
 	}

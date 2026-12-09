@@ -367,7 +367,7 @@ func (o *NVLinkInterface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *NVLinkInterface) decodeOneOfVariant(data []byte) error {
+func (o *NVLinkInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"instanceId",
@@ -400,7 +400,7 @@ func (o *NVLinkInterface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varNVLinkInterface := _NVLinkInterface{}
-	err = newStrictDecoder(data).Decode(&varNVLinkInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkInterface)
 	if err != nil {
 		return err
 	}

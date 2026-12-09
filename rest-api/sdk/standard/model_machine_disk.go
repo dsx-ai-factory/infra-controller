@@ -217,7 +217,7 @@ func (o *MachineDisk) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineDisk) decodeOneOfVariant(data []byte) error {
+func (o *MachineDisk) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"type",
 		"model",
@@ -246,7 +246,7 @@ func (o *MachineDisk) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineDisk := _MachineDisk{}
-	err = newStrictDecoder(data).Decode(&varMachineDisk)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineDisk)
 	if err != nil {
 		return err
 	}

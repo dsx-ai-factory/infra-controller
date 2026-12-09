@@ -369,7 +369,7 @@ func (o *Task) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *Task) decodeOneOfVariant(data []byte) error {
+func (o *Task) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"status",
@@ -404,7 +404,7 @@ func (o *Task) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTask := _Task{}
-	err = newStrictDecoder(data).Decode(&varTask)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTask)
 	if err != nil {
 		return err
 	}

@@ -241,7 +241,7 @@ func (o *SubnetCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SubnetCountByStatus) decodeOneOfVariant(data []byte) error {
+func (o *SubnetCountByStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"pending",
@@ -267,7 +267,7 @@ func (o *SubnetCountByStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSubnetCountByStatus := _SubnetCountByStatus{}
-	err = newStrictDecoder(data).Decode(&varSubnetCountByStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSubnetCountByStatus)
 	if err != nil {
 		return err
 	}

@@ -423,7 +423,7 @@ func (o *MachineInterface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineInterface) decodeOneOfVariant(data []byte) error {
+func (o *MachineInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"machineId",
@@ -469,7 +469,7 @@ func (o *MachineInterface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineInterface := _MachineInterface{}
-	err = newStrictDecoder(data).Decode(&varMachineInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineInterface)
 	if err != nil {
 		return err
 	}

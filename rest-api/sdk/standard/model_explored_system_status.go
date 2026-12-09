@@ -158,7 +158,7 @@ func (o *ExploredSystemStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredSystemStatus) decodeOneOfVariant(data []byte) error {
+func (o *ExploredSystemStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"state",
 	}
@@ -185,7 +185,7 @@ func (o *ExploredSystemStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredSystemStatus := _ExploredSystemStatus{}
-	err = newStrictDecoder(data).Decode(&varExploredSystemStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredSystemStatus)
 	if err != nil {
 		return err
 	}

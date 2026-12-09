@@ -188,7 +188,7 @@ func (o *TenantIdentitySigningKey) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TenantIdentitySigningKey) decodeOneOfVariant(data []byte) error {
+func (o *TenantIdentitySigningKey) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"kid",
 		"alg",
@@ -214,7 +214,7 @@ func (o *TenantIdentitySigningKey) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTenantIdentitySigningKey := _TenantIdentitySigningKey{}
-	err = newStrictDecoder(data).Decode(&varTenantIdentitySigningKey)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantIdentitySigningKey)
 	if err != nil {
 		return err
 	}

@@ -188,7 +188,7 @@ func (o *StatusDetail) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *StatusDetail) decodeOneOfVariant(data []byte) error {
+func (o *StatusDetail) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"status",
 		"created",
@@ -214,7 +214,7 @@ func (o *StatusDetail) decodeOneOfVariant(data []byte) error {
 	}
 
 	varStatusDetail := _StatusDetail{}
-	err = newStrictDecoder(data).Decode(&varStatusDetail)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varStatusDetail)
 	if err != nil {
 		return err
 	}

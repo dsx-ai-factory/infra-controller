@@ -213,7 +213,7 @@ func (o *TaskSkippedTarget) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskSkippedTarget) decodeOneOfVariant(data []byte) error {
+func (o *TaskSkippedTarget) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"componentType",
 		"slotId",
@@ -238,7 +238,7 @@ func (o *TaskSkippedTarget) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskSkippedTarget := _TaskSkippedTarget{}
-	err = newStrictDecoder(data).Decode(&varTaskSkippedTarget)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskSkippedTarget)
 	if err != nil {
 		return err
 	}

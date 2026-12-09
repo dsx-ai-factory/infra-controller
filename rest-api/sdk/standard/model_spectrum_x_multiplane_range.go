@@ -129,7 +129,7 @@ func (o *SpectrumXMultiplaneRange) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SpectrumXMultiplaneRange) decodeOneOfVariant(data []byte) error {
+func (o *SpectrumXMultiplaneRange) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"start",
 		"end",
@@ -151,7 +151,7 @@ func (o *SpectrumXMultiplaneRange) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSpectrumXMultiplaneRange := _SpectrumXMultiplaneRange{}
-	err = newStrictDecoder(data).Decode(&varSpectrumXMultiplaneRange)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSpectrumXMultiplaneRange)
 	if err != nil {
 		return err
 	}

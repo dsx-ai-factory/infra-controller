@@ -48,38 +48,47 @@ func (dst *DpuExtensionServiceUpdateRequestData) UnmarshalJSON(data []byte) erro
 	}
 
 	match := 0
-	// try to unmarshal data into DpuExtensionServiceDpfHelmChartData
-	err = decodeOneOfVariant(data, &dst.DpuExtensionServiceDpfHelmChartData)
-	if err == nil {
-		jsonDpuExtensionServiceDpfHelmChartData, _ := json.Marshal(dst.DpuExtensionServiceDpfHelmChartData)
-		if string(jsonDpuExtensionServiceDpfHelmChartData) == "{}" { // empty struct
-			dst.DpuExtensionServiceDpfHelmChartData = nil
-		} else {
-			if err = validator.Validate(dst.DpuExtensionServiceDpfHelmChartData); err != nil {
+	// Match with unknown fields rejected first so variants that differ only by
+	// their properties stay distinct. When no variant matches, retry tolerating
+	// unknown fields so a property added by a newer server does not fail decoding.
+	for _, strict := range []bool{true, false} {
+		// try to unmarshal data into DpuExtensionServiceDpfHelmChartData
+		err = decodeOneOfVariant(data, &dst.DpuExtensionServiceDpfHelmChartData, strict)
+		if err == nil {
+			jsonDpuExtensionServiceDpfHelmChartData, _ := json.Marshal(dst.DpuExtensionServiceDpfHelmChartData)
+			if string(jsonDpuExtensionServiceDpfHelmChartData) == "{}" { // empty struct
 				dst.DpuExtensionServiceDpfHelmChartData = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.DpuExtensionServiceDpfHelmChartData); err != nil {
+					dst.DpuExtensionServiceDpfHelmChartData = nil
+				} else {
+					match++
+				}
 			}
-		}
-	} else {
-		dst.DpuExtensionServiceDpfHelmChartData = nil
-	}
-
-	// try to unmarshal data into String
-	err = decodeOneOfVariant(data, &dst.String)
-	if err == nil {
-		jsonString, _ := json.Marshal(dst.String)
-		if string(jsonString) == "{}" { // empty struct
-			dst.String = nil
 		} else {
-			if err = validator.Validate(dst.String); err != nil {
+			dst.DpuExtensionServiceDpfHelmChartData = nil
+		}
+
+		// try to unmarshal data into String
+		err = decodeOneOfVariant(data, &dst.String, strict)
+		if err == nil {
+			jsonString, _ := json.Marshal(dst.String)
+			if string(jsonString) == "{}" { // empty struct
 				dst.String = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.String); err != nil {
+					dst.String = nil
+				} else {
+					match++
+				}
 			}
+		} else {
+			dst.String = nil
 		}
-	} else {
-		dst.String = nil
+
+		if match > 0 {
+			break
+		}
 	}
 
 	if match > 1 { // more than 1 match

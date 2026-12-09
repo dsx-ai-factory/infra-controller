@@ -334,7 +334,7 @@ func (o *ExploredPCIeDevice) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredPCIeDevice) decodeOneOfVariant(data []byte) error {
+func (o *ExploredPCIeDevice) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -380,7 +380,7 @@ func (o *ExploredPCIeDevice) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredPCIeDevice := _ExploredPCIeDevice{}
-	err = newStrictDecoder(data).Decode(&varExploredPCIeDevice)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredPCIeDevice)
 	if err != nil {
 		return err
 	}

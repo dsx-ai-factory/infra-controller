@@ -409,7 +409,7 @@ func (o *MachineGPUInfo) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineGPUInfo) decodeOneOfVariant(data []byte) error {
+func (o *MachineGPUInfo) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -452,7 +452,7 @@ func (o *MachineGPUInfo) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineGPUInfo := _MachineGPUInfo{}
-	err = newStrictDecoder(data).Decode(&varMachineGPUInfo)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineGPUInfo)
 	if err != nil {
 		return err
 	}

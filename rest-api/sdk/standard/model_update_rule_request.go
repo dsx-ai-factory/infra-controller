@@ -211,7 +211,7 @@ func (o *UpdateRuleRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *UpdateRuleRequest) decodeOneOfVariant(data []byte) error {
+func (o *UpdateRuleRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -232,7 +232,7 @@ func (o *UpdateRuleRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varUpdateRuleRequest := _UpdateRuleRequest{}
-	err = newStrictDecoder(data).Decode(&varUpdateRuleRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varUpdateRuleRequest)
 	if err != nil {
 		return err
 	}

@@ -154,7 +154,7 @@ func (o *ExploredMachineSetupDiff) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredMachineSetupDiff) decodeOneOfVariant(data []byte) error {
+func (o *ExploredMachineSetupDiff) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"key",
 		"expected",
@@ -177,7 +177,7 @@ func (o *ExploredMachineSetupDiff) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredMachineSetupDiff := _ExploredMachineSetupDiff{}
-	err = newStrictDecoder(data).Decode(&varExploredMachineSetupDiff)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredMachineSetupDiff)
 	if err != nil {
 		return err
 	}

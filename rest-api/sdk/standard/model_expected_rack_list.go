@@ -129,7 +129,7 @@ func (o *ExpectedRackList) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExpectedRackList) decodeOneOfVariant(data []byte) error {
+func (o *ExpectedRackList) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"expectedRacks",
@@ -151,7 +151,7 @@ func (o *ExpectedRackList) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExpectedRackList := _ExpectedRackList{}
-	err = newStrictDecoder(data).Decode(&varExpectedRackList)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedRackList)
 	if err != nil {
 		return err
 	}

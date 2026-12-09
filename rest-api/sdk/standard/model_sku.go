@@ -323,7 +323,7 @@ func (o *Sku) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *Sku) decodeOneOfVariant(data []byte) error {
+func (o *Sku) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"siteId",
@@ -357,7 +357,7 @@ func (o *Sku) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSku := _Sku{}
-	err = newStrictDecoder(data).Decode(&varSku)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSku)
 	if err != nil {
 		return err
 	}

@@ -185,7 +185,7 @@ func (o *SiteExplorerEndpointAction) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SiteExplorerEndpointAction) decodeOneOfVariant(data []byte) error {
+func (o *SiteExplorerEndpointAction) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"action",
@@ -209,7 +209,7 @@ func (o *SiteExplorerEndpointAction) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSiteExplorerEndpointAction := _SiteExplorerEndpointAction{}
-	err = newStrictDecoder(data).Decode(&varSiteExplorerEndpointAction)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteExplorerEndpointAction)
 	if err != nil {
 		return err
 	}

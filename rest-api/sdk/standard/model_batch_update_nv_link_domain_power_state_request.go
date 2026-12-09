@@ -275,7 +275,7 @@ func (o *BatchUpdateNVLinkDomainPowerStateRequest) UnmarshalJSON(data []byte) (e
 	return err
 }
 
-func (o *BatchUpdateNVLinkDomainPowerStateRequest) decodeOneOfVariant(data []byte) error {
+func (o *BatchUpdateNVLinkDomainPowerStateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"domainIds",
@@ -298,7 +298,7 @@ func (o *BatchUpdateNVLinkDomainPowerStateRequest) decodeOneOfVariant(data []byt
 	}
 
 	varBatchUpdateNVLinkDomainPowerStateRequest := _BatchUpdateNVLinkDomainPowerStateRequest{}
-	err = newStrictDecoder(data).Decode(&varBatchUpdateNVLinkDomainPowerStateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBatchUpdateNVLinkDomainPowerStateRequest)
 	if err != nil {
 		return err
 	}

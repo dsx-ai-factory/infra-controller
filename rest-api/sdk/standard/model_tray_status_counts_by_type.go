@@ -154,7 +154,7 @@ func (o *TrayStatusCountsByType) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TrayStatusCountsByType) decodeOneOfVariant(data []byte) error {
+func (o *TrayStatusCountsByType) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"compute",
 		"nvSwitch",
@@ -177,7 +177,7 @@ func (o *TrayStatusCountsByType) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTrayStatusCountsByType := _TrayStatusCountsByType{}
-	err = newStrictDecoder(data).Decode(&varTrayStatusCountsByType)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTrayStatusCountsByType)
 	if err != nil {
 		return err
 	}

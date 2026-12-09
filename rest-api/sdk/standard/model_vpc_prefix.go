@@ -458,7 +458,7 @@ func (o *VpcPrefix) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *VpcPrefix) decodeOneOfVariant(data []byte) error {
+func (o *VpcPrefix) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -491,7 +491,7 @@ func (o *VpcPrefix) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcPrefix := _VpcPrefix{}
-	err = newStrictDecoder(data).Decode(&varVpcPrefix)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPrefix)
 	if err != nil {
 		return err
 	}

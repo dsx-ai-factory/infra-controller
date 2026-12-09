@@ -101,7 +101,7 @@ func (o *FactoryResetResponse) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FactoryResetResponse) decodeOneOfVariant(data []byte) error {
+func (o *FactoryResetResponse) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"taskIds",
 	}
@@ -122,7 +122,7 @@ func (o *FactoryResetResponse) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFactoryResetResponse := _FactoryResetResponse{}
-	err = newStrictDecoder(data).Decode(&varFactoryResetResponse)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFactoryResetResponse)
 	if err != nil {
 		return err
 	}

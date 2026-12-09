@@ -423,7 +423,7 @@ func (o *PowerTask) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *PowerTask) decodeOneOfVariant(data []byte) error {
+func (o *PowerTask) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"operation",
@@ -469,7 +469,7 @@ func (o *PowerTask) decodeOneOfVariant(data []byte) error {
 	}
 
 	varPowerTask := _PowerTask{}
-	err = newStrictDecoder(data).Decode(&varPowerTask)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerTask)
 	if err != nil {
 		return err
 	}

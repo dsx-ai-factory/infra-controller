@@ -193,7 +193,7 @@ func (o *MachineBMCInfo) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineBMCInfo) decodeOneOfVariant(data []byte) error {
+func (o *MachineBMCInfo) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -224,7 +224,7 @@ func (o *MachineBMCInfo) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineBMCInfo := _MachineBMCInfo{}
-	err = newStrictDecoder(data).Decode(&varMachineBMCInfo)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineBMCInfo)
 	if err != nil {
 		return err
 	}

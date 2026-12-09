@@ -101,7 +101,7 @@ func (o *TrayDecommissionRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TrayDecommissionRequest) decodeOneOfVariant(data []byte) error {
+func (o *TrayDecommissionRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -122,7 +122,7 @@ func (o *TrayDecommissionRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTrayDecommissionRequest := _TrayDecommissionRequest{}
-	err = newStrictDecoder(data).Decode(&varTrayDecommissionRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTrayDecommissionRequest)
 	if err != nil {
 		return err
 	}

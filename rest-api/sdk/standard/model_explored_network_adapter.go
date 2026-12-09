@@ -216,7 +216,7 @@ func (o *ExploredNetworkAdapter) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredNetworkAdapter) decodeOneOfVariant(data []byte) error {
+func (o *ExploredNetworkAdapter) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 	}
@@ -249,7 +249,7 @@ func (o *ExploredNetworkAdapter) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredNetworkAdapter := _ExploredNetworkAdapter{}
-	err = newStrictDecoder(data).Decode(&varExploredNetworkAdapter)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredNetworkAdapter)
 	if err != nil {
 		return err
 	}

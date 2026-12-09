@@ -192,7 +192,7 @@ func (o *FirmwareObservation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareObservation) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareObservation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"entries",
 	}
@@ -222,7 +222,7 @@ func (o *FirmwareObservation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareObservation := _FirmwareObservation{}
-	err = newStrictDecoder(data).Decode(&varFirmwareObservation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareObservation)
 	if err != nil {
 		return err
 	}

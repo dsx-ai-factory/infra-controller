@@ -718,7 +718,7 @@ func (o *Interface) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *Interface) decodeOneOfVariant(data []byte) error {
+func (o *Interface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"instanceId",
@@ -771,7 +771,7 @@ func (o *Interface) decodeOneOfVariant(data []byte) error {
 	}
 
 	varInterface := _Interface{}
-	err = newStrictDecoder(data).Decode(&varInterface)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInterface)
 	if err != nil {
 		return err
 	}

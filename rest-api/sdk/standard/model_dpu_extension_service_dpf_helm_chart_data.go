@@ -342,7 +342,7 @@ func (o *DpuExtensionServiceDpfHelmChartData) UnmarshalJSON(data []byte) (err er
 	return err
 }
 
-func (o *DpuExtensionServiceDpfHelmChartData) decodeOneOfVariant(data []byte) error {
+func (o *DpuExtensionServiceDpfHelmChartData) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"repoURL",
 		"chartName",

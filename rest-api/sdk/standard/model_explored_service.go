@@ -128,7 +128,7 @@ func (o *ExploredService) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredService) decodeOneOfVariant(data []byte) error {
+func (o *ExploredService) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 	}
@@ -152,7 +152,7 @@ func (o *ExploredService) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredService := _ExploredService{}
-	err = newStrictDecoder(data).Decode(&varExploredService)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredService)
 	if err != nil {
 		return err
 	}

@@ -185,7 +185,7 @@ func (o *ExploredBootOption) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredBootOption) decodeOneOfVariant(data []byte) error {
+func (o *ExploredBootOption) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"displayName",
 		"id",
@@ -213,7 +213,7 @@ func (o *ExploredBootOption) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredBootOption := _ExploredBootOption{}
-	err = newStrictDecoder(data).Decode(&varExploredBootOption)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredBootOption)
 	if err != nil {
 		return err
 	}

@@ -460,7 +460,7 @@ func (o *SpectrumXPartition) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *SpectrumXPartition) decodeOneOfVariant(data []byte) error {
+func (o *SpectrumXPartition) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -495,7 +495,7 @@ func (o *SpectrumXPartition) decodeOneOfVariant(data []byte) error {
 	}
 
 	varSpectrumXPartition := _SpectrumXPartition{}
-	err = newStrictDecoder(data).Decode(&varSpectrumXPartition)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSpectrumXPartition)
 	if err != nil {
 		return err
 	}

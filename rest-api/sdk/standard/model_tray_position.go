@@ -157,7 +157,7 @@ func (o *TrayPosition) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TrayPosition) decodeOneOfVariant(data []byte) error {
+func (o *TrayPosition) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"slotId",
 		"trayIdx",
@@ -180,7 +180,7 @@ func (o *TrayPosition) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTrayPosition := _TrayPosition{}
-	err = newStrictDecoder(data).Decode(&varTrayPosition)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTrayPosition)
 	if err != nil {
 		return err
 	}

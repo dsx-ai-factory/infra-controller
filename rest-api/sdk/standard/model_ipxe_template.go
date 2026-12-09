@@ -324,7 +324,7 @@ func (o *IpxeTemplate) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *IpxeTemplate) decodeOneOfVariant(data []byte) error {
+func (o *IpxeTemplate) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -353,7 +353,7 @@ func (o *IpxeTemplate) decodeOneOfVariant(data []byte) error {
 	}
 
 	varIpxeTemplate := _IpxeTemplate{}
-	err = newStrictDecoder(data).Decode(&varIpxeTemplate)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varIpxeTemplate)
 	if err != nil {
 		return err
 	}

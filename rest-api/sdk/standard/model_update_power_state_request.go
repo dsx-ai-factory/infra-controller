@@ -247,7 +247,7 @@ func (o *UpdatePowerStateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *UpdatePowerStateRequest) decodeOneOfVariant(data []byte) error {
+func (o *UpdatePowerStateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"state",
@@ -269,7 +269,7 @@ func (o *UpdatePowerStateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varUpdatePowerStateRequest := _UpdatePowerStateRequest{}
-	err = newStrictDecoder(data).Decode(&varUpdatePowerStateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varUpdatePowerStateRequest)
 	if err != nil {
 		return err
 	}

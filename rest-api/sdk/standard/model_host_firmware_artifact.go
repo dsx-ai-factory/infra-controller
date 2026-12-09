@@ -138,7 +138,7 @@ func (o *HostFirmwareArtifact) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *HostFirmwareArtifact) decodeOneOfVariant(data []byte) error {
+func (o *HostFirmwareArtifact) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"url",
 	}
@@ -159,7 +159,7 @@ func (o *HostFirmwareArtifact) decodeOneOfVariant(data []byte) error {
 	}
 
 	varHostFirmwareArtifact := _HostFirmwareArtifact{}
-	err = newStrictDecoder(data).Decode(&varHostFirmwareArtifact)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareArtifact)
 	if err != nil {
 		return err
 	}

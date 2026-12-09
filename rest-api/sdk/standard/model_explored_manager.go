@@ -128,7 +128,7 @@ func (o *ExploredManager) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredManager) decodeOneOfVariant(data []byte) error {
+func (o *ExploredManager) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 	}
@@ -152,7 +152,7 @@ func (o *ExploredManager) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredManager := _ExploredManager{}
-	err = newStrictDecoder(data).Decode(&varExploredManager)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredManager)
 	if err != nil {
 		return err
 	}

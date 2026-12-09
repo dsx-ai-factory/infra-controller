@@ -493,7 +493,7 @@ func (o *FirmwareUpdateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -514,7 +514,7 @@ func (o *FirmwareUpdateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareUpdateRequest := _FirmwareUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varFirmwareUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareUpdateRequest)
 	if err != nil {
 		return err
 	}

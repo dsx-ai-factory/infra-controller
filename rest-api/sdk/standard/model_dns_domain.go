@@ -248,7 +248,7 @@ func (o *DNSDomain) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *DNSDomain) decodeOneOfVariant(data []byte) error {
+func (o *DNSDomain) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"siteId",
@@ -280,7 +280,7 @@ func (o *DNSDomain) decodeOneOfVariant(data []byte) error {
 	}
 
 	varDNSDomain := _DNSDomain{}
-	err = newStrictDecoder(data).Decode(&varDNSDomain)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDNSDomain)
 	if err != nil {
 		return err
 	}

@@ -185,7 +185,7 @@ func (o *AllocationConstraintCreateRequest) UnmarshalJSON(data []byte) (err erro
 	return err
 }
 
-func (o *AllocationConstraintCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *AllocationConstraintCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"resourceType",
 		"resourceTypeId",
@@ -209,7 +209,7 @@ func (o *AllocationConstraintCreateRequest) decodeOneOfVariant(data []byte) erro
 	}
 
 	varAllocationConstraintCreateRequest := _AllocationConstraintCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varAllocationConstraintCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAllocationConstraintCreateRequest)
 	if err != nil {
 		return err
 	}

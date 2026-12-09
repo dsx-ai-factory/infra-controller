@@ -974,7 +974,7 @@ func (o *OperatingSystemCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *OperatingSystemCreateRequest) decodeOneOfVariant(data []byte) error {
+func (o *OperatingSystemCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"name",
 	}
@@ -995,7 +995,7 @@ func (o *OperatingSystemCreateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varOperatingSystemCreateRequest := _OperatingSystemCreateRequest{}
-	err = newStrictDecoder(data).Decode(&varOperatingSystemCreateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOperatingSystemCreateRequest)
 	if err != nil {
 		return err
 	}

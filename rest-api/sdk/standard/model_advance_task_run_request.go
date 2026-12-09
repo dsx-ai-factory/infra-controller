@@ -138,7 +138,7 @@ func (o *AdvanceTaskRunRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *AdvanceTaskRunRequest) decodeOneOfVariant(data []byte) error {
+func (o *AdvanceTaskRunRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 	}
@@ -159,7 +159,7 @@ func (o *AdvanceTaskRunRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varAdvanceTaskRunRequest := _AdvanceTaskRunRequest{}
-	err = newStrictDecoder(data).Decode(&varAdvanceTaskRunRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAdvanceTaskRunRequest)
 	if err != nil {
 		return err
 	}

@@ -244,7 +244,7 @@ func (o *OpenIDConfiguration) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *OpenIDConfiguration) decodeOneOfVariant(data []byte) error {
+func (o *OpenIDConfiguration) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"issuer",
 		"jwks_uri",
@@ -276,7 +276,7 @@ func (o *OpenIDConfiguration) decodeOneOfVariant(data []byte) error {
 	}
 
 	varOpenIDConfiguration := _OpenIDConfiguration{}
-	err = newStrictDecoder(data).Decode(&varOpenIDConfiguration)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOpenIDConfiguration)
 	if err != nil {
 		return err
 	}

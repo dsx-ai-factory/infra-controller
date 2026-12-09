@@ -193,7 +193,7 @@ func (o *PowerObservation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *PowerObservation) decodeOneOfVariant(data []byte) error {
+func (o *PowerObservation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -224,7 +224,7 @@ func (o *PowerObservation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varPowerObservation := _PowerObservation{}
-	err = newStrictDecoder(data).Decode(&varPowerObservation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerObservation)
 	if err != nil {
 		return err
 	}

@@ -185,7 +185,7 @@ func (o *RackLocation) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *RackLocation) decodeOneOfVariant(data []byte) error {
+func (o *RackLocation) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"region",
 		"datacenter",
@@ -209,7 +209,7 @@ func (o *RackLocation) decodeOneOfVariant(data []byte) error {
 	}
 
 	varRackLocation := _RackLocation{}
-	err = newStrictDecoder(data).Decode(&varRackLocation)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackLocation)
 	if err != nil {
 		return err
 	}

@@ -138,7 +138,7 @@ func (o *TaskRunPercentageSelector) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *TaskRunPercentageSelector) decodeOneOfVariant(data []byte) error {
+func (o *TaskRunPercentageSelector) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"percent",
 	}
@@ -159,7 +159,7 @@ func (o *TaskRunPercentageSelector) decodeOneOfVariant(data []byte) error {
 	}
 
 	varTaskRunPercentageSelector := _TaskRunPercentageSelector{}
-	err = newStrictDecoder(data).Decode(&varTaskRunPercentageSelector)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunPercentageSelector)
 	if err != nil {
 		return err
 	}

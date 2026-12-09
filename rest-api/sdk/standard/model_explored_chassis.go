@@ -244,7 +244,7 @@ func (o *ExploredChassis) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *ExploredChassis) decodeOneOfVariant(data []byte) error {
+func (o *ExploredChassis) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 	}
@@ -280,7 +280,7 @@ func (o *ExploredChassis) decodeOneOfVariant(data []byte) error {
 	}
 
 	varExploredChassis := _ExploredChassis{}
-	err = newStrictDecoder(data).Decode(&varExploredChassis)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredChassis)
 	if err != nil {
 		return err
 	}

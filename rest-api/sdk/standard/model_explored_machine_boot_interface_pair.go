@@ -127,7 +127,7 @@ func (o *ExploredMachineBootInterfacePair) UnmarshalJSON(data []byte) (err error
 	return err
 }
 
-func (o *ExploredMachineBootInterfacePair) decodeOneOfVariant(data []byte) error {
+func (o *ExploredMachineBootInterfacePair) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"macAddress",
 		"interfaceId",
@@ -149,7 +149,7 @@ func (o *ExploredMachineBootInterfacePair) decodeOneOfVariant(data []byte) error
 	}
 
 	varExploredMachineBootInterfacePair := _ExploredMachineBootInterfacePair{}
-	err = newStrictDecoder(data).Decode(&varExploredMachineBootInterfacePair)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredMachineBootInterfacePair)
 	if err != nil {
 		return err
 	}

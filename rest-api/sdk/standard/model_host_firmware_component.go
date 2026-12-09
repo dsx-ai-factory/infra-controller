@@ -251,7 +251,7 @@ func (o *HostFirmwareComponent) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *HostFirmwareComponent) decodeOneOfVariant(data []byte) error {
+func (o *HostFirmwareComponent) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"type",
 	}
@@ -275,7 +275,7 @@ func (o *HostFirmwareComponent) decodeOneOfVariant(data []byte) error {
 	}
 
 	varHostFirmwareComponent := _HostFirmwareComponent{}
-	err = newStrictDecoder(data).Decode(&varHostFirmwareComponent)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareComponent)
 	if err != nil {
 		return err
 	}

@@ -149,7 +149,7 @@ func (o *VpcRoutingProfileUpdateRequest) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *VpcRoutingProfileUpdateRequest) decodeOneOfVariant(data []byte) error {
+func (o *VpcRoutingProfileUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"routingProfile",
 	}
@@ -170,7 +170,7 @@ func (o *VpcRoutingProfileUpdateRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varVpcRoutingProfileUpdateRequest := _VpcRoutingProfileUpdateRequest{}
-	err = newStrictDecoder(data).Decode(&varVpcRoutingProfileUpdateRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcRoutingProfileUpdateRequest)
 	if err != nil {
 		return err
 	}

@@ -161,7 +161,7 @@ func (o *ResolvedNetworkSecurityGroupRule) UnmarshalJSON(data []byte) (err error
 	return err
 }
 
-func (o *ResolvedNetworkSecurityGroupRule) decodeOneOfVariant(data []byte) error {
+func (o *ResolvedNetworkSecurityGroupRule) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -189,7 +189,7 @@ func (o *ResolvedNetworkSecurityGroupRule) decodeOneOfVariant(data []byte) error
 	}
 
 	varResolvedNetworkSecurityGroupRule := _ResolvedNetworkSecurityGroupRule{}
-	err = newStrictDecoder(data).Decode(&varResolvedNetworkSecurityGroupRule)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varResolvedNetworkSecurityGroupRule)
 	if err != nil {
 		return err
 	}

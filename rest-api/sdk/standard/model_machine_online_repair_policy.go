@@ -101,7 +101,7 @@ func (o *MachineOnlineRepairPolicy) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachineOnlineRepairPolicy) decodeOneOfVariant(data []byte) error {
+func (o *MachineOnlineRepairPolicy) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"allowAutoInstanceDeletionOnFailure",
 	}
@@ -122,7 +122,7 @@ func (o *MachineOnlineRepairPolicy) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachineOnlineRepairPolicy := _MachineOnlineRepairPolicy{}
-	err = newStrictDecoder(data).Decode(&varMachineOnlineRepairPolicy)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineOnlineRepairPolicy)
 	if err != nil {
 		return err
 	}

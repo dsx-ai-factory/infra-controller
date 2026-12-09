@@ -43,38 +43,47 @@ func HostFirmwareComponentTypeAsHostFirmwareOrderingEntry(v *HostFirmwareCompone
 func (dst *HostFirmwareOrderingEntry) UnmarshalJSON(data []byte) error {
 	var err error
 	match := 0
-	// try to unmarshal data into HostFirmwareComponentRef
-	err = decodeOneOfVariant(data, &dst.HostFirmwareComponentRef)
-	if err == nil {
-		jsonHostFirmwareComponentRef, _ := json.Marshal(dst.HostFirmwareComponentRef)
-		if string(jsonHostFirmwareComponentRef) == "{}" { // empty struct
-			dst.HostFirmwareComponentRef = nil
-		} else {
-			if err = validator.Validate(dst.HostFirmwareComponentRef); err != nil {
+	// Match with unknown fields rejected first so variants that differ only by
+	// their properties stay distinct. When no variant matches, retry tolerating
+	// unknown fields so a property added by a newer server does not fail decoding.
+	for _, strict := range []bool{true, false} {
+		// try to unmarshal data into HostFirmwareComponentRef
+		err = decodeOneOfVariant(data, &dst.HostFirmwareComponentRef, strict)
+		if err == nil {
+			jsonHostFirmwareComponentRef, _ := json.Marshal(dst.HostFirmwareComponentRef)
+			if string(jsonHostFirmwareComponentRef) == "{}" { // empty struct
 				dst.HostFirmwareComponentRef = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.HostFirmwareComponentRef); err != nil {
+					dst.HostFirmwareComponentRef = nil
+				} else {
+					match++
+				}
 			}
-		}
-	} else {
-		dst.HostFirmwareComponentRef = nil
-	}
-
-	// try to unmarshal data into HostFirmwareComponentType
-	err = decodeOneOfVariant(data, &dst.HostFirmwareComponentType)
-	if err == nil {
-		jsonHostFirmwareComponentType, _ := json.Marshal(dst.HostFirmwareComponentType)
-		if string(jsonHostFirmwareComponentType) == "{}" { // empty struct
-			dst.HostFirmwareComponentType = nil
 		} else {
-			if err = validator.Validate(dst.HostFirmwareComponentType); err != nil {
+			dst.HostFirmwareComponentRef = nil
+		}
+
+		// try to unmarshal data into HostFirmwareComponentType
+		err = decodeOneOfVariant(data, &dst.HostFirmwareComponentType, strict)
+		if err == nil {
+			jsonHostFirmwareComponentType, _ := json.Marshal(dst.HostFirmwareComponentType)
+			if string(jsonHostFirmwareComponentType) == "{}" { // empty struct
 				dst.HostFirmwareComponentType = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.HostFirmwareComponentType); err != nil {
+					dst.HostFirmwareComponentType = nil
+				} else {
+					match++
+				}
 			}
+		} else {
+			dst.HostFirmwareComponentType = nil
 		}
-	} else {
-		dst.HostFirmwareComponentType = nil
+
+		if match > 0 {
+			break
+		}
 	}
 
 	if match > 1 { // more than 1 match

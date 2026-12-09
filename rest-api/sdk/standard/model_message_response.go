@@ -101,7 +101,7 @@ func (o *MessageResponse) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MessageResponse) decodeOneOfVariant(data []byte) error {
+func (o *MessageResponse) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"message",
 	}
@@ -122,7 +122,7 @@ func (o *MessageResponse) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMessageResponse := _MessageResponse{}
-	err = newStrictDecoder(data).Decode(&varMessageResponse)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMessageResponse)
 	if err != nil {
 		return err
 	}

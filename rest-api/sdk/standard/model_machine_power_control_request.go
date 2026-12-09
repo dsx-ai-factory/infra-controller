@@ -138,7 +138,7 @@ func (o *MachinePowerControlRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *MachinePowerControlRequest) decodeOneOfVariant(data []byte) error {
+func (o *MachinePowerControlRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"action",
 	}
@@ -159,7 +159,7 @@ func (o *MachinePowerControlRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varMachinePowerControlRequest := _MachinePowerControlRequest{}
-	err = newStrictDecoder(data).Decode(&varMachinePowerControlRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachinePowerControlRequest)
 	if err != nil {
 		return err
 	}

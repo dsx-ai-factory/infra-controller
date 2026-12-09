@@ -241,7 +241,7 @@ func (o *IpBlockCountByStatus) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *IpBlockCountByStatus) decodeOneOfVariant(data []byte) error {
+func (o *IpBlockCountByStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"total",
 		"pending",
@@ -267,7 +267,7 @@ func (o *IpBlockCountByStatus) decodeOneOfVariant(data []byte) error {
 	}
 
 	varIpBlockCountByStatus := _IpBlockCountByStatus{}
-	err = newStrictDecoder(data).Decode(&varIpBlockCountByStatus)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varIpBlockCountByStatus)
 	if err != nil {
 		return err
 	}

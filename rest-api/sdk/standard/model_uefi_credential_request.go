@@ -157,7 +157,7 @@ func (o *UEFICredentialRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *UEFICredentialRequest) decodeOneOfVariant(data []byte) error {
+func (o *UEFICredentialRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"siteId",
 		"kind",
@@ -180,7 +180,7 @@ func (o *UEFICredentialRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varUEFICredentialRequest := _UEFICredentialRequest{}
-	err = newStrictDecoder(data).Decode(&varUEFICredentialRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varUEFICredentialRequest)
 	if err != nil {
 		return err
 	}
