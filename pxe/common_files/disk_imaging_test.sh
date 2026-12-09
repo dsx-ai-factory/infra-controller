@@ -1318,10 +1318,77 @@ for digest_tool in sha1sum sha256sum sha384sum sha512sum; do
 		fail "verify_sha rejected a matching $digest_tool digest"
 done
 
+echo "verify_sha: sha256-prefixed image digest"
+probe_sha1=$(sha1sum "$probe_file")
+for invalid_digest in "${probe_sha1%% *}" "$(printf '%064d' 0 | tr 0 z)"; do
+	: >"$log_output"
+	if verify_sha "sha256:$invalid_digest" >/dev/null 2>&1; then
+		fail "verify_sha accepted an invalid SHA-256 digest"
+	fi
+	assert_log_contains "Invalid SHA-256 digest"
+done
+
 echo "verify_sha: mismatching checksum"
 if verify_sha "$(printf '%064d' 0)" >/dev/null 2>&1; then
 	fail "mismatching sha verification succeeded unexpectedly"
 fi
+
+echo "main: verify direct and distro image checksums before disk selection"
+(
+	source "$script_under_test"
+	cd "$temp_dir" || exit 1
+	log_output="$temp_dir/main-digest.log"
+	probe_sha=$(sha256sum "$probe_file")
+	matching_digest=${probe_sha%% *}
+	wrong_digest=$(printf '%064d' 0)
+	direct_url=https://images.example/image.qcow2
+	release_url=https://cloud-images.ubuntu.com/releases/noble/release
+	distro_file=ubuntu-24.04-server-cloudimg-amd64.img
+	uname() { echo x86_64; }
+	get_serial_port() { :; }
+	read() { kernel_arguments=("${boot_args[@]}"); }
+	curl_download() {
+		local request=$1
+		shift
+		while [[ $# -gt 1 && $1 != --output ]]; do shift; done
+		[[ $# -ge 2 && $1 == --output ]] || return 1
+		local destination=$2
+		case "$request" in
+			"$release_url/SHA256SUMS")
+				[[ $destination == shafile ]] || return 1
+				printf '%s  %s\n' "$digest" "$distro_file" >"$destination" ;;
+			"$direct_url"|"$release_url/$distro_file")
+				[[ $destination == "${request##*/}" ]] || return 1
+				cp "$probe_file" "$destination" ;;
+			*) return 1 ;;
+		esac
+	}
+	find_bootdisk() {
+		touch "$temp_dir/disk-probed"
+		image_disk="$temp_dir/missing-disk"
+	}
+	for scenario in direct-match direct-mismatch distro-match distro-mismatch; do
+		digest=$matching_digest
+		if [[ $scenario == *-mismatch ]]; then digest=$wrong_digest; fi
+		if [[ $scenario == distro-* ]]; then
+			boot_args=(image_distro_name=ubuntu image_distro_version=24.04)
+		else
+			boot_args=("image_url=$direct_url" "image_sha=sha256:$digest")
+		fi
+		rm -f "$temp_dir/disk-probed"
+		output=$(main 2>&1)
+		assert_eq "$scenario main status" 1 "$?"
+		if [[ $scenario == *-match ]]; then
+			[[ -f "$temp_dir/disk-probed" ]] || fail "matching checksum stopped before disk selection"
+			[[ $output == *"Image disk $temp_dir/missing-disk does not exist"* ]] ||
+				fail "$scenario did not reach the missing test disk"
+		else
+			[[ ! -e "$temp_dir/disk-probed" ]] || fail "$scenario reached disk selection"
+			[[ $output == *"Image checksum validation failed"* ]] ||
+				fail "$scenario did not report a checksum failure"
+		fi
+	done
+) || exit $?
 
 echo "verify_sha: unknown digest length"
 if verify_sha "short" >/dev/null 2>&1; then
@@ -1436,11 +1503,8 @@ for distro_name in ubuntu debian; do
 			assert_log_contains "Checksum for $image_name not found in"
 		else
 			get_distro_image >/dev/null 2>&1 || fail "$distro_name checksum lookup failed"
-			assert_eq "$distro_name $manifest_case checksum line" \
-				"$good_digest $marker$image_name" "$image_sha"
-			# Match main's argument splitting of the manifest line.
-			# shellcheck disable=SC2086
-			verify_sha $image_sha >/dev/null 2>&1 || fail "$distro_name image verification failed"
+			assert_eq "$distro_name $manifest_case digest" "$good_digest" "$image_sha"
+			verify_sha "$image_sha" >/dev/null 2>&1 || fail "$distro_name image verification failed"
 		fi
 	done
 done
