@@ -738,6 +738,22 @@ async fn handle_dpf_waiting_for_ready(
     let dpu_machine_id = dpu_snapshot.id;
     let node_name = dpu_node_cr_name(&dpf_id(&state.host_snapshot)?);
     let dpu_device_name = dpf_id(dpu_snapshot)?;
+    // Reprovisioning advances one DPU at a time. Return Wait so the host loop
+    // can delete the peer's old CR before checking deployment conformance.
+    if deployment_type == DEPLOYMENT_MIGRATION_TARGET
+        && state.dpu_snapshots.iter().any(|dpu| {
+            matches!(
+                state.managed_state.as_reprovision_state(&dpu.id),
+                Some(ReprovisionState::DpfStates {
+                    substate: DpfState::Reprovisioning,
+                })
+            )
+        })
+    {
+        return Ok(StateHandlerOutcome::wait(
+            "Waiting for reprovisioning to start on every requested DPU".to_string(),
+        ));
+    }
     // During a deployment migration the source and target DPUSet reuse the
     // deterministic DPU name. Read ownership, phase, and Ready conformance from
     // one observation scoped to the target so an old source DPU cannot release
