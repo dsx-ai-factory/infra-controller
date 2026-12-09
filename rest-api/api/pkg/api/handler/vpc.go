@@ -392,6 +392,10 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 	// after the DB transaction unwinds.
 	var timeoutResp func() error
 
+	// vpcCreatedInCore records that the create workflow returned the VPC, so a
+	// later local failure must not delete the DPS resource group it references.
+	vpcCreatedInCore := false
+
 	err = cdb.WithTx(ctx, cvh.dbSession, func(tx *cdb.Tx) error {
 		vpcInput := cdbm.VpcCreateInput{
 			ID:                        apiRequest.ID,
@@ -492,6 +496,7 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			logger.Error().Err(unwrapped).Msg("failed to synchronously execute Temporal workflow to create VPC")
 			return cutil.NewAPIError(code, fmt.Sprintf("Failed to execute sync workflow to create VPC on Site: %s", unwrapped), nil)
 		}
+		vpcCreatedInCore = true
 
 		controllerVpcModel.FromProto(controllerVpc)
 		if controllerVpcModel.RoutingProfile != nil {
@@ -512,7 +517,10 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 	if err != nil {
 		var apiErr *cutil.APIError
 		if !errors.As(err, &apiErr) || timeoutResp == nil {
-			if dpsGroupCreated && (!errors.As(err, &apiErr) || apiErr.Code != http.StatusConflict) {
+			// Delete the DPS resource group this request created unless Core
+			// already holds the VPC. VPC inventory then restores the entry
+			// rolled back here along with its group.
+			if dpsGroupCreated && !vpcCreatedInCore {
 				cleanupErr := cvh.dps.DeleteResourceGroup(context.WithoutCancel(ctx), *apiRequest.PowerResourceGroup)
 				if cleanupErr != nil {
 					logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group after VPC creation failure")
