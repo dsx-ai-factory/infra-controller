@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 
-use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -67,7 +66,9 @@ pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
 mod credentials;
+mod periodic_endpoint_explorer;
 pub use credentials::{SiteWideBmcPassword, SiteWideBmcPasswordLoader};
+use periodic_endpoint_explorer::{PeriodicEndpointExplorer, ProbeBatch};
 mod endpoint_lock;
 mod metrics;
 pub mod suppression;
@@ -282,11 +283,11 @@ fn rms_location_value(value: Option<u32>) -> Result<Option<i32>, u32> {
         .transpose()
 }
 
-pub struct Endpoint<'a> {
+pub struct Endpoint {
     target: SocketAddr,
-    iface: &'a MachineInterfaceSnapshot,
-    last_explored: Option<&'a ExploredEndpoint>,
-    pub(crate) expected: Option<&'a ExpectedEntity>,
+    iface: MachineInterfaceSnapshot,
+    last_explored: Option<ExploredEndpoint>,
+    expected: Option<Arc<ExpectedEntity>>,
     pause_ingestion_and_poweron: bool,
 }
 
@@ -297,12 +298,20 @@ fn exploration_concurrency(configured: u64) -> usize {
 }
 
 /// The endpoints one `update_explored_endpoints` phase probed.
+#[derive(Default)]
 struct ExploredThisRun {
     /// Every probed endpoint, whether or not its probe produced a report.
     endpoints: HashSet<IpAddr>,
     /// The endpoints whose probe produced a report, so their stored report
     /// is from this iteration.
     refreshed: HashSet<IpAddr>,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeMode {
+    Background,
+    #[cfg(feature = "test-support")]
+    SingleIteration,
 }
 
 /// What `can_ingest_host_endpoint` decided for one host endpoint.
@@ -315,18 +324,17 @@ enum HostIngestDecision {
     },
 }
 
-impl Display for Endpoint<'_> {
+impl Display for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.target.ip())
     }
 }
 
-impl<'a> Endpoint<'a> {
-    fn preingestion_state(&self) -> Cow<'a, PreingestionState> {
+impl Endpoint {
+    fn preingestion_state(&self) -> &PreingestionState {
         self.last_explored
-            .map_or(Cow::Owned(PreingestionState::Initial), |e| {
-                Cow::Borrowed(&e.preingestion_state)
-            })
+            .as_ref()
+            .map_or(&PreingestionState::Initial, |e| &e.preingestion_state)
     }
 }
 
@@ -540,28 +548,52 @@ impl SiteExplorer {
     }
 
     async fn run(&mut self, cancel_token: CancellationToken) {
+        enum State {
+            Standby,
+            Active {
+                lock: WorkLock,
+                explorer: PeriodicEndpointExplorer,
+            },
+        }
+
         let timer = PeriodicTimer::new(self.config.run_interval);
-        let mut work_lock: Option<WorkLock> = None;
+        let mut state = State::Standby;
         while !cancel_token.is_cancelled() {
             let tick = timer.tick();
 
-            match &work_lock {
+            match &mut state {
                 _ if !self.config.enabled.load(Ordering::Relaxed) => {
-                    drop(work_lock.take());
+                    if let State::Active { explorer, .. } = &mut state {
+                        explorer.stop().await;
+                        state = State::Standby;
+                    }
                     tracing::warn!("SiteExplorer is disabled, skipping iteration");
                 }
-                None => match self.acquire_work_lock().await {
+                State::Standby => match self.acquire_work_lock().await {
                     Ok(lock) => {
-                        work_lock = Some(lock);
+                        let explorer = PeriodicEndpointExplorer::start(
+                            self.endpoint_exploration_service.clone(),
+                            exploration_concurrency(self.config.concurrent_explorations),
+                        );
+                        state = State::Active { lock, explorer };
                         continue;
                     }
                     Err(AcquireLockError::WorkAlreadyLocked(_)) => {}
                     Err(error) => tracing::warn!(%error, "Failed to acquire the SiteExplorer lock"),
                 },
-                Some(lock) => match lock.renew().await {
+                State::Active { explorer, .. } if explorer.is_finished() => {
+                    explorer.stop().await;
+                    state = State::Standby;
+                }
+                State::Active { lock, explorer } => match lock.renew().await {
                     Ok(()) if cancel_token.is_cancelled() => break,
                     Ok(()) => match self
-                        .run_iteration(Utc::now(), SiteExplorationMetrics::new())
+                        .run_iteration(
+                            explorer,
+                            ProbeMode::Background,
+                            Utc::now(),
+                            SiteExplorationMetrics::new(),
+                        )
                         .await
                     {
                         Ok(identified_hosts) => self
@@ -571,7 +603,8 @@ impl SiteExplorer {
                     },
                     Err(KeepAliveError::LockLost(error)) => {
                         tracing::warn!(%error, "SiteExplorer lost the lock");
-                        work_lock = None;
+                        explorer.stop().await;
+                        state = State::Standby;
                         continue;
                     }
                     Err(error) => tracing::warn!(%error, "Failed to renew the SiteExplorer lock"),
@@ -585,10 +618,11 @@ impl SiteExplorer {
         }
 
         tracing::info!("SiteExplorer stop was requested");
-        if let Some(lock) = work_lock
-            && let Err(error) = lock.release().await
-        {
-            tracing::warn!(%error, "Failed to release the SiteExplorer lock");
+        if let State::Active { lock, mut explorer } = state {
+            explorer.stop().await;
+            if let Err(error) = lock.release().await {
+                tracing::warn!(%error, "Failed to release the SiteExplorer lock");
+            }
         }
     }
 
@@ -707,6 +741,7 @@ impl SiteExplorer {
         }
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn run_single_iteration(&self) -> SiteExplorerResult<SiteIdentifiedHosts> {
         let started_at = Utc::now();
         let mut metrics = SiteExplorationMetrics::new();
@@ -727,11 +762,26 @@ impl SiteExplorer {
             }
         };
 
-        self.run_iteration(started_at, metrics).await
+        let mut explorer = PeriodicEndpointExplorer::start(
+            self.endpoint_exploration_service.clone(),
+            exploration_concurrency(self.config.concurrent_explorations),
+        );
+        let result = self
+            .run_iteration(
+                &mut explorer,
+                ProbeMode::SingleIteration,
+                started_at,
+                metrics,
+            )
+            .await;
+        explorer.stop().await;
+        result
     }
 
     async fn run_iteration(
         &self,
+        explorer: &mut PeriodicEndpointExplorer,
+        mode: ProbeMode,
         started_at: chrono::DateTime<Utc>,
         mut metrics: SiteExplorationMetrics,
     ) -> SiteExplorerResult<SiteIdentifiedHosts> {
@@ -755,7 +805,7 @@ impl SiteExplorer {
         );
 
         let res = self
-            .explore_site(&mut metrics)
+            .explore_site(explorer, mode, &mut metrics)
             .instrument(explore_site_span.clone())
             .await;
         explore_site_span.record(
@@ -1036,8 +1086,11 @@ impl SiteExplorer {
 
     async fn explore_site(
         &self,
+        explorer: &mut PeriodicEndpointExplorer,
+        mode: ProbeMode,
         metrics: &mut SiteExplorationMetrics,
     ) -> SiteExplorerResult<SiteIdentifiedHosts> {
+        explorer.configure(None);
         let suppressions = self.acknowledge_site_explorer_suppressions().await?;
         let sitewide_bmc_password = self
             .endpoint_explorer
@@ -1068,15 +1121,24 @@ impl SiteExplorer {
             "update_explored_endpoints_preallocate",
             reconcile_start.elapsed(),
         );
+        let (expected_endpoint_index, load_metrics) =
+            ExploredEndpointIndex::load(&self.database_connection, expected).await?;
+
+        let (completed_probes, in_flight) = explorer.take_completed();
+        let explored_this_run = self
+            .persist_probe_results(
+                &expected_endpoint_index,
+                &suppressions,
+                completed_probes,
+                metrics,
+            )
+            .await?;
         let report_load_start = Instant::now();
         let explored_endpoints =
             db::explored_endpoints::find_all(&self.database_connection).await?;
-        let report_load_duration = report_load_start.elapsed();
-        let (expected_endpoint_index, load_metrics) =
-            ExploredEndpointIndex::load(&self.database_connection, expected).await?;
         metrics.record_endpoint_index_load(
             load_metrics,
-            report_load_duration,
+            report_load_start.elapsed(),
             explored_endpoints.len(),
         );
         let explored_endpoints = explored_endpoints
@@ -1108,16 +1170,37 @@ impl SiteExplorer {
             delete_stale_start.elapsed(),
         );
 
-        let explored_this_run = self
-            .update_explored_endpoints(
-                &expected_endpoint_index,
-                &explored_endpoints,
-                exploration_candidates,
-                metrics,
-                &suppressions,
-                &sitewide_bmc_password,
-            )
-            .await?;
+        let endpoints = self.plan_endpoint_probes(
+            &expected_endpoint_index,
+            &explored_endpoints,
+            exploration_candidates,
+            metrics,
+            &suppressions,
+            &in_flight,
+        );
+        let (explored_this_run, next_probes) = match mode {
+            ProbeMode::Background => (explored_this_run, Some(endpoints)),
+            #[cfg(feature = "test-support")]
+            ProbeMode::SingleIteration => {
+                let probe_start = Instant::now();
+                explorer.configure(Some(ProbeBatch::new(
+                    endpoints,
+                    sitewide_bmc_password.clone(),
+                )));
+                let results = explorer.finish_batch().await?;
+                metrics
+                    .record_phase_latency("update_explored_endpoints_probe", probe_start.elapsed());
+                let explored_this_run = self
+                    .persist_probe_results(
+                        &expected_endpoint_index,
+                        &suppressions,
+                        results,
+                        metrics,
+                    )
+                    .await?;
+                (explored_this_run, None)
+            }
+        };
         let ExploredThisRun {
             endpoints: explored_this_run,
             refreshed: refreshed_this_run,
@@ -1141,6 +1224,7 @@ impl SiteExplorer {
                 &expected_endpoint_index,
                 suppressions.suppressed_bmc_macs(),
                 &refreshed_this_run,
+                &in_flight,
             )
             .await?;
         metrics.record_phase_latency(
@@ -1214,6 +1298,15 @@ impl SiteExplorer {
         let mut unmatched_host_reports = Vec::new();
         for candidate in candidates {
             let dpus = match candidate.dpu_matches {
+                Some(dpu_matches)
+                    if dpu_matches
+                        .matched_dpus
+                        .iter()
+                        .any(|dpu| in_flight.contains(&dpu.endpoint.address)) =>
+                {
+                    unmatched_host_reports.push(candidate.endpoint);
+                    continue;
+                }
                 Some(dpu_matches) => {
                     let Some(dpus) = self
                         .configure_host_dpus(
@@ -1360,6 +1453,10 @@ impl SiteExplorer {
             reconcile_machine_locations_start.elapsed(),
         );
 
+        explorer.configure(
+            next_probes.map(|endpoints| ProbeBatch::new(endpoints, sitewide_bmc_password)),
+        );
+
         Ok(identified_hosts
             .into_iter()
             .map(|identified| (identified.explored_host, identified.report))
@@ -1378,6 +1475,7 @@ impl SiteExplorer {
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
         refreshed_this_run: &HashSet<IpAddr>,
+        in_flight: &HashSet<IpAddr>,
     ) -> SiteExplorerResult<(
         HashMap<IpAddr, ExploredEndpoint>,
         HashMap<IpAddr, ExploredEndpoint>,
@@ -1428,7 +1526,8 @@ impl SiteExplorer {
                 if self.can_ingest_dpu_endpoint(metrics, &ep, &already_ingested_bmc_ips)? {
                     explored_dpus.insert(ep.address, ep);
                 }
-            } else {
+            } else if !in_flight.contains(&ep.address) {
+                // Host admission and DPU configuration can issue live Redfish calls.
                 host_endpoints.push(ep);
             }
         }
@@ -1801,9 +1900,11 @@ impl SiteExplorer {
         &self,
         index: &'a ExploredEndpointIndex,
         explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
-        candidates: Vec<Candidate<'a>>,
+        mut candidates: Vec<Candidate<'a>>,
         suppressions: &SiteExplorerSuppressions,
+        in_flight: &HashSet<IpAddr>,
     ) -> ExplorationPlan<'a> {
+        candidates.retain(|(address, _, _)| !in_flight.contains(address));
         // If there is a MachineInterface and no previously discovered information,
         // we need to detect it. This includes both regular machines, PowerShelves
         // and Switches.
@@ -1811,11 +1912,12 @@ impl SiteExplorer {
             .get_unexplored_endpoints(explored_endpoints)
             .into_iter()
             .filter(|(address, iface)| {
-                !suppressions.should_skip_periodic_probe(
-                    *address,
-                    iface.mac_address,
-                    &self.instrumentation,
-                )
+                !in_flight.contains(address)
+                    && !suppressions.should_skip_periodic_probe(
+                        *address,
+                        iface.mac_address,
+                        &self.instrumentation,
+                    )
             })
             .collect::<Vec<_>>();
         ExplorationPlan::new(
@@ -1827,19 +1929,23 @@ impl SiteExplorer {
         )
     }
 
-    /// Returns the addresses probed and the reports refreshed in this run.
-    async fn update_explored_endpoints<'a>(
+    fn plan_endpoint_probes<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
         explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         metrics: &mut SiteExplorationMetrics,
         suppressions: &SiteExplorerSuppressions,
-        sitewide_bmc_password: &SiteWideBmcPassword,
-    ) -> SiteExplorerResult<ExploredThisRun> {
+        in_flight: &HashSet<IpAddr>,
+    ) -> Vec<Endpoint> {
         let plan_start = Instant::now();
-        let plan =
-            self.prepare_exploration_plan(index, explored_endpoints, candidates, suppressions);
+        let plan = self.prepare_exploration_plan(
+            index,
+            explored_endpoints,
+            candidates,
+            suppressions,
+            in_flight,
+        );
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
@@ -1853,65 +1959,90 @@ impl SiteExplorer {
             ..
         } = plan;
         let port = self.config.override_target_port.unwrap_or(443);
-        let explored = |(address, iface, endpoint)| Endpoint {
+        let explored = |(address, iface, endpoint): Candidate<'_>| Endpoint {
             target: SocketAddr::new(address, port),
-            iface,
-            last_explored: Some(endpoint),
+            iface: iface.clone(),
+            last_explored: Some(endpoint.clone()),
             pause_ingestion_and_poweron: endpoint.pause_ingestion_and_poweron,
-            expected: index.matched_expected(&address),
+            expected: index.matched_expected(&address).cloned(),
         };
         explore_endpoint_data.extend(priority.into_iter().map(explored));
         for (address, iface) in unexplored {
             let pause_ingestion_and_poweron =
-                pause_ingestion_and_poweron(index.expected(), &iface.mac_address);
+                pause_ingestion_and_poweron(index.expected_by_mac(&iface.mac_address));
             explore_endpoint_data.push(Endpoint {
                 target: SocketAddr::new(address, port),
-                iface,
+                iface: iface.clone(),
                 last_explored: None,
                 pause_ingestion_and_poweron,
-                expected: index.matched_expected(&address),
+                expected: index.matched_expected(&address).cloned(),
             });
         }
         explore_endpoint_data.extend(refresh_waits.into_iter().map(explored));
         explore_endpoint_data.extend(routine.into_iter().map(explored));
         metrics.record_phase_latency("update_explored_endpoints_plan", plan_start.elapsed());
+        explore_endpoint_data
+    }
 
-        let concurrency_limiter = tokio::sync::Semaphore::new(exploration_concurrency(
-            self.config.concurrent_explorations,
-        ));
-
-        let probe_start = Instant::now();
-        // Drain all probes before persisting the batch.
-        let mut exploration_results = explore_endpoint_data
-            .into_iter()
-            .map(|endpoint| {
-                self.endpoint_exploration_service
-                    .probe_endpoint(endpoint, &concurrency_limiter, sitewide_bmc_password)
-                    .in_current_span()
+    /// Apply one batch of completed probes against the current inventory.
+    async fn persist_probe_results(
+        &self,
+        index: &ExploredEndpointIndex,
+        suppressions: &SiteExplorerSuppressions,
+        mut exploration_results: Vec<EndpointExplorationTaskResult>,
+        metrics: &mut SiteExplorationMetrics,
+    ) -> SiteExplorerResult<ExploredThisRun> {
+        exploration_results.retain(|probe| {
+            let endpoint = &probe.endpoint;
+            let address = endpoint.target.ip();
+            index.underlay_interface(&address).is_some_and(|iface| {
+                iface.id == endpoint.iface.id
+                    && iface.mac_address == endpoint.iface.mac_address
+                    && !suppressions
+                        .suppressed_bmc_macs()
+                        .contains(&iface.mac_address)
             })
-            .collect::<FuturesUnordered<_>>()
-            .filter_map(std::future::ready)
-            .collect::<Vec<_>>()
-            .await;
-        // Any transaction touching multiple explored_endpoints needs to sort them the same way to
-        // avoid deadlocks: sort by IP.
-        exploration_results.sort_by_key(|result| result.endpoint.target.ip());
-        let probed_endpoints: HashSet<IpAddr> = exploration_results
-            .iter()
-            .map(|result| result.endpoint.target.ip())
-            .collect();
-        // An endpoint counts as refreshed once the database accepts its
-        // report, so a report rejected as stale is not trusted later.
-        let mut refreshed_endpoints = HashSet::new();
-        metrics.record_phase_latency("update_explored_endpoints_probe", probe_start.elapsed());
-        for probe in &exploration_results {
-            metrics
-                .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
-            if let Some(duration) = probe.failure_context_load {
-                metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
-            }
-        }
+        });
 
+        // Conditional updates use the probe's report version. First inserts
+        // and remediation also need the endpoint's current row.
+        let current_report_addresses = exploration_results
+            .iter()
+            .filter(|probe| {
+                probe.endpoint.last_explored.is_none()
+                    || probe
+                        .result
+                        .as_ref()
+                        .is_err_and(|failure| failure.error.is_redfish())
+            })
+            .map(|probe| probe.endpoint.target.ip())
+            .collect::<Vec<_>>();
+        let current_reports = if current_report_addresses.is_empty() {
+            HashMap::new()
+        } else {
+            let reports = db::explored_endpoints::find_by_ips(
+                &self.database_connection,
+                current_report_addresses,
+            )
+            .await?
+            .into_iter()
+            .map(|report| (report.address, report))
+            .collect::<HashMap<_, _>>();
+            exploration_results.retain(|probe| {
+                probe.endpoint.last_explored.is_some()
+                    || !reports.contains_key(&probe.endpoint.target.ip())
+            });
+            reports
+        };
+
+        metrics.record_update_explored_endpoints_count("insert_endpoint_attempts", 0);
+        metrics.record_update_explored_endpoints_count("endpoint_report_update_attempts", 0);
+        metrics.record_update_explored_endpoints_count("endpoint_error_update_attempts", 0);
+        metrics.record_update_explored_endpoints_count("firmware_version_update_attempts", 0);
+        metrics.record_update_explored_endpoints_count("redfish_remediation_candidates", 0);
+        if exploration_results.is_empty() {
+            return Ok(ExploredThisRun::default());
+        }
         if exploration_results.iter().any(|probe| probe.result.is_ok()) {
             let firmware = self
                 .endpoint_exploration_service
@@ -1924,14 +2055,25 @@ impl SiteExplorer {
                 enrich_endpoint_exploration_report(report, &firmware);
             }
         }
+        // Any transaction touching multiple explored_endpoints needs to sort them the same way to
+        // avoid deadlocks: sort by IP.
+        exploration_results.sort_by_key(|result| result.endpoint.target.ip());
+        let probed_endpoints: HashSet<IpAddr> = exploration_results
+            .iter()
+            .map(|result| result.endpoint.target.ip())
+            .collect();
+        // An endpoint counts as refreshed once the database accepts its
+        // report, so a report rejected as stale is not trusted later.
+        let mut refreshed_endpoints = HashSet::new();
+        for probe in &exploration_results {
+            metrics
+                .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
+            if let Some(duration) = probe.failure_context_load {
+                metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
+            }
+        }
 
-        // All subtasks finished. We now update the database
         let persist_start = Instant::now();
-        metrics.record_update_explored_endpoints_count("insert_endpoint_attempts", 0);
-        metrics.record_update_explored_endpoints_count("endpoint_report_update_attempts", 0);
-        metrics.record_update_explored_endpoints_count("endpoint_error_update_attempts", 0);
-        metrics.record_update_explored_endpoints_count("firmware_version_update_attempts", 0);
-        metrics.record_update_explored_endpoints_count("redfish_remediation_candidates", 0);
         // Commit the whole batch before dispatching remediation. A later write
         // failure must roll back earlier reports and request clearing, since it
         // also discards the remediation collected for them.
@@ -1944,7 +2086,9 @@ impl SiteExplorer {
         let mut firmware_version_update_attempts = 0;
 
         for EndpointExplorationTaskResult {
-            endpoint, result, ..
+            mut endpoint,
+            result,
+            ..
         } in exploration_results
         {
             let address = endpoint.target.ip();
@@ -1997,7 +2141,7 @@ impl SiteExplorer {
                 }
             }
 
-            match endpoint.last_explored {
+            match &endpoint.last_explored {
                 Some(explored) => {
                     let old_version = explored.report_version;
                     let old_report = &explored.report;
@@ -2062,8 +2206,9 @@ impl SiteExplorer {
                     }
                 }
                 None => {
-                    let should_pause_ingestion_and_poweron =
-                        pause_ingestion_and_poweron(index.expected(), &endpoint.iface.mac_address);
+                    let should_pause_ingestion_and_poweron = pause_ingestion_and_poweron(
+                        index.expected_by_mac(&endpoint.iface.mac_address),
+                    );
                     let has_fresh_inventory = result.is_ok();
                     let report = result.unwrap_or_else(EndpointExplorationReport::from);
                     if has_fresh_inventory {
@@ -2087,9 +2232,9 @@ impl SiteExplorer {
                         refreshed_endpoints.insert(address);
                     }
 
-                    let power_shelf_manual_ingestion = endpoint
-                        .expected
-                        .is_some_and(|v| matches!(v, ExpectedEntity::PowerShelf(_)));
+                    let power_shelf_manual_ingestion = index
+                        .matched_expected(&address)
+                        .is_some_and(|v| matches!(v.as_ref(), ExpectedEntity::PowerShelf(_)));
 
                     if power_shelf_manual_ingestion
                         || db::machine_interface::is_bmc_ingested(txn.as_pgconn(), address).await?
@@ -2106,6 +2251,16 @@ impl SiteExplorer {
 
             // We wait until the end to add it to redfish_errors so we can move endpoint safely
             if let Some(e) = redfish_error {
+                endpoint.last_explored = current_reports.get(&address).cloned();
+                endpoint.pause_ingestion_and_poweron = endpoint.last_explored.as_ref().map_or_else(
+                    || {
+                        pause_ingestion_and_poweron(
+                            index.expected_by_mac(&endpoint.iface.mac_address),
+                        )
+                    },
+                    |current| current.pause_ingestion_and_poweron,
+                );
+                endpoint.expected = index.matched_expected(&address).cloned();
                 redfish_errors.push((e, endpoint));
             }
         }
@@ -2187,13 +2342,17 @@ impl SiteExplorer {
 
     pub async fn handle_redfish_error(
         &self,
-        endpoint: &Endpoint<'_>,
+        endpoint: &Endpoint,
         metrics: &mut SiteExplorationMetrics,
         error: &EndpointExplorationError,
     ) {
         // Check if remediation is paused for this endpoint first.
         // New endpoints haven't been explored yet, so pause_remediation defaults to false
-        if endpoint.last_explored.is_some_and(|e| e.pause_remediation) {
+        if endpoint
+            .last_explored
+            .as_ref()
+            .is_some_and(|e| e.pause_remediation)
+        {
             tracing::info!(
                 %endpoint,
                 %error,
@@ -2203,7 +2362,7 @@ impl SiteExplorer {
         }
 
         // If site explorer can't log in, there's nothing we can do.
-        if !self.bmc_client.have_credentials(endpoint.iface).await {
+        if !self.bmc_client.have_credentials(&endpoint.iface).await {
             return;
         }
 
@@ -2243,7 +2402,10 @@ impl SiteExplorer {
 
         // Power on machine endpoints in the initial preingestion state automatically unless ingestion was explicitly paused.
         if matches!(*endpoint.preingestion_state(), PreingestionState::Initial)
-            && matches!(endpoint.expected, Some(ExpectedEntity::Machine(_)))
+            && matches!(
+                endpoint.expected.as_deref(),
+                Some(ExpectedEntity::Machine(_))
+            )
             && !endpoint.pause_ingestion_and_poweron
             && let Ok(power_state) = self.redfish_get_power_state(endpoint).await
             && !matches!(power_state, PowerState::On)
@@ -2271,6 +2433,7 @@ impl SiteExplorer {
         let time_since_redfish_reboot = start.signed_duration_since(
             endpoint
                 .last_explored
+                .as_ref()
                 .and_then(|e| e.last_redfish_reboot)
                 .unwrap_or_default(),
         );
@@ -2282,6 +2445,7 @@ impl SiteExplorer {
         let time_since_redfish_bmc_reset = start.signed_duration_since(
             endpoint
                 .last_explored
+                .as_ref()
                 .and_then(|e| e.last_redfish_bmc_reset)
                 .max(recent_bmc_resets.redfish)
                 .unwrap_or_default(),
@@ -2289,6 +2453,7 @@ impl SiteExplorer {
         let time_since_ipmitool_bmc_reset = start.signed_duration_since(
             endpoint
                 .last_explored
+                .as_ref()
                 .and_then(|e| e.last_ipmitool_bmc_reset)
                 .max(recent_bmc_resets.ipmitool)
                 .unwrap_or_default(),
@@ -2369,7 +2534,7 @@ impl SiteExplorer {
         Ok(())
     }
 
-    pub async fn ipmitool_reset_bmc(&self, endpoint: &Endpoint<'_>) -> SiteExplorerResult<()> {
+    pub async fn ipmitool_reset_bmc(&self, endpoint: &Endpoint) -> SiteExplorerResult<()> {
         tracing::info!(
             bmc_ip_address = %endpoint.target.ip(),
             "SiteExplorer is initiating a cold BMC reset through IPMI"
@@ -2377,7 +2542,7 @@ impl SiteExplorer {
 
         match self
             .bmc_client
-            .ipmitool_reset_bmc(endpoint.target, endpoint.iface)
+            .ipmitool_reset_bmc(endpoint.target, &endpoint.iface)
             .await
         {
             Ok(_) => {
@@ -2422,7 +2587,7 @@ impl SiteExplorer {
         Ok(())
     }
 
-    pub async fn redfish_reset_bmc(&self, endpoint: &Endpoint<'_>) -> SiteExplorerResult<()> {
+    pub async fn redfish_reset_bmc(&self, endpoint: &Endpoint) -> SiteExplorerResult<()> {
         tracing::info!(
             bmc_ip_address = %endpoint.target.ip(),
             "SiteExplorer is initiating a BMC reset through Redfish"
@@ -2431,8 +2596,11 @@ impl SiteExplorer {
             .bmc_client
             .redfish_reset_bmc(
                 endpoint.target,
-                endpoint.iface,
-                endpoint.last_explored.map(|explored| &explored.report),
+                &endpoint.iface,
+                endpoint
+                    .last_explored
+                    .as_ref()
+                    .map(|explored| &explored.report),
                 None,
             )
             .await
@@ -2468,15 +2636,15 @@ impl SiteExplorer {
         }
     }
 
-    async fn redfish_get_power_state(
-        &self,
-        endpoint: &Endpoint<'_>,
-    ) -> SiteExplorerResult<PowerState> {
+    async fn redfish_get_power_state(&self, endpoint: &Endpoint) -> SiteExplorerResult<PowerState> {
         self.bmc_client
             .redfish_get_power_state(
                 endpoint.target,
-                endpoint.iface,
-                endpoint.last_explored.map(|explored| &explored.report),
+                &endpoint.iface,
+                endpoint
+                    .last_explored
+                    .as_ref()
+                    .map(|explored| &explored.report),
             )
             .await
             .map(site_power_state)
@@ -2488,7 +2656,7 @@ impl SiteExplorer {
 
     async fn redfish_power(
         &self,
-        endpoint: &Endpoint<'_>,
+        endpoint: &Endpoint,
         action: ResetType,
     ) -> SiteExplorerResult<()> {
         let is_reboot = action == ResetType::ForceRestart;
@@ -2496,8 +2664,11 @@ impl SiteExplorer {
         self.bmc_client
             .redfish_power_control(
                 endpoint.target,
-                endpoint.iface,
-                endpoint.last_explored.map(|explored| &explored.report),
+                &endpoint.iface,
+                endpoint
+                    .last_explored
+                    .as_ref()
+                    .map(|explored| &explored.report),
                 action,
             )
             .await
@@ -2515,10 +2686,10 @@ impl SiteExplorer {
         Ok(())
     }
 
-    pub async fn is_viking_bmc(&self, endpoint: &Endpoint<'_>) -> bool {
+    pub async fn is_viking_bmc(&self, endpoint: &Endpoint) -> bool {
         match self
             .bmc_client
-            .is_viking(endpoint.target, endpoint.iface)
+            .is_viking(endpoint.target, &endpoint.iface)
             .await
         {
             Ok(is_viking) => is_viking,
@@ -2532,7 +2703,7 @@ impl SiteExplorer {
             }
         }
     }
-    pub async fn clear_nvram(&self, endpoint: &Endpoint<'_>) -> SiteExplorerResult<()> {
+    pub async fn clear_nvram(&self, endpoint: &Endpoint) -> SiteExplorerResult<()> {
         tracing::info!(
             bmc_ip_address = %endpoint.target.ip(),
             "Site explorer is clearing NVRAM through Redfish"
@@ -2541,8 +2712,11 @@ impl SiteExplorer {
         self.bmc_client
             .clear_nvram(
                 endpoint.target,
-                endpoint.iface,
-                endpoint.last_explored.map(|explored| &explored.report),
+                &endpoint.iface,
+                endpoint
+                    .last_explored
+                    .as_ref()
+                    .map(|explored| &explored.report),
             )
             .await
             .map_err(|err| {
@@ -3066,13 +3240,8 @@ pub async fn get_machine_state_by_bmc_ip(
     Ok(state)
 }
 
-fn pause_ingestion_and_poweron(
-    expected_machines_by_mac: &HashMap<MacAddress, ExpectedEntity>,
-    mac_address: &mac_address::MacAddress,
-) -> bool {
-    if let Some(ExpectedEntity::Machine(expected_machine)) =
-        expected_machines_by_mac.get(mac_address)
-    {
+fn pause_ingestion_and_poweron(expected: Option<&ExpectedEntity>) -> bool {
+    if let Some(ExpectedEntity::Machine(expected_machine)) = expected {
         return expected_machine
             .data
             .default_pause_ingestion_and_poweron
