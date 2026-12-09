@@ -3115,8 +3115,11 @@ impl PreingestionManagerStatic {
                 .await??;
             }
             BfbPlatformPowercyclePhase::WaitingForDpuBmc => {
-                match self.bmc_answers(address).await {
-                    Ok(()) if post_install => {
+                // The fixed port, not the DPU's machine interface, so a DPU whose
+                // interface is gone still reaches validate_bfb_target to be rejected.
+                let dpu_addr = std::net::SocketAddr::new(address, 443);
+                match self.bmc_connector.anonymous_service_root(dpu_addr).await {
+                    Ok(_) if post_install => {
                         // Guard completion against a probe answered by a different device.
                         if self
                             .validate_bfb_target(endpoint, *host_bmc_ip)
@@ -3146,7 +3149,7 @@ impl PreingestionManagerStatic {
                         })
                         .await??;
                     }
-                    Ok(()) => {
+                    Ok(_) => {
                         tracing::info!(bmc_ip_address = %address, "DPU BMC online after host power-cycle, starting BFB copy");
                         self.start_bfb_copy(endpoint, *host_bmc_ip).await?;
                     }

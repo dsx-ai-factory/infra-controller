@@ -53,7 +53,9 @@ impl PlatformError {
     ///
     /// 401 and 403 are authentication failures the runtime may retry after a
     /// credential refresh, except a 403 whose `@Message.ExtendedInfo` reports
-    /// `PasswordChangeRequired`, which a refresh cannot clear. Every other
+    /// `PasswordChangeRequired`, which a refresh cannot clear. A 403 whose body
+    /// says the request is not licensed came with valid credentials, so it is
+    /// a BMC error, which must not count toward lockout. Every other
     /// status, including 409, keeps the first `@Message.ExtendedInfo` entry,
     /// falling back to the top-level `code`/`message`, then the raw body;
     /// drivers that know a status means "already in the requested state"
@@ -61,7 +63,7 @@ impl PlatformError {
     pub fn from_http_response(status: u16, body: &str) -> Self {
         match status {
             401 => Self::Auth(AuthError::InvalidCredentials),
-            403 => Self::Auth(
+            403 if !not_licensed(body) => Self::Auth(
                 password_change_required(body).unwrap_or(AuthError::InsufficientPrivilege),
             ),
             status => {
@@ -74,6 +76,12 @@ impl PlatformError {
             }
         }
     }
+}
+
+/// Whether a 403 body says the BMC refused an unlicensed request, in any
+/// capitalization.
+fn not_licensed(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("not licensed")
 }
 
 /// The `PasswordChangeRequired` entry of a 403 body, whose first message
@@ -181,6 +189,17 @@ mod tests {
                 status: 400,
                 message_id: Some("Base.1.0.ResourceInUse".to_string()),
                 message: "resource is busy".to_string(),
+            }
+        );
+        assert_eq!(
+            PlatformError::from_http_response(
+                403,
+                r#"{"error":{"code":"Base.1.10.GeneralError","message":"Not licensed to perform this request."}}"#
+            ),
+            PlatformError::Bmc {
+                status: 403,
+                message_id: Some("Base.1.10.GeneralError".to_string()),
+                message: "Not licensed to perform this request.".to_string(),
             }
         );
         assert_eq!(
