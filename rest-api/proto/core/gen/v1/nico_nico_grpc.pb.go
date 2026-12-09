@@ -598,6 +598,14 @@ const (
 // ForgeClient is the client API for Forge service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 type ForgeClient interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(ctx context.Context, in *VersionRequest, opts ...grpc.CallOption) (*BuildInfo, error)
@@ -822,7 +830,8 @@ type ForgeClient interface {
 	GetAllDomains(ctx context.Context, in *GetAllDomainsRequest, opts ...grpc.CallOption) (*GetAllDomainsResponse, error)
 	// Get metadata for a specific DNS domain
 	GetAllDomainMetadata(ctx context.Context, in *DomainMetadataRequest, opts ...grpc.CallOption) (*DomainMetadataResponse, error)
-	// Power Control
+	// Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+	// force deletion, before changing boot settings, approving updates, or rebooting.
 	InvokeInstancePower(ctx context.Context, in *InstancePowerRequest, opts ...grpc.CallOption) (*InstancePowerResult, error)
 	ForgeAgentControl(ctx context.Context, in *ForgeAgentControlRequest, opts ...grpc.CallOption) (*ForgeAgentControlResponse, error)
 	// PRIVILEGED: Creates a new machine from nothing.
@@ -948,17 +957,31 @@ type ForgeClient interface {
 	// The attached-Instance override removes the attached Instance control-plane
 	// record without first requesting a graceful workload shutdown. Force-delete
 	// cleanup may forcibly restart the host.
-	// By default, cleanup does not wait for DPU network acknowledgement. Set
-	// wait_for_instance_dpu to request Admin networking when an Instance exists
-	// and retain the records until every attached DPU acknowledges it. While
-	// waiting, return all_done=false; poll to finish deletion. An unreachable DPU
-	// can block an opted-in deletion indefinitely, and omitting the option on a
-	// retry does not cancel an already-recorded wait.
+	// By default, retained Service VPC endpoints defer deletion until the machine
+	// controller observes placement withdrawal, current DPU network configuration,
+	// and ServiceChain isolation for every endpoint DPU. The Instance and its
+	// allocations remain retained before ForceDeletion while cleanup and active
+	// DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+	// every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+	// A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+	// unless allow_delete_with_orphaned_dpf_crds is set.
+	// Without retained Service VPC endpoints, cleanup does not wait for DPU network
+	// acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+	// when an Instance exists to require every attached DPU to acknowledge Admin
+	// networking. It also applies when allowing orphaned DPF resources.
+	// While cleanup or acknowledgement is pending, return all_done=false; callers
+	// must poll to finish deletion. Unavailable DPUs or DPF observers can block
+	// Service VPC cleanup indefinitely. An unavailable DPU can also block the
+	// optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+	// does not cancel an already-recorded wait.
 	// Only servers supporting this option enforce the recorded wait. An older
 	// server can complete cleanup without acknowledgement, including on a retry.
-	// The request remains in ForceDeletion across API restarts and cannot be canceled.
-	// Returning to Admin stops tenant networking through the DPUs, but does not shut
-	// down or wipe the tenant's operating system. A later PXE boot runs discovery again.
+	// Pending deletion survives API restarts and cannot be canceled. A later poll
+	// enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+	// Acknowledging Admin networking does not confirm Service VPC endpoint
+	// withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+	// bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+	// tenant's operating system. A later PXE boot runs discovery again.
 	//
 	// Due to the not well defined state that hosts are in after calling this command,
 	// it should not be used by Tenants or Site Providers to release instances. Those
@@ -1026,8 +1049,11 @@ type ForgeClient interface {
 	// Trigger a reset of a managed host: tear down its Instance and DPF
 	// resources, then re-ingest it from DPU discovery.
 	// With an Instance present, retain it and its network resources until every
-	// DPU attached to the host acknowledges Admin networking. An unreachable DPU
-	// keeps the reset waiting; hosts without an Instance skip this network wait.
+	// DPU attached to the host acknowledges Admin networking and retained Service
+	// VPC endpoints complete placement withdrawal, required network acknowledgements,
+	// and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+	// keep the reset waiting indefinitely. Hosts without an Instance skip this
+	// network wait.
 	TriggerManagedHostReset(ctx context.Context, in *ManagedHostResetRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// List managed hosts waiting for reset
 	ListManagedHostsWaitingForReset(ctx context.Context, in *ManagedHostResetListRequest, opts ...grpc.CallOption) (*ManagedHostResetListResponse, error)
@@ -1197,7 +1223,6 @@ type ForgeClient interface {
 	CreateNvLinkDomain(ctx context.Context, in *CreateNvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error)
 	// Declarations without controller state are removed immediately. In Created or Discovering,
 	// the controller removes the domain and releases its positions on reconciliation.
-	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
 	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
 	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
@@ -1224,6 +1249,8 @@ type ForgeClient interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(ctx context.Context, in *AttestQuoteRequest, opts ...grpc.CallOption) (*AttestQuoteResponse, error)
 	//
 	// InstanceType
@@ -7586,6 +7613,14 @@ func (c *forgeClient) RemoveExternalValidationHold(ctx context.Context, in *Remo
 // ForgeServer is the server API for Forge service.
 // All implementations should embed UnimplementedForgeServer
 // for forward compatibility.
+//
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 type ForgeServer interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(context.Context, *VersionRequest) (*BuildInfo, error)
@@ -7810,7 +7845,8 @@ type ForgeServer interface {
 	GetAllDomains(context.Context, *GetAllDomainsRequest) (*GetAllDomainsResponse, error)
 	// Get metadata for a specific DNS domain
 	GetAllDomainMetadata(context.Context, *DomainMetadataRequest) (*DomainMetadataResponse, error)
-	// Power Control
+	// Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+	// force deletion, before changing boot settings, approving updates, or rebooting.
 	InvokeInstancePower(context.Context, *InstancePowerRequest) (*InstancePowerResult, error)
 	ForgeAgentControl(context.Context, *ForgeAgentControlRequest) (*ForgeAgentControlResponse, error)
 	// PRIVILEGED: Creates a new machine from nothing.
@@ -7936,17 +7972,31 @@ type ForgeServer interface {
 	// The attached-Instance override removes the attached Instance control-plane
 	// record without first requesting a graceful workload shutdown. Force-delete
 	// cleanup may forcibly restart the host.
-	// By default, cleanup does not wait for DPU network acknowledgement. Set
-	// wait_for_instance_dpu to request Admin networking when an Instance exists
-	// and retain the records until every attached DPU acknowledges it. While
-	// waiting, return all_done=false; poll to finish deletion. An unreachable DPU
-	// can block an opted-in deletion indefinitely, and omitting the option on a
-	// retry does not cancel an already-recorded wait.
+	// By default, retained Service VPC endpoints defer deletion until the machine
+	// controller observes placement withdrawal, current DPU network configuration,
+	// and ServiceChain isolation for every endpoint DPU. The Instance and its
+	// allocations remain retained before ForceDeletion while cleanup and active
+	// DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+	// every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+	// A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+	// unless allow_delete_with_orphaned_dpf_crds is set.
+	// Without retained Service VPC endpoints, cleanup does not wait for DPU network
+	// acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+	// when an Instance exists to require every attached DPU to acknowledge Admin
+	// networking. It also applies when allowing orphaned DPF resources.
+	// While cleanup or acknowledgement is pending, return all_done=false; callers
+	// must poll to finish deletion. Unavailable DPUs or DPF observers can block
+	// Service VPC cleanup indefinitely. An unavailable DPU can also block the
+	// optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+	// does not cancel an already-recorded wait.
 	// Only servers supporting this option enforce the recorded wait. An older
 	// server can complete cleanup without acknowledgement, including on a retry.
-	// The request remains in ForceDeletion across API restarts and cannot be canceled.
-	// Returning to Admin stops tenant networking through the DPUs, but does not shut
-	// down or wipe the tenant's operating system. A later PXE boot runs discovery again.
+	// Pending deletion survives API restarts and cannot be canceled. A later poll
+	// enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+	// Acknowledging Admin networking does not confirm Service VPC endpoint
+	// withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+	// bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+	// tenant's operating system. A later PXE boot runs discovery again.
 	//
 	// Due to the not well defined state that hosts are in after calling this command,
 	// it should not be used by Tenants or Site Providers to release instances. Those
@@ -8014,8 +8064,11 @@ type ForgeServer interface {
 	// Trigger a reset of a managed host: tear down its Instance and DPF
 	// resources, then re-ingest it from DPU discovery.
 	// With an Instance present, retain it and its network resources until every
-	// DPU attached to the host acknowledges Admin networking. An unreachable DPU
-	// keeps the reset waiting; hosts without an Instance skip this network wait.
+	// DPU attached to the host acknowledges Admin networking and retained Service
+	// VPC endpoints complete placement withdrawal, required network acknowledgements,
+	// and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+	// keep the reset waiting indefinitely. Hosts without an Instance skip this
+	// network wait.
 	TriggerManagedHostReset(context.Context, *ManagedHostResetRequest) (*emptypb.Empty, error)
 	// List managed hosts waiting for reset
 	ListManagedHostsWaitingForReset(context.Context, *ManagedHostResetListRequest) (*ManagedHostResetListResponse, error)
@@ -8185,7 +8238,6 @@ type ForgeServer interface {
 	CreateNvLinkDomain(context.Context, *CreateNvLinkDomainRequest) (*NvLinkDomain, error)
 	// Declarations without controller state are removed immediately. In Created or Discovering,
 	// the controller removes the domain and releases its positions on reconciliation.
-	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
 	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
 	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
@@ -8212,6 +8264,8 @@ type ForgeServer interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(context.Context, *AttestQuoteRequest) (*AttestQuoteResponse, error)
 	//
 	// InstanceType

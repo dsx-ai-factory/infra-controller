@@ -95,7 +95,7 @@ pub const DEFAULT_DPU_NUM_OF_VFS: u32 = 16;
 /// BF3 GB200 uses this pool for validation but emits fixed `PF_TOTAL_SF=128`; Astra derives its
 /// capacity from managed endpoints and fixed allocations instead.
 pub const DEFAULT_PF_TOTAL_SF_RESERVED: u32 = 30;
-/// Default operator-declared SF ceiling per parent PF for BF3 and generic BF4.
+/// Default operator-declared SF ceiling per parent PF for BF3, generic BF4, and Astra.
 pub const DEFAULT_MAX_SF_PER_PF: u32 = 126;
 // Keep direct SDK validation aligned with api-core's general BlueField provisioning bound without
 // coupling this lightweight crate to the complete API configuration model.
@@ -135,9 +135,10 @@ pub struct InitDpfResourcesConfig {
     pub(crate) flavor_name: String,
     /// Service templates and configs for M4 DPUDeployment.
     /// When empty, `default_services()` is used automatically.
-    /// BF4 Astra rejects consumers of SF NADs declared in these services when
-    /// absent from the effective service chains. Namespace-qualified local
-    /// references are checked during SDK initialization.
+    /// Direct consumers of SF NADs declared in these services add one SF each when
+    /// absent from the effective service chains. Fixed service-VPC DHCP listeners
+    /// are included in slot demand.
+    /// Namespace-qualified local references are counted during SDK initialization.
     pub(crate) services: Vec<ServiceDefinition>,
 
     /// Number of hardware VFs provisioned per DPU PF for BF3 and generic BF4.
@@ -154,7 +155,8 @@ pub struct InitDpfResourcesConfig {
     pub(crate) pf_total_sf_reserved: u32,
     /// Managed SF capacity not represented in [`interfaces`](Self::interfaces).
     /// Added to calculated BF3/generic-BF4 capacity when intercept bridging is configured;
-    /// otherwise it consumes the unchanged legacy pool. BF4 Astra rejects a non-zero value.
+    /// otherwise it consumes the unchanged legacy pool. BF4 Astra adds it to its calculated
+    /// commitment and validates that total against `max_sf_per_pf`.
     pub(crate) additional_managed_sf: u32,
     /// NICo-managed service-VPC slots wired from HBN to dedicated OVS bridges.
     pub(crate) service_vpc_slots: crate::ServiceVpcSlots,
@@ -163,7 +165,9 @@ pub struct InitDpfResourcesConfig {
     pub(crate) max_active_service_vpc_interfaces_per_dpu: u32,
     /// Operator-declared SF ceiling per parent PF (default 126, positive when slots are enabled).
     /// BF3/generic BF4 ignore it with zero slots; GB200 retains its fixed 128-SF ceiling.
-    /// Astra does not use this field; a ceiling does not establish physical BAR qualification.
+    /// Astra applies it when slots, independent headroom, or direct local SF demand are nonzero,
+    /// at 16 MiB per SF per PF.
+    /// A ceiling does not establish physical BAR qualification.
     pub(crate) max_sf_per_pf: u32,
     /// Enables deployment-scoped DPUServiceInterface names and node selectors.
     /// False preserves the legacy global resource naming and selector mode for
@@ -333,6 +337,39 @@ pub struct DpuMismatch {
     /// `<namespace>-bf-bundle-<sha256>.bfb`); for a BlueFieldSoftware-based one
     /// it is the expected BlueFieldSoftware CR name.
     pub target_source: String,
+    /// Observed BFB basename or BlueFieldSoftware CR name; `None` means absent.
+    pub(crate) current_source: Option<String>,
+    /// Expected concrete flavor; templates have no directly comparable flavor.
+    pub(crate) target_flavor: Option<String>,
+    /// Flavor recorded in the DPU's creation spec.
+    pub(crate) current_flavor: String,
+}
+
+impl std::fmt::Display for DpuMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source_mismatch = self.current_source.as_deref() != Some(&self.target_source);
+        if source_mismatch {
+            write!(
+                f,
+                "expected provisioning source {}, found {}",
+                self.target_source,
+                self.current_source.as_deref().unwrap_or("<missing>")
+            )?;
+        }
+        if let Some(expected) = &self.target_flavor
+            && *expected != self.current_flavor
+        {
+            if source_mismatch {
+                write!(f, "; ")?;
+            }
+            write!(
+                f,
+                "expected dpuFlavor {expected}, found {}",
+                self.current_flavor
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Service type for configPorts (DPUServiceConfiguration).
@@ -381,6 +418,8 @@ pub enum ServiceConfigPortProtocol {
 pub struct ServiceDefinition {
     /// Service name (e.g. "dts").
     pub name: String,
+    /// Whether DPF includes this service's pods in critical-service readiness. Defaults to false.
+    pub critical: bool,
     /// Whether upgrades wait for DPF's NodeEffect gate. Defaults to true when omitted.
     pub apply_node_effect: Option<bool>,
     /// Helm chart repository URL.
@@ -872,61 +911,67 @@ pub struct DetachedDpuServiceChainDefinition {
     pub service_mtu: i64,
 }
 
-/// Correlates remote observations with one management DPUCluster UID.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DpuClusterIdentity {
-    /// Management namespace containing the DPUCluster.
-    pub namespace: String,
-    /// Management DPUCluster name.
-    pub name: String,
-    /// UID of the DPUCluster whose remote resources may be observed.
-    pub uid: String,
+impl DetachedDpuServiceChainDefinition {
+    /// Builds the shared registration and attachment chain definition so both controllers require
+    /// identical service/ordinal/slot selectors, ports, and MTU.
+    ///
+    /// Callers must validate the provisioned slot and use current committed exclusions before
+    /// publishing or observing the returned definition.
+    pub fn for_service_vpc(
+        service_id: ExtensionServiceId,
+        namespace: &str,
+        interface_ordinal: u32,
+        slot: u32,
+        selector_version: Option<ConfigVersion>,
+        excluded_dpu_ids: Vec<DpuMachineId>,
+    ) -> Self {
+        use model::extension_service::{
+            DPF_HELM_CHART_INTERFACE_ORDINAL_LABEL, DPF_HELM_CHART_OWNER_LABEL,
+            DPF_HELM_CHART_PLACEMENT_LABEL_VALUE, DPF_HELM_CHART_SERVICE_VPC_SLOT_LABEL,
+            DpfHelmChartIdentity,
+        };
+
+        let identity = DpfHelmChartIdentity::from_service_id(service_id);
+        let labels = BTreeMap::from([
+            (
+                DPF_HELM_CHART_OWNER_LABEL.to_owned(),
+                service_id.to_string(),
+            ),
+            (
+                DPF_HELM_CHART_INTERFACE_ORDINAL_LABEL.to_owned(),
+                interface_ordinal.to_string(),
+            ),
+            (
+                DPF_HELM_CHART_SERVICE_VPC_SLOT_LABEL.to_owned(),
+                slot.to_string(),
+            ),
+        ]);
+        let generic = BTreeMap::from([(
+            identity.placement_label_key.clone(),
+            DPF_HELM_CHART_PLACEMENT_LABEL_VALUE.to_owned(),
+        )]);
+        let local = BTreeMap::from([(
+            identity.slot_placement_label_key(interface_ordinal, slot),
+            DPF_HELM_CHART_PLACEMENT_LABEL_VALUE.to_owned(),
+        )]);
+        Self {
+            name: identity.slot_chain_name(interface_ordinal, slot),
+            namespace: namespace.to_owned(),
+            labels: labels.clone(),
+            node_selector_labels: local.clone(),
+            excluded_dpu_ids,
+            selector_version,
+            template_labels: labels,
+            interface_selectors: vec![generic, local],
+            service_mtu: crate::SERVICE_VPC_MTU,
+        }
+    }
 }
 
-/// Records the remote Node incarnation that callers retain before enabling per-DPU ServiceChain creation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceVpcNodeIdentity {
-    /// Management DPUCluster incarnation serving this Node.
-    pub cluster: DpuClusterIdentity,
-    /// Remote Node name established from the management DPU mapping.
-    pub name: String,
-    /// Remote Node UID that subsequent convergence and withdrawal observations must match.
-    pub uid: String,
-}
-
-/// Selects whether an observation checks current ServiceChain configuration or acknowledged withdrawal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServiceVpcChainIntent {
-    /// Requires one current, reconciled ServiceChain on the retained Node.
-    Active,
-    /// Requires an acknowledged exclusion followed by authoritative ServiceChain absence.
-    Retiring,
-}
-
-/// Correlates chain evidence with the caller's persisted attachment, endpoint and configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceVpcChainRequestContext {
-    /// Server-owned attachment identity retained through termination.
-    pub attachment_id: uuid::Uuid,
-    /// InstanceServiceInterfaceConfig.internal_uuid for the endpoint being observed.
-    pub internal_uuid: uuid::Uuid,
-    /// Registered extension service that owns the chain.
-    pub service_id: ExtensionServiceId,
-    /// Zero-based registered service-interface ordinal.
-    pub interface_ordinal: u32,
-    /// Fixed local service-VPC slot selected for this endpoint.
-    pub slot_index: u32,
-    /// Persisted DPU identity for this endpoint.
-    pub dpu_id: DpuMachineId,
-    /// Version of the instance's complete extension-services configuration.
-    pub extension_services_config_version: ConfigVersion,
-    /// Version of the instance network configuration containing this endpoint.
-    pub network_config_version: ConfigVersion,
-    /// Committed extension_service_chain_selectors.version used by the requested definition.
-    pub selector_version: ConfigVersion,
-    /// Persisted activation or retirement desire for this observation.
-    pub intent: ServiceVpcChainIntent,
-}
+pub use model::extension_service::service_vpc::{
+    DpuClusterIdentity, ServiceVpcChainIntent, ServiceVpcChainRequestContext,
+    ServiceVpcNodeIdentity, ServiceVpcResourceObservation,
+};
 
 /// Supplies committed selector desire and a retained Node identity for one chain observation.
 #[derive(Debug, Clone)]
@@ -939,23 +984,6 @@ pub struct ServiceVpcChainRequest {
     pub node: ServiceVpcNodeIdentity,
     /// Previously observed cleanup bypass, retained by the caller until administrative recovery.
     pub cleanup_bypass_observed: bool,
-}
-
-/// Records the identity and generation used by a chain observation without retaining a raw spec.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceVpcResourceObservation {
-    /// Namespace containing the observed resource.
-    pub namespace: String,
-    /// Observed Kubernetes name.
-    pub name: String,
-    /// Observed Kubernetes UID.
-    pub uid: String,
-    /// Current metadata.generation used when checking condition acknowledgements.
-    pub generation: i64,
-    /// Resource version of this exact API observation.
-    pub resource_version: String,
-    /// Whether Kubernetes has accepted deletion of this resource.
-    pub is_deleting: bool,
 }
 
 /// Distinguishes usable chain evidence from pending, stale and failed observations without changing lifecycle state.
@@ -1010,6 +1038,17 @@ pub struct ServiceVpcChainObservation {
     /// Static diagnostic for a non-`ReadFailure` state, when applicable.
     /// `ReadFailure` retains its original error in `state` instead.
     pub reason: Option<&'static str>,
+}
+
+/// Captures one DPUDevice revision so placement can be fenced against withdrawal and replacement.
+#[derive(Debug, Clone)]
+pub struct DpuDevicePlacementObservation {
+    /// Exact DPUDevice identity and revision that may be patched or used as readback evidence.
+    pub resource: ServiceVpcResourceObservation,
+    /// Complete declared remote Node labels, including labels belonging to other controllers.
+    pub node_labels: BTreeMap<String, String>,
+    /// Instance and configuration versions stamped by the last NICo placement patch.
+    pub config_version: Option<String>,
 }
 
 /// Fences a Kubernetes write to the exact observed object and resource version.
@@ -1234,10 +1273,24 @@ pub struct DpuNodeInfo {
     pub node_id: String,
     /// BMC IP of the host.
     pub host_bmc_ip: IpAddr,
+    /// Caller-defined identifier for the host machine.
+    /// Passed through to the labeler for resource labels.
+    pub host_machine_id: String,
     /// Identifiers of each device attached to this node.
     pub device_ids: Vec<String>,
     /// Deployment type for the DPUs on this node — used to look up deployment-specific labels.
     pub deployment_type: DpuDeploymentType,
+}
+
+/// The entry of `status.conditions` whose status changed most recently, whatever that status is,
+/// or `None` when DPF has set no condition.
+pub(crate) fn latest_condition(status: &DpuStatus) -> Option<Condition> {
+    status
+        .conditions
+        .iter()
+        .flatten()
+        .max_by_key(|condition| &condition.last_transition_time)
+        .cloned()
 }
 
 /// A lifecycle phase and any terminal failure details from the same DPU CR observation.
@@ -1245,6 +1298,8 @@ pub struct DpuNodeInfo {
 pub struct DpuPhaseObservation {
     /// Actionable lifecycle phase; a deletion timestamp overrides the reported status.
     pub phase: DpuPhase,
+    /// The condition DPF changed last, or `None` for a DPU that has none or is being deleted.
+    pub latest_condition: Option<Condition>,
     /// Diagnostic context present only for a non-terminating DPU in the `Error` phase.
     pub failure: Option<DpuFailureObservation>,
 }
@@ -1362,12 +1417,21 @@ impl From<DpuStatusPhase> for DpuPhase {
 pub struct DpuEvent {
     /// Name of the DPU resource.
     pub dpu_name: String,
+    /// Kubernetes UID of the DPU resource, which tells it from a replacement with the same name.
+    pub uid: Option<String>,
     /// DPU device name (DPUDevice CR name; matches operator label dpudevice-name).
     pub device_name: String,
     /// Name of the DPUNode containing this DPU.
     pub node_name: String,
     /// Observed phase.
     pub phase: DpuPhase,
+    /// DPF's own `status.phase`, which `phase` folds into fewer values.
+    pub status_phase: DpuStatusPhase,
+    /// Labels of the DPU resource.
+    pub labels: BTreeMap<String, String>,
+    /// The entry of `status.conditions` whose status changed most recently, whatever that
+    /// status is, or `None` when DPF has set no condition.
+    pub latest_condition: Option<Condition>,
 }
 
 /// Event emitted when a DPU is in the Rebooting phase.

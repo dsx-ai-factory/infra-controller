@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use bmc_drivers::{CatalogError, SelectError};
 use bmc_platform::PlatformError;
 use thiserror::Error;
 
@@ -62,4 +63,18 @@ impl ExploredConnectError {
             },
         }
     }
+}
+
+/// Failure to resolve a BMC's console transport from its exploration report.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum ExploredConsoleSpecError {
+    /// Exploration has not recorded the service root drivers select by.
+    #[error("BMC has no drivers selected until site exploration records its service root")]
+    NoServiceRoot,
+    #[error(transparent)]
+    Select(#[from] SelectError),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
 }

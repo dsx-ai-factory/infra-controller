@@ -23,6 +23,7 @@ impl From<HardwareDispatch> for NicFirmwareDispatchStatus {
                 bmc,
                 last_attempt_at,
                 reconcile_after,
+                first_attempt_at: _,
             } => Origin::InstanceReboot(InstanceReboot {
                 machine_id: Some(machine_id),
                 instance_id: Some(instance_id),
@@ -111,11 +112,13 @@ mod tests {
         );
     }
 
-    /// Preserve the captured route and only the timestamps the reboot controller recorded.
+    /// Status exposes the latest attempt and its reservation even when a retry
+    /// retains an earlier checkpoint for matching BMC logs.
     #[test]
     fn machine_status_projects_instance_reboot_dispatch() {
         #[derive(Default)]
         struct RebootEvidence {
+            first_attempt_at: Option<DateTime<Utc>>,
             last_attempt_at: Option<DateTime<Utc>>,
             reconcile_after: Option<DateTime<Utc>>,
             settled_at: Option<DateTime<Utc>>,
@@ -140,8 +143,9 @@ mod tests {
                 },
             ),
             (
-                "attempt remains unresolved after its saved worker boundary",
+                "retried request reports its latest attempt and saved worker boundary",
                 RebootEvidence {
+                    first_attempt_at: Some(started_at + chrono::Duration::milliseconds(1)),
                     last_attempt_at: Some(attempt),
                     reconcile_after: Some(boundary),
                     port: Some(8443),
@@ -183,6 +187,7 @@ mod tests {
                             machine_interface_id: case.interface_id,
                             ..Default::default()
                         },
+                        first_attempt_at: case.first_attempt_at,
                         last_attempt_at: case.last_attempt_at,
                         reconcile_after: case.reconcile_after,
                     },

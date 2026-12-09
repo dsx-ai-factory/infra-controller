@@ -1,110 +1,16 @@
 ---
-tags: ["unreleased", "deployment", "dpu", "nvlink", "provisioning", "rack-level-administration", "rest-api", "security"]
+tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "provisioning", "rack-level-administration", "rest-api", "security", "telemetry"]
 ---
 
-## NVIDIA Infra Controller v2.4 — unreleased
+## Unreleased changes
 
-These changes are merged into `main` and collected for v2.4. They are not included in [v2.3.0](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.3.0). Review the compatibility and upgrade requirements below before deploying a build that includes them.
-
-<span id="changelog-2026-10-19" />
-<span id="2026-10-19-expected-switch-nvos-declarations--unreleased" />
-
-### Expected Switch NVOS declarations
-
-<span id="2026-10-19-rest-api-compatibility-exception" />
-
-#### REST API compatibility exception
-
-The Expected Switch primary-port change tracked in [issue #7310](https://github.com/dsx-ai-factory/infra-controller/issues/7310) intentionally tightens the REST create and replace-all contracts:
-
-- `POST /v2/org/{org}/nico/expected-switch` requires a non-empty `nvosInterfaces` array.
-- `PUT /v2/org/{org}/nico/expected-switch/all` requires a non-empty `nvosInterfaces` array in every `expectedSwitches` entry. An empty top-level `expectedSwitches` array still clears the inventory.
-
-Omitting a port set or supplying an empty one returns HTTP 400. This is a breaking-change exception: zero-port declarations cannot initialize successfully because Site Explorer no longer fills or overwrites operator-declared NVOS ports. Existing zero-port records are not repaired automatically.
-
-Before deploying this change, update clients and inventory templates to send `nvosInterfaces` entries with `macAddress` and select the primary (eth0) port with `isPrimary: true`. REST defaults the first entry to primary if none is marked; a single port is always primary. For example, the port field can be:
-
-```json
-{
-  "nvosInterfaces": [
-    { "macAddress": "02:00:00:00:00:01", "isPrimary": true }
-  ]
-}
-```
-
-The deprecated `nvosMacAddresses` request field remains accepted but ignored regardless of its JSON value; it does not satisfy the new requirement. This also breaks clients that relied on that field to configure ports. Sending both fields is allowed, but only `nvosInterfaces` takes effect. PATCH requests may omit `nvosInterfaces` to preserve stored ports; an explicit empty array is rejected.
-
-<span id="2026-10-19-client-and-inventory-file-migration" />
-
-#### Client and inventory-file migration
-
-Update automation that uses the old NVOS names:
-
-| Surface | Old name | Replacement and behavior |
-| --- | --- | --- |
-| REST requests | `nvosMacAddresses` | Use `nvosInterfaces` objects with `macAddress` and `isPrimary`. The old field is ignored, including on PATCH; an otherwise valid legacy-only PATCH can succeed without changing ports. |
-| REST responses | `nvosMacAddresses` | Read `nvosInterfaces` for primary selection. Responses still include the deprecated flat `nvosMacAddresses` list; it has not been removed. |
-| `nico-admin-cli expected-switch add` and `update` | `--nvos-mac-address` | Use repeated `--nvos-interface MAC[,primary]` flags. Append `,primary` to the eth0 MAC. The old flag has no alias and is rejected. |
-| `nico-admin-cli expected-switch replace-all` JSON | `nvos_mac_addresses` | Use `nvos_interfaces` objects with `mac_address` and `is_primary`. An old-only file is rejected for missing `nvos_interfaces` before the replacement RPC is sent; it does not clear stored ports. |
-
-The CLI replacement file uses snake_case, not the REST API's camelCase. Its top-level object contains an `expected_switches` array. Each entry requires `bmc_mac_address`, `bmc_username`, `bmc_password`, `switch_serial_number`, and a non-empty `nvos_interfaces` array. For example:
-
-```json
-{
-  "expected_switches": [
-    {
-      "bmc_mac_address": "02:00:00:00:00:10",
-      "bmc_username": "admin",
-      "bmc_password": "REPLACE_WITH_BMC_PASSWORD",
-      "switch_serial_number": "SWITCH-001",
-      "nvos_interfaces": [
-        { "mac_address": "02:00:00:00:00:01", "is_primary": true },
-        { "mac_address": "02:00:00:00:00:02", "is_primary": false }
-      ]
-    }
-  ]
-}
-```
-
-Protect this file because it contains credentials. `is_primary` defaults to `false`; if no entry is marked, the CLI selects the first port. More than one marked primary is rejected. The optional top-level `expected_switches_count` must equal the array length when supplied. Replacement removes records omitted from the file; `{"expected_switches": []}` clears the entire expected-switch inventory.
-
-<span id="2026-10-19-dpf-provisioning-site-explorer-suppression" />
-
-### DPF provisioning: Site Explorer suppression
-
-[PR #7775](https://github.com/dsx-ai-factory/infra-controller/pull/7775) pauses periodic Site Explorer scans during DPF provisioning. Report-refresh requests are saved and return the cached report marked as pending. Periodic scans and queued refreshes run after all Site Explorer suppressions are cleared. Re-exploration requests are rejected rather than queued; operators must retry them after suppression clears.
-
-<span id="2026-10-19-upgrade-compatibility" />
-
-#### Upgrade compatibility
-
-Older `nico-api` binaries cannot decode suppression rows with source `dpf_provisioning`. While these rows exist, an older replica fails its Site Explorer suppression read and cannot complete exploration cycles.
-
-Upgrade every `nico-api` replica before starting DPF provisioning. At sites already using DPF, plan an API maintenance window: stop all old replicas before starting updated replicas. The default rolling update can overlap old and new binaries and does not meet this requirement.
-
-When upgrading from a version without this feature, machines already provisioning are not retroactively suppressed. Suppression is created when a managed host transitions from having no DPU in `WaitingForReady` or `HandleReboot` to having at least one DPU in either state. Existing suppression rows remain effective across restarts.
-
-<span id="2026-10-19-downgrading-to-a-binary-without-dpf-suppression-support" />
-
-#### Downgrading to a binary without DPF suppression support
-
-Stop all updated `nico-api` replicas first, so their controllers cannot recreate the suppression rows. Then run this statement against the NICo Core database before starting older replicas:
-
-```sql
-DELETE FROM bmc_suppressions
-WHERE source = 'dpf_provisioning';
-```
-
-This preserves suppression rows owned by other workflows. Removing these rows clears the DPF exploration pause; it does not stop provisioning by the DPF operator.
-
-<span id="changelog-2026-10-23" />
-<span id="2026-10-23-nvlink-partitioning-configuration-defaults--unreleased" />
+These notes cover changes available in builds that contain the linked pull requests. For shipped changes, refer to the numbered release notes.
 
 ### NVLink partitioning configuration defaults
 
-NVLink partitioning remains opt-in, but a site deployed with the nico-api Helm chart now needs only `nvlink_config.enabled = true`. When the NMX-C TLS keys are unset, `nico-api` uses the client certificate that the chart mounts at `/var/run/secrets/nvswitch-client`, `ca.crt` from that Secret or else `/var/run/secrets/nico-roots/ca.crt`, and `initial_domain_name` as the TLS authority. For the authority default to work, `initial_domain_name` must match a DNS SAN of the certificate NMX-C presents; on RMS-managed switches that is RMS's `apiServer.dnsDomain`.
+[PR #7336](https://github.com/dsx-ai-factory/infra-controller/pull/7336)
 
-<span id="2026-10-23-before-upgrading" />
+NVLink partitioning remains opt-in, but a site deployed with the nico-api Helm chart now needs only `nvlink_config.enabled = true`. When the NMX-C TLS keys are unset, `nico-api` uses the client certificate that the chart mounts at `/var/run/secrets/nvswitch-client`, `ca.crt` from that Secret or else `/var/run/secrets/nico-roots/ca.crt`, and `initial_domain_name` as the TLS authority. For the authority default to work, `initial_domain_name` must match a DNS SAN of the certificate NMX-C presents; on RMS-managed switches that is RMS's `apiServer.dnsDomain`.
 
 #### Before upgrading
 
@@ -116,8 +22,6 @@ NVLink partitioning remains opt-in, but a site deployed with the nico-api Helm c
 The nico-api chart now enables `nvSwitchTls.nicoClient` by default and mounts its Secret into the `nico-api` Pod, so the Pod does not start until cert-manager issues the certificate. The certificate uses `nvSwitchTls.issuerRef`, which now defaults to `global.certificate.issuerRef`. The issuer and any cert-manager approver policy must allow the `client auth` usage and the URI SAN `spiffe://<global.spiffe.trustDomain>/<namespace>/sa/nico-nmxc`. To skip the certificate, set `nico-api.nvSwitchTls.nicoClient.enabled: false`.
 </Warning>
 
-<span id="2026-10-23-rest-api-compatibility-exception" />
-
 #### REST API compatibility exception
 
 The Site capability `nvLinkPartition` is now owned by Site configuration inventory, like `flow` and `vpcSlaac`:
@@ -125,8 +29,6 @@ The Site capability `nvLinkPartition` is now owned by Site configuration invento
 - `PATCH /v2/org/{org}/nico/site/{siteId}` rejects `capabilities.nvLinkPartition` with HTTP 400. Remove the field from Site update requests. It is no longer part of `SiteCapabilitiesUpdateRequest` in the OpenAPI spec or the Go SDK.
 - Core reports its effective `nvlink_config.enabled` setting, and the REST service copies it into the Site's `nvLinkPartition` capability on each Site configuration inventory. An older Core that does not report the setting leaves the stored value unchanged, so existing Sites keep their current value.
 - New Sites start with `nvLinkPartition = false` until their Core reports the setting. A new Site managed by a Core without this change stays `false`, so NVLink logical partitions and VPC NVLink settings are rejected until Core is upgraded.
-
-<span id="2026-10-23-new-and-changed-configuration" />
 
 #### NVLink configuration changes
 
@@ -144,32 +46,21 @@ The Site capability `nvLinkPartition` is now owned by Site configuration invento
 Enabling NVLink partitioning on a rack with running instances removes the NMX-C default partition on the first monitor pass, so those instances lose NVLink connectivity until tenants configure NVLink partitions through NICo.
 </Note>
 
-<span id="2026-10-27-kmip-kek-provider--unreleased" />
+### KMIP installer integration
 
-### KMIP KEK provider
-
-`nico-api` can wrap the data-encryption keys of its PostgreSQL credential store with a key held in a KMIP 1.4 server, as an alternative to Vault/OpenBao Transit. A `kmip` provider under `[secrets.kms.providers]` names the server endpoint, the mutual-TLS files, and the server key behind each `kek_id`. The key never leaves the server: `nico-api` sends only the per-record key to the server's `Encrypt` and `Decrypt` operations, and at startup it verifies the protocol version, the operations, each key's state and attributes, and a wrap and unwrap round trip. Rotation and migration from Transit use the existing routing and `nico-admin-cli secrets re-wrap` flow. No KMIP server product is qualified yet; qualification is tracked in [issue #8658](https://github.com/dsx-ai-factory/infra-controller/issues/8658). Refer to [KMIP KEK Provider](../../docs/configuration/kmip-kek-provider.md).
-
-#### New and changed configuration
-
-| Setting | Change |
-| --- | --- |
-| `[secrets.kms.providers.<name>]` with `type = "kmip"` | New provider type with `endpoint`, `ca_bundle`, `client_cert`, `client_key`, and `keys`, plus optional `server_name`, `connect_timeout` (`5s`, at most `60s`), and `request_timeout` (`10s`, at most `120s`). |
-| nico-api chart `extraVolumes`, `extraVolumeMounts` | New, empty by default. Mount the Secret holding the KMIP client TLS material, or a file-backed Integrated key. |
-| `helm-prereqs` `NICO_KMIP_CLIENT_DIR` | New, optional. `setup.sh` creates the `nico-system/nico-kmip-client` Secret from `ca.pem`, `client.pem`, and `client.key` in that directory before deploying Core, and preflight checks that a `kmip` provider's TLS paths fall under a mounted Secret that exists, while a path under one of the chart's own mounts, such as the site CA, is accepted as is. The TOML check needs Python 3.11 or later, or the `tomli` package. |
-
-<span id="changelog-2026-11-06" />
-<span id="2026-11-06-vault-free-installation--unreleased" />
+On `main`, set `NICO_KMIP_CLIENT_DIR` to have `setup.sh` create the `nico-system/nico-kmip-client` Secret from `ca.pem`, `client.pem`, and `client.key` before deploying Core. Preflight verifies that the configured TLS files refer to a Secret that exists or to files mounted by the chart, such as the site CA. This check requires Python 3.11 or later, or the `tomli` package. [#8364](https://github.com/dsx-ai-factory/infra-controller/pull/8364)
 
 ### Vault-free installation
 
+[PR #8897](https://github.com/dsx-ai-factory/infra-controller/pull/8897), [PR #9326](https://github.com/dsx-ai-factory/infra-controller/pull/9326)
+
 Running `helm-prereqs/setup.sh --skip-vault`, or setting `NICO_SKIP_VAULT=true`, installs a site without HashiCorp Vault. Vault stays the default, and a site that installs it sees no change. The flag skips the Vault install and unseal phases, renders the `nico-prereqs` chart without its Vault resources, and deploys NICo Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the same `site-root` CA that Vault PKI signs with.
 
-For Core it pins `global.certificate.issuerRef` to name `site-issuer`, kind `ClusterIssuer`, and group `cert-manager.io`, so a values file that selected a namespaced Issuer cannot reference a non-existent `Issuer/site-issuer`, and sets `global.certificate.useCertManager=true`, `global.certificate.useCertManagerUfm=true`, and `nico-api.vault.enabled=false`, so `nico-api` requests machine and UFM certificates through cert-manager and starts without Vault connection settings. Flow, the site-agent, and RMS (under `certificates.issuerRef`) get the same pinned name, kind, and group.
+For Core, setup pins `global.certificate.issuerRef` to name `site-issuer`, kind `ClusterIssuer`, and group `cert-manager.io`, so a values file that selected a namespaced Issuer cannot reference a non-existent `Issuer/site-issuer`, and sets `global.certificate.useCertManager=true`, `global.certificate.useCertManagerUfm=true`, and `nico-api.vault.enabled=false`, so `nico-api` requests machine and UFM certificates through cert-manager and starts without Vault connection settings. Flow, the site-agent, and RMS (under `certificates.issuerRef`) get the same pinned name, kind, and group.
 
 The site config must keep credentials in Postgres: `[secrets]` with no `vault` backend, writer, or import source, and no Transit KEK provider; the `integrated` KEK provider requires separate production qualification, and no KMIP server product is qualified yet ([#8658](https://github.com/dsx-ai-factory/infra-controller/issues/8658)). Preflight checks the Core values against that contract, with the full list of rules in [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault), and names the field in each error; it warns when a Vault StatefulSet is still running, and it reports an error while legacy PSM/NSM hook resources exist, because their cleanup needs Vault. These errors stop `setup.sh` even with `--ignore-preflight-errors`. The check needs Python 3.11 or later, or the `tomli` package.
 
-On a site that runs Vault, the flag is a configuration change that requires the credential migration first, and it never uninstalls Vault. While any consumer still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR`, or a cert-manager Certificate issued by `vault-nico-issuer`), the run keeps the `nico-prereqs` Vault resources and re-syncs the release without them at the end of the run, after no consumer remains; a partial run (`--skip-core`, `--skip-rest`, `--skip-rms`, or a declined Core deployment) keeps them and lists the remaining consumers, and preflight warns up front, naming the consumers the run will not redeploy. The flag is passed on every later run of such a site, and `--install-vault` rolls back, overriding `NICO_SKIP_VAULT=true` from the environment. Refer to [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault).
+On a site that runs Vault, the flag is a configuration change that requires the credential migration first, and it never uninstalls Vault. While any consumer still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), the run keeps the `nico-prereqs` Vault resources and re-syncs the release without them at the end of the run, after no consumer remains; a partial run (`--skip-core`, `--skip-rest`, `--skip-rms`, or a declined Core deployment) keeps them and lists the remaining consumers, and preflight warns up front, naming the consumers the run will not redeploy. The flag is passed on every later run of such a site, and `--install-vault` rolls back, overriding `NICO_SKIP_VAULT=true` from the environment. Refer to [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault).
 
 #### New and changed configuration
 
@@ -179,4 +70,148 @@ On a site that runs Vault, the flag is a configuration change that requires the 
 | `helm-prereqs` `vault.enabled` | New, `true` by default. Setting it to `false` renders none of the chart's Vault resources: `vault-nico-issuer`, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. |
 | `helm-prereqs` `certManager.siteIssuer.create` | New, `true` by default. The `site-issuer` ClusterIssuer moved from `templates/vault-tls-certs.yaml` to `templates/site-issuer.yaml` with the same hook annotations, so an upgrade recreates it as before. On a Vault site it renders only while `vault.tls.create` is also `true`, as before; with `vault.enabled: false` it renders regardless of `vault.tls.create`. |
 | nico-api chart `vault.enabled` | New, `true` by default. Setting it to `false` removes the `VAULT_*` environment variables from the `nico-api` Deployment, and the chart rejects a non-empty `vaultClusterInfo`. |
-| `health-check.sh` | Detects the NICo namespace from the `nico-system-nico-database-config` ConfigMap. Checks Vault health while the `vault` StatefulSet exists, and fails when only its namespace exists or when the StatefulSet is absent while NICo is still integrated with Vault. NICo counts as integrated while any Deployment in the NICo namespace references `VAULT_ADDR` or any cert-manager Certificate in any namespace is issued by `vault-nico-issuer` (the installer's consumer rule, so a partially migrated site keeps its Vault checks), or, before Core is installed, while `vault-cluster-info` exists; otherwise the Vault integration checks (`vault-pki-config`, `vault-nico-issuer`, the two Vault Secrets, and the ConfigMap keys) are reported as skipped with `not configured (--skip-vault was used)`, and a Vault site missing the ConfigMap fails those checks. Warns when Vault still runs on a site switched to `--skip-vault`. |
+| `health-check.sh` | Detects the NICo namespace from the `nico-system-nico-database-config` ConfigMap. Checks Vault health while the `vault` StatefulSet exists, and fails when only its namespace exists or when the StatefulSet is absent while NICo is still integrated with Vault. NICo counts as integrated while any Deployment in the NICo namespace references `VAULT_ADDR` or the Vault Secrets or ConfigMap, a check that needs `jq`, or any cert-manager Certificate in any namespace is issued by `vault-nico-issuer` (the installer's consumer rule, so a partially migrated site keeps its Vault checks), or, before Core is installed, while `vault-cluster-info` exists; otherwise the Vault integration checks (`vault-pki-config`, `vault-nico-issuer`, the two Vault Secrets, and the ConfigMap keys) are reported as skipped with `not configured (--skip-vault was used)`, and a Vault site missing the ConfigMap fails those checks. Warns when Vault still runs on a site switched to `--skip-vault`. |
+
+### Keycloak service accounts
+
+With [PR #8230](https://github.com/dsx-ai-factory/infra-controller/pull/8230), a Keycloak client is a service account only for an org listed in `keycloak.serviceAccountOrgs`, and only when it holds both `PROVIDER_ADMIN` and `TENANT_ADMIN` there. Previously, every client credentials token was a service account in every org, so a Tenant's own client became its own Provider when it called `GET /v2/org/{org}/nico/service-account/current`.
+
+#### Before upgrading
+
+<Warning title="Service account orgs are required">
+With `keycloak.serviceAccount: true`, list the service account orgs in `keycloak.serviceAccountOrgs`, otherwise `nico-rest-api` fails to start. Disconnected mode allows exactly one org, such as `ncx` for the bundled `ncx-service` client. The `helm-prereqs` values already list it. Refer to [Upgrading NICo](../../docs/manuals/upgrade.md) for the values change.
+</Warning>
+
+#### Changed behavior
+
+- A client credentials token from a client that is not a service account is authorized by its roles in the requested org, like a user token. This includes `keycloak.serviceAccount: false`, where such a token previously got `401`.
+- In disconnected mode, a config with more than one `isServiceAccount: true` claim mapping across custom issuers fails to start.
+- In connected mode, `keycloak.serviceAccountOrgs` can list more than one org, and custom issuer `isServiceAccount` mappings are accepted with no limit on their number.
+
+#### New and changed configuration
+
+| Setting | Change |
+| --- | --- |
+| `keycloak.serviceAccountOrgs` | New. Lists the only orgs whose clients can be service accounts. Required when `keycloak.serviceAccount` is `true`, with exactly one org in disconnected mode. |
+| `keycloak.serviceAccount` | Now requires `keycloak.serviceAccountOrgs`. |
+| Custom issuer `isServiceAccount` and issuer `serviceAccount` | No longer limited to disconnected mode. |
+
+### NMX-C client certificate and key validation
+
+Builds containing [PR #8619](https://github.com/dsx-ai-factory/infra-controller/pull/8619)
+reject an NMX-C client certificate configured without its private key, or a key
+configured without its certificate, during `nico-api` configuration loading.
+This also applies when `nvlink_config.enabled = false`.
+
+#### Before upgrading
+
+Before upgrading to a build containing this change, check `[nvlink_config]`.
+Set both `nmx_c_tls_client_cert_path` and `nmx_c_tls_client_key_path` to the client
+certificate and key paths, or remove both settings. Disabling NVLink does not
+allow a configuration with only one path to start.
+
+The startup error has the context `invalid nvlink_config`. If only the
+certificate path is set, its cause is:
+
+```text
+nmx_c_tls_client_cert_path is set without nmx_c_tls_client_key_path; set both or neither
+```
+
+If only the key path is set, its cause is:
+
+```text
+nmx_c_tls_client_key_path is set without nmx_c_tls_client_cert_path; set both or neither
+```
+
+See [NVLink partitioning](../../docs/manuals/nvlink_partitioning.md) for the NMX-C
+TLS settings and their defaults.
+
+### Direct RMS Admin CLI commands removed
+
+[PR #8989](https://github.com/dsx-ai-factory/infra-controller/pull/8989) removes the
+`nico-admin-cli rms` command group, including `inventory`, `power-state`, and
+`firmware-inventory`.
+
+#### Update scripts and connection settings
+
+Remove the following global options from scripts. Passing a removed command or
+option fails argument parsing. The Admin CLI also stops reading their associated
+environment variables:
+
+| Removed option | Environment variable no longer read |
+| --- | --- |
+| `--rms-api-url` | `RMS_API_URL` |
+| `--rms-root-ca-path` | `RMS_ROOT_CA_PATH` |
+| `--rms-client-cert-path` | `RMS_CLIENT_CERT_PATH` |
+| `--rms-client-key-path` | `RMS_CLIENT_KEY_PATH` |
+
+Use NICo's rack and component-manager commands through `nico-api`:
+
+- For NICo rack inventory and component membership, use
+  [`rack list` and `rack show`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/rack/rack.md).
+- For component firmware versions, use
+  [`component-manager get-firmware-versions`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-get-firmware-versions.md).
+- For component power actions, use
+  [`component-manager component-power-control`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-component-power-control.md).
+
+These commands use NICo inventory identifiers and selectors rather than RMS
+registry node IDs. Configure the connection using the
+[Admin CLI's `nico-api` settings](../../docs/manuals/nico-admin-cli.md#connecting-to-nico-api).
+The removed read-only `rms power-state` command has no direct replacement under
+`rack` or `component-manager`.
+
+### Automatic Site IP Block reconciliation
+
+Builds containing [PR #8246](https://github.com/dsx-ai-factory/infra-controller/pull/8246)
+reconcile Site IP Blocks from SitePrefix inventory, including removal and restoration
+of configured address ranges.
+
+#### Before upgrading
+
+Before upgrading, re-add any removed fabric range whose IP Block you need to keep.
+Renaming a Site IP Block no longer prevents deletion when its range is removed
+from the Site configuration. Compatible manually created IP Blocks with the same
+range and routing type as a current or removed fabric prefix are also managed by
+the Site configuration. A Site-managed IP Block whose range is no longer configured
+moves to `Deleting`, blocking new Allocations and resizing, and is deleted once it
+is no longer in use.
+
+If an IP Block remains `Deleting` after its Allocations are deleted, follow the
+manual cleanup guidance in
+[Creating Site IP Blocks](/infra-controller/rest-api-reference/getting-started#creating-site-ip-blocks).
+
+Site configuration inventory runs started before the REST upgrade can fail during
+the rollout. Subsequent scheduled runs resume Site metadata updates.
+
+Upgrade the Site Agent with the REST API and use NICo Core `2.1.0` or later. Sites
+with an older Agent stop reconciling fabric-prefix changes until the Agent is
+upgraded. See [Upgrading NICo](../../docs/manuals/upgrade.md#upgrades-that-introduce-automatic-site-ip-block-reconciliation)
+for rollout guidance.
+
+### RMS firmware polling uses GetJobStatus
+
+Builds containing [PR #9265](https://github.com/dsx-ai-factory/infra-controller/pull/9265)
+poll firmware-object jobs through `GetJobStatus` instead of `GetFirmwareJobStatus`.
+This applies to rack firmware maintenance, power-shelf, NVSwitch, and compute-tray
+status polling, including passive firmware-job reads.
+
+Trace `GetJobStatus` RPCs for these firmware reads and update RED filters from
+`operation="get_firmware_job_status"` to `operation="get_job_status"`.
+
+NICo does not fall back to `GetFirmwareJobStatus` when the generic status RPC
+is unavailable. NVOS system-image jobs use `GetSwitchSystemImageJobStatus`.
+
+NICo accepts exactly one response record matching the tracked job ID. Missing,
+duplicate, mismatched, or unrecognized status evidence cannot establish job
+completion. See [RMS firmware-job polling](../../docs/architecture/backends/rms.md#rms-apis-nico-calls)
+for response validation and each caller's missing-job behavior.
+
+### Instance configuration is acknowledged only after FMDS accepts it
+
+Builds containing [PR #9718](https://github.com/dsx-ai-factory/infra-controller/pull/9718) change what the DPU agent reports while it cannot push instance metadata to a standalone FMDS, including on DPF. The agent now acknowledges an instance configuration only after FMDS accepts it. Earlier builds acknowledged it even when the push failed, so an instance showed as synchronized while FMDS served the earlier metadata.
+
+Until FMDS accepts the current instance configuration, the instance reports `configs_synced` as `Pending`, and an instance that would otherwise be `Ready` reports `Configuring`. While it is `Configuring`, NICo REST rejects a request to enter online repair with HTTP 400 and keeps Ethernet interfaces that an instance update removed in `Deleting` status. An instance that the agent cannot parse is an exception: the agent can then report no version, which NICo reads as synchronized.
+
+A failed push does not hold back network configuration acknowledgements or instance release. Agents that use the embedded metadata service behave as before. The change needs no configuration and applies to a DPU after its agent runs such a build.
+
+Refer to [`Fmds`](../../docs/architecture/health/health_probe_ids.md#fmds) for each case, including why a `Ready` instance does not prove that FMDS holds its metadata.

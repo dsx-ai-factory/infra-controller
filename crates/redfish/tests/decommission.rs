@@ -308,6 +308,8 @@ async fn pinned_libredfish_factory_reset_reaches_host_dpu_and_shelf() {
     };
     for (name, info) in [
         ("host", host_info(HardwareType::DellPowerEdgeR750)),
+        // libredfish resets an iLO through `HpeiLO.ResetToFactoryDefaults`.
+        ("hpe host", host_info(HardwareType::HpeProliantDl380aGen11)),
         ("dpu", MachineInfo::Dpu(host.dpus[0].clone())),
         ("shelf", host_info(HardwareType::LiteOnPowerShelf)),
     ] {
@@ -355,6 +357,29 @@ async fn libredfish_ac_powercycle_leaves_the_host_off() {
         .unwrap();
     assert_eq!(client.get_power_state().await.unwrap(), PowerState::Off);
     assert_eq!(backend.aux_power_cycles.load(Ordering::Relaxed), 2);
+}
+
+/// iLO accepts its `AuxCycle` only with the system off, so libredfish forces an
+/// HPE host off before it posts the action. The cycle reaches the backend once
+/// and leaves the host off.
+#[tokio::test]
+async fn libredfish_hpe_ac_powercycle_forces_the_host_off_first() {
+    use libredfish::{PowerState, SystemPowerControl};
+
+    let (router, _, backend) = test_router(&host_info(HardwareType::HpeProliantDl380aGen11));
+    let (_server, client) = client(&router, "hpe-aux-cycle").await;
+    assert!(client.ac_powercycle_supported_by_power());
+    assert_eq!(client.get_power_state().await.unwrap(), PowerState::On);
+    client
+        .power(SystemPowerControl::ACPowercycle)
+        .await
+        .unwrap();
+    assert_eq!(
+        *backend.commands.lock().unwrap(),
+        [ResourceResetType::ForceOff]
+    );
+    assert_eq!(client.get_power_state().await.unwrap(), PowerState::Off);
+    assert_eq!(backend.aux_power_cycles.load(Ordering::Relaxed), 1);
 }
 
 /// NICo's firmware poller must see unknown task IDs as missing, including an

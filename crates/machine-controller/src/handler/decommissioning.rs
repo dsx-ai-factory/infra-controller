@@ -16,9 +16,11 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bmc_platform::{
-    LockdownDesiredState, LockdownScope, OperationStatus, PlatformError, PowerState, ResetType,
+    FirmwareComponent, ImageUpdate, LockdownDesiredState, LockdownScope, OperationReference,
+    OperationStatus, PlatformError, PowerState, ResetType, Task, TaskState,
 };
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_secrets::credentials::{
@@ -27,8 +29,6 @@ use carbide_secrets::credentials::{
 use carbide_uuid::machine::{DpuMachineId, MachineId, MachineIdSubtypeTrait};
 use db::TransactionVending as _;
 use itertools::Itertools;
-use libredfish::model::task::TaskState;
-use libredfish::model::update_service::TransferProtocolType;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, DpaLockMode};
 use model::machine::{
@@ -48,6 +48,11 @@ use crate::redfish::{
     did_dpu_finish_booting, host_power_control, poll_idrac_job, power_state, power_state_name,
     reset_bmc_to_factory_defaults,
 };
+
+const VANILLA_BFB_IMAGE_URI: &str =
+    "carbide-pxe.forge//public/blobs/internal/aarch64/preingestion.bfb";
+const DPU_OS_TARGET: &str = "redfish/v1/UpdateService/FirmwareInventory/DPU_OS";
+const SIMPLE_UPDATE_ACTION: &str = "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate";
 
 fn deconfiguring_dpus_after_host_reset(state: &ManagedHostStateSnapshot) -> ManagedHostState {
     ManagedHostState::Decommissioning {
@@ -467,7 +472,13 @@ pub(super) async fn handle_deconfiguring_dpus(
             object_id: state.host_snapshot.id.to_string(),
             missing: "dpu_snapshot",
         })?;
-    let mut next_states = dpu_states.clone();
+    let transition_dpu = |next_dpu_state| {
+        let mut dpu_states = dpu_states.clone();
+        dpu_states.insert(dpu_id, next_dpu_state);
+        StateHandlerOutcome::transition(ManagedHostState::Decommissioning {
+            decommissioning_state: DecommissioningState::DeconfiguringDpus { dpu_states },
+        })
+    };
 
     match dpu_state {
         DeconfiguringDpuState::DeletingFromDpf => {
@@ -534,60 +545,152 @@ pub(super) async fn handle_deconfiguring_dpus(
             ))
         }
         DeconfiguringDpuState::InstallingBfb => {
-            let redfish_client = ctx.services.create_redfish_client_from_machine(dpu).await?;
-            let task = redfish_client
-                .update_firmware_simple_update(
-                    "carbide-pxe.forge//public/blobs/internal/aarch64/preingestion.bfb",
-                    vec!["redfish/v1/UpdateService/FirmwareInventory/DPU_OS".to_string()],
-                    TransferProtocolType::HTTP,
-                )
-                .await
-                .map_err(|error| {
+            let bmc = ctx.services.connect_bmc(dpu).await?;
+            let outcome = async {
+                bmc.firmware()?
+                    .simple_update(&ImageUpdate {
+                        image_uri: VANILLA_BFB_IMAGE_URI.to_string(),
+                        component: FirmwareComponent::DpuOs,
+                    })
+                    .await
+            }
+            .await
+            .map_err(|error: PlatformError| {
+                StateHandlerError::GenericError(eyre::eyre!(
+                    "failed to install vanilla BFB on DPU {dpu_id}: {error}"
+                ))
+            })?;
+            let task_id = outcome
+                .references()
+                .next()
+                .map(OperationReference::encode_task_id)
+                .ok_or_else(|| {
                     StateHandlerError::GenericError(eyre::eyre!(
-                        "failed to install vanilla BFB on DPU {dpu_id}: {error}"
+                        "failed to install vanilla BFB on DPU {dpu_id}: SimpleUpdate returned no task"
                     ))
                 })?;
-            next_states.insert(
-                dpu_id,
-                DeconfiguringDpuState::WaitForInstallComplete { task_id: task.id },
-            );
-            Ok(StateHandlerOutcome::transition(
-                ManagedHostState::Decommissioning {
-                    decommissioning_state: DecommissioningState::DeconfiguringDpus {
-                        dpu_states: next_states,
-                    },
-                },
+            Ok(transition_dpu(
+                DeconfiguringDpuState::WaitForInstallComplete { task_id },
             ))
         }
         DeconfiguringDpuState::WaitForInstallComplete { task_id } => {
-            let redfish_client = ctx.services.create_redfish_client_from_machine(dpu).await?;
-            let task = redfish_client.get_task(task_id).await.map_err(|error| {
-                StateHandlerError::GenericError(eyre::eyre!(
-                    "failed to verify vanilla BFB install task {task_id} on DPU {dpu_id}: {error}"
-                ))
+            let bmc = ctx.services.connect_bmc(dpu).await?;
+            let install = format!("vanilla BFB install task {task_id} on DPU {dpu_id}");
+            let reference = OperationReference::decode_task_id(task_id).map_err(|error| {
+                let details = format!("failed to decode {install}: {error}");
+                StateHandlerError::GenericError(eyre::Report::new(error).wrap_err(details))
             })?;
-            match task.task_state {
-                Some(TaskState::Completed) => {
-                    next_states
-                        .insert(dpu_id, DeconfiguringDpuState::WaitingForBootAfterBfbInstall);
-                    Ok(StateHandlerOutcome::transition(
-                        ManagedHostState::Decommissioning {
-                            decommissioning_state: DecommissioningState::DeconfiguringDpus {
-                                dpu_states: next_states,
-                            },
-                        },
-                    ))
+            let expected_id = reference.redfish_task_id();
+            let recovery_reason = match bmc.task(&reference).await {
+                Ok(task) => {
+                    let id_matches = expected_id
+                        .as_deref()
+                        .is_none_or(|expected| task.id == expected);
+                    let is_install = id_matches
+                        && is_vanilla_bfb_install(&task).map_err(|error| {
+                            let details =
+                                format!("failed to decode the request for {install}: {error}");
+                            StateHandlerError::GenericError(
+                                eyre::Report::new(error).wrap_err(details),
+                            )
+                        })?;
+                    if !is_install {
+                        format!(
+                            "the task returned for {install} does not identify the expected SimpleUpdate"
+                        )
+                    } else {
+                        match task.task_state {
+                            Some(TaskState::Completed) => {
+                                return Ok(transition_dpu(
+                                    DeconfiguringDpuState::WaitingForBootAfterBfbInstall,
+                                ));
+                            }
+                            Some(TaskState::New | TaskState::Starting | TaskState::Running) => {
+                                return Ok(StateHandlerOutcome::wait(format!(
+                                    "waiting for {install} to complete: {}%",
+                                    task.percent_complete.flatten().unwrap_or_default()
+                                )));
+                            }
+                            Some(
+                                task_state @ (TaskState::Exception
+                                | TaskState::Cancelled
+                                | TaskState::Killed),
+                            ) => {
+                                let messages = task
+                                    .messages
+                                    .iter()
+                                    .flatten()
+                                    .filter_map(|msg| msg.message.as_deref())
+                                    .join("\n");
+                                format!("{install} failed with state {task_state:?}\n{messages}")
+                            }
+                            task_state => {
+                                return Err(StateHandlerError::GenericError(eyre::eyre!(
+                                    "{install} failed with state {task_state:?}"
+                                )));
+                            }
+                        }
+                    }
                 }
-                Some(TaskState::Running | TaskState::New | TaskState::Starting) => {
-                    Ok(StateHandlerOutcome::wait(format!(
-                        "waiting for vanilla BFB install on DPU {dpu_id} to complete: {}%",
-                        task.percent_complete.unwrap_or_default()
-                    )))
+                Err(PlatformError::Bmc {
+                    status: status @ (404 | 410),
+                    ..
+                }) => format!("{install} returned HTTP {status}"),
+                Err(PlatformError::Unsupported) if expected_id.is_none() => {
+                    format!("{install} does not name a Task resource")
                 }
-                task_state => Err(StateHandlerError::GenericError(eyre::eyre!(
-                    "vanilla BFB install task {task_id} on DPU {dpu_id} failed with state {task_state:?}"
-                ))),
+                Err(error) => {
+                    let details = format!("failed to poll {install}: {error}");
+                    return Err(StateHandlerError::GenericError(
+                        eyre::Report::new(error).wrap_err(details),
+                    ));
+                }
+            };
+
+            let scan_error = |error: eyre::Report| {
+                let details = format!(
+                    "{recovery_reason}\nfailed to scan for a replacement vanilla BFB install: {error:#}"
+                );
+                StateHandlerError::GenericError(error.wrap_err(details))
+            };
+            let tasks = bmc
+                .tasks()
+                .await
+                .map_err(|error| scan_error(eyre::Report::new(error)))?;
+            let replacement = select_vanilla_bfb_install(&tasks).map_err(scan_error)?;
+            let Some(replacement) = replacement else {
+                let address = dpu
+                    .bmc_addr()
+                    .ok_or_else(|| StateHandlerError::MissingData {
+                        object_id: dpu_id.to_string(),
+                        missing: "BMC Endpoint Information (bmc_info.ip)",
+                    })?;
+                return Err(StateHandlerError::ManualInterventionRequired(format!(
+                    "{recovery_reason}\nNo eligible replacement vanilla BFB install was found. Retry on the DPU BMC with:\n\
+                     nico-admin-cli redfish --address {address} --username \"$BMC_USERNAME\" \
+                     --password \"$BMC_PASSWORD\" simple-update --image-uri {VANILLA_BFB_IMAGE_URI} \
+                     --target {DPU_OS_TARGET}"
+                )));
+            };
+            if expected_id.as_deref() == Some(replacement.id.as_str())
+                || reference.redfish_task_uri().as_ref() == Some(&replacement.odata_id)
+            {
+                // The task may have appeared at the same ID between the poll and the scan.
+                return Ok(StateHandlerOutcome::wait(format!(
+                    "found {install} in the task collection; will poll it again"
+                )));
             }
+            let replacement_id = OperationReference::RedfishTask {
+                uri: replacement.odata_id.clone(),
+                retry_after_seconds: None,
+                task: None,
+            }
+            .encode_task_id();
+            Ok(transition_dpu(
+                DeconfiguringDpuState::WaitForInstallComplete {
+                    task_id: replacement_id,
+                },
+            ))
         }
         DeconfiguringDpuState::WaitingForBootAfterBfbInstall => {
             let bmc = ctx.services.connect_bmc(dpu).await?;
@@ -603,17 +706,50 @@ pub(super) async fn handle_deconfiguring_dpus(
                     "waiting for DPU {dpu_id} to finish booting after vanilla BFB installation: {boot_progress:?}"
                 )));
             }
-            next_states.insert(dpu_id, DeconfiguringDpuState::Complete);
-            Ok(StateHandlerOutcome::transition(
-                ManagedHostState::Decommissioning {
-                    decommissioning_state: DecommissioningState::DeconfiguringDpus {
-                        dpu_states: next_states,
-                    },
-                },
-            ))
+            Ok(transition_dpu(DeconfiguringDpuState::Complete))
         }
         DeconfiguringDpuState::Complete => unreachable!("complete DPU states are skipped"),
     }
+}
+
+fn is_vanilla_bfb_install(task: &Task) -> Result<bool, serde_json::Error> {
+    let Some(payload) = &task.payload else {
+        return Ok(false);
+    };
+    if payload.http_operation.as_deref() != Some("POST")
+        || payload.target_uri.as_deref() != Some(SIMPLE_UPDATE_ACTION)
+    {
+        return Ok(false);
+    }
+    let Some(body) = payload.json_body.as_deref() else {
+        return Ok(false);
+    };
+    let body: serde_json::Value = serde_json::from_str(body)?;
+    Ok(body["ImageURI"] == VANILLA_BFB_IMAGE_URI
+        && body["Targets"] == serde_json::json!([DPU_OS_TARGET]))
+}
+
+fn select_vanilla_bfb_install(tasks: &[Arc<Task>]) -> eyre::Result<Option<&Task>> {
+    let active = tasks.iter().filter(|task| {
+        matches!(
+            task.task_state,
+            Some(TaskState::New | TaskState::Starting | TaskState::Running)
+        )
+    });
+    let completed = tasks
+        .iter()
+        .filter(|task| matches!(task.task_state, Some(TaskState::Completed)));
+    for task in active.chain(completed) {
+        if is_vanilla_bfb_install(task).map_err(|error| {
+            eyre::Report::new(error).wrap_err(format!(
+                "invalid SimpleUpdate request body on task {}",
+                task.id
+            ))
+        })? {
+            return Ok(Some(task.as_ref()));
+        }
+    }
+    Ok(None)
 }
 
 async fn pending_dhcp_acknowledgement_macs(
@@ -1047,4 +1183,96 @@ async fn delete_managed_credentials(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_test_support::value_scenarios;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const TASKS_COLLECTION: &str = "/redfish/v1/TaskService/Tasks";
+
+    fn task(id: &str, state: &str, method: &str, action: &str, body: Value) -> Arc<Task> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "@odata.id": format!("{TASKS_COLLECTION}/{id}"),
+                "@odata.type": "#Task.v1_4_3.Task",
+                "Id": id,
+                "Name": id,
+                "TaskState": state,
+                "Payload": {
+                    "HttpOperation": method,
+                    "TargetUri": action,
+                    "JsonBody": body.to_string(),
+                },
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn install_body() -> Value {
+        json!({"ImageURI": VANILLA_BFB_IMAGE_URI, "Targets": [DPU_OS_TARGET]})
+    }
+
+    #[test]
+    fn vanilla_bfb_install_matches_the_captured_request() {
+        let mut other_image = install_body();
+        other_image["ImageURI"] =
+            json!("carbide-pxe.other//public/blobs/internal/aarch64/preingestion.bfb");
+        let mut other_target = install_body();
+        other_target["Targets"] = json!(["redfish/v1/UpdateService/FirmwareInventory/BMC"]);
+        let mut extra_target = install_body();
+        extra_target["Targets"] = json!([
+            DPU_OS_TARGET,
+            "redfish/v1/UpdateService/FirmwareInventory/BMC"
+        ]);
+        value_scenarios!(run = |(method, action, body)| {
+            is_vanilla_bfb_install(&task("install", "Running", method, action, body)).unwrap()
+        };
+            "exact request" { ("POST", SIMPLE_UPDATE_ACTION, install_body()) => true }
+            "different method" { ("PATCH", SIMPLE_UPDATE_ACTION, install_body()) => false }
+            "different action" {
+                ("POST", "/redfish/v1/UpdateService/upload", install_body()) => false
+            }
+            "different image" { ("POST", SIMPLE_UPDATE_ACTION, other_image) => false }
+            "different target" { ("POST", SIMPLE_UPDATE_ACTION, other_target) => false }
+            "additional target" { ("POST", SIMPLE_UPDATE_ACTION, extra_target) => false }
+        );
+    }
+
+    #[test]
+    fn vanilla_bfb_selection_prefers_active_then_collection_order() {
+        let install = |id, state| task(id, state, "POST", SIMPLE_UPDATE_ACTION, install_body());
+        let history = [
+            install("failed", "Exception"),
+            install("completed-z", "Completed"),
+            install("completed-a", "Completed"),
+        ];
+        let active = [
+            task(
+                "unrelated",
+                "Running",
+                "PATCH",
+                SIMPLE_UPDATE_ACTION,
+                install_body(),
+            ),
+            install("running-z", "Running"),
+            install("running-a", "Running"),
+        ];
+        value_scenarios!(
+            run = |tasks: Vec<Arc<Task>>| {
+                select_vanilla_bfb_install(&tasks)
+                    .unwrap()
+                    .map(|task| task.id.clone())
+            };
+            "active beats earlier completed" {
+                [&history[..], &active[..]].concat() => Some("running-z".to_owned())
+            }
+            "completed fallback" {
+                history.to_vec() => Some("completed-z".to_owned())
+            }
+        );
+    }
 }

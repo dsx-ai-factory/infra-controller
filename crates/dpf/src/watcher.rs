@@ -50,6 +50,7 @@ use crate::error::DpfError;
 use crate::repository::DpuRepository;
 use crate::types::{
     DpuErrorEvent, DpuEvent, DpuPhase, DpuReadyEvent, MaintenanceEvent, RebootRequiredEvent,
+    latest_condition,
 };
 
 /// Callback for DPU state changes. Implemented automatically for all `Fn(T) -> Future`.
@@ -338,9 +339,13 @@ where
 
             (cbs.dpu_event)(DpuEvent {
                 dpu_name: dpu_name.clone(),
+                uid: dpu.metadata.uid.clone(),
                 device_name: device_name.clone(),
                 node_name: node_name.clone(),
                 phase,
+                status_phase: status_phase.clone(),
+                labels: dpu.metadata.labels.clone().unwrap_or_default(),
+                latest_condition: latest_condition(status),
             })
             .await?;
 

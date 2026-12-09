@@ -169,6 +169,11 @@ templates:
       imgfetch --name initrd.img ${base_url}/internal/aarch64/carbide.root ||
       boot ||
 
+  # Clear Scout argument variables so a retry uses Scout's defaults when
+  # neither discovery nor the script supplies a value.
+  # Both host Scout templates let an explicit `newrootfs` (including `none`)
+  # override the discovered rootfs. With neither value, the loader uses its
+  # own static default.
   - id: d88257b0-f40a-5714-a1ed-1cb8f6237b9b
     name: discovery-scout-aarch64
     description: Discovery Scout for ARM Host
@@ -182,7 +187,14 @@ templates:
       - server_uri
     template: |
       #!ipxe
-      kernel {{base_url}}/internal/aarch64/scout.efi mac={{mac}} console=tty0 console=ttyS0,115200 pci=realloc=off iommu=off cli_cmd={{cli_cmd}} machine_id={{machine_id}} server_uri={{server_uri}} ds=nocloud;s=${scout-cloudinit-url} {{extra}} ||
+      set base_url {{base_url}}
+      clear scout-pxe-argument ||
+      {{scout_pxe_fallback}}
+      isset ${nico-discovered-pxe-url} && set scout-pxe-argument pxe_uri=${nico-discovered-pxe-url} ||
+      clear scout-rootfs-argument ||
+      isset ${nico-discovered-pxe-url} && set scout-rootfs-argument newrootfs=${base_url}/internal/aarch64/scout.squashfs ||
+      {{scout_rootfs_override}}
+      kernel ${base_url}/internal/aarch64/scout.efi mac={{mac}} console=tty0 console=ttyS0,115200 pci=realloc=off iommu=off cli_cmd={{cli_cmd}} machine_id={{machine_id}} server_uri={{server_uri}} ds=nocloud;s=${scout-cloudinit-url} {{extra}} ${scout-rootfs-argument} ${scout-pxe-argument} ||
       boot ||
 
   - id: bbfbd1d9-9a19-5ce0-ba56-65d75eb225a1
@@ -198,7 +210,14 @@ templates:
       - server_uri
     template: |
       #!ipxe
-      kernel {{base_url}}/internal/x86_64/scout.efi mac={{mac}} console=tty0 console={{serial_console}} pci=realloc=off iommu=off cli_cmd={{cli_cmd}} machine_id={{machine_id}} server_uri={{server_uri}} ds=nocloud;s=${scout-cloudinit-url} {{extra}} ||
+      set base_url {{base_url}}
+      clear scout-pxe-argument ||
+      {{scout_pxe_fallback}}
+      isset ${nico-discovered-pxe-url} && set scout-pxe-argument pxe_uri=${nico-discovered-pxe-url} ||
+      clear scout-rootfs-argument ||
+      isset ${nico-discovered-pxe-url} && set scout-rootfs-argument newrootfs=${base_url}/internal/x86_64/scout.squashfs ||
+      {{scout_rootfs_override}}
+      kernel ${base_url}/internal/x86_64/scout.efi mac={{mac}} console=tty0 console={{serial_console}} pci=realloc=off iommu=off cli_cmd={{cli_cmd}} machine_id={{machine_id}} server_uri={{server_uri}} ds=nocloud;s=${scout-cloudinit-url} {{extra}} ${scout-rootfs-argument} ${scout-pxe-argument} ||
       boot ||
 
   - id: cfff2862-bb55-55c6-bf66-237b5bcf09b3

@@ -17,14 +17,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use carbide_dpf::DpuDeploymentType;
 use carbide_network::ip::IdentifyAddressFamily;
 use carbide_network::virtualization::VpcVirtualizationType;
 use carbide_uuid::extension_service::ExtensionServiceId;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::DpuMachineId;
 use carbide_uuid::vpc::{VpcId, VpcPrefixId};
-use chrono::{DateTime, Utc};
 use db::ObjectColumnFilter;
 use model::ConfigValidationError;
 use model::extension_service::{
@@ -79,8 +77,11 @@ struct ServiceCandidateAllocation {
 
 /// Returns whether this binary supports the complete service-VPC lifecycle for an address family so
 /// operator configuration cannot expose a family missing a required reconciliation path.
-pub(crate) const fn family_implemented(_family: ServiceVpcAddressFamily) -> bool {
-    false
+pub(crate) const fn family_implemented(family: ServiceVpcAddressFamily) -> bool {
+    matches!(
+        family,
+        ServiceVpcAddressFamily::Ipv4 | ServiceVpcAddressFamily::Ipv6
+    )
 }
 
 /// Rejects a newly attached networked service unless its required family has complete lifecycle
@@ -104,32 +105,8 @@ pub(crate) fn validate_implementation_support(service: &ExtensionService) -> Car
     Ok(())
 }
 
-/// Marks every active attachment referenced by a service interface as removed in one timestamped
-/// update so whole-instance release preserves service-interface records until cleanup is observed.
-pub(crate) fn terminate_networked_attachments(
-    current: &InstanceExtensionServicesConfig,
-    network: &InstanceNetworkConfig,
-    removed_at: DateTime<Utc>,
-) -> Option<InstanceExtensionServicesConfig> {
-    let networked_ids = network
-        .service_interfaces
-        .iter()
-        .map(|interface| interface.attachment_id)
-        .collect::<HashSet<_>>();
-    let mut updated = current.clone();
-    let mut changed = false;
-    for attachment in &mut updated.service_configs {
-        if attachment.removed.is_none()
-            && attachment
-                .id
-                .is_some_and(|attachment_id| networked_ids.contains(&attachment_id))
-        {
-            attachment.removed = Some(removed_at);
-            changed = true;
-        }
-    }
-    changed.then_some(updated)
-}
+#[cfg(test)]
+use model::instance::config::extension_services::terminate_networked_attachments;
 
 /// Validates and allocates every new service interface inside the caller's Instance transaction so
 /// attachment, service-interface, prefix, and address records become visible in one commit.
@@ -287,11 +264,13 @@ pub(crate) async fn allocate_for_instance(
             } else {
                 127
             };
-            vpc_prefix_can_allocate_interface_prefix(
-                prefix.config.prefix.address_family(),
-                prefix.config.prefix.prefix(),
-                link_prefix_len,
-            )
+            // Exclude persisted multicast pools because service links require interface addresses.
+            !prefix.config.prefix.network().is_multicast()
+                && vpc_prefix_can_allocate_interface_prefix(
+                    prefix.config.prefix.address_family(),
+                    prefix.config.prefix.prefix(),
+                    link_prefix_len,
+                )
         })
         .fold(
             BTreeMap::<(VpcId, u8), Vec<VpcPrefixId>>::new(),
@@ -392,13 +371,13 @@ pub(crate) async fn allocate_for_instance(
                 expected.network_config_version.to_string(),
             ));
         }
+        // Read the Machine in a separate statement after locking it so a completed lock wait
+        // cannot leave admission using the enriched query's earlier Machine snapshot.
+        db::machine::lock_by_id_for_update(txn.as_mut(), &locked.machine_id.into()).await?;
         let machine = db::machine::find_one(
             &mut *txn,
             &locked.machine_id,
-            MachineSearchConfig {
-                for_update: true,
-                ..Default::default()
-            },
+            MachineSearchConfig::default(),
         )
         .await?
         .ok_or_else(|| CarbideError::NotFoundError {
@@ -407,12 +386,15 @@ pub(crate) async fn allocate_for_instance(
         })?;
         // Recheck the Machine's `ManagedHostState` while holding its row lock because reset,
         // reprovisioning, and maintenance can invalidate the earlier Ready value.
-        if !matches!(
-            machine.current_state(),
-            ManagedHostState::Assigned {
-                instance_state: InstanceState::Ready,
-            }
-        ) {
+        // Pending force deletion also excludes new work while the Machine remains Ready.
+        if machine.force_delete_requires_admin_ack.is_some()
+            || !matches!(
+                machine.current_state(),
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready,
+                }
+            )
+        {
             return Err(CarbideError::FailedPrecondition(format!(
                 "machine {} is no longer eligible for service VPC activation",
                 locked.machine_id
@@ -605,12 +587,6 @@ async fn plan_service_interface_allocation(
                         "target DPU {dpu_id} has no supported DPF deployment: {error}"
                     ))
                 })?;
-            if new_attachment && deployment == DpuDeploymentType::Bf4Astra {
-                return Err(CarbideError::FailedPrecondition(format!(
-                    // xtask:allow-error-case: Astra is a deployment name
-                    "target DPU {dpu_id} uses Astra, which does not support service VPCs"
-                )));
-            }
             for (ordinal, (requirement, vpc_id)) in service
                 .service_vpc_interfaces
                 .iter()
@@ -1846,22 +1822,30 @@ mod tests {
     /// several endpoints share one VPC slot because each owns a service-facing SF reservation.
     #[test]
     fn slot_assignment_counts_every_retained_endpoint_against_capacity() {
-        // A persisted service interface consumes the same endpoint capacity as an active attachment.
+        // Vary endpoint admission independently of the provisioned slot inventory.
         let dpu_id = model::test_support::machine_snapshot::dpu_machine_id(0);
-        let existing = [endpoint(dpu_id, VpcId::new(), 0)];
-
-        // Attempt to add another endpoint when the single endpoint reservation is occupied.
-        let error = assign_slots(&existing, &[(dpu_id, VpcId::new())], 2, 1)
-            .expect_err("retained endpoint must consume capacity");
-
-        // Capacity exhaustion is reported before any slot choice can authorize allocation.
-        assert!(matches!(error, crate::CarbideError::ResourceExhausted(_)));
-
-        // Slot sharing must not let two new endpoints bypass a one-endpoint DPU limit.
         let shared_vpc = VpcId::new();
-        let error = assign_slots(&[], &[(dpu_id, shared_vpc), (dpu_id, shared_vpc)], 2, 1)
-            .expect_err("each endpoint consumes capacity even when its VPC slot is shared");
-        assert!(matches!(error, crate::CarbideError::ResourceExhausted(_)));
+        carbide_test_support::value_scenarios!(
+            run = |(existing, requested, max_endpoints): (Vec<_>, Vec<_>, u32)| {
+                // Require endpoint exhaustion while every requested VPC still has an available slot.
+                matches!(
+                    assign_slots(&existing, &requested, 2, max_endpoints),
+                    Err(crate::CarbideError::ResourceExhausted(_))
+                )
+            };
+            "zero endpoint admission" {
+                // Dormant slots must not authorize the first endpoint while admission remains disabled.
+                (vec![], vec![(dpu_id, shared_vpc)], 0) => true,
+            }
+            "retained endpoint consumes capacity" {
+                // A retained endpoint consumes the only reservation, even for a different requested VPC.
+                (vec![endpoint(dpu_id, VpcId::new(), 0)], vec![(dpu_id, shared_vpc)], 1) => true,
+            }
+            "shared slot still counts each endpoint" {
+                // Sharing one VPC slot must not let two new endpoints bypass a one-endpoint limit.
+                (vec![], vec![(dpu_id, shared_vpc), (dpu_id, shared_vpc)], 1) => true,
+            }
+        );
     }
 
     /// Verifies the retained DPU-local slot map is one-to-one because either two VPCs sharing a

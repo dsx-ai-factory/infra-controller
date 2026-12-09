@@ -34,6 +34,7 @@ use libredfish::SystemPowerControl;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::dpa_interface::{DpaInterfaceType, NewDpaInterface};
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
 use model::machine::nic_firmware::{
     NicFirmwareActivation, NicFirmwareBaselineContinuation, NicFirmwareDeliveryErrorCode,
     NicFirmwareLockdownPolicy, NicFirmwareLockdownResult, NicFirmwareLockdownStatus,
@@ -42,7 +43,8 @@ use model::machine::nic_firmware::{
 };
 use model::machine::{
     CleanupContext, CleanupState, HostMachine, InstanceState, MachineLastRebootRequested,
-    MachineLastRebootRequestedMode, MachineState, ManagedHostState, ResetRequest,
+    MachineLastRebootRequestedMode, MachineState, ManagedHostState, ManagedHostStateSnapshot,
+    ResetRequest,
 };
 use model::nic_firmware::{NicFirmwareArtifact, NicFirmwareCardSelector};
 use model::test_support::nic_firmware as fixtures;
@@ -305,6 +307,7 @@ fn device(target: &NicFirmwareTarget) -> pb::MlxDeviceInfo {
     pb::MlxDeviceInfo {
         pci_name: target.pci_name.clone(),
         base_mac: mac.to_string(),
+        base_guid: Some(format!("guid-{mac}")),
         part_number: target.resolution.entry.firmware.part_number.clone(),
         psid: target.resolution.entry.firmware.psid.clone(),
         fw_version_running: Some(target.resolution.entry.firmware.version.clone()),
@@ -373,6 +376,16 @@ async fn inventory(
     devices: Vec<pb::MlxDeviceInfo>,
 ) -> chrono::DateTime<Utc> {
     let observed_at = Utc::now();
+    inventory_at(env, host_id, devices, observed_at).await;
+    observed_at
+}
+
+async fn inventory_at(
+    env: &TestEnv,
+    host_id: HostMachineId,
+    devices: Vec<pb::MlxDeviceInfo>,
+    observed_at: chrono::DateTime<Utc>,
+) {
     env.api
         .publish_mlx_device_report(authenticated(
             pb::PublishMlxDeviceReportRequest {
@@ -387,7 +400,6 @@ async fn inventory(
         ))
         .await
         .expect("publish ordinary inventory");
-    observed_at
 }
 
 #[crate::sqlx_test]
@@ -646,6 +658,8 @@ async fn generic_delivery_freezes_helper_before_submission_and_never_replaces_it
         operation(&env, host_id).await.phase,
         NicFirmwarePhase::UpdatingFirmware { target_index: 0 }
     );
+    // The ordinary handout can identify this MAC by its current GUID.
+    inventory(&env, host_id, vec![device(target)]).await;
     let submitted_action = action(&env, host_id).await;
     let fac::Action::MlxAction(ref mlx) = submitted_action else {
         panic!("expected MLX delivery")
@@ -917,6 +931,28 @@ async fn generic_delivery_freezes_helper_before_submission_and_never_replaces_it
         command(action(&env, host_id).await),
         fac::mlx_device_action::Command::ObserveFirmwareUpdate(_)
     ));
+    // Later progress belongs to the original handout even if the same MAC
+    // now resolves to a different GUID in inventory.
+    let handed_out = saved_baseline(&env, host_id).await;
+    let mut replacement = device(target);
+    replacement.base_guid = Some("replacement-at-same-mac".into());
+    inventory(&env, host_id, vec![replacement]).await;
+    existing.phase = Some(FirmwareOperationPhase::Burn);
+    publish(
+        &env,
+        host_id,
+        observation(
+            &initial,
+            target,
+            FirmwareResult::Receipt(existing.clone().into()),
+        ),
+    )
+    .await;
+    assert_eq!(
+        operation(&env, host_id).await.targets[0].receipt.as_ref(),
+        Some(&existing)
+    );
+    assert_eq!(saved_baseline(&env, host_id).await, handed_out);
     publish(
         &env,
         host_id,
@@ -1194,6 +1230,51 @@ async fn generic_reports_reject_foreign_or_contradictory_evidence_without_state_
     }
 }
 
+// Read through another connection so a cached controller snapshot cannot
+// satisfy assertions about the verification and outstanding writes.
+async fn saved_baseline(env: &TestEnv, host: HostMachineId) -> NicFirmwareBaseline {
+    db::nic_firmware::baseline::find(&env.pool, host)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+// Run the real handler on a previously loaded matching report. Both tenant-free
+// and allocation operations must wait when a newer report committed meanwhile.
+async fn assert_inventory_superseded(env: &TestEnv, earlier: &mut ManagedHostStateSnapshot) {
+    let host_id = earlier.host_snapshot.id;
+    let state = earlier.host_snapshot.state.value.clone();
+    let mut services = env.machine_state_handler_services();
+    let mut metrics = MachineMetrics::default();
+    let mut writes = DbWriteBatch::new();
+    let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
+        services: &mut services,
+        metrics: &mut metrics,
+        pending_db_writes: &mut writes,
+    };
+    let result = env
+        .machine_state_handler
+        .handle_object_state(&host_id, earlier, &state, &mut ctx)
+        .await
+        .unwrap();
+    let StateHandlerOutcome::Wait {
+        reason,
+        txn: Some(txn),
+        ..
+    } = result
+    else {
+        panic!("the superseded inventory must not advance to lockdown")
+    };
+    assert_eq!(reason, "NIC inventory changed during firmware verification");
+    txn.commit().await.unwrap();
+}
+
 // Process cards in order, then require fresh inventory and independent
 // lockdown readback before the controller can resume Ready.
 #[crate::sqlx_test]
@@ -1216,6 +1297,19 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
     second.selector = NicFirmwareCardSelector::Mac("02:00:00:00:00:02".parse().unwrap());
     second.pci_name = "0000:02:00.0".into();
     second.supervisor_instance_id = None;
+    // Identical cards can be pinned to different firmware.
+    second.resolution.profile_id = "alternate".parse().unwrap();
+    second.resolution.profile_version = second.resolution.profile_version.increment();
+    second.resolution.entry.firmware.version = "2.5.0".into();
+    second.resolution.entry.image.sha256 = "cd".repeat(32);
+    // Older operations may carry a parameter file. Checking firmware versions
+    // and lockdown must never copy that file into the verified baseline.
+    second.resolution.entry.device_config = Some(NicFirmwareArtifact {
+        url: "https://firmware.example.test/old-parameters.conf"
+            .parse()
+            .unwrap(),
+        sha256: "ef".repeat(32),
+    });
     admitted.targets.push(second);
     let NicFirmwareCardSelector::Mac(mac_address) = admitted.targets[0].selector else {
         unreachable!()
@@ -1401,6 +1495,10 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         command(action(&replica, host_id).await),
         fac::mlx_device_action::Command::UpdateFirmware(_)
     ));
+    // Another Core can see the possible write even if Scout never receives the reply.
+    let handed_out = saved_baseline(&env, host_id).await;
+    assert_eq!(handed_out.writes.len(), 1);
+    assert_eq!(handed_out.writes[0].identity, admitted.targets[0].selector);
 
     publish(
         &env,
@@ -1473,9 +1571,20 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         action(&replica, host_id).await,
         fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {})
     );
+    inventory(
+        &replica,
+        host_id,
+        admitted.targets.iter().map(device).collect(),
+    )
+    .await;
+    let mut earlier = host.snapshot(&mut env.db_reader()).await;
     let mut wrong_versions: Vec<_> = admitted.targets.iter().map(device).collect();
     wrong_versions[0].fw_version_running = Some("0.9.0".into());
     inventory(&replica, host_id, wrong_versions).await;
+    // Publishing inventory leaves the host state version alone. A worker that
+    // loaded the matching report must see the newer mismatch when saving proof.
+    assert_inventory_superseded(&env, &mut earlier).await;
+    assert!(saved_baseline(&replica, host_id).await.restoring.is_none());
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     assert_eq!(operation(&env, host_id).await, awaiting_inventory);
@@ -1487,12 +1596,10 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         action(&replica, host_id).await,
         fac::Action::MlxDeviceInfoReport(_)
     ));
-    inventory(
-        &replica,
-        host_id,
-        admitted.targets.iter().map(device).collect(),
-    )
-    .await;
+    // This host has one card with a GUID and one that MFT identifies by MAC.
+    let mut collection: Vec<_> = admitted.targets.iter().map(device).collect();
+    collection[1].base_guid = None;
+    inventory(&replica, host_id, collection.clone()).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     let restoring = operation(&env, host_id).await;
@@ -1502,6 +1609,13 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
             target_index: 0,
             failure: None,
         }
+    );
+    let pending = saved_baseline(&replica, host_id).await;
+    assert!(pending.cards.is_empty());
+    assert_eq!(pending.writes.len(), 2);
+    assert_eq!(
+        pending.restoring.unwrap().operation_id,
+        admitted.operation_id
     );
     // A successful lock command is not independent readback. The Ready
     // continuation must wait for a later status request under its own revision.
@@ -1534,6 +1648,33 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         NicFirmwareLockdownStep::Observe
     );
     assert!(waiting_readback.lockdown.result.is_none());
+    // The original MAC and PCI slot can now belong to a replacement. Its
+    // lock result cannot certify the GUID from the accepted inventory.
+    // Neither its matching status nor an opposing status can complete this
+    // card or authorize changing the replacement. A second Core resumes the
+    // original GUID and retains a diagnostic while it waits for that card.
+    for locked in [true, false] {
+        let req = lockdown_action(&replica, host_id).await;
+        let mut replaced = lockdown_observation(
+            &req,
+            &admitted.targets[0],
+            status(&admitted.targets[0], locked),
+        );
+        replaced.device_info.as_mut().unwrap().base_guid = Some("replacement-card".into());
+        publish(&replica, host_id, replaced).await;
+        let evidence = operation(&env, host_id).await;
+        let Some(NicFirmwareLockdownResult::Error { diagnostic }) = evidence.lockdown.result else {
+            panic!("expected a diagnostic for the physical card mismatch")
+        };
+        assert!(diagnostic.contains(device(&admitted.targets[0]).base_guid.as_deref().unwrap()));
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        let retry = operation(&replica, host_id).await;
+        assert_eq!(retry.phase, waiting_readback.phase);
+        assert_eq!(retry.lockdown.step, NicFirmwareLockdownStep::Observe);
+        assert!(retry.lockdown.result.is_none());
+        assert_eq!(retry.targets[0].diagnostic, Some(diagnostic));
+    }
     report_lockdown(
         &replica,
         host_id,
@@ -1550,17 +1691,94 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
             failure: None,
         }
     );
-    report_lockdown(
-        &replica,
-        host_id,
-        &admitted.targets[1],
-        status(&admitted.targets[1], false),
-    )
-    .await;
+    let second = &admitted.targets[1];
+    let mut readback = lockdown_observation(
+        &lockdown_action(&replica, host_id).await,
+        second,
+        status(second, false),
+    );
+    let reported = readback.device_info.as_mut().unwrap();
+    reported.base_guid = None;
+    // Lockdown's single-device query reads MFT. The whole-host inventory
+    // above already checked the driver's running version.
+    reported.fw_version_running = None;
+    // The first card already restored lockdown. A newer report now contradicts
+    // its running version; restoring the second card cannot approve both images.
+    let mut changed = collection.clone();
+    changed[0].fw_version_running = Some("0.9.0".into());
+    inventory(&replica, host_id, changed).await;
+    publish(&replica, host_id, readback).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
+    assert!(matches!(
+        operation(&replica, host_id).await.phase,
+        NicFirmwarePhase::Reobserving { .. }
+    ));
+    let rejected = saved_baseline(&replica, host_id).await;
+    assert!(rejected.cards.is_empty());
+    assert!(rejected.restoring.is_none());
+    assert_eq!(rejected.writes, pending.writes);
+
+    // A fresh matching collection, in a different order, can verify both cards.
+    collection.reverse();
+    let collected_at = inventory(&replica, host_id, collection.clone()).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let received_at = machine(&env, host_id)
+        .await
+        .status
+        .mlx_device_observation
+        .unwrap()
+        .received_at;
+    // The MAC-only card still reports its installed version. An omitted running
+    // version in a later poll does not contradict the version already verified.
+    collection[0].fw_version_running = None;
+    inventory(&replica, host_id, collection.clone()).await;
+    // Exercise a real MAC-only completion: the second NIC also omits its
+    // GUID in the independent lockdown response that takes the host to Ready.
+    for (target, locked) in [(&admitted.targets[0], true), (second, false)] {
+        let request = lockdown_action(&replica, host_id).await;
+        let mut readback = lockdown_observation(&request, target, status(target, locked));
+        readback.device_info = collection
+            .iter()
+            .find(|d| d.pci_name == target.pci_name)
+            .cloned();
+        publish(&replica, host_id, readback).await;
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+    }
     let finished = machine(&env, host_id).await;
     assert_eq!(finished.state.value, ManagedHostState::Ready);
+    let baseline = saved_baseline(&replica, host_id).await;
+    assert!(baseline.restoring.is_none());
+    assert!(baseline.writes.is_empty());
+    assert_eq!(baseline.cards.len(), 2);
+    assert!(
+        !serde_json::to_string(&baseline.cards)
+            .unwrap()
+            .contains("old-parameters.conf")
+    );
+
+    assert_eq!(
+        baseline.cards[0].identity,
+        NicFirmwareCardSelector::Guid(device(&admitted.targets[0]).base_guid.unwrap())
+    );
+    assert_eq!(baseline.cards[1].identity, second.selector);
+    for (card, target) in baseline.cards.iter().zip(&admitted.targets) {
+        assert_eq!(card.firmware, target.resolution.entry.firmware);
+        assert_eq!(card.image, target.resolution.entry.image);
+        assert_eq!(card.selector, target.selector);
+        assert_eq!(
+            card.base_mac,
+            Some(device(target).base_mac.parse().unwrap())
+        );
+        assert_eq!(card.profile_id, target.resolution.profile_id);
+        assert_eq!(card.profile_version, target.resolution.profile_version);
+        assert_eq!(card.observed_at, collected_at);
+        assert_eq!(Some(card.received_at), received_at);
+        assert_eq!(card.device_type, "ConnectX");
+    }
+
     assert!(
         env.redfish_sim
             .actions_since(&power_before)
@@ -1568,6 +1786,127 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
             .is_empty(),
         "supervisor reset must not add a Core reset"
     );
+}
+
+// A MAC-only firmware verification and matching lockdown readback cannot clear
+// another GUID's write if that card subsequently appears at the same MAC.
+#[crate::sqlx_test]
+async fn final_inventory_must_match_the_guid_seen_during_lockdown(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host_id = *create_managed_host(&env).await.id;
+    let mut admitted = fixtures::operation();
+    admitted.targets[0].supervisor_instance_id = Some("helper".into());
+    admitted.targets[0].receipt = Some(complete(&admitted, &admitted.targets[0]));
+    admitted.phase = NicFirmwarePhase::Reobserving {
+        not_before: Utc::now(),
+    };
+    seed(&env, host_id, admitted.clone()).await;
+    let target = &admitted.targets[0];
+    let other = fixtures::verified_card("replacement", "ConnectX");
+    let row = device(target);
+    let mac = row.base_mac.parse().unwrap();
+    let mut old = fixtures::verified_card("unused", "ConnectX-7");
+    old.identity = target.selector.clone();
+    old.selector = target.selector.clone();
+    old.base_mac = Some(mac);
+    old.image.sha256 = "cd".repeat(32);
+    let mut txn = env.db_txn().await;
+    let previous = db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+        baseline.cards.extend([other.clone(), old.clone()]);
+        baseline.record_cx7_write();
+        baseline.record_submission("earlier-write", &other.identity, &other.firmware, &[]);
+        baseline.clone()
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    let mut reported = device(target);
+    reported.base_guid = None;
+    inventory(&env, host_id, vec![reported.clone()]).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    // If host inventory assigns the reply's GUID to a different card, the
+    // reply cannot establish either the lock status or a new identity here.
+    let mut other_slot = device(target);
+    other_slot.pci_name = "0000:02:00.0".into();
+    other_slot.base_mac = "02:00:00:00:00:02".into();
+    reported.base_guid = Some("replacement".into());
+    inventory(&env, host_id, vec![reported.clone(), other_slot]).await;
+    report_lockdown(&env, host_id, target, status(target, false)).await;
+    assert!(matches!(
+        operation(&env, host_id).await.lockdown.result,
+        Some(NicFirmwareLockdownResult::Error { .. })
+    ));
+    assert_eq!(
+        saved_baseline(&env, host_id).await.restoring.unwrap().cards[0].identity,
+        target.selector
+    );
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    reported.base_guid = None;
+    inventory(&env, host_id, vec![reported.clone()]).await;
+    // The independent status read sees the original card's GUID for the first time.
+    report_lockdown(&env, host_id, target, status(target, false)).await;
+    let saved = saved_baseline(&env, host_id).await;
+    assert_eq!(
+        saved.restoring.unwrap().cards[0].identity,
+        NicFirmwareCardSelector::Guid(device(target).base_guid.unwrap())
+    );
+
+    reported.base_guid = Some("replacement".into());
+    inventory(&env, host_id, vec![reported]).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert!(matches!(
+        operation(&env, host_id).await.phase,
+        NicFirmwarePhase::Reobserving { .. }
+    ));
+    assert_eq!(saved_baseline(&env, host_id).await, previous);
+
+    // A new readback confirms the returning target. Two peers share its MAC in
+    // an intervening inventory, so its GUID cannot retire the older MAC image.
+    let verified_at = inventory(&env, host_id, vec![row.clone()]).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    report_lockdown(&env, host_id, target, status(target, false)).await;
+    let peers = [("0000:02:00.0", "peer"), ("0000:03:00.0", "other")]
+        .map(|(pci, guid)| pb::MlxDeviceInfo {
+            pci_name: pci.into(),
+            base_guid: Some(guid.into()),
+            ..row.clone()
+        })
+        .to_vec();
+    let stale = verified_at - chrono::Duration::seconds(1);
+    inventory_at(&env, host_id, peers.clone(), stale).await;
+    let pending = saved_baseline(&env, host_id).await.restoring.unwrap();
+    assert!(
+        pending.ambiguous_macs.is_empty(),
+        "stale reports have no effect"
+    );
+    inventory(&env, host_id, peers).await;
+    inventory(&env, host_id, vec![row.clone()]).await;
+    let pending = saved_baseline(&env, host_id).await.restoring.unwrap();
+    assert_eq!(pending.ambiguous_macs, [mac]);
+    let guid = NicFirmwareCardSelector::Guid(row.base_guid.unwrap());
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let saved = saved_baseline(&env, host_id).await;
+    assert!(saved.restoring.is_none());
+    assert!(
+        saved
+            .cards
+            .iter()
+            .any(|card| card.identity == guid && card.image == target.resolution.entry.image)
+    );
+    assert!(saved.cards.contains(&old));
+    assert!(
+        previous
+            .writes
+            .iter()
+            .any(|write| write.identity == old.identity)
+    );
+    assert_eq!(saved.writes, previous.writes);
 }
 
 // All completed cards share one host activation. Retaining both its request
@@ -1978,6 +2317,14 @@ async fn uncertain_execution_keeps_lockdown_restoration_and_reset_excluded(pool:
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
     admitted.targets[0].supervisor_instance_id = Some("helper".into());
     admitted.options.verify_version = true;
+    // A predecessor may have persisted progress before Core tracked handouts.
+    admitted.targets[0].receipt = Some(FirmwareOperation {
+        operation_id: admitted.operation_id.clone(),
+        state: FirmwareOperationState::Running,
+        phase: Some(FirmwareOperationPhase::Burn),
+        report: FirmwareFlashReport::default(),
+        diagnostic: None,
+    });
     seed(&env, host_id, admitted.clone()).await;
     let target = &admitted.targets[0];
     let mut receipt = complete(&admitted, target);
@@ -1986,6 +2333,17 @@ async fn uncertain_execution_keeps_lockdown_restoration_and_reset_excluded(pool:
     receipt.diagnostic = Some("version query timed out".into());
     receipt.report.verified_version = Some(false);
     receipt.report.observed_version = None;
+    // A diagnostic that retains that receipt is no evidence of a new write.
+    // A subsequent real receipt must cover the original MAC regardless of the
+    // GUID now reported there.
+    let mut replacement = device(target);
+    replacement.base_guid = Some("replacement-at-same-mac".into());
+    inventory(&env, host_id, vec![replacement]).await;
+    publish(&env, host_id, missing(&admitted, target, "helper")).await;
+    let reported = operation(&env, host_id).await;
+    assert_eq!(reported.targets[0].receipt, target.receipt);
+    assert!(reported.targets[0].diagnostic.is_some());
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
     publish(
         &env,
         host_id,
@@ -1996,6 +2354,11 @@ async fn uncertain_execution_keeps_lockdown_restoration_and_reset_excluded(pool:
         ),
     )
     .await;
+    let baseline = saved_baseline(&env, host_id).await;
+    let [write] = baseline.writes.as_slice() else {
+        panic!("the uncertain receipt must record the outstanding write");
+    };
+    assert_eq!(write.identity, target.selector);
 
     // An operator's ordinary host-reset request must not overtake unsettled
     // firmware work. Keep it pending until recovery establishes a safe exit.
@@ -2456,6 +2819,43 @@ async fn recorded_failure_restarts_successful_lockdown_restoration(pool: sqlx::P
         NicFirmwareLockdownStatus::Unlocked,
     ));
     seed(&env, host_id, admitted.clone()).await;
+    // Model the provisional collection for this saved workflow alongside
+    // prior firmware that the failed operation must leave available for restoration.
+    let old = fixtures::verified_card("existing-card", "ConnectX-7");
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![old.clone()],
+        ..Default::default()
+    };
+    baseline.record_submission("earlier-write", &old.identity, &old.firmware, &[]);
+    let expected = baseline.clone();
+    let cards = admitted
+        .targets
+        .iter()
+        .map(|target| {
+            let info = device(target).try_into().unwrap();
+            model::machine::nic_firmware::baseline::VerifiedNicFirmware::from_inventory(
+                target,
+                target.selector.clone(),
+                &info,
+                old.observed_at,
+                old.received_at,
+            )
+        })
+        .collect();
+    baseline.restoring = Some(
+        model::machine::nic_firmware::baseline::NicFirmwareVerification {
+            operation_id: admitted.operation_id.clone(),
+            cards,
+            ambiguous_macs: Vec::new(),
+        },
+    );
+    sqlx::query("UPDATE machines SET nic_firmware_baseline = $2 WHERE id = $1")
+        .bind(host_id)
+        .bind(sqlx::types::Json(baseline))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
     record_cleanup_failure(&env, host_id.into(), "failure after successful burns").await;
     let failure = machine(&env, host_id).await.status.failure_details;
     env.run_machine_state_controller_iteration_without_requeue()
@@ -2474,60 +2874,69 @@ async fn recorded_failure_restarts_successful_lockdown_restoration(pool: sqlx::P
     assert_eq!(restarting.purpose, admitted.purpose);
     assert_eq!(restarting.lockdown.step, NicFirmwareLockdownStep::Observe);
     assert!(restarting.lockdown.result.is_none());
+    for target in &admitted.targets {
+        report_lockdown(&env, host_id, target, status(target, false)).await;
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+    }
+    assert!(matches!(
+        operation(&env, host_id).await.phase,
+        NicFirmwarePhase::Failed { .. }
+    ));
+    assert_eq!(saved_baseline(&env, host_id).await, expected);
 }
 
-// The contact write must finish before FAC decides whether a loaded request
-// still has permission to submit; an older host snapshot is insufficient.
+// A failure may commit after FAC has checked the host in its contact transaction
+// but before it records the write and hands the command to Scout.
 #[crate::sqlx_test]
-async fn scout_submission_rechecks_failure_after_contact_write_waits(pool: sqlx::PgPool) {
+async fn scout_submission_rechecks_failure_before_recording_delivery(pool: sqlx::PgPool) {
     let env = environment(pool).await;
     let host = create_managed_host(&env).await;
     let host_id = *host.id;
     let mut admitted = fixtures::operation();
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
-    admitted.targets[0].supervisor_instance_id = Some("contact-wait-helper".into());
+    admitted.targets[0].supervisor_instance_id = Some("handout-helper".into());
     seed(&env, host_id, admitted.clone()).await;
-    assert!(matches!(
-        command(action(&env, host_id).await),
-        fac::mlx_device_action::Command::UpdateFirmware(_)
-    ));
 
-    let mut writer = env.pool.txn_begin().await.unwrap();
-    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(writer.as_mut())
-        .await
-        .unwrap();
     let failure = model::machine::FailureDetails {
         cause: model::machine::FailureCause::NVMECleanFailed {
-            err: "failure committed while FAC waits for the contact row".into(),
+            err: "failure after Scout contact".into(),
         },
         source: model::machine::FailureSource::Scout,
         failed_at: Utc::now(),
     };
-    db::machine::update_failure_details_by_machine_id(
-        &host_id.into(),
-        writer.as_mut(),
-        failure.clone(),
+    // Inject the failure at contact commit, after the first check and before
+    // the handout starts. A short Scout lock budget makes racing a waiter here
+    // depend on the test runner's scheduling.
+    sqlx::raw_sql(
+        "CREATE TABLE test_handout_failure (details jsonb);
+         CREATE FUNCTION fail_host_at_contact_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE machines SET failure_details = (SELECT details FROM test_handout_failure)
+             WHERE id = NEW.id;
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER test_fail_after_contact
+         AFTER UPDATE OF last_scout_contact_time ON machines DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION fail_host_at_contact_commit()",
     )
+    .execute(&env.pool)
     .await
     .unwrap();
-    let mut response = Box::pin(action(&env, host_id));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::select! {
-            _ = &mut response => panic!("the contact write must wait for the failure writer"),
-            _pid = wait_for_blocked_query(&env.pool, writer_pid, "UPDATE machines SET last_scout_contact_time") => {},
-        }
-    })
-    .await
-    .expect("FAC must load the old snapshot before its contact write blocks");
-    writer.commit().await.unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+    sqlx::query("INSERT INTO test_handout_failure VALUES ($1)")
+        .bind(sqlx::types::Json(&failure))
+        .execute(&env.pool)
         .await
-        .expect("FAC must finish after the failure writer commits");
+        .unwrap();
+    let response = action(&env, host_id).await;
     assert!(matches!(
         command(response),
         fac::mlx_device_action::Command::ObserveFirmwareUpdate(_)
     ));
+    assert_eq!(
+        saved_baseline(&env, host_id).await,
+        NicFirmwareBaseline::default()
+    );
     assert_eq!(operation(&env, host_id).await, admitted);
     assert_eq!(machine(&env, host_id).await.status.failure_details, failure);
 }
@@ -2554,6 +2963,21 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
     admitted.targets[0].supervisor_instance_id = Some("helper".into());
     seed(&env, host_id, admitted.clone()).await;
+    // A pre-mutation failure can clear this submission, but an earlier write
+    // to another card must survive the same report.
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+        baseline.record_submission(
+            "earlier-burn",
+            &NicFirmwareCardSelector::Guid("other-card".into()),
+            &admitted.targets[0].resolution.entry.firmware,
+            &[],
+        );
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    let independent_write = saved_baseline(&env, host_id).await;
     // The live attached owner permits guarded submission; deletion below must
     // change delivery to observation without losing the already authorized work.
     assert!(matches!(
@@ -2561,6 +2985,25 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         fac::mlx_device_action::Command::UpdateFirmware(update)
             if update.operation_id == admitted.operation_id
                 && update.supervisor_instance_id == admitted.targets[0].supervisor_instance_id
+    ));
+
+    // Contact still sees the live instance while its deletion is uncommitted.
+    // Hold the row until the response to prove Scout can poll again on contention.
+    let before_deletion = saved_baseline(&env, host_id).await;
+    let mut deletion = env.pool.txn_begin().await.unwrap();
+    db::instance::mark_as_deleted(owner.id(), deletion.as_mut())
+        .await
+        .unwrap();
+    let deferred = tokio::time::timeout(std::time::Duration::from_secs(5), action(&env, host_id))
+        .await
+        .expect("the busy allocation cannot hold the Scout poll");
+    assert_eq!(deferred, fac::Action::noop());
+    assert_eq!(saved_baseline(&env, host_id).await, before_deletion);
+    deletion.commit().await.unwrap();
+    let response = action(&env, host_id).await;
+    assert!(matches!(
+        command(response),
+        fac::mlx_device_action::Command::ObserveFirmwareUpdate(_)
     ));
 
     // Losing the owner before submission also revokes a pending unlock. Use a
@@ -2589,11 +3032,6 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         .await
         .unwrap();
     seed(&env, host_id, before_submission.clone()).await;
-    let mut txn = env.pool.txn_begin().await.unwrap();
-    db::instance::mark_as_deleted(owner.id(), txn.as_mut())
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
 
     assert_eq!(action(&env, host_id).await, fac::Action::noop());
     env.run_machine_state_controller_iteration_without_requeue()
@@ -2634,6 +3072,14 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
 
     // This receipt establishes that preparation failed before mutation. It is
     // the evidence that permits lockdown restoration after allocation deletion.
+    let pending = saved_baseline(&env, host_id).await;
+    assert_eq!(pending.writes.len(), 2);
+    assert!(
+        pending
+            .writes
+            .iter()
+            .any(|w| w.identity == admitted.targets[0].selector)
+    );
     let failed_prepare = FirmwareOperation {
         operation_id: admitted.operation_id.clone(),
         state: FirmwareOperationState::Failed,
@@ -2651,6 +3097,7 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         ),
     )
     .await;
+    assert_eq!(saved_baseline(&env, host_id).await, independent_write);
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     let restoring = operation(&env, host_id).await;
@@ -2910,12 +3357,20 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
             }
         };
         admitted.purpose = purpose.clone();
-        admitted.phase = NicFirmwarePhase::RestoringLockdown {
-            target_index: 0,
-            failure: None,
+        admitted.phase = match scenario {
+            // A workflow already restoring when Core was upgraded has no saved inventory.
+            Continuation::InitialPreparation => NicFirmwarePhase::RestoringLockdown {
+                target_index: 0,
+                failure: None,
+            },
+            _ => NicFirmwarePhase::Reobserving {
+                not_before: Utc::now() - chrono::Duration::seconds(1),
+            },
         };
         admitted.targets[0].receipt = Some(complete(&admitted, &admitted.targets[0]));
         seed(&env, host_id, admitted.clone()).await;
+        let target = &admitted.targets[0];
+        let mut tenant_free = NicFirmwareBaseline::default();
         if let NicFirmwarePurpose::Allocation { instance_id } = purpose {
             let owner = env.one_instance(instance_id).await;
             let previous_version = owner.config_version();
@@ -2936,21 +3391,101 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
                 previous_version
             );
             assert_eq!(operation(&env, host_id).await, admitted);
+
+            let observed = device(target);
+            let mut old =
+                fixtures::verified_card(observed.base_guid.as_deref().unwrap(), "ConnectX");
+            old.image.sha256 = "cd".repeat(32);
+            tenant_free.cards.push(old);
+            tenant_free.record_svpc_write(&target.resolution.entry.firmware);
+            let mut txn = env.db_txn().await;
+            db::nic_firmware::baseline::update(&mut txn, host_id, |b| *b = tenant_free.clone())
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+
+            // A new empty inventory can supersede the report an allocation worker
+            // loaded. Keep its phase and the tenant-free restoration target intact.
+            inventory(&env, host_id, vec![device(target)]).await;
+            let mut earlier = host.snapshot(&mut env.db_reader()).await;
+            let mut txn = env.db_txn().await;
+            let empty = model::machine::status::MlxDeviceObservation {
+                observed_at: Utc::now(),
+                received_at: None,
+                devices: vec![],
+            };
+            assert_eq!(
+                db::machine::update_mlx_device_observation(&mut txn, &host_id, &empty)
+                    .await
+                    .unwrap(),
+                db::ConditionalWrite::Applied(())
+            );
+            txn.commit().await.unwrap();
+            assert_inventory_superseded(&env, &mut earlier).await;
+            assert_eq!(operation(&env, host_id).await, admitted);
+            assert_eq!(saved_baseline(&env, host_id).await, tenant_free);
         }
 
-        report_lockdown(
-            &env,
-            host_id,
-            &admitted.targets[0],
-            status(&admitted.targets[0], false),
-        )
-        .await;
+        let verify_inventory = || async {
+            let observed_at = inventory(&env, host_id, vec![device(target)]).await;
+            env.run_machine_state_controller_iteration_without_requeue()
+                .await;
+            observed_at
+        };
+        if !matches!(scenario, Continuation::InitialPreparation) {
+            verify_inventory().await;
+        }
+        let mut replacement_observation = None;
+        if matches!(scenario, Continuation::RestoreBaseline) {
+            // A later SVPC write invalidates the ordinary inventory during lockdown.
+            let mut txn = env.db_txn().await;
+            db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+                baseline.record_svpc_write(&target.resolution.entry.firmware);
+            })
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            report_lockdown(&env, host_id, target, status(target, false)).await;
+            env.run_machine_state_controller_iteration_without_requeue()
+                .await;
+            assert!(matches!(
+                operation(&env, host_id).await.phase,
+                NicFirmwarePhase::Reobserving { .. }
+            ));
+            let pending = saved_baseline(&env, host_id).await;
+            assert!(pending.cards.is_empty());
+            assert_eq!(pending.writes.len(), 1);
+            // The stored inventory predates the intervening write. A controller
+            // pass without a new report must still wait for another collection.
+            let waiting = operation(&env, host_id).await;
+            env.run_machine_state_controller_iteration_without_requeue()
+                .await;
+            assert_eq!(operation(&env, host_id).await, waiting);
+            assert!(matches!(
+                machine(&env, host_id).await.controller_state_outcome,
+                Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                    if reason.contains("collected after firmware activation")
+            ));
+            replacement_observation = Some(verify_inventory().await);
+        }
+
+        report_lockdown(&env, host_id, target, status(target, false)).await;
         let before = machine(&env, host_id).await;
         env.run_machine_state_controller_iteration_without_requeue()
             .await;
         let finished = machine(&env, host_id).await;
         assert_eq!(finished.state.value, expected);
         assert_ne!(finished.state.version, before.state.version);
+        let saved = saved_baseline(&env, host_id).await;
+        if let Some(observed_at) = replacement_observation {
+            let [card] = saved.cards.as_slice() else {
+                panic!("the new collection must approve the restored card");
+            };
+            assert_eq!(card.observed_at, observed_at);
+            assert!(saved.writes.is_empty());
+        } else {
+            assert_eq!(saved, tenant_free);
+        }
         if let NicFirmwarePurpose::Allocation { instance_id }
         | NicFirmwarePurpose::RestoreBaseline { instance_id, .. } = purpose
         {
@@ -3303,6 +3838,30 @@ async fn firmware_report_deadline_rolls_back_before_retry(pool: sqlx::PgPool) {
     assert_eq!(after.state.version, before.state.version);
     assert!(!queued(&env, host_id).await);
     gate.rollback().await.unwrap();
+
+    // Let the state CAS succeed, then reject the receipt's write marker.
+    sqlx::query(
+        "ALTER TABLE machines ADD CONSTRAINT reject_firmware_marker
+         CHECK (nic_firmware_baseline IS NULL)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let rejected = env
+        .api
+        .publish_mlx_observation_report(authenticated(report.clone(), host_id.into()))
+        .await
+        .expect_err("the marker write must fail the report");
+    assert_eq!(rejected.code(), Code::Internal);
+    let rolled_back = machine(&env, host_id).await;
+    assert_eq!(rolled_back.state.value, before.state.value);
+    assert_eq!(rolled_back.state.version, before.state.version);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
+    assert!(!queued(&env, host_id).await);
+    sqlx::query("ALTER TABLE machines DROP CONSTRAINT reject_firmware_marker")
+        .execute(&env.pool)
+        .await
+        .unwrap();
     env.api
         .publish_mlx_observation_report(authenticated(report, host_id.into()))
         .await
@@ -3316,6 +3875,7 @@ async fn firmware_report_deadline_rolls_back_before_retry(pool: sqlx::PgPool) {
         retried.state.version.version_nr(),
         before.state.version.version_nr() + 1
     );
+    assert_eq!(saved_baseline(&env, host_id).await.writes.len(), 1);
     assert!(queued(&env, host_id).await);
 }
 

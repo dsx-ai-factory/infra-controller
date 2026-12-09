@@ -109,10 +109,48 @@ where
 #[cfg(test)]
 mod tests {
     use axum::http::{Method, StatusCode};
+    use bmc_platform::{ManagerIdentity, PlatformIdentity};
     use serde_json::json;
 
     use super::*;
     use crate::test_support::Fixture;
+
+    /// Against the simulated HPE host: the factory reset is posted to the OEM
+    /// action the manager advertises, and the BMC applies it.
+    #[tokio::test]
+    async fn factory_reset_posts_the_advertised_action_and_takes_effect() {
+        let bmc = bmc_mock::test_support::hpe_proliant_dl380a_gen11_bmc().await;
+        let identity = PlatformIdentity {
+            manager: Some(ManagerIdentity {
+                id: "1".to_string(),
+                ..ManagerIdentity::default()
+            }),
+            ..PlatformIdentity::default()
+        };
+        let cx = OpCx::new(bmc.bmc.as_ref(), bmc.service_root.as_ref(), &identity);
+        assert_eq!(bmc.state.factory_reset_generation(), 0);
+
+        IloBmcControl
+            .reset_to_factory_defaults(&cx)
+            .await
+            .expect("the factory reset is accepted");
+
+        assert_eq!(bmc.state.factory_reset_generation(), 1);
+        let requests = bmc.http_client.take_requests();
+        let request = requests
+            .iter()
+            .find(|request| request.method == "POST")
+            .expect("a POST was issued");
+        assert!(
+            request
+                .uri
+                .ends_with("/redfish/v1/Managers/1/Actions/Oem/Hpe/HpeiLO.ResetToFactoryDefaults"),
+            "{}",
+            request.uri
+        );
+        let body: serde_json::Value = serde_json::from_slice(&request.body).expect("a JSON body");
+        assert_eq!(body["ResetType"], "Default");
+    }
 
     /// iLO 5 v2.72 refuses static NTP servers while DHCP supplies them, which
     /// is unsupported rather than a failure; another refusal stays an error.

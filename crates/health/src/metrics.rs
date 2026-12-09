@@ -21,8 +21,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -35,6 +36,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use prometheus::core::{Collector, Desc};
+use prometheus::local::LocalHistogramVec;
 use prometheus::proto::LabelPair;
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, Registry, TextEncoder, proto,
@@ -51,11 +53,12 @@ use crate::sink::MetricSemantics;
 pub type MetricLabel = (Cow<'static, str>, String);
 type BoxedErr = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// Finite histogram boundaries in seconds, covering operations up to one hour.
+/// Finite histogram boundaries in seconds, from one microsecond to one hour.
 pub fn operation_duration_buckets_seconds() -> Vec<f64> {
     vec![
-        1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 450.0,
-        600.0, 900.0, 1_200.0, 1_800.0, 3_600.0,
+        0.000_001, 0.000_005, 0.000_01, 0.000_05, 0.000_1, 0.000_5, 0.001, 0.005, 0.01, 0.05, 0.1,
+        0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0,
+        300.0, 450.0, 600.0, 900.0, 1_200.0, 1_800.0, 3_600.0,
     ]
 }
 
@@ -208,10 +211,83 @@ impl ComponentKind {
     }
 }
 
+/// Durations recorded on one thread and not yet added to the exported histogram.
+///
+/// Aligned so that two threads' shards never share a cache line.
+#[repr(align(128))]
+struct DurationShard(Mutex<LocalHistogramVec>);
+
+impl DurationShard {
+    fn lock(&self) -> MutexGuard<'_, LocalHistogramVec> {
+        // The guarded tallies stay valid whenever a holder panics, so a
+        // poisoned shard keeps recording.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The component duration histogram, recorded without writing memory shared
+/// between threads.
+///
+/// Sinks and processors record one duration per event from every collector
+/// thread at once. Each thread records into its own shard, and a scrape adds
+/// the shards to the exported histogram before reading it, so a scrape sees
+/// every duration recorded before it.
+#[derive(Clone)]
+struct ComponentDurations {
+    exported: HistogramVec,
+    shards: Arc<[DurationShard]>,
+}
+
+impl ComponentDurations {
+    fn new(exported: HistogramVec) -> Self {
+        let shards = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+
+        Self {
+            shards: (0..shards)
+                .map(|_| DurationShard(Mutex::new(exported.local())))
+                .collect(),
+            exported,
+        }
+    }
+
+    /// The calling thread's shard. Threads beyond the shard count share one
+    /// and contend only on its lock.
+    fn shard(&self) -> &DurationShard {
+        static NEXT_THREAD: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static THREAD: usize = NEXT_THREAD.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // A thread that is exiting has lost its number; any shard is correct.
+        let thread = THREAD.try_with(|thread| *thread).unwrap_or(0);
+        &self.shards[thread % self.shards.len()]
+    }
+
+    fn observe(&self, labels: &[&str], duration: Duration) {
+        self.shard()
+            .lock()
+            .with_label_values(labels)
+            .observe(duration.as_secs_f64());
+    }
+}
+
+impl Collector for ComponentDurations {
+    fn desc(&self) -> Vec<&Desc> {
+        self.exported.desc()
+    }
+
+    fn collect(&self) -> Vec<proto::MetricFamily> {
+        for shard in self.shards.iter() {
+            shard.lock().flush();
+        }
+        self.exported.collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct ComponentMetrics {
     failures_total: IntCounterVec,
-    duration_seconds: HistogramVec,
+    durations: ComponentDurations,
 }
 
 impl ComponentMetrics {
@@ -233,11 +309,12 @@ impl ComponentMetrics {
             .buckets(operation_duration_buckets_seconds()),
             &["component_kind", "component_name"],
         )?;
-        registry.register(Box::new(duration_seconds.clone()))?;
+        let durations = ComponentDurations::new(duration_seconds);
+        registry.register(Box::new(durations.clone()))?;
 
         Ok(Self {
             failures_total,
-            duration_seconds,
+            durations,
         })
     }
 
@@ -249,9 +326,7 @@ impl ComponentMetrics {
         success: bool,
     ) {
         let labels = [kind.as_str(), name];
-        self.duration_seconds
-            .with_label_values(&labels)
-            .observe(duration.as_secs_f64());
+        self.durations.observe(&labels, duration);
         if !success {
             self.failures_total.with_label_values(&labels).inc();
         }
@@ -1319,6 +1394,94 @@ mod tests {
     use carbide_test_support::{Check, check_values};
 
     use super::*;
+
+    #[test]
+    fn component_duration_histogram_resolves_fast_and_slow_operations() {
+        check_values(
+            [
+                Check {
+                    scenario: "microsecond processor operation",
+                    input: std::time::Duration::from_micros(1),
+                    expect: Some(0.000_001),
+                },
+                Check {
+                    scenario: "subsecond slowdown",
+                    input: std::time::Duration::from_millis(100),
+                    expect: Some(0.1),
+                },
+                Check {
+                    scenario: "long operation retains existing boundary",
+                    input: std::time::Duration::from_secs(120),
+                    expect: Some(120.0),
+                },
+            ],
+            |duration| {
+                let registry = Registry::new();
+                let metrics = ComponentMetrics::new(&registry, "test").unwrap();
+                metrics.record_operation(ComponentKind::Processor, "processor", duration, true);
+
+                let families = registry.gather();
+                let histogram = families
+                    .iter()
+                    .find(|family| family.name() == "test_component_duration_seconds")
+                    .unwrap()
+                    .get_metric()[0]
+                    .get_histogram();
+                assert_eq!(histogram.sample_count(), 1);
+                assert_eq!(histogram.sample_sum(), duration.as_secs_f64());
+                histogram
+                    .get_bucket()
+                    .iter()
+                    .find(|bucket| bucket.cumulative_count() == 1)
+                    .map(|bucket| bucket.upper_bound())
+            },
+        );
+    }
+
+    #[test]
+    fn each_scrape_reports_every_component_duration_recorded_on_any_thread() {
+        const DURATIONS_PER_THREAD: u64 = 100;
+
+        let registry = Registry::new();
+        let metrics = ComponentMetrics::new(&registry, "test").unwrap();
+        // More threads than shards, so some threads share one.
+        let threads = metrics.durations.shards.len() as u64 + 3;
+
+        let record_on_every_thread = || {
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        for _ in 0..DURATIONS_PER_THREAD {
+                            metrics.record_operation(
+                                ComponentKind::Sink,
+                                "sink",
+                                Duration::from_secs(1),
+                                true,
+                            );
+                        }
+                    });
+                }
+            });
+        };
+        let scraped = || {
+            let families = registry.gather();
+            let histogram = families
+                .iter()
+                .find(|family| family.name() == "test_component_duration_seconds")
+                .unwrap()
+                .get_metric()[0]
+                .get_histogram();
+            (histogram.sample_count(), histogram.sample_sum())
+        };
+
+        record_on_every_thread();
+        let recorded = threads * DURATIONS_PER_THREAD;
+        assert_eq!(scraped(), (recorded, recorded as f64));
+
+        // A scrape moves what each thread recorded exactly once.
+        record_on_every_thread();
+        assert_eq!(scraped(), (2 * recorded, 2.0 * recorded as f64));
+    }
 
     #[test]
     fn operation_duration_histogram_resolves_slow_collections() {

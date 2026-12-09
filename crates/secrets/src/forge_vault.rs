@@ -50,15 +50,18 @@ use crate::credentials::{
 const DEFAULT_VAULT_CA_PATH: &str = "/var/run/secrets/forge-roots/ca.crt";
 const VAULT_CACERT_ENV_VAR: &str = "VAULT_CACERT";
 const VAULT_NAMESPACE_ENV_VAR: &str = "VAULT_NAMESPACE";
+const VAULT_KUBERNETES_AUTH_MOUNT_ENV_VAR: &str = "VAULT_KUBERNETES_AUTH_MOUNT";
+const DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT: &str = "kubernetes";
 const DEFAULT_SPIFFE_TRUST_DOMAIN: &str = "nico.local";
 const DEFAULT_SPIFFE_MACHINE_BASE_PATH: &str = "/forge-system/machine/";
 const VAULT_SPIFFE_TRUST_DOMAIN_ENV_VAR: &str = "VAULT_SPIFFE_TRUST_DOMAIN";
 const VAULT_SPIFFE_MACHINE_BASE_PATH_ENV_VAR: &str = "VAULT_SPIFFE_MACHINE_BASE_PATH";
 
 /// Where `vault_token_refresh` writes its token-validation probe on every
-/// authentication (first login and every renewal), so it exists on every
-/// site from startup on. It is not a `Credentials`-shaped value -- reading it
-/// as one fails deserialization -- and bulk enumeration must never try:
+/// authentication (first login and every renewal) of a client that stores
+/// credentials, so it exists in every credential Vault from startup on. It is
+/// not a `Credentials`-shaped value -- reading it as one fails
+/// deserialization -- and bulk enumeration must never try:
 /// this path, not a real credential path, is excluded unconditionally rather
 /// than through the caller-supplied `CredentialPrefix` exclusions.
 const TOKEN_REFRESH_PROBE_PATH: &str = "machines/token_refresh/current_token";
@@ -84,9 +87,14 @@ struct ForgeVaultClientConfig {
     pub auth_type: ForgeVaultAuthenticationType,
     pub vault_address: String,
     pub kv_mount_location: String,
+    /// Whether a refreshed token is validated with a KV write before it is
+    /// handed out. `false` for a certificate-only client, whose Vault policy
+    /// need not grant any KV capability.
+    validate_token_with_kv_write: bool,
     pub pki_mount_location: String,
     pub pki_role_name: String,
     namespace: Option<String>,
+    kubernetes_auth_mount: String,
     spiffe_trust_domain: String,
     spiffe_machine_base_path: String,
     vault_root_ca_path: String,
@@ -548,7 +556,7 @@ async fn vault_token_refresh(
             let time_started_vault_request = Instant::now();
             let vault_response = vaultrs::auth::kubernetes::login(
                 &vault_client,
-                "kubernetes",
+                vault_client_config.kubernetes_auth_mount.as_str(),
                 role_name.as_str(),
                 jwt.as_str(),
             )
@@ -589,20 +597,22 @@ async fn vault_token_refresh(
 
     let kv_mount_location = vault_client_config.kv_mount_location.as_str();
     let data = HashMap::from([("timestamp_seconds", timestamp_secs.to_string())]);
-    while !validate_vault_token_attempt(
-        &vault_client,
-        kv_mount_location,
-        &data,
-        attempts > 1,
-        instrumentation,
-    )
-    .await
-    {
-        attempts -= 1;
-        if attempts <= 0 {
-            break;
+    if vault_client_config.validate_token_with_kv_write {
+        while !validate_vault_token_attempt(
+            &vault_client,
+            kv_mount_location,
+            &data,
+            attempts > 1,
+            instrumentation,
+        )
+        .await
+        {
+            attempts -= 1;
+            if attempts <= 0 {
+                break;
+            }
+            sleep(Duration::from_secs(2)).await;
         }
-        sleep(Duration::from_secs(2)).await;
     }
 
     Ok((
@@ -1588,6 +1598,8 @@ pub struct VaultConfig {
     /// When configured, this takes precedence over `VAULT_NAMESPACE` and is
     /// sent as `X-Vault-Namespace` on every Vault API request.
     pub namespace: Option<String>,
+    /// Vault Kubernetes auth mount path.
+    pub kubernetes_auth_mount: Option<String>,
     /// SPIFFE trust domain for machine PKI URI SANs. Defaults to `nico.local`.
     pub spiffe_trust_domain: Option<String>,
     /// Path prefix after the trust domain, e.g. `/forge-system/machine/`.
@@ -1645,6 +1657,12 @@ impl VaultConfig {
             .or_else(|| normalize_vault_namespace(env::var(VAULT_NAMESPACE_ENV_VAR).ok()))
     }
 
+    pub fn kubernetes_auth_mount(&self) -> String {
+        normalize_vault_mount(self.kubernetes_auth_mount.clone())
+            .or_else(|| normalize_vault_mount(env::var(VAULT_KUBERNETES_AUTH_MOUNT_ENV_VAR).ok()))
+            .unwrap_or_else(|| DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT.to_string())
+    }
+
     pub fn spiffe_trust_domain(&self) -> String {
         self.spiffe_trust_domain
             .clone()
@@ -1665,6 +1683,13 @@ fn normalize_vault_namespace(namespace: Option<String>) -> Option<String> {
     namespace.and_then(|namespace| {
         let namespace = namespace.trim();
         (!namespace.is_empty()).then(|| namespace.to_string())
+    })
+}
+
+fn normalize_vault_mount(mount: Option<String>) -> Option<String> {
+    mount.and_then(|mount| {
+        let mount = mount.trim_matches(|c: char| c == '/' || c.is_whitespace());
+        (!mount.is_empty()).then(|| mount.to_string())
     })
 }
 
@@ -1698,9 +1723,11 @@ pub fn create_vault_client(
         auth_type,
         vault_address: vault_config.address()?,
         kv_mount_location: vault_config.kv_mount_location()?,
+        validate_token_with_kv_write: true,
         pki_mount_location: vault_config.pki_mount_location()?,
         pki_role_name: vault_config.pki_role_name()?,
         namespace: vault_config.namespace(),
+        kubernetes_auth_mount: vault_config.kubernetes_auth_mount(),
         spiffe_trust_domain: vault_config.spiffe_trust_domain(),
         spiffe_machine_base_path: vault_config.spiffe_machine_base_path(),
         vault_root_ca_path,
@@ -1832,9 +1859,11 @@ pub fn create_dedicated_vault_client(
         vault_address: config.address.clone(),
         // Certificate vending never touches the KV engine.
         kv_mount_location: String::new(),
+        validate_token_with_kv_write: false,
         pki_mount_location: config.pki_mount_location.clone(),
         pki_role_name: config.pki_role_name.clone(),
         namespace: config.namespace(),
+        kubernetes_auth_mount: DEFAULT_VAULT_KUBERNETES_AUTH_MOUNT.to_string(),
         spiffe_trust_domain: spiffe.trust_domain,
         spiffe_machine_base_path: spiffe.machine_base_path,
         vault_root_ca_path,
@@ -1904,9 +1933,67 @@ mod tests {
         ForgeVaultClientConfig, PathExclusion, RefresherMessage, SpiffeIdentity, VaultConfig,
         VaultTokenRefreshWindowObserved, create_dedicated_vault_client,
         create_vault_client_settings, machine_spiffe_uri, service_account_role_name_from_jwt,
-        vault_path_exclusion,
+        vault_path_exclusion, vault_token_refresh,
     };
     use crate::credentials::CredentialPrefix;
+
+    #[tokio::test]
+    #[ignore = "requires the disposable dependency network qualification services"]
+    async fn credentials_round_trip_through_external_vault() -> eyre::Result<()> {
+        use crate::credentials::{
+            BmcCredentialType, CredentialKey, CredentialReader, CredentialWriter, Credentials,
+        };
+
+        let config = VaultConfig {
+            address: Some(std::env::var("NICO_TEST_VAULT_URL")?),
+            token: Some(std::env::var("NICO_TEST_VAULT_TOKEN")?),
+            vault_cacert: Some(std::env::var("NICO_TEST_VAULT_CA")?),
+            kv_mount_location: Some(std::env::var("NICO_TEST_VAULT_MOUNT")?),
+            pki_mount_location: Some("unused".to_string()),
+            pki_role_name: Some("unused".to_string()),
+            ..Default::default()
+        };
+        let mut join_set = JoinSet::new();
+        let cancel_token = CancellationToken::new();
+        let client = super::create_vault_client(
+            &config,
+            Instrumentation::from_meter_provider(
+                &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+            ),
+            Some((&mut join_set, cancel_token.clone())),
+        )?;
+        let key = CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::BmcRoot {
+                bmc_mac_address: mac_address::MacAddress::new([0x02, 0, 0, 0, 0x54, 0x03]),
+            },
+        };
+        let expected = Credentials::UsernamePassword {
+            username: "dependency-qualification".to_string(),
+            password: "disposable-test-value".to_string(),
+        };
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            eyre::ensure!(
+                client.get_credentials(&key).await?.is_none(),
+                "vault credential must be absent before creation"
+            );
+            client.set_credentials(&key, &expected).await?;
+            let actual = client.get_credentials(&key).await;
+            client.delete_credentials(&key).await?;
+            eyre::ensure!(actual? == Some(expected), "vault credential did not match");
+            eyre::ensure!(
+                client.get_credentials(&key).await?.is_none(),
+                "vault credential must be absent after deletion"
+            );
+            Ok::<_, eyre::Report>(())
+        })
+        .await;
+        cancel_token.cancel();
+        while let Some(task) = join_set.join_next().await {
+            task?;
+        }
+        result??;
+        Ok(())
+    }
 
     #[test]
     fn excluded_vault_prefix_covers_the_directory_and_its_credentials() {
@@ -2008,9 +2095,11 @@ mod tests {
             auth_type: ForgeVaultAuthenticationType::Root("test-token".to_string()),
             vault_address: address,
             kv_mount_location: "secret".to_string(),
+            validate_token_with_kv_write: true,
             pki_mount_location: "pki".to_string(),
             pki_role_name: "nico".to_string(),
             namespace: namespace.map(str::to_string),
+            kubernetes_auth_mount: "kubernetes".to_string(),
             spiffe_trust_domain: "nico.local".to_string(),
             spiffe_machine_base_path: "/forge-system/machine/".to_string(),
             // The settings builder checks that a CA path is configured, but an
@@ -2230,6 +2319,181 @@ mod tests {
         let _namespace = EnvironmentVariableGuard::set("VAULT_NAMESPACE", " \t ");
 
         assert_eq!(VaultConfig::default().namespace(), None);
+    }
+
+    #[test]
+    #[serial]
+    fn vault_kubernetes_auth_mount_defaults_to_kubernetes() {
+        let _mount = EnvironmentVariableGuard::set("VAULT_KUBERNETES_AUTH_MOUNT", " / ");
+
+        assert_eq!(VaultConfig::default().kubernetes_auth_mount(), "kubernetes");
+    }
+
+    #[test]
+    #[serial]
+    fn vault_kubernetes_auth_mount_from_environment_with_config_precedence() {
+        let _mount =
+            EnvironmentVariableGuard::set("VAULT_KUBERNETES_AUTH_MOUNT", "/site-a/kubernetes/");
+
+        assert_eq!(
+            VaultConfig::default().kubernetes_auth_mount(),
+            "site-a/kubernetes"
+        );
+
+        let config = VaultConfig {
+            kubernetes_auth_mount: Some("site/kubernetes".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.kubernetes_auth_mount(), "site/kubernetes");
+    }
+
+    #[test]
+    fn vault_kubernetes_auth_mount_normalization_trims_whitespace_and_slashes_together() {
+        assert_eq!(
+            super::normalize_vault_mount(Some(" /site-a/kubernetes / ".to_string())).as_deref(),
+            Some("site-a/kubernetes")
+        );
+        assert_eq!(super::normalize_vault_mount(Some("/ /".to_string())), None);
+    }
+
+    #[tokio::test]
+    async fn service_account_login_uses_the_configured_kubernetes_auth_mount() {
+        use carbide_instrument::testing::MetricsCapture;
+
+        let mut server = mockito::Server::new_async().await;
+        let default_mount_login = server
+            .mock("POST", "/v1/auth/kubernetes/login")
+            .expect(0)
+            .create_async()
+            .await;
+        let login = server
+            .mock("POST", "/v1/auth/site-a/kubernetes/login")
+            .match_body(mockito::Matcher::PartialJson(json!({ "role": "nico-api" })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "request_id": "login",
+                    "lease_id": "",
+                    "renewable": false,
+                    "lease_duration": 0,
+                    "data": null,
+                    "wrap_info": null,
+                    "warnings": null,
+                    "auth": {
+                        "client_token": "s.site-a",
+                        "accessor": "accessor",
+                        "policies": ["default"],
+                        "token_policies": ["default"],
+                        "metadata": { "role": "nico-api", "service_account_name": "nico-api" },
+                        "lease_duration": 3600,
+                        "renewable": true,
+                        "entity_id": "entity",
+                        "token_type": "service",
+                        "orphan": true
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let token_probe = server
+            .mock(
+                "POST",
+                "/v1/secret/data/machines/token_refresh/current_token",
+            )
+            .match_header("x-vault-token", "s.site-a")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "request_id": "probe",
+                    "lease_id": "",
+                    "renewable": false,
+                    "lease_duration": 0,
+                    "data": {
+                        "created_time": "2024-01-01T00:00:00Z",
+                        "deletion_time": "",
+                        "custom_metadata": null,
+                        "destroyed": false,
+                        "version": 1
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let token_file = tempfile::NamedTempFile::new().expect("create service account token");
+        std::fs::write(token_file.path(), jwt_with_account("nico-api".into()))
+            .expect("write service account token");
+        let config = ForgeVaultClientConfig {
+            auth_type: ForgeVaultAuthenticationType::ServiceAccount(token_file.path().to_owned()),
+            kubernetes_auth_mount: "site-a/kubernetes".to_string(),
+            ..vault_client_config(server.url(), None)
+        };
+
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
+        vault_token_refresh(&config, &instrumentation)
+            .await
+            .expect("service account login");
+
+        login.assert_async().await;
+        token_probe.assert_async().await;
+        default_mount_login.assert_async().await;
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_api_vault_requests_succeeded_total",
+                &[("request_type", "service_account_login")]
+            ),
+            1.0
+        );
+    }
+
+    /// A certificate-only Vault policy grants no KV capability, so refreshing
+    /// the dedicated client's token must not send the KV write probe that such
+    /// a policy can only deny.
+    #[tokio::test]
+    async fn dedicated_vault_token_refresh_sends_no_kv_probe() {
+        let mut server = mockito::Server::new_async().await;
+        let any_write = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+
+        let instrumentation = Instrumentation::from_meter_provider(
+            &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+        );
+        let client = create_dedicated_vault_client(
+            &DedicatedVaultConfig {
+                address: server.url(),
+                token: Some("s.certificates".to_string()),
+                // An HTTP address never reads the CA, but the file must exist.
+                vault_cacert: Some(format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"))),
+                ..dedicated_config()
+            },
+            test_spiffe(),
+            instrumentation.clone(),
+            None,
+        )
+        .expect("create dedicated Vault client");
+        // Root auth sends no login, so the probe is the only request a refresh
+        // could send, whether or not the test runs in a Kubernetes pod.
+        let config = ForgeVaultClientConfig {
+            auth_type: ForgeVaultAuthenticationType::Root("s.certificates".to_string()),
+            ..client.vault_client_config.clone()
+        };
+
+        vault_token_refresh(&config, &instrumentation)
+            .await
+            .expect("refresh the dedicated Vault token");
+
+        any_write.assert_async().await;
     }
 
     #[test]

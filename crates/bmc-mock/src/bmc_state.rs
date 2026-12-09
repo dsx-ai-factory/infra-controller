@@ -20,23 +20,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::SecondsFormat;
 
 use crate::injection::InjectionStore;
-use crate::redfish::account_service::AccountServiceState;
 use crate::redfish::chassis::ChassisState;
 use crate::redfish::computer_system::SystemState;
 use crate::redfish::log_service::LogEntryDraft;
 use crate::redfish::manager::ManagerState;
 use crate::redfish::session_service::SessionServiceState;
-use crate::redfish::update_service::UpdateServiceState;
+use crate::redfish::update_service::UpdateServiceResources;
+use crate::state::accounts::AccountServiceState;
+use crate::state::bluefield::mode::Mode as DpuMode;
+use crate::state::oem::OemState;
+use crate::state::update::UpdateServiceState;
 use crate::{Callbacks, redfish};
 
 /// BMC state and its concrete backend callbacks.
 pub struct BmcState<C: Callbacks> {
     pub(crate) service_root_state: Arc<redfish::service_root::ServiceRootState>,
-    pub(crate) oem_state: redfish::oem::State,
+    pub(crate) oem_state: OemState,
     pub manager: Arc<ManagerState>,
     pub system_state: Arc<SystemState<C>>,
     pub(crate) chassis_state: Arc<ChassisState>,
     pub update_service_state: Arc<UpdateServiceState>,
+    pub(crate) update_service_resources: Arc<UpdateServiceResources>,
     pub account_service_state: Arc<AccountServiceState>,
     pub(crate) session_service_state: Arc<SessionServiceState>,
     pub injection: Arc<InjectionStore>,
@@ -62,6 +66,7 @@ impl<C: Callbacks> Clone for BmcState<C> {
             system_state: self.system_state.clone(),
             chassis_state: self.chassis_state.clone(),
             update_service_state: self.update_service_state.clone(),
+            update_service_resources: self.update_service_resources.clone(),
             account_service_state: self.account_service_state.clone(),
             session_service_state: self.session_service_state.clone(),
             injection: self.injection.clone(),
@@ -81,6 +86,14 @@ pub enum BmcEvent {
 }
 
 impl<C: Callbacks> BmcState<C> {
+    /// Observe power when a delayed restart is ready to dispatch.
+    pub(crate) fn power_off_observer(&self) -> impl FnOnce() -> bool + Send + 'static + use<C> {
+        let system = Arc::downgrade(&self.system_state);
+        move || {
+            system.upgrade().and_then(|system| system.power_state()) == Some(crate::PowerState::Off)
+        }
+    }
+
     /// Number of factory resets applied to this BMC, including restored snapshots.
     pub fn factory_reset_generation(&self) -> u64 {
         self.account_service_state.reset_generation()
@@ -98,11 +111,7 @@ impl<C: Callbacks> BmcState<C> {
                     .await
                     .map_err(|error| crate::ActionError::Internal(eyre::eyre!(error)))?;
                 state.manager.reset_to_defaults();
-                match &state.oem_state {
-                    redfish::oem::State::DellIdrac(idrac) => idrac.reset_attributes(),
-                    redfish::oem::State::Supermicro(supermicro) => supermicro.reset_to_defaults(),
-                    _ => {}
-                }
+                state.oem_state.reset_to_defaults();
                 state.session_service_state.clear();
                 // A factory reset does not activate unrelated staged firmware.
                 Ok(state.begin_outage())
@@ -172,14 +181,11 @@ impl<C: Callbacks> BmcState<C> {
     /// command has taken effect, not when the Redfish request is accepted;
     /// a failed command is never logged. BMCs without such a log ignore it.
     pub fn record_power_command_completed(&self, reset_type: crate::ResourceResetType) {
-        let Some(system) = self.system_state.primary_system_odata_id() else {
+        let Some(system) = self.system_state.primary_system_id() else {
             return;
         };
-        let Some(draft) = LogEntryDraft::power_command_completed(&system, reset_type) else {
-            return;
-        };
-        let created = chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        self.manager.record_integrated_event(draft, &created);
+        self.manager
+            .record_power_command_completed(system, reset_type);
     }
 
     /// The virtual-media drive `device_id` of ComputerSystem `system_id`, or
@@ -215,8 +221,7 @@ impl<C: Callbacks> BmcState<C> {
         let system = self.system_state.primary_system_odata_id();
         match event {
             BmcEvent::PowerOn => {
-                self.complete_all_bios_jobs();
-                self.apply_pending_bluefield_mode();
+                self.oem_state.on_power_on();
                 // Move any staged firmware versions into the active inventory so
                 // that site-explorer observes the upgraded version after reset.
                 self.update_service_state.apply_staged_firmware();
@@ -243,27 +248,12 @@ impl<C: Callbacks> BmcState<C> {
         }
     }
 
-    fn complete_all_bios_jobs(&self) {
-        if let redfish::oem::State::DellIdrac(v) = &self.oem_state {
-            v.complete_all_bios_jobs()
-        }
-    }
-
-    /// Apply a BlueField's queued `Mode.Set` (the BF-3 OEM DPU/NIC mode flip),
-    /// if any. Real hardware picks up the staged mode only after a power cycle,
-    /// so this runs on `PowerOn`.
-    fn apply_pending_bluefield_mode(&self) {
-        if let redfish::oem::State::NvidiaBluefield(v) = &self.oem_state {
-            v.apply_pending_mode();
-        }
-    }
-
     /// The BlueField's current NIC-mode flag, or `None` for a BMC that does not
     /// mock a BlueField (e.g. the host iDRAC). Lets machine-a-tron observe a DPU
     /// that flipped to NIC mode on a power cycle and converge to NIC behavior.
     pub fn bluefield_nic_mode(&self) -> Option<bool> {
         match &self.oem_state {
-            redfish::oem::State::NvidiaBluefield(v) => Some(v.nic_mode()),
+            OemState::NvidiaBluefield(bluefield) => Some(bluefield.mode() == Some(DpuMode::Nic)),
             _ => None,
         }
     }

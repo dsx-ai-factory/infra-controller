@@ -266,7 +266,46 @@ Sensors (temperature, fan speed, power consumption, current draw) are collected 
 | Config Parameter | Default | Description |
 |---|---|---|
 | `sensor_fetch_interval` | 60 seconds | How often sensors are polled |
-| `include_sensor_thresholds` | true | Whether to include threshold values |
+| `include_sensor_thresholds` | true | Export critical-threshold metric attributes and reading-range series |
+| `include_sensor_paths` | Empty list | Globs for Redfish sensor resource IDs to poll |
+
+Set `include_sensor_paths` under `[collectors.sensors]` to reduce sensor GETs. The
+list applies to all BMCs monitored by the instance. Patterns match the full,
+case-sensitive Redfish `@odata.id`. A single `*` matches within one path segment.
+Use `?` or a character class such as `[0-3]` or `[!0-3]` to match one
+character within a segment. A full `**` segment can match across segments.
+A normal sweep polls all discovered sensors if the list is omitted or empty.
+If a nonempty list matches no sensors on a BMC, the collector polls no sensors
+on that BMC and logs a warning when it enters that state. A recovery probe
+reads at most 1 sensor from the list a normal sweep would use. Discovery still
+enumerates sensor links. Invalid globs fail configuration loading when the
+sensor collector is enabled. Restart hw-health to apply changes.
+
+For example, the following configuration selects HGX GPU and CPU power sensors
+on BMCs that advertise matching paths.
+
+```toml
+[collectors.sensors]
+include_sensor_paths = [
+  "/redfish/v1/Chassis/HGX_GPU_*/Sensors/HGX_GPU_*_Power_0",
+  "/redfish/v1/Chassis/HGX_CPU_*/Sensors/ProcessorModule_*_CPU_*_Power_*",
+]
+```
+
+For Helm deployments, see
+[sensor selection in the Monitoring and Health guide](../operations/monitoring-health.md#sensor-selection).
+
+Excluded sensors and sensors whose reads fail contribute no health results.
+Core replaces the previous `hardware-health.bmc-sensors` report for the same
+target when it accepts a new report from that source. The replacement can clear
+alerts for omitted sensors, including sensors a one-sensor recovery probe leaves out.
+
+The health report sinks skip empty reports by default, so Core keeps the
+previous report. To allow an empty report to replace the previous report, set
+`skip_empty_reports = false`
+in the [hardware health service configuration](../operations/monitoring-health.md#hardware-health-service-configuration)
+under `[sinks.health_report]`, `[sinks.switch_health_report]`, or
+`[sinks.power_shelf_health_report]`, depending on the target.
 
 Sensor, entity discovery, entity metrics, and SSE event-record fetches use the
 global `bmc_request_concurrency` limit. It defaults to four concurrent Redfish
@@ -278,6 +317,16 @@ Sensor data is read from:
 GET /redfish/v1/Chassis/{id}/Sensors
 GET /redfish/v1/Chassis/{id}/Sensors/{sensor_id}
 ```
+
+During a normal filtered sweep with a saved service root, `nv-telemetry-redfish`
+reads selected references to `/redfish/v1/Chassis/{id}/Sensors/{sensor_id}`. It uses
+the last successful `/redfish/v1` response from hw-health, so the reads require no
+additional service-root GET. These reads require a versioned Sensor `@odata.type`.
+
+Recovery probes and filtered sweeps without a saved service root read selected
+chassis sensor references directly through the same hw-health document cache.
+Discovery, unfiltered sweeps, and other sensor link forms use the existing
+Redfish reader.
 
 Sensor types include: Temperature (Cel), Rotational/Fan (RPM), Power (W), and Current (A).
 
@@ -291,18 +340,22 @@ Sensor measurements are exported as Prometheus metrics on `/telemetry` on port 9
 
 ## Redfish Libraries
 
-NICo uses two Redfish client libraries concurrently. **nv-redfish** is replacing **libredfish** over time. Versions are pinned in the workspace dependencies in `Cargo.toml`.
+NICo uses **libredfish** and **nv-redfish** for Redfish access. See the
+[workspace manifest](https://github.com/dsx-ai-factory/infra-controller/blob/main/Cargo.toml)
+for dependency versions.
 
-| Library | Version | Language | Used For | Location in Code |
-|---|---|---|---|---|
-| [libredfish](https://github.com/NVIDIA/libredfish) | v0.43.11 | Rust | Site Explorer: vendor detection, boot config, power control, BIOS, account management | `crates/site-explorer/`, via `crates/redfish/` |
-| [nv-redfish](https://github.com/NVIDIA/nv-redfish) | 0.7.1 | Rust | Site Explorer exploration and hardware health inventory collection | `crates/site-explorer/`, `crates/redfish/`, `crates/health/src/` |
+| Library | Language | Used For | Location in Code |
+|---|---|---|---|
+| [libredfish](https://github.com/NVIDIA/libredfish) | Rust | Site Explorer: vendor detection, boot config, power control, BIOS, account management | `crates/site-explorer/`, via `crates/redfish/` |
+| [nv-redfish](https://github.com/NVIDIA/nv-redfish) | Rust | Site Explorer exploration and hardware health inventory collection | `crates/site-explorer/`, `crates/redfish/`, `crates/health/src/` |
 
 **libredfish** provides a `Redfish` trait with vendor-specific implementations (Dell, HPE, Lenovo, Supermicro, NVIDIA DPU/GB200/GH200/Viking). It handles the full breadth of BMC operations.
 
 **nv-redfish** uses a code-generation approach: CSDL (Redfish schema XML) is compiled into strongly-typed Rust at build time. It is feature-gated so only needed Redfish services are compiled in. Currently enabled features in NICo: `std-redfish`, `update-service`, `resource-status`.
 
-Both libraries are declared in the workspace `Cargo.toml`.
+During a [normal filtered sweep with a saved service root](#sensor-collection),
+`nv-telemetry-redfish` validates selected chassis sensor payloads read through
+the existing hw-health BMC client.
 
 ## Redfish Endpoints Reference
 

@@ -4,13 +4,16 @@
 package model
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAPIExpectedRackCreateRequest_Validate(t *testing.T) {
@@ -280,10 +283,18 @@ func TestAPIReplaceAllExpectedRacksRequest_Validate(t *testing.T) {
 		expectErr bool
 	}{
 		{
-			desc: "ok when site is valid and list is empty",
+			desc: "error when list is nil",
 			obj: APIReplaceAllExpectedRacksRequest{
 				SiteID:        validSiteID,
 				ExpectedRacks: nil,
+			},
+			expectErr: true,
+		},
+		{
+			desc: "ok when site is valid and list is empty",
+			obj: APIReplaceAllExpectedRacksRequest{
+				SiteID:        validSiteID,
+				ExpectedRacks: []*APIExpectedRackCreateRequest{},
 			},
 			expectErr: false,
 		},
@@ -447,16 +458,17 @@ func TestNewAPIExpectedRack(t *testing.T) {
 		}
 	})
 
-	t.Run("maps Site when provided", func(t *testing.T) {
+	t.Run("maps Site summary without registration credentials", func(t *testing.T) {
 		site := &cdbm.Site{
-			ID:                       siteID,
-			Name:                     "Test Site",
-			Org:                      "test-org",
-			InfrastructureProviderID: uuid.New(),
-			IsSerialConsoleEnabled:   false,
-			Status:                   "active",
-			Created:                  created,
-			Updated:                  updated,
+			ID:                          siteID,
+			Name:                        "Test Site",
+			InfrastructureProviderID:    uuid.New(),
+			IsSerialConsoleEnabled:      false,
+			Status:                      cdbm.SiteStatusRegistered,
+			RegistrationToken:           cutil.GetPtr("test-registration-token"),
+			RegistrationTokenExpiration: &updated,
+			Created:                     created,
+			Updated:                     updated,
 		}
 
 		dbRack := &cdbm.ExpectedRack{
@@ -470,10 +482,20 @@ func TestNewAPIExpectedRack(t *testing.T) {
 		}
 
 		got := NewAPIExpectedRack(dbRack)
-		if assert.NotNil(t, got) && assert.NotNil(t, got.Site) {
-			assert.Equal(t, siteID.String(), got.Site.ID)
-			assert.Equal(t, "Test Site", got.Site.Name)
-			assert.Equal(t, "test-org", got.Site.Org)
+		require.NotNil(t, got)
+		require.NotNil(t, got.Site)
+		assert.Equal(t, siteID.String(), got.Site.ID)
+		assert.Equal(t, "Test Site", got.Site.Name)
+		assert.Equal(t, site.InfrastructureProviderID.String(), got.Site.InfrastructureProviderID)
+
+		raw, err := json.Marshal(got)
+		require.NoError(t, err)
+		var response struct {
+			Site map[string]json.RawMessage `json:"site"`
 		}
+		require.NoError(t, json.Unmarshal(raw, &response))
+		require.Contains(t, response.Site, "id")
+		assert.NotContains(t, response.Site, "registrationToken")
+		assert.NotContains(t, response.Site, "registrationTokenExpiration")
 	})
 }

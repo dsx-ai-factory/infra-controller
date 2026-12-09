@@ -295,7 +295,7 @@ func TestAPIRackPowerState_FromProto(t *testing.T) {
 		},
 	}
 
-	schema := testRackPowerSchema(t, "RackPowerState")
+	schema := testComponentSchema(t, "RackPowerState")
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			input := tc.input()
@@ -387,7 +387,7 @@ func TestAPIRackPowerSummary_FromProto(t *testing.T) {
 // TestAPIRackPowerSummaryState_FromProto checks each public spelling against
 // the published state schema, including the rack-only `Mixed` value.
 func TestAPIRackPowerSummaryState_FromProto(t *testing.T) {
-	schema := testRackPowerSchema(t, "RackPowerSummary/properties/state")
+	schema := testComponentSchema(t, "RackPowerSummary/properties/state")
 	cases := []struct {
 		name  string
 		input flowv1.RackPowerState
@@ -470,18 +470,18 @@ func TestRackPowerState_UnmarshalJSON(t *testing.T) {
 	}
 }
 
-// testRackPowerSchema compiles the published contract once per conversion table,
-// so model expectations cannot silently drift from the OpenAPI state spellings.
-func testRackPowerSchema(t *testing.T, path string) *jsonschema.Schema {
+// testComponentSchema compiles the published contract once per conversion table,
+// so model expectations cannot silently drift from the OpenAPI component schemas.
+func testComponentSchema(t *testing.T, path string) *jsonschema.Schema {
 	t.Helper()
 	var document map[string]any
 	require.NoError(t, yaml.Unmarshal(openapi.Spec, &document))
 	compiler := jsonschema.NewCompiler()
 	compiler.DefaultDraft(jsonschema.Draft2020)
 	compiler.AssertFormat()
-	require.NoError(t, compiler.AddResource("rack-power-state.json", document))
+	require.NoError(t, compiler.AddResource("component.json", document))
 
-	schema, err := compiler.Compile("rack-power-state.json#/components/schemas/" + path)
+	schema, err := compiler.Compile("component.json#/components/schemas/" + path)
 
 	require.NoError(t, err)
 	return schema
