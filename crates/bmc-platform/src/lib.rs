@@ -44,7 +44,7 @@ pub use capabilities::{
     NonEmptyBytes, NonEmptyBytesError, Power, RshimState, SecureBoot, SecureBootStatus,
     SshShellSpec, Storage, SuperNic, TimeStatus,
 };
-pub use error::{AuthError, PlatformError};
+pub use error::{AuthError, PlatformError, UnreachableCause};
 pub use identity::{
     ChassisIdentity, FirmwareInventoryIdentity, ManagerIdentity, PlatformIdentity,
     ServiceRootIdentity, SystemIdentity,
