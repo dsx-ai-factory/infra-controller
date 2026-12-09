@@ -265,11 +265,11 @@ supported.
 | Any → same minor, newer patch | Yes |
 | Any backward direction (downgrade) | **No** |
 
-The Maintenance tier can be skipped when upgrading from EOL straight to Current,
-but a deployment may not move backward to an older minor, or to an older patch
-within the same minor. If a Current release introduces a problem that blocks a
-deployment, the supported recovery is a forward-fix in the next patch release,
-not a downgrade.
+You can skip the Maintenance tier when upgrading from EOL straight to Current.
+You cannot move a deployment backward, either to an older minor, or even to an
+older patch within the same minor. If a Current release introduces a problem
+that blocks a deployment, the supported recovery is a forward-fix in the next
+patch release, not a downgrade.
 
 <Info title="Downgrade support">
 Downgrade support is being tracked as a potential future capability in
