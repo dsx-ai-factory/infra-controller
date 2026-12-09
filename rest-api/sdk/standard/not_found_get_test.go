@@ -16,6 +16,7 @@ import (
 
 func TestGetNotFoundErrorDecoding(t *testing.T) {
 	const message = "Could not find resource with specified ID"
+	const missingID = "00000000-0000-4000-8000-000000000001"
 	tests := []struct {
 		name    string
 		execute func(*APIClient) (*http.Response, error)
@@ -31,6 +32,27 @@ func TestGetNotFoundErrorDecoding(t *testing.T) {
 			name: "Operating System",
 			execute: func(client *APIClient) (*http.Response, error) {
 				_, response, err := client.OperatingSystemAPI.GetOperatingSystem(context.Background(), "test-org", "missing-os").Execute()
+				return response, err
+			},
+		},
+		{
+			name: "Instance Type",
+			execute: func(client *APIClient) (*http.Response, error) {
+				_, response, err := client.InstanceTypeAPI.GetInstanceType(context.Background(), "test-org", missingID).Execute()
+				return response, err
+			},
+		},
+		{
+			name: "SSH Key",
+			execute: func(client *APIClient) (*http.Response, error) {
+				_, response, err := client.SSHKeyAPI.GetSshKey(context.Background(), "test-org", missingID).Execute()
+				return response, err
+			},
+		},
+		{
+			name: "SSH Key list with missing SSH Key Group",
+			execute: func(client *APIClient) (*http.Response, error) {
+				_, response, err := client.SSHKeyAPI.GetAllSshKey(context.Background(), "test-org").SshKeyGroupId(missingID).Execute()
 				return response, err
 			},
 		},

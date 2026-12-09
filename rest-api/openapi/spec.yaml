@@ -8975,6 +8975,8 @@ paths:
                     updated: '2019-08-24T14:15:22Z'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-instance-type
       description: |-
         Get an Instance Type by ID.
@@ -20018,6 +20020,8 @@ paths:
                       updated: '2019-08-24T14:15:22Z'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-all-ssh-key
       description: |-
         Retrieve all SSH Keys for the current Tenant.
@@ -20030,7 +20034,7 @@ paths:
             type: string
           in: query
           name: sshKeyGroupId
-          description: ID of the SSH Key Group
+          description: Filter by SSH Key Group ID. Returns HTTP 404 if the group does not exist.
         - schema:
             type: string
           in: query
@@ -20150,6 +20154,8 @@ paths:
                     updated: '2019-08-24T14:15:22Z'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-ssh-key
       description: |-
         Retrieve an SSH key for the current Tenant by ID
