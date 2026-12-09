@@ -147,7 +147,6 @@ impl EndpointExplorationService {
         &self,
         endpoint: Endpoint<'a>,
         concurrency_limiter: &tokio::sync::Semaphore,
-        fw_config_snapshot: &FirmwareConfigSnapshot,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> Option<EndpointExplorationTaskResult<'a>> {
         let start = Instant::now();
@@ -187,7 +186,6 @@ impl EndpointExplorationService {
         let mut failure_context_load = None;
         let result = match probe.result {
             Ok(mut report) => {
-                enrich_endpoint_exploration_report(&mut report, fw_config_snapshot);
                 report.last_exploration_latency = Some(start.elapsed());
                 Ok(report)
             }
