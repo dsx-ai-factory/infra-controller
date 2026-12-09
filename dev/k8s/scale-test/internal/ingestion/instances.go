@@ -287,8 +287,9 @@ func (t *InstanceTest) run(rc run.RunCtx, w *writer.Writer) (out result.Outcome,
 	if t.s.tenantCensus && (len(in.latest.rows[probeapi.FamilyInstance]) != 0 || len(in.latest.rows[probeapi.FamilyRestInstances]) != 0) {
 		return out, instanceIssue("cleanup requires a current empty native and REST tenant")
 	}
-	if !in.deleting && in.latest.config.Rest.TenantAllocation.UnusedUsable < int64(t.s.Instance.N) {
-		return out, instanceIssue("tenant usable allocation is below requested N")
+	if rest := in.latest.config.Rest; !in.deleting && rest.TenantAllocation.UnusedUsable < int64(t.s.Instance.N) {
+		a := rest.TenantAllocation
+		return out, instanceIssue(fmt.Sprintf("tenant usable allocation is below requested N: unusedUsable=%d total=%d used=%d n=%d readStart=%s", a.UnusedUsable, a.Total, a.Used, t.s.Instance.N, rest.ReadStart.UTC().Format(time.RFC3339)))
 	}
 	if in.deleting {
 		in.plan, err = readOwned(t.cfg.Journal.Dir, t.s.Instance.OwnedManifest)
@@ -642,9 +643,11 @@ func (in *instanceRun) calibrate(until time.Time) (err error) {
 		if err != nil {
 			var pending *probe.Error
 			if in.fixture != nil && last == nil && errors.As(err, &pending) && pending.Kind == probe.NoCompleteSweep {
-				if err = waitInstance(ctx, in.t.cfg.Probe.PollSeconds); err == nil {
+				waited := waitInstance(ctx, in.t.cfg.Probe.PollSeconds)
+				if waited == nil {
 					continue
 				}
+				return errors.Join(waited, err)
 			}
 			return err
 		}
