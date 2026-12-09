@@ -756,13 +756,13 @@ pub struct OtlpTargetConfig {
     ///
     /// Entries are assigned to shards by identity, so collectors on different
     /// threads seldom wait for each other when they enqueue. Entries leave a
-    /// shard in arrival order, the shards are exported from in turn, and a
-    /// full queue drops the oldest entry of the new identity's shard. With one
-    /// shard the whole metric queue is exported in arrival order and drops its
-    /// oldest entry. Omit to use one shard for every 1,024 entries of
-    /// `queue_capacity`, at least one and at most 64. Must be greater than
-    /// zero and no greater than `queue_capacity`. The log queue is not
-    /// sharded.
+    /// shard in arrival order, and the shards are exported from in turn. A
+    /// full queue drops the oldest entry of the new identity's shard, or of
+    /// another shard when that one is empty. With one shard the whole metric
+    /// queue is exported in arrival order and drops its oldest entry. Omit to
+    /// use one shard for every 1,024 entries of `queue_capacity`, at least one
+    /// and at most 64. Must be greater than zero and no greater than
+    /// `queue_capacity` or 1,024. The log queue is not sharded.
     #[serde(default)]
     pub metric_queue_shards: Option<NonZeroUsize>,
 
@@ -817,6 +817,9 @@ impl OtlpTargetConfig {
     pub(crate) const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 4;
     const DEFAULT_ENTRIES_PER_METRIC_QUEUE_SHARD: usize = 1024;
     const DEFAULT_MAX_METRIC_QUEUE_SHARDS: usize = 64;
+    /// Every shard is allocated when the queue is created and looked at when
+    /// the queue is drained, whether or not it holds entries.
+    const MAX_METRIC_QUEUE_SHARDS: usize = 1024;
 
     fn default_batch_size() -> usize {
         512
@@ -864,13 +867,19 @@ impl OtlpTargetConfig {
             return Err(format!("{path}.queue_capacity must be greater than 0"));
         }
 
-        if self
-            .metric_queue_shards
-            .is_some_and(|shards| shards.get() > self.queue_capacity)
-        {
-            return Err(format!(
-                "{path}.metric_queue_shards must not be greater than queue_capacity"
-            ));
+        if let Some(shards) = self.metric_queue_shards {
+            if shards.get() > Self::MAX_METRIC_QUEUE_SHARDS {
+                return Err(format!(
+                    "{path}.metric_queue_shards must not be greater than {}",
+                    Self::MAX_METRIC_QUEUE_SHARDS
+                ));
+            }
+
+            if shards.get() > self.queue_capacity {
+                return Err(format!(
+                    "{path}.metric_queue_shards must not be greater than queue_capacity"
+                ));
+            }
         }
 
         if self.max_request_bytes == 0 {
@@ -4445,6 +4454,27 @@ reload_interval = "30s"
                     },
                 } => FailsWith(
                     "sinks.otlp.targets[2].metric_queue_shards must not be greater than queue_capacity"
+                        .to_string()
+                ),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 1_048_576,
+                        metric_queue_shards: NonZeroUsize::new(1024),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => Yields(()),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 1_048_576,
+                        metric_queue_shards: NonZeroUsize::new(1025),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => FailsWith(
+                    "sinks.otlp.targets[2].metric_queue_shards must not be greater than 1024"
                         .to_string()
                 ),
 
