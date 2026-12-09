@@ -365,16 +365,9 @@ nicocli tui
 
 The detail view for an instance type includes an `allocationStats` section showing how many machines are assigned, allocated, and available (`maxAllocatable`). This tells you the upper bound for a new allocation's constraint value.
 
-### Creating Instance Types (Provider Admin, gRPC Only)
+### Creating and Managing Instance Types (Provider Admin)
 
-Instance type creation is a gRPC operation via nico-admin-cli:
-
-```bash
-nico-admin-cli -a <core-api-url> instance-type create --name "GB200-NVL72" --gpu-count 72
-nico-admin-cli -a <core-api-url> instance-type associate --instance-type-id <id> --machine-id <machine-id>
-```
-
-See the Quick Start Guide, Step 7 for nico-admin-cli access patterns. The REST API exposes instance type CRUD endpoints, but machine association management is currently gRPC-only.
+Provider admins can use the NICo REST API or `nicocli` to create instance types and associate machines. Follow [Create Compute Allocation](#step-4-create-compute-allocation-provider-admin) for both commands.
 
 ## Assigning Resources with Allocations
 
@@ -435,6 +428,41 @@ EOF
 ```
 
 The system validates that enough machines of the specified instance type are available before accepting the allocation.
+
+### IP Blocks
+
+A network allocation creates a tenant IP block from a provider-owned site IP block. The tenant can use the allocated range for VPC prefixes or subnets, depending on the VPC’s network virtualization type. The parent site IP block must be `Ready`.
+
+After the Site Agent upgrade, NICo reconciles site IP blocks from the agent’s inventory of configured `site_fabric_prefixes`. NICo can adopt a manually created block whose range and routing type match a fabric prefix. Removing that prefix can move the block to `Deleting` and block new allocations. For details, refer to [Creating Site IP Blocks](/infra-controller/rest-api-reference/getting-started#creating-site-ip-blocks). List the existing blocks first:
+
+```bash
+nicocli ip-block list --site-id '<site-uuid>' --all --output json
+```
+
+Create an IP Block manually only for an additional, non-overlapping range that is not already represented:
+
+```bash
+nicocli ip-block create --data '{
+  "name": "acme-overlay-v4",
+  "siteId": "<site-uuid>",
+  "routingType": "DatacenterOnly",
+  "prefix": "10.64.0.0",
+  "prefixLength": 16,
+  "protocolVersion": "IPv4"
+}'
+```
+
+| Field  | Required | Description |
+| :----- | :------: | :---------- |
+| `name` | yes | IP block name, 2 to 256 characters |
+| `siteId` | yes | UUID of the site that owns the range |
+| `routingType` | yes | `Public` or `DatacenterOnly` |
+| `prefix` | yes | Network address in the family specified by `protocolVersion`, with host bits set to zero for the specified prefix length |
+| `prefixLength` | yes | 1 to 32 for IPv4, 1 to 128 for IPv6 |
+| `protocolVersion` | yes | `IPv4` or `IPv6` |
+| `description` | no | Free-form description |
+
+The API returns HTTP 409 if the range overlaps an existing provider-owned site IP block, including across routing types. If the API indicates that fabric inventory is updating, retry when reconciliation finishes. Use the ID returned by a successful create as the `resourceTypeId` for the network allocation.
 
 ### Creating a Network Allocation
 
@@ -542,7 +570,7 @@ A tenant can have multiple allocations at the same site with different resource 
 
 1. **Provision the tenant** -- `nicocli tenant current`
 2. **Establish a tenant account** -- Provider admin links provider to tenant org
-3. **Discover available resources** -- List sites, instance types, and IP blocks
+3. **Discover or create available resources** -- List sites, instance types, and IP blocks, and create an instance type or IP block if the needed one does not exist
 4. **Create compute allocation(s)** -- One per instance type the tenant needs
 5. **Create network allocation(s)** -- One per IP block the tenant needs
 6. **Verify** -- List allocations and confirm they reach `Registered` status
@@ -1100,7 +1128,26 @@ nicocli tenant-account update --data '{}' <account-id>
 
 ### Step 4: Create Compute Allocation (Provider Admin)
 
-Use the TUI for the first one -- it filters instance types by the selected site and validates capacity:
+A compute allocation references an instance type at the site. Confirm that one exists with machines associated to it:
+
+```bash
+nicocli instance-type list --site-id '<site-uuid>' --include-machine-assignment --all --output json
+```
+
+If the site has no suitable instance type, create one first. The REST API requires `name` and `siteId`:
+
+```bash
+nicocli instance-type create --data '{"name": "GB200-NVL72", "siteId": "<site-uuid>"}'
+```
+
+Associate an eligible, unassociated machine at the same site before allocating. Its state must be `Ready` or `Reset`.
+
+```bash
+nicocli instance-type machine-association create \
+  --data '{"machineIds":["<machine-id>"]}' '<instance-type-id>'
+```
+
+Use the TUI to create the allocation. It filters instance types by site, and the REST API rejects requests that exceed available capacity. When prompted for a description, you can press Enter to skip it:
 
 ```bash
 nicocli tui
@@ -1109,6 +1156,16 @@ nicocli tui
 ```
 
 ### Step 5: Create Network Allocation (Provider Admin)
+
+A network allocation references a provider-owned site IP block. List the blocks at the site and choose a `Ready` parent block with enough free address space:
+
+```bash
+nicocli ip-block list --site-id '<site-uuid>' --include-usage-stats --all --output json
+```
+
+If the required range does not exist, follow [IP Blocks](#ip-blocks) to check how NICo reconciles configured fabric prefixes before creating an additional, non-overlapping block.
+
+Then create the allocation. When prompted for a description, you can press Enter to skip it:
 
 ```bash
 nicocli tui
