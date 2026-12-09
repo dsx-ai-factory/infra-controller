@@ -32,11 +32,13 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
+	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
@@ -606,18 +608,21 @@ func testExpectedMachinePendingOverlap(t *testing.T, mutation string) {
 }
 
 func TestDeleteAllExpectedMachinesHandler_Handle(t *testing.T) {
-	t.Run("pending creation conflicts with complete Site deletion", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "delete all") })
 	tests := []struct {
-		name     string
-		mutation string
+		name string
+		run  func(*testing.T)
 	}{
+		// Erase must not drop a declaration whose creation is still pending.
+		{name: "pending creation conflicts with complete Site deletion", run: func(t *testing.T) {
+			testExpectedMachinePendingOverlap(t, "delete all")
+		}},
 		// A live MAC must prevent erasing even unrelated expected rows.
-		{name: "actual inventory prevents erase", mutation: "delete all"},
+		{name: "actual inventory prevents erase", run: func(t *testing.T) {
+			testExpectedMachineActualInventoryPrecondition(t, "delete all")
+		}},
 	}
 	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			testExpectedMachineActualInventoryPrecondition(t, test.mutation)
-		})
+		t.Run(test.name, test.run)
 	}
 }
 
@@ -670,7 +675,23 @@ func testExpectedMachineActualInventoryPrecondition(t *testing.T, mutation strin
 	}
 	run.On("Get", mock.Anything, mock.Anything).
 		Return(swe.WrapErr(status.Error(codes.FailedPrecondition, "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: "+mac))).Once()
-	f.client.On("ExecuteWorkflow", mock.Anything, mock.Anything, workflow, mock.Anything).Return(run, nil).Once()
+	f.client.On("ExecuteWorkflow", mock.Anything, mock.Anything, workflow, mock.Anything).Run(func(args mock.Arguments) {
+		// REST never asks Core to bypass the removal guard.
+		switch mutation {
+		case "single delete":
+			request := args.Get(3).(*corev1.ExpectedMachineRequest)
+			require.False(t, request.GetAllowDeleteWithActualInventory())
+		case "replace all":
+			request := args.Get(3).(grpcproxy.Request)
+			require.Equal(t, corev1.Forge_ReplaceAllExpectedMachines_FullMethodName, request.FullMethod)
+			var replacement corev1.ExpectedMachineList
+			require.NoError(t, protojson.Unmarshal(request.RequestJSON, &replacement))
+			require.False(t, replacement.GetAllowDeleteWithActualInventory())
+		case "delete all":
+			request := args.Get(3).(grpcproxy.Request)
+			require.Equal(t, corev1.Forge_DeleteAllExpectedMachines_FullMethodName, request.FullMethod)
+		}
+	}).Return(run, nil).Once()
 
 	rec := invokeExpectedInventoryMutationHandler(t, f.user, org, method, path, body, id, handle)
 	require.Equal(t, http.StatusPreconditionFailed, rec.Code, rec.Body.String())

@@ -587,7 +587,9 @@ pub(crate) async fn delete(
 
     let mut txn = api.txn_begin().await?;
 
-    let mac = db::expected_machine::find_mac_for_delete(&mut txn, &req).await?;
+    let mac = db::expected_machine::find_mac_for_delete(&mut txn, &req)
+        .await
+        .map_err(CarbideError::from)?;
     if !allow_delete {
         check_removal(&mut txn, &[mac]).await?;
     }
@@ -1100,15 +1102,16 @@ pub(crate) async fn delete_all_with_options(
     clear_inventory(api, request.into_inner().allow_delete_with_actual_inventory).await
 }
 
-/// Locks the complete expected inventory so erase checks and deletes the same rows.
+/// For guarded erase, locks the inventory so the check and delete use the same rows.
 async fn clear_inventory(
     api: &Api,
     allow_delete: bool,
 ) -> Result<tonic::Response<()>, tonic::Status> {
     let mut txn = api.txn_begin().await?;
-    let previous = db::expected_machine::find_all_for_replace(&mut txn).await?;
     if !allow_delete {
-        let macs = previous
+        let macs = db::expected_machine::find_all_for_replace(&mut txn)
+            .await
+            .map_err(CarbideError::from)?
             .into_iter()
             .map(|machine| machine.bmc_mac_address)
             .collect::<Vec<_>>();
@@ -1122,10 +1125,16 @@ async fn clear_inventory(
 }
 
 /// Rejects the entire removal if any of the candidate BMC MACs still has actual inventory.
+/// Read actual inventory once in the removal transaction. Site Explorer records endpoints
+/// without the expected-inventory lock, so an endpoint recorded after this read does not block.
 async fn check_removal(
     txn: &mut sqlx::PgConnection,
     macs: &[MacAddress],
 ) -> Result<(), CarbideError> {
+    if macs.is_empty() {
+        return Ok(());
+    }
+
     let blockers = db::expected_machine::find_macs_with_actual_inventory(txn, macs).await?;
     if blockers.is_empty() {
         return Ok(());

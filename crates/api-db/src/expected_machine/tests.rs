@@ -108,6 +108,37 @@ async fn expected_machine_queries_survive_added_columns(
     Ok(())
 }
 
+/// Reject a selector-less delete even while another transaction holds the writer lock.
+#[crate::sqlx_test]
+async fn expected_machine_delete_validates_selector_before_lock(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut writer = pool.txn_begin().await?;
+    sqlx::query("LOCK TABLE expected_machines IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await?;
+
+    // A lock-first regression should return a database error rather than hang.
+    let mut reader = pool.txn_begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+        .execute(&mut *reader)
+        .await?;
+    let error = find_mac_for_delete(
+        &mut reader,
+        &ExpectedMachineRequest {
+            id: None,
+            bmc_mac_address: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, DatabaseError::InvalidArgument(_)),
+        "{error}"
+    );
+    Ok(())
+}
+
 /// Separates ordinary interface records from the two kinds of actual inventory,
 /// including when an explored interface also has an unrelated address.
 #[crate::sqlx_test]

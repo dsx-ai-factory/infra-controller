@@ -5403,7 +5403,13 @@ paths:
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete replacement is rejected before mutation because it would also replace pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: One or more omitted BMC MACs still belong to machines or are linked to explored endpoints. The response lists up to 10 blocking BMC MACs and gives the total count if there are more. The entire replacement is rejected without changing the expected inventory.
+          description: >-
+            The entire replacement is rejected without changing the expected inventory.
+            An omitted BMC MAC can block removal if a machine owns an interface with that MAC
+            or an explored endpoint exists at an address currently assigned to such an interface.
+            In that case the response lists up to 10 blocking BMC MACs and gives the total count
+            if there are more. Other failed preconditions, such as a DPU loopback reservation
+            conflict, also reject the entire replacement.
           $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
@@ -5435,7 +5441,11 @@ paths:
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete deletion is rejected before mutation because it would also delete pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: One or more expected BMC MACs still belong to machines or are linked to explored endpoints. The response lists up to 10 blocking BMC MACs and gives the total count if there are more. No expected machines are deleted.
+          description: >-
+            No expected machines are deleted. A BMC MAC blocks removal if a machine owns an
+            interface with that MAC or an explored endpoint exists at an address currently
+            assigned to such an interface. The response lists up to 10 blocking BMC MACs and
+            gives the total count if there are more.
           $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
@@ -5739,7 +5749,10 @@ paths:
           description: An Expected Inventory mutation requiring exclusive access is already in progress for the same Site. This Expected Machine deletion is rejected before data is mutated and can be retried. Exclusive access is required for complete inventory replacements or deletions, batch Expected Machine creation, and batch Expected Machine updates that set chassis serial numbers. An earlier unconfirmed batch creation also blocks deletion of its reserved machine IDs. Wait for batch reconciliation before retrying those IDs.
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: The BMC MAC still belongs to a machine or is linked to an explored endpoint. The response lists that blocking BMC MAC, and the expected machine is not deleted.
+          description: >-
+            The expected machine is not deleted. A machine owns an interface with its BMC MAC,
+            or an explored endpoint exists at an address currently assigned to such an
+            interface. The response lists the blocking BMC MAC.
           $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
@@ -37281,7 +37294,7 @@ components:
     ExpectedMachineList:
       title: ExpectedMachineList
       type: object
-      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`; omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
+      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`. On success, omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedMachines:

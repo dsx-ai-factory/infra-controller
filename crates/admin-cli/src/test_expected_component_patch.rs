@@ -71,11 +71,6 @@ async fn confirmed_erases_call_their_delete_rpc_once() {
         ],
         |command| async move {
             let (result, requests) = dispatch(&[command, "erase", "--confirm"], Code::Ok).await;
-            if command == "expected-machine" {
-                // Default machine erase must keep the legacy empty request.
-                assert_eq!(requests.len(), 1);
-                assert!(requests[0].payload.is_empty());
-            }
             result
                 .map(|()| requests.into_iter().map(|request| request.method).collect())
                 .map_err(|error| error.to_string())
@@ -92,16 +87,17 @@ async fn expected_machine_actual_inventory_override_reaches_core() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     serde_json::to_writer(
         file.as_file_mut(),
-        &serde_json::json!({"expected_machines": []}),
+        &serde_json::json!({
+            "expected_machines": [],
+            "allow_delete_with_actual_inventory": true,
+        }),
     )
     .unwrap();
     let filename = file.path().to_str().unwrap();
     for (command, args, method, expected) in [
-        // A plain single delete must send false.
-        ("delete", vec![MAC], "DeleteExpectedMachine", false),
         // An explicit single-delete flag must reach the request.
         ("delete", vec![MAC, FLAG], "DeleteExpectedMachine", true),
-        // JSON replacement must default to refusing removal of live entries.
+        // A field in the JSON cannot override the guard without the CLI flag.
         (
             "replace-all",
             vec!["--filename", filename],

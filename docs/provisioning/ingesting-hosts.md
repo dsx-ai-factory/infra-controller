@@ -403,6 +403,8 @@ nico-admin-cli -a <api-url> em replace-all --filename expected_machines.json
 ```
 
 Because `em replace-all` sets the entire table, include every host in the file. To change one entry in place, use `nico-admin-cli em patch` (for example, `nico-admin-cli em patch --bmc-mac-address <bmc-mac> --dpu-policy nic`).
+NICo rejects the entire replacement if the file omits a BMC MAC that the
+removal guard blocks. Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines).
 
 ## Approve all Machines for Ingestion
 
@@ -527,7 +529,7 @@ nicocli expected-machine delete "$EXPECTED_MACHINE_ID"
 ```
 
 Deletion returns HTTP `412` if the BMC MAC still belongs to a machine or is
-linked to an explored endpoint. See [Removing expected machines](expected-inventory.md#removing-expected-machines).
+linked to an explored endpoint. Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines).
 
 To create another entry, use the password-safe stdin workflow in
 [Add Expected Machines Table](#add-expected-machines-table).

@@ -43379,8 +43379,11 @@ type ExpectedMachineRequest struct {
 	// Optional unique identifier for selecting an expected machine.
 	// If provided, server will use this to select the record.
 	Id *UUID `protobuf:"bytes,2,opt,name=id,proto3,oneof" json:"id,omitempty"`
-	// For DeleteExpectedMachine only: allow removal even if the BMC MAC
-	// belongs to a machine or is linked to an explored endpoint.
+	// For DeleteExpectedMachine only: skip checking for a machine-owned
+	// interface with this BMC MAC or an explored endpoint at an address
+	// currently assigned to an interface with this MAC.
+	// Internal RBAC allows the admin CLI and Site Agent roles to call this
+	// RPC. Either role can set the flag. REST does not send it.
 	AllowDeleteWithActualInventory bool `protobuf:"varint,3,opt,name=allow_delete_with_actual_inventory,json=allowDeleteWithActualInventory,proto3" json:"allow_delete_with_actual_inventory,omitempty"`
 	unknownFields                  protoimpl.UnknownFields
 	sizeCache                      protoimpl.SizeCache
@@ -43440,8 +43443,11 @@ func (x *ExpectedMachineRequest) GetAllowDeleteWithActualInventory() bool {
 type ExpectedMachineList struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	ExpectedMachines []*ExpectedMachine     `protobuf:"bytes,1,rep,name=expected_machines,json=expectedMachines,proto3" json:"expected_machines,omitempty"`
-	// For ReplaceAllExpectedMachines only: allow omitting BMC MACs that
-	// belong to a machine or are linked to an explored endpoint.
+	// For ReplaceAllExpectedMachines only: skip checking omitted BMC MACs for
+	// machine-owned interfaces or explored endpoints at addresses currently
+	// assigned to interfaces with those MACs.
+	// Internal RBAC allows the admin CLI and Site Agent roles to call this
+	// RPC. Either role can set the flag. REST does not send it.
 	AllowDeleteWithActualInventory bool `protobuf:"varint,2,opt,name=allow_delete_with_actual_inventory,json=allowDeleteWithActualInventory,proto3" json:"allow_delete_with_actual_inventory,omitempty"`
 	unknownFields                  protoimpl.UnknownFields
 	sizeCache                      protoimpl.SizeCache
@@ -43493,8 +43499,10 @@ func (x *ExpectedMachineList) GetAllowDeleteWithActualInventory() bool {
 
 type DeleteAllExpectedMachinesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Allow removal even if a BMC MAC belongs to a machine or is linked to
-	// an explored endpoint.
+	// Skip checking BMC MACs for machine-owned interfaces or explored endpoints
+	// at addresses currently assigned to interfaces with those MACs.
+	// Internal RBAC allows only the admin CLI role to call this RPC.
+	// REST uses DeleteAllExpectedMachines instead.
 	AllowDeleteWithActualInventory bool `protobuf:"varint,1,opt,name=allow_delete_with_actual_inventory,json=allowDeleteWithActualInventory,proto3" json:"allow_delete_with_actual_inventory,omitempty"`
 	unknownFields                  protoimpl.UnknownFields
 	sizeCache                      protoimpl.SizeCache

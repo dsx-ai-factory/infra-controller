@@ -194,6 +194,8 @@ async fn loopback_show_json_uses_interface_entries() {
     assert_success(&output);
     let output: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("JSON CLI output");
+    // The override flag is request-only and must not appear in exports.
+    assert!(output.get("allow_delete_with_actual_inventory").is_none());
     let interfaces = output["expected_machines"][0]["interfaces"]
         .as_array()
         .expect("interface list");
