@@ -2475,10 +2475,6 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 
 func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 	t.Run("pending batch identity conflict", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "single delete") })
-	// A Core refusal keeps the requested row and identifies its BMC MAC.
-	t.Run("actual inventory prevents delete", func(t *testing.T) {
-		testExpectedMachineActualInventoryPrecondition(t, "single delete")
-	})
 	t.Run("complete mutation conflict", func(t *testing.T) {
 		testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "single delete"})
 	})
@@ -2571,6 +2567,7 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 		id             string
 		setupContext   func(c echo.Context)
 		expectedStatus int
+		run            func(*testing.T)
 	}{
 		{
 			name: "successful delete",
@@ -2592,12 +2589,23 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 			},
 			expectedStatus: http.StatusForbidden,
 		},
+		// A Core refusal keeps the requested row and identifies its BMC MAC.
+		{
+			name: "actual inventory prevents delete",
+			run: func(t *testing.T) {
+				testExpectedMachineActualInventoryPrecondition(t, "single delete")
+			},
+		},
 	}
 
 	_ = infraProv // Ensure infraProv is used to avoid compiler warning
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.run != nil {
+				tt.run(t)
+				return
+			}
 			url := "/v2/org/" + org + "/nico/expected-machine/" + tt.id
 			req := httptest.NewRequest(http.MethodDelete, url, nil)
 			req = req.WithContext(context.Background())

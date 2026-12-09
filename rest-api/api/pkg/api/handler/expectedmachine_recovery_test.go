@@ -607,10 +607,18 @@ func testExpectedMachinePendingOverlap(t *testing.T, mutation string) {
 
 func TestDeleteAllExpectedMachinesHandler_Handle(t *testing.T) {
 	t.Run("pending creation conflicts with complete Site deletion", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "delete all") })
-	// A live MAC must prevent erasing even unrelated expected rows.
-	t.Run("actual inventory prevents erase", func(t *testing.T) {
-		testExpectedMachineActualInventoryPrecondition(t, "delete all")
-	})
+	tests := []struct {
+		name     string
+		mutation string
+	}{
+		// A live MAC must prevent erasing even unrelated expected rows.
+		{name: "actual inventory prevents erase", mutation: "delete all"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			testExpectedMachineActualInventoryPrecondition(t, test.mutation)
+		})
+	}
 }
 
 // testExpectedMachineActualInventoryPrecondition exercises the workflow error
