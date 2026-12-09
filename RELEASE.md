@@ -262,7 +262,7 @@ supported.
 | EOL → Maintenance | Yes |
 | EOL → Current | Yes |
 | Maintenance → Current | Yes |
-| Any → same minor, newer patch | Yes |
+| Current, Maintenance, or EOL → newer patch in the same minor | Yes |
 | Any backward direction (downgrade) | **No** |
 
 You can skip the Maintenance tier when upgrading from EOL straight to Current.
