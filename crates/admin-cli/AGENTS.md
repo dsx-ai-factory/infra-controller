@@ -125,33 +125,33 @@ documentation from the live Clap tree. Both take `--out-dir`:
   named by its full path, for example `nico-admin-cli-vpc-show.1`.
 - `generate-cli-docs` converts those man pages to GitHub-flavored Markdown using
   the `pandoc` binary, which must be on `PATH` and is installed in CI build images.
-  It writes `docs/manuals/nico-admin-cli/commands/<command>/<command>.md`, with
+  It writes `commands/<command>/<command>.md` under the output directory, with
   descendant pages beside it as `<command>-<sub>.md`, plus the domain indexes.
   OPTIONS/SYNOPSIS supply flag details; the source `EXAMPLES:` commands supply
   each page's Examples section.
 
-The overview [README.md](../../docs/manuals/nico-admin-cli/README.md) is
-handwritten and is not regenerated; leave it alone when regenerating references.
-See [the generator](src/generate_docs/cmd.rs) for output ownership.
+The [CLI overview](../../docs/manuals/nico-admin-cli/README.md) is hand-authored.
+The [reference generator](src/generate_docs/cmd.rs) owns the command pages and
+domain indexes.
 
 Every visible top-level command must have a Hardware, Network, Tenant, or Admin
-entry in [cli_domains.yaml](cli_domains.yaml). This is the grouping source of
+entry in the [command domain mapping](cli_domains.yaml). This is the grouping source of
 truth, read by `domain_for_command` in [CliOptions](src/cfg/cli_options.rs).
 Use the rendered command name. `every_command_has_a_domain` tests for missing
 entries; `no_unknown_commands_in_domain_map` tests for renamed/removed commands
 left in the map.
 
-Whenever a command's help, examples, structure, or domain changes, regenerate
-and include the updated reference in the commit. Run the local check as well:
+When changing command help, examples, structure, or domains, commit the source
+changes and keep generated reference pages out of the commit. The
+[Fern workflow](../../.github/workflows/fern-docs-ci.yml) builds the CLI from
+that revision, generates the reference, and checks that every visible command
+has a page. PR previews and publication use the validated artifact.
 
-```bash
-cargo make gen-cli-docs   # Regenerate Markdown; requires pandoc on PATH
-cargo make check-cli-docs # Test command/domain mappings, regenerate, check diff
-cargo make gen-man        # Generate man pages in target/man
-```
-
-`check-cli-docs` fails on a `git diff` in `docs/manuals/nico-admin-cli` after
-regeneration. It is not invoked by the [CI workflows](../../.github/workflows).
+To inspect the pages locally, follow the
+[CLI reference preview instructions](../../fern/README.md#preview-the-admin-cli-reference).
+`cargo make gen-cli-docs` and `cargo make check-cli-docs` regenerate and check
+the legacy snapshot in `docs/manuals/nico-admin-cli`. Use `cargo make gen-man`
+to generate local man pages in `target/man`.
 
 ## Error messages
 
