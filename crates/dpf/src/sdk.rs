@@ -3146,18 +3146,19 @@ impl<R: DpuServiceChainRepository, L> DpfSdk<R, L> {
 }
 
 impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
-    /// Get any observed DPUService from this SDK's namespace.
+    /// Get any observed DPUService from the supplied management-cluster namespace.
     pub async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError> {
-        DpuServiceRepository::get(&*self.repo, service_name, &self.namespace)
+        DpuServiceRepository::get(&*self.repo, service_name, namespace)
             .await?
             .map(dpu_service_from_resource)
             .transpose()
     }
 
-    /// Create a direct, detached DPUService in this SDK's namespace.
+    /// Create a direct, detached DPUService in the definition's management-cluster namespace.
     ///
     /// The caller decides how to handle an `AlreadyExists` response, because
     /// the object must be checked for its particular ownership contract.
@@ -3165,37 +3166,34 @@ impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
         &self,
         service: &DetachedDpuServiceDefinition,
     ) -> Result<DpuServiceObservation, DpfError> {
-        let mut resource = dpu_service_to_resource(service);
-        resource.metadata.namespace = Some(self.namespace.clone());
+        // Kubernetes namespace admission rejects creation when the target namespace is absent.
+        let resource = dpu_service_to_resource(service);
         let created = DpuServiceRepository::create(&*self.repo, &resource).await?;
         dpu_service_from_resource(created)
     }
 
-    /// Apply an RFC 6902 JSON Patch to a detached DPUService in this SDK's namespace.
+    /// Apply an RFC 6902 JSON Patch in the supplied management-cluster namespace.
     pub async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError> {
         let patched =
-            DpuServiceRepository::patch(&*self.repo, service_name, &self.namespace, patch).await?;
+            DpuServiceRepository::patch(&*self.repo, service_name, namespace, patch).await?;
         dpu_service_from_resource(patched)
     }
 
-    /// Deletes the exact detached DPUService previously observed in this SDK's namespace.
+    /// Deletes the exact detached DPUService previously observed in the supplied namespace.
     /// Kubernetes preconditions prevent a same-name replacement from being removed after a race.
     pub async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError> {
-        DpuServiceRepository::delete_if_current(
-            &*self.repo,
-            service_name,
-            &self.namespace,
-            preconditions,
-        )
-        .await
+        DpuServiceRepository::delete_if_current(&*self.repo, service_name, namespace, preconditions)
+            .await
     }
 }
 
@@ -9496,7 +9494,10 @@ mod tests {
             .services
             .read()
             .unwrap()
-            .get(&SdkMock::ns_key(TEST_NAMESPACE, "detached-service"))
+            .get(&SdkMock::ns_key(
+                &desired_service.namespace,
+                "detached-service",
+            ))
             .cloned()
             .expect("created service must be stored");
         let stored_document = serde_json::to_value(stored_service).unwrap();
@@ -9508,7 +9509,7 @@ mod tests {
 
         // Reread through the public SDK operation to prove persistence preserves both omissions.
         let persisted_service = sdk
-            .get_dpu_service("detached-service")
+            .get_dpu_service("detached-service", &desired_service.namespace)
             .await
             .unwrap()
             .expect("created service must be observable");
@@ -9562,17 +9563,20 @@ mod tests {
             .unwrap();
         let service = test_dpu_service("extension-service");
 
-        // Creation rewrites the caller's namespace and retains every detached contract field.
+        // Creation preserves the requested namespace even when the SDK uses another namespace.
         let created = sdk.create_dpu_service(&service).await.unwrap();
         assert_eq!(created.name.as_deref(), Some("extension-service"));
-        assert_eq!(created.namespace.as_deref(), Some(TEST_NAMESPACE));
+        assert_eq!(
+            created.namespace.as_deref(),
+            Some(service.namespace.as_str())
+        );
         assert_eq!(created.uid.as_deref(), Some("created-service-uid"));
         assert_eq!(created.resource_version.as_deref(), Some("1"));
         let resource = mock
             .services
             .read()
             .unwrap()
-            .get(&SdkMock::ns_key(TEST_NAMESPACE, "extension-service"))
+            .get(&SdkMock::ns_key(&service.namespace, "extension-service"))
             .cloned()
             .unwrap();
         assert_eq!(
@@ -9583,7 +9587,7 @@ mod tests {
                 "metadata": {
                     "labels": {"nico/extension-service-id": "id"},
                     "name": "extension-service",
-                    "namespace": TEST_NAMESPACE,
+                    "namespace": service.namespace,
                     "resourceVersion": "1",
                     "uid": "created-service-uid",
                 },
@@ -9615,9 +9619,17 @@ mod tests {
             })
         );
 
+        // A lookup in the SDK's default namespace must not observe the custom resource.
+        assert!(
+            sdk.get_dpu_service("extension-service", TEST_NAMESPACE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
         // Derive deletion preconditions from the metadata returned by the repository.
         let observed = sdk
-            .get_dpu_service("extension-service")
+            .get_dpu_service("extension-service", &service.namespace)
             .await
             .unwrap()
             .expect("created service can be observed");
@@ -9632,12 +9644,12 @@ mod tests {
         mock.services
             .write()
             .unwrap()
-            .get_mut(&SdkMock::ns_key(TEST_NAMESPACE, "extension-service"))
+            .get_mut(&SdkMock::ns_key(&service.namespace, "extension-service"))
             .expect("created service is retained by the mock")
             .metadata
             .deletion_timestamp = Some(terminating_timestamp());
         assert!(
-            sdk.get_dpu_service("extension-service")
+            sdk.get_dpu_service("extension-service", &service.namespace)
                 .await
                 .unwrap()
                 .expect("finalizer-held service can be observed")
@@ -9650,7 +9662,7 @@ mod tests {
             {"op": "add", "path": "/spec/paused", "value": true},
         ]);
         let patched = sdk
-            .patch_dpu_service("extension-service", patch.clone())
+            .patch_dpu_service("extension-service", &service.namespace, patch.clone())
             .await
             .unwrap();
         assert_eq!(patched.paused, Some(true));
@@ -9660,26 +9672,26 @@ mod tests {
             *mock.service_patch.read().unwrap(),
             Some((
                 "extension-service".to_string(),
-                TEST_NAMESPACE.to_string(),
+                service.namespace.clone(),
                 patch,
             ))
         );
 
         // Conditional delete forwards both observed identities before removing the namespaced
         // object.
-        sdk.delete_dpu_service("extension-service", &preconditions)
+        sdk.delete_dpu_service("extension-service", &service.namespace, &preconditions)
             .await
             .unwrap();
         assert_eq!(
             *mock.service_delete_preconditions.read().unwrap(),
             Some((
                 "extension-service".to_string(),
-                TEST_NAMESPACE.to_string(),
+                service.namespace.clone(),
                 preconditions,
             ))
         );
         assert!(
-            sdk.get_dpu_service("extension-service")
+            sdk.get_dpu_service("extension-service", &service.namespace)
                 .await
                 .unwrap()
                 .is_none()

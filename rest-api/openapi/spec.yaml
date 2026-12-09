@@ -41183,6 +41183,18 @@ components:
           type: string
           minLength: 1
           description: Required immutable DPF workload identity. Its value must be unique case-insensitively among active NICo-managed DPF Helm services.
+        namespace:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 63
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          description: >-
+            Management-cluster namespace for the generated DPUService. Omission or null selects
+            dpf-operator-system. The namespace is selected at creation and must be preserved in
+            replacement data on update. Service VPC interfaces require dpf-operator-system.
+            Prepare the namespace and its image pull secrets before deployment and grant the NICo
+            service account permission to manage DPUServices there. If the namespace is missing,
+            NICo retries creation in the requested namespace.
         deployInCluster:
           type: boolean
           enum:

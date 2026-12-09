@@ -180,7 +180,10 @@ async fn reconcile_registration(
     }
 
     let observed_service = match dpf_sdk
-        .get_dpu_service(&desired.resources.service.name)
+        .get_dpu_service(
+            &desired.resources.service.name,
+            &desired.resources.service.namespace,
+        )
         .await
     {
         Ok(service) => service,
@@ -242,7 +245,11 @@ async fn reconcile_registration(
             };
             return Ok(
                 match dpf_sdk
-                    .delete_dpu_service(&desired.resources.service.name, &preconditions)
+                    .delete_dpu_service(
+                        &desired.resources.service.name,
+                        &desired.resources.service.namespace,
+                        &preconditions,
+                    )
                     .await
                 {
                     Ok(()) => StateHandlerOutcome::wait(format!(
@@ -844,7 +851,7 @@ async fn create_or_verify_dpu_service(
             ),
         },
         Err(error) if error.is_already_exists_or_conflict() => match dpf_sdk
-            .get_dpu_service(&desired.name)
+            .get_dpu_service(&desired.name, &desired.namespace)
             .await
         {
             Ok(Some(existing)) => {
@@ -881,6 +888,12 @@ async fn create_or_verify_dpu_service(
                 error,
             ),
         },
+        Err(DpfError::NotFound {
+            kind: "Namespace",
+            name,
+        }) => StateHandlerOutcome::wait(format!(
+            "DPUService namespace {name} does not exist in the management cluster; retrying"
+        )),
         Err(error) => dpf_failure_outcome(
             service_id,
             "DPF DPUService creation failed; retrying",
@@ -918,7 +931,10 @@ async fn reconcile_observed_dpu_service(
         );
     };
     let patch = dpu_service_mutable_patch(desired, existing, resource_version);
-    match dpf_sdk.patch_dpu_service(&desired.name, patch).await {
+    match dpf_sdk
+        .patch_dpu_service(&desired.name, &desired.namespace, patch)
+        .await
+    {
         Ok(patched) => match verify_dpu_service_ownership(&patched, service_id, desired) {
             Ok(()) if patched.is_deleting => StateHandlerOutcome::wait(
                 "DPF DPUService finalization began during update; retrying".to_string(),
@@ -1084,6 +1100,7 @@ async fn load_desired_registration(
 
     // Build DPF resource definitions after releasing the service row lock so Kubernetes
     // reconciliation never holds the database transaction open.
+    let namespace = data.namespace.as_deref().unwrap_or(carbide_dpf::NAMESPACE);
     let family = network_identity.map(|(family, _)| family);
     let resources = match network_identity {
         Some((family, mac)) => project_service_vpc_registration(
@@ -1096,12 +1113,7 @@ async fn load_desired_registration(
         )
         .map_err(|error| LoadDesiredRegistrationError::InvalidData(error.to_string()))?,
         None => ServiceVpcRegistrationResources {
-            service: project_dpu_service(
-                service_id,
-                carbide_dpf::NAMESPACE,
-                &data,
-                service.deployment_type,
-            ),
+            service: project_dpu_service(service_id, namespace, &data, service.deployment_type),
             interfaces: Vec::new(),
             chains: Vec::new(),
         },
@@ -1550,9 +1562,29 @@ async fn reconcile_delete(
         ));
     };
 
+    // Recover the namespace recorded before the registration was soft-deleted.
+    let version = db::extension_service::find_deleted_dpf_helm_chart_version(
+        &ctx.services.db_pool,
+        service_id,
+    )
+    .await?;
+    let stored_namespace = match DpfHelmChartServiceData::parse(&version.data) {
+        Ok(data) => data.namespace,
+        Err(error) => {
+            return Ok(permanent_failure(
+                service_id,
+                "could not read the DPUService namespace from the retired definition",
+                error,
+            ));
+        }
+    };
+    let namespace = stored_namespace
+        .as_deref()
+        .unwrap_or(carbide_dpf::NAMESPACE);
+
     // Require DPUService absence before removing its chain and interface parents because
     // Kubernetes accepts deletion before DPF finalizers complete.
-    match dpf_sdk.get_dpu_service(&expected_name).await {
+    match dpf_sdk.get_dpu_service(&expected_name, namespace).await {
         Ok(Some(existing)) => {
             if let Err(error) = verify_dpu_service_owner_label(&existing, service_id) {
                 return Ok(permanent_failure(
@@ -1561,7 +1593,7 @@ async fn reconcile_delete(
                     error,
                 ));
             }
-            if existing.namespace.as_deref() != Some(carbide_dpf::NAMESPACE) {
+            if existing.namespace.as_deref() != Some(namespace) {
                 return Ok(permanent_failure(
                     service_id,
                     "existing DPUService owner label or immutable fields do not match this registration",
@@ -1587,7 +1619,7 @@ async fn reconcile_delete(
             };
             return Ok(
                 match dpf_sdk
-                    .delete_dpu_service(&expected_name, &preconditions)
+                    .delete_dpu_service(&expected_name, namespace, &preconditions)
                     .await
                 {
                     Ok(()) => StateHandlerOutcome::wait(

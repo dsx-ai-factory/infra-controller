@@ -3289,8 +3289,8 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .returning(|_| Ok(None));
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .returning(|_, _| Ok(None));
         dpf_sdk
             .expect_create_dpu_service()
             .times(1)
@@ -3366,14 +3366,14 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .return_once(move |_| Ok(Some(previously_enabled)));
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .return_once(move |_, _| Ok(Some(previously_enabled)));
         dpf_sdk.expect_create_dpu_service().times(0);
         dpf_sdk
             .expect_patch_dpu_service()
             .times(1)
-            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .return_once(move |_, _| Ok(reconciled));
+            .withf(|name, _, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .return_once(move |_, _, _| Ok(reconciled));
         dpf_sdk.expect_delete_dpu_service().times(0);
         let dpf_sdk = Arc::new(dpf_sdk) as Arc<dyn DpfOperations>;
 
@@ -3411,8 +3411,8 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .returning(|_| {
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .returning(|_, _| {
                 Err(DpfError::InvalidState(
                     "injected platform reconciliation failure".to_string(),
                 ))

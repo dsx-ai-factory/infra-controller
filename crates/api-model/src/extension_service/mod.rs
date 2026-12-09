@@ -602,6 +602,9 @@ pub struct DpfHelmChartServiceData {
     pub chart_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "serviceID")]
     pub service_id: Option<String>,
+    /// If not provided, uses `dpf-operator-system`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -697,6 +700,11 @@ pub enum DpfHelmChartServiceDataError {
     MissingField(&'static str),
     #[error("serviceID must not contain NUL characters")]
     InvalidServiceIdNul,
+    /// Rejects malformed namespace names before they can be used in Kubernetes requests.
+    #[error(
+        "namespace must be a DNS label of at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit"
+    )]
+    InvalidNamespace,
     #[error("repoURL must begin with oci:// or https://")]
     InvalidRepositoryUrl,
     #[error(
@@ -755,6 +763,18 @@ impl DpfHelmChartServiceData {
         }
         if self.service_id.as_ref().is_some_and(|id| id.contains('\0')) {
             return Err(DpfHelmChartServiceDataError::InvalidServiceIdNul);
+        }
+        if let Some(namespace) = self.namespace.as_deref() {
+            let is_valid_namespace = !namespace.is_empty()
+                && namespace.len() <= 63
+                && namespace
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !namespace.starts_with('-')
+                && !namespace.ends_with('-');
+            if !is_valid_namespace {
+                return Err(DpfHelmChartServiceDataError::InvalidNamespace);
+            }
         }
         // Currently only allow deploy_in_cluster to be false so extension service
         // only gets deployed in DPU clusters
@@ -954,6 +974,46 @@ mod tests {
         assert_eq!(
             DpfHelmChartServiceData::parse(&host_cluster),
             Err(DpfHelmChartServiceDataError::InvalidDeployInCluster)
+        );
+    }
+
+    /// Verifies the namespace fits Kubernetes DNS-label syntax and survives normalization so that
+    /// reconciliation can use the stored name directly in namespaced requests.
+    #[test]
+    fn dpf_helm_chart_data_validates_namespace() {
+        // Start with otherwise valid Helm data so only the namespace changes the outcome.
+        let input = serde_json::json!({
+            "repoURL": "oci://registry.example.com/charts",
+            "chartName": "tenant-service",
+            "chartVersion": "1.2.3",
+            "serviceID": "tenant-service-v1",
+            "deployInCluster": false,
+            "security": {"privileged": false},
+        });
+        scenarios!(
+            run = |namespace: String| {
+                let mut input = input.clone();
+                input["namespace"] = serde_json::Value::String(namespace);
+                let normalized = DpfHelmChartServiceData::parse_normalized(&input.to_string())?;
+                Ok(DpfHelmChartServiceData::parse(&normalized)?.namespace)
+            };
+            "valid namespace" {
+                // The chosen namespace must be retained in durable chart data.
+                "tenant-workloads".to_owned() => Yields(Some("tenant-workloads".to_owned())),
+                // A DNS label can start with a digit and reach the Kubernetes length limit.
+                "1".repeat(63) => Yields(Some("1".repeat(63))),
+            }
+
+            "invalid namespace" {
+                // An explicit empty value must fail instead of selecting the default namespace.
+                String::new() => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+                // A path separator must never become part of the namespaced request path.
+                "tenant/workloads".to_owned() => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+                // A trailing hyphen violates the label boundary even when the interior is valid.
+                "workloads-".to_owned() => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+                // Kubernetes rejects labels above its maximum length.
+                "a".repeat(64) => FailsWith(DpfHelmChartServiceDataError::InvalidNamespace),
+            }
         );
     }
 

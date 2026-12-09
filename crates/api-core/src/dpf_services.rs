@@ -899,13 +899,16 @@ pub(crate) async fn reconcile_platform_service_vpc(
     desired: &DetachedDpuServiceDefinition,
 ) -> Result<(), DpfError> {
     // Read the fixed DPUService before writing so a foreign object is never adopted implicitly.
-    let existing = match dpf_sdk.get_dpu_service(&desired.name).await? {
+    let existing = match dpf_sdk
+        .get_dpu_service(&desired.name, &desired.namespace)
+        .await?
+    {
         Some(existing) => existing,
         None => match dpf_sdk.create_dpu_service(desired).await {
             Ok(created) => created,
             // A concurrent creator won the fixed name, so reread and verify its ownership.
             Err(error) if error.is_already_exists_or_conflict() => dpf_sdk
-                .get_dpu_service(&desired.name)
+                .get_dpu_service(&desired.name, &desired.namespace)
                 .await?
                 .ok_or_else(|| {
                     DpfError::InvalidState(format!(
@@ -930,7 +933,10 @@ pub(crate) async fn reconcile_platform_service_vpc(
         ))
     })?;
     let patch = dpu_service_mutable_patch(desired, &existing, resource_version);
-    match dpf_sdk.patch_dpu_service(&desired.name, patch).await {
+    match dpf_sdk
+        .patch_dpu_service(&desired.name, &desired.namespace, patch)
+        .await
+    {
         Ok(patched) => {
             verify_platform_service_vpc(&patched, desired)?;
             if dpu_service_mutable_fields_match(desired, &patched) {
@@ -945,7 +951,7 @@ pub(crate) async fn reconcile_platform_service_vpc(
         // Accept only a concurrent update that converged to the exact desired mutable state.
         Err(error) if error.is_already_exists_or_conflict() => {
             let refreshed = dpf_sdk
-                .get_dpu_service(&desired.name)
+                .get_dpu_service(&desired.name, &desired.namespace)
                 .await?
                 .ok_or_else(|| {
                     DpfError::InvalidState(format!(
@@ -1866,7 +1872,7 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .returning(|_| Ok(None));
+            .returning(|_, _| Ok(None));
         dpf_sdk
             .expect_create_dpu_service()
             .times(1)
@@ -1891,7 +1897,7 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .returning(|_| Ok(None));
+            .returning(|_, _| Ok(None));
         dpf_sdk.expect_create_dpu_service().times(1).returning(|_| {
             Err(DpfError::timeout(
                 "create DPUService",
@@ -1952,7 +1958,7 @@ mod tests {
             dpf_sdk
                 .expect_get_dpu_service()
                 .times(2)
-                .returning(move |_| {
+                .returning(move |_, _| {
                     Ok(observations
                         .next()
                         .expect("create race requires two DPUService reads"))
@@ -1994,7 +2000,7 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .return_once(move |_| Ok(Some(foreign)));
+            .return_once(move |_, _| Ok(Some(foreign)));
         dpf_sdk.expect_create_dpu_service().times(0);
         dpf_sdk.expect_patch_dpu_service().times(0);
         dpf_sdk.expect_delete_dpu_service().times(0);
@@ -2018,7 +2024,7 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .return_once(move |_| Ok(Some(drifted)));
+            .return_once(move |_, _| Ok(Some(drifted)));
         dpf_sdk.expect_create_dpu_service().times(0);
         dpf_sdk.expect_patch_dpu_service().times(0);
         dpf_sdk.expect_delete_dpu_service().times(0);
@@ -2060,12 +2066,12 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .return_once(move |_| Ok(Some(enabled)));
+            .return_once(move |_, _| Ok(Some(enabled)));
         dpf_sdk.expect_create_dpu_service().times(0);
         dpf_sdk
             .expect_patch_dpu_service()
             .times(1)
-            .withf(move |name, patch| {
+            .withf(move |name, _, patch| {
                 // Inspect the operations directly so the test does not reuse the patch builder.
                 let Some(operations) = patch.as_array() else {
                     return false;
@@ -2087,7 +2093,7 @@ mod tests {
                 });
                 name == expected_name.as_str() && fences_observed_version && disables_ipv4
             })
-            .return_once(move |_, _| Ok(patched));
+            .return_once(move |_, _, _| Ok(patched));
         dpf_sdk.expect_delete_dpu_service().times(0);
 
         // Patch the stable release using the observed resource-version fence.
@@ -2108,12 +2114,12 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .return_once(move |_| Ok(Some(stale)));
+            .return_once(move |_, _| Ok(Some(stale)));
         dpf_sdk.expect_create_dpu_service().times(0);
         dpf_sdk
             .expect_patch_dpu_service()
             .times(1)
-            .returning(|_, _| {
+            .returning(|_, _, _| {
                 Err(DpfError::timeout(
                     "patch DPUService",
                     "injected platform patch failure",
@@ -2183,7 +2189,7 @@ mod tests {
             dpf_sdk
                 .expect_get_dpu_service()
                 .times(2)
-                .returning(move |_| {
+                .returning(move |_, _| {
                     Ok(observations
                         .next()
                         .expect("patch conflict requires two DPUService reads"))
@@ -2192,7 +2198,7 @@ mod tests {
             dpf_sdk
                 .expect_patch_dpu_service()
                 .times(1)
-                .return_once(move |_, _| {
+                .return_once(move |_, _, _| {
                     Err(DpfError::PatchConflict {
                         kind: "DPUService",
                         name: conflict_name,
