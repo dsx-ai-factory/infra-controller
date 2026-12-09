@@ -78,12 +78,14 @@ use model::site_explorer::{
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::ODataId;
 use nv_redfish::oem::ami::config_bmc::{
-    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState, LockoutHostControlState,
+    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState,
 };
 use nv_redfish::oem::lenovo::computer_system::{FpMode, PortSwitchingTo};
 use nv_redfish::oem::lenovo::manager::KcsState;
 use nv_redfish::oem::lenovo::security_service::FwRollbackState;
+use nv_redfish::oem::oem_value;
 use nv_redfish::oem::supermicro::Privilege as SupermicroPrivilege;
+use nv_redfish::schema::computer_system::BootSource;
 use nv_redfish::schema::host_interface::{
     AuthenticationMode, HostInterface as HostInterfaceSchema,
 };
@@ -310,8 +312,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
             need_boot_options: need_inventory,
             need_ethernet_interfaces: need_inventory,
             need_secure_boot: need_inventory,
-            need_processors: root.vendor() == Some(Vendor::new("NVIDIA"))
-                && root.product() == Some(Product::new("VR NVL72"))
+            need_processors: root.product() == Some(Product::new("VR NVL72"))
                 && system.raw().id == "HGX_Baseboard_0",
             need_oem_nvidia_bluefield: is_bluefield_system,
             ignore_500_on_bios_fetch: is_bluefield_system,
@@ -671,6 +672,10 @@ pub(crate) fn hw_type<B: Bmc>(
         }
     }
 
+    if root.product() == Some(Product::new("VR NVL72")) {
+        return Some(hw::HwType::VeraRubin);
+    }
+
     root.vendor()
         .map(|v| v.into_inner())
         .or_else(|| (oem_id == Some("Supermicro")).then_some("Supermicro"))
@@ -691,9 +696,6 @@ pub(crate) fn hw_type<B: Bmc>(
             "Supermicro" => Some(hw::HwType::Supermicro),
             "HPE" => Some(hw::HwType::Hpe),
             "Nvidia" if is_bluefield_system_id(&system.raw().id) => Some(hw::HwType::Bluefield),
-            "NVIDIA" if root.product() == Some(Product::new("VR NVL72")) => {
-                Some(hw::HwType::VeraRubin)
-            }
             "WIWYNN" | "NVIDIA"
                 if root.product() == Some(Product::new("GB200 NVL"))
                     || root.product() == Some(Product::new("GB BMC")) =>
@@ -1004,12 +1006,6 @@ fn lenovo_ami_lockdown_status(
 ) -> LockdownStatus {
     let descr = [
         (
-            "LockoutHostControl",
-            attrs
-                .lockout_host_control
-                .map(|v| v == LockoutHostControlState::Enable),
-        ),
-        (
             "LockdownBiosSettingsChange",
             attrs
                 .lockdown_bios_settings_change
@@ -1219,45 +1215,59 @@ fn machine_setup_status<B: Bmc>(
 
             // Boot order:
             if let Some(mac) = boot_interface_mac {
-                // 1. Find network adapter that have specified MAC address inside
-                //    it's functions.
-                // 2. Make sure that adapter id is set to HttpDev1Interface bios attribute.
-                // 3. Make sure that it is referenced via related_item by first boot option
-                //    in boot order.
+                // HttpDev1Interface identifies the network device function for this MAC.
+                // Check the first BootOrder option's own RelatedItem, falling back to
+                // Dell's NIC description when that option supplies no links.
+                let actual = explored_system.boot_order_first_option();
                 let expected = if let Some((_adapter, function)) = chassis
                     .members
                     .iter()
                     .find_map(|c| c.network_adapters.find_by_mac(mac))
                 {
-                    if let Some(actual) = explored_system
+                    let function = function.raw();
+                    if let Some(bios_interface) = explored_system
                         .bios
                         .as_ref()
                         .and_then(|bios| bios.attribute("HttpDev1Interface"))
-                        && actual.str_value() != Some(&function.raw().id)
+                        && bios_interface.str_value() != Some(&function.id)
                     {
                         diffs.push(MachineSetupDiff {
                             key: "HttpDev1Interface".to_string(),
-                            expected: function.raw().id.clone(),
-                            actual: actual.str_value().unwrap_or("unexpected type").to_string(),
+                            expected: function.id.clone(),
+                            actual: bios_interface
+                                .str_value()
+                                .unwrap_or("unexpected type")
+                                .to_string(),
                         })
                     }
-                    explored_system
-                        .boot_options
-                        .iter()
-                        .flatten()
-                        .find(|option| {
-                            option
-                                .raw()
-                                .related_item
-                                .iter()
-                                .flatten()
-                                .any(|v| v.odata_id == function.raw().odata_id)
+                    let expected_name = function
+                        .oem
+                        .as_ref()
+                        .and_then(|oem| oem_value(oem, "Dell"))
+                        .and_then(|dell| dell.get("DellNIC"))
+                        .and_then(|nic| nic.get("DeviceDescription"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|description| !description.trim().is_empty())
+                        .map(|description| format!("HTTP Device 1: {description}"));
+                    // Identified HTTP options take precedence over generic links.
+                    // Within either kind, prefer BootOrder's first option.
+                    actual
+                        .into_iter()
+                        .chain(explored_system.boot_options.iter().flatten())
+                        .filter_map(|option| {
+                            dell_boot_option_match(
+                                option,
+                                &function.odata_id,
+                                expected_name.as_deref(),
+                            )
+                            .map(|kind| (kind, option))
                         })
+                        .min_by_key(|(kind, _)| *kind)
+                        .map(|(_, option)| option)
                 } else {
                     None
                 };
 
-                let actual = explored_system.boot_order_first_option();
                 if let Some(diff) = compare_boot_options(expected, actual) {
                     diffs.push(diff);
                 }
@@ -1527,6 +1537,46 @@ fn uefi_mac_needle(mac: MacAddress) -> String {
     format!("/MAC({},", BaseMac::from(mac))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DellBootOptionMatch {
+    Http,
+    Linked,
+}
+
+fn dell_boot_option_match<B: Bmc>(
+    option: &BootOption<B>,
+    function_odata_id: &ODataId,
+    expected_name: Option<&str>,
+) -> Option<DellBootOptionMatch> {
+    let raw = option.raw();
+    let related_items = raw.related_item.as_deref().unwrap_or_default();
+    let linked = related_items
+        .iter()
+        .any(|item| &item.odata_id == function_odata_id);
+    if !related_items.is_empty() && !linked {
+        return None;
+    }
+    let alias = raw.alias.flatten();
+    let display_name = option.display_name().map(|name| *name.inner());
+    if alias == Some(BootSource::Pxe)
+        || display_name.is_some_and(|name| name.starts_with("PXE Device"))
+    {
+        return None;
+    }
+    let http_name_matches = expected_name
+        .zip(display_name)
+        .is_some_and(|(expected, name)| {
+            // Keep the same detail delimiter as bmc-drivers' iDRAC name_matches:
+            // Partition 1 must not match Partition 11.
+            name.strip_prefix(expected)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(" - "))
+        });
+    if http_name_matches || (linked && alias == Some(BootSource::UefiHttp)) {
+        return Some(DellBootOptionMatch::Http);
+    }
+    linked.then_some(DellBootOptionMatch::Linked)
+}
+
 fn compare_boot_options<B: Bmc>(
     expected: Option<&BootOption<B>>,
     actual: Option<&BootOption<B>>,
@@ -1585,7 +1635,7 @@ mod tests {
         ] {
             let attrs = serde_json::from_value(serde_json::json!({
                 "@odata.id": "/redfish/v1/Managers/Self/Oem/ConfigBMC",
-                "LockoutHostControl": value,
+                "LockoutHostControl": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockoutBiosVariableWriteMode": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockdownBiosSettingsChange": value,
                 "LockdownBiosUpgradeDowngrade": value,

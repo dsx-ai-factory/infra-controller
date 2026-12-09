@@ -34,14 +34,14 @@
 	<div class="entity-summary-alert">{{ error }}</div>
 	{% endif %}
 	{% call common::response_headers(response_headers) %}{% endcall %}
-	<details class="entity-summary-details" open>
+	<details class="entity-summary-details">
 		<summary>Past actions</summary>
 		<div class="data-table-scroll">
 		{{ actions|safe }}
 		</div>
 	</details>
 	{% if !response.is_empty() %}
-	<details class="entity-summary-details" open>
+	<details class="entity-summary-details">
 		<summary>Available actions</summary>
 		<div class="data-table-scroll">
 		<table class="data-table redfish-actions-table">
@@ -57,7 +57,7 @@
 	</details>
 	<div class="entity-summary-table">
 		<h4>Response</h4>
-		<pre class="entity-summary-pre"><code class="bmcresponse">{{ response }}</code></pre>
+		<pre class="entity-summary-pre entity-summary-pre-full"><code class="bmcresponse">{{ response }}</code></pre>
 	</div>
 	{% endif %}
 </section>

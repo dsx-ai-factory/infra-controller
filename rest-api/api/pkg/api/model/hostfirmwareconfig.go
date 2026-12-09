@@ -18,7 +18,8 @@ import (
 )
 
 // HostFirmwareComponentType is the REST-layer component type for host firmware
-// configs. Values use CapitalCase and map to forge.HostFirmwareComponentType.
+// configs and expected versions. Values map to forge.HostFirmwareComponentType;
+// Cx8 can be reported by reads but is not accepted for configuration updates.
 type HostFirmwareComponentType string
 
 const (
@@ -32,6 +33,7 @@ const (
 	HostFirmwareComponentTypeCombinedBmcUefi HostFirmwareComponentType = "CombinedBmcUefi"
 	HostFirmwareComponentTypeGPU             HostFirmwareComponentType = "GPU"
 	HostFirmwareComponentTypeCx7             HostFirmwareComponentType = "Cx7"
+	HostFirmwareComponentTypeCx8             HostFirmwareComponentType = "Cx8"
 	// HostFirmwareComponentTypeDrive is the firmware of one drive model, named by driveModel.
 	HostFirmwareComponentTypeDrive HostFirmwareComponentType = "Drive"
 )
@@ -47,6 +49,7 @@ var hostFirmwareComponentTypeChoiceMap = map[HostFirmwareComponentType]corev1.Ho
 	HostFirmwareComponentTypeCombinedBmcUefi: corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_COMBINED_BMC_UEFI,
 	HostFirmwareComponentTypeGPU:             corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_GPU,
 	HostFirmwareComponentTypeCx7:             corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX7,
+	HostFirmwareComponentTypeCx8:             corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_CX8,
 	HostFirmwareComponentTypeDrive:           corev1.HostFirmwareComponentType_HOST_FIRMWARE_COMPONENT_TYPE_DRIVE,
 }
 
@@ -554,6 +557,7 @@ func (c *APIHostFirmwareComponent) FromProto(proto *corev1.HostFirmwareComponent
 	if proto.PreingestUpgradeWhenBelow != nil {
 		c.PreingestUpgradeWhenBelow = proto.PreingestUpgradeWhenBelow
 	}
+	c.Firmware = make([]APIHostFirmwareVersionConfig, 0, len(proto.GetFirmware()))
 	for _, firmware := range proto.GetFirmware() {
 		if firmware == nil {
 			continue
@@ -577,6 +581,7 @@ func (v *APIHostFirmwareVersionConfig) FromProto(proto *corev1.HostFirmwareVersi
 		v.PreingestionExclusiveConfig = proto.PreingestionExclusiveConfig
 	}
 	v.PowerDrainsNeeded = proto.PowerDrainsNeeded
+	v.Artifacts = make([]APIHostFirmwareArtifact, 0, len(proto.GetArtifacts()))
 	for _, artifact := range proto.GetArtifacts() {
 		if artifact == nil {
 			continue
@@ -606,9 +611,12 @@ func (resp *APIHostFirmwareConfig) IsCreated() bool {
 	return resp.Created.Equal(resp.Updated)
 }
 
+// validateHostFirmwareComponentType limits configuration writes to supported
+// components. Reject Cx8 before dispatch: older proxies can discard unknown enums
+// and forward a partial update, even though Core does not support Cx8 writes.
 func validateHostFirmwareComponentType(componentType HostFirmwareComponentType) error {
 	_, ok := hostFirmwareComponentTypeChoiceMap[componentType]
-	if !ok {
+	if !ok || componentType == HostFirmwareComponentTypeCx8 {
 		return fmt.Errorf("invalid component type %q", componentType)
 	}
 	return nil

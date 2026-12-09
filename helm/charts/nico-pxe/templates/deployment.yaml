@@ -13,6 +13,17 @@
 {{- with .Values.otlpEndpoint -}}
 {{- $_ := set $env "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" . -}}
 {{- end -}}
+{{- /* Artifact-permission group: the value when explicitly set (including 0,
+       which `default` would treat as empty), otherwise 10001 to match the
+       serving container's default runAsGroup. dig over a normalized dict also
+       tolerates a null podSecurityContext. */ -}}
+{{- $artifactFsGroup := dig "fsGroup" 10001 (default (dict) .Values.podSecurityContext) -}}
+{{- if kindIs "invalid" $artifactFsGroup -}}{{- $artifactFsGroup = 10001 -}}{{- end -}}
+{{- /* Absent fixPermissions (--reuse-values upgrade) defaults to true. */ -}}
+{{- $fixPermissions := true -}}
+{{- if hasKey (default (dict) .Values.bootArtifacts) "fixPermissions" -}}
+{{- $fixPermissions = .Values.bootArtifacts.fixPermissions -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,11 +48,18 @@ spec:
         kubectl.kubernetes.io/default-container: {{ include "nico-pxe.name" . }}
     spec:
       serviceAccountName: {{ include "nico-pxe.name" . }}
+      {{- /* Absent keys (a --reuse-values upgrade from before these values
+             existed) fall back to the pre-configurability defaults, so the
+             pod keeps its fsGroup; a present key — including null — is
+             honored as the operator wrote it. */ -}}
+      {{- $podCtx := .Values.podSecurityContext }}
+      {{- if not (hasKey .Values "podSecurityContext") }}
+      {{-   $podCtx = dict "fsGroup" 10001 }}
+      {{- end }}
+      {{- with $podCtx }}
       securityContext:
-        # The artifact init containers need root to copy from their images.
-        # Only the serving container runs as UID/GID 10001. The final artifact
-        # init container makes restrictive source modes readable by that group.
-        fsGroup: 10001
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -70,7 +88,7 @@ spec:
         {{- $_ := set $container "image" (include "nico.containerImage" (dict "container" $entry "path" (printf "%s.initContainers[%d]" $.Chart.Name $index))) }}
         {{- toYaml (list $container) | nindent 8 }}
         {{- end }}
-        {{- if .Values.bootArtifactContainers }}
+        {{- if and .Values.bootArtifactContainers $fixPermissions }}
         - name: boot-artifacts-permissions
           image: "{{ include "nico-pxe.image" . }}"
           imagePullPolicy: {{ include "nico-pxe.imagePullPolicy" . }}
@@ -78,7 +96,7 @@ spec:
             - /bin/sh
             - -ec
             - |
-              chgrp -R 10001 /forge-boot-artifacts/blobs/internal
+              chgrp -R {{ $artifactFsGroup }} /forge-boot-artifacts/blobs/internal
               chmod -R g+rX /forge-boot-artifacts/blobs/internal
           securityContext:
             runAsUser: 0
@@ -101,21 +119,7 @@ spec:
             - /bin/sh
             - -c
             - |
-              {{- $fdLimit := 65536 }}
-              {{- if not (kindIs "invalid" .Values.fileDescriptorLimit) }}
-              {{- $fdLimit = .Values.fileDescriptorLimit | int }}
-              {{- end }}
-              {{- if le $fdLimit 0 }}
-              {{- fail "fileDescriptorLimit must be a positive integer" }}
-              {{- end }}
-              FD_LIMIT={{ $fdLimit }}
-              FD_REQUESTED="$FD_LIMIT"
-              FD_HARD="$(ulimit -Hn)"
-              if [ "$FD_HARD" != "unlimited" ] && [ "$FD_LIMIT" -gt "$FD_HARD" ]; then
-                echo "fileDescriptorLimit ${FD_LIMIT} exceeds the hard limit ${FD_HARD}; clamping" >&2
-                FD_LIMIT="$FD_HARD"
-              fi
-              ulimit -Sn "$FD_LIMIT" || { echo "ulimit -Sn ${FD_LIMIT} failed (requested ${FD_REQUESTED}, hard limit ${FD_HARD})" >&2; exit 1; }
+              {{- include "nico-helm-common.fdLimitWrapper" . | nindent 14 }}
               if [ -x /opt/nico/nico ]; then BIN=/opt/nico/nico; else BIN=/opt/carbide/carbide; fi
               exec "$BIN" -s {{ .Values.bootArtifacts.servePath }}
           env:
@@ -130,10 +134,21 @@ spec:
                 optional: {{ .Values.envFrom.pxeEnvConfig.optional | default true }}
           {{- end }}
           imagePullPolicy: {{ include "nico-pxe.imagePullPolicy" . }}
+          {{- /* Absent key (a --reuse-values upgrade from before this value
+                 existed) falls back to the pre-configurability non-root
+                 defaults; a present key — including null — is honored. */ -}}
+          {{- $ctx := .Values.containerSecurityContext }}
+          {{- if not (hasKey .Values "containerSecurityContext") }}
+          {{-   $ctx = dict "runAsNonRoot" true "runAsUser" 10001 "runAsGroup" 10001 }}
+          {{- end }}
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 10001
-            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            {{- with $ctx }}
+            {{- $ctxOverrides := omit . "allowPrivilegeEscalation" }}
+            {{- with $ctxOverrides }}
+            {{- toYaml $ctxOverrides | nindent 12 }}
+            {{- end }}
+            {{- end }}
           livenessProbe:
             {{- toYaml .Values.livenessProbe | nindent 12 }}
           ports:

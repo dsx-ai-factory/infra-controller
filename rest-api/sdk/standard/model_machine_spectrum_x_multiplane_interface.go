@@ -238,8 +238,6 @@ func (o *MachineSpectrumXMultiplaneInterface) UnmarshalJSON(data []byte) (err er
 		"logicalName",
 		"rail",
 		"plane",
-		"configuredMaintenanceMode",
-		"reference",
 		"revision",
 	}
 
@@ -255,6 +253,12 @@ func (o *MachineSpectrumXMultiplaneInterface) UnmarshalJSON(data []byte) (err er
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["configuredMaintenanceMode"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "configuredMaintenanceMode")
+	}
+	if _, exists := allProperties["reference"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "reference")
 	}
 
 	varMachineSpectrumXMultiplaneInterface := _MachineSpectrumXMultiplaneInterface{}

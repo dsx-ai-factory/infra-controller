@@ -17,8 +17,8 @@
 
 use std::borrow::Cow;
 
-use crate::redfish;
 use crate::redfish::schema::software_inventory as schema;
+use crate::redfish::{self, ModelExt};
 
 pub(super) fn firmware_inventory_collection() -> redfish::Collection<'static> {
     let odata_id = format!(
@@ -55,19 +55,28 @@ pub(crate) fn builder(resource: &redfish::Resource) -> schema::SoftwareInventory
 
 pub(crate) struct SoftwareInventory {
     pub(crate) id: Cow<'static, str>,
-    value: serde_json::Value,
+    model: schema::SoftwareInventory,
 }
 
 impl SoftwareInventory {
+    #[cfg(test)]
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        self.value.clone()
+        (&self.model).into_json()
     }
 
-    /// Update the `Version` field in-place.  Used by
-    /// `UpdateServiceState::apply_staged_firmware` to reflect a firmware
-    /// version that became active after a power-cycle.
     pub(crate) fn set_version(&mut self, version: &str) {
-        self.value["Version"] = version.into();
+        self.model.version = Some(Some(version.to_owned()));
+    }
+
+    /// Separate the live version from the static resource. An explicit null
+    /// remains in the metadata until the component gets a version.
+    pub(super) fn into_parts(mut self) -> (String, Option<String>, serde_json::Value) {
+        let version = if matches!(self.model.version, Some(Some(_))) {
+            self.model.version.take().flatten()
+        } else {
+            None
+        };
+        (self.id.into_owned(), version, self.model.into_json())
     }
 }
 
@@ -75,7 +84,7 @@ impl schema::SoftwareInventory {
     pub(crate) fn build(self) -> SoftwareInventory {
         SoftwareInventory {
             id: Cow::Owned(self.id.clone()),
-            value: serde_json::to_value(self).expect("generated Redfish model is serializable"),
+            model: self,
         }
     }
 }

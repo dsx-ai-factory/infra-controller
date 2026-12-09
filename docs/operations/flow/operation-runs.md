@@ -1,4 +1,4 @@
-# Operation Runs <Badge intent="info">v2.2</Badge> <Badge intent="launch" minimal>New</Badge>
+# Operation Runs <Badge intent="info">v2.2</Badge>
 
 An operation run executes a firmware rollout over a frozen set of rack targets. Use it to limit concurrency, divide the rollout into phases, and stop further dispatch when safety gates trip. Flow persists the target plan at creation and starts dispatching it in the background.
 
@@ -123,7 +123,12 @@ as safety gates are not tripped.
 ### Target scope
 
 `OperationRunTargetScope` controls how candidate scope is built before applying
-the selector.
+the selector. Firmware selection does not limit every side effect of a task:
+an NVOS update also restarts compute trays in the owning rack,
+using the membership saved when the task is admitted. Those trays do not receive
+firmware unless selected for it. See
+[Compute restart after NVOS updates](../firmware-updates/rack-component-firmware.md#compute-restart-after-nvos-updates)
+for conditions and failure handling.
 
 The embedded operation `target_spec`, when present, is the inclusive base scope.
 If `target_spec` is omitted, the planner uses the default qualified/applicable
@@ -145,8 +150,8 @@ created. Narrow the base scope before submitting the request.
 `OperationRunOperation` is a `oneof`. The supported operation is
 `upgrade_firmware`.
 
-For normal `UpgradeFirmware`, `target_spec` means "run exactly on these
-targets" and is required. Inside `CreateOperationRun`, the embedded
+For normal `UpgradeFirmware`, `target_spec` selects the firmware recipients
+and is required. Inside `CreateOperationRun`, the embedded
 `target_spec` is optional and defines candidate scope before selector
 application.
 

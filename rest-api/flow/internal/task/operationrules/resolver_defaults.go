@@ -10,6 +10,8 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
 
+const builtinFirmwarePollTimeout = "2h"
+
 // hardcodedRuleMap contains pre-built default rules, initialized once at startup
 var hardcodedRuleMap map[string]*OperationRule
 
@@ -442,7 +444,8 @@ func buildRestartRule() *OperationRule {
 // Power recycle (to activate flashed firmware) is intentionally not part of
 // this default. Callers that need an AC cycle after the update can either
 // submit a separate power-recycle task or register a custom rule in the
-// operation_rules table.
+// operation_rules table. For NVOS updates, the task manager binds additional
+// compute restart steps to the reserved rack snapshot in the execution input.
 //
 //	Stage 1: Compute firmware update
 //	Stage 2: NVSwitch firmware update
@@ -459,18 +462,19 @@ func buildFirmwareUpgradeRule() *OperationRule {
 				{
 					ComponentType: devicetypes.ComponentTypeCompute,
 					Stage:         1,
-					MaxParallel:   0,
+					MaxParallel:   4, // Limit concurrency to avoid overwhelming BMC HMC proxies
 					Timeout:       45 * time.Minute,
 					RetryPolicy: &RetryPolicy{
-						MaxAttempts:        2,
+						MaxAttempts:        5, // Retry transient errors over several minutes
 						InitialInterval:    30 * time.Second,
-						BackoffCoefficient: 1.5,
+						BackoffCoefficient: 2.0,
+						MaxInterval:        5 * time.Minute,
 					},
 					MainOperation: ActionConfig{
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},
@@ -478,18 +482,19 @@ func buildFirmwareUpgradeRule() *OperationRule {
 				{
 					ComponentType: devicetypes.ComponentTypeNVSwitch,
 					Stage:         2,
-					MaxParallel:   0,
+					MaxParallel:   2, // NVSwitch trays typically fewer, limit to 2
 					Timeout:       45 * time.Minute,
 					RetryPolicy: &RetryPolicy{
-						MaxAttempts:        2,
+						MaxAttempts:        5,
 						InitialInterval:    30 * time.Second,
-						BackoffCoefficient: 1.5,
+						BackoffCoefficient: 2.0,
+						MaxInterval:        5 * time.Minute,
 					},
 					MainOperation: ActionConfig{
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},
@@ -852,7 +857,7 @@ func buildBringUpRule() *OperationRule {
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},
@@ -1369,4 +1374,18 @@ func buildDecommissionRule() *OperationRule {
 			},
 		},
 	}
+}
+
+// ComputeRestartSteps returns the compute-only portion of Flow's graceful
+// restart sequence: shutdown and confirm off, then power on and confirm on.
+// Each call returns independent steps for use in a firmware continuation.
+func ComputeRestartSteps() []SequenceStep {
+	var steps []SequenceStep
+	for _, step := range buildRestartRule().RuleDefinition.Steps {
+		if step.ComponentType == devicetypes.ComponentTypeCompute {
+			step.Stage = len(steps) + 1
+			steps = append(steps, step)
+		}
+	}
+	return steps
 }

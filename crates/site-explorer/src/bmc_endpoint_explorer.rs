@@ -1810,6 +1810,7 @@ mod tests {
         use db::credential_rotation::{CredentialRotationType, device_rotation_operation_state};
         use db::dpf_bmc_rotation as recovery;
 
+        let host_id = model::test_support::machine_snapshot::host_machine_id();
         let test_meter = TestMeter::default();
         let address = "127.0.0.1:443".parse().unwrap();
         let sim = Arc::new(RedfishSim::default());
@@ -1853,7 +1854,7 @@ mod tests {
                 &recovery::Recovery {
                     device_mac: mac,
                     operation_id: id,
-                    host_machine_id: "force-deleted-host".to_string(),
+                    host_machine_id: host_id.to_string(),
                     host_dpf_id: "02-00-00-00-00-10".to_string(),
                     previous_version: Some(2),
                     target_version: 3,
@@ -1866,9 +1867,7 @@ mod tests {
             recovery::set_patch_pending(&mut txn, mac, id, true)
                 .await
                 .unwrap();
-            recovery::detach(&mut txn, "force-deleted-host", &[mac])
-                .await
-                .unwrap();
+            recovery::detach(&mut txn, &host_id, &[mac]).await.unwrap();
             txn.commit().await.unwrap();
             for (candidate, password) in [
                 (Previous, "previous-password"),

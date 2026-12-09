@@ -26,79 +26,81 @@ var _ MappedNullable = &Instance{}
 // Instance Instance is a baremetal Machine that has been provisioned for a Tenant
 type Instance struct {
 	// Unique identifier for the Instance
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// Name for the Instance
-	Name *string `json:"name,omitempty"`
+	Name string `json:"name"`
 	// Description for the Instance
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// ID of the Tenant the Instance belongs to
-	TenantId *string `json:"tenantId,omitempty"`
+	TenantId string `json:"tenantId"`
 	// ID of the Infrastructure Provider that owns the Site where the Instance is located
-	InfrastructureProviderId *string `json:"infrastructureProviderId,omitempty"`
+	InfrastructureProviderId string `json:"infrastructureProviderId"`
 	// ID of the Site where the Instance is located
-	SiteId *string `json:"siteId,omitempty"`
+	SiteId string `json:"siteId"`
 	// ID of the Instance Type
-	InstanceTypeId NullableString `json:"instanceTypeId,omitempty"`
+	InstanceTypeId NullableString `json:"instanceTypeId"`
 	// ID of the VPC
-	VpcId *string `json:"vpcId,omitempty"`
+	VpcId string `json:"vpcId"`
 	// IDs of VPCs attached to the Instance through non-primary interfaces
-	SecondaryVpcIds []string `json:"secondaryVpcIds,omitempty"`
+	SecondaryVpcIds []string `json:"secondaryVpcIds"`
 	// ID of the Machine
-	MachineId NullableString `json:"machineId,omitempty"`
+	MachineId NullableString `json:"machineId"`
 	// ID of the Operating System
-	OperatingSystemId NullableString `json:"operatingSystemId,omitempty"`
+	OperatingSystemId NullableString `json:"operatingSystemId"`
 	// ID of the attached Network Security Group, if any
-	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId,omitempty"`
+	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId"`
 	// External power provisioning profile associated with the Instance.
-	PowerProfile NullableString `json:"powerProfile,omitempty"`
+	PowerProfile NullableString `json:"powerProfile"`
 	// Network Security Group propagation details. Null when no details are available, including when no Network Security Group is attached or inherited.
 	NetworkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails `json:"networkSecurityGroupPropagationDetails"`
 	// Indicates if the Network Security Group is inherited from VPC
-	NetworkSecurityGroupInherited *bool `json:"networkSecurityGroupInherited,omitempty"`
+	NetworkSecurityGroupInherited bool `json:"networkSecurityGroupInherited"`
 	// ID of the Instance in Site Controller
-	ControllerInstanceId NullableString `json:"controllerInstanceId,omitempty"`
+	ControllerInstanceId string `json:"controllerInstanceId"`
 	// Attribute which is inherited from Operating System
-	IpxeScript NullableString `json:"ipxeScript,omitempty"`
+	IpxeScript NullableString `json:"ipxeScript"`
+	// ID of the DHCP Option Set whose boot URL the Instance boots from, if any
+	DhcpOptionSetId NullableString `json:"dhcpOptionSetId,omitempty"`
 	// Indicates whether the Instance should always execute custom iPXE script when rebooting
-	AlwaysBootWithCustomIpxe *bool `json:"alwaysBootWithCustomIpxe,omitempty"`
+	AlwaysBootWithCustomIpxe bool `json:"alwaysBootWithCustomIpxe"`
 	// Indicates whether the Phone Home service should be enabled or disabled for the Instance
-	PhoneHomeEnabled *bool `json:"phoneHomeEnabled,omitempty"`
+	PhoneHomeEnabled bool `json:"phoneHomeEnabled"`
 	// UserData is inherited from Operating System or specified by user if allowed
-	UserData NullableString `json:"userData,omitempty"`
+	UserData NullableString `json:"userData"`
 	// User-specified Instance labels
-	Labels map[string]string `json:"labels,omitempty"`
+	Labels map[string]string `json:"labels"`
 	// Indicates whether an update is available for the Instance. Updates can be applied on reboot
-	IsUpdatePending *bool `json:"isUpdatePending,omitempty"`
+	IsUpdatePending bool `json:"isUpdatePending"`
 	// Serial Console URL for the Instance. Format: ssh://<id>@siteSerialConsoleHostname
-	SerialConsoleUrl NullableString `json:"serialConsoleUrl,omitempty"`
+	SerialConsoleUrl NullableString `json:"serialConsoleUrl"`
 	// True when this Instance uses NICo auto-resolved networking from the host's underlay (HostInband) network segments. When true, the caller's request `interfaces` list was empty, this `interfaces` field remains empty on readback, and the resolved per-interface details surface under `status.network.interfaces`.
-	AutoNetwork *bool `json:"autoNetwork,omitempty"`
+	AutoNetwork bool `json:"autoNetwork"`
 	// Interfaces are list of the subnet associated with the Instance
-	Interfaces []Interface `json:"interfaces,omitempty"`
+	Interfaces []Interface `json:"interfaces"`
 	// InfiniBandInterfaces are list of the InfiniBandInterface associated with the Instance
-	InfinibandInterfaces []InfiniBandInterface `json:"infinibandInterfaces,omitempty"`
+	InfinibandInterfaces []InfiniBandInterface `json:"infinibandInterfaces"`
 	// SpectrumXAttachments are list of the SpectrumXAttachment associated with the Instance
-	SpectrumXAttachments []SpectrumXAttachment `json:"spectrumXAttachments,omitempty"`
+	SpectrumXAttachments []SpectrumXAttachment `json:"spectrumXAttachments"`
 	// Stored NVLink Interface records for the Instance. The list can include interfaces in `Deleting` status and can contain both retiring and replacement records for the same GPU.
-	NvLinkInterfaces []NVLinkInterface `json:"nvLinkInterfaces,omitempty"`
+	NvLinkInterfaces []NVLinkInterface `json:"nvLinkInterfaces"`
 	// DPU Extension Services deployed on DPUs of this Instance
-	DpuExtensionServiceDeployments []DpuExtensionServiceDeployment `json:"dpuExtensionServiceDeployments,omitempty"`
+	DpuExtensionServiceDeployments []DpuExtensionServiceDeployment `json:"dpuExtensionServiceDeployments"`
 	// IDs of SSH Key Groups associated with this Instance
-	SshKeyGroupIds []string `json:"sshKeyGroupIds,omitempty"`
+	SshKeyGroupIds []string `json:"sshKeyGroupIds"`
 	// SSH Key Groups associated with this Instance, in summary form
-	SshKeyGroups []SshKeyGroupSummary `json:"sshKeyGroups,omitempty"`
+	SshKeyGroups []SshKeyGroupSummary `json:"sshKeyGroups"`
 	// base64 encoded TPM EK Certificate associated with this Instance
-	TpmEkCertificate NullableString `json:"tpmEkCertificate,omitempty"`
+	TpmEkCertificate NullableString `json:"tpmEkCertificate"`
 	// Status of the Instance
-	Status *InstanceStatus `json:"status,omitempty"`
+	Status InstanceStatus `json:"status"`
 	// Chronological status history for the Instance
-	StatusHistory []StatusDetail `json:"statusHistory,omitempty"`
+	StatusHistory []StatusDetail `json:"statusHistory"`
 	// Deprecations active for this resource. Returned only if there are active deprecations.
 	Deprecations []Deprecation `json:"deprecations,omitempty"`
 	// Date/time when the Instance was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when the Instance was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
 
 type _Instance Instance
@@ -107,9 +109,44 @@ type _Instance Instance
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewInstance(networkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails) *Instance {
+func NewInstance(id string, name string, description NullableString, tenantId string, infrastructureProviderId string, siteId string, instanceTypeId NullableString, vpcId string, secondaryVpcIds []string, machineId NullableString, operatingSystemId NullableString, networkSecurityGroupId NullableString, powerProfile NullableString, networkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails, networkSecurityGroupInherited bool, controllerInstanceId string, ipxeScript NullableString, alwaysBootWithCustomIpxe bool, phoneHomeEnabled bool, userData NullableString, labels map[string]string, isUpdatePending bool, serialConsoleUrl NullableString, autoNetwork bool, interfaces []Interface, infinibandInterfaces []InfiniBandInterface, spectrumXAttachments []SpectrumXAttachment, nvLinkInterfaces []NVLinkInterface, dpuExtensionServiceDeployments []DpuExtensionServiceDeployment, sshKeyGroupIds []string, sshKeyGroups []SshKeyGroupSummary, tpmEkCertificate NullableString, status InstanceStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *Instance {
 	this := Instance{}
+	this.Id = id
+	this.Name = name
+	this.Description = description
+	this.TenantId = tenantId
+	this.InfrastructureProviderId = infrastructureProviderId
+	this.SiteId = siteId
+	this.InstanceTypeId = instanceTypeId
+	this.VpcId = vpcId
+	this.SecondaryVpcIds = secondaryVpcIds
+	this.MachineId = machineId
+	this.OperatingSystemId = operatingSystemId
+	this.NetworkSecurityGroupId = networkSecurityGroupId
+	this.PowerProfile = powerProfile
 	this.NetworkSecurityGroupPropagationDetails = networkSecurityGroupPropagationDetails
+	this.NetworkSecurityGroupInherited = networkSecurityGroupInherited
+	this.ControllerInstanceId = controllerInstanceId
+	this.IpxeScript = ipxeScript
+	this.AlwaysBootWithCustomIpxe = alwaysBootWithCustomIpxe
+	this.PhoneHomeEnabled = phoneHomeEnabled
+	this.UserData = userData
+	this.Labels = labels
+	this.IsUpdatePending = isUpdatePending
+	this.SerialConsoleUrl = serialConsoleUrl
+	this.AutoNetwork = autoNetwork
+	this.Interfaces = interfaces
+	this.InfinibandInterfaces = infinibandInterfaces
+	this.SpectrumXAttachments = spectrumXAttachments
+	this.NvLinkInterfaces = nvLinkInterfaces
+	this.DpuExtensionServiceDeployments = dpuExtensionServiceDeployments
+	this.SshKeyGroupIds = sshKeyGroupIds
+	this.SshKeyGroups = sshKeyGroups
+	this.TpmEkCertificate = tpmEkCertificate
+	this.Status = status
+	this.StatusHistory = statusHistory
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -121,80 +158,66 @@ func NewInstanceWithDefaults() *Instance {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *Instance) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *Instance) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *Instance) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetName returns the Name field value if set, zero value otherwise.
+// GetName returns the Name field value
 func (o *Instance) GetName() string {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Name
+
+	return o.Name
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetNameOk() (*string, bool) {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Name, true
+	return &o.Name, true
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *Instance) HasName() bool {
-	if o != nil && !IsNil(o.Name) {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given string and assigns it to the Name field.
+// SetName sets field value
 func (o *Instance) SetName(v string) {
-	o.Name = &v
+	o.Name = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetDescriptionOk() (*string, bool) {
@@ -204,136 +227,95 @@ func (o *Instance) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *Instance) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *Instance) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *Instance) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *Instance) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetTenantId returns the TenantId field value if set, zero value otherwise.
+// GetTenantId returns the TenantId field value
 func (o *Instance) GetTenantId() string {
-	if o == nil || IsNil(o.TenantId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.TenantId
+
+	return o.TenantId
 }
 
-// GetTenantIdOk returns a tuple with the TenantId field value if set, nil otherwise
+// GetTenantIdOk returns a tuple with the TenantId field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetTenantIdOk() (*string, bool) {
-	if o == nil || IsNil(o.TenantId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.TenantId, true
+	return &o.TenantId, true
 }
 
-// HasTenantId returns a boolean if a field has been set.
-func (o *Instance) HasTenantId() bool {
-	if o != nil && !IsNil(o.TenantId) {
-		return true
-	}
-
-	return false
-}
-
-// SetTenantId gets a reference to the given string and assigns it to the TenantId field.
+// SetTenantId sets field value
 func (o *Instance) SetTenantId(v string) {
-	o.TenantId = &v
+	o.TenantId = v
 }
 
-// GetInfrastructureProviderId returns the InfrastructureProviderId field value if set, zero value otherwise.
+// GetInfrastructureProviderId returns the InfrastructureProviderId field value
 func (o *Instance) GetInfrastructureProviderId() string {
-	if o == nil || IsNil(o.InfrastructureProviderId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.InfrastructureProviderId
+
+	return o.InfrastructureProviderId
 }
 
-// GetInfrastructureProviderIdOk returns a tuple with the InfrastructureProviderId field value if set, nil otherwise
+// GetInfrastructureProviderIdOk returns a tuple with the InfrastructureProviderId field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetInfrastructureProviderIdOk() (*string, bool) {
-	if o == nil || IsNil(o.InfrastructureProviderId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.InfrastructureProviderId, true
+	return &o.InfrastructureProviderId, true
 }
 
-// HasInfrastructureProviderId returns a boolean if a field has been set.
-func (o *Instance) HasInfrastructureProviderId() bool {
-	if o != nil && !IsNil(o.InfrastructureProviderId) {
-		return true
-	}
-
-	return false
-}
-
-// SetInfrastructureProviderId gets a reference to the given string and assigns it to the InfrastructureProviderId field.
+// SetInfrastructureProviderId sets field value
 func (o *Instance) SetInfrastructureProviderId(v string) {
-	o.InfrastructureProviderId = &v
+	o.InfrastructureProviderId = v
 }
 
-// GetSiteId returns the SiteId field value if set, zero value otherwise.
+// GetSiteId returns the SiteId field value
 func (o *Instance) GetSiteId() string {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.SiteId
+
+	return o.SiteId
 }
 
-// GetSiteIdOk returns a tuple with the SiteId field value if set, nil otherwise
+// GetSiteIdOk returns a tuple with the SiteId field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetSiteIdOk() (*string, bool) {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SiteId, true
+	return &o.SiteId, true
 }
 
-// HasSiteId returns a boolean if a field has been set.
-func (o *Instance) HasSiteId() bool {
-	if o != nil && !IsNil(o.SiteId) {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteId gets a reference to the given string and assigns it to the SiteId field.
+// SetSiteId sets field value
 func (o *Instance) SetSiteId(v string) {
-	o.SiteId = &v
+	o.SiteId = v
 }
 
-// GetInstanceTypeId returns the InstanceTypeId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetInstanceTypeId returns the InstanceTypeId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetInstanceTypeId() string {
-	if o == nil || IsNil(o.InstanceTypeId.Get()) {
+	if o == nil || o.InstanceTypeId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.InstanceTypeId.Get()
 }
 
-// GetInstanceTypeIdOk returns a tuple with the InstanceTypeId field value if set, nil otherwise
+// GetInstanceTypeIdOk returns a tuple with the InstanceTypeId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetInstanceTypeIdOk() (*string, bool) {
@@ -343,104 +325,71 @@ func (o *Instance) GetInstanceTypeIdOk() (*string, bool) {
 	return o.InstanceTypeId.Get(), o.InstanceTypeId.IsSet()
 }
 
-// HasInstanceTypeId returns a boolean if a field has been set.
-func (o *Instance) HasInstanceTypeId() bool {
-	if o != nil && o.InstanceTypeId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetInstanceTypeId gets a reference to the given NullableString and assigns it to the InstanceTypeId field.
+// SetInstanceTypeId sets field value
 func (o *Instance) SetInstanceTypeId(v string) {
 	o.InstanceTypeId.Set(&v)
 }
 
-// SetInstanceTypeIdNil sets the value for InstanceTypeId to be an explicit nil
-func (o *Instance) SetInstanceTypeIdNil() {
-	o.InstanceTypeId.Set(nil)
-}
-
-// UnsetInstanceTypeId ensures that no value is present for InstanceTypeId, not even an explicit nil
-func (o *Instance) UnsetInstanceTypeId() {
-	o.InstanceTypeId.Unset()
-}
-
-// GetVpcId returns the VpcId field value if set, zero value otherwise.
+// GetVpcId returns the VpcId field value
 func (o *Instance) GetVpcId() string {
-	if o == nil || IsNil(o.VpcId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.VpcId
+
+	return o.VpcId
 }
 
-// GetVpcIdOk returns a tuple with the VpcId field value if set, nil otherwise
+// GetVpcIdOk returns a tuple with the VpcId field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetVpcIdOk() (*string, bool) {
-	if o == nil || IsNil(o.VpcId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.VpcId, true
+	return &o.VpcId, true
 }
 
-// HasVpcId returns a boolean if a field has been set.
-func (o *Instance) HasVpcId() bool {
-	if o != nil && !IsNil(o.VpcId) {
-		return true
-	}
-
-	return false
-}
-
-// SetVpcId gets a reference to the given string and assigns it to the VpcId field.
+// SetVpcId sets field value
 func (o *Instance) SetVpcId(v string) {
-	o.VpcId = &v
+	o.VpcId = v
 }
 
-// GetSecondaryVpcIds returns the SecondaryVpcIds field value if set, zero value otherwise.
+// GetSecondaryVpcIds returns the SecondaryVpcIds field value
 func (o *Instance) GetSecondaryVpcIds() []string {
-	if o == nil || IsNil(o.SecondaryVpcIds) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.SecondaryVpcIds
 }
 
-// GetSecondaryVpcIdsOk returns a tuple with the SecondaryVpcIds field value if set, nil otherwise
+// GetSecondaryVpcIdsOk returns a tuple with the SecondaryVpcIds field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetSecondaryVpcIdsOk() ([]string, bool) {
-	if o == nil || IsNil(o.SecondaryVpcIds) {
+	if o == nil {
 		return nil, false
 	}
 	return o.SecondaryVpcIds, true
 }
 
-// HasSecondaryVpcIds returns a boolean if a field has been set.
-func (o *Instance) HasSecondaryVpcIds() bool {
-	if o != nil && !IsNil(o.SecondaryVpcIds) {
-		return true
-	}
-
-	return false
-}
-
-// SetSecondaryVpcIds gets a reference to the given []string and assigns it to the SecondaryVpcIds field.
+// SetSecondaryVpcIds sets field value
 func (o *Instance) SetSecondaryVpcIds(v []string) {
 	o.SecondaryVpcIds = v
 }
 
-// GetMachineId returns the MachineId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMachineId returns the MachineId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetMachineId() string {
-	if o == nil || IsNil(o.MachineId.Get()) {
+	if o == nil || o.MachineId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MachineId.Get()
 }
 
-// GetMachineIdOk returns a tuple with the MachineId field value if set, nil otherwise
+// GetMachineIdOk returns a tuple with the MachineId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetMachineIdOk() (*string, bool) {
@@ -450,40 +399,23 @@ func (o *Instance) GetMachineIdOk() (*string, bool) {
 	return o.MachineId.Get(), o.MachineId.IsSet()
 }
 
-// HasMachineId returns a boolean if a field has been set.
-func (o *Instance) HasMachineId() bool {
-	if o != nil && o.MachineId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMachineId gets a reference to the given NullableString and assigns it to the MachineId field.
+// SetMachineId sets field value
 func (o *Instance) SetMachineId(v string) {
 	o.MachineId.Set(&v)
 }
 
-// SetMachineIdNil sets the value for MachineId to be an explicit nil
-func (o *Instance) SetMachineIdNil() {
-	o.MachineId.Set(nil)
-}
-
-// UnsetMachineId ensures that no value is present for MachineId, not even an explicit nil
-func (o *Instance) UnsetMachineId() {
-	o.MachineId.Unset()
-}
-
-// GetOperatingSystemId returns the OperatingSystemId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetOperatingSystemId returns the OperatingSystemId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetOperatingSystemId() string {
-	if o == nil || IsNil(o.OperatingSystemId.Get()) {
+	if o == nil || o.OperatingSystemId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.OperatingSystemId.Get()
 }
 
-// GetOperatingSystemIdOk returns a tuple with the OperatingSystemId field value if set, nil otherwise
+// GetOperatingSystemIdOk returns a tuple with the OperatingSystemId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetOperatingSystemIdOk() (*string, bool) {
@@ -493,40 +425,23 @@ func (o *Instance) GetOperatingSystemIdOk() (*string, bool) {
 	return o.OperatingSystemId.Get(), o.OperatingSystemId.IsSet()
 }
 
-// HasOperatingSystemId returns a boolean if a field has been set.
-func (o *Instance) HasOperatingSystemId() bool {
-	if o != nil && o.OperatingSystemId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetOperatingSystemId gets a reference to the given NullableString and assigns it to the OperatingSystemId field.
+// SetOperatingSystemId sets field value
 func (o *Instance) SetOperatingSystemId(v string) {
 	o.OperatingSystemId.Set(&v)
 }
 
-// SetOperatingSystemIdNil sets the value for OperatingSystemId to be an explicit nil
-func (o *Instance) SetOperatingSystemIdNil() {
-	o.OperatingSystemId.Set(nil)
-}
-
-// UnsetOperatingSystemId ensures that no value is present for OperatingSystemId, not even an explicit nil
-func (o *Instance) UnsetOperatingSystemId() {
-	o.OperatingSystemId.Unset()
-}
-
-// GetNetworkSecurityGroupId returns the NetworkSecurityGroupId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetNetworkSecurityGroupId returns the NetworkSecurityGroupId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetNetworkSecurityGroupId() string {
-	if o == nil || IsNil(o.NetworkSecurityGroupId.Get()) {
+	if o == nil || o.NetworkSecurityGroupId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.NetworkSecurityGroupId.Get()
 }
 
-// GetNetworkSecurityGroupIdOk returns a tuple with the NetworkSecurityGroupId field value if set, nil otherwise
+// GetNetworkSecurityGroupIdOk returns a tuple with the NetworkSecurityGroupId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetNetworkSecurityGroupIdOk() (*string, bool) {
@@ -536,40 +451,23 @@ func (o *Instance) GetNetworkSecurityGroupIdOk() (*string, bool) {
 	return o.NetworkSecurityGroupId.Get(), o.NetworkSecurityGroupId.IsSet()
 }
 
-// HasNetworkSecurityGroupId returns a boolean if a field has been set.
-func (o *Instance) HasNetworkSecurityGroupId() bool {
-	if o != nil && o.NetworkSecurityGroupId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkSecurityGroupId gets a reference to the given NullableString and assigns it to the NetworkSecurityGroupId field.
+// SetNetworkSecurityGroupId sets field value
 func (o *Instance) SetNetworkSecurityGroupId(v string) {
 	o.NetworkSecurityGroupId.Set(&v)
 }
 
-// SetNetworkSecurityGroupIdNil sets the value for NetworkSecurityGroupId to be an explicit nil
-func (o *Instance) SetNetworkSecurityGroupIdNil() {
-	o.NetworkSecurityGroupId.Set(nil)
-}
-
-// UnsetNetworkSecurityGroupId ensures that no value is present for NetworkSecurityGroupId, not even an explicit nil
-func (o *Instance) UnsetNetworkSecurityGroupId() {
-	o.NetworkSecurityGroupId.Unset()
-}
-
-// GetPowerProfile returns the PowerProfile field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPowerProfile returns the PowerProfile field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetPowerProfile() string {
-	if o == nil || IsNil(o.PowerProfile.Get()) {
+	if o == nil || o.PowerProfile.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.PowerProfile.Get()
 }
 
-// GetPowerProfileOk returns a tuple with the PowerProfile field value if set, nil otherwise
+// GetPowerProfileOk returns a tuple with the PowerProfile field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetPowerProfileOk() (*string, bool) {
@@ -579,28 +477,9 @@ func (o *Instance) GetPowerProfileOk() (*string, bool) {
 	return o.PowerProfile.Get(), o.PowerProfile.IsSet()
 }
 
-// HasPowerProfile returns a boolean if a field has been set.
-func (o *Instance) HasPowerProfile() bool {
-	if o != nil && o.PowerProfile.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPowerProfile gets a reference to the given NullableString and assigns it to the PowerProfile field.
+// SetPowerProfile sets field value
 func (o *Instance) SetPowerProfile(v string) {
 	o.PowerProfile.Set(&v)
-}
-
-// SetPowerProfileNil sets the value for PowerProfile to be an explicit nil
-func (o *Instance) SetPowerProfileNil() {
-	o.PowerProfile.Set(nil)
-}
-
-// UnsetPowerProfile ensures that no value is present for PowerProfile, not even an explicit nil
-func (o *Instance) UnsetPowerProfile() {
-	o.PowerProfile.Unset()
 }
 
 // GetNetworkSecurityGroupPropagationDetails returns the NetworkSecurityGroupPropagationDetails field value
@@ -629,91 +508,66 @@ func (o *Instance) SetNetworkSecurityGroupPropagationDetails(v NetworkSecurityGr
 	o.NetworkSecurityGroupPropagationDetails.Set(&v)
 }
 
-// GetNetworkSecurityGroupInherited returns the NetworkSecurityGroupInherited field value if set, zero value otherwise.
+// GetNetworkSecurityGroupInherited returns the NetworkSecurityGroupInherited field value
 func (o *Instance) GetNetworkSecurityGroupInherited() bool {
-	if o == nil || IsNil(o.NetworkSecurityGroupInherited) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.NetworkSecurityGroupInherited
+
+	return o.NetworkSecurityGroupInherited
 }
 
-// GetNetworkSecurityGroupInheritedOk returns a tuple with the NetworkSecurityGroupInherited field value if set, nil otherwise
+// GetNetworkSecurityGroupInheritedOk returns a tuple with the NetworkSecurityGroupInherited field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetNetworkSecurityGroupInheritedOk() (*bool, bool) {
-	if o == nil || IsNil(o.NetworkSecurityGroupInherited) {
+	if o == nil {
 		return nil, false
 	}
-	return o.NetworkSecurityGroupInherited, true
+	return &o.NetworkSecurityGroupInherited, true
 }
 
-// HasNetworkSecurityGroupInherited returns a boolean if a field has been set.
-func (o *Instance) HasNetworkSecurityGroupInherited() bool {
-	if o != nil && !IsNil(o.NetworkSecurityGroupInherited) {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkSecurityGroupInherited gets a reference to the given bool and assigns it to the NetworkSecurityGroupInherited field.
+// SetNetworkSecurityGroupInherited sets field value
 func (o *Instance) SetNetworkSecurityGroupInherited(v bool) {
-	o.NetworkSecurityGroupInherited = &v
+	o.NetworkSecurityGroupInherited = v
 }
 
-// GetControllerInstanceId returns the ControllerInstanceId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetControllerInstanceId returns the ControllerInstanceId field value
 func (o *Instance) GetControllerInstanceId() string {
-	if o == nil || IsNil(o.ControllerInstanceId.Get()) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.ControllerInstanceId.Get()
+
+	return o.ControllerInstanceId
 }
 
-// GetControllerInstanceIdOk returns a tuple with the ControllerInstanceId field value if set, nil otherwise
+// GetControllerInstanceIdOk returns a tuple with the ControllerInstanceId field value
 // and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetControllerInstanceIdOk() (*string, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return o.ControllerInstanceId.Get(), o.ControllerInstanceId.IsSet()
+	return &o.ControllerInstanceId, true
 }
 
-// HasControllerInstanceId returns a boolean if a field has been set.
-func (o *Instance) HasControllerInstanceId() bool {
-	if o != nil && o.ControllerInstanceId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetControllerInstanceId gets a reference to the given NullableString and assigns it to the ControllerInstanceId field.
+// SetControllerInstanceId sets field value
 func (o *Instance) SetControllerInstanceId(v string) {
-	o.ControllerInstanceId.Set(&v)
+	o.ControllerInstanceId = v
 }
 
-// SetControllerInstanceIdNil sets the value for ControllerInstanceId to be an explicit nil
-func (o *Instance) SetControllerInstanceIdNil() {
-	o.ControllerInstanceId.Set(nil)
-}
-
-// UnsetControllerInstanceId ensures that no value is present for ControllerInstanceId, not even an explicit nil
-func (o *Instance) UnsetControllerInstanceId() {
-	o.ControllerInstanceId.Unset()
-}
-
-// GetIpxeScript returns the IpxeScript field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetIpxeScript returns the IpxeScript field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetIpxeScript() string {
-	if o == nil || IsNil(o.IpxeScript.Get()) {
+	if o == nil || o.IpxeScript.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.IpxeScript.Get()
 }
 
-// GetIpxeScriptOk returns a tuple with the IpxeScript field value if set, nil otherwise
+// GetIpxeScriptOk returns a tuple with the IpxeScript field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetIpxeScriptOk() (*string, bool) {
@@ -723,104 +577,114 @@ func (o *Instance) GetIpxeScriptOk() (*string, bool) {
 	return o.IpxeScript.Get(), o.IpxeScript.IsSet()
 }
 
-// HasIpxeScript returns a boolean if a field has been set.
-func (o *Instance) HasIpxeScript() bool {
-	if o != nil && o.IpxeScript.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetIpxeScript gets a reference to the given NullableString and assigns it to the IpxeScript field.
+// SetIpxeScript sets field value
 func (o *Instance) SetIpxeScript(v string) {
 	o.IpxeScript.Set(&v)
 }
 
-// SetIpxeScriptNil sets the value for IpxeScript to be an explicit nil
-func (o *Instance) SetIpxeScriptNil() {
-	o.IpxeScript.Set(nil)
-}
-
-// UnsetIpxeScript ensures that no value is present for IpxeScript, not even an explicit nil
-func (o *Instance) UnsetIpxeScript() {
-	o.IpxeScript.Unset()
-}
-
-// GetAlwaysBootWithCustomIpxe returns the AlwaysBootWithCustomIpxe field value if set, zero value otherwise.
-func (o *Instance) GetAlwaysBootWithCustomIpxe() bool {
-	if o == nil || IsNil(o.AlwaysBootWithCustomIpxe) {
-		var ret bool
-		return ret
-	}
-	return *o.AlwaysBootWithCustomIpxe
-}
-
-// GetAlwaysBootWithCustomIpxeOk returns a tuple with the AlwaysBootWithCustomIpxe field value if set, nil otherwise
-// and a boolean to check if the value has been set.
-func (o *Instance) GetAlwaysBootWithCustomIpxeOk() (*bool, bool) {
-	if o == nil || IsNil(o.AlwaysBootWithCustomIpxe) {
-		return nil, false
-	}
-	return o.AlwaysBootWithCustomIpxe, true
-}
-
-// HasAlwaysBootWithCustomIpxe returns a boolean if a field has been set.
-func (o *Instance) HasAlwaysBootWithCustomIpxe() bool {
-	if o != nil && !IsNil(o.AlwaysBootWithCustomIpxe) {
-		return true
-	}
-
-	return false
-}
-
-// SetAlwaysBootWithCustomIpxe gets a reference to the given bool and assigns it to the AlwaysBootWithCustomIpxe field.
-func (o *Instance) SetAlwaysBootWithCustomIpxe(v bool) {
-	o.AlwaysBootWithCustomIpxe = &v
-}
-
-// GetPhoneHomeEnabled returns the PhoneHomeEnabled field value if set, zero value otherwise.
-func (o *Instance) GetPhoneHomeEnabled() bool {
-	if o == nil || IsNil(o.PhoneHomeEnabled) {
-		var ret bool
-		return ret
-	}
-	return *o.PhoneHomeEnabled
-}
-
-// GetPhoneHomeEnabledOk returns a tuple with the PhoneHomeEnabled field value if set, nil otherwise
-// and a boolean to check if the value has been set.
-func (o *Instance) GetPhoneHomeEnabledOk() (*bool, bool) {
-	if o == nil || IsNil(o.PhoneHomeEnabled) {
-		return nil, false
-	}
-	return o.PhoneHomeEnabled, true
-}
-
-// HasPhoneHomeEnabled returns a boolean if a field has been set.
-func (o *Instance) HasPhoneHomeEnabled() bool {
-	if o != nil && !IsNil(o.PhoneHomeEnabled) {
-		return true
-	}
-
-	return false
-}
-
-// SetPhoneHomeEnabled gets a reference to the given bool and assigns it to the PhoneHomeEnabled field.
-func (o *Instance) SetPhoneHomeEnabled(v bool) {
-	o.PhoneHomeEnabled = &v
-}
-
-// GetUserData returns the UserData field value if set, zero value otherwise (both if not set or set to explicit null).
-func (o *Instance) GetUserData() string {
-	if o == nil || IsNil(o.UserData.Get()) {
+// GetDhcpOptionSetId returns the DhcpOptionSetId field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *Instance) GetDhcpOptionSetId() string {
+	if o == nil || IsNil(o.DhcpOptionSetId.Get()) {
 		var ret string
 		return ret
 	}
+	return *o.DhcpOptionSetId.Get()
+}
+
+// GetDhcpOptionSetIdOk returns a tuple with the DhcpOptionSetId field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *Instance) GetDhcpOptionSetIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DhcpOptionSetId.Get(), o.DhcpOptionSetId.IsSet()
+}
+
+// HasDhcpOptionSetId returns a boolean if a field has been set.
+func (o *Instance) HasDhcpOptionSetId() bool {
+	if o != nil && o.DhcpOptionSetId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDhcpOptionSetId gets a reference to the given NullableString and assigns it to the DhcpOptionSetId field.
+func (o *Instance) SetDhcpOptionSetId(v string) {
+	o.DhcpOptionSetId.Set(&v)
+}
+
+// SetDhcpOptionSetIdNil sets the value for DhcpOptionSetId to be an explicit nil
+func (o *Instance) SetDhcpOptionSetIdNil() {
+	o.DhcpOptionSetId.Set(nil)
+}
+
+// UnsetDhcpOptionSetId ensures that no value is present for DhcpOptionSetId, not even an explicit nil
+func (o *Instance) UnsetDhcpOptionSetId() {
+	o.DhcpOptionSetId.Unset()
+}
+
+// GetAlwaysBootWithCustomIpxe returns the AlwaysBootWithCustomIpxe field value
+func (o *Instance) GetAlwaysBootWithCustomIpxe() bool {
+	if o == nil {
+		var ret bool
+		return ret
+	}
+
+	return o.AlwaysBootWithCustomIpxe
+}
+
+// GetAlwaysBootWithCustomIpxeOk returns a tuple with the AlwaysBootWithCustomIpxe field value
+// and a boolean to check if the value has been set.
+func (o *Instance) GetAlwaysBootWithCustomIpxeOk() (*bool, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return &o.AlwaysBootWithCustomIpxe, true
+}
+
+// SetAlwaysBootWithCustomIpxe sets field value
+func (o *Instance) SetAlwaysBootWithCustomIpxe(v bool) {
+	o.AlwaysBootWithCustomIpxe = v
+}
+
+// GetPhoneHomeEnabled returns the PhoneHomeEnabled field value
+func (o *Instance) GetPhoneHomeEnabled() bool {
+	if o == nil {
+		var ret bool
+		return ret
+	}
+
+	return o.PhoneHomeEnabled
+}
+
+// GetPhoneHomeEnabledOk returns a tuple with the PhoneHomeEnabled field value
+// and a boolean to check if the value has been set.
+func (o *Instance) GetPhoneHomeEnabledOk() (*bool, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return &o.PhoneHomeEnabled, true
+}
+
+// SetPhoneHomeEnabled sets field value
+func (o *Instance) SetPhoneHomeEnabled(v bool) {
+	o.PhoneHomeEnabled = v
+}
+
+// GetUserData returns the UserData field value
+// If the value is explicit nil, the zero value for string will be returned
+func (o *Instance) GetUserData() string {
+	if o == nil || o.UserData.Get() == nil {
+		var ret string
+		return ret
+	}
+
 	return *o.UserData.Get()
 }
 
-// GetUserDataOk returns a tuple with the UserData field value if set, nil otherwise
+// GetUserDataOk returns a tuple with the UserData field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetUserDataOk() (*string, bool) {
@@ -830,104 +694,71 @@ func (o *Instance) GetUserDataOk() (*string, bool) {
 	return o.UserData.Get(), o.UserData.IsSet()
 }
 
-// HasUserData returns a boolean if a field has been set.
-func (o *Instance) HasUserData() bool {
-	if o != nil && o.UserData.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetUserData gets a reference to the given NullableString and assigns it to the UserData field.
+// SetUserData sets field value
 func (o *Instance) SetUserData(v string) {
 	o.UserData.Set(&v)
 }
 
-// SetUserDataNil sets the value for UserData to be an explicit nil
-func (o *Instance) SetUserDataNil() {
-	o.UserData.Set(nil)
-}
-
-// UnsetUserData ensures that no value is present for UserData, not even an explicit nil
-func (o *Instance) UnsetUserData() {
-	o.UserData.Unset()
-}
-
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value
 func (o *Instance) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
+
 	return o.Labels
 }
 
-// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// GetLabelsOk returns a tuple with the Labels field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetLabelsOk() (map[string]string, bool) {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
 }
 
-// HasLabels returns a boolean if a field has been set.
-func (o *Instance) HasLabels() bool {
-	if o != nil && !IsNil(o.Labels) {
-		return true
-	}
-
-	return false
-}
-
-// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+// SetLabels sets field value
 func (o *Instance) SetLabels(v map[string]string) {
 	o.Labels = v
 }
 
-// GetIsUpdatePending returns the IsUpdatePending field value if set, zero value otherwise.
+// GetIsUpdatePending returns the IsUpdatePending field value
 func (o *Instance) GetIsUpdatePending() bool {
-	if o == nil || IsNil(o.IsUpdatePending) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.IsUpdatePending
+
+	return o.IsUpdatePending
 }
 
-// GetIsUpdatePendingOk returns a tuple with the IsUpdatePending field value if set, nil otherwise
+// GetIsUpdatePendingOk returns a tuple with the IsUpdatePending field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetIsUpdatePendingOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsUpdatePending) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsUpdatePending, true
+	return &o.IsUpdatePending, true
 }
 
-// HasIsUpdatePending returns a boolean if a field has been set.
-func (o *Instance) HasIsUpdatePending() bool {
-	if o != nil && !IsNil(o.IsUpdatePending) {
-		return true
-	}
-
-	return false
-}
-
-// SetIsUpdatePending gets a reference to the given bool and assigns it to the IsUpdatePending field.
+// SetIsUpdatePending sets field value
 func (o *Instance) SetIsUpdatePending(v bool) {
-	o.IsUpdatePending = &v
+	o.IsUpdatePending = v
 }
 
-// GetSerialConsoleUrl returns the SerialConsoleUrl field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerialConsoleUrl returns the SerialConsoleUrl field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetSerialConsoleUrl() string {
-	if o == nil || IsNil(o.SerialConsoleUrl.Get()) {
+	if o == nil || o.SerialConsoleUrl.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SerialConsoleUrl.Get()
 }
 
-// GetSerialConsoleUrlOk returns a tuple with the SerialConsoleUrl field value if set, nil otherwise
+// GetSerialConsoleUrlOk returns a tuple with the SerialConsoleUrl field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetSerialConsoleUrlOk() (*string, bool) {
@@ -937,296 +768,215 @@ func (o *Instance) GetSerialConsoleUrlOk() (*string, bool) {
 	return o.SerialConsoleUrl.Get(), o.SerialConsoleUrl.IsSet()
 }
 
-// HasSerialConsoleUrl returns a boolean if a field has been set.
-func (o *Instance) HasSerialConsoleUrl() bool {
-	if o != nil && o.SerialConsoleUrl.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerialConsoleUrl gets a reference to the given NullableString and assigns it to the SerialConsoleUrl field.
+// SetSerialConsoleUrl sets field value
 func (o *Instance) SetSerialConsoleUrl(v string) {
 	o.SerialConsoleUrl.Set(&v)
 }
 
-// SetSerialConsoleUrlNil sets the value for SerialConsoleUrl to be an explicit nil
-func (o *Instance) SetSerialConsoleUrlNil() {
-	o.SerialConsoleUrl.Set(nil)
-}
-
-// UnsetSerialConsoleUrl ensures that no value is present for SerialConsoleUrl, not even an explicit nil
-func (o *Instance) UnsetSerialConsoleUrl() {
-	o.SerialConsoleUrl.Unset()
-}
-
-// GetAutoNetwork returns the AutoNetwork field value if set, zero value otherwise.
+// GetAutoNetwork returns the AutoNetwork field value
 func (o *Instance) GetAutoNetwork() bool {
-	if o == nil || IsNil(o.AutoNetwork) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.AutoNetwork
+
+	return o.AutoNetwork
 }
 
-// GetAutoNetworkOk returns a tuple with the AutoNetwork field value if set, nil otherwise
+// GetAutoNetworkOk returns a tuple with the AutoNetwork field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetAutoNetworkOk() (*bool, bool) {
-	if o == nil || IsNil(o.AutoNetwork) {
+	if o == nil {
 		return nil, false
 	}
-	return o.AutoNetwork, true
+	return &o.AutoNetwork, true
 }
 
-// HasAutoNetwork returns a boolean if a field has been set.
-func (o *Instance) HasAutoNetwork() bool {
-	if o != nil && !IsNil(o.AutoNetwork) {
-		return true
-	}
-
-	return false
-}
-
-// SetAutoNetwork gets a reference to the given bool and assigns it to the AutoNetwork field.
+// SetAutoNetwork sets field value
 func (o *Instance) SetAutoNetwork(v bool) {
-	o.AutoNetwork = &v
+	o.AutoNetwork = v
 }
 
-// GetInterfaces returns the Interfaces field value if set, zero value otherwise.
+// GetInterfaces returns the Interfaces field value
 func (o *Instance) GetInterfaces() []Interface {
-	if o == nil || IsNil(o.Interfaces) {
+	if o == nil {
 		var ret []Interface
 		return ret
 	}
+
 	return o.Interfaces
 }
 
-// GetInterfacesOk returns a tuple with the Interfaces field value if set, nil otherwise
+// GetInterfacesOk returns a tuple with the Interfaces field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetInterfacesOk() ([]Interface, bool) {
-	if o == nil || IsNil(o.Interfaces) {
+	if o == nil {
 		return nil, false
 	}
 	return o.Interfaces, true
 }
 
-// HasInterfaces returns a boolean if a field has been set.
-func (o *Instance) HasInterfaces() bool {
-	if o != nil && !IsNil(o.Interfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetInterfaces gets a reference to the given []Interface and assigns it to the Interfaces field.
+// SetInterfaces sets field value
 func (o *Instance) SetInterfaces(v []Interface) {
 	o.Interfaces = v
 }
 
-// GetInfinibandInterfaces returns the InfinibandInterfaces field value if set, zero value otherwise.
+// GetInfinibandInterfaces returns the InfinibandInterfaces field value
 func (o *Instance) GetInfinibandInterfaces() []InfiniBandInterface {
-	if o == nil || IsNil(o.InfinibandInterfaces) {
+	if o == nil {
 		var ret []InfiniBandInterface
 		return ret
 	}
+
 	return o.InfinibandInterfaces
 }
 
-// GetInfinibandInterfacesOk returns a tuple with the InfinibandInterfaces field value if set, nil otherwise
+// GetInfinibandInterfacesOk returns a tuple with the InfinibandInterfaces field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetInfinibandInterfacesOk() ([]InfiniBandInterface, bool) {
-	if o == nil || IsNil(o.InfinibandInterfaces) {
+	if o == nil {
 		return nil, false
 	}
 	return o.InfinibandInterfaces, true
 }
 
-// HasInfinibandInterfaces returns a boolean if a field has been set.
-func (o *Instance) HasInfinibandInterfaces() bool {
-	if o != nil && !IsNil(o.InfinibandInterfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetInfinibandInterfaces gets a reference to the given []InfiniBandInterface and assigns it to the InfinibandInterfaces field.
+// SetInfinibandInterfaces sets field value
 func (o *Instance) SetInfinibandInterfaces(v []InfiniBandInterface) {
 	o.InfinibandInterfaces = v
 }
 
-// GetSpectrumXAttachments returns the SpectrumXAttachments field value if set, zero value otherwise.
+// GetSpectrumXAttachments returns the SpectrumXAttachments field value
 func (o *Instance) GetSpectrumXAttachments() []SpectrumXAttachment {
-	if o == nil || IsNil(o.SpectrumXAttachments) {
+	if o == nil {
 		var ret []SpectrumXAttachment
 		return ret
 	}
+
 	return o.SpectrumXAttachments
 }
 
-// GetSpectrumXAttachmentsOk returns a tuple with the SpectrumXAttachments field value if set, nil otherwise
+// GetSpectrumXAttachmentsOk returns a tuple with the SpectrumXAttachments field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetSpectrumXAttachmentsOk() ([]SpectrumXAttachment, bool) {
-	if o == nil || IsNil(o.SpectrumXAttachments) {
+	if o == nil {
 		return nil, false
 	}
 	return o.SpectrumXAttachments, true
 }
 
-// HasSpectrumXAttachments returns a boolean if a field has been set.
-func (o *Instance) HasSpectrumXAttachments() bool {
-	if o != nil && !IsNil(o.SpectrumXAttachments) {
-		return true
-	}
-
-	return false
-}
-
-// SetSpectrumXAttachments gets a reference to the given []SpectrumXAttachment and assigns it to the SpectrumXAttachments field.
+// SetSpectrumXAttachments sets field value
 func (o *Instance) SetSpectrumXAttachments(v []SpectrumXAttachment) {
 	o.SpectrumXAttachments = v
 }
 
-// GetNvLinkInterfaces returns the NvLinkInterfaces field value if set, zero value otherwise.
+// GetNvLinkInterfaces returns the NvLinkInterfaces field value
 func (o *Instance) GetNvLinkInterfaces() []NVLinkInterface {
-	if o == nil || IsNil(o.NvLinkInterfaces) {
+	if o == nil {
 		var ret []NVLinkInterface
 		return ret
 	}
+
 	return o.NvLinkInterfaces
 }
 
-// GetNvLinkInterfacesOk returns a tuple with the NvLinkInterfaces field value if set, nil otherwise
+// GetNvLinkInterfacesOk returns a tuple with the NvLinkInterfaces field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetNvLinkInterfacesOk() ([]NVLinkInterface, bool) {
-	if o == nil || IsNil(o.NvLinkInterfaces) {
+	if o == nil {
 		return nil, false
 	}
 	return o.NvLinkInterfaces, true
 }
 
-// HasNvLinkInterfaces returns a boolean if a field has been set.
-func (o *Instance) HasNvLinkInterfaces() bool {
-	if o != nil && !IsNil(o.NvLinkInterfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetNvLinkInterfaces gets a reference to the given []NVLinkInterface and assigns it to the NvLinkInterfaces field.
+// SetNvLinkInterfaces sets field value
 func (o *Instance) SetNvLinkInterfaces(v []NVLinkInterface) {
 	o.NvLinkInterfaces = v
 }
 
-// GetDpuExtensionServiceDeployments returns the DpuExtensionServiceDeployments field value if set, zero value otherwise.
+// GetDpuExtensionServiceDeployments returns the DpuExtensionServiceDeployments field value
 func (o *Instance) GetDpuExtensionServiceDeployments() []DpuExtensionServiceDeployment {
-	if o == nil || IsNil(o.DpuExtensionServiceDeployments) {
+	if o == nil {
 		var ret []DpuExtensionServiceDeployment
 		return ret
 	}
+
 	return o.DpuExtensionServiceDeployments
 }
 
-// GetDpuExtensionServiceDeploymentsOk returns a tuple with the DpuExtensionServiceDeployments field value if set, nil otherwise
+// GetDpuExtensionServiceDeploymentsOk returns a tuple with the DpuExtensionServiceDeployments field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetDpuExtensionServiceDeploymentsOk() ([]DpuExtensionServiceDeployment, bool) {
-	if o == nil || IsNil(o.DpuExtensionServiceDeployments) {
+	if o == nil {
 		return nil, false
 	}
 	return o.DpuExtensionServiceDeployments, true
 }
 
-// HasDpuExtensionServiceDeployments returns a boolean if a field has been set.
-func (o *Instance) HasDpuExtensionServiceDeployments() bool {
-	if o != nil && !IsNil(o.DpuExtensionServiceDeployments) {
-		return true
-	}
-
-	return false
-}
-
-// SetDpuExtensionServiceDeployments gets a reference to the given []DpuExtensionServiceDeployment and assigns it to the DpuExtensionServiceDeployments field.
+// SetDpuExtensionServiceDeployments sets field value
 func (o *Instance) SetDpuExtensionServiceDeployments(v []DpuExtensionServiceDeployment) {
 	o.DpuExtensionServiceDeployments = v
 }
 
-// GetSshKeyGroupIds returns the SshKeyGroupIds field value if set, zero value otherwise.
+// GetSshKeyGroupIds returns the SshKeyGroupIds field value
 func (o *Instance) GetSshKeyGroupIds() []string {
-	if o == nil || IsNil(o.SshKeyGroupIds) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.SshKeyGroupIds
 }
 
-// GetSshKeyGroupIdsOk returns a tuple with the SshKeyGroupIds field value if set, nil otherwise
+// GetSshKeyGroupIdsOk returns a tuple with the SshKeyGroupIds field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetSshKeyGroupIdsOk() ([]string, bool) {
-	if o == nil || IsNil(o.SshKeyGroupIds) {
+	if o == nil {
 		return nil, false
 	}
 	return o.SshKeyGroupIds, true
 }
 
-// HasSshKeyGroupIds returns a boolean if a field has been set.
-func (o *Instance) HasSshKeyGroupIds() bool {
-	if o != nil && !IsNil(o.SshKeyGroupIds) {
-		return true
-	}
-
-	return false
-}
-
-// SetSshKeyGroupIds gets a reference to the given []string and assigns it to the SshKeyGroupIds field.
+// SetSshKeyGroupIds sets field value
 func (o *Instance) SetSshKeyGroupIds(v []string) {
 	o.SshKeyGroupIds = v
 }
 
-// GetSshKeyGroups returns the SshKeyGroups field value if set, zero value otherwise.
+// GetSshKeyGroups returns the SshKeyGroups field value
 func (o *Instance) GetSshKeyGroups() []SshKeyGroupSummary {
-	if o == nil || IsNil(o.SshKeyGroups) {
+	if o == nil {
 		var ret []SshKeyGroupSummary
 		return ret
 	}
+
 	return o.SshKeyGroups
 }
 
-// GetSshKeyGroupsOk returns a tuple with the SshKeyGroups field value if set, nil otherwise
+// GetSshKeyGroupsOk returns a tuple with the SshKeyGroups field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetSshKeyGroupsOk() ([]SshKeyGroupSummary, bool) {
-	if o == nil || IsNil(o.SshKeyGroups) {
+	if o == nil {
 		return nil, false
 	}
 	return o.SshKeyGroups, true
 }
 
-// HasSshKeyGroups returns a boolean if a field has been set.
-func (o *Instance) HasSshKeyGroups() bool {
-	if o != nil && !IsNil(o.SshKeyGroups) {
-		return true
-	}
-
-	return false
-}
-
-// SetSshKeyGroups gets a reference to the given []SshKeyGroupSummary and assigns it to the SshKeyGroups field.
+// SetSshKeyGroups sets field value
 func (o *Instance) SetSshKeyGroups(v []SshKeyGroupSummary) {
 	o.SshKeyGroups = v
 }
 
-// GetTpmEkCertificate returns the TpmEkCertificate field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTpmEkCertificate returns the TpmEkCertificate field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Instance) GetTpmEkCertificate() string {
-	if o == nil || IsNil(o.TpmEkCertificate.Get()) {
+	if o == nil || o.TpmEkCertificate.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.TpmEkCertificate.Get()
 }
 
-// GetTpmEkCertificateOk returns a tuple with the TpmEkCertificate field value if set, nil otherwise
+// GetTpmEkCertificateOk returns a tuple with the TpmEkCertificate field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetTpmEkCertificateOk() (*string, bool) {
@@ -1236,90 +986,55 @@ func (o *Instance) GetTpmEkCertificateOk() (*string, bool) {
 	return o.TpmEkCertificate.Get(), o.TpmEkCertificate.IsSet()
 }
 
-// HasTpmEkCertificate returns a boolean if a field has been set.
-func (o *Instance) HasTpmEkCertificate() bool {
-	if o != nil && o.TpmEkCertificate.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTpmEkCertificate gets a reference to the given NullableString and assigns it to the TpmEkCertificate field.
+// SetTpmEkCertificate sets field value
 func (o *Instance) SetTpmEkCertificate(v string) {
 	o.TpmEkCertificate.Set(&v)
 }
 
-// SetTpmEkCertificateNil sets the value for TpmEkCertificate to be an explicit nil
-func (o *Instance) SetTpmEkCertificateNil() {
-	o.TpmEkCertificate.Set(nil)
-}
-
-// UnsetTpmEkCertificate ensures that no value is present for TpmEkCertificate, not even an explicit nil
-func (o *Instance) UnsetTpmEkCertificate() {
-	o.TpmEkCertificate.Unset()
-}
-
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
 func (o *Instance) GetStatus() InstanceStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		var ret InstanceStatus
 		return ret
 	}
-	return *o.Status
+
+	return o.Status
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetStatusOk() (*InstanceStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return &o.Status, true
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *Instance) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given InstanceStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *Instance) SetStatus(v InstanceStatus) {
-	o.Status = &v
+	o.Status = v
 }
 
-// GetStatusHistory returns the StatusHistory field value if set, zero value otherwise.
+// GetStatusHistory returns the StatusHistory field value
 func (o *Instance) GetStatusHistory() []StatusDetail {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		var ret []StatusDetail
 		return ret
 	}
+
 	return o.StatusHistory
 }
 
-// GetStatusHistoryOk returns a tuple with the StatusHistory field value if set, nil otherwise
+// GetStatusHistoryOk returns a tuple with the StatusHistory field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetStatusHistoryOk() ([]StatusDetail, bool) {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		return nil, false
 	}
 	return o.StatusHistory, true
 }
 
-// HasStatusHistory returns a boolean if a field has been set.
-func (o *Instance) HasStatusHistory() bool {
-	if o != nil && !IsNil(o.StatusHistory) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatusHistory gets a reference to the given []StatusDetail and assigns it to the StatusHistory field.
+// SetStatusHistory sets field value
 func (o *Instance) SetStatusHistory(v []StatusDetail) {
 	o.StatusHistory = v
 }
@@ -1356,68 +1071,52 @@ func (o *Instance) SetDeprecations(v []Deprecation) {
 	o.Deprecations = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *Instance) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *Instance) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *Instance) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *Instance) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *Instance) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *Instance) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *Instance) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o Instance) MarshalJSON() ([]byte, error) {
@@ -1430,115 +1129,48 @@ func (o Instance) MarshalJSON() ([]byte, error) {
 
 func (o Instance) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.Name) {
-		toSerialize["name"] = o.Name
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if !IsNil(o.TenantId) {
-		toSerialize["tenantId"] = o.TenantId
-	}
-	if !IsNil(o.InfrastructureProviderId) {
-		toSerialize["infrastructureProviderId"] = o.InfrastructureProviderId
-	}
-	if !IsNil(o.SiteId) {
-		toSerialize["siteId"] = o.SiteId
-	}
-	if o.InstanceTypeId.IsSet() {
-		toSerialize["instanceTypeId"] = o.InstanceTypeId.Get()
-	}
-	if !IsNil(o.VpcId) {
-		toSerialize["vpcId"] = o.VpcId
-	}
-	if !IsNil(o.SecondaryVpcIds) {
-		toSerialize["secondaryVpcIds"] = o.SecondaryVpcIds
-	}
-	if o.MachineId.IsSet() {
-		toSerialize["machineId"] = o.MachineId.Get()
-	}
-	if o.OperatingSystemId.IsSet() {
-		toSerialize["operatingSystemId"] = o.OperatingSystemId.Get()
-	}
-	if o.NetworkSecurityGroupId.IsSet() {
-		toSerialize["networkSecurityGroupId"] = o.NetworkSecurityGroupId.Get()
-	}
-	if o.PowerProfile.IsSet() {
-		toSerialize["powerProfile"] = o.PowerProfile.Get()
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["name"] = o.Name
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["tenantId"] = o.TenantId
+	toSerialize["infrastructureProviderId"] = o.InfrastructureProviderId
+	toSerialize["siteId"] = o.SiteId
+	toSerialize["instanceTypeId"] = o.InstanceTypeId.Get()
+	toSerialize["vpcId"] = o.VpcId
+	toSerialize["secondaryVpcIds"] = o.SecondaryVpcIds
+	toSerialize["machineId"] = o.MachineId.Get()
+	toSerialize["operatingSystemId"] = o.OperatingSystemId.Get()
+	toSerialize["networkSecurityGroupId"] = o.NetworkSecurityGroupId.Get()
+	toSerialize["powerProfile"] = o.PowerProfile.Get()
 	toSerialize["networkSecurityGroupPropagationDetails"] = o.NetworkSecurityGroupPropagationDetails.Get()
-	if !IsNil(o.NetworkSecurityGroupInherited) {
-		toSerialize["networkSecurityGroupInherited"] = o.NetworkSecurityGroupInherited
+	toSerialize["networkSecurityGroupInherited"] = o.NetworkSecurityGroupInherited
+	toSerialize["controllerInstanceId"] = o.ControllerInstanceId
+	toSerialize["ipxeScript"] = o.IpxeScript.Get()
+	if o.DhcpOptionSetId.IsSet() {
+		toSerialize["dhcpOptionSetId"] = o.DhcpOptionSetId.Get()
 	}
-	if o.ControllerInstanceId.IsSet() {
-		toSerialize["controllerInstanceId"] = o.ControllerInstanceId.Get()
-	}
-	if o.IpxeScript.IsSet() {
-		toSerialize["ipxeScript"] = o.IpxeScript.Get()
-	}
-	if !IsNil(o.AlwaysBootWithCustomIpxe) {
-		toSerialize["alwaysBootWithCustomIpxe"] = o.AlwaysBootWithCustomIpxe
-	}
-	if !IsNil(o.PhoneHomeEnabled) {
-		toSerialize["phoneHomeEnabled"] = o.PhoneHomeEnabled
-	}
-	if o.UserData.IsSet() {
-		toSerialize["userData"] = o.UserData.Get()
-	}
-	if !IsNil(o.Labels) {
-		toSerialize["labels"] = o.Labels
-	}
-	if !IsNil(o.IsUpdatePending) {
-		toSerialize["isUpdatePending"] = o.IsUpdatePending
-	}
-	if o.SerialConsoleUrl.IsSet() {
-		toSerialize["serialConsoleUrl"] = o.SerialConsoleUrl.Get()
-	}
-	if !IsNil(o.AutoNetwork) {
-		toSerialize["autoNetwork"] = o.AutoNetwork
-	}
-	if !IsNil(o.Interfaces) {
-		toSerialize["interfaces"] = o.Interfaces
-	}
-	if !IsNil(o.InfinibandInterfaces) {
-		toSerialize["infinibandInterfaces"] = o.InfinibandInterfaces
-	}
-	if !IsNil(o.SpectrumXAttachments) {
-		toSerialize["spectrumXAttachments"] = o.SpectrumXAttachments
-	}
-	if !IsNil(o.NvLinkInterfaces) {
-		toSerialize["nvLinkInterfaces"] = o.NvLinkInterfaces
-	}
-	if !IsNil(o.DpuExtensionServiceDeployments) {
-		toSerialize["dpuExtensionServiceDeployments"] = o.DpuExtensionServiceDeployments
-	}
-	if !IsNil(o.SshKeyGroupIds) {
-		toSerialize["sshKeyGroupIds"] = o.SshKeyGroupIds
-	}
-	if !IsNil(o.SshKeyGroups) {
-		toSerialize["sshKeyGroups"] = o.SshKeyGroups
-	}
-	if o.TpmEkCertificate.IsSet() {
-		toSerialize["tpmEkCertificate"] = o.TpmEkCertificate.Get()
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
-	if !IsNil(o.StatusHistory) {
-		toSerialize["statusHistory"] = o.StatusHistory
-	}
+	toSerialize["alwaysBootWithCustomIpxe"] = o.AlwaysBootWithCustomIpxe
+	toSerialize["phoneHomeEnabled"] = o.PhoneHomeEnabled
+	toSerialize["userData"] = o.UserData.Get()
+	toSerialize["labels"] = o.Labels
+	toSerialize["isUpdatePending"] = o.IsUpdatePending
+	toSerialize["serialConsoleUrl"] = o.SerialConsoleUrl.Get()
+	toSerialize["autoNetwork"] = o.AutoNetwork
+	toSerialize["interfaces"] = o.Interfaces
+	toSerialize["infinibandInterfaces"] = o.InfinibandInterfaces
+	toSerialize["spectrumXAttachments"] = o.SpectrumXAttachments
+	toSerialize["nvLinkInterfaces"] = o.NvLinkInterfaces
+	toSerialize["dpuExtensionServiceDeployments"] = o.DpuExtensionServiceDeployments
+	toSerialize["sshKeyGroupIds"] = o.SshKeyGroupIds
+	toSerialize["sshKeyGroups"] = o.SshKeyGroups
+	toSerialize["tpmEkCertificate"] = o.TpmEkCertificate.Get()
+	toSerialize["status"] = o.Status
+	toSerialize["statusHistory"] = o.StatusHistory
 	if !IsNil(o.Deprecations) {
 		toSerialize["deprecations"] = o.Deprecations
 	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
 }
 
@@ -1547,7 +1179,31 @@ func (o *Instance) UnmarshalJSON(data []byte) (err error) {
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
-		"networkSecurityGroupPropagationDetails",
+		"id",
+		"name",
+		"tenantId",
+		"infrastructureProviderId",
+		"siteId",
+		"vpcId",
+		"secondaryVpcIds",
+		"networkSecurityGroupInherited",
+		"controllerInstanceId",
+		"alwaysBootWithCustomIpxe",
+		"phoneHomeEnabled",
+		"labels",
+		"isUpdatePending",
+		"autoNetwork",
+		"interfaces",
+		"infinibandInterfaces",
+		"spectrumXAttachments",
+		"nvLinkInterfaces",
+		"dpuExtensionServiceDeployments",
+		"sshKeyGroupIds",
+		"sshKeyGroups",
+		"status",
+		"statusHistory",
+		"created",
+		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -1558,14 +1214,43 @@ func (o *Instance) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"networkSecurityGroupPropagationDetails": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["instanceTypeId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "instanceTypeId")
+	}
+	if _, exists := allProperties["machineId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "machineId")
+	}
+	if _, exists := allProperties["operatingSystemId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "operatingSystemId")
+	}
+	if _, exists := allProperties["networkSecurityGroupId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkSecurityGroupId")
+	}
+	if _, exists := allProperties["powerProfile"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "powerProfile")
+	}
+	if _, exists := allProperties["networkSecurityGroupPropagationDetails"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkSecurityGroupPropagationDetails")
+	}
+	if _, exists := allProperties["ipxeScript"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ipxeScript")
+	}
+	if _, exists := allProperties["userData"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "userData")
+	}
+	if _, exists := allProperties["serialConsoleUrl"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serialConsoleUrl")
+	}
+	if _, exists := allProperties["tpmEkCertificate"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "tpmEkCertificate")
 	}
 
 	varInstance := _Instance{}

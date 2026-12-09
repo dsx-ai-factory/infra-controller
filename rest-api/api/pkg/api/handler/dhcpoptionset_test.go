@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -286,7 +287,7 @@ func TestCreateDhcpOptionSetHandler_Handle(t *testing.T) {
 			body, err := json.Marshal(model.APIDhcpOptionSetCreateRequest{
 				Name:   "pxe-boot",
 				SiteID: siteID,
-				IPv4:   &model.APIDhcpOptions{DNSServers: []string{"10.0.0.53"}},
+				IPv4:   &model.APIDhcpOptions{BootURL: cutil.GetPtr("http://10.0.0.5/boot.ipxe"), DNSServers: []string{"10.0.0.53"}},
 			})
 			require.NoError(t, err)
 
@@ -441,6 +442,15 @@ func TestUpdateDhcpOptionSetHandler_Handle(t *testing.T) {
 			},
 		},
 		{
+			name:     "rejects removing the last boot URL",
+			request:  &model.APIDhcpOptionSetUpdateRequest{IPv4: &model.APIDhcpOptions{BootURL: cutil.GetPtr("")}},
+			wantCode: http.StatusBadRequest,
+			check: func(t *testing.T, fx *dhcpOptionSetFixture, persisted *cdbm.DhcpOptionSet) {
+				fx.coreClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+				assert.Equal(t, "http://10.0.0.5/boot.ipxe", persisted.Options.GetV4().GetBootUrl())
+			},
+		},
+		{
 			name: "rejects renaming to another set's name on the Site",
 			setup: func(t *testing.T, fx *dhcpOptionSetFixture) {
 				testBuildDhcpOptionSet(t, fx, "taken-name", fx.tenant)
@@ -486,10 +496,12 @@ func TestUpdateDhcpOptionSetHandler_Handle(t *testing.T) {
 func TestDeleteDhcpOptionSetHandler_Handle(t *testing.T) {
 	tests := []struct {
 		name     string
+		inUse    bool
 		coreErr  error
 		wantCode int
 	}{
 		{name: "deletes the set and proxies DeleteDhcpOptionSet", wantCode: http.StatusNoContent},
+		{name: "a set a Terminating Instance boots from is kept without asking the Site", inUse: true, wantCode: http.StatusPreconditionFailed},
 		{name: "a set Core no longer has is still deleted", coreErr: swe.WrapErr(status.Error(codes.NotFound, "not found")), wantCode: http.StatusNoContent},
 		{name: "a Site refusal keeps the set", coreErr: swe.WrapErr(status.Error(codes.FailedPrecondition, "in use")), wantCode: http.StatusPreconditionFailed},
 		{name: "a missing Temporal workflow or namespace keeps the set", coreErr: serviceerror.NewNotFound("workflow not found"), wantCode: http.StatusServiceUnavailable},
@@ -499,10 +511,22 @@ func TestDeleteDhcpOptionSetHandler_Handle(t *testing.T) {
 			fx := newDhcpOptionSetFixture(t)
 			dos := testBuildDhcpOptionSet(t, fx, "pxe-boot", fx.tenant)
 			fx.coreErr = tt.coreErr
+			if tt.inUse {
+				vpc := common.TestBuildVPC(t, fx.dbSession, "dhcp-boot-vpc", fx.ip, fx.tenant, fx.site, nil, nil, nil, cdbm.VpcStatusReady, fx.user)
+				ins := testInstanceBuildInstance(t, fx.dbSession, "dhcp-boot", fx.tenant.ID, fx.ip.ID, fx.site.ID, nil, vpc.ID, nil, nil, nil, cdbm.InstanceStatusTerminating)
+				_, err := cdbm.NewInstanceDAO(fx.dbSession).Update(context.Background(), nil, cdbm.InstanceUpdateInput{
+					InstanceID:                ins.ID,
+					InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{DhcpOptionSetID: &dos.ID},
+				})
+				require.NoError(t, err)
+			}
 
 			ec, rec := fx.newContext(t, http.MethodDelete, "/", "", fx.user, fx.org, dos.ID.String())
 			require.NoError(t, NewDeleteDhcpOptionSetHandler(fx.dbSession, fx.scp, common.GetTestConfig()).Handle(ec))
 			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+			if tt.inUse {
+				fx.coreClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+			}
 			if tt.wantCode != http.StatusNoContent {
 				_, err := cdbm.NewDhcpOptionSetDAO(fx.dbSession).GetByID(context.Background(), nil, dos.ID, nil)
 				assert.NoError(t, err, "the set must be kept when the deletion fails")
@@ -520,6 +544,39 @@ func TestDeleteDhcpOptionSetHandler_Handle(t *testing.T) {
 
 			_, err := cdbm.NewDhcpOptionSetDAO(fx.dbSession).GetByID(context.Background(), nil, dos.ID, nil)
 			assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
+		})
+	}
+}
+
+func TestGetDhcpOptionSetIDForInstance(t *testing.T) {
+	fx := newDhcpOptionSetFixture(t)
+	dos := testBuildDhcpOptionSet(t, fx, "boot-set", fx.tenant)
+	otherTenantDos := testBuildDhcpOptionSet(t, fx, "other-tenant-set", fx.otherTenant)
+
+	tests := []struct {
+		name        string
+		requestedID string
+		siteID      uuid.UUID
+		wantCode    int
+	}{
+		{name: "returns the set on the same Site and Tenant", requestedID: dos.ID.String(), siteID: fx.site.ID},
+		{name: "rejects an invalid ID", requestedID: "not-a-uuid", siteID: fx.site.ID, wantCode: http.StatusBadRequest},
+		{name: "rejects an unknown set", requestedID: uuid.NewString(), siteID: fx.site.ID, wantCode: http.StatusBadRequest},
+		{name: "rejects a set on another Site", requestedID: dos.ID.String(), siteID: uuid.New(), wantCode: http.StatusForbidden},
+		{name: "rejects another Tenant's set", requestedID: otherTenantDos.ID.String(), siteID: fx.site.ID, wantCode: http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id, apiErr := getDhcpOptionSetIDForInstance(context.Background(), zerolog.Nop(), fx.dbSession, tt.requestedID, tt.siteID, fx.tenant.ID)
+			if tt.wantCode != 0 {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tt.wantCode, apiErr.Code)
+				assert.Nil(t, id)
+				return
+			}
+			require.Nil(t, apiErr)
+			require.NotNil(t, id)
+			assert.Equal(t, dos.ID, *id)
 		})
 	}
 }

@@ -267,7 +267,7 @@ pub(super) async fn poll_operation(
         async || match status().await {
             Ok(OperationStatus::Completed) => Attempt::Done(Seen::Completed),
             Ok(OperationStatus::AwaitingReset) if reset_ends => Attempt::Done(Seen::AwaitingReset),
-            Ok(state @ (OperationStatus::Running | OperationStatus::AwaitingReset)) => {
+            Ok(state @ (OperationStatus::Running { .. } | OperationStatus::AwaitingReset)) => {
                 Attempt::NotYet(format!("{} is {state:?}", reference.uri()))
             }
             Ok(ended) => Attempt::Failed(ended_outcome(reference, ended)),

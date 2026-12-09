@@ -650,6 +650,81 @@ func TestTxTryAcquireSharedAdvisoryLock(t *testing.T) {
 	})
 }
 
+func TestWithTxOpts(t *testing.T) {
+	checkTxCleanup(t, WithTxOpts)
+}
+
+func TestWithTxResultOpts(t *testing.T) {
+	checkTxCleanup(t, func(ctx context.Context, session *Session, opts *sql.TxOptions, fn func(*Tx) error) error {
+		_, err := WithTxResultOpts(ctx, session, opts, func(tx *Tx) (int, error) {
+			return 0, fn(tx)
+		})
+		return err
+	})
+}
+
+func checkTxCleanup(t *testing.T, withTx func(context.Context, *Session, *sql.TxOptions, func(*Tx) error) error) {
+	t.Helper()
+	operationErr := errors.New("transaction operation failed")
+	rollbackErr := errors.New("rollback connection failure")
+	for _, tc := range []struct {
+		name        string
+		rollbackErr error
+		panic       bool
+	}{
+		{name: "successful cleanup preserves the operation error without logging"},
+		{name: "failed cleanup logs without replacing the operation error", rollbackErr: rollbackErr},
+		{name: "failed cleanup logs without replacing the panic", rollbackErr: rollbackErr, panic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqlDB, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			bdb := bun.NewDB(sqlDB, pgdialect.New())
+			t.Cleanup(func() {
+				mock.ExpectClose()
+				require.NoError(t, bdb.Close())
+			})
+			mock.ExpectBegin()
+			mock.ExpectExec("SET LOCAL lock_timeout").WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectRollback().WillReturnError(tc.rollbackErr)
+			var logs bytes.Buffer
+			original := log.Logger
+			log.Logger = zerolog.New(&logs)
+			t.Cleanup(func() { log.Logger = original })
+			spanContext := trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID: trace.TraceID{7},
+				SpanID:  trace.SpanID{8},
+			})
+			ctx := trace.ContextWithSpanContext(context.Background(), spanContext)
+			run := func() error {
+				return withTx(ctx, &Session{DB: bdb}, nil, func(*Tx) error {
+					if tc.panic {
+						panic(operationErr)
+					}
+					return operationErr
+				})
+			}
+			if tc.panic {
+				require.PanicsWithValue(t, operationErr, func() { _ = run() })
+			} else {
+				require.Equal(t, operationErr, run())
+			}
+			if tc.rollbackErr != nil {
+				var record map[string]any
+				require.NoError(t, json.Unmarshal(logs.Bytes(), &record))
+				assert.Equal(t, "error", record["level"])
+				assert.Equal(t, rollbackErr.Error(), record["error"])
+				assert.Equal(t, "failed to rollback transaction", record["message"])
+				assert.Equal(t, spanContext.TraceID().String(), record["trace_id"])
+				assert.Equal(t, spanContext.SpanID().String(), record["span_id"])
+			} else {
+				assert.Empty(t, logs.String())
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestWithTx_CommitsOnSuccess(t *testing.T) {
 	dbSession := testTxGetTestSession(t)
 	defer dbSession.Close()

@@ -51,6 +51,9 @@ inputs together for an installation driven by `setup.sh`.
 
 ## Quick Start
 
+The umbrella bundles the `nico-helm-common` library, which supplies shared templates
+and creates no Kubernetes resources.
+
 ```bash
 helm upgrade --install nico ./helm \
   --namespace forge-system --create-namespace \
@@ -525,7 +528,7 @@ set `alternatePort: 0` to work around it.
 | nico-dhcp | Deployment | 67/UDP, 1089 (metrics) | Yes | ServiceMonitor |
 | nico-dns | StatefulSet | 53/TCP, 53/UDP | Yes | -- |
 | nico-dsx-exchange-consumer | Deployment | 9009 | Yes | ServiceMonitor |
-| nico-hardware-health | Deployment | 9009 (`/metrics`, `/telemetry`) | Yes | ServiceMonitor; optional telemetry ServiceMonitor (sensor data, off by default) |
+| nico-hardware-health | Deployment, or StatefulSet when `shards` is above 1 | 9009 (`/metrics`, `/telemetry`) | Yes | ServiceMonitor; optional telemetry ServiceMonitor (sensor data, off by default) |
 | nico-ntp | StatefulSet | 123/UDP | No | -- |
 | nico-pxe | Deployment | 8080 | Yes | ServiceMonitor |
 | nico-ssh-console-rs | Deployment | 22, 9009 (metrics) | Yes | ServiceMonitor |
@@ -710,6 +713,12 @@ This chart includes unit tests using the [helm-unittest](https://github.com/helm
 # Install the plugin (once)
 helm plugin install https://github.com/helm-unittest/helm-unittest.git
 
+# Build dependencies for standalone charts from the source checkout
+helm dependency build helm/charts/nico-api --skip-refresh
+helm dependency build helm/charts/nico-hardware-health --skip-refresh
+helm dependency build helm/charts/nico-pxe --skip-refresh
+helm dependency build helm/charts/nico-ssh-console-rs --skip-refresh
+
 # Run all tests
 helm unittest helm --with-subchart
 
@@ -724,6 +733,23 @@ helm unittest helm/nico-flow
 ```
 
 Test files live in `tests/` directories within each chart. CI runs these tests automatically on every PR.
+
+`cargo make helmupdate` updates and builds dependencies for all Core subcharts.
+Packaged charts already contain their dependencies.
+
+Helm generates each consuming chart's `Chart.lock` from its `Chart.yaml`
+dependencies. When changing a dependency name, version, or repository, the
+developer making that change must run `helm dependency update` for each affected
+chart and include the generated lockfiles in the same PR. For example:
+
+```bash
+helm dependency update helm/charts/nico-api --skip-refresh
+```
+
+Do not edit lockfiles by hand. Changes to template contents keep lockfiles unchanged;
+rerun the dependency build commands above to refresh standalone dependency
+archives. CI uses the committed lockfiles with `helm dependency build`.
+Generated dependency archives (`*.tgz`) are gitignored.
 
 ### PXE runtime regression (manual developer test)
 

@@ -44,8 +44,9 @@ pub async fn create(
                 nmx_c_partition_id,
                 name,
                 domain_uuid,
-                logical_partition_id)
-            VALUES ($1, $2, $3, $4, $5)
+                logical_partition_id,
+                multicast_groups_limit)
+            VALUES ($1, $2, $3, $4, $5, $6)
             RETURNING row_to_json(nvlink_partitions.*)";
 
     let partition: NvlPartitionSnapshotPgJson = sqlx::query_as(query)
@@ -54,6 +55,7 @@ pub async fn create(
         .bind(value.name.as_str())
         .bind(value.domain_uuid)
         .bind(value.logical_partition_id)
+        .bind(value.multicast_groups_limit)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;

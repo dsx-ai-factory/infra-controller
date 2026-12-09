@@ -150,7 +150,6 @@ func (o *PowerTaskWaitingContext) UnmarshalJSON(data []byte) (err error) {
 	requiredProperties := []string{
 		"activeConflicts",
 		"earlierWaiting",
-		"error",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -161,14 +160,13 @@ func (o *PowerTaskWaitingContext) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"error": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["error"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "error")
 	}
 
 	varPowerTaskWaitingContext := _PowerTaskWaitingContext{}

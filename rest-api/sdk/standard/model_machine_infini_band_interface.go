@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineInfiniBandInterface type satisfies the MappedNullable interface at compile time
@@ -23,27 +25,39 @@ var _ MappedNullable = &MachineInfiniBandInterface{}
 // MachineInfiniBandInterface Describes information about an Infiniband Interface of a Machine
 type MachineInfiniBandInterface struct {
 	// Guid of the Machine's InfiniBandInterface
-	Guid NullableString `json:"guid,omitempty"`
+	Guid NullableString `json:"guid"`
 	// Serial number of the Machine's InfiniBandInterface
-	Vendor NullableString `json:"vendor,omitempty"`
+	Vendor NullableString `json:"vendor"`
 	// Device number of the Machine's InfiniBandInterface
-	Device NullableString `json:"device,omitempty"`
+	Device NullableString `json:"device"`
 	// Bios path of the Machine's InfiniBandInterface
-	Path NullableString `json:"path,omitempty"`
+	Path NullableString `json:"path"`
 	// Info of numa node Machine's InfiniBandInterface
-	NumaNode *int32 `json:"numaNode,omitempty"`
+	NumaNode NullableInt32 `json:"numaNode"`
 	// Description the Machine's InfiniBandInterface
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// Slot number of the Machine's InfiniBandInterface
-	Slot NullableString `json:"slot,omitempty"`
+	Slot NullableString `json:"slot"`
+	// PCI device ID of the Machine's InfiniBandInterface
+	DeviceId NullableString `json:"deviceId"`
 }
+
+type _MachineInfiniBandInterface MachineInfiniBandInterface
 
 // NewMachineInfiniBandInterface instantiates a new MachineInfiniBandInterface object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineInfiniBandInterface() *MachineInfiniBandInterface {
+func NewMachineInfiniBandInterface(guid NullableString, vendor NullableString, device NullableString, path NullableString, numaNode NullableInt32, description NullableString, slot NullableString, deviceId NullableString) *MachineInfiniBandInterface {
 	this := MachineInfiniBandInterface{}
+	this.Guid = guid
+	this.Vendor = vendor
+	this.Device = device
+	this.Path = path
+	this.NumaNode = numaNode
+	this.Description = description
+	this.Slot = slot
+	this.DeviceId = deviceId
 	return &this
 }
 
@@ -55,16 +69,18 @@ func NewMachineInfiniBandInterfaceWithDefaults() *MachineInfiniBandInterface {
 	return &this
 }
 
-// GetGuid returns the Guid field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetGuid returns the Guid field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInfiniBandInterface) GetGuid() string {
-	if o == nil || IsNil(o.Guid.Get()) {
+	if o == nil || o.Guid.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Guid.Get()
 }
 
-// GetGuidOk returns a tuple with the Guid field value if set, nil otherwise
+// GetGuidOk returns a tuple with the Guid field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetGuidOk() (*string, bool) {
@@ -74,40 +90,23 @@ func (o *MachineInfiniBandInterface) GetGuidOk() (*string, bool) {
 	return o.Guid.Get(), o.Guid.IsSet()
 }
 
-// HasGuid returns a boolean if a field has been set.
-func (o *MachineInfiniBandInterface) HasGuid() bool {
-	if o != nil && o.Guid.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetGuid gets a reference to the given NullableString and assigns it to the Guid field.
+// SetGuid sets field value
 func (o *MachineInfiniBandInterface) SetGuid(v string) {
 	o.Guid.Set(&v)
 }
 
-// SetGuidNil sets the value for Guid to be an explicit nil
-func (o *MachineInfiniBandInterface) SetGuidNil() {
-	o.Guid.Set(nil)
-}
-
-// UnsetGuid ensures that no value is present for Guid, not even an explicit nil
-func (o *MachineInfiniBandInterface) UnsetGuid() {
-	o.Guid.Unset()
-}
-
-// GetVendor returns the Vendor field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVendor returns the Vendor field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInfiniBandInterface) GetVendor() string {
-	if o == nil || IsNil(o.Vendor.Get()) {
+	if o == nil || o.Vendor.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Vendor.Get()
 }
 
-// GetVendorOk returns a tuple with the Vendor field value if set, nil otherwise
+// GetVendorOk returns a tuple with the Vendor field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetVendorOk() (*string, bool) {
@@ -117,40 +116,23 @@ func (o *MachineInfiniBandInterface) GetVendorOk() (*string, bool) {
 	return o.Vendor.Get(), o.Vendor.IsSet()
 }
 
-// HasVendor returns a boolean if a field has been set.
-func (o *MachineInfiniBandInterface) HasVendor() bool {
-	if o != nil && o.Vendor.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVendor gets a reference to the given NullableString and assigns it to the Vendor field.
+// SetVendor sets field value
 func (o *MachineInfiniBandInterface) SetVendor(v string) {
 	o.Vendor.Set(&v)
 }
 
-// SetVendorNil sets the value for Vendor to be an explicit nil
-func (o *MachineInfiniBandInterface) SetVendorNil() {
-	o.Vendor.Set(nil)
-}
-
-// UnsetVendor ensures that no value is present for Vendor, not even an explicit nil
-func (o *MachineInfiniBandInterface) UnsetVendor() {
-	o.Vendor.Unset()
-}
-
-// GetDevice returns the Device field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDevice returns the Device field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInfiniBandInterface) GetDevice() string {
-	if o == nil || IsNil(o.Device.Get()) {
+	if o == nil || o.Device.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Device.Get()
 }
 
-// GetDeviceOk returns a tuple with the Device field value if set, nil otherwise
+// GetDeviceOk returns a tuple with the Device field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetDeviceOk() (*string, bool) {
@@ -160,40 +142,23 @@ func (o *MachineInfiniBandInterface) GetDeviceOk() (*string, bool) {
 	return o.Device.Get(), o.Device.IsSet()
 }
 
-// HasDevice returns a boolean if a field has been set.
-func (o *MachineInfiniBandInterface) HasDevice() bool {
-	if o != nil && o.Device.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDevice gets a reference to the given NullableString and assigns it to the Device field.
+// SetDevice sets field value
 func (o *MachineInfiniBandInterface) SetDevice(v string) {
 	o.Device.Set(&v)
 }
 
-// SetDeviceNil sets the value for Device to be an explicit nil
-func (o *MachineInfiniBandInterface) SetDeviceNil() {
-	o.Device.Set(nil)
-}
-
-// UnsetDevice ensures that no value is present for Device, not even an explicit nil
-func (o *MachineInfiniBandInterface) UnsetDevice() {
-	o.Device.Unset()
-}
-
-// GetPath returns the Path field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPath returns the Path field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInfiniBandInterface) GetPath() string {
-	if o == nil || IsNil(o.Path.Get()) {
+	if o == nil || o.Path.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Path.Get()
 }
 
-// GetPathOk returns a tuple with the Path field value if set, nil otherwise
+// GetPathOk returns a tuple with the Path field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetPathOk() (*string, bool) {
@@ -203,72 +168,49 @@ func (o *MachineInfiniBandInterface) GetPathOk() (*string, bool) {
 	return o.Path.Get(), o.Path.IsSet()
 }
 
-// HasPath returns a boolean if a field has been set.
-func (o *MachineInfiniBandInterface) HasPath() bool {
-	if o != nil && o.Path.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPath gets a reference to the given NullableString and assigns it to the Path field.
+// SetPath sets field value
 func (o *MachineInfiniBandInterface) SetPath(v string) {
 	o.Path.Set(&v)
 }
 
-// SetPathNil sets the value for Path to be an explicit nil
-func (o *MachineInfiniBandInterface) SetPathNil() {
-	o.Path.Set(nil)
-}
-
-// UnsetPath ensures that no value is present for Path, not even an explicit nil
-func (o *MachineInfiniBandInterface) UnsetPath() {
-	o.Path.Unset()
-}
-
-// GetNumaNode returns the NumaNode field value if set, zero value otherwise.
+// GetNumaNode returns the NumaNode field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *MachineInfiniBandInterface) GetNumaNode() int32 {
-	if o == nil || IsNil(o.NumaNode) {
+	if o == nil || o.NumaNode.Get() == nil {
 		var ret int32
 		return ret
 	}
-	return *o.NumaNode
+
+	return *o.NumaNode.Get()
 }
 
-// GetNumaNodeOk returns a tuple with the NumaNode field value if set, nil otherwise
+// GetNumaNodeOk returns a tuple with the NumaNode field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetNumaNodeOk() (*int32, bool) {
-	if o == nil || IsNil(o.NumaNode) {
+	if o == nil {
 		return nil, false
 	}
-	return o.NumaNode, true
+	return o.NumaNode.Get(), o.NumaNode.IsSet()
 }
 
-// HasNumaNode returns a boolean if a field has been set.
-func (o *MachineInfiniBandInterface) HasNumaNode() bool {
-	if o != nil && !IsNil(o.NumaNode) {
-		return true
-	}
-
-	return false
-}
-
-// SetNumaNode gets a reference to the given int32 and assigns it to the NumaNode field.
+// SetNumaNode sets field value
 func (o *MachineInfiniBandInterface) SetNumaNode(v int32) {
-	o.NumaNode = &v
+	o.NumaNode.Set(&v)
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInfiniBandInterface) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetDescriptionOk() (*string, bool) {
@@ -278,40 +220,23 @@ func (o *MachineInfiniBandInterface) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *MachineInfiniBandInterface) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *MachineInfiniBandInterface) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *MachineInfiniBandInterface) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *MachineInfiniBandInterface) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetSlot returns the Slot field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSlot returns the Slot field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInfiniBandInterface) GetSlot() string {
-	if o == nil || IsNil(o.Slot.Get()) {
+	if o == nil || o.Slot.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Slot.Get()
 }
 
-// GetSlotOk returns a tuple with the Slot field value if set, nil otherwise
+// GetSlotOk returns a tuple with the Slot field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInfiniBandInterface) GetSlotOk() (*string, bool) {
@@ -321,28 +246,35 @@ func (o *MachineInfiniBandInterface) GetSlotOk() (*string, bool) {
 	return o.Slot.Get(), o.Slot.IsSet()
 }
 
-// HasSlot returns a boolean if a field has been set.
-func (o *MachineInfiniBandInterface) HasSlot() bool {
-	if o != nil && o.Slot.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSlot gets a reference to the given NullableString and assigns it to the Slot field.
+// SetSlot sets field value
 func (o *MachineInfiniBandInterface) SetSlot(v string) {
 	o.Slot.Set(&v)
 }
 
-// SetSlotNil sets the value for Slot to be an explicit nil
-func (o *MachineInfiniBandInterface) SetSlotNil() {
-	o.Slot.Set(nil)
+// GetDeviceId returns the DeviceId field value
+// If the value is explicit nil, the zero value for string will be returned
+func (o *MachineInfiniBandInterface) GetDeviceId() string {
+	if o == nil || o.DeviceId.Get() == nil {
+		var ret string
+		return ret
+	}
+
+	return *o.DeviceId.Get()
 }
 
-// UnsetSlot ensures that no value is present for Slot, not even an explicit nil
-func (o *MachineInfiniBandInterface) UnsetSlot() {
-	o.Slot.Unset()
+// GetDeviceIdOk returns a tuple with the DeviceId field value
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *MachineInfiniBandInterface) GetDeviceIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DeviceId.Get(), o.DeviceId.IsSet()
+}
+
+// SetDeviceId sets field value
+func (o *MachineInfiniBandInterface) SetDeviceId(v string) {
+	o.DeviceId.Set(&v)
 }
 
 func (o MachineInfiniBandInterface) MarshalJSON() ([]byte, error) {
@@ -355,28 +287,73 @@ func (o MachineInfiniBandInterface) MarshalJSON() ([]byte, error) {
 
 func (o MachineInfiniBandInterface) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.Guid.IsSet() {
-		toSerialize["guid"] = o.Guid.Get()
-	}
-	if o.Vendor.IsSet() {
-		toSerialize["vendor"] = o.Vendor.Get()
-	}
-	if o.Device.IsSet() {
-		toSerialize["device"] = o.Device.Get()
-	}
-	if o.Path.IsSet() {
-		toSerialize["path"] = o.Path.Get()
-	}
-	if !IsNil(o.NumaNode) {
-		toSerialize["numaNode"] = o.NumaNode
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.Slot.IsSet() {
-		toSerialize["slot"] = o.Slot.Get()
-	}
+	toSerialize["guid"] = o.Guid.Get()
+	toSerialize["vendor"] = o.Vendor.Get()
+	toSerialize["device"] = o.Device.Get()
+	toSerialize["path"] = o.Path.Get()
+	toSerialize["numaNode"] = o.NumaNode.Get()
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["slot"] = o.Slot.Get()
+	toSerialize["deviceId"] = o.DeviceId.Get()
 	return toSerialize, nil
+}
+
+func (o *MachineInfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["guid"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "guid")
+	}
+	if _, exists := allProperties["vendor"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vendor")
+	}
+	if _, exists := allProperties["device"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "device")
+	}
+	if _, exists := allProperties["path"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "path")
+	}
+	if _, exists := allProperties["numaNode"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "numaNode")
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["slot"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "slot")
+	}
+	if _, exists := allProperties["deviceId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "deviceId")
+	}
+
+	varMachineInfiniBandInterface := _MachineInfiniBandInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineInfiniBandInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineInfiniBandInterface(varMachineInfiniBandInterface)
+
+	return err
 }
 
 type NullableMachineInfiniBandInterface struct {

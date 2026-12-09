@@ -152,8 +152,10 @@ impl Forge for MockApiServer {
             user: mock_host.bmc_user.clone(),
             password: mock_host.bmc_password.clone(),
             serial_console_ssh_port: mock_host.serial_console_ssh_port.map(Into::into),
+            serial_console_ipmi_port: mock_host.serial_console_ipmi_port.map(Into::into),
             ipmi_port: mock_host.ipmi_port.map(Into::into),
             vendor: Some(mock_host.sys_vendor.to_string()),
+            console_spec: mock_host.console_spec.clone(),
             ..Default::default()
         }))
     }
