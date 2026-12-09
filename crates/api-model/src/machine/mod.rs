@@ -2191,6 +2191,17 @@ impl ManagedHostState {
                 if *retry_count >= MAX_FIRMWARE_UPGRADE_RETRIES
         )
     }
+
+    /// Returns true if the current state of this managed host is such that it should be serving
+    /// tenant cloud-init instructions
+    pub fn should_serve_tenant_cloud_init(&self) -> bool {
+        matches!(
+            self,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready | InstanceState::WaitingForRebootToReady,
+            }
+        )
+    }
 }
 
 // Since order is derived, Enum members must be in initial to last state sequence.
