@@ -24,6 +24,8 @@ var _ MappedNullable = &FirmwareAction{}
 
 // FirmwareAction One independent firmware work record. Exactly one payload is populated. Records have no synthetic action ID and are not correlated into a whole-update history.
 type FirmwareAction struct {
+	// Identifies the single populated payload.
+	Kind FirmwareActionKind `json:"kind"`
 	// Recorded controller work, including work awaiting controller cleanup; null for other record kinds.
 	Current NullableFirmwareCurrentWork `json:"current"`
 	// Saved request without a promise of approval or admission; null for other record kinds.
@@ -32,8 +34,6 @@ type FirmwareAction struct {
 	Job NullableFirmwareJob `json:"job"`
 	// Retained job reference with unknown state; null for other record kinds.
 	Unresolved NullableFirmwareUnresolvedReference `json:"unresolved"`
-	// Process-local submission stage; null for other record kinds.
-	LocalStage NullableFirmwareLocalStage `json:"localStage"`
 }
 
 type _FirmwareAction FirmwareAction
@@ -42,13 +42,13 @@ type _FirmwareAction FirmwareAction
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewFirmwareAction(current NullableFirmwareCurrentWork, request NullableFirmwareRequest, job NullableFirmwareJob, unresolved NullableFirmwareUnresolvedReference, localStage NullableFirmwareLocalStage) *FirmwareAction {
+func NewFirmwareAction(kind FirmwareActionKind, current NullableFirmwareCurrentWork, request NullableFirmwareRequest, job NullableFirmwareJob, unresolved NullableFirmwareUnresolvedReference) *FirmwareAction {
 	this := FirmwareAction{}
+	this.Kind = kind
 	this.Current = current
 	this.Request = request
 	this.Job = job
 	this.Unresolved = unresolved
-	this.LocalStage = localStage
 	return &this
 }
 
@@ -58,6 +58,30 @@ func NewFirmwareAction(current NullableFirmwareCurrentWork, request NullableFirm
 func NewFirmwareActionWithDefaults() *FirmwareAction {
 	this := FirmwareAction{}
 	return &this
+}
+
+// GetKind returns the Kind field value
+func (o *FirmwareAction) GetKind() FirmwareActionKind {
+	if o == nil {
+		var ret FirmwareActionKind
+		return ret
+	}
+
+	return o.Kind
+}
+
+// GetKindOk returns a tuple with the Kind field value
+// and a boolean to check if the value has been set.
+func (o *FirmwareAction) GetKindOk() (*FirmwareActionKind, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return &o.Kind, true
+}
+
+// SetKind sets field value
+func (o *FirmwareAction) SetKind(v FirmwareActionKind) {
+	o.Kind = v
 }
 
 // GetCurrent returns the Current field value
@@ -164,32 +188,6 @@ func (o *FirmwareAction) SetUnresolved(v FirmwareUnresolvedReference) {
 	o.Unresolved.Set(&v)
 }
 
-// GetLocalStage returns the LocalStage field value
-// If the value is explicit nil, the zero value for FirmwareLocalStage will be returned
-func (o *FirmwareAction) GetLocalStage() FirmwareLocalStage {
-	if o == nil || o.LocalStage.Get() == nil {
-		var ret FirmwareLocalStage
-		return ret
-	}
-
-	return *o.LocalStage.Get()
-}
-
-// GetLocalStageOk returns a tuple with the LocalStage field value
-// and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareAction) GetLocalStageOk() (*FirmwareLocalStage, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return o.LocalStage.Get(), o.LocalStage.IsSet()
-}
-
-// SetLocalStage sets field value
-func (o *FirmwareAction) SetLocalStage(v FirmwareLocalStage) {
-	o.LocalStage.Set(&v)
-}
-
 func (o FirmwareAction) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -200,11 +198,11 @@ func (o FirmwareAction) MarshalJSON() ([]byte, error) {
 
 func (o FirmwareAction) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
+	toSerialize["kind"] = o.Kind
 	toSerialize["current"] = o.Current.Get()
 	toSerialize["request"] = o.Request.Get()
 	toSerialize["job"] = o.Job.Get()
 	toSerialize["unresolved"] = o.Unresolved.Get()
-	toSerialize["localStage"] = o.LocalStage.Get()
 	return toSerialize, nil
 }
 
@@ -224,7 +222,9 @@ func (o *FirmwareAction) UnmarshalJSON(data []byte) (err error) {
 }
 
 func (o *FirmwareAction) decodeOneOfVariant(data []byte, strict bool) error {
-	requiredProperties := []string{}
+	requiredProperties := []string{
+		"kind",
+	}
 
 	allProperties := make(map[string]interface{})
 	err := json.Unmarshal(data, &allProperties)
@@ -251,9 +251,6 @@ func (o *FirmwareAction) decodeOneOfVariant(data []byte, strict bool) error {
 	}
 	if _, exists := allProperties["unresolved"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "unresolved")
-	}
-	if _, exists := allProperties["localStage"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "localStage")
 	}
 
 	varFirmwareAction := _FirmwareAction{}

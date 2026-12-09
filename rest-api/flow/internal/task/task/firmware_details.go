@@ -5,13 +5,11 @@ package task
 
 import (
 	"encoding/json"
-	"net/url"
-	"strings"
 	"time"
-	"unicode"
 
 	"github.com/google/uuid"
 
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -137,45 +135,12 @@ func (t *FirmwareTargetMetadata) fromInput(raw string) {
 		}
 		var id string
 		err = json.Unmarshal(identity, &id)
-		if err == nil && isDisplayableFirmwareValue(id) {
+		if err == nil && cutil.IsDisplayableFirmwareValue(id) {
 			*t = FirmwareTargetMetadata{Kind: FirmwareTargetManifest, Value: id}
 		}
 		return
 	}
-	if isDisplayableFirmwareValue(raw) {
+	if cutil.IsDisplayableFirmwareValue(raw) {
 		*t = FirmwareTargetMetadata{Kind: FirmwareTargetVersion, Value: raw}
 	}
-}
-
-// isDisplayableFirmwareValue conservatively hides structured input, locations and
-// URI-shaped values, including scheme-shaped version IDs. This controls display,
-// not backend admission. Inspection may unquote once, but returned bytes stay exact.
-func isDisplayableFirmwareValue(value string) bool {
-	if value == "" {
-		return false
-	}
-	inspected := strings.TrimSpace(value)
-	if strings.HasPrefix(inspected, `"`) {
-		var scalar string
-		err := json.Unmarshal([]byte(inspected), &scalar)
-		if err != nil {
-			return false
-		}
-		inspected = strings.TrimSpace(scalar)
-	}
-	// Check the whole value: a BOM or other prefix must not disguise inline JSON.
-	// Paths, query/userinfo delimiters and fragments can contain artifact secrets.
-	if strings.ContainsAny(inspected, "{}[]\"/\\?@&#=") {
-		return false
-	}
-	for _, r := range inspected {
-		if unicode.Is(unicode.Cf, r) || (unicode.IsControl(r) && !unicode.IsSpace(r)) {
-			return false
-		}
-	}
-	parsed, err := url.Parse(inspected)
-	if err != nil {
-		return false
-	}
-	return parsed.Scheme == "" && parsed.Host == ""
 }

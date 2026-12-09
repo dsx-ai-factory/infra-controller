@@ -22,13 +22,13 @@ import (
 // checks if the FirmwareComparison type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &FirmwareComparison{}
 
-// FirmwareComparison A logical RMS component and SKU comparison. Classifications come from RMS; they are not calculated from installed inventory.
+// FirmwareComparison A logical component and SKU comparison. Classifications come from the firmware provider; they are not calculated from installed inventory.
 type FirmwareComparison struct {
 	// Opaque component selector, or null when unavailable.
 	ComponentName NullableString `json:"componentName"`
 	// Proposed manifest version, or null when unavailable. Does not fall back to installed firmware.
 	ProposedVersion NullableString `json:"proposedVersion"`
-	// RMS SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
+	// Firmware SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
 	Sku NullableString `json:"sku"`
 	// Reported logical classification. `Unspecified` means no classification was supplied; `Unrecognized` means a classification is not recognized by this API or its provider.
 	Status string `json:"status"`

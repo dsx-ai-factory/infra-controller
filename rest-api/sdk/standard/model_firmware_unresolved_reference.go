@@ -31,8 +31,6 @@ type FirmwareUnresolvedReference struct {
 	JobId string `json:"jobId"`
 	// Reason the job state could not be established; always non-null for this record.
 	Error FirmwareReadError `json:"error"`
-	// Selected reader, or null when absent or unrecognized.
-	Source NullableFirmwareSource `json:"source"`
 	// Time NICo received the backend reply, or null without a usable receipt.
 	Observed NullableTime `json:"observed"`
 }
@@ -43,12 +41,11 @@ type _FirmwareUnresolvedReference FirmwareUnresolvedReference
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewFirmwareUnresolvedReference(kind FirmwareJobKind, jobId string, error_ FirmwareReadError, source NullableFirmwareSource, observed NullableTime) *FirmwareUnresolvedReference {
+func NewFirmwareUnresolvedReference(kind FirmwareJobKind, jobId string, error_ FirmwareReadError, observed NullableTime) *FirmwareUnresolvedReference {
 	this := FirmwareUnresolvedReference{}
 	this.Kind = kind
 	this.JobId = jobId
 	this.Error = error_
-	this.Source = source
 	this.Observed = observed
 	return &this
 }
@@ -133,32 +130,6 @@ func (o *FirmwareUnresolvedReference) SetError(v FirmwareReadError) {
 	o.Error = v
 }
 
-// GetSource returns the Source field value
-// If the value is explicit nil, the zero value for FirmwareSource will be returned
-func (o *FirmwareUnresolvedReference) GetSource() FirmwareSource {
-	if o == nil || o.Source.Get() == nil {
-		var ret FirmwareSource
-		return ret
-	}
-
-	return *o.Source.Get()
-}
-
-// GetSourceOk returns a tuple with the Source field value
-// and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareUnresolvedReference) GetSourceOk() (*FirmwareSource, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return o.Source.Get(), o.Source.IsSet()
-}
-
-// SetSource sets field value
-func (o *FirmwareUnresolvedReference) SetSource(v FirmwareSource) {
-	o.Source.Set(&v)
-}
-
 // GetObserved returns the Observed field value
 // If the value is explicit nil, the zero value for time.Time will be returned
 func (o *FirmwareUnresolvedReference) GetObserved() time.Time {
@@ -198,7 +169,6 @@ func (o FirmwareUnresolvedReference) ToMap() (map[string]interface{}, error) {
 	toSerialize["kind"] = o.Kind
 	toSerialize["jobId"] = o.JobId
 	toSerialize["error"] = o.Error
-	toSerialize["source"] = o.Source.Get()
 	toSerialize["observed"] = o.Observed.Get()
 	return toSerialize, nil
 }
@@ -238,9 +208,6 @@ func (o *FirmwareUnresolvedReference) decodeOneOfVariant(data []byte, strict boo
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
-	}
-	if _, exists := allProperties["source"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "source")
 	}
 	if _, exists := allProperties["observed"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "observed")
