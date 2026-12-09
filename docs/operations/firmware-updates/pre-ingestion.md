@@ -14,9 +14,12 @@ This page covers host firmware selected from the
 recovery also runs in the pre-ingestion state machine, but installs a DPU boot
 image to recover the DPU; it is not a host firmware-catalog workflow.
 
-At `Initial`, NICo selects one primary BMC address per machine interface: the
-allocated IPv4 address when present, otherwise IPv6. Only that address begins
-the full pre-ingestion workflow. While a secondary address is in `Initial`, it
+## BMC address selection
+
+At `Initial`, NICo selects one primary BMC address per machine interface. NICo
+uses the allocated IPv4 address when present and otherwise uses IPv6. Only the
+primary address begins the full pre-ingestion workflow. While a secondary
+address is in `Initial`, it
 waits for the primary endpoint to reach `Complete`, then becomes `Complete` and
 logs that its work was skipped. A missing primary endpoint or one that has not
 completed, including `Failed`, keeps the secondary waiting; NICo does not
@@ -24,29 +27,38 @@ automatically fall back to IPv6. The rack compute-tray firmware workflow can
 advance aliases together after this selection, as described below.
 If no machine-interface record exists, the endpoint begins the normal workflow.
 
-Only the selected primary address can perform Site Explorer error remediation,
-including after pre-ingestion completes. Pre-ingestion evaluates this selection
-at `Initial`; adding an address does not cancel or reassign pre-ingestion already
-in progress. Each interface permits one address per family.
+For eligible BMC endpoints awaiting ingestion, Site Explorer performs error
+remediation only through the primary address, even after pre-ingestion reaches
+`Complete`. Pre-ingestion selects the address at `Initial`. Work already in
+progress stays on its selected address. Each interface permits one address per
+family.
 Interfaces on different segments are selected independently, even
 when they share a BMC MAC.
+
+## Switch pre-ingestion sequence
 
 After successful BMC time synchronization, the selected switch BMC endpoint enters
 [initial NVOS password rotation](../nvos-password-rotation.md#initial-rotation-during-pre-ingestion)
 and then [switch certificate rotation](#switch-certificates-before-firmware)
 before firmware checks and updates. Firmware work proceeds after the password
-step completes or is skipped and certificate handling completes. Disabling
-firmware updates or switch creation does not disable these steps.
-Compute-tray and DPU BMCs do not enter `NvosPasswordRotation`,
-`SwitchCertificateRotation`, or their `CheckFirmware` continuation; they proceed
-through their existing firmware path.
+step completes or is skipped and certificate handling completes. These steps
+also run when firmware updates or switch creation are disabled.
+
+A switch that entered `CheckFirmware` before this TLS phase was introduced
+resumes firmware checks from that saved state after an upgrade. It does not
+enter `SwitchCertificateRotation`; the switch controller still configures its
+certificates after ingestion.
+
+Compute-tray and DPU BMCs use their existing firmware path.
 
 ## Switch certificates before firmware
 
-`SwitchCertificateRotation` removes stale mTLS bindings over SSH, then installs
-the switch TLS certificate through RMS using the working NVOS credentials from
-the password step. Both operations use expected-switch inventory before a managed
-switch exists. Firmware checks wait until certificate handling completes.
+`SwitchCertificateRotation` removes stale mutual TLS (mTLS) bindings over SSH,
+then installs the switch TLS certificate through RMS. Both operations use
+expected-switch inventory before a managed switch exists. Each submission
+resolves BMC and NVOS credentials from the configured credential store and
+falls back to expected-switch inventory when a credential is absent.
+Firmware checks wait until certificate handling completes.
 The switch controller's certificate workflow still runs after ingestion;
 see [Switch Certificate Configuration](../../architecture/state_machines/switch_configure_certificate.md).
 
@@ -56,9 +68,15 @@ list. Omission and `[]` select all four default services, then pre-ingestion
 omits `scale_up_fabric_manager` and `scale_up_fabric_telemetry` because no primary
 switch has been elected. The default therefore binds `nvue_api` and
 `scale_up_fabric_telemetry_interface`. A non-empty configured list replaces the
-defaults before this filtering. If no services remain, or the expected switch
-has no rack association, either submission phase returns an error and retains
-its state for retry after the configuration or expected inventory is repaired.
+defaults before this filtering. If no services remain, either submission phase
+returns an error and retains its state. Correct the setting and restart
+`nico-api` to load it and retry the retained phase.
+
+If the expected switch has no rack association, add the association in expected
+inventory. The next submission attempt reads the updated inventory. A missing
+rack profile found during Component Manager preparation instead moves the
+endpoint to `Failed`. After you repair the profile, clear the endpoint error
+to restart pre-ingestion.
 
 The two persisted states each carry an optional `job_id`. `None` submits the
 operation; `Some(job_id)` polls the saved job.
@@ -66,7 +84,7 @@ operation; `Some(job_id)` polls the saved job.
 | State | Behavior |
 |---|---|
 | `DisableMtls { job_id }` | Clear stale bindings for the selected services over SSH. Job completion advances to `ConfigureCertificate { job_id: None }`. |
-| `ConfigureCertificate { job_id }` | Install certificates for the selected services using the rotated NVOS credentials. Job completion advances to `CheckFirmware`. |
+| `ConfigureCertificate { job_id }` | Install certificates for the selected services using the resolved NVOS credentials. Job completion advances to `CheckFirmware`. |
 
 Missing component-manager dependencies, expected inventory, working credentials,
 or a resolvable NVOS endpoint return an error and retain the current phase for
@@ -90,8 +108,11 @@ unsupported operation. Successful `Pending`, `Started`, or `InProgress`
 responses also continue polling. If NICo restarts after dispatch but before saving the job ID,
 the state still has `job_id: None` and submits again; the backend may receive a
 duplicate operation.
-Submission and status reads await the backend directly, as in NVOS password
-rotation, without additional pre-ingestion timeouts.
+After resolving the endpoint and credentials, NICo allows 60 seconds for each
+Component Manager submission call and 30 seconds for each status call. If a
+submission times out, NICo marks the endpoint `Failed` with an unknown RMS
+outcome. Reconcile the RMS operation before retrying. If a status call times out,
+NICo retains the saved job ID and polls again.
 Every submission error moves the endpoint to `Failed` and returns the error,
 including unsupported operations and rejection before dispatch. An empty
 returned job ID also fails pre-ingestion. A successful status response reporting
@@ -310,7 +331,7 @@ The states most relevant to firmware pre-ingestion are:
 | `InitialBMCReset`, `SetNtpServers`, `TimeSyncReset` | NICo is preparing the BMC and obtaining reliable inventory before comparing versions. |
 | `NvosPasswordRotation` | NICo is checking switch credential eligibility or waiting for the initial NVOS password operation. Completion or an already confirmed version advances to `SwitchCertificateRotation`. |
 | `SwitchCertificateRotation` | NICo clears stale mTLS bindings and installs the switch TLS certificate. Missing submission prerequisites retain the current phase with an error for retry; saved-job polling does not repeat those checks. Every polling error retains the phase and job ID for retry. Firmware waits for certificate completion. |
-| `CheckFirmware` | Initial NVOS password handling is finished or skipped and certificate handling is complete; NICo will check firmware minimums next. Pre-ingestion is not yet complete. |
+| `CheckFirmware` | NICo checks firmware minimums. New switch workflows reach this state after certificate setup completes. An endpoint already in this state when upgraded resumes the firmware checks directly. |
 | `FirmwareCheckRefreshWait` | The report lacked a host model, or a component's inventory entry or version, or had a version that does not compare with its minimum; NICo is waiting for one refreshed report before deciding. |
 | `UpgradeFirmwareWait` | The firmware was uploaded and NICo is polling the Redfish task. |
 | `ScriptRunning` | The configured firmware upgrade script is running. |

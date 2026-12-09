@@ -657,7 +657,7 @@ impl PreingestionManagerStatic {
             .map(drop)
             .map_err(|error| error.to_string())
     }
-    
+
     async fn start_preingestion(
         &self,
         endpoint: &ExploredEndpoint,

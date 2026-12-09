@@ -45,9 +45,10 @@ RPC availability alone does not establish compatibility. Each RMS instance must 
 At `Initial`, pre-ingestion selects the allocated IPv4 address on each BMC
 interface when present, otherwise IPv6. Secondary addresses wait in `Initial`
 until their primary completes, then become `Complete` with a skip log. There
-is no automatic fallback when the primary is unavailable or fails. This
-selection is per interface and does not reassign work already in progress;
-see [BMC address selection](firmware-updates/pre-ingestion.md).
+is no automatic fallback when the primary is unavailable or fails.
+Pre-ingestion selects an address per interface and leaves work already in
+progress on that address. See
+[BMC address selection](firmware-updates/pre-ingestion.md#bmc-address-selection).
 
 After BMC reset and successful time synchronization, the selected switch BMC
 endpoint enters `NvosPasswordRotation` before firmware checks or updates. Entry does not depend
@@ -92,9 +93,10 @@ Rotation authenticates using the stored per-switch credential when available,
 falling back to the expected-switch factory credentials. NICo does not compare
 these credentials to decide whether rotation is needed. Before submission,
 missing or invalid credentials, including a missing or empty captured target
-credential, report an error in `Rotate` and retain the endpoint's captured target
-version and absent job ID for retry after repair. Publishing a newer target
-does not replace that claim. If the primary NVOS endpoint cannot be resolved
+credential, report an error in `Rotate`. NICo retains the captured target
+version, leaves the job ID unset, and retries after you repair the credentials.
+Publishing a newer target does not replace that claim. If the primary NVOS
+endpoint cannot be resolved
 during submission, NICo reports an endpoint-resolution
 error identifying the BMC MAC and leaves the state and captured target unchanged
 for retry.
@@ -104,8 +106,8 @@ Site Explorer does not copy NVOS credentials into the credential store.
 but has no effect. When the per-switch credential is absent, pre-ingestion uses
 the expected-switch factory credentials directly for RMS authentication without
 first writing them to the credential store. It submits the current-to-target
-password transition to RMS. This must precede mTLS setup: factory NVOS
-credentials can require a password change before RMS can execute `BatchUnsetMtls`.
+password transition to RMS. Factory NVOS credentials can require a password
+change before RMS can clear existing mTLS bindings.
 Pre-ingestion then enters `SwitchCertificateRotation` to disable stale mTLS
 bindings over SSH and install the TLS certificate using the rotated password,
 before firmware checks. The switch controller's post-ingestion certificate

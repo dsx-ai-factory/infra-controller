@@ -191,8 +191,11 @@ impl PreingestionManagerStatic {
                             endpoint.address,
                             PreingestionState::Failed {
                                 reason: format!(
-                                    "switch mTLS removal failed: {}",
-                                    status.error.unwrap_or_else(|| job_id.clone())
+                                    "switch mTLS removal failed for RMS job {job_id}: {}",
+                                    status
+                                        .error
+                                        .as_deref()
+                                        .unwrap_or("RMS supplied no error detail")
                                 ),
                             },
                         )
@@ -235,8 +238,8 @@ impl PreingestionManagerStatic {
                             endpoint.address,
                             PreingestionState::Failed {
                                 reason: format!(
-                                    "switch certificate installation failed: {}",
-                                    status.error.unwrap_or_else(|| job_id.clone())
+                                    "switch certificate installation failed for RMS job {job_id}: {}",
+                                    status.error.as_deref().unwrap_or("RMS supplied no error detail")
                                 ),
                             },
                         )

@@ -229,15 +229,15 @@ Accepted values, written in snake case:
 | `scale_up_fabric_manager` | ScaleUpFabric manager daemon (NMX-C) |
 | `scale_up_fabric_telemetry_interface` | ScaleUpFabric telemetry interface (gNMI) |
 
-Omitting the field **and** supplying an empty list select all four services for
-switch pre-ingestion, switch state-controller, and direct RPC operations. A
-non-empty list replaces these defaults. Pre-ingestion always omits
+Omit the field or specify an empty list to select all four default services
+before filtering. A non-empty list replaces those defaults. Pre-ingestion
+always omits
 `scale_up_fabric_manager` and `scale_up_fabric_telemetry`. The switch state
 controller applies the same filtering to non-primary switches; the direct RPC
 forwards the effective list. If filtering leaves no services, either
-pre-ingestion submission phase returns an error and
-retains its state for retry after the configuration is repaired. Polling an
-already recorded job does not repeat this check. See
+pre-ingestion submission phase returns an error and retains its state. Correct
+the setting and restart `nico-api` to load the new list and retry the retained
+phase. Polling an already saved job skips this check. See
 [switch certificates before firmware](../operations/firmware-updates/pre-ingestion.md#switch-certificates-before-firmware).
 
 <Note>

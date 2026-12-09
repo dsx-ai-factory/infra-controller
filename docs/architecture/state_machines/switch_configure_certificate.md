@@ -257,16 +257,16 @@ submission; an unsupported status lookup transitions it to `Error`.
 
 ### Identity resolution (RMS backend only)
 
-Before calling RMS for single-switch certificate configuration or mTLS disable,
-`RmsBackend`:
+Before configuring a single switch certificate or disabling mTLS,
+`RmsBackend` looks up `switch.id` and `switch.rack_id` with
+`find_rms_identities_by_macs`. It resolves BMC MACs without a managed identity
+from expected-switch inventory. This fallback uses the BMC MAC as the RMS node
+ID and requires an expected rack association. The rack profile comes from the
+live rack if set, or from the expected rack otherwise.
 
-1. Looks up `switch.id` and `switch.rack_id` via `find_rms_identities_by_macs`.
-2. Resolves BMC MACs without a managed RMS identity from expected-switch
-   inventory. This fallback uses the BMC MAC as the RMS node ID and requires an
-   expected rack association. Its rack profile comes from the live rack when
-   set, otherwise the expected rack.
-3. Builds `rms::NodeInfo` from the `SwitchEndpoint` and resolved identity.
-4. Passes device info, services, and the optional certificate domain to RMS.
+`RmsBackend` then builds `rms::NodeInfo` from the `SwitchEndpoint` and resolved
+identity. It sends the device info, services, and optional certificate domain
+to RMS.
 
 If neither lookup supplies a usable identity, CM returns `Internal` for
 single-switch certificate configuration or `RejectedBeforeDispatch` for mTLS
@@ -283,10 +283,16 @@ expected switch's rack association before either submission.
 | `batch_disable_switch_mtls` | `NodeSet` of `NodeInfo`, `services[]` | batch status, parent `job_id` |
 | `get_job_status` | `job_id`, `include_child_job_states = true` | `JobStatus` list for the parent and child jobs, each with `execution_state` |
 
-RMS job states are mapped in `map_rms_configure_switch_certificate_job_state`;
-an unrecognized certificate state remains `InProgress`. A certificate-status
-response with an unsuccessful return code maps to `NotFound`, while RPC errors
-map to `Internal`.
+RMS job states are mapped in `map_rms_configure_switch_certificate_job_state`.
+An unrecognized certificate state remains `InProgress`. An unsuccessful return
+code in the initial certificate-status response maps to `NotFound`, and an
+invocation error for that RPC maps to `Internal`.
+
+If the initial response reports `Failed`, the backend also calls
+`GetJobStatus` with child states to collect failure details. If that lookup
+fails, the queried job is absent, or the queried job or a returned child job
+has a non-terminal or unrecognized state, the backend returns `Unavailable`.
+The controller retains the job ID and polls again.
 
 The mTLS-disable path uses the last two RPCs:
 
@@ -418,6 +424,10 @@ sequenceDiagram
     CM->>RMS: NvSwitchManager::get_configure_switch_certificate_job_status
     RMS->>RPC: get_configure_switch_certificate_job_status(job_id)
     RPC-->>RMS: Started | InProgress | Completed | Failed
+    opt status = Failed
+        RMS->>RPC: get_job_status(job_id, include_child_job_states = true)
+        RPC-->>RMS: parent and child job states with failure details
+    end
     RMS-->>CM: ConfigureSwitchCertificateJobStatus
     CM-->>SCH: status
 
@@ -547,8 +557,8 @@ Integration tests cover:
 - `ConfigureCertificate` (completed or skipped) → `RotateOsPassword` → `FetchInfo` → `Validating`
 - Maintenance `ReconfigureCertificate` success and failure paths
 
-Run with `DATABASE_URL` set (sqlx test harness), filter:
-`cargo test -p carbide-switch-controller --test integration configure_certificate`.
+Set `DATABASE_URL` for the SQLx test harness, then run
+`cargo test -p carbide-switch-controller --test integration`.
 
 ## Future work
 
