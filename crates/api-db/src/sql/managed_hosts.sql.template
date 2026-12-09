@@ -196,7 +196,7 @@ SELECT m.* FROM (
                     WHERE a2.interface_id = i2.id
                 ) AS a ON true
 
-                -- (1.1.2) Join in vendor strings for each interface
+                -- (2.1.2) Join in vendor strings for each interface
                 LEFT JOIN LATERAL (
                     SELECT json_agg(d.vendor_string) AS json
                     FROM dhcp_entries d
@@ -256,7 +256,10 @@ SELECT m.* FROM (
         -- (2.4) Join in the history
         __HISTORY_JOIN__
 
-        WHERE mi_parent.machine_id = m.id
+        -- host_snapshot.id equals m.id, but this dependency builds the fenced
+        -- host snapshot before joining DPUs. Joining on m.id lets PostgreSQL
+        -- join the DPUs first and rebuild the host snapshot for each one.
+        WHERE mi_parent.machine_id = host_snapshot.id
         AND mi_parent.attached_dpu_machine_id != mi_parent.machine_id
         AND mi_parent.interface_type != 'Bmc'
     ) AS dpu_snapshots ON true

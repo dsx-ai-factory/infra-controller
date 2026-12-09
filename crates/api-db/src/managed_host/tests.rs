@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-use std::collections::HashSet;
-
 use carbide_test_support::{Case, Outcome};
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::{AsMachineId, MachineId, MachineIdSource, MachineType};
@@ -31,6 +29,19 @@ use model::test_support::machine_snapshot::{dpu_hardware_info, host_hardware_inf
 
 use crate::TransactionVending as _;
 use crate::test_support::network_segment::admin_segment;
+
+fn host_snapshot_rows(node: &serde_json::Value, rows: &mut Vec<u64>) {
+    if node["Alias"] == "host_snapshot" {
+        // Rows filtered at this boundary have already been enriched.
+        let returned = node["Actual Rows"].as_u64().expect("actual row count");
+        let filtered = node["Rows Removed by Filter"].as_u64().unwrap_or(0);
+        let loops = node["Actual Loops"].as_u64().expect("actual loop count");
+        rows.push((returned + filtered) * loops);
+    }
+    for child in node["Plans"].as_array().into_iter().flatten() {
+        host_snapshot_rows(child, rows);
+    }
+}
 
 #[crate::sqlx_test]
 async fn load_by_machine_ids_preserves_shared_host_snapshot(
@@ -94,8 +105,14 @@ async fn load_by_machine_ids_preserves_shared_host_snapshot(
         .await?;
     }
 
-    // The host and both of its DPUs share one loaded snapshot, so all three requests have to
-    // come back with the full snapshot, not just whichever one received the loaded original.
+    // SQLx reuses this statement, so check the generic plan PostgreSQL can switch to.
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .persistent(false)
+        .execute(txn.as_mut())
+        .await?;
+
+    // The host and both of its DPUs share one loaded snapshot, so all three distinct IDs
+    // must receive the full snapshot, not just whichever one received the loaded original.
     let requested_ids = [host_id, dpu_ids[0], dpu_ids[1], host_id, dpu_ids[0]];
     let snapshots = super::load_by_machine_ids(
         txn.as_mut(),
@@ -119,10 +136,33 @@ async fn load_by_machine_ids_preserves_shared_host_snapshot(
                 .dpu_snapshots
                 .iter()
                 .map(|dpu| dpu.id.to_machine_id())
-                .collect::<HashSet<_>>(),
-            HashSet::from(dpu_ids),
+                .collect::<Vec<_>>(),
+            dpu_ids,
         );
     }
+
+    // Build one host snapshot for both DPUs. EXPLAIN EXECUTE inspects the loader's
+    // cached plan; explaining a copy of its SQL would plan it again with constants.
+    let explanations: Vec<String> = sqlx::query_scalar(
+        "SELECT format('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE %I(%L)', name, $1)
+         FROM pg_prepared_statements
+         WHERE parameter_types = ARRAY['text'::regtype]
+           AND statement LIKE '% AS host_snapshot%'
+           AND statement LIKE '% AS dpu_snapshots%'",
+    )
+    .bind(host_id)
+    .persistent(false)
+    .fetch_all(txn.as_mut())
+    .await?;
+    assert_eq!(explanations.len(), 1);
+    let sqlx::types::Json(plan): sqlx::types::Json<serde_json::Value> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(explanations[0].as_str()))
+            .persistent(false)
+            .fetch_one(txn.as_mut())
+            .await?;
+    let mut rows = Vec::new();
+    host_snapshot_rows(&plan[0]["Plan"], &mut rows);
+    assert_eq!(rows, vec![1], "{plan:#}");
     Ok(())
 }
 
@@ -162,7 +202,9 @@ async fn load_by_instance_ids_preserves_selection_and_snapshot_options(
     }
 
     let missing_instance_id = InstanceId::from(uuid::Uuid::from_u128(4));
+    // SQLx reuses this statement, so check the generic plan PostgreSQL can switch to.
     sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .persistent(false)
         .execute(txn.as_mut())
         .await?;
     let mut expected_pairs = vec![
@@ -212,37 +254,30 @@ async fn load_by_instance_ids_preserves_selection_and_snapshot_options(
         .await;
     }
 
-    // Explain the statement the loader actually executed, so this check also
-    // catches a return to the outer join. This fixture has no DPUs, so a
-    // singleton request needs exactly one host-snapshot enrichment.
-    let statements: Vec<String> = sqlx::query_scalar(
-        "SELECT statement FROM pg_prepared_statements
+    // Explain the loader's cached plan, so this check also catches a return to
+    // the outer join. Only the requested host's snapshot should be built.
+    let explanations: Vec<String> = sqlx::query_scalar(
+        "SELECT format('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE %I(%L::uuid[])', name, $1)
+         FROM pg_prepared_statements
          WHERE parameter_types = ARRAY['uuid[]'::regtype]
            AND statement LIKE '% AS host_snapshot%'
            AND statement LIKE '% AS dpu_snapshots%'
            AND statement LIKE '% AS instance%'",
     )
+    .bind(&instance_ids[2..])
+    .persistent(false)
     .fetch_all(txn.as_mut())
     .await?;
-    assert_eq!(statements.len(), 1);
-    let explain = format!("EXPLAIN (ANALYZE, FORMAT JSON) {}", statements[0]);
+    assert_eq!(explanations.len(), 1);
     let sqlx::types::Json(plan): sqlx::types::Json<serde_json::Value> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
-            .bind(&instance_ids[2..])
+        sqlx::query_scalar(sqlx::AssertSqlSafe(explanations[0].as_str()))
+            .persistent(false)
             .fetch_one(txn.as_mut())
             .await?;
 
-    fn host_snapshot_loops(node: &serde_json::Value, loops: &mut Vec<u64>) {
-        if node["Alias"] == "host_snapshot" {
-            loops.push(node["Actual Loops"].as_u64().expect("actual loop count"));
-        }
-        for child in node["Plans"].as_array().into_iter().flatten() {
-            host_snapshot_loops(child, loops);
-        }
-    }
-    let mut loops = Vec::new();
-    host_snapshot_loops(&plan[0]["Plan"], &mut loops);
-    assert_eq!(loops, vec![1], "{plan:#}");
+    let mut rows = Vec::new();
+    host_snapshot_rows(&plan[0]["Plan"], &mut rows);
+    assert_eq!(rows, vec![1], "{plan:#}");
 
     // Without the instance payload join, selection must still resolve the
     // instance ID independently and include the requested host's history.

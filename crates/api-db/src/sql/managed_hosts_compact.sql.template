@@ -1,5 +1,4 @@
--- Compact managed-host snapshots for FindHostStatesByIds. The shape matches
--- managed_hosts.sql.template, but only the inputs of
+-- Compact managed-host snapshots for FindHostStatesByIds. Only the inputs of
 -- ManagedHostStateSnapshot::is_usable_as_instance and derive_aggregate_health
 -- are loaded. Host topology, host interface addresses and vendors, DPU
 -- interfaces, DPU topology and BMC info, NIC firmware, power options and the
