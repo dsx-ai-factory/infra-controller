@@ -217,6 +217,9 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 		// reconciliation preserves Cloud's dedicated metadata columns.
 		reported := &cdbm.ExpectedMachine{}
 		reported.FromProto(rem, linkedMachineID)
+		// REST represents an absent or empty server name as NULL.
+		serverName := rem.GetServerName()
+		reported.ServerName = cutil.GetPtrIfNotZero(serverName)
 
 		// Create a new Expected Machine if it doesn't already exist in DB
 		cur, found := existingByID[emID]
@@ -254,6 +257,7 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 					RackID:                   reported.RackID,
 					Name:                     reported.Name,
 					Description:              reported.Description,
+					ServerName:               reported.ServerName,
 					SkuID:                    reported.SkuID,
 					MachineID:                reported.MachineID,
 					FallbackDpuSerialNumbers: reported.FallbackDpuSerialNumbers,
@@ -297,6 +301,13 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 			skuID = nil
 		}
 
+		// Core inventory is authoritative for the server name. A supplied empty
+		// value tells the DAO to clear the column.
+		var serverNameUpdate *string
+		if !util.PtrsEqual(cur.ServerName, reported.ServerName) {
+			serverNameUpdate = &serverName
+		}
+
 		// Omitted names, descriptions, and rack IDs preserve Cloud values that may
 		// predate their storage in Core. Compare only fields that `Update` or `Clear`
 		// will write.
@@ -308,6 +319,7 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 			(reported.RackID != nil && !util.PtrsEqual(cur.RackID, reported.RackID)) ||
 			(reported.Name != nil && !util.PtrsEqual(cur.Name, reported.Name)) ||
 			(reported.Description != nil && !util.PtrsEqual(cur.Description, reported.Description)) ||
+			serverNameUpdate != nil ||
 			skuID != nil ||
 			(reported.MachineID != nil && !util.PtrsEqual(cur.MachineID, reported.MachineID)) ||
 			(reported.FallbackDpuSerialNumbers != nil && !slices.Equal(cur.FallbackDpuSerialNumbers, reported.FallbackDpuSerialNumbers)) ||
@@ -386,6 +398,7 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 					RackID:                   reported.RackID,
 					Name:                     reported.Name,
 					Description:              reported.Description,
+					ServerName:               serverNameUpdate,
 					SkuID:                    skuID,
 					MachineID:                reported.MachineID,
 					FallbackDpuSerialNumbers: reported.FallbackDpuSerialNumbers,
