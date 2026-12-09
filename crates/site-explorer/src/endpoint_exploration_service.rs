@@ -91,8 +91,8 @@ impl From<EndpointProbeFailure> for EndpointExplorationReport {
     }
 }
 
-pub(super) struct EndpointExplorationTaskResult<'a> {
-    pub(super) endpoint: Endpoint<'a>,
+pub(super) struct EndpointExplorationTaskResult {
+    pub(super) endpoint: Endpoint,
     /// A failed first probe creates a report. Later failures preserve the last known inventory.
     pub(super) result: Result<EndpointExplorationReport, EndpointProbeFailure>,
     pub(super) redfish_explore: Duration,
@@ -141,52 +141,36 @@ impl EndpointExplorationService {
             .create_snapshot_with_overrides(host_firmware_configs))
     }
 
-    /// Probe one endpoint selected for periodic exploration. The report latency includes
-    /// time spent waiting for a permit from the iteration's concurrency limit.
-    pub(super) async fn probe_endpoint<'a>(
+    /// Probe a claimed endpoint. The report latency includes time in the explorer's queue.
+    pub(super) async fn probe_endpoint(
         &self,
-        endpoint: Endpoint<'a>,
-        concurrency_limiter: &tokio::sync::Semaphore,
+        endpoint: Endpoint,
+        guard: EndpointExplorationGuard,
+        queued_at: Instant,
         sitewide_bmc_password: &SiteWideBmcPassword,
-    ) -> Option<EndpointExplorationTaskResult<'a>> {
-        let start = Instant::now();
-
-        // Acquire a permit which will block more than `concurrent_explorations`
-        // tasks from running.
-        // Note that assigning the permit to a named variable is necessary
-        // to make it live until the end of the scope. Using `_` would
-        // immediately dispose the permit.
-        let _permit = concurrency_limiter
-            .acquire()
-            .await
-            .expect("Semaphore can't be closed");
-
-        let Some(probe) = self
-            .try_explore_endpoint(
+    ) -> EndpointExplorationTaskResult {
+        let probe = self
+            .explore_claimed_endpoint(
                 endpoint.target,
-                endpoint.iface,
-                endpoint.expected,
+                &endpoint.iface,
+                endpoint.expected.as_deref(),
                 endpoint
                     .last_explored
+                    .as_ref()
                     .and_then(|e| e.report.last_exploration_error.as_ref()),
                 endpoint
                     .last_explored
+                    .as_ref()
                     .and_then(ExploredEndpoint::boot_interface_target)
                     .map(Into::into),
                 Box::new(|| Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))),
+                guard,
             )
-            .await
-        else {
-            tracing::info!(
-                bmc_ip_address = %endpoint.target.ip(),
-                "Skipping periodic endpoint exploration; endpoint already in progress"
-            );
-            return None;
-        };
+            .await;
         let mut failure_context_load = None;
         let result = match probe.result {
             Ok(mut report) => {
-                report.last_exploration_latency = Some(start.elapsed());
+                report.last_exploration_latency = Some(queued_at.elapsed());
                 Ok(report)
             }
             Err(error) => {
@@ -223,21 +207,21 @@ impl EndpointExplorationService {
                 }
                 Err(EndpointProbeFailure {
                     error,
-                    latency: start.elapsed(),
+                    latency: queued_at.elapsed(),
                 })
             }
         };
 
-        Some(EndpointExplorationTaskResult {
+        EndpointExplorationTaskResult {
             endpoint,
             result,
             redfish_explore: probe.redfish_explore_duration,
             failure_context_load,
-        })
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn try_explore_endpoint(
+    async fn explore_claimed_endpoint(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
@@ -245,9 +229,8 @@ impl EndpointExplorationService {
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<BootInterfaceTarget>,
         load_sitewide_bmc_password: crate::SiteWideBmcPasswordLoader<'_>,
-    ) -> Option<EndpointProbeResult> {
-        let guard = self.locks.try_claim(address.ip())?;
-
+        guard: EndpointExplorationGuard,
+    ) -> EndpointProbeResult {
         let redfish_explore_started_at = Instant::now();
         let mut result = self
             .endpoint_explorer
@@ -274,11 +257,11 @@ impl EndpointExplorationService {
             };
         }
 
-        Some(EndpointProbeResult {
+        EndpointProbeResult {
             result,
             redfish_explore_duration,
             _guard: guard,
-        })
+        }
     }
 
     pub(crate) fn try_claim_endpoint(&self, bmc_ip: IpAddr) -> Option<EndpointExplorationGuard> {
@@ -372,17 +355,20 @@ impl EndpointExplorationService {
 
         let instrumentation = instrumentation.clone();
         let join_handle = tokio::spawn(async move {
+            let guard = service
+                .try_claim_endpoint(bmc_ip)
+                .ok_or(EndpointExplorationServiceError::AlreadyInProgress(bmc_ip))?;
             let probe = service
-                .try_explore_endpoint(
+                .explore_claimed_endpoint(
                     bmc_address,
                     &bmc_interface,
                     expected.as_ref(),
                     existing_report.last_exploration_error.as_ref(),
                     boot_interface,
                     Box::new(|| service.endpoint_explorer.load_sitewide_bmc_password()),
+                    guard,
                 )
-                .await
-                .ok_or(EndpointExplorationServiceError::AlreadyInProgress(bmc_ip))?;
+                .await;
 
             let mut report = match probe.result {
                 Ok(mut report) => {

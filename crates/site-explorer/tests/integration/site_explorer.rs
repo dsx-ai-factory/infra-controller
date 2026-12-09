@@ -66,6 +66,63 @@ use crate::env::{self, Env};
 const LAST_RUN_MISSING_CREDENTIAL_KEY: &str = "machines/bmc/site/root";
 
 #[sqlx_test]
+async fn background_explorer_persists_fast_probe_while_slow_probe_runs(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let config = SiteExplorerConfig {
+        run_interval: Duration::from_millis(100),
+        concurrent_explorations: 2,
+        ..SiteExplorerConfig::default()
+    };
+    let explorer = env.test_site_explorer(config);
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+
+    let mut slow = env.new_machine("02:00:00:00:10:01", "Vendor");
+    slow.discover_dhcp(env.api()).await?;
+    let slow_address = slow.ip.parse()?;
+    explorer.insert_endpoints(vec![(slow_address, report.clone())]);
+    let blocker = explorer.endpoint_explorer().block_next_exploration();
+    let mut tasks = JoinSet::new();
+    let cancel = CancellationToken::new();
+    let endpoint_explorer = explorer.endpoint_explorer().clone();
+    explorer.start(&mut tasks, cancel.clone())?;
+    blocker.wait_until_started().await;
+
+    let mut fast = env.new_machine("02:00:00:00:10:02", "Vendor");
+    fast.discover_dhcp(env.api()).await?;
+    let fast_address = fast.ip.parse()?;
+    endpoint_explorer.insert_endpoints(vec![(fast_address, report)]);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !db::explored_endpoints::find_all_by_ip(fast_address, &env.pool)
+                .await?
+                .is_empty()
+            {
+                return Ok::<_, db::DatabaseError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(
+        db::explored_endpoints::find_all_by_ip(slow_address, &env.pool)
+            .await?
+            .is_empty()
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), tasks.join_next())
+        .await?
+        .expect("Site Explorer task did not start")?;
+    Ok(())
+}
+
+#[sqlx_test]
 async fn background_explorer_keeps_work_lock_between_iterations(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
