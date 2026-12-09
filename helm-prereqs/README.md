@@ -1281,7 +1281,7 @@ kubectl get crd externalsecrets.external-secrets.io secretstores.external-secret
 ```bash
 helm upgrade external-secrets external-secrets \
     --repo https://charts.external-secrets.io \
-    --version 0.16.2 -n external-secrets --reuse-values --wait --timeout 10m
+    --version 0.16.2 -n external-secrets --reset-then-reuse-values --wait --timeout 10m
 ```
 
 Then rerun `setup.sh`. When the `nico-prereqs` release manifest still contains
