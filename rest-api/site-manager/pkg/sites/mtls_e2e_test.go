@@ -107,10 +107,10 @@ func configureCaller(t *testing.T, caFile, certFile, keyFile string) {
 	t.Cleanup(release)
 }
 
-// TestEndToEndAuthorization drives the client functions against the listener
-// for every combination of mode and caller that a rollout passes through.
-func TestEndToEndAuthorization(t *testing.T) {
-	tests := []struct {
+func TestEndToEndMTLS(t *testing.T) {
+	// Every combination of mode and caller that a rollout passes through,
+	// driven through the client functions against the listener.
+	authorization := []struct {
 		name string
 		mode authz.Mode
 		// identity is the SPIFFE URI in the caller's certificate. Empty
@@ -167,7 +167,7 @@ func TestEndToEndAuthorization(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
+	for _, tt := range authorization {
 		t.Run(tt.name, func(t *testing.T) {
 			pki := newClientTestPKI(t, "")
 
@@ -198,71 +198,71 @@ func TestEndToEndAuthorization(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
-}
 
-// TestEndToEndSiteRoutes calls every administrative route the way the API and
-// workflow services do, which is the only check that the paths the client
-// resolves by name are the paths the listener registered.
-func TestEndToEndSiteRoutes(t *testing.T) {
-	pki := newClientTestPKI(t, "")
-	endpoint := startSiteManager(t, pki, authz.Config{
-		Mode:              authz.ModeEnforce,
-		AllowedIdentities: []string{callerIdentity},
-		ClientCAFile:      pki.caFile,
+	// Calling every administrative route the way the API and workflow
+	// services do is the only check that the paths the client resolves by
+	// name are the paths the listener registered.
+	t.Run("serves every administrative route", func(t *testing.T) {
+		pki := newClientTestPKI(t, "")
+		endpoint := startSiteManager(t, pki, authz.Config{
+			Mode:              authz.ModeEnforce,
+			AllowedIdentities: []string{callerIdentity},
+			ClientCAFile:      pki.caFile,
+		})
+
+		certFile, keyFile, _ := pki.issue(t, "caller", callerIdentity)
+		configureCaller(t, pki.caFile, certFile, keyFile)
+
+		ctx, logger := t.Context(), zerolog.Nop()
+
+		require.NoError(t, CreateSite(ctx, logger, "a-uuid", "a-site", "a-provider", "an-org", endpoint))
+
+		otp, expiry, err := GetSiteOTP(ctx, logger, "a-uuid", endpoint)
+		require.NoError(t, err)
+		assert.Equal(t, "an-otp", *otp)
+		assert.NotNil(t, expiry)
+
+		assert.NoError(t, RollSite(ctx, logger, "a-uuid", "a-site", endpoint))
+		assert.NoError(t, DeleteSite(ctx, logger, "a-uuid", endpoint))
 	})
 
-	certFile, keyFile, _ := pki.issue(t, "caller", callerIdentity)
-	configureCaller(t, pki.caFile, certFile, keyFile)
+	// A Site must still bootstrap with only its OTP while the administrative
+	// routes are enforced on the same listener.
+	t.Run("keeps the credentials route open to OTP callers", func(t *testing.T) {
+		pki := newClientTestPKI(t, "")
+		endpoint := startSiteManager(t, pki, authz.Config{
+			Mode:              authz.ModeEnforce,
+			AllowedIdentities: []string{callerIdentity},
+			ClientCAFile:      pki.caFile,
+		})
 
-	ctx, logger := t.Context(), zerolog.Nop()
+		// No client certificate, which is all a Site bootstrapping itself has.
+		configureCaller(t, pki.caFile, "", "")
 
-	require.NoError(t, CreateSite(ctx, logger, "a-uuid", "a-site", "a-provider", "an-org", endpoint))
+		credsURL := siteManagerClient.GetSiteURL(endpoint, api.CreateSiteCredsRouteName)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, credsURL, http.NoBody)
+		require.NoError(t, err)
+		_, err = siteManagerClient.request(req, zerolog.Nop())
+		assert.NoError(t, err, "the credentials route must stay open to OTP callers")
 
-	otp, expiry, err := GetSiteOTP(ctx, logger, "a-uuid", endpoint)
-	require.NoError(t, err)
-	assert.Equal(t, "an-otp", *otp)
-	assert.NotNil(t, expiry)
-
-	assert.NoError(t, RollSite(ctx, logger, "a-uuid", "a-site", endpoint))
-	assert.NoError(t, DeleteSite(ctx, logger, "a-uuid", endpoint))
-}
-
-// TestEndToEndSiteCredsStaysOpen proves a Site can still bootstrap with only
-// its OTP while the administrative routes are enforced on the same listener.
-func TestEndToEndSiteCredsStaysOpen(t *testing.T) {
-	pki := newClientTestPKI(t, "")
-	endpoint := startSiteManager(t, pki, authz.Config{
-		Mode:              authz.ModeEnforce,
-		AllowedIdentities: []string{callerIdentity},
-		ClientCAFile:      pki.caFile,
+		// The same caller on an administrative route is turned away, so the
+		// route is open rather than the listener.
+		err = CreateSite(t.Context(), zerolog.Nop(), "a-uuid", "a-site", "a-provider", "an-org", endpoint)
+		assert.ErrorContains(t, err, "status: 401")
 	})
 
-	// No client certificate, which is all a Site bootstrapping itself has.
-	configureCaller(t, pki.caFile, "", "")
+	// Pointing the client at the real listener with a bundle that does not
+	// sign it proves a listener serving an unexpected certificate is refused
+	// rather than trusted.
+	t.Run("refuses a listener it cannot verify", func(t *testing.T) {
+		pki := newClientTestPKI(t, "")
+		endpoint := startSiteManager(t, pki, authz.Config{Mode: authz.ModeDisabled})
 
-	credsURL := siteManagerClient.GetSiteURL(endpoint, api.CreateSiteCredsRouteName)
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, credsURL, http.NoBody)
-	require.NoError(t, err)
-	_, err = siteManagerClient.request(req, zerolog.Nop())
-	assert.NoError(t, err, "the credentials route must stay open to OTP callers")
+		other := newClientTestPKI(t, "")
+		certFile, keyFile, _ := other.issue(t, "caller", callerIdentity)
+		configureCaller(t, other.caFile, certFile, keyFile)
 
-	// The same caller on an administrative route is turned away, so the route
-	// is open rather than the listener.
-	err = CreateSite(t.Context(), zerolog.Nop(), "a-uuid", "a-site", "a-provider", "an-org", endpoint)
-	assert.ErrorContains(t, err, "status: 401")
-}
-
-// TestEndToEndCallerVerifiesSiteManager points the client at the real
-// listener with a bundle that does not sign it, so a listener serving an
-// unexpected certificate is refused rather than trusted.
-func TestEndToEndCallerVerifiesSiteManager(t *testing.T) {
-	pki := newClientTestPKI(t, "")
-	endpoint := startSiteManager(t, pki, authz.Config{Mode: authz.ModeDisabled})
-
-	other := newClientTestPKI(t, "")
-	certFile, keyFile, _ := other.issue(t, "caller", callerIdentity)
-	configureCaller(t, other.caFile, certFile, keyFile)
-
-	err := CreateSite(t.Context(), zerolog.Nop(), "a-uuid", "a-site", "a-provider", "an-org", endpoint)
-	assert.ErrorContains(t, err, "certificate signed by unknown authority")
+		err := CreateSite(t.Context(), zerolog.Nop(), "a-uuid", "a-site", "a-provider", "an-org", endpoint)
+		assert.ErrorContains(t, err, "certificate signed by unknown authority")
+	})
 }

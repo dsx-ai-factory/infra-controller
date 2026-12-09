@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,24 +126,55 @@ func (p *clientTestPKI) issue(t *testing.T, prefix, identity string) (certFile, 
 	return certFile, keyFile, pair
 }
 
-// restoreClient puts the package client's transport back after a test
-// replaces it, because ConfigureClient mutates shared state.
+// restoreClient puts the package client back after a test replaces it,
+// because ConfigureClient mutates shared state. The cleanup it returns does
+// the same, so this covers the tests that never reach it.
 func restoreClient(t *testing.T) {
 	t.Helper()
 
-	previous := siteManagerClient.client.Transport
-	t.Cleanup(func() { siteManagerClient.client.Transport = previous })
+	previousTransport := siteManagerClient.client.Transport
+	previousCheckRedirect := siteManagerClient.client.CheckRedirect
+	t.Cleanup(func() {
+		siteManagerClient.client.Transport = previousTransport
+		siteManagerClient.client.CheckRedirect = previousCheckRedirect
+	})
 }
 
-func TestClientOptionsConfigured(t *testing.T) {
-	assert.False(t, ClientOptions{}.Configured())
-	assert.True(t, ClientOptions{CAPath: "/etc/site-manager-ca/ca.crt"}.Configured())
-	assert.True(t, ClientOptions{ClientCertPath: "/etc/tls/tls.crt"}.Configured())
-	assert.True(t, ClientOptions{ClientKeyPath: "/etc/tls/tls.key"}.Configured())
+func TestClientOptions_Configured(t *testing.T) {
+	tests := []struct {
+		name    string
+		options ClientOptions
+		want    bool
+	}{
+		{
+			name: "nothing set",
+		},
+		{
+			name:    "only a CA",
+			options: ClientOptions{CAPath: "/etc/site-manager-ca/ca.crt"},
+			want:    true,
+		},
+		{
+			name:    "only a certificate",
+			options: ClientOptions{ClientCertPath: "/etc/tls/tls.crt"},
+			want:    true,
+		},
+		{
+			name:    "only a key",
+			options: ClientOptions{ClientKeyPath: "/etc/tls/tls.key"},
+			want:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.options.Configured())
+		})
+	}
 }
 
-func TestConfigureClientValidation(t *testing.T) {
-	pki := newClientTestPKI(t, "spiffe://nico.local/nico-rest/sa/nico-rest-api")
+func TestConfigureClient(t *testing.T) {
+	pki := newClientTestPKI(t, callerIdentity)
 
 	emptyBundle := filepath.Join(t.TempDir(), "empty.crt")
 	require.NoError(t, os.WriteFile(emptyBundle, []byte("not a certificate"), 0o600))
@@ -221,76 +253,146 @@ func TestConfigureClientValidation(t *testing.T) {
 			release()
 		})
 	}
-}
 
-// TestConfigureClientPresentsItsIdentity drives a real request through the
-// configured client, which is the only place the TLS settings take effect.
-func TestConfigureClientPresentsItsIdentity(t *testing.T) {
-	const identity = "spiffe://nico.local/nico-rest/sa/nico-rest-api"
-	pki := newClientTestPKI(t, identity)
-
-	var presented []string
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		presented = nil
-		for _, cert := range r.TLS.PeerCertificates {
-			for _, uri := range cert.URIs {
-				presented = append(presented, uri.String())
+	// Driving a real request through the configured client is the only place
+	// the TLS settings take effect.
+	t.Run("presents its identity to the endpoint", func(t *testing.T) {
+		var presented []string
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			presented = nil
+			for _, cert := range r.TLS.PeerCertificates {
+				for _, uri := range cert.URIs {
+					presented = append(presented, uri.String())
+				}
 			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		server.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.cert},
+			// Mirrors Site Manager, which requests a certificate without
+			// requiring one so unidentified callers still complete a handshake.
+			ClientAuth: tls.RequestClientCert,
+			ClientCAs:  pki.roots,
+			MinVersion: tls.VersionTLS12,
 		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	server.TLS = &tls.Config{
-		Certificates: []tls.Certificate{pki.cert},
-		// Mirrors Site Manager, which requests a certificate without
-		// requiring one so unidentified callers still complete a handshake.
-		ClientAuth: tls.RequestClientCert,
-		ClientCAs:  pki.roots,
-		MinVersion: tls.VersionTLS12,
-	}
-	server.StartTLS()
-	defer server.Close()
+		server.StartTLS()
+		defer server.Close()
 
-	restoreClient(t)
-	release, err := ConfigureClient(ClientOptions{
-		CAPath:         pki.caFile,
-		ClientCertPath: pki.certFile,
-		ClientKeyPath:  pki.keyFile,
+		restoreClient(t)
+		release, err := ConfigureClient(ClientOptions{
+			CAPath:         pki.caFile,
+			ClientCertPath: pki.certFile,
+			ClientKeyPath:  pki.keyFile,
+		})
+		require.NoError(t, err)
+		defer release()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+		require.NoError(t, err)
+		_, err = siteManagerClient.request(req, zerolog.Nop())
+		require.NoError(t, err, "the configured client must verify this server")
+
+		assert.Equal(t, []string{callerIdentity}, presented, "Site Manager must see the caller's SPIFFE identity")
 	})
-	require.NoError(t, err)
-	defer release()
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
-	require.NoError(t, err)
-	_, err = siteManagerClient.request(req, zerolog.Nop())
-	require.NoError(t, err, "the configured client must verify this server")
+	// Pointing the client at a server signed by a CA its bundle does not
+	// contain proves verification is really on.
+	t.Run("rejects an endpoint it cannot verify", func(t *testing.T) {
+		other := newClientTestPKI(t, "")
 
-	assert.Equal(t, []string{identity}, presented, "Site Manager must see the caller's SPIFFE identity")
-}
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		server.TLS = &tls.Config{Certificates: []tls.Certificate{other.cert}, MinVersion: tls.VersionTLS12}
+		server.StartTLS()
+		defer server.Close()
 
-// TestConfigureClientVerifiesTheEndpoint proves verification is really on, by
-// pointing the client at a server signed by a CA its bundle does not contain.
-func TestConfigureClientVerifiesTheEndpoint(t *testing.T) {
-	pki := newClientTestPKI(t, "spiffe://nico.local/nico-rest/sa/nico-rest-api")
-	other := newClientTestPKI(t, "")
+		restoreClient(t)
+		release, err := ConfigureClient(ClientOptions{
+			CAPath:         pki.caFile,
+			ClientCertPath: pki.certFile,
+			ClientKeyPath:  pki.keyFile,
+		})
+		require.NoError(t, err)
+		defer release()
 
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{other.cert}, MinVersion: tls.VersionTLS12}
-	server.StartTLS()
-	defer server.Close()
-
-	restoreClient(t)
-	release, err := ConfigureClient(ClientOptions{
-		CAPath:         pki.caFile,
-		ClientCertPath: pki.certFile,
-		ClientKeyPath:  pki.keyFile,
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+		require.NoError(t, err)
+		_, err = siteManagerClient.request(req, zerolog.Nop())
+		assert.ErrorContains(t, err, "certificate signed by unknown authority")
 	})
-	require.NoError(t, err)
-	defer release()
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
-	require.NoError(t, err)
-	_, err = siteManagerClient.request(req, zerolog.Nop())
-	assert.ErrorContains(t, err, "certificate signed by unknown authority")
+	// The CA bundle and the identity only take effect in a handshake, so a
+	// plaintext endpoint would reach Site Manager with neither.
+	t.Run("refuses a plaintext endpoint", func(t *testing.T) {
+		var reached bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reached = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		restoreClient(t)
+		release, err := ConfigureClient(ClientOptions{
+			CAPath:         pki.caFile,
+			ClientCertPath: pki.certFile,
+			ClientKeyPath:  pki.keyFile,
+		})
+		require.NoError(t, err)
+		defer release()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, strings.NewReader("{}"))
+		require.NoError(t, err)
+		_, err = siteManagerClient.request(req, zerolog.Nop())
+		assert.ErrorContains(t, err, "endpoint must use HTTPS")
+		assert.False(t, reached, "the request must not leave the client")
+	})
+
+	// Following one would present this caller's identity to whatever host the
+	// endpoint named, so the redirect is surfaced as the status it is.
+	t.Run("does not follow a redirect", func(t *testing.T) {
+		var paths []string
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			if r.URL.Path != "/elsewhere" {
+				http.Redirect(w, r, "/elsewhere", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		server.TLS = &tls.Config{Certificates: []tls.Certificate{pki.cert}, MinVersion: tls.VersionTLS12}
+		server.StartTLS()
+		defer server.Close()
+
+		restoreClient(t)
+		release, err := ConfigureClient(ClientOptions{
+			CAPath:         pki.caFile,
+			ClientCertPath: pki.certFile,
+			ClientKeyPath:  pki.keyFile,
+		})
+		require.NoError(t, err)
+		defer release()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+		require.NoError(t, err)
+		_, err = siteManagerClient.request(req, zerolog.Nop())
+		assert.ErrorContains(t, err, "status: 302")
+		assert.Equal(t, []string{"/"}, paths, "the redirect must not be followed")
+	})
+
+	// The client is shared, so a configured one that is released has to leave
+	// the next caller what it found.
+	t.Run("puts the client back when released", func(t *testing.T) {
+		restoreClient(t)
+
+		transport := siteManagerClient.client.Transport
+		release, err := ConfigureClient(ClientOptions{CAPath: pki.caFile})
+		require.NoError(t, err)
+		require.IsType(t, httpsOnlyTransport{}, siteManagerClient.client.Transport)
+		require.NotNil(t, siteManagerClient.client.CheckRedirect)
+
+		release()
+		assert.Equal(t, transport, siteManagerClient.client.Transport)
+		assert.Nil(t, siteManagerClient.client.CheckRedirect)
+	})
 }

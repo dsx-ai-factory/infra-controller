@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 global:
+  spiffe:
+    # -- Trust domain for generated workload SPIFFE identities. Both the Site
+    # Agent's own certificate and the bootstrap hook's derive from it, and each
+    # is authorized on the far side: nico-api checks the first, Site Manager the
+    # second. Overriding it here means overriding it there too.
+    trustDomain: nico.local
   image:
     repository: ""
     tag: ""
@@ -99,6 +105,26 @@ bootstrap:
   siteManager:
     address: nico-rest-site-manager.nico-rest:8100
     tlsSecret: site-manager-tls
+  # Client certificate the hook presents when it creates the Site.
+  clientCertificate:
+    enabled: true
+    secretName: nico-rest-site-agent-bootstrap-client-tls
+    # -- Shorter than the workload certificates
+    duration: 168h
+    renewBefore: 48h
+    # -- SPIFFE workload URI; empty derives it from the namespace and the hook's
+    # ServiceAccount. It must appear in nico-rest-site-manager's
+    # authorization.allowedIdentities, which derives the same trust domain
+    # default, so overriding global.spiffe.trustDomain there means overriding it
+    # here too.
+    spiffeID: ""
+    # -- Issuer for this one certificate, deliberately not global.certificate.issuerRef.
+    # Site Manager verifies callers against the CA that signs its own listener,
+    # which is the cloud-side nico-rest issuer
+    issuerRef:
+      kind: ClusterIssuer
+      name: nico-rest-ca-issuer
+      group: cert-manager.io
 
 envConfig:
   DEV_MODE: "true"

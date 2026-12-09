@@ -42,7 +42,11 @@ func (o ClientOptions) Configured() bool {
 // and, when an identity is configured, makes it present that identity. It
 // replaces the client's transport, so it has to run during startup, before
 // anything calls Site Manager. The returned function releases the certificate
-// watcher and idle connections; callers defer it.
+// watcher and idle connections and puts the client back as it was; callers
+// defer it.
+//
+// Two guards come with the verified transport: a request that is not HTTPS
+// is refused, and a redirect is returned with error.
 //
 // An empty o leaves the client unverified and unidentified.
 func ConfigureClient(o ClientOptions) (func(), error) {
@@ -83,11 +87,40 @@ func ConfigureClient(o ClientOptions) (func(), error) {
 		log.Warn().Msg("no client identity configured, Site Manager will see this caller as unidentified")
 	}
 
-	siteManagerClient.client.Transport = newTransport(tlsConfig)
+	previousTransport := siteManagerClient.client.Transport
+	previousCheckRedirect := siteManagerClient.client.CheckRedirect
+
+	siteManagerClient.client.Transport = httpsOnlyTransport{base: newTransport(tlsConfig)}
+	// Disallow redirects
+	siteManagerClient.client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
 	return func() {
 		release()
 		siteManagerClient.client.CloseIdleConnections()
+		siteManagerClient.client.Transport = previousTransport
+		siteManagerClient.client.CheckRedirect = previousCheckRedirect
 	}, nil
+}
+
+// httpsOnlyTransport refuses a request that is not HTTPS.
+type httpsOnlyTransport struct {
+	base http.RoundTripper
+}
+
+// RoundTrip implements http.RoundTripper as a wrapper that verifies the
+// scheme before invoking the base.
+func (t httpsOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "https" {
+		// A RoundTripper owns the body of every request it is handed, including
+		// one it refuses.
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, fmt.Errorf("the Site Manager endpoint must use HTTPS, got scheme %q", req.URL.Scheme)
+	}
+	return t.base.RoundTrip(req)
 }
 
 // newTransport returns the traced transport every Site Manager request goes

@@ -205,9 +205,10 @@ func TestNew(t *testing.T) {
 	}
 }
 
-// TestMiddleware checks each caller against both modes. AUDIT serves every
-// caller, so only the status of an ENFORCE deployment distinguishes them.
-func TestMiddleware(t *testing.T) {
+// TestAuthorizer_Middleware checks each caller against both modes. AUDIT
+// serves every caller, so only the status of an ENFORCE deployment
+// distinguishes them.
+func TestAuthorizer_Middleware(t *testing.T) {
 	ca := newTestCA(t)
 	otherCA := newTestCA(t)
 	caPath := ca.caFile(t)

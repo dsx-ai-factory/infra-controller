@@ -60,62 +60,80 @@ func parseAuthzConfig(t *testing.T) authz.Config {
 	return parsed
 }
 
-// TestCommandDefaultsToDisabledAuthorization pins the mode a deployment gets
-// when it sets no SITE_AUTH_ variables, such as the kustomize base. Every
-// other mode needs a client CA that such a deployment has never configured,
-// so any other default stops Site Manager from starting there.
-func TestCommandDefaultsToDisabledAuthorization(t *testing.T) {
-	unsetEnv(t, "SITE_AUTH_MODE", "SITE_AUTH_ALLOWED_IDENTITIES", "SITE_AUTH_CLIENT_CA_FILE")
-
-	parsed := parseAuthzConfig(t)
-	assert.Equal(t, authz.ModeDisabled, parsed.Mode)
-
-	authorizer, err := siteRouteIdentity(parsed)
-	require.NoError(t, err, "the default must not stop Site Manager from starting")
-	assert.Nil(t, authorizer, "the default must leave the Site routes unauthenticated")
-}
-
-// TestCommandRejectsEmptyAuthorizationMode covers the one way the flag default
-// can be lost: a SITE_AUTH_MODE that is set to nothing, which the flag reads as
-// a supplied empty value rather than an absent one. Resolving that to DISABLED
-// would serve the Site routes to anyone, so Site Manager must refuse to start.
-func TestCommandRejectsEmptyAuthorizationMode(t *testing.T) {
-	unsetEnv(t, "SITE_AUTH_ALLOWED_IDENTITIES", "SITE_AUTH_CLIENT_CA_FILE")
-	t.Setenv("SITE_AUTH_MODE", "")
-
-	parsed := parseAuthzConfig(t)
-	require.Empty(t, parsed.Mode, "an empty variable must reach the config empty, not as the flag default")
-
-	_, err := siteRouteIdentity(parsed)
-	assert.ErrorContains(t, err, "not a synonym for DISABLED")
-}
-
-// TestNewCommandAcceptsSentryDSN checks that existing invocations with the
-// deprecated --sentry-dsn flag still start. The flag only logs a warning.
-func TestNewCommandAcceptsSentryDSN(t *testing.T) {
-	// Outside a cluster the Action fails to build its Site CRD client instead
-	// of serving. The warning is logged before that.
-	t.Setenv("KUBERNETES_SERVICE_HOST", "")
-	t.Setenv("SENTRY_DSN", "")
-
-	var logs bytes.Buffer
-	previousLogger := log.Logger
-	log.Logger = zerolog.New(&logs)
-	t.Cleanup(func() { log.Logger = previousLogger })
-
-	cmd := NewCommand()
-	app := &cli.App{Name: cmd.Name, Flags: cmd.Flags, Action: cmd.Action}
-	err := app.RunContext(context.Background(), []string{"site-manager", "--sentry-dsn", "https://key@sentry.example/1"})
-	require.ErrorIs(t, err, rest.ErrNotInCluster)
-
-	var warnings []string
-	lines := bufio.NewScanner(&logs)
-	for lines.Scan() {
-		entry := map[string]any{}
-		require.NoError(t, json.Unmarshal(lines.Bytes(), &entry))
-		if entry[zerolog.LevelFieldName] == zerolog.LevelWarnValue {
-			warnings = append(warnings, entry[zerolog.MessageFieldName].(string))
-		}
+func TestNewCommand(t *testing.T) {
+	authorizationModes := []struct {
+		name string
+		// emptyMode sets SITE_AUTH_MODE to nothing rather than leaving it
+		// absent, which the flag reads as a supplied empty value.
+		emptyMode bool
+		wantMode  authz.Mode
+		wantError string
+	}{
+		{
+			// The mode a deployment gets when it sets no SITE_AUTH_
+			// variables, such as the kustomize base. Every other mode needs a
+			// client CA that such a deployment has never configured, so any
+			// other default stops Site Manager from starting there.
+			name:     "no authorization variables default to disabled",
+			wantMode: authz.ModeDisabled,
+		},
+		{
+			// The one way the flag default can be lost. Resolving an empty
+			// value to DISABLED would serve the Site routes to anyone, so
+			// Site Manager must refuse to start.
+			name:      "an empty authorization mode is rejected",
+			emptyMode: true,
+			wantError: "authorization mode must be",
+		},
 	}
-	assert.Equal(t, []string{"--sentry-dsn / SENTRY_DSN is deprecated and ignored"}, warnings)
+
+	for _, tt := range authorizationModes {
+		t.Run(tt.name, func(t *testing.T) {
+			unsetEnv(t, "SITE_AUTH_MODE", "SITE_AUTH_ALLOWED_IDENTITIES", "SITE_AUTH_CLIENT_CA_FILE")
+			if tt.emptyMode {
+				t.Setenv("SITE_AUTH_MODE", "")
+			}
+
+			parsed := parseAuthzConfig(t)
+			require.Equal(t, tt.wantMode, parsed.Mode, "the value the flag resolves to")
+
+			authorizer, err := siteRouteIdentity(parsed)
+			if tt.wantError != "" {
+				assert.ErrorContains(t, err, tt.wantError)
+				return
+			}
+			require.NoError(t, err, "the default must not stop Site Manager from starting")
+			assert.Nil(t, authorizer, "the default must leave the Site routes unauthenticated")
+		})
+	}
+
+	// Existing invocations with the deprecated --sentry-dsn flag must still
+	// start. The flag only logs a warning.
+	t.Run("the deprecated sentry dsn flag is accepted", func(t *testing.T) {
+		// Outside a cluster the Action fails to build its Site CRD client
+		// instead of serving. The warning is logged before that.
+		t.Setenv("KUBERNETES_SERVICE_HOST", "")
+		t.Setenv("SENTRY_DSN", "")
+
+		var logs bytes.Buffer
+		previousLogger := log.Logger
+		log.Logger = zerolog.New(&logs)
+		t.Cleanup(func() { log.Logger = previousLogger })
+
+		cmd := NewCommand()
+		app := &cli.App{Name: cmd.Name, Flags: cmd.Flags, Action: cmd.Action}
+		err := app.RunContext(context.Background(), []string{"site-manager", "--sentry-dsn", "https://key@sentry.example/1"})
+		require.ErrorIs(t, err, rest.ErrNotInCluster)
+
+		var warnings []string
+		lines := bufio.NewScanner(&logs)
+		for lines.Scan() {
+			entry := map[string]any{}
+			require.NoError(t, json.Unmarshal(lines.Bytes(), &entry))
+			if entry[zerolog.LevelFieldName] == zerolog.LevelWarnValue {
+				warnings = append(warnings, entry[zerolog.MessageFieldName].(string))
+			}
+		}
+		assert.Equal(t, []string{"--sentry-dsn / SENTRY_DSN is deprecated and ignored"}, warnings)
+	})
 }
