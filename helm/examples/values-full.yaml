@@ -286,6 +286,12 @@ nico-hardware-health:
   ## Keep replicas at 1 with it.
   shards: 1
 
+  ## Optional: hardware health settings as TOML text, mounted as a file.
+  ## Environment variables in `env` override the same keys.
+  # config: |
+  #   [collectors.telemetry]
+  #   fetch_interval = "5m"
+
   serviceMonitor:
     enabled: true
     interval: 30s

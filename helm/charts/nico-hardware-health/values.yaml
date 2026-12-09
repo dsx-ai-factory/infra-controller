@@ -40,6 +40,25 @@ replicas: 1
 ## use `kubectl scale` on the StatefulSet, change this value instead.
 shards: 1
 
+## Hardware health settings as TOML text, for example from --set-file. The chart
+## renders it into a ConfigMap, mounts it at /etc/nico-hardware-health/config.toml,
+## and passes that path to the service. Pods restart when the text changes.
+## Environment variables in `env`, including the chart defaults below, override
+## the same keys in this file, and a variable for a list setting replaces the
+## whole list. Empty renders no ConfigMap and passes no path. With config set,
+## the volume name hardware-health-config is reserved and extraVolumes must not use it.
+config: ""
+# config: |
+#   [collectors.telemetry]
+#   fetch_interval = "5m"
+#
+#   [sinks.otlp]
+#   enabled = true
+#
+#   [[sinks.otlp.targets]]
+#   endpoint = "http://<otlp-collector>:4317"
+#   queue_capacity = 2097152
+
 ## Must exceed hardware-health's `shutdown_timeout` (default 20s) so the pod
 ## exits on its own; 30s leaves 10s of headroom. Rendering fails when it does not
 ## exceed CARBIDE_HEALTH__SHUTDOWN_TIMEOUT (whole seconds only) or the 20s default.
