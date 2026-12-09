@@ -220,7 +220,8 @@ async fn handle_reconfigure_certificate_wait_for_complete(
             );
             finish_maintenance(switch_id, request, ctx, SwitchControllerState::Ready).await
         }
-        ConfigureSwitchCertificatePollOutcome::Failed(cause) => {
+        ConfigureSwitchCertificatePollOutcome::Failed(cause)
+        | ConfigureSwitchCertificatePollOutcome::Unknown(cause) => {
             finish_maintenance_with_error(
                 switch_id,
                 request,

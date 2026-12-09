@@ -2689,6 +2689,17 @@ async fn initialize_and_start_controllers<'a>(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
                 bmc_rotation_enabled: carbide_config.bmc_rotation_enabled,
+                nvos_prober: {
+                    let reachability = carbide_config
+                        .nvlink_config
+                        .as_ref()
+                        .map(|config| config.switch_reachability.clone())
+                        .unwrap_or_default();
+                    Arc::new(carbide_switch_controller::context::TcpNvosProber {
+                        port: reachability.nvos_port,
+                        timeout: reachability.probe_timeout,
+                    })
+                },
             }
             .into(),
         )

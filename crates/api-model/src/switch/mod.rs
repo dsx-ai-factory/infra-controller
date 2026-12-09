@@ -379,6 +379,20 @@ pub enum ConfiguringState {
     },
     ConfigureCertificate {
         configure_certificate: ConfigureCertificateState,
+        /// Failed install attempts so far; bounds bring-up retries.
+        #[serde(default)]
+        retry_count: u32,
+        /// Bring-up retry: don't resubmit before this time. Older replicas
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<DateTime<Utc>>,
+        /// Existing mTLS bindings were removed (or a job was submitted), so
+        /// installing certificates may not be skipped.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mtls_removed: bool,
+        /// When the job's status first became unreadable; bounds the wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unknown_since: Option<DateTime<Utc>>,
     },
     RotateOsPassword,
 }
@@ -1114,12 +1128,32 @@ mod tests {
         let state = SwitchControllerState::Configuring {
             config_state: ConfiguringState::ConfigureCertificate {
                 configure_certificate: ConfigureCertificateState::Start,
+                retry_count: 2,
+                retry_at: None,
+                mtls_removed: false,
+                unknown_since: None,
             },
         };
         let serialized = serde_json::to_string(&state).unwrap();
         assert_eq!(
             serialized,
-            "{\"state\":\"configuring\",\"config_state\":{\"ConfigureCertificate\":{\"configure_certificate\":\"Start\"}}}"
+            "{\"state\":\"configuring\",\"config_state\":{\"ConfigureCertificate\":{\"configure_certificate\":\"Start\",\"retry_count\":2}}}"
+        );
+        // States saved before retry_count existed still load.
+        assert_eq!(
+            serde_json::from_str::<SwitchControllerState>(
+                "{\"state\":\"configuring\",\"config_state\":{\"ConfigureCertificate\":{\"configure_certificate\":\"Start\"}}}"
+            )
+            .unwrap(),
+            SwitchControllerState::Configuring {
+                config_state: ConfiguringState::ConfigureCertificate {
+                    configure_certificate: ConfigureCertificateState::Start,
+                    retry_count: 0,
+                    retry_at: None,
+                    mtls_removed: false,
+                    unknown_since: None,
+                },
+            }
         );
         assert_eq!(
             serde_json::from_str::<SwitchControllerState>(&serialized).unwrap(),

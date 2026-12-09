@@ -19,6 +19,7 @@
 
 use carbide_secrets::credentials::{CredentialKey, Credentials};
 use carbide_uuid::switch::SwitchId;
+use chrono::{DateTime, Utc};
 use model::switch::{
     ConfigureCertificateState, ConfiguringState, DisableMtlsState, Switch, SwitchControllerState,
 };
@@ -67,7 +68,20 @@ pub async fn handle_configuring(
         }
         ConfiguringState::ConfigureCertificate {
             configure_certificate,
-        } => handle_configure_certificate(switch_id, state, ctx, configure_certificate).await,
+            retry_count,
+            retry_at,
+            mtls_removed,
+            unknown_since,
+        } => {
+            let progress = CertificateProgress {
+                retry_count,
+                retry_at,
+                mtls_removed,
+                unknown_since,
+            };
+            handle_configure_certificate(switch_id, state, ctx, configure_certificate, progress)
+                .await
+        }
         ConfiguringState::RotateOsPassword => {
             handle_rotate_os_password(switch_id, state, ctx).await
         }
@@ -355,13 +369,62 @@ async fn handle_disable_mtls(
     }
 }
 
-/// Where initial ingestion continues once mTLS removal is done or skipped.
-fn configure_certificate_start() -> SwitchControllerState {
+/// Failed certificate attempts after which the switch goes to `Error`.
+const MAX_CERTIFICATE_ATTEMPTS: u32 = 10;
+
+/// How long an unreadable certificate job status is tolerated before `Error`.
+const CERTIFICATE_STATUS_UNKNOWN_TIMEOUT: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Pause after a failed install before resubmitting.
+const CERTIFICATE_RETRY_DELAY: chrono::Duration = chrono::Duration::seconds(30);
+
+fn configure_certificate_state(
+    configure_certificate: ConfigureCertificateState,
+    retry_count: u32,
+    mtls_removed: bool,
+) -> SwitchControllerState {
     SwitchControllerState::Configuring {
         config_state: ConfiguringState::ConfigureCertificate {
-            configure_certificate: ConfigureCertificateState::Start,
+            configure_certificate,
+            retry_count,
+            retry_at: None,
+            mtls_removed,
+            unknown_since: None,
         },
     }
+}
+
+/// Persisted `ConfigureCertificate` bookkeeping besides the sub-state.
+struct CertificateProgress {
+    retry_count: u32,
+    retry_at: Option<DateTime<Utc>>,
+    mtls_removed: bool,
+    unknown_since: Option<DateTime<Utc>>,
+}
+
+fn certificate_wait_state(
+    job_id: &str,
+    retry_count: u32,
+    mtls_removed: bool,
+    unknown_since: Option<DateTime<Utc>>,
+) -> SwitchControllerState {
+    SwitchControllerState::Configuring {
+        config_state: ConfiguringState::ConfigureCertificate {
+            configure_certificate: ConfigureCertificateState::WaitForComplete {
+                job_id: job_id.to_string(),
+            },
+            retry_count,
+            retry_at: None,
+            mtls_removed,
+            unknown_since,
+        },
+    }
+}
+
+/// Where initial ingestion continues once mTLS removal is done or skipped.
+/// Persist that bindings were removed before the first install attempt.
+fn configure_certificate_start(mtls_removed: bool) -> SwitchControllerState {
+    configure_certificate_state(ConfigureCertificateState::Start, 0, mtls_removed)
 }
 
 async fn handle_disable_mtls_start(
@@ -375,7 +438,7 @@ async fn handle_disable_mtls_start(
 
     match start_disable_switch_mtls(switch_id, state, ctx).await? {
         StartDisableSwitchMtlsResult::Skipped => Ok(StateHandlerOutcome::transition(
-            configure_certificate_start(),
+            configure_certificate_start(false),
         )),
         StartDisableSwitchMtlsResult::EarlyTransition(outcome) => Ok(outcome),
         StartDisableSwitchMtlsResult::JobStarted(job_id) => Ok(StateHandlerOutcome::transition(
@@ -401,7 +464,7 @@ async fn handle_disable_mtls_wait_for_complete(
                 "Switch: existing mTLS bindings disabled",
             );
             Ok(StateHandlerOutcome::transition(
-                configure_certificate_start(),
+                configure_certificate_start(true),
             ))
         }
         // Certificate configuration is deliberately not attempted: it would
@@ -425,13 +488,34 @@ async fn handle_configure_certificate(
     state: &mut Switch,
     ctx: &mut StateHandlerContext<'_, SwitchStateHandlerContextObjects>,
     configure_certificate: ConfigureCertificateState,
+    progress: CertificateProgress,
 ) -> Result<StateHandlerOutcome<SwitchControllerState>, StateHandlerError> {
+    let CertificateProgress {
+        retry_count,
+        retry_at,
+        mtls_removed,
+        unknown_since,
+    } = progress;
     match configure_certificate {
         ConfigureCertificateState::Start => {
-            handle_configure_certificate_start(switch_id, state, ctx).await
+            if let Some(retry_at) = retry_at.filter(|retry_at| Utc::now() < *retry_at) {
+                return Ok(StateHandlerOutcome::wait(format!(
+                    "retrying certificate configuration after {retry_at}"
+                )));
+            }
+            handle_configure_certificate_start(switch_id, state, ctx, retry_count, mtls_removed)
+                .await
         }
         ConfigureCertificateState::WaitForComplete { job_id } => {
-            handle_configure_certificate_wait_for_complete(switch_id, ctx, &job_id).await
+            handle_configure_certificate_wait_for_complete(
+                switch_id,
+                ctx,
+                &job_id,
+                retry_count,
+                mtls_removed,
+                unknown_since,
+            )
+            .await
         }
     }
 }
@@ -499,6 +583,8 @@ async fn handle_configure_certificate_start(
     switch_id: &SwitchId,
     state: &Switch,
     ctx: &mut StateHandlerContext<'_, SwitchStateHandlerContextObjects>,
+    retry_count: u32,
+    mtls_removed: bool,
 ) -> Result<StateHandlerOutcome<SwitchControllerState>, StateHandlerError> {
     if let Some(outcome) = ensure_certificate_operation_credentials(switch_id, state, ctx).await? {
         return Ok(outcome);
@@ -509,17 +595,23 @@ async fn handle_configure_certificate_start(
         state,
         ctx,
         None,
-        ConfigureSwitchCertificateMode::BringUp,
+        // Once bindings are removed or a job was submitted, restoration is
+        // mandatory and must not be skipped.
+        if mtls_removed || retry_count > 0 {
+            ConfigureSwitchCertificateMode::BringUpRetry
+        } else {
+            ConfigureSwitchCertificateMode::BringUp
+        },
     )
     .await?
     {
         StartConfigureSwitchCertificateResult::EarlyTransition(outcome) => Ok(outcome),
         StartConfigureSwitchCertificateResult::JobStarted(job_id) => Ok(
-            StateHandlerOutcome::transition(SwitchControllerState::Configuring {
-                config_state: ConfiguringState::ConfigureCertificate {
-                    configure_certificate: ConfigureCertificateState::WaitForComplete { job_id },
-                },
-            }),
+            StateHandlerOutcome::transition(configure_certificate_state(
+                ConfigureCertificateState::WaitForComplete { job_id },
+                retry_count,
+                mtls_removed,
+            )),
         ),
     }
 }
@@ -528,6 +620,9 @@ async fn handle_configure_certificate_wait_for_complete(
     switch_id: &SwitchId,
     ctx: &mut StateHandlerContext<'_, SwitchStateHandlerContextObjects>,
     job_id: &str,
+    retry_count: u32,
+    mtls_removed: bool,
+    unknown_since: Option<DateTime<Utc>>,
 ) -> Result<StateHandlerOutcome<SwitchControllerState>, StateHandlerError> {
     match poll_configure_switch_certificate_job(switch_id, ctx, job_id).await? {
         crate::certificate::ConfigureSwitchCertificatePollOutcome::Completed => {
@@ -543,17 +638,79 @@ async fn handle_configure_certificate_wait_for_complete(
             ))
         }
         // Initial ingestion has removed mTLS bindings by this point, so a failed
-        // install leaves the switch without the required mTLS.
-        crate::certificate::ConfigureSwitchCertificatePollOutcome::Failed(cause) => Ok(
-            StateHandlerOutcome::transition(SwitchControllerState::Error {
-                cause: format!(
-                    "Switch {switch_id}: certificate configuration failed; \
-                     mTLS restoration is incomplete: {cause}"
-                ),
-            }),
-        ),
-        crate::certificate::ConfigureSwitchCertificatePollOutcome::InProgress => Ok(
-            StateHandlerOutcome::wait(format!("switch certificate job {job_id} in progress")),
-        ),
+        // install leaves the switch without the required mTLS. NVOS may still be
+        // booting, so resubmit until the attempt budget is spent.
+        crate::certificate::ConfigureSwitchCertificatePollOutcome::Failed(cause) => {
+            let attempts = retry_count + 1;
+            if attempts >= MAX_CERTIFICATE_ATTEMPTS {
+                return Ok(StateHandlerOutcome::transition(
+                    SwitchControllerState::Error {
+                        cause: format!(
+                            "Switch {switch_id}: certificate configuration failed after \
+                             {attempts} attempts; mTLS restoration is incomplete: {cause}"
+                        ),
+                    },
+                ));
+            }
+            tracing::warn!(
+                %job_id,
+                switch_id = ?switch_id,
+                attempts,
+                %cause,
+                "Switch: certificate configuration failed; retrying",
+            );
+            Ok(StateHandlerOutcome::transition(
+                SwitchControllerState::Configuring {
+                    config_state: ConfiguringState::ConfigureCertificate {
+                        configure_certificate: ConfigureCertificateState::Start,
+                        retry_count: attempts,
+                        retry_at: Some(Utc::now() + CERTIFICATE_RETRY_DELAY),
+                        mtls_removed: true,
+                        unknown_since: None,
+                    },
+                },
+            ))
+        }
+        // The job may still be running, so keep its ID rather than resubmit.
+        // A job that stays unreadable (e.g. RMS lost it) ends in `Error`;
+        // a ReconfigureCertificate maintenance request recovers from there.
+        crate::certificate::ConfigureSwitchCertificatePollOutcome::Unknown(cause) => {
+            tracing::warn!(%job_id, %switch_id, %cause, "Switch: certificate job status unknown");
+            let Some(since) = unknown_since else {
+                return Ok(StateHandlerOutcome::transition(certificate_wait_state(
+                    job_id,
+                    retry_count,
+                    mtls_removed,
+                    Some(Utc::now()),
+                )));
+            };
+            if Utc::now() - since >= CERTIFICATE_STATUS_UNKNOWN_TIMEOUT {
+                return Ok(StateHandlerOutcome::transition(
+                    SwitchControllerState::Error {
+                        cause: format!(
+                            "Switch {switch_id}: status of certificate job {job_id} unavailable \
+                             since {since}; mTLS restoration may be incomplete: {cause}"
+                        ),
+                    },
+                ));
+            }
+            Ok(StateHandlerOutcome::wait(format!(
+                "switch certificate job {job_id} status unknown: {cause}"
+            )))
+        }
+        crate::certificate::ConfigureSwitchCertificatePollOutcome::InProgress => {
+            if unknown_since.is_some() {
+                // Status is readable again; reset the unknown-status clock.
+                return Ok(StateHandlerOutcome::transition(certificate_wait_state(
+                    job_id,
+                    retry_count,
+                    mtls_removed,
+                    None,
+                )));
+            }
+            Ok(StateHandlerOutcome::wait(format!(
+                "switch certificate job {job_id} in progress"
+            )))
+        }
     }
 }

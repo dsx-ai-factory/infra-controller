@@ -108,6 +108,7 @@ fn switch_services(
         bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
         bmc_rotation_gate: RotationGate::new_for_family(CredentialRotationType::Bmc),
         bmc_rotation_enabled,
+        nvos_prober: crate::common::reachable_prober(),
     }
 }
 

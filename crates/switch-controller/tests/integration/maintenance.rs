@@ -160,6 +160,7 @@ fn services_without_component_manager(env: &ControllerEnv) -> SwitchStateHandler
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     }
 }
 
@@ -176,6 +177,7 @@ async fn services_with_component_manager(env: &ControllerEnv) -> SwitchStateHand
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     }
 }
 

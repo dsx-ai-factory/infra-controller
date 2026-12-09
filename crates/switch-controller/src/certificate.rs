@@ -37,13 +37,19 @@ pub enum ConfigureSwitchCertificateMode {
     BringUp,
     /// During `Maintenance`: fail when prerequisites are absent.
     Reconfigure,
+    /// Bring-up resubmission after a failed job: skipping would leave mTLS
+    /// unrestored, so absent prerequisites fail.
+    BringUpRetry,
 }
 
 /// Outcome of polling a switch certificate configuration job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigureSwitchCertificatePollOutcome {
     Completed,
+    /// RMS reported the job as failed.
     Failed(String),
+    /// The status could not be read, so the job may still be running.
+    Unknown(String),
     InProgress,
 }
 
@@ -101,6 +107,11 @@ pub async fn start_configure_switch_certificate(
     domain_name: Option<&str>,
     mode: ConfigureSwitchCertificateMode,
 ) -> Result<StartConfigureSwitchCertificateResult, StateHandlerError> {
+    let context = match mode {
+        ConfigureSwitchCertificateMode::BringUpRetry => "certificate configuration retry",
+        _ => "certificate reconfiguration",
+    };
+
     if state.rack_id.is_none() {
         return Ok(match mode {
             ConfigureSwitchCertificateMode::BringUp => {
@@ -116,11 +127,12 @@ pub async fn start_configure_switch_certificate(
                     ),
                 )
             }
-            ConfigureSwitchCertificateMode::Reconfigure => {
+            ConfigureSwitchCertificateMode::Reconfigure
+            | ConfigureSwitchCertificateMode::BringUpRetry => {
                 StartConfigureSwitchCertificateResult::EarlyTransition(
                     StateHandlerOutcome::transition(model::switch::SwitchControllerState::Error {
                         cause: format!(
-                            "Switch {switch_id} certificate reconfiguration: switch has no rack association"
+                            "Switch {switch_id} {context}: switch has no rack association"
                         ),
                     }),
                 )
@@ -138,6 +150,11 @@ pub async fn start_configure_switch_certificate(
                 config_state: ConfiguringState::RotateOsPassword,
             },
             ConfigureSwitchCertificateMode::Reconfigure => SwitchControllerState::Ready,
+            ConfigureSwitchCertificateMode::BringUpRetry => SwitchControllerState::Error {
+                cause: format!(
+                    "Switch {switch_id} {context}: no certificate services to configure"
+                ),
+            },
         };
 
         return Ok(StartConfigureSwitchCertificateResult::EarlyTransition(
@@ -160,11 +177,12 @@ pub async fn start_configure_switch_certificate(
                     ),
                 )
             }
-            ConfigureSwitchCertificateMode::Reconfigure => {
+            ConfigureSwitchCertificateMode::Reconfigure
+            | ConfigureSwitchCertificateMode::BringUpRetry => {
                 StartConfigureSwitchCertificateResult::EarlyTransition(
                     StateHandlerOutcome::transition(model::switch::SwitchControllerState::Error {
                         cause: format!(
-                            "Switch {switch_id} certificate reconfiguration: component manager not configured"
+                            "Switch {switch_id} {context}: component manager not configured"
                         ),
                     }),
                 )
@@ -199,6 +217,15 @@ pub async fn start_configure_switch_certificate(
         }
     };
 
+    // Bring-up only: NVOS may still be booting.
+    if mode != ConfigureSwitchCertificateMode::Reconfigure
+        && let Err(reason) = ctx.services.nvos_prober.probe(endpoint.nvos_ip).await
+    {
+        return Ok(StartConfigureSwitchCertificateResult::EarlyTransition(
+            StateHandlerOutcome::wait(format!("waiting for NVOS to be reachable: {reason}")),
+        ));
+    }
+
     let job_id = component_manager
         .configure_switch_certificate(&endpoint, domain_name, Some(&services))
         .await
@@ -226,7 +253,7 @@ pub async fn poll_configure_switch_certificate_job(
     job_id: &str,
 ) -> Result<ConfigureSwitchCertificatePollOutcome, StateHandlerError> {
     let Some(component_manager) = ctx.services.component_manager.as_ref() else {
-        return Ok(ConfigureSwitchCertificatePollOutcome::Failed(
+        return Ok(ConfigureSwitchCertificatePollOutcome::Unknown(
             "component manager is not configured while waiting for switch certificate job"
                 .to_string(),
         ));
@@ -238,7 +265,7 @@ pub async fn poll_configure_switch_certificate_job(
     {
         Ok(status) => status,
         Err(error @ ComponentManagerError::NotFound(_)) => {
-            return Ok(ConfigureSwitchCertificatePollOutcome::Failed(
+            return Ok(ConfigureSwitchCertificatePollOutcome::Unknown(
                 error.to_string(),
             ));
         }
