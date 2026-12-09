@@ -2274,14 +2274,95 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 	}
 
+	// A reboot leaves the Instance's Ethernet Interfaces, SSH Key Groups, InfiniBand
+	// Interfaces, SpectrumX Attachments, NVLink Interfaces and DPU Extension Service
+	// Deployments untouched. Load them before starting the transaction so pure reads stay
+	// out of the workflow-spanning transaction and any read failure stops before Core
+	// reboots the Machine.
+	ifcDAO := cdbm.NewInterfaceDAO(uih.dbSession)
+	retifc, _, err := ifcDAO.GetAll(
+		ctx,
+		nil,
+		cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+		cdbp.PageInput{
+			OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
+			Limit:   cutil.GetPtr(cdbp.TotalLimit),
+		},
+		[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
+	)
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving Instance Subnets Details from DB")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance Subnets for Instance", nil)
+	}
+
+	skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
+	skgias, _, err := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+		SiteIDs:     []uuid.UUID{instance.Site.ID},
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving ssh key group instance association Details from DB")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
+	}
+
+	dbskgs := make([]cdbm.SSHKeyGroup, 0, len(skgias))
+	for _, skgia := range skgias {
+		dbskgs = append(dbskgs, *skgia.SSHKeyGroup)
+	}
+
+	ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
+	ibIfcs, _, err := ibifcDAO.GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.InfiniBandPartitionRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving InfiniBand Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance InfiniBand Interfaces for Instance", nil)
+	}
+
+	sxaDAO := cdbm.NewSpectrumXAttachmentDAO(uih.dbSession)
+	sxas, _, err := sxaDAO.GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.SpectrumXPartitionRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving SpectrumX Attachments for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance", nil)
+	}
+
+	nvlDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
+	nvlIfcs, _, err := nvlDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, nil)
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving NVLink Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance NVLink interfaces for Instance", nil)
+	}
+
+	desdDAO := cdbm.NewDpuExtensionServiceDeploymentDAO(uih.dbSession)
+	desds, _, err := desdDAO.GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.DpuExtensionServiceDeploymentOrderByDefault, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.DpuExtensionServiceRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving DPU Extension Service Deployments for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service Deployments for instance", nil)
+	}
+
 	// Values populated inside the transaction closure that are needed for the response.
 	var ui *cdbm.Instance
-	var retifc []cdbm.Interface
-	var dbskgs []cdbm.SSHKeyGroup
 	var ssds []cdbm.StatusDetail
-	reqCtx := ctx
 
-	// timeoutResp lets the closure signal a post-rollback handler — the
+	// timeoutResp lets the closure signal a post-rollback handler. The
 	// TerminateWorkflow call has to run after the closure returns so that
 	// the DB tx unwinds before we make the second remote call. nil means
 	// no timeout occurred and the normal flow continues.
@@ -2327,38 +2408,6 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		if serr != nil {
 			logger.Error().Err(serr).Msg("error creating Status Detail DB entry")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for Instance reboot", nil)
-		}
-
-		// Get the instance subnets record from the db
-		ifcDAO := cdbm.NewInterfaceDAO(uih.dbSession)
-		retifc, _, derr = ifcDAO.GetAll(
-			ctx,
-			tx,
-			cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
-			cdbp.PageInput{
-				OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
-				Limit:   cutil.GetPtr(cdbp.TotalLimit),
-			},
-			[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
-		)
-		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving Instance Subnets Details from DB")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Instance Subnets for Instance", nil)
-		}
-
-		// Get the ssh key group instance associations record from the db
-		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
-		skgias, _, derr := skgiaDAO.GetAll(ctx, tx, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
-			SiteIDs:     []uuid.UUID{instance.Site.ID},
-			InstanceIDs: []uuid.UUID{instance.ID},
-		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
-		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving ssh key group instance association Details from DB")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
-		}
-
-		for _, skgia := range skgias {
-			dbskgs = append(dbskgs, *skgia.SSHKeyGroup)
 		}
 
 		// Get status details
@@ -2435,61 +2484,10 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return timeoutResp()
 	}
 
-	// A reboot leaves the Instance's InfiniBand Interfaces, SpectrumX Attachments,
-	// NVLink Interfaces and DPU Extension Service Deployments untouched, so load them
-	// rather than returning empty arrays that contradict the GET immediately afterward.
-	ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
-	ibIfcs, _, ibErr := ibifcDAO.GetAll(reqCtx, nil, cdbm.InfiniBandInterfaceFilterInput{
-		InstanceIDs: []uuid.UUID{ui.ID},
-	}, cdbp.PageInput{
-		OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
-		Limit:   cutil.GetPtr(cdbp.TotalLimit),
-	}, []string{cdbm.InfiniBandPartitionRelationName})
-	if ibErr != nil {
-		logger.Error().Err(ibErr).Msg("error retrieving InfiniBand Interfaces for rebooted Instance")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance InfiniBand Interfaces for Instance", nil)
-	}
-
-	sxaDAO := cdbm.NewSpectrumXAttachmentDAO(uih.dbSession)
-	sxas, _, serr := sxaDAO.GetAll(reqCtx, nil, cdbm.SpectrumXAttachmentFilterInput{
-		InstanceIDs: []uuid.UUID{ui.ID},
-	}, cdbp.PageInput{
-		OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
-		Limit:   cutil.GetPtr(cdbp.TotalLimit),
-	}, []string{cdbm.SpectrumXPartitionRelationName})
-	if serr != nil {
-		logger.Error().Err(serr).Msg("error retrieving SpectrumX Attachments for rebooted Instance")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance", nil)
-	}
-
-	nvlDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
-	nvlIfcs, _, nvlErr := nvlDAO.GetAll(reqCtx, nil, cdbm.NVLinkInterfaceFilterInput{
-		InstanceIDs: []uuid.UUID{ui.ID},
-	}, cdbp.PageInput{
-		OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByCreated, Order: cdbp.OrderAscending},
-		Limit:   cutil.GetPtr(cdbp.TotalLimit),
-	}, nil)
-	if nvlErr != nil {
-		logger.Error().Err(nvlErr).Msg("error retrieving NVLink Interfaces for rebooted Instance")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance NVLink interfaces for Instance", nil)
-	}
-
-	desdDAO := cdbm.NewDpuExtensionServiceDeploymentDAO(uih.dbSession)
-	desds, _, desdErr := desdDAO.GetAll(reqCtx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{
-		InstanceIDs: []uuid.UUID{ui.ID},
-	}, cdbp.PageInput{
-		OrderBy: &cdbp.OrderBy{Field: cdbm.DpuExtensionServiceDeploymentOrderByDefault, Order: cdbp.OrderAscending},
-		Limit:   cutil.GetPtr(cdbp.TotalLimit),
-	}, []string{cdbm.DpuExtensionServiceRelationName})
-	if desdErr != nil {
-		logger.Error().Err(desdErr).Msg("error retrieving DPU Extension Service Deployments for rebooted Instance")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service Deployments for instance", nil)
-	}
-
 	// Create response
 	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, ibIfcs, sxas, desds, nvlIfcs, dbskgs, ssds)
 	if ui.NetworkSecurityGroupID == nil {
-		err = AttachVpcNsgPropagationDetailsToApiInstance(c, reqCtx, logger, uih.dbSession, ui, retifc, apiInstance)
+		err = AttachVpcNsgPropagationDetailsToApiInstance(c, ctx, logger, uih.dbSession, ui, retifc, apiInstance)
 		if err != nil {
 			logger.Error().Err(err).Msg("failed to attach VPC NSG propagation details to rebooted Instance response")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC NSG propagation details for Instance", nil)

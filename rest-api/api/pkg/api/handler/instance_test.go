@@ -6097,6 +6097,14 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		respSecondaryVpcIDs []string
 	}
 
+	mcEthPageBoundary := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	require.NotNil(t, mcEthPageBoundary)
+	instEthPageBoundary := testInstanceBuildInstance(t, dbSession, "test-instance-eth-page-boundary", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcEthPageBoundary.ID), &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
+	for range cdbp.DefaultLimit {
+		testInstanceBuildInstanceInterface(t, dbSession, instEthPageBoundary.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusDeleting)
+	}
+	readyEthIfcAfterPage := testInstanceBuildInstanceInterface(t, dbSession, instEthPageBoundary.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusReady)
+
 	mcRebootAllChildren := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
 	require.NotNil(t, mcRebootAllChildren)
 	instRebootAllChildren := testInstanceBuildInstance(t, dbSession, "test-instance-reboot-all-children", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcRebootAllChildren.ID), &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
@@ -9878,6 +9886,25 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					assert.Equal(t, skg1.ID.String(), rst.SSHKeyGroups[0].ID)
 				},
 			},
+		},
+		{
+			name:   "omitted interfaces preserves Ready Ethernet Interface after a full page of Deleting entries",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name: cutil.GetPtr("test-instance-eth-page-boundary-renamed"),
+				},
+				reqInstance: instEthPageBoundary.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusOK,
+				checkResponse: func(t *testing.T, rst *model.APIInstance) {
+					require.Len(t, rst.Interfaces, cdbp.DefaultLimit+1)
+					assert.Equal(t, readyEthIfcAfterPage.ID.String(), rst.Interfaces[cdbp.DefaultLimit].ID)
+					assert.Equal(t, cdbm.InterfaceStatusReady, rst.Interfaces[cdbp.DefaultLimit].Status)
+				},
+			},
+			verifySiteControllerRequest: true,
 		},
 	}
 	for _, tt := range tests {
