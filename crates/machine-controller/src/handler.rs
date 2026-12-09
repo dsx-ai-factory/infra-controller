@@ -925,6 +925,43 @@ impl MachineStateHandler {
     ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
         let mh_state = mh_snapshot.managed_state.clone();
 
+        if mh_snapshot.host_snapshot.decommission_requested
+            && mh_snapshot.instance.is_none()
+            && !matches!(
+                mh_state,
+                ManagedHostState::ForceDeletion | ManagedHostState::Decommissioning { .. }
+            )
+        {
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
+            db::machine::clear_decommission_requested(&mut txn, *host_machine_id).await?;
+            // Takeover replaces an active reset. A queued reset can still interrupt cleanup.
+            if mh_snapshot
+                .host_snapshot
+                .reset_requested
+                .as_ref()
+                .is_some_and(|request| request.started_at.is_some())
+            {
+                db::machine::clear_managed_host_reset_request(&mut txn, host_machine_id, false)
+                    .await?;
+            }
+            // An existing failure would return the host to Failed on the next iteration.
+            db::machine::clear_failure_details(host_machine_id, &mut txn).await?;
+            for dpu in &mh_snapshot.dpu_snapshots {
+                db::machine::clear_failure_details(&dpu.id, &mut txn).await?;
+            }
+            return Ok(
+                StateHandlerOutcome::transition(ManagedHostState::Decommissioning {
+                    decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+                })
+                .with_txn(txn),
+            );
+        }
+
         // If it's been more than 5 minutes since DPU reported status, consider it unhealthy
         for dpu_snapshot in &mh_snapshot.dpu_snapshots {
             if let Some(dpu_health) = dpu_snapshot.dpu_agent_health_report() {
@@ -1390,36 +1427,6 @@ impl MachineStateHandler {
                 if let Some(outcome) = maintenance::maintenance_transition_if_requested(mh_snapshot)
                 {
                     return Ok(outcome);
-                }
-
-                // Health and maintenance handling take precedence. A pending request is cleared
-                // in the same transaction that enters Decommissioning. If an instance exists, the
-                // request stays pending and the instance path runs. Decommission then starts after
-                // the instance is released and cleaned up.
-                if mh_snapshot.host_snapshot.decommission_requested {
-                    if let Some(instance) = mh_snapshot.instance.as_ref() {
-                        tracing::warn!(
-                            %host_machine_id,
-                            instance_id = %instance.id,
-                            "Deferring decommission while an instance exists",
-                        );
-                    } else {
-                        let mut txn = ctx
-                            .services
-                            .db_pool
-                            .txn_begin()
-                            .await
-                            .map_err(StateHandlerError::from_transaction)?;
-                        db::machine::clear_decommission_requested(&mut txn, *host_machine_id)
-                            .await?;
-                        return Ok(StateHandlerOutcome::transition(
-                            ManagedHostState::Decommissioning {
-                                decommissioning_state:
-                                    DecommissioningState::SuppressingSiteExplorer,
-                            },
-                        )
-                        .with_txn(txn));
-                    }
                 }
 
                 // An already-committed instance wins before disruptive boot
@@ -4049,14 +4056,13 @@ impl StateHandler for MachineStateHandler {
             continue_state_machine,
             msg,
         } = match mh_snapshot.host_snapshot.state.value {
-            // A pending maintenance request takes precedence over power-manager
+            // Pending decommission and maintenance requests take precedence over power-manager
             // handling: `handle_power` can return `continue_state_machine = false`
             // (e.g. desired state Off), which would keep `attempt_state_transition`
-            // -- and therefore `maintenance_transition_if_requested` -- from ever
-            // running, starving the queued operation. Skipping power handling here
-            // lets the request reach the Maintenance transition.
+            // from consuming the request.
             ManagedHostState::Ready
                 if self.power_options_config.enabled
+                    && !mh_snapshot.host_snapshot.decommission_requested
                     && mh_snapshot
                         .host_snapshot
                         .machine_maintenance_requested
