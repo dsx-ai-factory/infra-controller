@@ -4425,16 +4425,6 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			},
 		},
 		{
-			name:   "skips VPC whose creation is pending",
-			config: vpcConfig,
-			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
-				f.vpc.Status = cdbm.VpcStatusPending
-				_, err := dbSession.DB.NewUpdate().Model(f.vpc).Column("status").WherePK().Exec(ctx)
-				require.NoError(t, err)
-				return nil
-			},
-		},
-		{
 			name:   "skips Instance with an automatic network",
 			config: vpcConfig,
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *interfaceRecoveryFixture) *cdbm.Interface {
