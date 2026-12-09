@@ -7521,7 +7521,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.2#7369ae18c6756b8f822213233524a78a37e88932"
 dependencies = [
  "chrono",
  "clap",
