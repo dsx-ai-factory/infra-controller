@@ -227,7 +227,7 @@ The accept request can fail for these other reasons:
 |-------|-------|------------|
 | `404 Org does not have tenant` | The org in the request has no tenant | Confirm that the request targets the invited org. Check `api.org` in the config file and any `NICO_ORG` or `--org` override. Use that org's config and credentials to run `nicocli tenant current`, then retry acceptance |
 | `400 Tenant in org does not match tenant in TenantAccount` | The request reached a tenant that does not match the invitation | Accept with the invited tenant's config file, or pass `--org "<tenant-org>"` before `tenant-account` using an identity with `TENANT_ADMIN` in that org |
-| `403 User does not have Tenant Admin role with org` or `403 User does not have Provider Admin or Tenant Admin role with org` | The caller lacks `TENANT_ADMIN` in the request org | Confirm the request targets the invited org. Grant `TENANT_ADMIN` in that org if needed, then log in again |
+| `403 User does not have Tenant Admin role with org` or `403 User does not have Provider Admin or Tenant Admin role with org` | The caller lacks `TENANT_ADMIN` in the request org | Confirm the request targets the invited org. Grant `TENANT_ADMIN` in that org if needed, then log in again. If the config file sets `auth.token`, mint a new token or remove `auth.token`, because OIDC login does not replace a token issued before the grant |
 
 ### Granting Targeted Instance Creation
 
@@ -1094,10 +1094,10 @@ The tenant org needs a tenant from Step 1, and the account must be in `Invited` 
 
 ```bash
 # Find the invitation
-nicocli tenant-account list --tenant-id <tenant-uuid>
+nicocli --config ~/.nico/<tenant-org>.yaml tenant-account list --tenant-id <tenant-uuid>
 
 # Accept it
-nicocli tenant-account update --data '{}' <account-id>
+nicocli --config ~/.nico/<tenant-org>.yaml tenant-account update --data '{}' <account-id>
 ```
 
 ### Step 4: Create Compute Allocation (Provider Admin)
