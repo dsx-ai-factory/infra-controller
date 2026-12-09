@@ -220,11 +220,16 @@ impl SiteExplorationMetrics {
     pub(crate) fn record_endpoint_index_load(
         &mut self,
         load: explored_endpoint_index::LoadMetrics,
+        report_load_duration: Duration,
+        explored_endpoint_count: usize,
     ) {
-        self.record_phase_latency("update_explored_endpoints_load", load.load_duration);
+        self.record_phase_latency(
+            "update_explored_endpoints_load",
+            load.segment_load_duration + report_load_duration,
+        );
         self.record_update_explored_endpoints_count(
             "explored_endpoints_loaded",
-            load.explored_endpoint_count,
+            explored_endpoint_count,
         );
         self.record_phase_latency(
             "update_explored_endpoints_interface_load",

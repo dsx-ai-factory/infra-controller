@@ -37,19 +37,16 @@ use crate::{
 
 /// Measurements collected while loading and building the endpoint index.
 pub(crate) struct LoadMetrics {
-    pub(crate) load_duration: Duration,
+    pub(crate) segment_load_duration: Duration,
     pub(crate) interface_load_duration: Duration,
     pub(crate) build_index_duration: Duration,
-    pub(crate) explored_endpoint_count: usize,
     pub(crate) scannable_interface_count: usize,
     pub(crate) missing_expected_machine_count: usize,
 }
 
-/// An index into explored endpoints, allowing looking up expected endpoints by their MAC address,
-/// and by the IP address of the explored endpoint, if one was found.
+/// Indexes scannable interfaces and expected entities by BMC IP and MAC address.
 pub struct ExploredEndpointIndex {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
-    explored_endpoints: HashMap<IpAddr, ExploredEndpoint>,
     expected: HashMap<MacAddress, ExpectedEntity>,
     expected_bmc_macs: HashSet<MacAddress>,
 
@@ -61,12 +58,12 @@ pub struct ExploredEndpointIndex {
 }
 
 impl ExploredEndpointIndex {
-    /// Loads explored endpoints and scannable interfaces after reservation preallocation.
+    /// Loads scannable interfaces after reservation preallocation.
     pub(crate) async fn load(
         database_connection: &PgPool,
         expected: ExpectedInventory,
     ) -> SiteExplorerResult<(Self, LoadMetrics)> {
-        let load_start = Instant::now();
+        let segment_load_start = Instant::now();
 
         let underlay_segments = db::network_segment::list_segment_ids(
             database_connection,
@@ -81,9 +78,7 @@ impl ExploredEndpointIndex {
             Some(NetworkSegmentType::HostInband),
         )
         .await?;
-        let explored_endpoints = db::explored_endpoints::find_all(database_connection).await?;
-        let load_duration = load_start.elapsed();
-        let explored_endpoint_count = explored_endpoints.len();
+        let segment_load_duration = segment_load_start.elapsed();
 
         let expected_count = expected.machines.len();
         let expected_host_bmc_macs = expected
@@ -180,7 +175,7 @@ impl ExploredEndpointIndex {
         let scannable_interface_count = scannable_interfaces.len();
 
         // Start an index of all scannable interfaces, expected machines, expected power shelves, and expected switches.
-        let index = ExploredEndpointIndex::builder(explored_endpoints, scannable_interfaces)
+        let index = ExploredEndpointIndex::builder(scannable_interfaces)
             .with_expected_machines(expected.machines)
             .with_expected_switches(expected.switches)
             .with_expected_power_shelves(expected.power_shelves)
@@ -194,10 +189,9 @@ impl ExploredEndpointIndex {
         Ok((
             index,
             LoadMetrics {
-                load_duration,
+                segment_load_duration,
                 interface_load_duration,
                 build_index_duration,
-                explored_endpoint_count,
                 scannable_interface_count,
                 missing_expected_machine_count,
             },
@@ -205,15 +199,9 @@ impl ExploredEndpointIndex {
     }
 
     fn builder(
-        explored_endpoints: Vec<ExploredEndpoint>,
         explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>,
     ) -> ExploredEndpointIndexBuilder {
-        ExploredEndpointIndexBuilder::new(explored_endpoints, explored_underlay_interfaces)
-    }
-
-    /// Get a HashMap of explored endpoints, indexed by their IP address
-    pub fn explored_endpoints(&self) -> &HashMap<IpAddr, ExploredEndpoint> {
-        &self.explored_endpoints
+        ExploredEndpointIndexBuilder::new(explored_underlay_interfaces)
     }
 
     /// Get a HashMap of expected entities, indexed by their MAC address
@@ -279,11 +267,14 @@ impl ExploredEndpointIndex {
 
     /// Get [`MachineInterfaceSnapshot`]s from `explored_underlay_interfaces` that do not have
     /// corresponding [`ExploredEndpoints`] in the index.
-    pub fn get_unexplored_endpoints(&self) -> Vec<(IpAddr, &MachineInterfaceSnapshot)> {
+    pub fn get_unexplored_endpoints(
+        &self,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
+    ) -> Vec<(IpAddr, &MachineInterfaceSnapshot)> {
         self.underlay_interfaces_addr_index
             .iter()
             .filter_map(|(address, mac)| {
-                if self.explored_endpoints.contains_key(address) {
+                if explored_endpoints.contains_key(address) {
                     None
                 } else {
                     let iface = self.explored_underlay_interfaces
@@ -336,7 +327,6 @@ impl ExploredEndpointIndex {
 /// values out of it.
 struct ExploredEndpointIndexBuilder {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
-    explored_endpoints: HashMap<IpAddr, ExploredEndpoint>,
     expected: HashMap<MacAddress, ExpectedEntity>,
 
     // 2-level index: Look up the IpAddr to get the MacAddress, then look that up to get the actual data.
@@ -347,10 +337,7 @@ struct ExploredEndpointIndexBuilder {
 }
 
 impl ExploredEndpointIndexBuilder {
-    fn new(
-        explored_endpoints: Vec<ExploredEndpoint>,
-        explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>,
-    ) -> Self {
+    fn new(explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>) -> Self {
         let explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot> =
             explored_underlay_interfaces
                 .into_iter()
@@ -366,14 +353,9 @@ impl ExploredEndpointIndexBuilder {
                         .map(move |addr| (*addr, iface.mac_address))
                 })
                 .collect();
-        let explored_endpoints = explored_endpoints
-            .into_iter()
-            .map(|e| (e.address, e))
-            .collect();
         Self {
             explored_underlay_interfaces,
             underlay_interfaces_addr_index,
-            explored_endpoints,
             expected: Default::default(),
             explored_machines_addr_index: Default::default(),
             explored_power_shelves_addr_index: Default::default(),
@@ -485,7 +467,6 @@ impl ExploredEndpointIndexBuilder {
     ) -> ExploredEndpointIndex {
         ExploredEndpointIndex {
             explored_underlay_interfaces: self.explored_underlay_interfaces,
-            explored_endpoints: self.explored_endpoints,
             expected: self.expected,
             expected_bmc_macs,
             underlay_interfaces_addr_index: self.underlay_interfaces_addr_index,
@@ -520,7 +501,7 @@ mod tests {
             ..Default::default()
         })
         .collect();
-        let index = ExploredEndpointIndex::builder(Vec::new(), Vec::new())
+        let index = ExploredEndpointIndex::builder(Vec::new())
             .with_expected_machines(vec![ExpectedMachine {
                 id: None,
                 bmc_mac_address: host,
@@ -559,7 +540,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let index = ExploredEndpointIndex::builder(Vec::new(), Vec::new())
+        let index = ExploredEndpointIndex::builder(Vec::new())
             .with_expected_machines(vec![
                 machine("02:00:00:00:00:01", Some(&rack_a)),
                 machine("02:00:00:00:00:02", Some(&rack_a)),
