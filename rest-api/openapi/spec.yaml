@@ -996,8 +996,24 @@ paths:
                 type: string
                 example: '{"pageNumber":1,"pageSize":20,"total":30,"orderBy": "CREATED_DESC"}'
               description: Pagination result in JSON format
+        '400':
+          description: The request has invalid query parameters, or the organization has no Provider or Tenant record for the caller's role.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                invalid-boolean:
+                  value:
+                    source: nico
+                    message: 'Invalid value specified for `includeGpuStats` query param'
+                    data: null
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       operationId: get-all-site
       description: |-
         Retrieve all Sites for org.
@@ -1120,11 +1136,15 @@ paths:
                 $ref: '#/components/schemas/Site'
         '400':
           $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
           description: A Site with the requested name already exists for the Infrastructure Provider.
           $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       description: |-
         Create a Site for the org.
 
@@ -1177,10 +1197,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Site'
+        '400':
+          description: The Site ID is invalid, an `includeRelation` value is unsupported, or the organization has no Provider or Tenant record for the caller's role.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                invalid-site-id:
+                  value:
+                    source: nico
+                    message: Invalid Site ID in URL
+                    data: null
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       operationId: get-site
       description: |-
         Retrieve a specific Site by ID.
@@ -1215,10 +1251,18 @@ paths:
                 $ref: '#/components/schemas/Site'
         '400':
           $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '408':
+          description: The caller canceled the request while acquiring the Site lock or applying the requested Site attributes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '409':
           description: Another Site owned by this provider already has the requested name, or a concurrent Site change or tenant IP Block mutation prevents the capability update.
           content:
@@ -1233,12 +1277,6 @@ paths:
                     data: null
         '500':
           $ref: '#/components/responses/GenericHttpError'
-        '408':
-          description: The caller canceled the request while acquiring the Site lock or applying the requested Site attributes.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/NICoAPIError'
         '504':
           description: A deadline supplied by the request context expired while acquiring the Site lock or applying the requested Site attributes.
           content:
@@ -1294,10 +1332,30 @@ paths:
                 example-1:
                   value:
                     message: Deletion request was accepted
+        '400':
+          description: The Site ID is invalid or the `purgeMachines` query parameter has an invalid boolean value.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                invalid-purge-machines:
+                  value:
+                    source: nico
+                    message: Invalid purgeMachines query param
+                    data: null
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '408':
+          description: The caller canceled the request while acquiring the Site lock, checking that the Site exists, or marking it as deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '409':
           description: A concurrent capability update, Site deletion, or tenant IP Block mutation prevents deletion.
           content:
@@ -1310,12 +1368,8 @@ paths:
                     source: nico
                     message: Site or tenant IP Block is being modified; retry the request
                     data: null
-        '408':
-          description: The caller canceled the request while acquiring the Site lock, checking that the Site exists, or marking it as deleted.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/NICoAPIError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           description: A deadline supplied by the request context expired while acquiring the Site lock, checking that the Site exists, or marking it as deleted.
           content:
@@ -1376,10 +1430,26 @@ paths:
               schema:
                 type: string
               description: Pagination result in JSON format
+        '400':
+          description: The Site ID is invalid or the organization has no Provider or Tenant record for the caller's role.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                invalid-site-id:
+                  value:
+                    source: nico
+                    message: Invalid Site ID in URL
+                    data: null
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       operationId: get-site-status-history
       description: |-
         Retrieve a specific Site status history
