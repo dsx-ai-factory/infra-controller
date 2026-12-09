@@ -1407,8 +1407,7 @@ async fn find_vpc_vni_allocations<'a>(
 }
 
 /// Reject unfinished cancellation or release in every allocation generation.
-/// Hold the VPC row lock, or commit its creation cancellation first, so no new
-/// assignment can appear. An older retained release can outlast a newer attempt.
+/// Hold the VPC row lock: an older retained release can outlast a newer assignment.
 async fn ensure_vni_cleanup_finished(
     api: &Api,
     txn: &mut PgConnection,

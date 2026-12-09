@@ -1858,15 +1858,18 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 		require.True(t, cfg.GetDPSEnabled())
 
 		cases := []struct {
-			name            string
-			powerGroup      string
-			workflowErr     error
-			wantCode        int
-			wantTerminate   bool
-			wantDeleteGroup bool
+			name               string
+			vpcName            string
+			powerGroup         string
+			workflowErr        error
+			coreRoutingProfile string
+			wantCode           int
+			wantTerminate      bool
+			wantDeleteGroup    bool
 		}{
 			{
 				name:            "Core FailedPrecondition rolls back DB record and deletes DPS group",
+				vpcName:         "vpc-rg-precondition-failed",
 				powerGroup:      "rg-precondition-failed",
 				workflowErr:     tp.NewNonRetryableApplicationError("VNI unavailable", swe.ErrTypeNICoFailedPrecondition, nil),
 				wantCode:        http.StatusPreconditionFailed,
@@ -1874,12 +1877,33 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				wantDeleteGroup: true,
 			},
 			{
+				name:            "Core AlreadyExists rolls back DB record and deletes DPS group",
+				vpcName:         "vpc-rg-already-exists",
+				powerGroup:      "rg-already-exists",
+				workflowErr:     tp.NewNonRetryableApplicationError("VPC already exists", swe.ErrTypeNICoAlreadyExists, nil),
+				wantCode:        http.StatusConflict,
+				wantTerminate:   false,
+				wantDeleteGroup: true,
+			},
+			{
 				name:            "workflow timeout rolls back DB record, terminates workflow and retains DPS group",
+				vpcName:         "vpc-rg-timeout-retained",
 				powerGroup:      "rg-timeout-retained",
 				workflowErr:     tp.NewTimeoutError(enums.TIMEOUT_TYPE_START_TO_CLOSE, nil, nil),
 				wantCode:        http.StatusInternalServerError,
 				wantTerminate:   true,
 				wantDeleteGroup: false,
+			},
+			{
+				// The test constraint on `vpc` rejects the routing profile Core
+				// returns for this name, failing the write after the workflow.
+				name:               "local failure after Core created the VPC rolls back DB record and retains DPS group",
+				vpcName:            vpcWithUnpersistedResolvedRoutingProfileName,
+				powerGroup:         "rg-core-created-retained",
+				coreRoutingProfile: "EXTERNAL",
+				wantCode:           http.StatusInternalServerError,
+				wantTerminate:      false,
+				wantDeleteGroup:    false,
 			},
 		}
 		for _, tc := range cases {
@@ -1888,7 +1912,14 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				siteClient := &tmocks.Client{}
 				run := &tmocks.WorkflowRun{}
 				run.On("GetID").Return("vpc-create-" + vpcID.String())
-				run.On("Get", mock.Anything, mock.Anything).Return(tc.workflowErr).Once()
+				run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+					controllerVpc, ok := args.Get(1).(*corev1.Vpc)
+					if ok && tc.coreRoutingProfile != "" {
+						controllerVpc.Config = &corev1.VpcConfig{
+							RoutingProfileType: cutil.GetPtr(tc.coreRoutingProfile),
+						}
+					}
+				}).Return(tc.workflowErr).Once()
 				siteClient.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "CreateVPCV2", mock.Anything).Return(run, nil).Once()
 				if tc.wantTerminate {
 					siteClient.On("TerminateWorkflow", mock.Anything, "vpc-create-"+vpcID.String(), "", mock.Anything).Return(nil).Once()
@@ -1907,7 +1938,7 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 
 				body, err := json.Marshal(model.APIVpcCreateRequest{
 					ID:                 &vpcID,
-					Name:               "vpc-" + tc.powerGroup,
+					Name:               tc.vpcName,
 					SiteID:             st1.ID.String(),
 					PowerResourceGroup: cutil.GetPtr(tc.powerGroup),
 				})
