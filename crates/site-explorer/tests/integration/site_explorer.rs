@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bmc_explorer::test_support::generate_managed_host_reports;
@@ -33,6 +34,7 @@ use carbide_test_harness::test_support::fixture_config::{
 use carbide_uuid::machine::{MachineId, MachineType};
 use db::explored_endpoints::EndpointReportNotCurrent;
 use db::sku::CURRENT_SKU_VERSION;
+use db::work_lock_manager::{self, AcquireLockError, WorkerId};
 use db::{ConditionalWrite, ObjectFilter, TransactionVending as _};
 use itertools::Itertools;
 use mac_address::MacAddress;
@@ -55,11 +57,102 @@ use model::site_explorer::{
 use model::test_support::{DpuConfig, ManagedHostConfig};
 use rpc::forge::GetSiteExplorationRequest;
 use rpc::site_explorer::ExploredDpu as RpcExploredDpu;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tonic::Request;
 
 use crate::env::{self, Env};
 
 const LAST_RUN_MISSING_CREDENTIAL_KEY: &str = "machines/bmc/site/root";
+
+#[sqlx_test]
+async fn background_explorer_keeps_work_lock_between_iterations(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep using the key that an older replica would request for one iteration.
+    const WORK_KEY: &str = "SiteExplorer::run_single_iteration";
+    let env = Env::new(pool).await;
+    let config = SiteExplorerConfig {
+        run_interval: Duration::from_millis(200),
+        ..SiteExplorerConfig::default()
+    };
+    let enabled = config.enabled.clone();
+    let explorer = env.test_site_explorer(config);
+    let mut contender_tasks = JoinSet::new();
+    let contender = work_lock_manager::start(
+        &mut contender_tasks,
+        env.pool.clone(),
+        Default::default(),
+        env.api().instrumentation().clone(),
+    )
+    .await?;
+
+    let mut explorer_tasks = JoinSet::new();
+    let cancel = CancellationToken::new();
+    explorer.start(&mut explorer_tasks, cancel.clone())?;
+
+    let wait_for_run = async |after: Option<chrono::DateTime<chrono::Utc>>| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run) = db::site_explorer_run_status::fetch(&env.pool)
+                    .await
+                    .unwrap()
+                    && after.is_none_or(|after| run.started_at > after)
+                {
+                    assert!(run.success, "Site Explorer failed: {:?}", run.error);
+                    return run.finished_at;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Site Explorer did not finish an iteration")
+    };
+    let worker_id = async || {
+        sqlx::query_scalar::<_, WorkerId>("SELECT worker_id FROM work_locks WHERE work_key = $1")
+            .bind(WORK_KEY)
+            .fetch_one(&env.pool)
+            .await
+            .expect("Site Explorer did not hold the lock after the iteration")
+    };
+
+    let first_run = wait_for_run(None).await;
+    let owner = worker_id().await;
+    assert!(matches!(
+        contender.try_acquire_lock(WORK_KEY.into()).await,
+        Err(AcquireLockError::WorkAlreadyLocked(_))
+    ));
+    wait_for_run(Some(first_run)).await;
+    assert_eq!(worker_id().await, owner, "the lease changed between runs");
+
+    enabled.store(false, Ordering::Relaxed);
+    let contender_lock = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match contender.try_acquire_lock(WORK_KEY.into()).await {
+                Err(AcquireLockError::WorkAlreadyLocked(_)) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await??;
+    contender_lock.release().await?;
+    let resumed_at = chrono::Utc::now();
+    enabled.store(true, Ordering::Relaxed);
+    wait_for_run(Some(resumed_at)).await;
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), explorer_tasks.join_next())
+        .await?
+        .expect("Site Explorer task did not start")?;
+    contender
+        .try_acquire_lock(WORK_KEY.into())
+        .await?
+        .release()
+        .await?;
+    Ok(())
+}
 
 trait EnvExt {
     fn new_machine(&self, mac: &str, vendor: &str) -> FakeMachine;
