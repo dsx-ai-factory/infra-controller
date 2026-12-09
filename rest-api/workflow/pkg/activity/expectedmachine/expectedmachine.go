@@ -217,9 +217,6 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 		// reconciliation preserves Cloud's dedicated metadata columns.
 		reported := &cdbm.ExpectedMachine{}
 		reported.FromProto(rem, linkedMachineID)
-		// REST represents an absent or empty server name as NULL.
-		serverName := rem.GetServerName()
-		reported.ServerName = cutil.GetPtrIfNotZero(serverName)
 
 		// Create a new Expected Machine if it doesn't already exist in DB
 		cur, found := existingByID[emID]
@@ -305,7 +302,7 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 		// value tells the DAO to clear the column.
 		var serverNameUpdate *string
 		if !util.PtrsEqual(cur.ServerName, reported.ServerName) {
-			serverNameUpdate = &serverName
+			serverNameUpdate = cutil.GetPtr(rem.GetServerName())
 		}
 
 		// Omitted names, descriptions, and rack IDs preserve Cloud values that may
