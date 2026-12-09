@@ -24,6 +24,15 @@ import (
 	"github.com/uptrace/bun/extra/bundebug"
 )
 
+// TestTenantIPBlockLockID preserves the established tenant and block key encoding.
+func TestTenantIPBlockLockID(t *testing.T) {
+	tenantID := uuid.MustParse("11111111-2222-4333-8444-555555555555")
+	ipBlockID := uuid.MustParse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+	want := db.GetAdvisoryLockIDFromString("11111111-2222-4333-8444-555555555555-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+
+	assert.Equal(t, want, TenantIPBlockLockID(tenantID, ipBlockID))
+}
+
 func TestGetSiteFabricIPBlockRoutingType(t *testing.T) {
 	tests := []struct {
 		name   string

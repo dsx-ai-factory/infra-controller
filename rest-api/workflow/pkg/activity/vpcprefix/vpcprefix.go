@@ -197,23 +197,20 @@ func (mvp ManageVpcPrefix) UpdateVpcPrefixesInDB(ctx context.Context, siteID uui
 
 		// If the VpcPrefix was already deleting or deleted, we can remove it from the DB.
 		if vpcPrefix.Status == cdbm.VpcPrefixStatusDeleting || vpcPrefix.Status == cdbm.VpcPrefixStatusDeleted {
-			// Retrieve Subnet with IPBlock
-			curVpcPrefix, serr := vpcPrefixDAO.GetByID(ctx, nil, vpcPrefix.ID, []string{cdbm.IPBlockRelationName})
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to get VPC Prefix from DB")
-				continue
-			}
-
-			// The Subnet was being deleted, so delete it from DB
+			// The helper reloads the resource and allocation after acquiring their shared lock.
 			tx, terr := cdb.BeginTx(ctx, mvp.dbSession, &sql.TxOptions{})
 			if terr != nil {
 				slogger.Error().Err(terr).Msg("failed to start transaction")
 				return terr
 			}
 
-			serr = mvp.deleteVpcPrefixFromDB(ctx, tx, curVpcPrefix, logger)
+			serr := mvp.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, slogger)
 			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to delete VPC Prefix from DB")
+				if errors.Is(serr, cdb.ErrXactAdvisoryLockFailed) {
+					slogger.Info().Msg("deferring VPC Prefix cleanup while its Tenant IP Block is in use")
+				} else {
+					slogger.Error().Err(serr).Msg("failed to delete VPC Prefix from DB")
+				}
 				terr := tx.Rollback()
 				if terr != nil {
 					slogger.Error().Err(terr).Msg("failed to rollback transaction")
@@ -446,7 +443,7 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 
 		// Claim the exact Site-reported CIDR in REST IPAM while holding the same
 		// tenant/IPBlock lock used by the normal REST create path.
-		lockErr := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", vpc.TenantID, ipBlock.ID)), false)
+		lockErr := tx.AcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(vpc.TenantID, ipBlock.ID), false)
 		if lockErr != nil {
 			return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to acquire advisory lock on IP Block, DB error: %w", lockErr)
 		}
@@ -466,6 +463,11 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 		}
 		if ipBlock.FullGrant {
 			logger.Warn().Msgf("unable to create VPC Prefix found on Site: IP Block %s was fully granted concurrently", ipBlock.ID)
+			return nil, nil
+		}
+		// Allocation resizing can retain the block ID while changing its CIDR.
+		if !ipBlock.ContainsPrefix(reportedPrefix) {
+			logger.Warn().Msgf("unable to create VPC Prefix found on Site: IP Block %s no longer contains Prefix %s", ipBlock.ID, reportedPrefix)
 			return nil, nil
 		}
 
@@ -677,29 +679,46 @@ func getControllerVpcPrefixStatus(status *corev1.VpcPrefixStatus) (string, strin
 	}
 }
 
-// deleteVpcPrefixFromDB is a helper function to delete VPC Prefix from DB
+// deleteVpcPrefixFromDB releases a VPC Prefix in Deleting or legacy Deleted status under its allocation lock.
+// The caller owns the transaction. An obsolete snapshot does not release a replacement claim.
 func (mvp ManageVpcPrefix) deleteVpcPrefixFromDB(ctx context.Context, tx *cdb.Tx, vpcPrefix *cdbm.VpcPrefix, logger zerolog.Logger) error {
-	// Acquire an advisory lock on the parent IP block ID on which there could be contention
-	// this lock is released when the transaction commits or rollsback
-	err := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(vpcPrefix.IPBlockID.String()), false)
+	// Share the creation/import key with Subnet cleanup before touching their common IPAM parent.
+	err := tx.AcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(vpcPrefix.TenantID, *vpcPrefix.IPBlockID), false)
 	if err != nil {
-		logger.Error().Err(err).Msg("Failed to acquire advisory lock on IP Block")
 		return err
 	}
-	logger.Info().Msg("acquired advisory lock on IP Block for VPC Prefix")
 
-	// Delete IPAM entry for this subnet
+	// A previous sweep may have removed this row and another resource may now own its CIDR.
+	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(mvp.dbSession)
+	fresh, err := vpcPrefixDAO.GetByID(ctx, tx, vpcPrefix.ID, []string{cdbm.IPBlockRelationName})
+	if errors.Is(err, cdb.ErrDoesNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// A restored row can be Deleting again while an older sweep still holds its snapshot.
+	if !fresh.Updated.Equal(vpcPrefix.Updated) {
+		return nil
+	}
+	if fresh.Status != cdbm.VpcPrefixStatusDeleting && fresh.Status != cdbm.VpcPrefixStatusDeleted {
+		return nil
+	}
+	if fresh.TenantID != vpcPrefix.TenantID || fresh.IPBlockID == nil || *fresh.IPBlockID != *vpcPrefix.IPBlockID {
+		return errors.New("VPC Prefix allocation changed before cleanup")
+	}
+	vpcPrefix = fresh
+
+	// Delete IPAM entry for this VPC Prefix.
 	ipamStorage := ipam.NewIpamStorage(mvp.dbSession.DB, tx.GetBunTx())
 	err = ipam.DeleteChildIpamEntryFromCidr(ctx, tx, mvp.dbSession, ipamStorage, vpcPrefix.IPBlock, vpcPrefix.Prefix)
 	if err != nil {
-		logger.Error().Err(err).Msg("failed to delete ipam record for Subnet")
+		logger.Error().Err(err).Msg("failed to delete IPAM record for VPC Prefix")
 		return err
 	}
 	logger.Info().Msg("deleted VPC Prefix IPAM entry")
 
 	// Soft-delete VPC Prefix
-	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(mvp.dbSession)
-
 	err = vpcPrefixDAO.Delete(ctx, tx, vpcPrefix.ID)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to delete VPC Prefix from DB")
