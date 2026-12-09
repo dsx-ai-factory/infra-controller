@@ -220,6 +220,25 @@ RMS then reads the artifact URLs from the manifest body that NICo forwarded and 
 artifact payloads itself. The payloads do not pass through NICo. The artifact host must
 therefore be reachable from the RMS namespace.
 
+## NVSwitch and NVLink Requirements
+
+NICo ingests and configures NVSwitches through the `[component_manager]` NVSwitch backend, and
+only the `rms` backend supports those steps. NVLink partitioning calls NMX-C directly, but for
+hosts in a rack it needs the switch state that RMS reports.
+
+| Stage | Role of RMS | Without RMS |
+| --- | --- | --- |
+| NVSwitch ingestion | After BMC time sync, preingestion rotates the switch's NVOS password through the NVSwitch backend. NICo creates the switch only after preingestion completes. | The switch BMC endpoint stays in preingestion and NICo creates no switch. The `nsm` and `mock` backends do not support this rotation. |
+| Switch configuration for NMX-C | Rack maintenance `ConfigureNmxCluster` installs switch certificates and configures NMX-C through RMS. RMS selects the primary switch and reports when its NMX-C control plane is configured. | A rack whose profile expects switches waits in `Created` for them, so `ConfigureNmxCluster` does not run. No switch is marked primary or reports a configured NMX-C control plane. |
+| NVLink partitioning | With `[nvlink_config] enabled = true`, the partition monitor calls NMX-C directly. For hosts with a rack or in a declared NVLink domain, it reaches NMX-C through a Ready switch whose control plane RMS configured. | Partitioning skips those hosts because no NMX-C endpoint resolves. Hosts without a rack use per-chassis endpoints registered with `nico-admin-cli nvlink-nmxc-endpoints`, which do not need RMS. |
+
+Without RMS means that `[rms] api_url` is unset, as when the `nico-api` chart value
+`rms.enabled` is `false`, or that RMS is not reachable at that URL. `setup.sh --skip-rms`
+skips only the RMS installation: the `nico-api` chart still points Core at the default RMS
+address, so RMS-backed steps fail until RMS is reachable there. A switch endpoint held in
+preingestion is retried on each preingestion pass. Core reads `[rms]` at startup, so adding it
+later requires restarting `nico-api`.
+
 ## Key Insights
 
 - **RMS is a backend, not a dependency of record.** NICo remains the inventory owner. RMS is
