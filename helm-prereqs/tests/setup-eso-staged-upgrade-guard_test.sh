@@ -21,7 +21,7 @@ extract() {
     eval "${definition}"
 }
 for fn in _version_lt _nico_prereqs_manifest _records_eso_v1beta1 \
-    _reject_unstaged_eso_upgrade; do
+    _nico_prereqs_records_eso_v1beta1 _reject_unstaged_eso_upgrade; do
     extract "${fn}"
 done
 
@@ -88,6 +88,7 @@ case "$*" in
         ;;
     'get manifest nico-prereqs -n nico-system')
         printf -- '---\napiVersion: external-secrets.io/%s\nkind: ClusterSecretStore\n' "${PREREQS}"
+        printf -- '---\nkind: Secret\ndata:\n  key: MANIFEST-SECRET-MARKER\n'
         ;;
     *)
         echo "unexpected helm call: $*" >&2
@@ -97,7 +98,22 @@ esac
 FAKE_HELM
 chmod +x "${TEST_TMP_DIR}/bin/helm"
 
+# A jq failure on the nico-prereqs status must not read as an absent release.
+REAL_JQ="$(command -v jq)"
+export REAL_JQ
+cat > "${TEST_TMP_DIR}/bin/jq" <<'FAKE_JQ'
+#!/usr/bin/env bash
+input="$(cat)"
+if [[ "${JQ_FAIL:-}" == nico-prereqs && "${input}" == *'"nico-prereqs"'* ]]; then
+    echo "jq: simulated failure" >&2
+    exit 2
+fi
+exec "${REAL_JQ}" "$@" <<< "${input}"
+FAKE_JQ
+chmod +x "${TEST_TMP_DIR}/bin/jq"
+
 # Each case: <ESO installed> <nico-prereqs API|absent> <expect ok|fail> <message>
+# A "!jq" suffix on the nico-prereqs API makes jq fail on that release's status.
 cases=(
     "absent     absent  ok   -"
     "0.16.2     v1beta1 ok   -"
@@ -107,13 +123,22 @@ cases=(
     "pending    v1      fail 'pending-upgrade' state"
     "error      v1      fail unable to inspect the external-secrets"
     "0.17.0     v1beta1 fail Do not downgrade ESO"
+    "0.17.0     v1beta1!jq fail could not parse the nico-prereqs"
 )
 for row in "${cases[@]}"; do
     read -r eso prereqs expect message <<< "${row}"
+    jq_fail=""
+    if [[ "${prereqs}" == *'!jq' ]]; then
+        prereqs="${prereqs%'!jq'}"
+        jq_fail=nico-prereqs
+    fi
     : > "${TEST_LOG}"
+    # Run traced, as --debug does: the manifest must never reach the trace.
     if output="$(
-        ESO="${eso}" PREREQS="${prereqs}" TARGET="${_ESO_CHART_VERSION}" \
-            PATH="${TEST_TMP_DIR}/bin:${PATH}" _reject_unstaged_eso_upgrade 2>&1
+        exec 2>&1
+        set -x
+        ESO="${eso}" PREREQS="${prereqs}" TARGET="${_ESO_CHART_VERSION}" JQ_FAIL="${jq_fail}" \
+            PATH="${TEST_TMP_DIR}/bin:${PATH}" _reject_unstaged_eso_upgrade
     )"; then
         result=ok
     else
@@ -122,6 +147,10 @@ for row in "${cases[@]}"; do
     if [[ "${result}" != "${expect}" ]]; then
         echo "ESO=${eso} nico-prereqs=${prereqs}: expected ${expect}, got ${result}" >&2
         printf '%s\n' "${output}" >&2
+        exit 1
+    fi
+    if grep -Fq MANIFEST-SECRET-MARKER <<< "${output}"; then
+        echo "ESO=${eso} nico-prereqs=${prereqs}: the nico-prereqs manifest leaked into xtrace" >&2
         exit 1
     fi
     if [[ "${expect}" == fail ]] && ! grep -Fq -- "${message}" <<< "${output}"; then
@@ -135,9 +164,17 @@ if ! guard_line="$(grep -nxF '_reject_unstaged_eso_upgrade' "${SETUP_SH}" | cut 
     echo "setup.sh must invoke _reject_unstaged_eso_upgrade on its own line" >&2
     exit 1
 fi
-first_install_line="$(grep -nF 'helmfile sync -l name=postgres-operator' "${SETUP_SH}" | cut -d: -f1)"
-if ! (( guard_line < first_install_line )); then
-    echo "ESO staged-upgrade guard must run before installation phases" >&2
+# The guard queries the cluster before preflight.sh checks the required tools.
+tools_line="$(grep -nxF '_require_guard_tools' "${SETUP_SH}" | cut -d: -f1)"
+if [[ -z "${tools_line}" ]] || ! (( tools_line < guard_line )); then
+    echo "setup.sh must check kubectl, helm, and jq before the ESO staged-upgrade guard" >&2
+    exit 1
+fi
+# A rejection must not reach the EXIT trap, which deletes legacy DPF objects
+# and offers clean.sh although this run changed nothing.
+trap_line="$(grep -nxF "trap '_on_failure' EXIT" "${SETUP_SH}" | cut -d: -f1)"
+if ! (( guard_line < trap_line )); then
+    echo "ESO staged-upgrade guard must run before the EXIT failure trap is registered" >&2
     exit 1
 fi
 

@@ -1258,7 +1258,7 @@ The `external-secrets` release installs the chart version pinned in
 `ClusterSecretStore` and `ClusterExternalSecret` objects as `v1beta1`, and Helm
 cannot upgrade a release whose recorded objects the API server no longer serves.
 
-Before making any cluster changes, `setup.sh` stops when:
+Before preflight or any cluster change, `setup.sh` stops when:
 
 - the `external-secrets` release has a pending Helm operation;
 - the installed `external-secrets` chart is older than 0.16.2 and the pinned
@@ -1266,6 +1266,11 @@ Before making any cluster changes, `setup.sh` stops when:
 - the installed `external-secrets` chart is newer than 0.16.2 and the
   `nico-prereqs` release still records `v1beta1` objects. Refer to
   [ESO already past 0.16.2](#eso-already-past-0162).
+
+This check, and the Flow check in
+[Upgrading deployments that bundled PSM and NSM](#upgrading-deployments-that-bundled-psm-and-nsm),
+need `kubectl`, `helm`, and `jq` in `PATH`; `setup.sh` stops before them when any
+is missing, and when it cannot read or parse either Helm release.
 
 ESO 0.16.2 serves both `v1beta1` and `v1`, so upgrade to it first, keeping the
 release's values. Before running the upgrade, verify that none of the ESO CRDs
