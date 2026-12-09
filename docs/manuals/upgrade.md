@@ -736,11 +736,11 @@ Downgrades are **not a supported version move**. The [release policy](../../RELE
 
 For NICo Core and REST, the Helm release is rolled back in-place, and the database migration Jobs for the prior version run on startup. NICo's database migrations are designed to be forward-compatible; rolling back does not guarantee schema compatibility if the new version added non-nullable columns. This is why a pre-upgrade database backup is essential.
 
+If the upgrade included the Kea cutover, follow the [Kea rollback procedure](../provisioning/kea-lts-upgrade.md#verify-service-and-rehearse-rollback) **before restoring the Core database**. Keep DHCP traffic fenced across the redeployment. Save the lease files separately and take a final Core backup after quiescing address writers. Proceed with the restore only if the site can recover the post-cutover assignments and reservations. Keep other address writers quiesced until the saved ownership matches the restored Core records and the lease stores are ready. Then resume DHCP service.
+
 The database dumps from the [pre-upgrade checklist](#back-up-the-databases) are the rollback foundation: `nico-pg-cluster` holds `nico_system_nico` (NICo Core), `nico_rest` (NICo REST), `flow`, and any retained `psm` or `nsm` databases from a predecessor bundled-manager deployment. The `temporal`, `temporal_visibility`, and `keycloak` databases are there too, unless the Site still runs the standalone `postgres` StatefulSet. Restoring means replaying the SQL against a clean instance (`psql -f <dump>.sql`).
 
 Re-running `setup.sh` with the prior image tags alone is **not** a complete rollback if the new version's migrations already ran. Restore the database dumps first, then deploy the prior version.
-
-Before restoring older DHCP images, follow the [Kea rollback procedure](../provisioning/kea-lts-upgrade.md#verify-service-and-rehearse-rollback) for the lease-store path used at cutover. Database dumps exclude memfiles. Reconcile subsequent lease activity for retained storage, or recheck Core ownership before IPv4 clients reacquire.
 
 If you have upgraded to
 [asynchronous peering deletion](#upgrades-that-introduce-asynchronous-peering-deletion),
