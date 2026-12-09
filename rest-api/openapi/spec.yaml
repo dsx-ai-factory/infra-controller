@@ -35527,7 +35527,7 @@ components:
     ExpectedRackGroupMemberRequest:
       type: object
       additionalProperties: false
-      required: [type, manufacturer, id, position]
+      required: [type, manufacturer, id]
       properties:
         type:
           type: string
@@ -35542,11 +35542,11 @@ components:
           minLength: 1
           description: Non-blank external device identifier.
         position:
-          type: integer
+          type: [integer, 'null']
           format: uint32
           minimum: 0
           maximum: 4294967295
-          description: Required rack-unit (U) position. Zero is valid.
+          description: Optional rack-unit (U) position. Zero is valid.
     ExpectedRackGroupRack:
       type: object
       additionalProperties: false
@@ -35592,7 +35592,7 @@ components:
           format: uint32
           minimum: 0
           maximum: 4294967295
-          description: Rack-unit (U) position, or null for a legacy member without a position.
+          description: Rack-unit (U) position, or null when unknown.
         type:
           type: string
           minLength: 1
