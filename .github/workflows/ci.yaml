@@ -510,6 +510,7 @@ jobs:
       - name: Decide if build-container-x86_64 must run
         id: base-container-gate
         env:
+          USE_V25_PR_BASES: ${{ github.repository == 'dsx-ai-factory/infra-controller' && startsWith(github.ref, 'refs/heads/pull-request/') }}
           TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
           SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
           EVENT_NAME: ${{ github.event_name }}
@@ -532,10 +533,6 @@ jobs:
             COMMIT_MESSAGE=$(git log -1 --format=%B "${GITHUB_SHA}") || exit 1
           fi
 
-          build_container_x86_64_run=false
-          runtime_container_x86_64_run=false
-          build_container_aarch64_run=false
-          runtime_container_aarch64_run=false
           build_artifacts_container_x86_64_run=false
           build_artifacts_container_aarch64_run=false
           proto_files_changed=false
@@ -545,20 +542,8 @@ jobs:
           control_plane_dpu_changed=false
 
           if [[ "${COMMIT_MESSAGE}" =~ ci-rebuild-base-containers ]]; then
-            build_container_x86_64_run=true
-            runtime_container_x86_64_run=true
-            build_container_aarch64_run=true
-            runtime_container_aarch64_run=true
             build_artifacts_container_x86_64_run=true
             build_artifacts_container_aarch64_run=true
-          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            # Release the DHCP hook and daemon with the Kea bases from this checkout.
-            build_container_x86_64_run=true
-            runtime_container_x86_64_run=true
-            build_container_aarch64_run=true
-            runtime_container_aarch64_run=true
-          elif [[ "${BUILD_CONTAINER_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            build_container_x86_64_run=true
           fi
 
           if [[ "${PROTO_FILES_CHANGED}" == "true" ]]; then
@@ -584,18 +569,6 @@ jobs:
              control_plane_dpu_changed=true
           fi
 
-          if [[ "${RUNTIME_CONTAINER_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            runtime_container_x86_64_run=true
-          fi
-
-          if [[ "${RUNTIME_CONTAINER_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            runtime_container_aarch64_run=true
-          fi
-
-          if [[ "${BUILD_CONTAINER_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            build_container_aarch64_run=true
-          fi
-
           if [[ "${BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
             build_artifacts_container_x86_64_run=true
           fi
@@ -604,10 +577,6 @@ jobs:
             build_artifacts_container_aarch64_run=true
           fi
 
-          echo "build_container_x86_64_run=${build_container_x86_64_run}" >> "$GITHUB_OUTPUT"
-          echo "runtime_container_x86_64_run=${runtime_container_x86_64_run}" >> "$GITHUB_OUTPUT"
-          echo "build_container_aarch64_run=${build_container_aarch64_run}" >> "$GITHUB_OUTPUT"
-          echo "runtime_container_aarch64_run=${runtime_container_aarch64_run}" >> "$GITHUB_OUTPUT"
           echo "build_artifacts_container_x86_64_run=${build_artifacts_container_x86_64_run}" >> "$GITHUB_OUTPUT"
           echo "build_artifacts_container_aarch64_run=${build_artifacts_container_aarch64_run}" >> "$GITHUB_OUTPUT"
           echo "proto_files_changed=${proto_files_changed}" >> "$GITHUB_OUTPUT"
@@ -619,45 +588,54 @@ jobs:
           MAJOR_MINOR=$(echo "${VERSION}" | cut -d. -f1,2)
           echo "major_minor_version=${MAJOR_MINOR}" >> "$GITHUB_OUTPUT"
 
-          if [[ "$build_container_x86_64_run" == "true" ]]; then
-            echo "build_container_x86_64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_ref=${TARGET_REGISTRY}/build-container-x86_64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_version_latest=${TARGET_REGISTRY}/build-container-x86_64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_container_x86_64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_ref=${SOURCE_REGISTRY}/build-container-x86_64:latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
+          # The four digests were published from this commit by the v2.5.0-rc.4 build.
+          # https://github.com/dsx-ai-factory/infra-controller/actions/runs/47959324312
+          select_kea_base() {
+            local image=$1 rebuild=$2 digest=$3
+            local output=${image//-/_} version=latest ref="$SOURCE_REGISTRY/$image:latest"
+            local series_tag="$TARGET_REGISTRY/$image:$MAJOR_MINOR-latest"
+            if [[ "$COMMIT_MESSAGE" =~ ci-rebuild-base-containers || "$GITHUB_REF" == refs/tags/v* ]]; then
+              rebuild=true
+            elif [[ "$USE_V25_PR_BASES" == true ]]; then
+              local baseline=812b020ce7baaeba09ff14d998619115a934698c
+              local dockerfile="dev/docker/Dockerfile.$image"
+              local inputs=("$dockerfile" "$dockerfile.dockerignore" .dockerignore dev/docker/kea.version)
+              if [[ "$image" == runtime-* ]]; then
+                inputs+=(dev/docker/fluentbit.key dev/docker/fluentbit.list)
+              fi
 
-          if [[ "$runtime_container_x86_64_run" == "true" ]]; then
-            echo "runtime_container_x86_64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_ref=${TARGET_REGISTRY}/runtime-container-x86_64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_version_latest=${TARGET_REGISTRY}/runtime-container-x86_64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "runtime_container_x86_64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_ref=${SOURCE_REGISTRY}/runtime-container-x86_64:latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
+              # Compare against the image producer, including changes from earlier backports.
+              local changes
+              changes=$(git diff --name-only "$baseline" HEAD -- "${inputs[@]}") || return 1
+              series_tag=""
+              if [[ -n "$changes" ]]; then
+                rebuild=true
+              else
+                rebuild=false
+                version=v2.5.0-rc.4
+                ref="$SOURCE_REGISTRY/$image@sha256:$digest"
+              fi
+            fi
 
-          if [[ "$build_container_aarch64_run" == "true" ]]; then
-            echo "build_container_aarch64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_ref=${TARGET_REGISTRY}/build-container-aarch64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_version_latest=${TARGET_REGISTRY}/build-container-aarch64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_container_aarch64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_ref=${SOURCE_REGISTRY}/build-container-aarch64:latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
+            if [[ "$rebuild" == true ]]; then
+              version=$VERSION
+              ref="$TARGET_REGISTRY/$image:$version"
+            else
+              rebuild=false
+              series_tag=""
+            fi
+            {
+              echo "${output}_run=$rebuild"
+              echo "${output}_version=$version"
+              echo "${output}_ref=$ref"
+              echo "${output}_version_latest=$series_tag"
+            } >> "$GITHUB_OUTPUT"
+          }
 
-          if [[ "$runtime_container_aarch64_run" == "true" ]]; then
-            echo "runtime_container_aarch64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_ref=${TARGET_REGISTRY}/runtime-container-aarch64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_version_latest=${TARGET_REGISTRY}/runtime-container-aarch64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "runtime_container_aarch64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_ref=${SOURCE_REGISTRY}/runtime-container-aarch64:latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
+          select_kea_base build-container-x86_64 "$BUILD_CONTAINER_X86_64_DOCKERFILE_CHANGED" b5daa91f5acc0ef1d045298c326ff5a3355eb203212ad01b300febd48b8f6376
+          select_kea_base runtime-container-x86_64 "$RUNTIME_CONTAINER_X86_64_DOCKERFILE_CHANGED" 5ab82301176888d13be0839e841c8ae1b97ba455034c5c1a36b9c8543de3018a
+          select_kea_base build-container-aarch64 "$BUILD_CONTAINER_AARCH64_DOCKERFILE_CHANGED" d730289ed35ebaf3f0b6ca4e5d9b37abb4e11c9c53575166f4140ec9d168783d
+          select_kea_base runtime-container-aarch64 "$RUNTIME_CONTAINER_AARCH64_DOCKERFILE_CHANGED" 21e557cfeb785ac52a9af6eb603c8036f20382c38c86ec6ced8416959ed79abb
 
           if [[ "$build_artifacts_container_x86_64_run" == "true" ]]; then
             echo "build_artifacts_container_x86_64_version=${VERSION}" >> "$GITHUB_OUTPUT"
