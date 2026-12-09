@@ -139,3 +139,12 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "nico-hardware-health: extraVolumes must not use the name hardware-health-config when config is set, the chart adds that volume"
+
+  - it: keeps the indentation of a config whose first line is indented
+    template: templates/configmap.yaml
+    set:
+      config: "  [collectors.telemetry]\nfetch_interval = \"5m\"\n"
+    asserts:
+      - equal:
+          path: data["config.toml"]
+          value: "  [collectors.telemetry]\nfetch_interval = \"5m\"\n"

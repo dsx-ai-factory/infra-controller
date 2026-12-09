@@ -7,6 +7,6 @@ metadata:
   labels:
     {{- include "nico-hardware-health.labels" . | nindent 4 }}
 data:
-  config.toml: |
+  config.toml: |2
     {{- .Values.config | nindent 4 }}
 {{- end }}
