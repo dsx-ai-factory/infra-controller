@@ -58,7 +58,7 @@ fn ended(error: PlatformError, reason: String) -> Outcome {
         PlatformError::Unsupported => Outcome::Unsupported(reason),
         // A server error is the BMC failing to handle the request, which
         // asking again can get past; 501 says it never will.
-        PlatformError::Unreachable
+        PlatformError::Unreachable { .. }
         | PlatformError::NotReady { .. }
         | PlatformError::Bmc {
             status: 500 | 502 | 503 | 504,

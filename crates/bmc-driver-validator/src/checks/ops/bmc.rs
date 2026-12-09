@@ -184,6 +184,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
+    use bmc_platform::UnreachableCause;
     use nv_redfish::core::ODataId;
 
     use super::*;
@@ -198,7 +199,12 @@ mod tests {
             retry_after_seconds: None,
             task: None,
         };
-        let unreachable = || Err(PlatformError::Unreachable);
+        let unreachable = || {
+            Err(PlatformError::Unreachable {
+                cause: UnreachableCause::Other,
+                message: "connection reset".to_string(),
+            })
+        };
         let running = || OperationStatus::Running {
             percent_complete: None,
         };

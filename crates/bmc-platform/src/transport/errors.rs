@@ -18,7 +18,7 @@
 use nv_redfish::bmc_http::reqwest::BmcError;
 use nv_redfish::core::ActionError;
 
-use crate::{AuthError, PlatformError};
+use crate::{AuthError, PlatformError, UnreachableCause};
 
 /// Classifies a transport's failure into the platform error vocabulary.
 ///
@@ -33,7 +33,10 @@ pub trait ClassifyBmcError: ActionError {
 impl ClassifyBmcError for BmcError {
     fn classify(self) -> PlatformError {
         match self {
-            Self::ReqwestError(_) => PlatformError::Unreachable,
+            Self::ReqwestError(error) => PlatformError::Unreachable {
+                cause: UnreachableCause::from_transport(error.is_connect(), error.is_timeout()),
+                message: error.to_string(),
+            },
             Self::InvalidResponse { status, text, .. } => {
                 PlatformError::from_http_response(status.as_u16(), &text)
             }
