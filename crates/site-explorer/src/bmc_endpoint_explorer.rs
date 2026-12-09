@@ -1178,7 +1178,7 @@ mod tests {
                         .await
                 } else {
                     service
-                        .probe_endpoint(endpoint, &limiter, &Ok(Credentials::new("root", "stored")))
+                        .probe_endpoint(endpoint, &limiter, std::time::Instant::now(), &Ok(Credentials::new("root", "stored")))
                         .await
                 };
                 task.unwrap().result.unwrap_err().error

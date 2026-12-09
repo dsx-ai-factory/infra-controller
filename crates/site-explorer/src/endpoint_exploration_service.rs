@@ -35,6 +35,7 @@ use model::site_explorer::{
 use sqlx::PgPool;
 
 use crate::credentials::read_bmc_root_credentials;
+use crate::periodic_endpoint_explorer::OwnedEndpoint;
 use crate::dpf_bmc_credential_recovery::check_exploration_allowed;
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
 use crate::{
@@ -118,8 +119,8 @@ impl From<EndpointProbeFailure> for EndpointExplorationReport {
     }
 }
 
-pub(super) struct EndpointExplorationTaskResult<'a> {
-    pub(super) endpoint: Endpoint<'a>,
+pub(super) struct EndpointExplorationTaskResult {
+    pub(super) endpoint: OwnedEndpoint,
     /// A failed first probe creates a report. Later failures preserve the last known inventory.
     pub(super) result: Result<EndpointExplorationReport, EndpointProbeFailure>,
     pub(super) redfish_explore: Duration,
@@ -181,10 +182,9 @@ impl EndpointExplorationService {
         &self,
         endpoint: Endpoint<'a>,
         concurrency_limiter: &tokio::sync::Semaphore,
+        start: Instant,
         credentials: &Result<Credentials, EndpointExplorationError>,
-    ) -> Option<EndpointExplorationTaskResult<'a>> {
-        let start = Instant::now();
-
+    ) -> Option<EndpointExplorationTaskResult> {
         let _permit = concurrency_limiter
             .acquire()
             .await
@@ -231,7 +231,7 @@ impl EndpointExplorationService {
         mut result: Result<EndpointExplorationReport, EndpointExplorationError>,
         start: Instant,
         redfish_explore: Duration,
-    ) -> EndpointExplorationTaskResult<'a> {
+    ) -> EndpointExplorationTaskResult {
         let previous = endpoint
             .last_explored
             .and_then(|e| e.report.last_exploration_error.as_ref());
@@ -284,7 +284,7 @@ impl EndpointExplorationService {
         };
 
         EndpointExplorationTaskResult {
-            endpoint,
+            endpoint: endpoint.into(),
             result,
             redfish_explore,
             failure_context_load,
