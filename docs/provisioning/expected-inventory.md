@@ -229,3 +229,13 @@ for its BMC MAC, pass `--allow-delete-with-actual-inventory` to
 `nico-admin-cli expected-machine delete`, `replace-all`, or `erase`. The
 `erase` command still requires `--confirm`. The override does not delete the
 machine or explored endpoint.
+
+The removal check and the override require a Core build that contains
+[PR #10185](https://github.com/dsx-ai-factory/infra-controller/pull/10185).
+Use the [per-server build check](../playbooks/force_delete.md#optional-dpu-acknowledgement-wait)
+to verify that each server includes this change. Older Core builds ignore the
+flag on `delete` and `replace-all` and remove entries without the check. On
+older Core, `erase` with the flag fails with `Unimplemented` if the request
+reaches gRPC dispatch, or `PermissionDenied` if internal RBAC rejects it first.
+Do not retry without the flag on older Core: unflagged `erase` removes entries
+without the check.

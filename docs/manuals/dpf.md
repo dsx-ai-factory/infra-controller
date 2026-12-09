@@ -1657,6 +1657,7 @@ This is **not a merge**. On success, expected machines whose BMC MACs are
 omitted from the file are **deleted**. If an omitted BMC MAC still belongs to
 a machine or is linked to an explored endpoint, NICo rejects the entire
 replacement unless you pass `--allow-delete-with-actual-inventory`. Each entry is then re-created via the same path as `add`, so any entry whose `dpf_enabled` is omitted is re-inserted with `dpf_enabled = true` (the default). Set `dpf_enabled = false` explicitly to keep a host on iPXE.
+See the [Core build requirement](../provisioning/expected-inventory.md#removing-expected-machines).
 </Warning>
 
 #### 3.7.e. Quick reference

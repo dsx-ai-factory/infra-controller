@@ -1040,7 +1040,9 @@ The next run then exhausts the pools. Two paths exist.
 The product path removes each machine with its DPF objects and per-BMC
 credential, then the remaining rows. The erase step passes
 `--allow-delete-with-actual-inventory` because an explored endpoint can still
-exist until the `site-explorer delete` step. `force-delete` is per machine, and
+exist until the `site-explorer delete` step. The erase flag requires a
+[Core build that includes the new erase RPC](../provisioning/expected-inventory.md#removing-expected-machines).
+`force-delete` is per machine, and
 `site-explorer delete` refuses an endpoint that still belongs to an ingested
 machine, switch, or power shelf, so remove the owning inventory before deleting
 its endpoint. Deleting interfaces records an invalidation
