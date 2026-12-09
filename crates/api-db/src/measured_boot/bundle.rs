@@ -34,7 +34,7 @@ use measured_boot::records::{
 };
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::measured_boot::interface::bundle::{
     delete_bundle_for_id, delete_bundle_values_for_id, get_machines_for_bundle_id,
     get_measurement_bundle_by_id, get_measurement_bundle_for_name, get_measurement_bundle_records,
@@ -129,16 +129,15 @@ pub fn from_info_and_values(
 
 /// from_id returns a fully populated instance of
 /// MeasurementBundle for the provided `bundle_id`.
-pub async fn from_id<DB>(
+pub async fn from_id<DB: AsDbReader>(
     conn: &mut DB,
     bundle_id: MeasurementBundleId,
-) -> DatabaseResult<MeasurementBundle>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match get_measurement_bundle_by_id(&mut *conn, bundle_id).await? {
+) -> DatabaseResult<MeasurementBundle> {
+    match get_measurement_bundle_by_id(conn.as_db_reader(), bundle_id).await? {
         Some(info) => {
-            let values = get_measurement_bundle_values_for_bundle_id(conn, info.bundle_id).await?;
+            let values =
+                get_measurement_bundle_values_for_bundle_id(conn.as_db_reader(), info.bundle_id)
+                    .await?;
             Ok(from_info_and_values(info, values)?)
         }
         None => Err(DatabaseError::NotFoundError {
@@ -150,13 +149,15 @@ where
 
 /// from_name returns a fully populated instance of
 /// MeasurementBundle for the provided `bundle_name`.
-pub async fn from_name<DB>(conn: &mut DB, bundle_name: String) -> DatabaseResult<MeasurementBundle>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match get_measurement_bundle_for_name(&mut *conn, bundle_name.clone()).await? {
+pub async fn from_name<DB: AsDbReader>(
+    conn: &mut DB,
+    bundle_name: String,
+) -> DatabaseResult<MeasurementBundle> {
+    match get_measurement_bundle_for_name(conn.as_db_reader(), bundle_name.clone()).await? {
         Some(info) => {
-            let values = get_measurement_bundle_values_for_bundle_id(conn, info.bundle_id).await?;
+            let values =
+                get_measurement_bundle_values_for_bundle_id(conn.as_db_reader(), info.bundle_id)
+                    .await?;
             Ok(from_info_and_values(info, values)?)
         }
         None => Err(DatabaseError::NotFoundError {
@@ -191,15 +192,15 @@ pub async fn set_state_for_id(
 
 /// get_all returns all populated MeasurementBundle
 /// models from records in the database.
-pub async fn get_all<DB>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementBundle>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+pub async fn get_all<DB: AsDbReader>(txn: &mut DB) -> DatabaseResult<Vec<MeasurementBundle>> {
     let mut res: Vec<MeasurementBundle> = Vec::new();
-    let mut bundle_records = get_measurement_bundle_records(&mut *txn).await?;
+    let mut bundle_records = get_measurement_bundle_records(txn.as_db_reader()).await?;
     for bundle_record in bundle_records.drain(..) {
-        let values =
-            get_measurement_bundle_values_for_bundle_id(&mut *txn, bundle_record.bundle_id).await?;
+        let values = get_measurement_bundle_values_for_bundle_id(
+            txn.as_db_reader(),
+            bundle_record.bundle_id,
+        )
+        .await?;
         res.push(from_info_and_values(bundle_record, values)?);
     }
     Ok(res)
@@ -207,20 +208,19 @@ where
 
 /// get_all_for_profile_id returns all populated
 /// MeasurementBundle models for a given profile ID.
-pub async fn get_all_for_profile_id<DB>(
+pub async fn get_all_for_profile_id<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
-) -> DatabaseResult<Vec<MeasurementBundle>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<MeasurementBundle>> {
     let mut res: Vec<MeasurementBundle> = Vec::new();
     let mut bundle_records =
-        get_measurement_bundle_records_for_profile_id(&mut *conn, profile_id).await?;
+        get_measurement_bundle_records_for_profile_id(conn.as_db_reader(), profile_id).await?;
     for bundle_record in bundle_records.drain(..) {
-        let values =
-            get_measurement_bundle_values_for_bundle_id(&mut *conn, bundle_record.bundle_id)
-                .await?;
+        let values = get_measurement_bundle_values_for_bundle_id(
+            conn.as_db_reader(),
+            bundle_record.bundle_id,
+        )
+        .await?;
         res.push(from_info_and_values(bundle_record, values)?);
     }
     Ok(res)
@@ -228,14 +228,11 @@ where
 
 /// has_exact_from_values is just a wrapper to make things
 /// a little cleaner for potential callers of exact_from_values.
-pub async fn has_exact_from_values<DB>(
+pub async fn has_exact_from_values<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
     values: &[PcrRegisterValue],
-) -> DatabaseResult<bool>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<bool> {
     match exact_from_values(conn, profile_id, values).await? {
         Some(_) => Ok(true),
         None => Ok(false),
@@ -244,14 +241,11 @@ where
 
 /// exact_from_values returns a fully populated instance of
 /// MeasurementBundle that exactly matches the provided `values`.
-pub async fn exact_from_values<DB>(
+pub async fn exact_from_values<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
     values: &[PcrRegisterValue],
-) -> DatabaseResult<Option<MeasurementBundle>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<MeasurementBundle>> {
     let all_bundles = get_all_for_profile_id(conn, profile_id).await?;
     // Duplicate detection retains its Active/Obsolete eligibility independently
     // of the revocation decision used when accepting a report.
@@ -270,14 +264,11 @@ where
 /// Select a bundle in the report's profile. If the report contains every
 /// register/digest pair in a nonempty revoked bundle, that bundle takes
 /// precedence over active or obsolete matches. Return `None` if no bundle matches.
-pub async fn match_from_values<DB>(
+pub async fn match_from_values<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
     values: &[PcrRegisterValue],
-) -> DatabaseResult<Option<MeasurementBundle>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<MeasurementBundle>> {
     let all_bundles = get_all_for_profile_id(conn, profile_id).await?;
     if let Some(bundle) = find_revoked_match(&all_bundles, values)? {
         return Ok(Some(bundle.clone()));
@@ -541,14 +532,11 @@ fn pcr_values_to_string(pcr_values: &[PcrRegisterValue]) -> String {
         .to_string()
 }
 
-pub async fn find_closest_match<DB>(
+pub async fn find_closest_match<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
     values: &[PcrRegisterValue],
-) -> DatabaseResult<Option<MeasurementBundle>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<MeasurementBundle>> {
     let bundle_id = match find_closest_bundle(&mut *conn, profile_id, values).await? {
         Some(bundle_id) => bundle_id,
         None => {
@@ -558,14 +546,11 @@ where
     Ok(Some(from_id(conn, bundle_id).await?))
 }
 
-async fn find_closest_bundle<DB>(
+async fn find_closest_bundle<DB: AsDbReader>(
     conn: &mut DB,
     profile_id: MeasurementSystemProfileId,
     values: &[PcrRegisterValue],
-) -> DatabaseResult<Option<MeasurementBundleId>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<MeasurementBundleId>> {
     // FIRST, make sure there are no matching bundles at all
     // but that there are active/obsolete bundles for that profile
     // SECOND, remove all bundles that are subsets: same or less PCR slots
