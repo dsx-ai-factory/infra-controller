@@ -11,7 +11,7 @@ const { authorizePush } = require("./pr_push.cjs");
 
 const currentSha = "a".repeat(40);
 const previousSha = "b".repeat(40);
-const request = { owner: "example", repo: "controller", prNumber: 123, commentId: 456 };
+const request = { owner: "dsx-ai-factory", repo: "infra-controller", prNumber: 123, commentId: 456 };
 
 /**
  * Provide GitHub responses for one admitted PR so each case can change the
@@ -20,7 +20,8 @@ const request = { owner: "example", repo: "controller", prNumber: 123, commentId
 function githubFor(overrides = {}) {
   const values = {
     body: "/ok to push " + currentSha,
-    issue: "/repos/example/controller/issues/123",
+    issue: "/repos/" + request.owner + "/" + request.repo + "/issues/123",
+    baseRef: "main",
     permission: "write",
     state: "open",
     head: currentSha,
@@ -46,7 +47,7 @@ function githubFor(overrides = {}) {
         get: async () => ({ data: {
           state: values.state,
           head: { sha: values.head },
-          base: { repo: { full_name: "example/controller" } },
+          base: { ref: values.baseRef, repo: { full_name: request.owner + "/" + request.repo } },
         } }),
       },
       git: {
@@ -80,8 +81,7 @@ test("privileged requests authorize the exact admitted commit", async (t) => {
       // Authorize the request using the SHA captured before dispatch.
       const approved = await authorizePush({ github, ...request, expectedSha: scenario.expectedSha });
 
-      // Return one immutable commit and its bot-managed branch for the build.
-      assert.deepEqual(approved, { ref: "pull-request/123", sha: currentSha });
+      assert.deepEqual(approved, { ref: "pull-request/123", sha: currentSha, baseRef: "main" });
     });
   }
 });
@@ -99,7 +99,7 @@ test("publishing rejects invalid or stale requests", async (t) => {
     // Organization membership or Read access alone does not grant publishing permission.
     { name: "read permission", overrides: { permission: "read" }, error: /requires Write/ },
     // A comment ID from another PR must not authorize this PR's code.
-    { name: "different PR", overrides: { issue: "/repos/example/controller/issues/124" }, error: /another PR/ },
+    { name: "different PR", overrides: { issue: "/repos/" + request.owner + "/" + request.repo + "/issues/124" }, error: /another PR/ },
     // Closing a PR invalidates a queued request before the build starts.
     { name: "closed PR", overrides: { state: "closed" }, error: /open PR/ },
     // An explicit SHA must still name the PR head when authorization is checked.
@@ -140,11 +140,7 @@ test("GitHub permission failures reject publishing", async () => {
   await assert.rejects(authorizePush({ github, ...request }), /GitHub unavailable/);
 });
 
-/**
- * Execute a named workflow script with controlled external commands so tests
- * verify the shipped tag and manifest behavior rather than a copy of its logic.
- */
-function runWorkflowScript(t, { workflow, section, field, indent, environment, prelude = "" }) {
+function readWorkflowScript({ workflow, section, field, indent }) {
   // Stop at the next section to avoid accidentally testing another job's script.
   const lines = readFileSync(join(__dirname, "../workflows", workflow), "utf8").split("\n");
   const start = lines.indexOf(section);
@@ -161,12 +157,20 @@ function runWorkflowScript(t, { workflow, section, field, indent, environment, p
     script.push(line.slice(indent));
   }
 
+  return script.join("\n");
+}
+
+/**
+ * Execute a workflow's Bash with controlled external commands.
+ */
+function runWorkflowScript(t, { environment, prelude = "", ...location }) {
+  const script = readWorkflowScript(location);
   // Give each execution its own output file and remove it after the assertions.
   const directory = mkdtempSync(join(tmpdir(), "pr-push-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const output = join(directory, "output");
   writeFileSync(output, "");
-  const result = spawnSync("bash", ["-c", prelude + "\n" + script.join("\n")], {
+  const result = spawnSync("bash", ["-c", prelude + "\n" + script], {
     encoding: "utf8",
     env: { ...process.env, GITHUB_OUTPUT: output, OUTPUT: output, ...environment },
   });
@@ -239,6 +243,14 @@ test("base-container decisions preserve event-specific rebuild requests", async 
   const sourceRegistry = "registry.example/source";
   const rebuildMessage = "Refresh base dependencies\n\nci-rebuild-base-containers";
   const digest = "sha256:" + "b".repeat(64);
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const validateDispatch = new AsyncFunction(
+    "github", "context", "core", "process", "require",
+    readWorkflowScript({
+      workflow: "ci.yaml", section: "      - name: Validate PR publishing request",
+      field: "script", indent: 12,
+    }),
+  );
   const baseImages = [
     "build-container-x86_64",
     "runtime-container-x86_64",
@@ -255,8 +267,13 @@ test("base-container decisions preserve event-specific rebuild requests", async 
     },
     // Ordinary captured messages must retain base reuse rather than rebuilding every dispatch.
     {
-      name: "dispatch without override", eventName: "workflow_dispatch",
+      name: "dispatch targeting main without override", eventName: "workflow_dispatch",
+      eventMessage: "", capturedMessage: "Update source code", rebuild: false, baseRef: "main",
+    },
+    {
+      name: "dispatch targeting release/v2.5 without override", eventName: "workflow_dispatch",
       eventMessage: "", capturedMessage: "Update source code", rebuild: false,
+      baseRef: "release/v2.5", reuseTag: "v2.5-latest",
     },
     // Push overrides must keep working without consulting Git for another message.
     {
@@ -276,6 +293,11 @@ test("base-container decisions preserve event-specific rebuild requests", async 
       name: "main publishes rebuilt base series tags", eventName: "push",
       eventMessage: rebuildMessage, rebuild: true, main: true,
     },
+    {
+      name: "release tag rebuilds only the artifact bases when Kea recipes match",
+      eventName: "push", ref: "refs/tags/v2.5.0-rc.1", version: "v2.5.0-rc.1",
+      eventMessage: "", rebuild: false, rebuildArtifacts: true,
+    },
     // Failed required reads must stop before publication can consume fallback base decisions.
     {
       name: "dispatch commit lookup fails", eventName: "workflow_dispatch",
@@ -288,8 +310,22 @@ test("base-container decisions preserve event-specific rebuild requests", async 
     },
   ];
   for (const scenario of cases) {
-    await t.test(scenario.name, (t) => {
-      const request = runWorkflowScript(t, {
+    await t.test(scenario.name, async (t) => {
+      const dispatchOutputs = {};
+      if (scenario.baseRef) {
+        await validateDispatch(
+          githubFor({ baseRef: scenario.baseRef }),
+          { ref: "refs/heads/pull-request/123", sha: currentSha, repo: { owner: request.owner, repo: request.repo } },
+          { setOutput: (name, value) => { dispatchOutputs[name] = value; } },
+          { env: { EXPECTED_SHA: currentSha, COMMENT_ID: String(request.commentId) } },
+          (modulePath) => {
+            assert.equal(modulePath, "./.github/ci/pr_push.cjs");
+            return { authorizePush };
+          },
+        );
+      }
+
+      const rebuildRequest = runWorkflowScript(t, {
         workflow: "ci.yaml", section: "      - name: Check for a requested base rebuild",
         field: "run", indent: 10,
         environment: {
@@ -312,22 +348,24 @@ test("base-container decisions preserve event-specific rebuild requests", async 
 
       // Check failed commit reads before inspecting the base references they must not export.
       if (scenario.check) {
-        scenario.check(request);
+        scenario.check(rebuildRequest);
         return;
       }
 
-      assert.equal(request.status, 0, request.stdout + request.stderr);
-      const forceRebuild = String(request.output.trim() === "force=true");
+      assert.equal(rebuildRequest.status, 0, rebuildRequest.stdout + rebuildRequest.stderr);
+      const forceRebuild = String(rebuildRequest.output.trim() === "force=true");
+      const ref = scenario.ref ?? (scenario.main ? "refs/heads/main" : "refs/heads/pull-request/123");
+      const version = scenario.version ?? imageVersion;
+      const trustedPublish = ref === "refs/heads/main" || ref.startsWith("refs/tags/v");
       // Supply reusable bases so the message source alone controls rebuilding.
       const result = runWorkflowScript(t, {
         workflow: "ci.yaml", section: "      - name: Decide if build-container-x86_64 must run",
         field: "run", indent: 10,
         environment: {
           TARGET_REGISTRY: targetRegistry, SOURCE_REGISTRY: sourceRegistry,
-          VERSION: imageVersion, GITHUB_SHA: currentSha, CAN_PUBLISH_BASES: "true",
-          GITHUB_REF: scenario.main ? "refs/heads/main" : "refs/heads/pull-request/123",
-          TRUSTED_PUBLISH: String(Boolean(scenario.main)),
-          FORCE_REBUILD: forceRebuild,
+          VERSION: version, GITHUB_SHA: currentSha, CAN_PUBLISH_BASES: "true",
+          GITHUB_REF: ref, TRUSTED_PUBLISH: String(trustedPublish), FORCE_REBUILD: forceRebuild,
+          RELEASE_PR: String(dispatchOutputs.release_pr ?? ""),
           BUILD_CONTAINER_X86_64_REF: `${sourceRegistry}/build-container-x86_64@${digest}`,
           RUNTIME_CONTAINER_X86_64_REF: `${sourceRegistry}/runtime-container-x86_64@${digest}`,
           RUNTIME_CONTAINER_AARCH64_REF: `${sourceRegistry}/runtime-container-aarch64@${digest}`,
@@ -347,17 +385,20 @@ test("base-container decisions preserve event-specific rebuild requests", async 
       const outputs = Object.fromEntries(
         result.output.trim().split("\n").map((line) => line.split("=")),
       );
+
       for (const image of baseImages) {
         const outputPrefix = image.replaceAll("-", "_");
-        const rebuild = scenario.rebuild || scenario.missingBase === image;
+        const artifact = image.startsWith("build-artifacts-");
+        const rebuild = scenario.rebuild || scenario.missingBase === image || (artifact && scenario.rebuildArtifacts === true);
         const selectedRegistry = rebuild ? targetRegistry : sourceRegistry;
-        const reuseDigest = !rebuild && !image.startsWith("build-artifacts-");
-        const selectedVersion = rebuild ? imageVersion : "latest";
+        const reuseDigest = !rebuild && !artifact;
+        const reusedTag = artifact ? (scenario.reuseTag ?? "latest") : "latest";
+        const selectedVersion = rebuild ? version : reusedTag;
         const reference = reuseDigest ? `${selectedRegistry}/${image}@${digest}`
           : `${selectedRegistry}/${image}:${selectedVersion}`;
         assert.equal(outputs[outputPrefix + "_run"], String(rebuild), image);
         assert.equal(outputs[outputPrefix + "_version"], selectedVersion, image);
-        const seriesTag = rebuild && scenario.main ? `${targetRegistry}/${image}:v2.5-latest` : "";
+        const seriesTag = rebuild && trustedPublish ? `${targetRegistry}/${image}:v2.5-latest` : "";
         assert.equal(outputs[outputPrefix + "_version_latest"], seriesTag, image);
         assert.equal(
           outputs[outputPrefix + "_ref"],
