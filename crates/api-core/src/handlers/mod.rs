@@ -73,6 +73,8 @@ pub(super) mod measured_boot;
 pub(super) mod mlx_admin;
 pub(super) mod mlx_device_identity;
 mod mlx_device_report;
+#[cfg(test)]
+pub(crate) use mlx_device_report::INVENTORY_LOCK_ORDER_TEST;
 pub(super) mod network_devices;
 pub(super) mod network_security_group;
 pub(super) mod network_segment;

@@ -26,6 +26,17 @@ use super::utils::{StateHandlerWakeupFailed, WakeupTrigger};
 use crate::api::Api;
 use crate::{CarbideError, CarbideResult};
 
+/// A control poll requests whole-host inventory in the same phase that may
+/// accept a device-free response on Scout's separate publication RPC.
+pub(super) fn inventory_requested_after(
+    operation: &NicFirmwareOperation,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match operation.phase {
+        NicFirmwarePhase::Reobserving { not_before } => Some(not_before),
+        _ => None,
+    }
+}
+
 /// Build only the command authorized by the already committed machine state.
 /// Once a receipt is known, polling cannot submit even if the helper disappears.
 /// The caller sets `submission_permitted` after checking current ownership and
@@ -46,7 +57,7 @@ pub(super) async fn control_action(
     operation.validate().map_err(|error| {
         CarbideError::internal(format!("invalid persisted NIC firmware operation: {error}"))
     })?;
-    if matches!(operation.phase, NicFirmwarePhase::Reobserving { .. }) {
+    if inventory_requested_after(operation).is_some() {
         return Ok(fac::Action::MlxDeviceInfoReport(
             fac::MlxDeviceInfoReport {},
         ));

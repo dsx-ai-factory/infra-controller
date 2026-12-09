@@ -7143,9 +7143,13 @@ message ForgeAgentControlResponse {
   }
 
   // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-  // The report has no correlation token. Core keeps it only when the report's
-  // own timestamp is at least as new as the stored inventory, and acknowledges
-  // an older report without replacing that inventory.
+  // The report has no correlation token. A confirmed empty inventory is accepted
+  // only if Scout collected it strictly after the current request's cutoff and
+  // Core is still requesting inventory. Core can advance the cutoff after
+  // activation when it needs another collection.
+  // Eligible collection times are compared at the database's
+  // microsecond precision. An older report is acknowledged without replacing the
+  // stored inventory; equal times may replace it.
   message MlxDeviceInfoReport {
   }
 

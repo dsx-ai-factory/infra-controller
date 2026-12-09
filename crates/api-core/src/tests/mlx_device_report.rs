@@ -82,7 +82,7 @@ fn report(machine_id: Option<MachineId>, seconds: i64) -> MlxDeviceReport {
     }
 }
 
-async fn observation(
+pub(super) async fn observation(
     pool: &sqlx::PgPool,
     machine_id: HostMachineId,
 ) -> Option<MlxDeviceObservation> {
@@ -1065,6 +1065,7 @@ async fn canonical_inventory_upgrades_mst_locator_without_restarting_firmware(po
         env.api
             .publish_mlx_device_report(machine_request(
                 PublishMlxDeviceReportRequest {
+                    is_partial: false,
                     report: Some(device_report),
                 },
                 machine_id,
@@ -2136,6 +2137,7 @@ async fn startup_retains_generic_observations_without_svpc(pool: sqlx::PgPool) {
     env.api
         .publish_mlx_device_report(machine_request(
             PublishMlxDeviceReportRequest {
+                is_partial: false,
                 report: Some(report(Some(machine_id), 2)),
             },
             machine_id,
@@ -2164,11 +2166,13 @@ async fn startup_retains_generic_observations_without_svpc(pool: sqlx::PgPool) {
     for request in [
         machine_request(
             PublishMlxDeviceReportRequest {
+                is_partial: false,
                 report: Some(report(Some(machine_id), 1)),
             },
             machine_id,
         ),
         Request::new(PublishMlxDeviceReportRequest {
+            is_partial: false,
             report: Some(report(Some(machine_id), 3)),
         }),
     ] {
@@ -2203,6 +2207,7 @@ async fn startup_snapshot_failure_still_processes_dpa_data(pool: sqlx::PgPool) {
         .api
         .publish_mlx_device_report(machine_request(
             PublishMlxDeviceReportRequest {
+                is_partial: false,
                 report: Some(device_report),
             },
             machine_id,
@@ -2245,6 +2250,121 @@ async fn startup_snapshot_failure_still_processes_dpa_data(pool: sqlx::PgPool) {
             .as_deref(),
         Some("2")
     );
+}
+
+#[crate::sqlx_test]
+async fn partial_inventory_updates_svpc_without_replacing_host_inventory(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let host = create_managed_host(&env).await;
+    let machine_id: MachineId = host.id.into();
+    let host_machine_id = HostMachineId::try_from(machine_id).unwrap();
+    assert!(env.api.runtime_config.is_svpc_enabled());
+
+    // Keep an independent NIC in the authoritative snapshot: a usable SuperNIC
+    // row from a partial scan must not imply that this other NIC disappeared.
+    let mut original = report(Some(machine_id), 1);
+    original.devices.push(MlxDeviceInfo {
+        pci_name: "02:00.0".into(),
+        device_type: "ConnectX-7".into(),
+        ..Default::default()
+    });
+    env.api
+        .publish_mlx_device_report(machine_request(
+            PublishMlxDeviceReportRequest {
+                report: Some(original.clone()),
+                is_partial: false,
+            },
+            machine_id,
+        ))
+        .await
+        .unwrap();
+    let retained = observation(&env.pool, host_machine_id).await.unwrap();
+    let mut usable = report(Some(machine_id), 2);
+    usable.devices[0].base_mac = "00:11:22:33:44:55".into();
+    usable.devices[0].device_description = "ConnectX-8 SuperNIC".into();
+    usable.devices[0].part_number = "supernic-part".into();
+    usable.devices[0].psid = "MT_0000001069".into();
+
+    // Partial publication bypasses snapshot storage, never source validation.
+    let mut mismatched = usable.clone();
+    mismatched.machine_id = Some(host.dpu().id.into());
+    let denied = env
+        .api
+        .publish_mlx_device_report(machine_request(
+            PublishMlxDeviceReportRequest {
+                report: Some(mismatched),
+                is_partial: true,
+            },
+            machine_id,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    assert!(
+        db::dpa_interface::find_by_machine_id(
+            &env.pool,
+            host_machine_id,
+            DpaSearchConfig::default(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    for (scenario, seconds, is_partial) in [
+        // First contact must create the S-VPC interface despite missing inventory.
+        ("partial scan creates the SuperNIC", 2, true),
+        // Subsequent usable rows refresh the same interface's firmware metadata.
+        ("partial scan refreshes the SuperNIC", 3, true),
+        // Partial scans must not prevent a later complete inventory from landing.
+        ("complete scan replaces host inventory", 4, false),
+    ] {
+        let mut next = usable.clone();
+        next.timestamp = report(Some(machine_id), seconds).timestamp;
+        next.devices[0].fw_version_current = seconds.to_string();
+        if !is_partial {
+            next.devices.push(original.devices[1].clone());
+        }
+        env.api
+            .publish_mlx_device_report(machine_request(
+                PublishMlxDeviceReportRequest {
+                    report: Some(next.clone()),
+                    is_partial,
+                },
+                machine_id,
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+
+        let interfaces = db::dpa_interface::find_by_machine_id(
+            &env.pool,
+            host_machine_id,
+            DpaSearchConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(interfaces.len(), 1, "{scenario}");
+        assert_eq!(
+            interfaces[0].device_info.clone().map(MlxDeviceInfo::from),
+            Some(next.devices[0].clone()),
+            "{scenario}",
+        );
+        let stored = observation(&env.pool, host_machine_id).await.unwrap();
+        if is_partial {
+            assert_eq!(stored, retained, "{scenario}");
+        } else {
+            assert_eq!(stored.observed_at.timestamp(), seconds, "{scenario}");
+            assert_eq!(
+                stored
+                    .devices
+                    .into_iter()
+                    .map(MlxDeviceInfo::from)
+                    .collect::<Vec<_>>(),
+                next.devices,
+                "{scenario}",
+            );
+        }
+    }
 }
 
 #[crate::sqlx_test]

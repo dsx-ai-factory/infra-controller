@@ -1372,6 +1372,22 @@ pub async fn lookup_managed_host_state(
     Ok(Some(json.0))
 }
 
+/// Read the current state, or `None` for a missing host. The row's
+/// `FOR NO KEY UPDATE` lock protects the inventory decision until the
+/// transaction ends. Callers that also change state must lock history first.
+pub async fn lock_managed_host_state(
+    txn: &mut Transaction<'_>,
+    machine_id: &HostMachineId,
+) -> DatabaseResult<Option<ManagedHostState>> {
+    let query = "SELECT controller_state FROM machines WHERE id = $1 FOR NO KEY UPDATE";
+    sqlx::query_scalar::<_, sqlx::types::Json<ManagedHostState>>(query)
+        .bind(machine_id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map(|state| state.map(|json| json.0))
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// `find_host_nic_firmware_operations` reads only frozen operations from current
 /// stable or predicted host controller states, paired with each owning host ID.
 /// DPU copies and historical states are excluded. Callers validate operations
