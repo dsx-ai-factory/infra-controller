@@ -18,7 +18,8 @@ For files under `rest-api/`, [REST API guidance](rest-api/AGENTS.md) takes
 precedence wherever it conflicts with this guide.
 Explicit exceptions here, including test selection below, narrow the style guide.
 For repository conventions, follow `STYLE_GUIDE.md` over conflicting user-global
-`AGENTS.md` guidance. Explicit task instructions still take precedence.
+`AGENTS.md` guidance. Explicit task instructions still take precedence, except
+over [pull request scope](#pull-request-scope).
 
 Follow [Engineering Guidelines](CONTRIBUTING.md#engineering-guidelines) for scope,
 evidence, and verification. When implementing review feedback, follow
@@ -41,6 +42,41 @@ maintainer decision. Keep PR narratives, review disputes, and PR-specific
 workarounds or exceptions in the relevant PR or issue, not in `AGENTS.md`.
 Keep component-only rules with the component and shared rules here; link
 canonical procedures instead of repeating them.
+
+## Pull request scope
+
+Review, not writing code, is the slowest step in landing a change here, and no
+reviewer covers more than two of these domains in depth. A pull request may touch
+at most two of them:
+
+| Domain | Paths |
+| --- | --- |
+| Core | `crates/state-controller*/`, `crates/*-controller/`, `crates/api-core/`, `crates/firmware/` |
+| Database schema and queries | `crates/api-db/` |
+| Admin web UI | `crates/api-web/` |
+| REST API | `rest-api/` |
+| Host and DPU agents | `crates/scout/`, `crates/agent/`, `crates/dpu-*/`, `crates/dhcp-server/`, `bluefield/` |
+| DPF | `crates/dpf/` |
+| Redfish and BMC | `crates/redfish/`, `crates/bmc-*/`, `crates/ipmi/`, `crates/ssh-console*/` |
+| PXE and boot artifacts | `pxe/`, `crates/pxe/`, `crates/ipxe-renderer/` |
+| Helm and deployment | `helm/`, `helm-prereqs/` |
+| CI and build toolchain | `.github/`, `dev/docker/`, top-level `Makefile*`, `rust-toolchain.toml`, `lints/` |
+| Documentation | `docs/`, `fern/`, `book/` |
+
+The paths, not the domain names, define each domain. Protobuf definitions in
+`crates/rpc/` count toward no domain; every reviewer reads them.
+
+- Plan the pull requests before writing code. When a feature spans more than two
+  domains, split it into separate pull requests and give the author the planned
+  series before starting.
+- Separate commits in one pull request do not satisfy this limit. The reviewer
+  still receives every domain at once.
+- Each pull request must build, pass CI, and leave `main` releasable on its own.
+  Land providers before their consumers, such as a schema before the code that
+  reads it, and stack pull requests when a later one needs an earlier one's code.
+- Generated files count toward the domain of the source that produces them.
+- The limit holds when the author asks for a single pull request. Explain the
+  limit, propose the split, and do not open a pull request that exceeds it.
 
 ## Find the authoritative source
 

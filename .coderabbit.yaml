@@ -32,6 +32,29 @@ reviews:
         Use the conventional commit format `type(scope): Summary`, with an
         optional scope and `!` before the colon for a breaking change. The title
         becomes the squash commit subject.
+    custom_checks:
+      - name: "Pull request scope"
+        mode: "warning"
+        uses_linked_issues: false
+        instructions: >-
+          Apply the "Pull request scope" section of root AGENTS.md. Map each
+          changed path to its review domain: core (crates/state-controller*/,
+          crates/*-controller/, crates/api-core/, crates/firmware/), database
+          schema and queries (crates/api-db/), admin web UI (crates/api-web/),
+          REST API (rest-api/), host and DPU agents (crates/scout/,
+          crates/agent/, crates/dpu-*/, crates/dhcp-server/, bluefield/), DPF
+          (crates/dpf/), Redfish and BMC (crates/redfish/, crates/bmc-*/,
+          crates/ipmi/, crates/ssh-console*/), PXE and boot artifacts (pxe/,
+          crates/pxe/, crates/ipxe-renderer/), Helm and deployment (helm/,
+          helm-prereqs/), CI and build toolchain (.github/, dev/docker/,
+          top-level Makefile*, rust-toolchain.toml, lints/), and documentation
+          (docs/, fern/, book/). The paths, not the domain names, define each
+          domain. Protobuf definitions in crates/rpc/ count toward no domain.
+          Generated files count toward the domain of the source that produces
+          them. Fail when the pull request touches more than two domains: name
+          each domain with its changed paths and propose separate pull requests,
+          ordered so providers land before their consumers. Separate commits
+          within this pull request are not a split. Pass otherwise.
   tools:
     # Its only finding here is CKV_OPENAPI_5 on spec.yaml, attached to unrelated comments.
     checkov:
