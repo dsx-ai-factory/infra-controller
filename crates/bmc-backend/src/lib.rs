@@ -29,6 +29,7 @@ mod bmc_control;
 mod connector;
 mod convert;
 mod dpu;
+mod firmware;
 mod lockdown;
 mod power;
 mod secure_boot;
@@ -45,13 +46,12 @@ use carbide_redfish::nv_redfish::RedfishBmc;
 pub use connector::{BmcConnectError, BmcConnector};
 pub use convert::platform_error;
 pub use dpu::BackendDpu;
+pub use firmware::BackendFirmware;
 use libredfish::Redfish;
 pub use lockdown::BackendLockdown;
 pub use power::BackendPower;
 pub use secure_boot::BackendSecureBoot;
-pub use status::{
-    idrac_job, idrac_outcome, libredfish_operation_status, redfish_task, redfish_task_id,
-};
+pub use status::{idrac_job, idrac_outcome, libredfish_operation_status, redfish_task};
 pub use storage::BackendStorage;
 pub use super_nic::BackendSuperNic;
 

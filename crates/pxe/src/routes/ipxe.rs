@@ -26,6 +26,7 @@ use carbide_tls::client_config::ClientCert;
 use rpc::carbide_tls_client::CarbideClientConfig;
 
 use crate::common::{AppState, Machine, MachineInterface};
+use crate::config::RuntimeConfig;
 use crate::metrics::{BootEndpoint, OutcomeReason, PxeBootOutcome, PxeCustomIpxeFetchFailed};
 use crate::routes::RpcContext;
 
@@ -101,16 +102,29 @@ fn boot_template_data(
     instructions: &str,
     api_url: &str,
     pxe_url: String,
-    static_pxe_url: String,
+    static_pxe_url_override: Option<&str>,
+    config: &RuntimeConfig,
 ) -> HashMap<String, String> {
     let instructions = instructions
         .replace("[api_url]", api_url)
         .replace("[pxe_url]", &pxe_url);
-    HashMap::from([
+    let configured_static_url = config.static_pxe_url.as_deref();
+    let static_pxe_url = static_pxe_url_override
+        .or(configured_static_url)
+        .unwrap_or(&config.pxe_url);
+    let mut data = HashMap::from([
         ("pxe_url".to_string(), pxe_url),
-        ("static_pxe_url".to_string(), static_pxe_url),
+        ("static_pxe_url".to_string(), static_pxe_url.to_string()),
         ("ipxe".to_string(), instructions),
-    ])
+    ]);
+    if static_pxe_url_override.is_some() || configured_static_url.is_some_and(|url| !url.is_empty())
+    {
+        data.insert(
+            "static_pxe_url_override".to_string(),
+            static_pxe_url.to_string(),
+        );
+    }
+    data
 }
 
 async fn boot(contents: MachineInterface, state: State<AppState>) -> impl IntoResponse {
@@ -133,7 +147,7 @@ async fn boot(contents: MachineInterface, state: State<AppState>) -> impl IntoRe
 
             // Use URL overrides from the API if present (for external
             // clients), falling back to global config.
-            let (api_url, pxe_url, static_pxe_url) = match &pxe_response {
+            let (api_url, pxe_url, static_pxe_url_override) = match &pxe_response {
                 Ok(resp) => (
                     resp.api_url_override
                         .clone()
@@ -141,14 +155,12 @@ async fn boot(contents: MachineInterface, state: State<AppState>) -> impl IntoRe
                     resp.pxe_url_override
                         .clone()
                         .unwrap_or_else(|| state.runtime_config.pxe_url.clone()),
-                    resp.static_pxe_url_override
-                        .clone()
-                        .unwrap_or_else(|| state.runtime_config.static_pxe_url.clone()),
+                    resp.static_pxe_url_override.clone(),
                 ),
                 Err(_) => (
                     state.runtime_config.client_facing_api_url.clone(),
                     state.runtime_config.pxe_url.clone(),
-                    state.runtime_config.static_pxe_url.clone(),
+                    None,
                 ),
             };
 
@@ -182,7 +194,13 @@ exit 101 ||
 
             (
                 "pxe",
-                boot_template_data(&instructions, &api_url, pxe_url, static_pxe_url),
+                boot_template_data(
+                    &instructions,
+                    &api_url,
+                    pxe_url,
+                    static_pxe_url_override.as_deref(),
+                    &state.runtime_config,
+                ),
             )
         }
         None => {
@@ -220,20 +238,29 @@ mod tests {
 
     #[tokio::test]
     async fn boot_wrapper_supports_old_and_new_core_scout_arguments() {
-        let state = test_app_state_with_templates();
+        let mut state = test_app_state_with_templates();
+        state.runtime_config.pxe_url = "http://static.example".to_string();
 
-        for (pxe_uri, expected_pxe_uri) in [
-            ("[pxe_url]", "http://pxe.example:8080"),
-            ("${nico-service-url}", "${nico-service-url}"),
+        const IMAGER: &str = "chain ${base-url}/internal/x86_64/qcow-imager.efi image_url=https://images.example/explicit.qcow2 ||";
+        for (scenario, instructions, expected) in [
+            (
+                "old Core Scout",
+                "kernel ${base-url}/internal/x86_64/scout.efi server_uri=[api_url] pxe_uri=[pxe_url] ds=nocloud;s=${scout-cloudinit-url} ||",
+                "kernel ${base-url}/internal/x86_64/scout.efi server_uri=https://core.example:1079 pxe_uri=http://pxe.example:8080 ds=nocloud;s=${scout-cloudinit-url} ||",
+            ),
+            (
+                "new Core Scout",
+                "kernel ${base-url}/internal/x86_64/scout.efi server_uri=[api_url] pxe_uri=${nico-service-url} ds=nocloud;s=${scout-cloudinit-url} ||",
+                "kernel ${base-url}/internal/x86_64/scout.efi server_uri=https://core.example:1079 pxe_uri=${nico-service-url} ds=nocloud;s=${scout-cloudinit-url} ||",
+            ),
+            ("imager with explicit image URL", IMAGER, IMAGER),
         ] {
-            let instructions = format!(
-                "kernel ${{base-url}}/internal/x86_64/scout.efi server_uri=[api_url] pxe_uri={pxe_uri} ds=nocloud;s=${{scout-cloudinit-url}} ||"
-            );
             let data = boot_template_data(
-                &instructions,
+                instructions,
                 "https://core.example:1079",
                 "http://pxe.example:8080".to_string(),
-                "http://static.example".to_string(),
+                None,
+                &state.runtime_config,
             );
             let response = axum_template::Render("pxe", state.engine.clone(), data).into_response();
             assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -241,26 +268,83 @@ mod tests {
                 .await
                 .unwrap();
             let script = std::str::from_utf8(&body).unwrap();
-            let kernel = format!(
-                "kernel ${{base-url}}/internal/x86_64/scout.efi server_uri=https://core.example:1079 pxe_uri={expected_pxe_uri} ds=nocloud;s=${{scout-cloudinit-url}} ||"
-            );
 
             let mut lines = script.lines();
             for command in [
                 "set base-url http://static.example/public/blobs/",
                 "set nico-service-url http://pxe.example:8080",
                 "isset ${nico-discovered-pxe-url} && set nico-service-url ${nico-discovered-pxe-url} ||",
+                "isset ${nico-discovered-pxe-url} && set base-url ${nico-service-url}/public/blobs/ ||",
                 "set tenant-cloudinit-url ${nico-service-url}/api/v0/cloud-init/tenant/",
                 "set dpu-cloudinit-url ${nico-service-url}/api/v0/cloud-init/dpu/",
                 "set scout-cloudinit-url ${nico-service-url}/api/v0/cloud-init/scout/",
                 "set cloudinit-url ${tenant-cloudinit-url}",
-                &kernel,
+                expected,
             ] {
                 assert!(
                     lines.any(|line| line == command),
-                    "missing or out of order for {pxe_uri}: {command}\n{script}"
+                    "missing or out of order for {scenario}: {command}\n{script}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn static_artifact_selection_preserves_service_discovery() {
+        let mut state = test_app_state_with_templates();
+        state.runtime_config.pxe_url = "http://pxe.example:8080".to_string();
+
+        for (static_url, per_host_override, expected_static_url, use_discovery) in [
+            (
+                Some("http://static.example"),
+                None,
+                "http://static.example",
+                false,
+            ),
+            (
+                Some("http://static.example"),
+                Some("http://external.example"),
+                "http://external.example",
+                false,
+            ),
+            (
+                None,
+                Some("http://external.example"),
+                "http://external.example",
+                false,
+            ),
+            (
+                Some("http://pxe.example:8080"),
+                None,
+                "http://pxe.example:8080",
+                false,
+            ),
+            (None, None, "http://pxe.example:8080", true),
+            (Some(""), None, "", true),
+        ] {
+            state.runtime_config.static_pxe_url = static_url.map(str::to_string);
+            let data = boot_template_data(
+                "",
+                "https://core.example:1079",
+                "http://pxe.example:8080".to_string(),
+                per_host_override,
+                &state.runtime_config,
+            );
+            let response = axum_template::Render("pxe", state.engine.clone(), data).into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let script = std::str::from_utf8(&body).unwrap();
+
+            assert!(script.contains(&format!("set base-url {expected_static_url}/public/blobs/")));
+            assert_eq!(
+                script.contains("set base-url ${nico-service-url}"),
+                use_discovery
+            );
+            assert!(script.contains(
+                "isset ${nico-discovered-pxe-url} && set nico-service-url ${nico-discovered-pxe-url} ||"
+            ));
         }
     }
 

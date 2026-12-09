@@ -77,6 +77,7 @@ var obfuscateFields = map[string]struct{}{
 	"devicecredentialoverrides": {},
 	"authtoken":                 {},
 	"clientsecret":              {},
+	"codeverifier":              {},
 	"imageauthtoken":            {},
 	"password":                  {},
 	"nvospassword":              {},

@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::BackendBmc;
 use crate::convert::platform_error;
-use crate::status::{redfish_task, redfish_task_id};
+use crate::status::redfish_task;
 
 impl BackendBmc {
     /// See [`bmc_runtime::ConnectedBmc::attestation`].
@@ -207,7 +207,9 @@ impl BackendAttestation<'_> {
     ) -> Result<BackendEvidenceProgress, PlatformError> {
         match self {
             Self::Libredfish(client) => {
-                let task_id = redfish_task_id(pending).ok_or(PlatformError::Unsupported)?;
+                let task_id = pending
+                    .redfish_task_id()
+                    .ok_or(PlatformError::Unsupported)?;
                 let task = client.get_task(&task_id).await.map_err(platform_error)?;
                 if matches!(task.task_state, Some(LibredfishTaskState::Completed)) {
                     let Some(url) = evidence_target else {

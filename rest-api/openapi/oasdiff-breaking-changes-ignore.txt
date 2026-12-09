@@ -367,50 +367,17 @@ API PATCH /v2/org/{org}/nico/expected-machine/{expectedMachineId} the response p
 GET /v2/org/{org}/nico/sshkey removed the enum value `STATUS_ASC` from the `query` request parameter `orderBy`
 GET /v2/org/{org}/nico/sshkey removed the enum value `STATUS_DESC` from the `query` request parameter `orderBy`
 
+# Expanded Expected Rack Group sites use SiteSummary, omit registration credentials,
+# and are omitted unless requested through includeRelation, like other Site expansions.
+API GET /v2/org/{org}/nico/expected-rack-group the response property `items/site` became optional for the status `200`
+API POST /v2/org/{org}/nico/expected-rack-group the response property `site` became optional for the status `201`
+API PUT /v2/org/{org}/nico/expected-rack-group the response property `items/site` became optional for the status `200`
+API PUT /v2/org/{org}/nico/expected-rack-group/all the response property `items/site` became optional for the status `200`
+API GET /v2/org/{org}/nico/expected-rack-group/{id} the response property `site` became optional for the status `200`
+API PATCH /v2/org/{org}/nico/expected-rack-group/{id} the response property `site` became optional for the status `200`
+
 # Site responses already return null for unset location/contact and unpopulated stats.
 # Accept this contract correction for Site responses, including embedded Sites.
-API GET /v2/org/{org}/nico/expected-rack-group the response property `items/site/oneOf[subschema #1: Site]/gpuStats` became nullable for the status `200`
-API GET /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteContact, subschema #2` to the `items/site/oneOf[subschema #1: Site]/contact` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteLocation, subschema #2` to the `items/site/oneOf[subschema #1: Site]/location` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteMachineStats, subschema #2` to the `items/site/oneOf[subschema #1: Site]/machineStats` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/expected-rack-group the `items/site/oneOf[subschema #1: Site]/contact` response's property `type` changed from `object` to `any` for status `200`
-API GET /v2/org/{org}/nico/expected-rack-group the `items/site/oneOf[subschema #1: Site]/location` response's property `type` changed from `object` to `any` for status `200`
-API GET /v2/org/{org}/nico/expected-rack-group the `items/site/oneOf[subschema #1: Site]/machineStats` response's property `type` changed from `object` to `any` for status `200`
-API POST /v2/org/{org}/nico/expected-rack-group the response property `site/oneOf[subschema #1: Site]/gpuStats` became nullable for the status `201`
-API POST /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteContact, subschema #2` to the `site/oneOf[subschema #1: Site]/contact` response property `oneOf` list for the response status `201`
-API POST /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteLocation, subschema #2` to the `site/oneOf[subschema #1: Site]/location` response property `oneOf` list for the response status `201`
-API POST /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteMachineStats, subschema #2` to the `site/oneOf[subschema #1: Site]/machineStats` response property `oneOf` list for the response status `201`
-API POST /v2/org/{org}/nico/expected-rack-group the `site/oneOf[subschema #1: Site]/contact` response's property `type` changed from `object` to `any` for status `201`
-API POST /v2/org/{org}/nico/expected-rack-group the `site/oneOf[subschema #1: Site]/location` response's property `type` changed from `object` to `any` for status `201`
-API POST /v2/org/{org}/nico/expected-rack-group the `site/oneOf[subschema #1: Site]/machineStats` response's property `type` changed from `object` to `any` for status `201`
-API PUT /v2/org/{org}/nico/expected-rack-group the response property `items/site/oneOf[subschema #1: Site]/gpuStats` became nullable for the status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteContact, subschema #2` to the `items/site/oneOf[subschema #1: Site]/contact` response property `oneOf` list for the response status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteLocation, subschema #2` to the `items/site/oneOf[subschema #1: Site]/location` response property `oneOf` list for the response status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group added `#/components/schemas/SiteMachineStats, subschema #2` to the `items/site/oneOf[subschema #1: Site]/machineStats` response property `oneOf` list for the response status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group the `items/site/oneOf[subschema #1: Site]/contact` response's property `type` changed from `object` to `any` for status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group the `items/site/oneOf[subschema #1: Site]/location` response's property `type` changed from `object` to `any` for status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group the `items/site/oneOf[subschema #1: Site]/machineStats` response's property `type` changed from `object` to `any` for status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group/all the response property `items/site/oneOf[subschema #1: Site]/gpuStats` became nullable for the status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group/all added `#/components/schemas/SiteContact, subschema #2` to the `items/site/oneOf[subschema #1: Site]/contact` response property `oneOf` list for the response status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group/all added `#/components/schemas/SiteLocation, subschema #2` to the `items/site/oneOf[subschema #1: Site]/location` response property `oneOf` list for the response status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group/all added `#/components/schemas/SiteMachineStats, subschema #2` to the `items/site/oneOf[subschema #1: Site]/machineStats` response property `oneOf` list for the response status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group/all the `items/site/oneOf[subschema #1: Site]/contact` response's property `type` changed from `object` to `any` for status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group/all the `items/site/oneOf[subschema #1: Site]/location` response's property `type` changed from `object` to `any` for status `200`
-API PUT /v2/org/{org}/nico/expected-rack-group/all the `items/site/oneOf[subschema #1: Site]/machineStats` response's property `type` changed from `object` to `any` for status `200`
-API GET /v2/org/{org}/nico/expected-rack-group/{id} the response property `site/oneOf[subschema #1: Site]/gpuStats` became nullable for the status `200`
-API GET /v2/org/{org}/nico/expected-rack-group/{id} added `#/components/schemas/SiteContact, subschema #2` to the `site/oneOf[subschema #1: Site]/contact` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/expected-rack-group/{id} added `#/components/schemas/SiteLocation, subschema #2` to the `site/oneOf[subschema #1: Site]/location` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/expected-rack-group/{id} added `#/components/schemas/SiteMachineStats, subschema #2` to the `site/oneOf[subschema #1: Site]/machineStats` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/expected-rack-group/{id} the `site/oneOf[subschema #1: Site]/contact` response's property `type` changed from `object` to `any` for status `200`
-API GET /v2/org/{org}/nico/expected-rack-group/{id} the `site/oneOf[subschema #1: Site]/location` response's property `type` changed from `object` to `any` for status `200`
-API GET /v2/org/{org}/nico/expected-rack-group/{id} the `site/oneOf[subschema #1: Site]/machineStats` response's property `type` changed from `object` to `any` for status `200`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} the response property `site/oneOf[subschema #1: Site]/gpuStats` became nullable for the status `200`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added `#/components/schemas/SiteContact, subschema #2` to the `site/oneOf[subschema #1: Site]/contact` response property `oneOf` list for the response status `200`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added `#/components/schemas/SiteLocation, subschema #2` to the `site/oneOf[subschema #1: Site]/location` response property `oneOf` list for the response status `200`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added `#/components/schemas/SiteMachineStats, subschema #2` to the `site/oneOf[subschema #1: Site]/machineStats` response property `oneOf` list for the response status `200`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} the `site/oneOf[subschema #1: Site]/contact` response's property `type` changed from `object` to `any` for status `200`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} the `site/oneOf[subschema #1: Site]/location` response's property `type` changed from `object` to `any` for status `200`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} the `site/oneOf[subschema #1: Site]/machineStats` response's property `type` changed from `object` to `any` for status `200`
 API GET /v2/org/{org}/nico/site the response property `items/gpuStats` became nullable for the status `200`
 API GET /v2/org/{org}/nico/site added `#/components/schemas/SiteContact, subschema #2` to the `items/contact` response property `oneOf` list for the response status `200`
 API GET /v2/org/{org}/nico/site added `#/components/schemas/SiteLocation, subschema #2` to the `items/location` response property `oneOf` list for the response status `200`
@@ -735,12 +702,6 @@ API PUT /v2/org/{org}/nico/firmware-config/host the `ordering/items/` response's
 # HostFirmwareComponentType includes Cx8 for responses. Core still rejects Cx8 catalog updates. If stored Cx8 entries exist, they previously serialized as empty strings that old SDKs also reject. Supported existing configurations keep their response values.
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `200` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `201` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
-
-# RackGroup members use rack U position instead of cartridgeIndex.
-API POST /v2/org/{org}/nico/expected-rack-group added the new required request property `racks/items/members/items/position`
-API PUT /v2/org/{org}/nico/expected-rack-group added the new required request property `expectedRackGroups/items/racks/items/members/items/position`
-API PUT /v2/org/{org}/nico/expected-rack-group/all added the new required request property `expectedRackGroups/items/racks/items/members/items/position`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added the new required request property `racks/items/members/items/position`
 
 # Response pointer fields already serialize null when unset; align the OpenAPI contracts across oasdiff v1.21 and v1.27.
 API GET /v2/org/{org}/nico/audit added `#/components/schemas/User, subschema #2` to the `items/user` response property `oneOf` list for the response status `200`

@@ -1,4 +1,4 @@
-# Discovery OS cloud-init (Scout) <Badge intent="info">v2.2</Badge> <Badge intent="launch" minimal>New</Badge>
+# Discovery OS cloud-init (Scout) <Badge intent="info">v2.2</Badge>
 
 Scout is the NVIDIA Infra Controller (NICo) discovery OS. Site operators can
 use cloud-init snippets to customize Scout during discovery boots. Most sites

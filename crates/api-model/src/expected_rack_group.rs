@@ -60,7 +60,7 @@ impl fmt::Display for RackGroupProtocol {
 /// A device expected to participate in the rack group's NVLink domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedRackGroupMember {
-    /// Rack-unit (U) position; absent in legacy records and required in new declarations.
+    /// Optional rack-unit (U) position.
     #[serde(default)]
     pub position: Option<u32>,
     /// Core rack capability type, serialized under the inventory field `type`.

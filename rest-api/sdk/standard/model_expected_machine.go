@@ -29,6 +29,8 @@ type ExpectedMachine struct {
 	Id string `json:"id"`
 	// ID of the site the Expected Machine belongs to
 	SiteId string `json:"siteId"`
+	// Summary of the Site, present when requested through includeRelation
+	Site *SiteSummary `json:"site,omitempty"`
 	// MAC address of the Expected Machine's BMC (Baseboard Management Controller)
 	BmcMacAddress string `json:"bmcMacAddress" validate:"regexp=^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$"`
 	// Serial number of the Expected Machine's chassis
@@ -170,6 +172,38 @@ func (o *ExpectedMachine) GetSiteIdOk() (*string, bool) {
 // SetSiteId sets field value
 func (o *ExpectedMachine) SetSiteId(v string) {
 	o.SiteId = v
+}
+
+// GetSite returns the Site field value if set, zero value otherwise.
+func (o *ExpectedMachine) GetSite() SiteSummary {
+	if o == nil || IsNil(o.Site) {
+		var ret SiteSummary
+		return ret
+	}
+	return *o.Site
+}
+
+// GetSiteOk returns a tuple with the Site field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedMachine) GetSiteOk() (*SiteSummary, bool) {
+	if o == nil || IsNil(o.Site) {
+		return nil, false
+	}
+	return o.Site, true
+}
+
+// HasSite returns a boolean if a field has been set.
+func (o *ExpectedMachine) HasSite() bool {
+	if o != nil && !IsNil(o.Site) {
+		return true
+	}
+
+	return false
+}
+
+// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+func (o *ExpectedMachine) SetSite(v SiteSummary) {
+	o.Site = &v
 }
 
 // GetBmcMacAddress returns the BmcMacAddress field value
@@ -832,6 +866,9 @@ func (o ExpectedMachine) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["siteId"] = o.SiteId
+	if !IsNil(o.Site) {
+		toSerialize["site"] = o.Site
+	}
 	toSerialize["bmcMacAddress"] = o.BmcMacAddress
 	toSerialize["chassisSerialNumber"] = o.ChassisSerialNumber
 	toSerialize["fallbackDPUSerialNumbers"] = o.FallbackDPUSerialNumbers
