@@ -36959,6 +36959,10 @@ components:
           format: uuid
           description: ID of the site the Expected Machine belongs to
           readOnly: true
+        site:
+          $ref: '#/components/schemas/SiteSummary'
+          description: Summary of the Site, present when requested through includeRelation
+          readOnly: true
         bmcMacAddress:
           type: string
           pattern: '^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$'
@@ -37535,6 +37539,10 @@ components:
           format: uuid
           description: ID of the site the Expected Power Shelf belongs to
           readOnly: true
+        site:
+          $ref: '#/components/schemas/SiteSummary'
+          description: Summary of the Site, present when requested through includeRelation
+          readOnly: true
         bmcMacAddress:
           type: string
           pattern: '^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$'
@@ -37895,6 +37903,10 @@ components:
           format: uuid
           description: ID of the Site the Expected Rack belongs to
           readOnly: true
+        site:
+          $ref: '#/components/schemas/SiteSummary'
+          description: Summary of the Site, present when requested through includeRelation
+          readOnly: true
         rackProfileId:
           type: string
           description: Identifier of the Rack Profile this rack conforms to
@@ -38095,7 +38107,6 @@ components:
         - id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
           rackGroupId: nvl5-gp1-jhb01
           siteId: f97df110-f4de-492e-8849-4a6af68026b0
-          site: null
           topology: gb200_nvl72r1_c2g4
           protocol: NVLINK_V6
           racks:
@@ -38123,7 +38134,6 @@ components:
         - id
         - rackGroupId
         - siteId
-        - site
         - topology
         - protocol
         - racks
@@ -38148,10 +38158,9 @@ components:
           description: ID of the Site the Expected Rack Group belongs to
           readOnly: true
         site:
-          oneOf:
-            - $ref: '#/components/schemas/Site'
-            - type: 'null'
-          description: Site details when requested through includeRelation; otherwise null.
+          $ref: '#/components/schemas/SiteSummary'
+          description: Summary of the Site, present when requested through includeRelation
+          readOnly: true
         topology:
           type: string
           description: External group-level NVLink topology identifier.
@@ -38602,6 +38611,10 @@ components:
           type: string
           format: uuid
           description: ID of the site the Expected Switch belongs to
+          readOnly: true
+        site:
+          $ref: '#/components/schemas/SiteSummary'
+          description: Summary of the Site, present when requested through includeRelation
           readOnly: true
         bmcMacAddress:
           type: string

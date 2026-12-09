@@ -277,7 +277,7 @@ func (csh CreateSiteHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	apiSite := model.NewAPISite(*st, []cdbm.StatusDetail{*ssd}, nil)
+	apiSite := model.NewAPISite(*st, []cdbm.StatusDetail{*ssd}, nil, true)
 
 	logger.Info().Msg("finishing API handler")
 
@@ -531,7 +531,7 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	apiSite := model.NewAPISite(*us, ssds, nil)
+	apiSite := model.NewAPISite(*us, ssds, nil, true)
 
 	logger.Info().Msg("finishing API handler")
 
@@ -694,7 +694,8 @@ func (gsh GetSiteHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	ast := model.NewAPISite(*st, ssds, ts)
+	isProvider := provider != nil && provider.ID == st.InfrastructureProviderID
+	ast := model.NewAPISite(*st, ssds, ts, isProvider)
 
 	return c.JSON(http.StatusOK, ast)
 }
@@ -938,7 +939,8 @@ func (gash GetAllSiteHandler) Handle(c echo.Context) error {
 	// Create response
 	apiSites := []model.APISite{}
 	for _, site := range sites {
-		apiSite := model.NewAPISite(site, ssdMap[site.ID.String()], tsMap[site.ID])
+		isProvider := provider != nil && provider.ID == site.InfrastructureProviderID
+		apiSite := model.NewAPISite(site, ssdMap[site.ID.String()], tsMap[site.ID], isProvider)
 		// Requested stats are populated even when the Site has nothing to count.
 		if includeMachineStats {
 			apiSite.MachineStats = machineStats[site.ID]

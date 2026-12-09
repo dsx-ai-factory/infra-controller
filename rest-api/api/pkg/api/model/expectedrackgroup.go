@@ -225,7 +225,7 @@ type APIExpectedRackGroup struct {
 	// SiteID is the ID of the Site this rack group belongs to.
 	SiteID uuid.UUID `json:"siteId"`
 	// Site is the site information
-	Site *APISite `json:"site"`
+	Site *APISiteSummary `json:"site,omitempty"`
 	// RackGroupID is the operator-supplied identifier for the rack group.
 	RackGroupID string `json:"rackGroupId"`
 	// Topology is the externally declared group-level topology identifier.
@@ -273,8 +273,7 @@ func NewAPIExpectedRackGroup(dbModel *cdbm.ExpectedRackGroup) *APIExpectedRackGr
 		apier.Racks = append(apier.Racks, rack)
 	}
 	if dbModel.Site != nil {
-		site := NewAPISite(*dbModel.Site, []cdbm.StatusDetail{}, nil)
-		apier.Site = &site
+		apier.Site = NewAPISiteSummary(dbModel.Site)
 	}
 
 	return apier
