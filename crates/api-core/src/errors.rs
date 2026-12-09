@@ -48,6 +48,7 @@ use model::site_explorer::EndpointExplorationError;
 use model::tenant::TenantError;
 use model::vpc::VpcCapabilityError;
 use model::{ConfigValidationError, resource_pool};
+use state_controller::state_handler::{ExternalServiceError, StateHandlerError};
 use tonic::Status;
 use tonic::metadata::MetadataValue;
 
@@ -184,6 +185,9 @@ pub enum CarbideError {
         inner: Box<RedfishClientCreationError>,
         machine_id: MachineId,
     },
+
+    #[error("could not connect to BMC: {0}")]
+    BmcConnection(String),
 
     #[error("resource pool error: {0}")]
     ResourcePoolError(#[source] resource_pool::ResourcePoolError),
@@ -645,9 +649,9 @@ impl OperatorError for CarbideError {
             CarbideError::RedfishError(error) if is_dpu_bios_attributes_not_ready(error) => {
                 EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_CODE
             }
-            CarbideError::RedfishError(_) | CarbideError::RedfishClientCreation { .. } => {
-                ErrorCode::nico(Redfish, 500)
-            }
+            CarbideError::RedfishError(_)
+            | CarbideError::RedfishClientCreation { .. }
+            | CarbideError::BmcConnection(_) => ErrorCode::nico(Redfish, 500),
             _ => ErrorCode::nico(Api, 500),
         }
     }
@@ -657,7 +661,9 @@ impl OperatorError for CarbideError {
             CarbideError::RedfishError(error) if is_dpu_bios_attributes_not_ready(error) => {
                 Some(EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_MITIGATION)
             }
-            CarbideError::RedfishError(_) | CarbideError::RedfishClientCreation { .. } => {
+            CarbideError::RedfishError(_)
+            | CarbideError::RedfishClientCreation { .. }
+            | CarbideError::BmcConnection(_) => {
                 Some("Check BMC reachability, credentials, and Redfish service health.")
             }
             CarbideError::Ipv6LoopbackBackfillContended { .. } => Some(
@@ -799,6 +805,22 @@ fn registration_status_code(error: &RegistrationError) -> tonic::Code {
             | GrpcResourcePoolError::Rpc(_),
         ) => tonic::Code::Unavailable,
         _ => tonic::Code::Internal,
+    }
+}
+
+impl From<CarbideError> for StateHandlerError {
+    fn from(error: CarbideError) -> Self {
+        match error {
+            CarbideError::DBError(error) => Self::DBError(Box::new(error.into())),
+            CarbideError::BmcConnection(message) => ExternalServiceError::new(
+                "redfish",
+                "create_client",
+                message,
+                "redfish_client_creation_error",
+            )
+            .into(),
+            error => Self::GenericError(error.into()),
+        }
     }
 }
 

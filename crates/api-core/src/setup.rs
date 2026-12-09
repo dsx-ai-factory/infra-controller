@@ -2511,7 +2511,6 @@ async fn initialize_and_start_controllers<'a>(
                 SpdmStateHandlerServices {
                     instrumentation: api_service.instrumentation.clone(),
                     db_pool: db_pool.clone(),
-                    redfish_client_pool: shared_redfish_pool.clone(),
                     bmc_connector: BmcConnector::new(
                         shared_redfish_pool.clone(),
                         driver_connector.clone(),

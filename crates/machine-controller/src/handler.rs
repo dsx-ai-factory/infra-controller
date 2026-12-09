@@ -26,11 +26,12 @@ use std::sync::{Arc, Mutex};
 use attestation::{
     handle_spdm_attestation_failed_recovery, handle_spdm_poll_state, handle_spdm_trigger_state,
 };
-use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task, redfish_task_id};
+use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task};
 use bmc_platform::{
-    HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
-    LockdownState as PlatformLockdownState, OperationStatus, PlatformError, PowerState, ResetType,
-    RshimState, SecureBootStatus, VendorJobId,
+    BootController, FirmwareComponent, FirmwareFile, HostPrivilegeLevel, ImageUpdate,
+    LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
+    OperationReference, OperationStatus, PlatformError, PowerState, ResetType, RshimState,
+    SecureBootStatus, VendorJobId,
 };
 use carbide_credential_rotation::site_explorer_pause::{self, GateDecision};
 use carbide_credential_rotation::{RotationStep, advance};
@@ -38,7 +39,7 @@ use carbide_firmware::{
     ArtifactStatus, FirmwareConfig, FirmwareConfigSnapshot, FirmwareDownloader,
 };
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use carbide_redfish::libredfish::conv::IntoLibredfish;
+use carbide_redfish::conv::IntoPlatform as _;
 use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_secrets::credentials::{
@@ -61,9 +62,6 @@ use health_report::{
     HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport, HealthReportApplyMode,
 };
 use itertools::Itertools;
-use libredfish::model::service_root::RedfishVendor;
-use libredfish::model::task::TaskState;
-use libredfish::model::update_service::{ComponentType, TransferProtocolType};
 use libredfish::{Redfish, RedfishError};
 use mac_address::MacAddress;
 use machine_validation::{handle_machine_validation_requested, handle_machine_validation_state};
@@ -185,9 +183,6 @@ use state_controller::db_write_batch::{DbWriteBatch, WriteOpFn};
 use crate::config::{BomValidationConfig, PowerManagerOptions};
 use crate::rpc::scout_firmware_upgrade::{FileArtifact, ScoutFirmwareUpgradeTask};
 use crate::write_ops::MachineWriteOp;
-
-// We can't use http::StatusCode because libredfish has a newer version
-const NOT_FOUND: u16 = 404;
 
 pub const FIRMWARE_UPGRADE_SCOUT_DELIVERY_TIMEOUT: Duration = Duration::minutes(30);
 
@@ -1944,14 +1939,33 @@ impl MachineStateHandler {
 
                 match cleanup_state {
                     CleanupState::Init => {
-                        if mh_snapshot.host_snapshot.bmc_vendor().is_dell()
-                            && let Some(boss_controller_id) = bmc
-                                .storage()
-                                .map_err(|e| platform_error("storage", e.into()))?
-                                .boot_controller()
-                                .await
-                                .map_err(|e| platform_error("boot_controller", e))?
-                        {
+                        let boss_controller_id =
+                            if mh_snapshot.host_snapshot.bmc_vendor().is_dell() {
+                                match bmc
+                                    .storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))?
+                                {
+                                    Some(controller)
+                                        if boss_controller_reports_no_drives(&controller) =>
+                                    {
+                                        tracing::info!(
+                                            machine_id = %host_machine_id,
+                                            boss_controller_id = %controller.id,
+                                            "Skipping BOSS cleanup because the controller reports no drives",
+                                        );
+                                        None
+                                    }
+                                    Some(controller) => Some(controller.id),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+
+                        if let Some(boss_controller_id) = boss_controller_id {
                             let secure_erase_boss_state = match cleanup_context {
                                 CleanupContext::Deprovision | CleanupContext::Reset => {
                                     SecureEraseBossState::UnlockHost
@@ -1989,6 +2003,60 @@ impl MachineStateHandler {
                     } => {
                         let boss_controller_id =
                             secure_erase_boss_context.boss_controller_id.clone();
+
+                        let before_job = matches!(
+                            &secure_erase_boss_context.secure_erase_boss_state,
+                            SecureEraseBossState::UnlockHost
+                                | SecureEraseBossState::SecureEraseBoss
+                        ) && secure_erase_boss_context.secure_erase_jid.is_none();
+                        if before_job {
+                            let controller = async {
+                                bmc.storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))
+                            }
+                            .await;
+                            if let Err(error) = &controller {
+                                tracing::warn!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %boss_controller_id,
+                                    error = %error,
+                                    "Could not rediscover BOSS controller; continuing cleanup with saved controller ID",
+                                );
+                            }
+                            if let Ok(Some(controller)) = controller
+                                && controller.id == boss_controller_id
+                                && boss_controller_reports_no_drives(&controller)
+                            {
+                                if should_reenable_boss_lockdown(
+                                    *cleanup_context,
+                                    mh_snapshot.host_snapshot.host_profile.disable_lockdown,
+                                ) {
+                                    bmc.set_lockdown(
+                                        LockdownScope::BmcSystemLockdown,
+                                        LockdownDesiredState::Enabled,
+                                    )
+                                    .await
+                                    .map_err(|e| platform_error("set_idrac_lockdown", e))?;
+                                }
+
+                                tracing::info!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %controller.id,
+                                    "Skipping BOSS cleanup because the controller reports no drives",
+                                );
+
+                                let next_state = waiting_for_cleanup_state(
+                                    CleanupState::HostCleanup {
+                                        boss_controller_id: None,
+                                    },
+                                    *cleanup_context,
+                                );
+                                return Ok(StateHandlerOutcome::transition(next_state));
+                            }
+                        }
 
                         match secure_erase_boss_context.secure_erase_boss_state {
                             SecureEraseBossState::UnlockHost => {
@@ -4243,28 +4311,42 @@ async fn handle_bfb_install_state(
         InstallDpuOsState::InstallationError { .. } => Ok(StateHandlerOutcome::do_nothing()),
 
         InstallDpuOsState::InstallingBFB => {
-            let dpu_redfish_client = match dpu_redfish_client(ctx.services, dpu_snapshot).await {
-                Ok(client) => client,
+            let bmc = match connect_dpu_bmc(ctx.services, dpu_snapshot).await {
+                Ok(bmc) => bmc,
                 Err(reason) => return Ok(StateHandlerOutcome::wait(reason)),
             };
-            let task = dpu_redfish_client
-                .update_firmware_simple_update(
-                    "carbide-pxe.forge//public/blobs/internal/aarch64/forge.bfb",
-                    vec!["redfish/v1/UpdateService/FirmwareInventory/DPU_OS".to_string()],
-                    TransferProtocolType::HTTP,
-                )
+            let outcome = bmc
+                .firmware()
+                .map_err(|e| platform_error("firmware", e.into()))?
+                .simple_update(&ImageUpdate {
+                    image_uri: "carbide-pxe.forge//public/blobs/internal/aarch64/forge.bfb"
+                        .to_string(),
+                    component: FirmwareComponent::DpuOs,
+                })
                 .await
-                .map_err(|e| redfish_error("update_firmware_simple_update", e))?;
+                .map_err(|e| platform_error("simple_update", e))?;
+            let task_id = outcome
+                .references()
+                .next()
+                .map(OperationReference::encode_task_id)
+                .ok_or_else(|| {
+                    platform_error(
+                        "simple_update",
+                        PlatformError::InvalidResponse {
+                            message: "the DPU OS install started no work to wait on".to_string(),
+                        },
+                    )
+                })?;
             tracing::info!(
                 "DPU {} OS install task {} submitted.",
                 dpu_snapshot.id,
-                task.id
+                task_id
             );
             Ok(StateHandlerOutcome::transition(
                 next_state_resolver.next_bfb_install_state(
                     &state.managed_state,
                     &InstallDpuOsState::WaitForInstallComplete {
-                        task_id: task.id,
+                        task_id,
                         progress: "0".to_string(),
                     },
                     dpu_machine_id,
@@ -4273,71 +4355,60 @@ async fn handle_bfb_install_state(
         }
 
         InstallDpuOsState::WaitForInstallComplete { task_id, .. } => {
-            let dpu_redfish_client = match dpu_redfish_client(ctx.services, dpu_snapshot).await {
-                Ok(client) => client,
+            let bmc = match connect_dpu_bmc(ctx.services, dpu_snapshot).await {
+                Ok(bmc) => bmc,
                 Err(reason) => return Ok(StateHandlerOutcome::wait(reason)),
             };
-            let task = dpu_redfish_client
-                .get_task(task_id.as_str())
+            let reference = OperationReference::decode_task_id(&task_id)
+                .map_err(|e| platform_error("dpu_os_install_task", e))?;
+            let status = bmc
+                .operation_status(&reference)
                 .await
-                .map_err(|e| redfish_error("get_task", e))?;
+                .map_err(|e| platform_error("dpu_os_install_status", e))?;
 
             tracing::info!(
                 "DPU {} OS install task {}: {:#?}",
                 dpu_snapshot.id,
-                task.id,
-                task.task_state
+                task_id,
+                status
             );
 
-            match task.task_state {
-                Some(TaskState::Completed) => {
-                    tracing::info!("Install BFB on {:#?} completed", dpu_snapshot.bmc_addr());
-                    let next_state = next_state_resolver.next_bfb_install_state(
-                        &state.managed_state,
-                        &InstallDpuOsState::Completed,
-                        dpu_machine_id,
-                    )?;
-                    Ok(StateHandlerOutcome::transition(next_state))
-                }
-                Some(TaskState::Exception) => {
-                    let msg = format!(
-                        "BFB install task {} on {:#?} failed: {}.",
-                        task_id,
-                        dpu_snapshot.bmc_addr(),
-                        task.messages.iter().map(|t| t.message.as_str()).join("\n")
-                    );
-                    tracing::error!(msg);
-                    let next_state = next_state_resolver.next_bfb_install_state(
-                        &state.managed_state,
-                        &InstallDpuOsState::InstallationError { msg },
-                        dpu_machine_id,
-                    )?;
-                    Ok(StateHandlerOutcome::transition(next_state))
-                }
-                Some(TaskState::Running) | Some(TaskState::New) | Some(TaskState::Starting) => {
-                    let percent_complete = task.percent_complete.unwrap_or(0);
-                    Ok(StateHandlerOutcome::wait(format!(
+            let install_error = |failure: String| {
+                let msg = format!(
+                    "BFB install task {} on {:#?} failed ({failure})",
+                    task_id,
+                    dpu_snapshot.bmc_addr(),
+                );
+                tracing::error!(msg);
+                InstallDpuOsState::InstallationError { msg }
+            };
+            let install_state = match status {
+                OperationStatus::Running { percent_complete } => {
+                    return Ok(StateHandlerOutcome::wait(format!(
                         "Waiting for BFB install to complete: {}%",
-                        percent_complete
-                    )))
+                        percent_complete.unwrap_or(0)
+                    )));
                 }
-                task_state => {
-                    let msg = format!(
-                        "BFB install task {} on {:#?} failed ({:#?}): {}",
-                        task_id,
-                        dpu_snapshot.bmc_addr(),
-                        task_state,
-                        task.messages.iter().map(|t| t.message.as_str()).join("\n")
-                    );
-                    tracing::error!(msg);
-                    let next_state = next_state_resolver.next_bfb_install_state(
-                        &state.managed_state,
-                        &InstallDpuOsState::InstallationError { msg },
-                        dpu_machine_id,
-                    )?;
-                    Ok(StateHandlerOutcome::transition(next_state))
+                OperationStatus::AwaitingReset => {
+                    return Ok(StateHandlerOutcome::wait(
+                        "Waiting for BFB install to complete: 0%".to_string(),
+                    ));
                 }
-            }
+                OperationStatus::Completed => {
+                    tracing::info!("Install BFB on {:#?} completed", dpu_snapshot.bmc_addr());
+                    InstallDpuOsState::Completed
+                }
+                OperationStatus::Failed { state, message } => {
+                    install_error(format!("{state}: {}", message.unwrap_or_default()))
+                }
+                OperationStatus::NeedsIntervention { state } => install_error(state),
+            };
+            let next_state = next_state_resolver.next_bfb_install_state(
+                &state.managed_state,
+                &install_state,
+                dpu_machine_id,
+            )?;
+            Ok(StateHandlerOutcome::transition(next_state))
         }
     }
 }
@@ -5568,16 +5639,6 @@ pub fn is_dpf_managed_bf4(
 }
 
 /// The DPU's libredfish client, or the reason to wait for it.
-async fn dpu_redfish_client(
-    services: &MachineStateHandlerServices,
-    dpu_snapshot: &DpuMachine,
-) -> Result<Box<dyn Redfish>, String> {
-    services
-        .create_redfish_client_from_machine(dpu_snapshot)
-        .await
-        .map_err(|e| format!("Waiting for RedFish to become available: {e:?}"))
-}
-
 /// The DPU's BMC through the site's `bmc_backend`, or the reason to wait for it.
 async fn connect_dpu_bmc(
     services: &MachineStateHandlerServices,
@@ -6289,7 +6350,13 @@ impl DpuMachineStateHandler {
                     .await
                     .map_err(|e| platform_error("certificate_upload_status", e))?
                 {
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { percent_complete } => {
+                        return Ok(StateHandlerOutcome::wait(format!(
+                            "Waiting for certificate upload task {task_id} to complete{}",
+                            task_progress(percent_complete),
+                        )));
+                    }
+                    OperationStatus::AwaitingReset => {
                         return Ok(StateHandlerOutcome::wait(format!(
                             "Waiting for certificate upload task {task_id} to complete"
                         )));
@@ -6365,7 +6432,7 @@ impl DpuMachineStateHandler {
                                 let enable_secure_boot_state = match upload.references().next() {
                                     None => SetSecureBootState::SetSecureBoot,
                                     Some(reference) => SetSecureBootState::WaitCertificateUpload {
-                                        task_id: redfish_task_id(reference).ok_or_else(|| {
+                                        task_id: reference.redfish_task_id().ok_or_else(|| {
                                                 platform_error(
                                                     "add_platform_key",
                                                     PlatformError::InvalidResponse {
@@ -12812,10 +12879,6 @@ impl HostUpgradeState {
             )));
         };
 
-        let redfish_client = services
-            .create_redfish_client_from_machine(&state.host_snapshot)
-            .await?;
-
         match phase {
             // Reconfirm Off before resetting the BMC if normal firmware handling resumes after cleanup observed Off.
             InitialResetPhase::Start | InitialResetPhase::PowerOffObserved => {
@@ -12845,11 +12908,11 @@ impl HostUpgradeState {
                 )))
             }
             InitialResetPhase::BMCWasReset => {
-                if let Err(_e) = redfish_client.get_tasks().await {
+                let bmc = services.connect_bmc(&state.host_snapshot).await?;
+                if power_state(&bmc).await.is_err() {
                     // BMC not fully up yet
                     return Ok(StateHandlerOutcome::do_nothing());
                 }
-                let bmc = services.connect_bmc(&state.host_snapshot).await?;
                 set_power(&bmc, ResetType::On)
                     .await
                     .map_err(|e| platform_error("power on", e))?;
@@ -12972,12 +13035,6 @@ impl HostUpgradeState {
             return Ok(StateHandlerOutcome::do_nothing());
         };
 
-        // Setup the Redfish connection
-        let redfish_client = ctx
-            .services
-            .create_redfish_client_from_machine(snapshot)
-            .await?;
-
         let bmc = ctx.services.connect_bmc(&state.host_snapshot).await?;
         let lockdown_disabled = match bmc.lockdown_status().await {
             Ok(Some(status)) => status.aggregate == PlatformLockdownState::Disabled, // If we're partial, we want to act like it was enabled so we disable it
@@ -13014,20 +13071,22 @@ impl HostUpgradeState {
         }
 
         let machine_id = state.host_snapshot.id;
-        let filename = artifact.local_path;
-        let redfish_component_type: libredfish::model::update_service::ComponentType =
-            match to_install.install_only_specified {
-                false => libredfish::model::update_service::ComponentType::Unknown,
-                true => component_type.into_libredfish(),
-            };
-        let address = address.to_string();
+        let file = FirmwareFile {
+            path: artifact.local_path,
+            component: if to_install.install_only_specified {
+                component_type.into_platform()
+            } else {
+                FirmwareComponent::Unknown
+            },
+            apply_immediately: true,
+            timeout: std::time::Duration::from_secs(3600),
+        };
 
         self.async_firmware_uploader.start_upload(
             machine_id,
-            redfish_client,
-            filename,
-            redfish_component_type,
-            address,
+            bmc,
+            file,
+            address.to_string(),
             upload_permit,
         );
 
@@ -13194,31 +13253,28 @@ impl HostUpgradeState {
             .bmc_info
             .ip_addr()
             .map_err(StateHandlerError::GenericError)?;
-        // Setup the Redfish connection
-        let redfish_client = ctx
-            .services
-            .create_redfish_client_from_machine(&state.host_snapshot)
-            .await?;
+        let bmc = ctx.services.connect_bmc(&state.host_snapshot).await?;
 
-        match redfish_client.get_task(task_id.as_str()).await {
-            Ok(task_info) => {
-                match task_info.task_state {
-                    Some(TaskState::New)
-                    | Some(TaskState::Starting)
-                    | Some(TaskState::Running)
-                    | Some(TaskState::Pending) => {
+        let reference = OperationReference::decode_task_id(task_id)
+            .map_err(|e| platform_error("firmware_upgrade_task", e))?;
+        match bmc.operation_status(&reference).await {
+            Ok(status) => {
+                match status {
+                    OperationStatus::Running { percent_complete } => {
                         tracing::debug!(
                             %machine_id,
-                            task_state = ?task_info.task_state,
-                            messages = ?task_info.messages,
+                            task_status = ?status,
                             "Upgrade task not yet complete",
                         );
                         Ok(StateHandlerOutcome::wait(format!(
                             "Waiting for firmware upgrade task {task_id} to complete{}",
-                            task_progress(task_info.percent_complete),
+                            task_progress(percent_complete),
                         )))
                     }
-                    Some(TaskState::Completed) => {
+                    OperationStatus::AwaitingReset => Ok(StateHandlerOutcome::wait(format!(
+                        "Waiting for firmware upgrade task {task_id} to complete"
+                    ))),
+                    OperationStatus::Completed => {
                         // Task has completed, update is done and we can clean up.  Site explorer will ingest this next time it runs on this endpoint.
 
                         // If we have multiple firmware files to be uploaded, do the next one.
@@ -13300,15 +13356,15 @@ impl HostUpgradeState {
                             state.managed_state.get_host_repro_retry_count(),
                         )))
                     }
-                    Some(TaskState::Exception)
-                    | Some(TaskState::Interrupted)
-                    | Some(TaskState::Killed)
-                    | Some(TaskState::Cancelled) => {
+                    OperationStatus::Failed {
+                        state: task_state,
+                        message,
+                    } => {
                         let msg = format!(
                             "Failure in firmware upgrade for {}: {} {:?}",
                             machine_id,
-                            task_info.task_state.unwrap(),
-                            task_info.messages.last().map_or("", |m| m.message.as_str())
+                            task_state,
+                            message.as_deref().unwrap_or_default()
                         );
                         tracing::warn!(
                             %machine_id,
@@ -13337,16 +13393,14 @@ impl HostUpgradeState {
                         ))
                         .with_txn(txn))
                     }
-                    _ => {
-                        // Unexpected state
+                    OperationStatus::NeedsIntervention { state: task_state } => {
                         let msg = format!(
-                            "Unrecognized task state for {}: {:?}",
-                            machine_id, task_info.task_state
+                            "Firmware upgrade for {machine_id} needs operator intervention: {task_state}"
                         );
                         tracing::warn!(
                             %machine_id,
                             reason = %msg,
-                            "Unrecognized firmware upgrade task state",
+                            "Firmware upgrade task needs operator intervention",
                         );
 
                         let reprovision_state = HostReprovisionState::FailedFirmwareUpgrade {
@@ -13362,58 +13416,58 @@ impl HostUpgradeState {
                 }
             }
             Err(e) => match e {
-                RedfishError::HTTPErrorCode { status_code, .. } => {
-                    if status_code == NOT_FOUND {
-                        // Dells (maybe others) have been observed to not have report the job any more after completing a host reboot for a UEFI upgrade.  If we get a 404 but see that we're at the right version, we're done with that upgrade.
-                        let Some(endpoint) =
-                            find_explored_refreshed_endpoint(state, machine_id, ctx).await?
-                        else {
-                            return Ok(StateHandlerOutcome::do_nothing());
-                        };
+                PlatformError::Bmc {
+                    status: 404 | 410, ..
+                } => {
+                    // Dells (maybe others) have been observed to not have report the job any more after completing a host reboot for a UEFI upgrade.  If we get a 404 but see that we're at the right version, we're done with that upgrade.
+                    let Some(endpoint) =
+                        find_explored_refreshed_endpoint(state, machine_id, ctx).await?
+                    else {
+                        return Ok(StateHandlerOutcome::do_nothing());
+                    };
 
-                        let fw_config_snapshot = self.host_firmware_config_snapshot(ctx).await?;
-                        if let Some(fw_info) = fw_config_snapshot.find_fw_info_for_host(&endpoint)
-                            && let Some(current_version) =
-                                endpoint.find_version(&fw_info, *firmware_type)
-                            && current_version == final_version
-                        {
-                            tracing::info!(
-                                %machine_id,
-                                bmc_ip_address = %endpoint.address,
-                                "Marking completion of Redfish task of firmware upgrade with missing task"
-                            );
+                    let fw_config_snapshot = self.host_firmware_config_snapshot(ctx).await?;
+                    if let Some(fw_info) = fw_config_snapshot.find_fw_info_for_host(&endpoint)
+                        && let Some(current_version) =
+                            endpoint.find_version(&fw_info, *firmware_type)
+                        && current_version == final_version
+                    {
+                        tracing::info!(
+                            %machine_id,
+                            bmc_ip_address = %endpoint.address,
+                            "Marking completion of Redfish task of firmware upgrade with missing task"
+                        );
 
-                            return Ok(StateHandlerOutcome::transition(scenario.actual_new_state(
-                                HostReprovisionState::CheckingFirmwareRepeatV2 {
-                                    firmware_type: Some(*firmware_type),
-                                    firmware_number: *firmware_number,
-                                },
-                                state.managed_state.get_host_repro_retry_count(),
-                            )));
-                        }
-
-                        // We have also observed (FORGE-6177) the upgrade somehow disappearing, but working when retried.  If a long time has passed, go back to checking to retry.
-                        if let Some(started_waiting) = started_waiting
-                            && Utc::now().signed_duration_since(started_waiting)
-                                > chrono::TimeDelta::minutes(15)
-                        {
-                            tracing::info!(
-                                %machine_id,
-                                bmc_ip_address = %endpoint.address,
-                                "Timed out with missing Redfish task for firmware upgrade, returning to CheckingFirmware"
-                            );
-                            return Ok(StateHandlerOutcome::transition(scenario.actual_new_state(
-                                HostReprovisionState::CheckingFirmwareRepeatV2 {
-                                    firmware_type: Some(*firmware_type),
-                                    firmware_number: *firmware_number,
-                                },
-                                state.managed_state.get_host_repro_retry_count(),
-                            )));
-                        }
+                        return Ok(StateHandlerOutcome::transition(scenario.actual_new_state(
+                            HostReprovisionState::CheckingFirmwareRepeatV2 {
+                                firmware_type: Some(*firmware_type),
+                                firmware_number: *firmware_number,
+                            },
+                            state.managed_state.get_host_repro_retry_count(),
+                        )));
                     }
-                    Err(redfish_error("get_task", e))
+
+                    // We have also observed (FORGE-6177) the upgrade somehow disappearing, but working when retried.  If a long time has passed, go back to checking to retry.
+                    if let Some(started_waiting) = started_waiting
+                        && Utc::now().signed_duration_since(started_waiting)
+                            > chrono::TimeDelta::minutes(15)
+                    {
+                        tracing::info!(
+                            %machine_id,
+                            bmc_ip_address = %endpoint.address,
+                            "Timed out with missing Redfish task for firmware upgrade, returning to CheckingFirmware"
+                        );
+                        return Ok(StateHandlerOutcome::transition(scenario.actual_new_state(
+                            HostReprovisionState::CheckingFirmwareRepeatV2 {
+                                firmware_type: Some(*firmware_type),
+                                firmware_number: *firmware_number,
+                            },
+                            state.managed_state.get_host_repro_retry_count(),
+                        )));
+                    }
+                    Err(platform_error("firmware_upgrade_status", e))
                 }
-                _ => Err(redfish_error("get_task", e)),
+                _ => Err(platform_error("firmware_upgrade_status", e)),
             },
         }
     }
@@ -13822,9 +13876,8 @@ impl AsyncFirmwareUploader {
     fn start_upload(
         &self,
         id: HostMachineId,
-        redfish_client: Box<dyn Redfish>,
-        filename: std::path::PathBuf,
-        redfish_component_type: libredfish::model::update_service::ComponentType,
+        bmc: BackendBmc,
+        file: FirmwareFile,
         address: String,
         upload_permit: OwnedSemaphorePermit,
     ) {
@@ -13845,41 +13898,13 @@ impl AsyncFirmwareUploader {
             );
             return;
         }
-        let upload_id = id;
-        let upload_address = address.clone();
         let _task = self.spawn_upload_job(id, address, upload_permit, async move {
-            let multipart_result = redfish_client
-                .update_firmware_multipart(
-                    filename.as_path(),
-                    true,
-                    std::time::Duration::from_secs(3600),
-                    redfish_component_type.clone(),
-                )
-                .await;
-            let vendor = if matches!(&multipart_result, Err(RedfishError::NotSupported(_))) {
-                redfish_client.std_redfish().vendor
-            } else {
-                None
-            };
-            firmware_upload_with_fallback(
-                multipart_result,
-                vendor,
-                &redfish_component_type,
-                || async {
-                    // The legacy client posts to this fixed URI. Require the BMC
-                    // to advertise it rather than guessing a vendor endpoint.
-                    let service = redfish_client.get_update_service().await?;
-                    require_legacy_http_push_uri(&service.http_push_uri)?;
-                    tracing::info!(
-                        machine_id = %upload_id,
-                        bmc_ip_address = %upload_address,
-                        "Multipart firmware upload unsupported, using HTTP push"
-                    );
-                    let file = File::open(&filename).await?;
-                    Ok(redfish_client.update_firmware(file).await?.id)
-                },
-            )
-            .await
+            let outcome = bmc.firmware()?.multipart_update(&file).await?;
+            outcome
+                .references()
+                .next()
+                .map(OperationReference::encode_task_id)
+                .ok_or_else(|| eyre!("the firmware upload started no work to wait on"))
         });
     }
 
@@ -13946,44 +13971,11 @@ impl AsyncFirmwareUploader {
     }
 }
 
-/// Do not retry an ambiguous upload through a different protocol. An HTTP or
-/// transport failure can happen after the BMC has already accepted the image.
-async fn firmware_upload_with_fallback<F, Fut>(
-    multipart_result: Result<String, RedfishError>,
-    vendor: Option<RedfishVendor>,
-    component: &ComponentType,
-    http_push: F,
-) -> eyre::Result<String>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = eyre::Result<String>>,
-{
-    match multipart_result {
-        Ok(task_id) => Ok(task_id),
-        Err(RedfishError::NotSupported(_))
-            if vendor == Some(RedfishVendor::LenovoGB300) && *component == ComponentType::BMC =>
-        {
-            http_push().await
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// Formats a Redfish task's reported progress as a wait-reason suffix; absent progress adds nothing.
 fn task_progress(percent_complete: Option<u32>) -> String {
     percent_complete
         .map(|percent| format!(": {percent}%"))
         .unwrap_or_default()
-}
-
-fn require_legacy_http_push_uri(uri: &str) -> Result<(), RedfishError> {
-    if uri == "/redfish/v1/UpdateService" {
-        Ok(())
-    } else {
-        Err(RedfishError::NotSupported(
-            "BMC does not advertise the legacy HTTP push endpoint".to_string(),
-        ))
-    }
 }
 
 #[track_caller]
@@ -14221,6 +14213,11 @@ fn should_reenable_boss_lockdown(cleanup_context: CleanupContext, disable_lockdo
     ) && !disable_lockdown
 }
 
+/// Returns whether the boot controller explicitly reports no drives.
+fn boss_controller_reports_no_drives(controller: &BootController) -> bool {
+    controller.drive_count == Some(0)
+}
+
 fn handle_boss_controller_job_error(
     boss_controller_id: String,
     iterations: u32,
@@ -14353,7 +14350,7 @@ async fn wait_for_boss_controller_job_to_scheduled(
                 mh_snapshot.host_snapshot.state.version.since_state_change(),
             );
         }
-        OperationStatus::Running => {
+        OperationStatus::Running { .. } => {
             return Ok(StateHandlerOutcome::wait(format!(
                 "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
             )));
@@ -14492,9 +14489,11 @@ async fn wait_for_boss_controller_job_to_complete(
             )
         }
         // The job is still running (hopefully...); wait for the job to complete
-        OperationStatus::Running | OperationStatus::AwaitingReset => Ok(StateHandlerOutcome::wait(
-            format!("waiting for job {job_id} to complete; current state: {job_status:#?}"),
-        )),
+        OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
+            Ok(StateHandlerOutcome::wait(format!(
+                "waiting for job {job_id} to complete; current state: {job_status:#?}"
+            )))
+        }
     }
 }
 
@@ -15765,7 +15764,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running => {
+                    OperationStatus::Running { .. } => {
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to be scheduled; current state: {job_status:#?}"
                         )));
@@ -15851,7 +15850,7 @@ async fn set_host_boot_order(
                             retry_count: set_boot_order_info.retry_count,
                         }));
                     }
-                    OperationStatus::Running | OperationStatus::AwaitingReset => {
+                    OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
                         // Job is still running, wait for completion
                         return Err(StateHandlerError::GenericError(eyre::eyre!(
                             "waiting for job {job_id} to complete; current state: {job_status:#?}"
@@ -16103,9 +16102,13 @@ mod tests {
         // RedfishSim deliberately keeps multipart pending for four seconds.
         uploader.start_upload(
             id,
-            client,
-            std::path::PathBuf::from("unused-by-simulator"),
-            libredfish::model::update_service::ComponentType::Unknown,
+            BackendBmc::from(client),
+            FirmwareFile {
+                path: "unused-by-simulator".into(),
+                component: bmc_platform::FirmwareComponent::Unknown,
+                apply_immediately: true,
+                timeout: std::time::Duration::from_secs(5),
+            },
             "192.0.2.1".to_string(),
             limiter.clone().try_acquire_owned().unwrap(),
         );
@@ -16137,7 +16140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn firmware_upload_fallback_holds_capacity_and_releases_on_completion() {
+    async fn firmware_upload_holds_capacity_and_publishes_its_result() {
         for success in [true, false] {
             let limiter = Arc::new(Semaphore::new(1));
             let uploader = AsyncFirmwareUploader::default();
@@ -16151,27 +16154,19 @@ mod tests {
                 "192.0.2.1".to_string(),
                 limiter.clone().try_acquire_owned().unwrap(),
                 async move {
-                    firmware_upload_with_fallback(
-                        Err(RedfishError::NotSupported("multipart".into())),
-                        Some(RedfishVendor::LenovoGB300),
-                        &ComponentType::BMC,
-                        || async move {
-                            started.send(()).unwrap();
-                            completion.await.unwrap();
-                            if success {
-                                Ok("push-task".into())
-                            } else {
-                                Err(eyre!("upload failed"))
-                            }
-                        },
-                    )
-                    .await
+                    started.send(()).unwrap();
+                    completion.await.unwrap();
+                    if success {
+                        Ok("upload-task".into())
+                    } else {
+                        Err(eyre!("upload failed"))
+                    }
                 },
             );
             waiting.await.unwrap();
             assert!(
                 limiter.clone().try_acquire_owned().is_err(),
-                "fallback still uploading"
+                "still uploading"
             );
             finish.send(()).unwrap();
             task.await.unwrap();
@@ -16274,88 +16269,6 @@ mod tests {
             }
         ));
         assert!(uploader.upload_status(&id).is_none());
-    }
-
-    #[tokio::test]
-    async fn firmware_upload_falls_back_only_when_multipart_is_unsupported() {
-        let cases = [
-            (
-                "multipart accepted",
-                Ok("multipart-task".to_string()),
-                false,
-                true,
-            ),
-            (
-                "multipart unsupported",
-                Err(RedfishError::NotSupported("multipart".into())),
-                true,
-                true,
-            ),
-            (
-                "ambiguous empty response",
-                Err(RedfishError::NoContent),
-                false,
-                false,
-            ),
-        ];
-        for (name, result, expect_fallback, expect_success) in cases {
-            let called = std::cell::Cell::new(false);
-            let result = firmware_upload_with_fallback(
-                result,
-                Some(RedfishVendor::LenovoGB300),
-                &ComponentType::BMC,
-                || async {
-                    called.set(true);
-                    Ok("push-task".to_string())
-                },
-            )
-            .await;
-            assert_eq!(called.get(), expect_fallback, "{name}");
-            assert_eq!(result.is_ok(), expect_success, "{name}");
-            if expect_fallback {
-                assert_eq!(result.unwrap(), "push-task", "{name}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn firmware_fallback_preserves_vendor_and_component_rejections() {
-        for (vendor, component) in [
-            (
-                Some(RedfishVendor::LenovoAMI),
-                ComponentType::PSU { num: 0 },
-            ),
-            (Some(RedfishVendor::LenovoAMI), ComponentType::BMC),
-            (Some(RedfishVendor::LenovoGB300), ComponentType::UEFI),
-            (Some(RedfishVendor::LenovoGB300), ComponentType::Unknown),
-            (None, ComponentType::BMC),
-        ] {
-            let called = std::cell::Cell::new(false);
-            let result = firmware_upload_with_fallback(
-                Err(RedfishError::NotSupported("component or transport".into())),
-                vendor,
-                &component,
-                || async {
-                    called.set(true);
-                    Ok("must-not-upload".into())
-                },
-            )
-            .await;
-            assert!(result.is_err());
-            assert!(!called.get());
-        }
-    }
-
-    #[test]
-    fn legacy_http_push_requires_the_exact_advertised_endpoint() {
-        for (uri, expected) in [
-            ("/redfish/v1/UpdateService", true),
-            ("", false),
-            ("/redfish/v1/UpdateService/upload", false),
-            ("https://other-host/redfish/v1/UpdateService", false),
-        ] {
-            assert_eq!(require_legacy_http_push_uri(uri).is_ok(), expected, "{uri}");
-        }
     }
 
     #[test]
