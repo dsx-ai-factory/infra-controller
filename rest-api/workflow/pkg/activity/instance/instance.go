@@ -2697,6 +2697,18 @@ func (mi ManageInstance) UpdateInstanceMetadata(ctx context.Context, siteID uuid
 
 	logger.Info().Msg("starting activity")
 
+	// Core stages Ethernet Interface updates in update_network_config_request while
+	// advancing ConfigVersion, so Config.Network still reports the old Interfaces until
+	// the state machine promotes them and advances NetworkConfigVersion without changing
+	// ConfigVersion. Defer metadata sync until Status.Network reports SYNCED so a delayed
+	// snapshot cannot pass IfVersionMatch and roll back the promoted Interfaces.
+	networkStatus := controllerInstance.GetStatus().GetNetwork()
+	if (networkStatus != nil && networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED) ||
+		(controllerInstance.GetConfig().GetNetwork() != nil && networkStatus == nil) {
+		logger.Info().Msg("deferring Instance metadata update while network configuration is unsynced")
+		return nil
+	}
+
 	instanceDAO := cdbm.NewInstanceDAO(mi.dbSession)
 	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, nil, false)
 	if err != nil {
@@ -2726,25 +2738,28 @@ func (mi ManageInstance) UpdateInstanceMetadata(ctx context.Context, siteID uuid
 		TaskQueue: queue.SiteTaskQueue,
 	}
 
-	// Prepare the config update request workflow object
+	config := controllerInstance.GetConfig()
+	if config == nil {
+		config = &corev1.InstanceConfig{}
+	}
+
+	var ifVersionMatch *string
+	if controllerInstance.GetConfigVersion() != "" {
+		ifVersionMatch = cwutil.GetPtr(controllerInstance.GetConfigVersion())
+	}
+
+	// Core replaces the entire InstanceConfig on UpdateInstanceConfig, so carry
+	// the reported config forward intact. IfVersionMatch prevents a delayed
+	// inventory snapshot from overwriting a newer config update.
 	updateInstanceRequest := &corev1.InstanceConfigUpdateRequest{
-		InstanceId: controllerInstance.GetId(),
+		InstanceId:     controllerInstance.GetId(),
+		IfVersionMatch: ifVersionMatch,
 		Metadata: &corev1.Metadata{
 			Name:        instance.Name,
 			Description: description,
 			Labels:      labels,
 		},
-		Config: &corev1.InstanceConfig{
-			Tenant: &corev1.TenantConfig{
-				TenantOrganizationId: controllerInstance.Config.GetTenant().GetTenantOrganizationId(),
-				TenantKeysetIds:      controllerInstance.Config.GetTenant().GetTenantKeysetIds(),
-			},
-			Os:                   controllerInstance.GetConfig().GetOs(),
-			Network:              controllerInstance.GetConfig().GetNetwork(),
-			Infiniband:           controllerInstance.GetConfig().GetInfiniband(),
-			Nvlink:               controllerInstance.GetConfig().GetNvlink(),
-			DpuExtensionServices: controllerInstance.GetConfig().GetDpuExtensionServices(),
-		},
+		Config: config,
 	}
 
 	// The error is only logged because it'll be retried on next inventory update
