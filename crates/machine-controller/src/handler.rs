@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use attestation::{
     handle_spdm_attestation_failed_recovery, handle_spdm_poll_state, handle_spdm_trigger_state,
 };
-use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task, redfish_task_id};
+use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task};
 use bmc_platform::{
     BootController, FirmwareComponent, FirmwareFile, HostPrivilegeLevel, ImageUpdate,
     LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
@@ -6441,7 +6441,7 @@ impl DpuMachineStateHandler {
                                 let enable_secure_boot_state = match upload.references().next() {
                                     None => SetSecureBootState::SetSecureBoot,
                                     Some(reference) => SetSecureBootState::WaitCertificateUpload {
-                                        task_id: redfish_task_id(reference).ok_or_else(|| {
+                                        task_id: reference.redfish_task_id().ok_or_else(|| {
                                                 platform_error(
                                                     "add_platform_key",
                                                     PlatformError::InvalidResponse {
