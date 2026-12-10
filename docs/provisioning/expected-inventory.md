@@ -230,7 +230,34 @@ site-wide deletion is rejected as a whole. To clear the removal precondition,
 check each blocking MAC, complete the applicable
 [machine decommissioning or removal](../decommissioning/index.md), and have a
 site administrator remove any remaining unowned explored endpoint before
-retrying. If Site Explorer still explores that BMC and records the endpoint
+retrying.
+
+These `nico-admin-cli` steps require Core admin CLI access, which a REST caller
+may not have; refer to [Connecting to nico-api](../manuals/nico-admin-cli.md#connecting-to-nico-api).
+
+For each blocking BMC MAC, match `MAC Address` in the interface list. Use
+each matching interface's `Id` to list its addresses. Run the delete command
+for each listed `Address` to remove any explored endpoint there.
+
+Before deleting an explored endpoint for a BMC that is not ingested, confirm
+that no pre-ingestion firmware update or script is still running. Deleting the
+endpoint discards its pre-ingestion state; refer to
+[Failures and retries](../operations/firmware-updates/pre-ingestion.md#failures-and-retries).
+
+```bash
+nico-admin-cli -a <api-url> machine-interfaces show
+nico-admin-cli -a <api-url> machine-interfaces show-addresses <interface-id>
+nico-admin-cli -a <api-url> site-explorer delete --address <bmc-ip>
+```
+
+If no explored endpoint exists at an address, the command prints
+`No explored endpoint found with IP <bmc-ip>` to stderr, exits successfully,
+and changes nothing.
+
+Core refuses to delete an endpoint while an ingested machine, switch, or
+power shelf owns it.
+
+If Site Explorer still explores that BMC and records the endpoint
 at the assigned address before the retry, Core refuses removal again. REST has
 no override.
 
