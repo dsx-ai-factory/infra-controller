@@ -19,7 +19,7 @@ After any required manual Flow overwrite, every installation phase is safe to re
 | **4 (SSH host key)** | `bootstrap_ssh_host_key.sh` detects an existing SSH host key Secret and skips re-generation. The cluster's SSH identity is preserved across upgrades. |
 | **5 — external-secrets + nico-prereqs** | `helmfile sync` upgrades both releases. Existing `ClusterSecretStore` and `ExternalSecret` objects are reconciled to their new definitions. The ESO controller re-syncs all secrets on the next poll cycle. |
 | **5b — DPF** | DPF components are upgraded through their Helm charts. The `DPFOperatorConfig`, `DPUCluster`, and `DPUService` objects are preserved. Refer to [DPF version update](#20--21-dpf-version-update). Setup waits for a reported operator version that matches the target and meets the applicable image-tag version floor. If the check times out, setup stops before deploying Core. Refer to [DPF Upgrade Source](#dpf-upgrade-source). |
-| **5c - [RMS](https://docs.nvidia.com/rms/documentation/home/)** | Unless `--skip-rms` is passed: the rack-manager release is upgraded using `helm upgrade --install` from the pinned `helm-prereqs/nv-rms` submodule. The RMS database on `nico-pg-cluster`, the ESO-synced credentials, and the operator-edited state are preserved. Seeding is create-if-absent; re-runs never overwrite. The RMS certificate is issued by `site-issuer` for 1 year and is renewed after about 8 months. RMS does not reload its TLS material, so after a renewal, and before the previous certificate expires, restart it with `kubectl rollout restart deployment/rms-api-server -n rack-manager`. |
+| **5c - [RMS](https://docs.nvidia.com/rms/documentation/home/)** | Unless `--skip-rms` is passed: the rack-manager release is upgraded using `helm upgrade --install` from the pinned `helm-prereqs/nv-rms` submodule. The RMS database on `nico-pg-cluster`, the ESO-synced credentials, and the operator-edited state are preserved. Seeding is create-if-absent; re-runs never overwrite. The RMS certificate is issued by `site-issuer` for 1 year and is renewed after about 8 months. RMS does not reload its TLS material, so after a renewal, and before the previous certificate expires, restart it with `kubectl rollout restart deployment/rms-api-server -n rack-manager`. Refer to [Upgrades That Fix the RMS Certificate Reissue Loop](#upgrades-that-fix-the-rms-certificate-reissue-loop). |
 | **6 — NICo Core** | `helm upgrade --install nico` rolls out the new Core image tag. On DPF sites, the same deployment carries `[dpf].enabled = true`; there is no preliminary DPF-disabled deployment or second Core rollout. With `nico-api.siteConfig.enabled: true`, the chart hashes the site configuration inputs into the pod template, so changing `nico-api.siteConfig.nicoApiSiteConfig` also rolls `nico-api` when the image is unchanged; an unchanged rerun does not restart it. The PostgreSQL database schema is migrated by the pre-upgrade Job (uses the `imagepullsecret` Secret, which is upserted). NICo state (host records, machine state, firmware inventory) lives in PostgreSQL and is preserved. |
 | **7a–7g — NICo REST** | REST components are upgraded using `helm upgrade --install`. The `nico_rest` PostgreSQL database is migrated in-place by the REST migration Job. Temporal workflow state is preserved. The Keycloak realm and client credentials are preserved. |
 | **7h — NICo Flow** | The Flow-only release is upgraded in place. A predecessor Deployment or active Pod that still contains PSM or NSM is rejected before setup changes the cluster. |
@@ -552,10 +552,9 @@ changes. For the network-version and migration details, refer to the
 
 ### Upgrades That Fix the RMS Certificate Reissue Loop
 
-Follow these steps the first time you upgrade a site that runs Vault and on
-which `setup.sh` from release 2.2.0 or later installed or upgraded RMS. This
-includes a site that an earlier release installed and that was upgraded later.
-Sites installed with `--skip-vault` are not affected.
+Follow these steps the first time you upgrade a Vault-backed site where an
+earlier version of `setup.sh` issued the RMS certificate from
+`vault-nico-issuer` with `renewBefore: 720h`.
 
 **Impact:** cert-manager reissues `rack-manager/rms-api-server-certificate`
 without pause. The Certificate revision grows by tens per minute, and one
@@ -566,19 +565,51 @@ without pause. The Certificate revision grows by tens per minute, and one
 lifetime at 720 hours, so each certificate was due for renewal the moment it
 was issued.
 
-**How setup.sh handles this:** Phase 5c now issues the RMS certificate from
+**How setup handles it:** Phase 5c now issues the RMS certificate from
 `site-issuer` for 1 year, with no fixed `renewBefore`. cert-manager reissues
 the certificate once, and the loop ends. `setup.sh` does not delete the old
 `CertificateRequest` resources and does not restart RMS. A run with
 `--skip-rms` skips phase 5c and leaves the loop running.
 
-Before the upgrade, confirm that Vault PKI still signs with the `site-root` CA,
-as step 3 of
-[Moving an existing Vault site](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#moving-an-existing-vault-site)
-describes. `nico-api` keeps its certificate from `vault-nico-issuer`, so RMS and
-`nico-api` accept each other only when both issuers sign with the same CA. If
-the check fails, run the upgrade with `--skip-rms`, and treat the CA change as
-a separate migration.
+Before the upgrade, confirm that Vault PKI and `site-issuer` use the same CA.
+Read `spec.ca.secretName` on `ClusterIssuer/site-issuer`, then compare that
+Secret's CA certificate with the certificate used by the Vault PKI role. For
+the reference `site-root` Secret, follow step 3 of
+[Moving an existing Vault site](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#moving-an-existing-vault-site).
+If the issuers do not use the same CA, run the upgrade with `--skip-rms` and
+handle the CA change as a separate migration.
+
+The following commands print the fingerprint of the CA certificate in the
+Secret that `site-issuer` names, and then the fingerprint of the certificate
+that the Vault PKI role signs with. They use the default names from step 3:
+the `cert-manager` and `vault` namespaces, the `nicoca` mount, and the
+`nico-cluster` role.
+
+```bash
+(
+  set -euo pipefail
+  ca_secret="$(kubectl get clusterissuer site-issuer -o jsonpath='{.spec.ca.secretName}')"
+  [ -n "${ca_secret}" ] || { echo "Error: site-issuer names no CA Secret." >&2; exit 1; }
+  echo "site-issuer CA Secret: ${ca_secret}"
+  kubectl get secret "${ca_secret}" -n cert-manager -o jsonpath='{.data.tls\.crt}' | base64 -d |
+    openssl x509 -noout -fingerprint -sha256
+  kubectl get secret vaultroottoken -n vault -o jsonpath='{.data.token}' | base64 -d |
+    kubectl exec -i -n vault vault-0 -c vault -- sh -c '
+      set -eu
+      export VAULT_TOKEN="$(cat)" VAULT_SKIP_VERIFY=1
+      issuer="$(vault read -field=issuer_ref nicoca/roles/nico-cluster)"
+      vault read -field=certificate "nicoca/issuer/${issuer}"' |
+    openssl x509 -noout -fingerprint -sha256
+)
+```
+
+The two fingerprints must be identical. `nico-api` keeps its certificate from
+`vault-nico-issuer`, so RMS and `nico-api` accept each other only when both
+issuers sign with the same CA. The subshell stops at the first failed command,
+so a failed read never prints two fingerprints. For a Secret other than
+`site-root`, also run the public-key and Ready commands from step 3 of that
+procedure, with the name of that Secret in place of `site-root`. They confirm
+that the Secret holds the matching private key and that `site-issuer` is Ready.
 
 After the upgrade:
 
@@ -586,50 +617,101 @@ After the upgrade:
 
    ```bash
    kubectl -n rack-manager get certificate rms-api-server-certificate \
-     -o jsonpath='{.spec.issuerRef.name} {.status.revision} {.status.notBefore} {.status.notAfter} {.status.renewalTime}{"\n"}'
+     -o jsonpath='{.spec.issuerRef.name} {.status.revision} {.status.notBefore} {.status.notAfter} {.status.renewalTime} renewBefore={.spec.renewBefore}{"\n"}'
    ```
 
    Both runs must print `site-issuer` and the same revision. `notAfter` is
    one year after `notBefore`, and `renewalTime` is about eight months after
-   `notBefore`.
+   `notBefore`. The line ends with `renewBefore=` and no value.
 
-   If `renewalTime` is later than that, a manual edit of the live Certificate
-   still sets `spec.renewBefore`. A Helm 4 upgrade does not remove a field
-   that another field manager owns. Remove the field, and then repeat the
-   check:
+   If the command prints `vault-nico-issuer`, the site's copy of
+   `helm-prereqs/values/rms.yaml` still names that issuer. On a Vault site,
+   `setup.sh` takes the RMS issuer from that file. Set
+   `certificates.issuerRef.name` to `site-issuer` and
+   `certificates.renewBefore` to `""`, as in the shipped file, and then rerun
+   `setup.sh`.
+
+   If the renewal time differs from the expected time, check whether the live
+   Certificate still sets `spec.renewBefore`. A Helm 4 upgrade can preserve
+   a field owned by another field manager. If the field is present, remove it
+   and repeat the check:
 
    ```bash
    kubectl -n rack-manager patch certificate rms-api-server-certificate \
      --type=merge -p '{"spec":{"renewBefore":null}}'
    ```
 
-2. Delete the old `CertificateRequest` resources in batches of 1,000. This
-   loop stops when a batch deletes nothing, and also when `kubectl` or `jq`
-   fails:
-
-   ```bash
-   while n=$(kubectl delete --raw '/apis/cert-manager.io/v1/namespaces/rack-manager/certificaterequests?limit=1000' | jq '.items | length') && [ "${n:-0}" -gt 0 ]; do
-     echo "deleted ${n}"
-   done
-   ```
-
-   If the loop stops with an error, run it again. The cleanup is complete
-   when a run prints nothing.
-
-   Do not list the resources first. A site that ran the loop for several days
-   holds hundreds of thousands of them. The deleted resources free etcd space
-   only after compaction and defragmentation.
-
-3. Restart RMS, which reads its TLS material only at startup:
+2. Restart RMS, which reads its TLS material only at startup:
 
    ```bash
    kubectl -n rack-manager rollout restart deployment/rms-api-server
    kubectl -n rack-manager rollout status deployment/rms-api-server
    ```
 
-   Restart RMS even when you did not observe the loop. Until the restart, the
-   running process serves a certificate from `vault-nico-issuer` that expires
-   about 30 days after the process started.
+   Restart RMS even if you did not observe the loop. The running process
+   serves the previous certificate until it restarts. Restart before that
+   certificate's `notAfter` time. `vault-nico-issuer` issued it for 720 hours,
+   so it expires no later than 30 days after the process started.
+
+3. Delete the old `CertificateRequest` resources of the RMS Certificate. This
+   program needs `jq`, which `setup.sh` already requires. It reads the
+   requests in the namespace 500 at a time. It deletes, by name, only the
+   requests that the Certificate owns, matched by its unique identifier (UID),
+   and that have a revision lower than the current revision. It keeps the
+   current request and the requests of every other Certificate.
+
+   ```bash
+   (
+     set -euo pipefail
+     ns=rack-manager
+     cert=rms-api-server-certificate
+     list="/apis/cert-manager.io/v1/namespaces/${ns}/certificaterequests?limit=500"
+     fail() { echo "Error: $1" >&2; exit 1; }
+     state="$(kubectl -n "${ns}" get certificate "${cert}" -o jsonpath='{.metadata.uid} {.status.revision}')" ||
+       fail "could not read Certificate ${cert}."
+     uid="${state%% *}"
+     revision="${state##* }"
+     [ "${revision:-0}" -gt 0 ] 2>/dev/null || fail "Certificate ${cert} has no issued revision."
+     deleted=0
+     token=""
+     while :; do
+       page="$(kubectl get --raw "${list}${token:+&continue=${token}}")" && [ -n "${page}" ] ||
+         fail "could not list the CertificateRequest resources."
+       names="$(jq -r --arg uid "${uid}" --argjson revision "${revision}" '
+         .items[]
+         | select(.metadata.deletionTimestamp == null)
+         | select(any(.metadata.ownerReferences[]?; .uid == $uid))
+         | select((.metadata.annotations["cert-manager.io/certificate-revision"] | tonumber? // $revision) < $revision)
+         | .metadata.name' <<< "${page}")" || fail "could not read the list of CertificateRequest resources."
+       token="$(jq -r '.metadata.continue // ""' <<< "${page}")"
+       if [ -n "${names}" ]; then
+         xargs kubectl -n "${ns}" delete certificaterequests.cert-manager.io --ignore-not-found --wait=false \
+           <<< "${names}" > /dev/null || fail "a delete failed."
+         deleted=$((deleted + $(grep -c . <<< "${names}")))
+         echo "Deleted ${deleted} CertificateRequest resources so far."
+         token=""
+       elif [ -z "${token}" ]; then
+         break
+       fi
+     done
+     if [ "${deleted}" -eq 0 ]; then
+       echo "Nothing to delete: no CertificateRequest of ${cert} is older than revision ${revision}."
+     else
+       echo "Done: deleted ${deleted} CertificateRequest resources older than revision ${revision}."
+     fi
+   )
+   ```
+
+   A successful run ends with a line that starts with `Done:`, or with
+   `Nothing to delete:` when no request is eligible. A failed read or delete
+   prints a line that starts with `Error:`, and the subshell ends with a
+   non-zero status. Fix the cause, and then run the program again.
+
+   A site that ran the loop for several days holds hundreds of thousands of
+   these resources, so the cleanup can take a long time. A `continue` token
+   expires after a short time. The program starts a new list after each batch
+   that it deletes, so it never uses a token from before a delete. The deleted
+   resources free etcd space only after compaction and defragmentation.
 
 ### 2.4 → 2.5: Keycloak service account orgs are required
 

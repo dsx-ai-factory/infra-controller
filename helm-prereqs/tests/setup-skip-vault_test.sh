@@ -9,11 +9,10 @@
 # references Vault, without re-running the vault-pki-config Job and with the
 # live AppRole credentials carried across the sync (read with tracing off, and
 # released at the end of the run after nothing references Vault, without
-# failing the run); the Core, Flow, and site-agent Helm commands switch their
-# issuer to site-issuer and disable nico-api's Vault client, and the RMS
-# command is the same in both modes because values/rms.yaml names site-issuer.
-# The default (Vault) path is asserted beside the skip cases, so a regression
-# there fails here too.
+# failing the run); the RMS, Core, Flow, and site-agent Helm commands switch
+# their issuer to site-issuer and disable nico-api's Vault client. The default
+# (Vault) path is asserted beside the skip cases, so a regression there fails
+# here too.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -544,10 +543,11 @@ grep -Fq 'fail "vaultroottoken in namespace vault holds an empty token' <<< "${g
 # 3. Helm command building for RMS (5c), Core (6), Flow (7h), and the
 #    site-agent (7i): the issuer and Vault --set values appear only under
 #    --skip-vault, and the manual Core command (printed when the operator
-#    declines the deployment prompt with DPF off) shows them. The RMS command
-#    carries no issuer in either mode.
+#    declines the deployment prompt with DPF off) shows them.
 # ---------------------------------------------------------------------------
-rms_block="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    )')" || fail "could not extract the RMS command block"
+rms_block="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    fi')" || fail "could not extract the RMS command block"
+# The block ends at the Vault-free issuer pin, so it never runs the install.
+! grep -Fq '"${NICO_RMS_CMD[@]}"' <<< "${rms_block}" || fail "setup.sh no longer pins the RMS issuer under --skip-vault" "${rms_block}"
 core_block="$(extract_section "${SETUP_SH}" '    NICO_CORE_CMD=(' '    done')" || fail "could not extract the Core command block"
 flow_block="$(extract_section "${SETUP_SH}" 'NICO_FLOW_ARGS=(' 'fi')" || fail "could not extract the Flow arguments block"
 agent_block="$(extract_section "${SETUP_SH}" 'NICO_SITE_AGENT_ARGS=(' 'fi')" || fail "could not extract the site-agent arguments block"
@@ -566,8 +566,7 @@ build() { # $1 block, $2 array name, $3 INSTALL_VAULT; prints the array on one l
         NICO_CORE_IMAGE_NAME="${core_image_name}"
         NICO_FLOW_NAMESPACE=flow
         eval "$1"
-        local -n _built="$2"
-        printf '%s\n' "${_built[*]}"
+        eval "printf '%s\n' \"\${$2[*]}\"" # bash 3.2 has no namerefs
         [[ "$2" != NICO_CORE_CMD ]] || printf 'DISPLAY: %s\n' "${_NICO_CORE_CMD_DISPLAY}"
     )
 }
@@ -583,10 +582,15 @@ issuer_sets="--set global.certificate.issuerRef.name=site-issuer --set global.ce
 vault_free_core_sets="${issuer_sets} --set global.certificate.useCertManager=true --set global.certificate.useCertManagerUfm=true --set nico-api.vault.enabled=false"
 expect_command "RMS default" "${rms_block}" NICO_RMS_CMD true \
     "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0" >/dev/null
-# No mode adds a certificates value on the command line, where it would
-# override values/rms.yaml.
+# Helm applies --set over -f, so the pin overrides a site copy of
+# values/rms.yaml that still names vault-nico-issuer. The default command
+# leaves the file in charge.
+expect_command "RMS --skip-vault" "${rms_block}" NICO_RMS_CMD false \
+    "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0 --set certificates.issuerRef.name=site-issuer --set certificates.issuerRef.kind=ClusterIssuer --set certificates.issuerRef.group=cert-manager.io" >/dev/null
+# After the pin, no mode adds a certificates value on the command line, where
+# it would override values/rms.yaml.
 rms_install="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    "${NICO_RMS_CMD[@]}"')" || fail "could not extract the RMS install block"
-! grep -Fq 'certificates.' <<< "${rms_install}" || fail "setup.sh sets RMS certificate values on the command line; values/rms.yaml owns them" "${rms_install}"
+! grep -Fq 'certificates.' <<< "${rms_install#"${rms_block}"}" || fail "setup.sh sets RMS certificate values outside the Vault-free issuer pin; values/rms.yaml owns them" "${rms_install}"
 # values/rms.yaml issues the RMS certificate from site-issuer and leaves
 # renewBefore empty: the Vault PKI role caps lifetimes at 720h, and a fixed
 # renewBefore at a capped lifetime re-issues the certificate without pause.

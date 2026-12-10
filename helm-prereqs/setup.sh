@@ -2212,8 +2212,17 @@ if "${INSTALL_RMS}"; then
         --set-string "apiServer.image.repository=${NICO_RMS_IMAGE_REPO}"
         --set-string "global.image.tag=${NICO_RMS_IMAGE_TAG}"
     )
-    # values/rms.yaml names site-issuer (phase 2) with or without Vault.
+    # values/rms.yaml names site-issuer (phase 2). Without Vault, pin it with
+    # its kind and group like the Core, Flow, and site-agent issuers, so a
+    # site copy of the file that still names vault-nico-issuer keeps working.
     _RMS_ISSUER="site-issuer"
+    if ! "${INSTALL_VAULT}"; then
+        NICO_RMS_CMD+=(
+            --set "certificates.issuerRef.name=${_RMS_ISSUER}"
+            --set "certificates.issuerRef.kind=ClusterIssuer"
+            --set "certificates.issuerRef.group=cert-manager.io"
+        )
+    fi
     [[ -n "${NICO_RMS_NGC_API_KEY}" ]] && \
         NICO_RMS_CMD+=(--set "global.imagePullSecrets[0].name=rms-pull-secret")
     "${WITH_OBSERVABILITY}" && \

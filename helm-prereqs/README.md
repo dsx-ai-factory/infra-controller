@@ -141,8 +141,8 @@ config it edits.
    Phase 5c installs the rack-manager chart from the `helm-prereqs/nv-rms` git
    submodule (pinned to a reviewed
    [nv-rms](https://github.com/dsx-ai-factory/nv-rms) commit; initialized
-   automatically) with mTLS issued from the `site-issuer` ClusterIssuer, and
-   provisions the `rms` database on `nico-pg-cluster`.
+   automatically) with mTLS certificates issued by the `site-issuer`
+   ClusterIssuer. Phase 5 provisions the `rms` database on `nico-pg-cluster`.
 
    Air-gapped sites clone nv-rms out-of-band and set
    `NICO_RMS_CHART=<clone>/helm` instead. Refer to *Building the RMS image*
@@ -677,8 +677,9 @@ With `--skip-vault`:
   instead of being read as "no consumers". Whether the resources are removed
   is decided at the end of the run; refer to the last bullet below and to
   [Moving an existing Vault site](#moving-an-existing-vault-site).
-- Phase 5c needs no issuer change: `values/rms.yaml` issues the RMS
-  certificate from `site-issuer` on every site.
+- Phase 5c passes `--set certificates.issuerRef.name=site-issuer`,
+  `--set certificates.issuerRef.kind=ClusterIssuer`, and
+  `--set certificates.issuerRef.group=cert-manager.io` to the RMS chart.
 - Phase 6 appends these to the Core command. They are also part of the manual
   command that setup prints when you decline the `Deploy NICo Core now? [Y/n]`
   prompt with DPF off; `--skip-core` prints only a skip line:
@@ -733,11 +734,10 @@ With `--skip-vault`:
   (`NICO_DPF_BMC_ROOT_PASSWORD`) are unchanged; they never used Vault.
 
 Helm `--set` wins over the values files, so a `vault-nico-issuer` left at the
-top level of the Core values or in `values/nico-site-agent.yaml` is overridden.
-Setup passes no issuer to the RMS chart, so `values/rms.yaml` is applied as
-written, and a site copy of it must name `site-issuer`. Preflight does not
-read that file. Issuer references nested elsewhere in the Core values are not
-overridden, and preflight checks for them.
+top level of the Core values, at `certificates.issuerRef` in `values/rms.yaml`,
+or in `values/nico-site-agent.yaml` is overridden. Issuer references nested
+elsewhere in the Core values or in `values/rms.yaml` are not. Preflight checks
+for them in the Core values only.
 
 ### Core values contract
 
@@ -1054,9 +1054,10 @@ Three things differ from a fresh install:
   references Vault: a Deployment in `nico-system` whose environment has
   `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a
   cert-manager `Certificate` in any namespace issued by
-  `vault-nico-issuer`, which covers Core, RMS, Flow, and the site-agent. Those
-  consumers keep working during the run, and their certificates keep renewing
-  while Vault stays unsealed.
+  `vault-nico-issuer`, which covers Core, Flow, the site-agent, and an RMS
+  Certificate that still names that issuer. Those consumers keep working
+  during the run, and their certificates keep renewing while Vault stays
+  unsealed.
   The retained sync leaves the `vault-pki-config` Job out and carries the
   live AppRole credentials and the existing `nico-vault-token` across, so it
   completes whether or not Vault is unsealed and does not need the `vault`
@@ -1073,10 +1074,11 @@ Three things differ from a fresh install:
   When preflight cannot run the probe, it warns
   `--skip-vault: could not inspect the Vault consumers (Deployments in nico-system and cert-manager Certificates); setup.sh stops before phase 5 while that query fails, because it keeps the Vault resources in nico-prereqs for any consumer that still references Vault`,
   and a failed re-probe at the end of the run keeps the resources.
-- The Certificates of Core, RMS, Flow, and the site-agent switch issuer in
-  place: cert-manager reissues each one from `site-issuer` after its
-  `issuerRef` changes, and the readiness waits in `setup.sh` can pass on the
-  previous issuance. A pod keeps serving its Vault-issued leaf until it reloads
+- The Certificates of Core, Flow, and the site-agent switch issuer in place,
+  as does an RMS Certificate that still names `vault-nico-issuer`:
+  cert-manager reissues each one from `site-issuer` after its `issuerRef`
+  changes, and the readiness waits in `setup.sh` can pass on the previous
+  issuance. A pod keeps serving its Vault-issued leaf until it reloads
   the Secret or restarts; RMS reads its TLS material at startup, so after the
   run wait until the reissued Secret has arrived, which is when
   `kubectl -n rack-manager get secret rms-api-server-certificate -o jsonpath='{.metadata.annotations.cert-manager\.io/issuer-name}'`
