@@ -480,7 +480,11 @@ service Forge {
   // addresses are never released.
   rpc AdminReleaseReservedAddresses(AdminReleaseReservedAddressesRequest) returns (AdminReleaseReservedAddressesResponse);
 
-  // Starts the managed host decommissioning workflow. The host must be Ready.
+  // Starts decommissioning an unassigned host and its attached DPUs.
+  // A host in ForceDeletion is ineligible.
+  // Every attached DPU must support Redfish BFB installation.
+  // A repeated request while the host is in Decommissioning preserves the current
+  // step. A new request from Failed starts again at SuppressingSiteExplorer.
   rpc DecommissionManagedHost(DecommissionManagedHostRequest) returns (DecommissionManagedHostResponse);
 
   // Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
@@ -1966,12 +1970,11 @@ message OpenIdConfigRequest {
   string organization_id = 1;
 }
 
-// Determines machine ingestion state in relation to the power on gate
+// Reports machine ingestion state relative to ingestion and power-on permission.
 // NotDiscovered - the machine has not been discovered.
-// WaitingForIngestion - the machine is stuck at the gate, will not be powered on yet.
+// WaitingForIngestion - the BMC was discovered and pause_ingestion_and_poweron is true.
+// IngestionMachineNotCreated - the BMC was discovered and pause_ingestion_and_poweron is false, but the host has not been created.
 // IngestionMachineCreated - the machine is past the gate and has been ingested.
-// IngestionMachineNotCreated - the machine is past the gate, but the entry
-// in the DB hasn't been created yet.
 enum MachineIngestionState {
   NotDiscovered = 0;
   WaitingForIngestion = 1;
@@ -3576,7 +3579,7 @@ message ExpectedRackGroupMember {
   string id = 3;
   reserved 4;
   reserved "cartridge_index";
-  // Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+  // Optional rack-unit (U) position. Zero is valid.
   optional uint32 position = 5;
 }
 
@@ -4493,6 +4496,10 @@ message Instance {
   // Current version of the extension service configuration that is applied on the instance
   string dpu_extension_service_version = 205;
   string nvlink_config_version = 206;
+  // Version of the desired SPX configuration of the instance. It advances when
+  // the SPX configuration changes, before the change is applied;
+  // status.spx_status.configs_synced reports whether it has been applied.
+  string spx_config_version = 207;
 }
 
 message InstanceUpdateStatus {
@@ -6908,9 +6915,13 @@ message ForgeAgentControlResponse {
   }
 
   // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-  // The report has no correlation token. Core keeps it only when the report's
-  // own timestamp is at least as new as the stored inventory, and acknowledges
-  // an older report without replacing that inventory.
+  // The report has no correlation token. A confirmed empty inventory is accepted
+  // only if Scout collected it strictly after the current request's cutoff and
+  // Core is still requesting inventory. Core can advance the cutoff after
+  // activation when it needs another collection.
+  // Eligible collection times are compared at the database's
+  // microsecond precision. An older report is acknowledged without replacing the
+  // stored inventory; equal times may replace it.
   message MlxDeviceInfoReport {
   }
 

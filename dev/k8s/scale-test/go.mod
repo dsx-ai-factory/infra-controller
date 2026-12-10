@@ -3,7 +3,7 @@
 
 module github.com/NVIDIA/infra-controller/dev/k8s/scale-test
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/NVIDIA/infra-controller/rest-api v0.0.0-00010101000000-000000000000

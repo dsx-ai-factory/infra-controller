@@ -187,10 +187,14 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         interface: &MachineInterfaceSnapshot,
     ) -> Result<(), EndpointExplorationError>;
 
+    /// Whether the BIOS retries booting indefinitely, `None` on a platform
+    /// without the setting. `report` selects the drivers; without one that
+    /// identifies the BMC the drivers backend fails.
     async fn is_infinite_boot_enabled(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
+        report: Option<&EndpointExplorationReport>,
     ) -> Result<Option<bool>, EndpointExplorationError>;
 
     /// Runs libredfish's `machine_setup`, or under the drivers stages only the

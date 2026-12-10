@@ -49,7 +49,9 @@ answer so far saved. A key whose value is a list of plain values, such as the DN
 list at one prompt, written `10.10.126.195, 10.10.126.196` or in brackets. Values inside other
 lists and flow maps (the hosts, the pools) are answered one placeholder at a time; adding or
 removing repeated host or pool records is done by hand in the file, outside `--fill`. A
-file that does not exist yet is written from the template first; a file written against an older
+file that does not exist yet is written from the template first, after the question `Create it from
+the template? [y/N]` (anything but `y` or `yes` writes nothing and exits 3, so a mistyped name stops
+there); a file written against an older
 schema, one that never mentions a required key or a stated decision the rules do not imply, is
 re-templated in place first, its values kept, so the keys and decisions it never mentioned appear
 and newly required ones are asked. Its comments and layout become the template's, and the
@@ -156,7 +158,7 @@ without it those checks run only from media on the controller), `uplinks` (optio
 | `forgeServiceVipPrefixV6` | no | prefix | The IPv6 service VIP pool, stated only when a Service takes an IPv6 VIP (`serviceVips.dhcpV6`, an IPv6 MetalLB pool). The control-plane DPU yaml has no counterpart; `config.consistency.pools` sizes it for the relay VIP and `config.consistency.prefixes` puts it in the overlap matrix. |
 | `forgeDpuLoopbackPrefix` | yes | prefix | DPU loopbacks. |
 | `forgeOverlayPrefixes` | yes | list of prefixes | Tenant overlay space. |
-| `segments` | yes | table | `admin` and `controlPlaneOob` (each `{prefix, gateway, mtu}`), `managedHostBmc` (list, each with `switchName`), `hostInband` (list, each with `name`). Gateways must lie inside their prefix. |
+| `segments` | yes | table | `admin` (`{prefix, gateway, mtu}`) and `controlPlaneOob` (a list of them: one when the site controllers and their DPUs share a prefix, else one per controller, or separate prefixes for the host BMCs, the DPU BMCs and the DPU OOB addresses; a row names each by its prefix, `controlPlaneOob[10.10.249.48/28]`, when there are several), `managedHostBmc` (list, each with `switchName`), `hostInband` (list, each with `name`). Gateways must lie inside their prefix. |
 | `kubernetes` | yes | `{podCidr, serviceCidr, apiVip}` | The cluster's CIDRs and API VIP. |
 | `nameServer` | yes | IP | Upstream resolver. |
 | `unboundForwardAddresses` | no | list of IPs | Forwarders of the built-in unbound. |

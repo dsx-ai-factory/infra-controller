@@ -490,6 +490,8 @@ struct MachineDetail<'a> {
     instance_type: String,
     has_instance_type: bool,
     nvlink_gpus: Vec<MachineNvLinkGpuDisplay>,
+    /// The host's DPA interfaces; `None` means the lookup failed.
+    dpa_interfaces: Option<Vec<forgerpc::DpaInterface>>,
     desired_boot_interface: Option<DesiredBootInterfaceDisplay>,
     action_status: Option<ActionStatus<'a>>,
 }
@@ -1214,6 +1216,7 @@ impl From<forgerpc::Machine> for MachineDetail<'_> {
             instance_type_id: config.instance_type_id.unwrap_or_default(),
             instance_type: "".to_string(),
             nvlink_gpus,
+            dpa_interfaces: None, // filled in later
             desired_boot_interface: None,
             action_status: None,
         }
@@ -1305,6 +1308,8 @@ pub(super) async fn detail(
                 );
             }
         }
+
+        display.dpa_interfaces = fetch_machine_dpas(&state, machine_id).await;
     }
 
     if display.has_instance_type {
@@ -1413,6 +1418,43 @@ pub(super) async fn detail(
         }
     }
     (StatusCode::OK, Html(display.render().unwrap())).into_response()
+}
+
+/// Loads the host's DPA interfaces, ordered by interface name and MAC address.
+/// Returns `None` when the lookup fails so the page can say so instead of
+/// reporting that the host has no DPAs.
+async fn fetch_machine_dpas(
+    api: &Api,
+    machine_id: MachineId,
+) -> Option<Vec<forgerpc::DpaInterface>> {
+    let host_machine_id = match HostMachineId::try_from(machine_id) {
+        Ok(host_machine_id) => host_machine_id,
+        Err(err) => {
+            tracing::warn!(error = %err, %machine_id, "machine is not a host machine");
+            return None;
+        }
+    };
+    match db::dpa_interface::find_by_machine_id(
+        &mut api.db_reader(),
+        host_machine_id,
+        model::dpa_interface::DpaSearchConfig::default(),
+    )
+    .await
+    {
+        Ok(dpas) => Some(
+            dpas.into_iter()
+                .map(forgerpc::DpaInterface::from)
+                .sorted_by(|left, right| {
+                    (&left.interface_name, &left.mac_addr)
+                        .cmp(&(&right.interface_name, &right.mac_addr))
+                })
+                .collect(),
+        ),
+        Err(err) => {
+            tracing::warn!(error = %err, %machine_id, "find_by_machine_id for DPAs failed");
+            None
+        }
+    }
 }
 
 fn get_machine_type(machine_id: &str) -> String {
@@ -1928,6 +1970,69 @@ mod machine_detail_tests {
                 "missing #{fragment}"
             );
         }
+    }
+
+    /// The host page's DPAs section, rendered for a lookup result.
+    fn dpas_section(dpa_interfaces: Option<Vec<forgerpc::DpaInterface>>) -> String {
+        let mut display = MachineDetail::from(forgerpc::Machine {
+            machine_type: forgerpc::MachineType::Host as i32,
+            ..Default::default()
+        });
+        display.dpa_interfaces = dpa_interfaces;
+        let html = display.render().expect("machine detail renders");
+        html.split_once("<h2>DPAs</h2>")
+            .expect("host page renders the DPAs heading")
+            .1
+            .split_once("</section>")
+            .expect("DPAs section closes")
+            .0
+            .to_string()
+    }
+
+    #[test]
+    fn host_page_lists_each_dpa_with_its_addresses_and_state() {
+        const DPA_ID: &str = "0f6d6d5e-0c5b-4f4e-9a59-1c3b9a9e0a01";
+        let section = dpas_section(Some(vec![forgerpc::DpaInterface {
+            id: Some(DPA_ID.parse::<uuid::Uuid>().unwrap().into()),
+            mac_addr: "02:00:00:00:00:01".to_string(),
+            interface_name: Some("p0".to_string()),
+            underlay_ip: "192.0.2.10".to_string(),
+            overlay_ip: "198.51.100.10".to_string(),
+            controller_state: "Ready".to_string(),
+            ..Default::default()
+        }]));
+        for expected in [
+            format!("<a href=\"/admin/dpa/{DPA_ID}\">{DPA_ID}</a>"),
+            "<code class=\"mac\">02:00:00:00:00:01</code>".to_string(),
+            "<td>p0</td>".to_string(),
+            "<td>192.0.2.10</td>".to_string(),
+            "<td>198.51.100.10</td>".to_string(),
+            "title=\"Ready\"".to_string(),
+        ] {
+            assert!(
+                section.contains(&expected),
+                "missing {expected} in {section}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_page_distinguishes_no_dpas_from_a_failed_lookup() {
+        value_scenarios!(run = |dpa_interfaces| {
+            let section = dpas_section(dpa_interfaces);
+            (
+                section.contains("No DPAs."),
+                section.contains("DPA details are unavailable."),
+                section.contains("<table"),
+            )
+        };
+            "host without DPAs" {
+                Some(Vec::new()) => (true, false, false),
+            }
+            "lookup failed" {
+                None => (false, true, false),
+            }
+        );
     }
 }
 

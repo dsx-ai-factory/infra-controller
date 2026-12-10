@@ -215,11 +215,38 @@ direction/protocol, series type, units, and every label; do not hand-edit genera
 catalogue rows. HELP text, emitted series, and catalogue must agree. Legacy
 unchecked-name exemptions remain as documented.
 
+## Release notes
+
+Verify release inclusion against the published tag or the selected release
+candidate for a draft.
+
+- Before writing an individual entry, check whether the change belongs in a
+  numbered release's notes or draft in `fern/changelog/`. Add it there when
+  inclusion is verified. Use the Unreleased entry when the destination release
+  is unconfirmed.
+- For every backport of a change that warrants a release note, verify inclusion
+  in the target release and add or update its entry in that release's notes,
+  even if the backport PR contains no release note. Name the first patch version
+  that includes the backport when it ships in a patch release.
+- Before preparing notes for a release, scan all existing notes in
+  `fern/changelog/`, including standalone and Unreleased entries. Consolidate
+  applicable items into the numbered release notes and remove standalone draft
+  URLs and their anchor aliases.
+- Link to published numbered release pages. When moving one of those pages, add
+  a redirect and preserve its anchors.
+
 ## Documentation review
 
 These are documentation checks. Apply every relevant check before requesting
-review. Document the complete contract, including conditions and failure paths.
+review and when reviewing documentation. Document the complete contract,
+including conditions and failure paths.
 
+- Before marking a documentation finding as blocking, check the surrounding
+  instructions at the reviewed revision. State the conditions that trigger the
+  issue and its concrete consequence, such as a failed step, an incorrect
+  operator decision, or a violated requirement. Cite the implementation,
+  observed output, or documented requirement that supports the finding.
+  Treat readability improvements without such a consequence as optional.
 - Verify interface spelling/case, requiredness, defaults, formats/units/bounds,
   accepted values, mutual exclusions/interactions, global/subcommand position,
   required order, omission/fallback behavior, output, side effects, errors, and
@@ -230,6 +257,18 @@ review. Document the complete contract, including conditions and failure paths.
   or test target and compare actual `--help`. Verify API, configuration,
   environment-variable, and state contracts through schemas, handlers, or
   exercised output. If any answer is unknown, stop and ask the owner.
+- Before posting an inline documentation suggestion, apply its exact replacement
+  to a scratch copy at the reviewed revision and run the applicable checks in
+  this section. Lint the entire destination file for Markdown changes. For
+  commands and procedures, verify the output or downstream behavior the
+  documentation promises.
+- In a follow-up documentation review, use the original required findings as
+  the checklist. Verify each at the new revision and report which findings are
+  resolved, still open, or withdrawn. For each newly discovered blocker, cite
+  evidence and explain its consequence. Preserve the priority of optional
+  findings unless new evidence changes their consequence. If the author applied
+  a faulty suggestion you posted, acknowledge the error in the original thread
+  and provide one verified replacement.
 - Never edit a generated reference. Change interface sources, regenerate every
   affected output, and prove they stay in sync. For admin CLI help, follow
   [CLI generation](crates/admin-cli/AGENTS.md#documentation).
@@ -250,9 +289,11 @@ review. Document the complete contract, including conditions and failure paths.
   `rg -n --fixed-strings '<literal>' README.md crates/ rest-api/ docs/ book/ helm/ helm-prereqs/`.
   Reconcile every conflicting hit or link to one canonical explanation. Preserve
   required implementation/issue links in the final document at the exact review head.
-- Register new/moved public pages in `docs/index.yml`; add redirects for moved or
-  removed public URLs in `fern/docs.yml`. Current releases belong in
-  `fern/changelog/`; do not modify legacy `rest-api/CHANGELOG.md` or its entry order.
+- Register new/moved public pages in `docs/index.yml`. Add redirects in
+  `fern/docs.yml` for moved or removed public URLs outside the changelog. For
+  changelog redirects, follow [Release notes](#release-notes). Current releases
+  belong in `fern/changelog/`; do not modify legacy `rest-api/CHANGELOG.md` or
+  its entry order.
 - Search changed prose for `currently`, `today`, `for now`, `temporarily`, and
   `draft`. Tie each claim to a release, deliberate support boundary, or full
   tracking URL; a bare issue number or review-history note is insufficient.

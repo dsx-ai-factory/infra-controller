@@ -10,6 +10,8 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
 
+const builtinFirmwarePollTimeout = "2h"
+
 // hardcodedRuleMap contains pre-built default rules, initialized once at startup
 var hardcodedRuleMap map[string]*OperationRule
 
@@ -472,7 +474,7 @@ func buildFirmwareUpgradeRule() *OperationRule {
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},
@@ -492,7 +494,7 @@ func buildFirmwareUpgradeRule() *OperationRule {
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},
@@ -855,7 +857,7 @@ func buildBringUpRule() *OperationRule {
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},

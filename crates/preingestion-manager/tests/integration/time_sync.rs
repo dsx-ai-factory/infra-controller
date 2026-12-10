@@ -771,7 +771,8 @@ async fn test_preingestion_time_sync_reset_counts_host_power_on_timeout_as_attem
 
     let redfish_sim = Arc::new(RedfishSim::default());
     redfish_sim.set_bmc_time_offset_seconds(600);
-    redfish_sim.set_bmc_reset_unavailable_polls(usize::MAX);
+    // Each reset leaves the BMC unreadable for the one poll that times out.
+    redfish_sim.set_bmc_reset_unavailable_polls(1);
     let mgr = PreingestionManager::new(
         pool.clone(),
         config.preingestion_manager(),

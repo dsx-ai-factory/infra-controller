@@ -1,4 +1,4 @@
-# Configure Firmware Versions <Badge intent="info">v2.1</Badge>
+# Configure Firmware Versions
 
 NICo needs a site-specific definition of acceptable firmware before it can
 detect drift or choose an upgrade target. Host firmware and DPU NIC firmware

@@ -386,11 +386,30 @@ pub(crate) struct AsnLayout {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Segments {
     pub(crate) admin: Segment,
-    pub(crate) control_plane_oob: Segment,
+    pub(crate) control_plane_oob: Vec<Segment>,
     #[serde(default)]
     pub(crate) managed_host_bmc: Vec<SwitchSegment>,
     #[serde(default)]
     pub(crate) host_inband: Vec<NamedSegment>,
+}
+
+impl Segments {
+    /// Each control-plane OOB segment with the suffix that names it in a row: empty for the
+    /// only one, `[<prefix>]` when there are several, so a site with one keeps its names.
+    pub(crate) fn control_plane_oob_labelled(&self) -> Vec<(String, &Segment)> {
+        let several = self.control_plane_oob.len() > 1;
+        self.control_plane_oob
+            .iter()
+            .map(|s| {
+                let suffix = if several {
+                    format!("[{}]", s.prefix)
+                } else {
+                    String::new()
+                };
+                (suffix, s)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -763,6 +782,66 @@ mod tests {
     use super::*;
 
     pub(crate) const SAMPLE: &str = include_str!("../examples/site-def.yaml");
+
+    /// `controlPlaneOob` is a list of segments, one or several; the single mapping it used to
+    /// be, a scalar and a misspelt key in an entry are refused.
+    #[test]
+    fn control_plane_oob_is_a_list_of_segments() {
+        let single =
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]";
+        let two = "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]";
+        let prefixes = |text: &str| -> Result<Vec<String>> {
+            Ok(parse(text)?
+                .network
+                .segments
+                .control_plane_oob
+                .iter()
+                .map(|s| s.prefix.to_string())
+                .collect())
+        };
+        let with = |to: &str| SAMPLE.replacen(single, to, 1);
+        assert_eq!(prefixes(SAMPLE).unwrap(), ["10.10.248.48/28"]);
+        assert_eq!(
+            prefixes(&with(two)).unwrap(),
+            ["10.10.248.48/28", "10.10.249.48/28"]
+        );
+        for (name, to, said) in [
+            (
+                "a scalar",
+                "controlPlaneOob: 10.10.248.48/28",
+                "expected a sequence",
+            ),
+            (
+                "the single mapping of earlier versions",
+                "controlPlaneOob: { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }",
+                "controlPlaneOob: invalid type: map, expected a sequence",
+            ),
+            (
+                "a misspelt key in an entry",
+                "controlPlaneOob: [{ prefix: 10.10.248.48/28, gatway: 10.10.248.62, mtu: 1500 }]",
+                "gatway",
+            ),
+        ] {
+            let err = format!("{:#}", prefixes(&with(to)).unwrap_err());
+            assert!(err.contains(said), "{name}: {err}");
+        }
+    }
+
+    /// A YAML tag on the list or on an entry is ignored, as a tag on any other mapping of the
+    /// site definition is.
+    #[test]
+    fn a_tag_on_control_plane_oob_is_ignored() {
+        let single =
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]";
+        for to in [
+            "controlPlaneOob: !oob [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+            "controlPlaneOob: [!oob { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+        ] {
+            let sd =
+                parse(&SAMPLE.replacen(single, to, 1)).unwrap_or_else(|e| panic!("{to}: {e:#}"));
+            assert_eq!(sd.network.segments.control_plane_oob.len(), 1, "{to}");
+        }
+    }
 
     /// `uuidSource` takes `setup`, a bare UUID, or the older quoted `fixed: <uuid>`; anything
     /// else is refused naming the key.

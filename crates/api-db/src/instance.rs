@@ -41,6 +41,7 @@ use model::network_segment::NetworkSegmentSearchConfig;
 use model::os::{InlineIpxe, OperatingSystem, OperatingSystemVariant};
 use model::tenant::TenantOrganizationId;
 use sqlx::PgConnection;
+use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
 
 use crate::db_read::DbReader;
@@ -614,19 +615,39 @@ pub async fn find_live_by_machine_id_for_update(
     Ok(Some(instance))
 }
 
-pub async fn find_by_machine_ids<DB>(
+/// Finds instances on the supplied machines, including instances marked for deletion.
+/// Unmatched IDs are omitted, repeated IDs return each instance once, and result order
+/// is unspecified. Input ends at the first `None`; empty input returns without querying.
+/// Exact-size inputs exceeding PostgreSQL's `i32::MAX` array length are rejected before
+/// iteration; database acquisition errors retain precedence over the encoding error.
+pub async fn find_by_machine_ids<'a, DB>(
     conn: &mut DB,
-    machine_ids: &[&HostMachineId],
+    machine_ids: impl IntoIterator<Item = &'a HostMachineId, IntoIter: ExactSizeIterator>,
 ) -> Result<Vec<InstanceSnapshot>, DatabaseError>
 where
     for<'db> &'db mut DB: DbReader<'db>,
 {
-    if machine_ids.is_empty() {
-        return Ok(Vec::new());
-    }
     let query = "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)";
-    let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = sqlx::query_as(query)
-        .bind(machine_ids)
+    let machine_ids = machine_ids.into_iter().fuse();
+    let len = machine_ids.len();
+    let query_with_args = if len > i32::MAX as usize {
+        // Keep the bind error on the query so SQLx preserves acquisition error precedence.
+        sqlx::__query_with_result(
+            query,
+            Err(format!(
+                "Encoding argument $1 failed: encoded array length is too large for Postgres: {len}"
+            )
+            .into()),
+        )
+    } else {
+        let mut machine_ids = machine_ids.peekable();
+        if machine_ids.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        sqlx::query(query).bind(machine_ids.bind_iter())
+    };
+    let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = query_with_args
+        .try_map(|row| sqlx::FromRow::from_row(&row))
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
@@ -2706,6 +2727,107 @@ mod tests {
             spxconfig: InstanceSpxConfig::default(),
             power_profile: None,
         }
+    }
+
+    #[crate::sqlx_test]
+    async fn find_by_machine_ids_returns_each_matching_instance_once(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let machine_ids = seed_machines(&mut txn, 3).await;
+        let config = minimal_instance_config();
+        let instances = batch_persist(
+            machine_ids
+                .iter()
+                .map(|&id| new_instance(id, &config))
+                .collect(),
+            &mut txn,
+        )
+        .await
+        .unwrap();
+
+        // Keep the first ID, deduplicate the second and exclude the unrequested third.
+        let found = find_by_machine_ids(
+            &mut txn,
+            [&machine_ids[0], &machine_ids[1], &machine_ids[1]],
+        )
+        .await
+        .unwrap();
+
+        let mut expected_ids = instances
+            .into_iter()
+            .filter(|instance| machine_ids[..2].contains(&instance.machine_id))
+            .map(|instance| instance.id)
+            .collect::<Vec<_>>();
+        let mut found_ids = found
+            .into_iter()
+            .map(|instance| instance.id)
+            .collect::<Vec<_>>();
+        expected_ids.sort_unstable();
+        found_ids.sort_unstable();
+        assert_eq!(found_ids, expected_ids);
+    }
+
+    #[tokio::test]
+    async fn find_by_machine_ids_does_not_query_for_an_empty_iterator() {
+        let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
+        // A query on the closed pool fails immediately, without opening a connection.
+        pool.close().await;
+        let mut reader = PgPoolReader::from(pool);
+
+        let found = find_by_machine_ids(&mut reader, std::iter::empty())
+            .await
+            .unwrap();
+
+        assert!(found.is_empty());
+
+        let machine_id: HostMachineId = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x67; 32],
+            MachineType::Host,
+        )
+        .try_into()
+        .unwrap();
+        for (case, count) in [("one ID", 1), ("oversized input", i32::MAX as usize + 1)] {
+            let machine_ids = std::iter::repeat_n(&machine_id, count)
+                .inspect(|_| assert_eq!(count, 1, "oversized input must not be consumed"));
+            let DatabaseError::Sqlx(error) = find_by_machine_ids(&mut reader, machine_ids)
+                .await
+                .unwrap_err()
+            else {
+                panic!("{case}: expected an annotated database error");
+            };
+            assert!(matches!(error.source, sqlx::Error::PoolClosed), "{case}");
+            assert_eq!(
+                error.query, "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)",
+                "{case}"
+            );
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn find_by_machine_ids_rejects_known_oversized_input_before_consuming_it(
+        pool: sqlx::PgPool,
+    ) {
+        let mut reader = PgPoolReader::from(pool);
+        let machine_id: HostMachineId = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x67; 32],
+            MachineType::Host,
+        )
+        .try_into()
+        .unwrap();
+        let machine_ids = std::iter::repeat_n(&machine_id, i32::MAX as usize + 1)
+            .inspect(|_| panic!("oversized input must be rejected before consumption"));
+        let DatabaseError::Sqlx(error) = find_by_machine_ids(&mut reader, machine_ids)
+            .await
+            .unwrap_err()
+        else {
+            panic!("expected an annotated encoding error");
+        };
+        assert!(matches!(error.source, sqlx::Error::Encode(_)));
+        assert_eq!(
+            error.query,
+            "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)"
+        );
     }
 
     /// `batch_persist` chunks its INSERT at `BIND_LIMIT / BATCH_PERSIST_BINDS_PER_ROW`

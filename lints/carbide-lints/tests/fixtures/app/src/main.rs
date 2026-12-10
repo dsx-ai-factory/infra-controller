@@ -5,8 +5,8 @@ use sqlx::{Acquire, Connection, Executor, PgConnection, PgTransaction, Postgres}
 
 async fn good_db_related() {
     let mut txn = make_transaction();
-    db::actually_use_txn(txn.deref_mut()).await;
-    good_outer_db_wrapper(&mut txn).await;
+    db::actually_use_txn(db_read::AsDbReader::as_db_reader(txn.deref_mut())).await;
+    db::actually_use_txn(db_read::AsDbReader::as_db_reader(txn.as_mut())).await;
     txn.commit().await.unwrap();
 }
 
@@ -398,7 +398,7 @@ async fn main() {
     do_txn_by_value().await;
     pgconn_calls().await;
     good_direct_nested_transaction().await;
-    make_wrapped_transaction().commit_inner().await;
+    bad_alternate_reader(make_wrapped_transaction()).await;
     good_root_begin_inner().await;
     good_begin_inner_from_connection().await;
     good_shadowed_nested_transaction().await;
@@ -419,6 +419,10 @@ async fn main() {
     good_await_borrows_transaction_in_async_block().await;
     bad_unrelated_await_after_using_borrowed_transaction_in_async_block().await;
     bad_await_holds_uncaptured_transaction_in_async_block().await;
+    good_captured_pool_reader().await;
+    let mut conn = make_pgconn();
+    bad_unrelated_work_with_as_db_reader(&mut conn).await;
+    bad_lookalike_accessor(&mut conn).await;
 }
 
 async fn good_nested_typeck_owner() {
@@ -466,14 +470,30 @@ async fn good_root_begin_inner() {
     let mut conn = make_pgconn();
     let mut txn = Transaction::begin_inner(&mut conn).await;
     db::actually_use_txn(txn.as_pgconn()).await;
+    db::actually_use_txn(db_read::AsDbReader::as_db_reader(txn.as_pgconn())).await;
     txn.commit_inner().await;
     conn.close().await.unwrap();
 }
 
 pub mod db_read {
+    pub struct PgPoolReader(pub(super) sqlx::PgPool);
+
     pub trait DbReader<'c>: sqlx::PgExecutor<'c> {}
 
     impl<'c> DbReader<'c> for &'c mut sqlx::PgConnection {}
+
+    pub trait AsDbReader {
+        fn as_db_reader(&mut self) -> impl DbReader<'_>;
+    }
+
+    impl<DB> AsDbReader for DB
+    where
+        for<'db> &'db mut DB: DbReader<'db>,
+    {
+        fn as_db_reader(&mut self) -> impl DbReader<'_> {
+            self
+        }
+    }
 }
 
 async fn good_await_borrows_transaction_in_async_block() {
@@ -504,4 +524,86 @@ async fn bad_await_holds_uncaptured_transaction_in_async_block() {
     .await;
     drop(uncaptured);
     txn.commit().await.unwrap();
+}
+
+async fn bad_unrelated_work_with_as_db_reader(db: &mut impl db_read::AsDbReader) {
+    // Only unrelated work should warn; each subsequent await uses the supplied handle.
+    unrelated_async_work("bad").await;
+    db::actually_use_txn(db.as_db_reader()).await;
+    (&mut *db).as_db_reader().execute("SELECT 1").await.unwrap();
+    let reader = db_read::AsDbReader::as_db_reader(db);
+    db::actually_use_txn(reader).await;
+    db::actually_use_txn(db.as_db_reader()).await;
+    check_captured_readers(db).await;
+}
+
+trait Lookalike {
+    fn as_db_reader(&self) -> &'static str { "not a reader" }
+    fn as_pgconn(&self) -> &'static mut PgConnection { todo!() }
+}
+impl Lookalike for PgConnection {}
+
+// This method shares the accessor's name but does not pass the connection to the await.
+async fn bad_lookalike_accessor(conn: &mut PgConnection) {
+    unrelated_async_work(conn.as_db_reader()).await;
+    // This method returns a different connection, even though the reader accessor is real.
+    db::actually_use_txn(db_read::AsDbReader::as_db_reader(conn.as_pgconn())).await;
+    db::actually_use_txn(conn).await;
+}
+
+async fn check_captured_readers(db: &mut impl db_read::AsDbReader) {
+    // The block's only await uses the reader borrowed from db.
+    let reader = db.as_db_reader();
+    async move { db::actually_use_txn(reader).await }.await;
+
+    // Passing a reader into the closure doesn't excuse unrelated work before or after the query.
+    let run_query = |reader| async move {
+        unrelated_async_work("before the query").await;
+        db::actually_use_txn(reader).await;
+        unrelated_async_work("after the query").await;
+    };
+    run_query(db.as_db_reader()).await;
+
+    // A native async closure borrows the same reader, but rustc lowers its arguments differently.
+    let run_query = async |reader| {
+        unrelated_async_work("before the query").await;
+        db::actually_use_txn(reader).await;
+        unrelated_async_work("after the query").await;
+    };
+    run_query(db.as_db_reader()).await;
+}
+
+impl<'c> db_read::DbReader<'c> for &'c sqlx::PgPool {}
+
+impl db_read::AsDbReader for db_read::PgPoolReader {
+    fn as_db_reader(&mut self) -> impl db_read::DbReader<'_> {
+        &self.0
+    }
+}
+
+async fn good_captured_pool_reader() {
+    let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").unwrap();
+    let mut pool = db_read::PgPoolReader(pool);
+    let reader = db_read::AsDbReader::as_db_reader(&mut pool);
+    async move {
+        unrelated_async_work("no connection checked out").await;
+        db::actually_use_txn(reader).await;
+    }
+    .await;
+
+    let run_query = async |reader| {
+        unrelated_async_work("still no connection checked out").await;
+        db::actually_use_txn(reader).await;
+    };
+    run_query(db_read::AsDbReader::as_db_reader(&mut pool)).await;
+}
+
+impl AsMut<db_read::PgPoolReader> for Transaction<'_> {
+    fn as_mut(&mut self) -> &mut db_read::PgPoolReader { todo!() }
+}
+
+async fn bad_alternate_reader(mut txn: Transaction<'_>) {
+    // This is the real AsMut trait, but the query gets a pool reader rather than txn's connection.
+    db::actually_use_txn(db_read::AsDbReader::as_db_reader(txn.as_mut())).await;
+    txn.commit_inner().await;
 }

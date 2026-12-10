@@ -79,6 +79,7 @@ pub mod network_monitor;
 pub mod nvue; // pub so that integration tests can read nvue::PATH
 mod ovs;
 mod periodic_config_fetcher;
+mod runtime;
 mod service_network;
 mod supplemental_config;
 mod sysfs;
@@ -684,8 +685,10 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                         agent.period.network_config_fetch_secs,
                     ),
                     machine_id,
-                    forge_api: forge_api_server.clone(),
-                    carbide_client_config: Arc::clone(&carbide_client_config),
+                    source: Arc::new(periodic_config_fetcher::LinuxConfigSource {
+                        forge_api: forge_api_server.clone(),
+                        carbide_client_config: Arc::clone(&carbide_client_config),
+                    }),
                 },
                 crate::instrumentation::get_event_instrumentation(),
             )

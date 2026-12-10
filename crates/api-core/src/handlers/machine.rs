@@ -454,7 +454,6 @@ async fn force_delete_bmc_records(
     bmc_info: &BmcInfo,
     delete_bmc_interface: bool,
     release_reserved_addresses: bool,
-    locked_explored_host: Option<IpAddr>,
     locked_explored_endpoints: &HashSet<IpAddr>,
 ) -> Result<bool, CarbideError> {
     let Some(address) = bmc_info.ip else {
@@ -474,9 +473,6 @@ async fn force_delete_bmc_records(
     }
 
     // An absent discovery row was not locked, so a later insert must survive.
-    if locked_explored_host == Some(address) {
-        db::explored_managed_host::delete_by_host_bmc_addr(txn, address).await?;
-    }
     if locked_explored_endpoints.contains(&address) {
         db::explored_endpoints::delete(txn, address).await?;
     }
@@ -572,19 +568,6 @@ async fn force_delete_cleanup_txn(
         Vec::new()
     };
 
-    // Lock the explored tables next, in site-explorer's write order
-    // (`explored_managed_hosts`, then each machine topology and its
-    // `explored_endpoints` row, then interface rows). Defer deletion until
-    // the locked BMC interface confirms that the captured owner still matches.
-    let locked_explored_host = if let Some(machine) = host_machine
-        && let Some(addr) = machine.status.bmc_info.ip
-        && db::explored_managed_host::lock_by_host_bmc_addr(&mut txn, addr).await?
-    {
-        Some(addr)
-    } else {
-        None
-    };
-
     let mut machines_by_bmc_ip = machines
         .iter()
         .filter_map(|machine| machine.status.bmc_info.ip.map(|address| (address, machine)))
@@ -646,7 +629,6 @@ async fn force_delete_cleanup_txn(
                 &machine.status.bmc_info,
                 request.delete_bmc_interfaces,
                 request.release_preserved_addresses,
-                locked_explored_host,
                 &locked_explored_endpoints,
             )
             .await?;
@@ -662,7 +644,6 @@ async fn force_delete_cleanup_txn(
                 &dpu_machine.status.bmc_info,
                 request.delete_bmc_interfaces,
                 request.release_preserved_addresses,
-                None,
                 &locked_explored_endpoints,
             )
             .await?;

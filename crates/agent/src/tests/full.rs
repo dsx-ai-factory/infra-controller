@@ -2705,6 +2705,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         dpu_extension_service_version: "V1-T1748645613333257".to_string(),
         tpm_ek_certificate: None,
         nvlink_config_version: "V1-T1748645613333260".to_string(),
+        spx_config_version: "V1-T1748645613333260".to_string(),
     };
 
     // The HBN and DHCP retry scenarios add one endpoint and its fixed slot; the remaining fields
