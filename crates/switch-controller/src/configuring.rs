@@ -664,17 +664,32 @@ async fn handle_configure_certificate_start(
             )))
         }
         // NVOS answered, so the outage ended even though submission failed.
-        // Clear the timer and back off before the next attempt.
+        // Clear the timer, count the attempt and back off; the budget bounds
+        // repeated rejections.
         StartConfigureSwitchCertificateResult::SubmissionFailed(error) => {
-            if unreachable_since.is_none() {
-                return Err(error);
+            let attempts = retry_count + 1;
+            if attempts >= MAX_CERTIFICATE_ATTEMPTS {
+                let consequence = if mtls_removed {
+                    "mTLS restoration is incomplete"
+                } else {
+                    "certificate configuration not completed"
+                };
+                return Ok(StateHandlerOutcome::transition(
+                    SwitchControllerState::Error {
+                        cause: format!(
+                            "Switch {switch_id}: certificate submission failed after \
+                             {attempts} attempts; {consequence}: {error}"
+                        ),
+                        resume_bring_up: true,
+                    },
+                ));
             }
-            tracing::warn!(%switch_id, %error, "Switch: certificate submission failed; retrying");
+            tracing::warn!(%switch_id, attempts, %error, "Switch: certificate submission failed; retrying");
             Ok(StateHandlerOutcome::transition(
                 SwitchControllerState::Configuring {
                     config_state: ConfiguringState::ConfigureCertificate {
                         configure_certificate: ConfigureCertificateState::Start,
-                        retry_count,
+                        retry_count: attempts,
                         retry_at: Some(Utc::now() + CERTIFICATE_RETRY_DELAY),
                         mtls_removed,
                         unknown_since: None,

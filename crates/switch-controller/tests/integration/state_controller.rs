@@ -1331,10 +1331,46 @@ async fn test_rejected_submission_clears_nvos_unreachable_timer(
                     configure_certificate: ConfigureCertificateState::Start,
                     unknown_since: None,
                     retry_at: Some(_),
+                    retry_count: 1,
                     mtls_removed: true,
-                    ..
                 },
             }
+        ),
+        "got {:?}",
+        switch.controller_state.value
+    );
+
+    // Repeated rejections are bounded: the tenth attempt ends in Error.
+    let mut txn = pool.txn_begin().await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::Start,
+                retry_count: 9,
+                retry_at: None,
+                mtls_removed: true,
+                unknown_since: None,
+            },
+        },
+    )
+    .await?;
+    txn.commit().await?;
+    let mut services = cert_services(&env, &pool, crate::common::reachable_prober());
+    services.component_manager = Some(mock_component_manager(Arc::new(
+        MockNvSwitchManager::default().with_certificate_submission_rejected(),
+    )));
+    run_switch_controller_with_services(pool.clone(), env.api.work_lock_manager_handle(), services)
+        .await;
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(
+        matches!(
+            &switch.controller_state.value,
+            SwitchControllerState::Error { cause, resume_bring_up: true }
+                if cause.contains("submission failed after 10 attempts")
         ),
         "got {:?}",
         switch.controller_state.value
