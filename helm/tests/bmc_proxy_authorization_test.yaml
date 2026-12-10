@@ -1,0 +1,98 @@
+suite: BMC proxy additive client authorization
+templates:
+  - charts/nico-bmc-proxy/templates/configmap.yaml
+release:
+  name: test-nico
+  namespace: nico-system
+tests:
+  - it: retains the API and DPS authorization defaults
+    asserts:
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: 'allowed_principals = \["spiffe-service-id/nico-api","spiffe-service-id/nv-dps"\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: 'spiffe_service_base_paths = \["/nico-system/sa/","/default/sa/"\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '"spiffe-service-id/nico-api" = \['
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '"spiffe-service-id/nv-dps" = \['
+  - it: adds a client and appends ACLs without duplicating built-in principals or paths
+    set:
+      nico-bmc-proxy:
+        bmcProxy:
+          allowedPrincipals:
+            - spiffe-service-id/nico-api
+            - spiffe-service-id/inventory-reader
+        auth:
+          additionalServiceBasePaths:
+            - /default/sa/
+            - /inventory/sa/
+          additionalAcls:
+            spiffe-service-id/inventory-reader:
+              - GET /redfish/v1/**
+              - POST /redfish/v1/ComponentIntegrity/*/Actions/ComponentIntegrity.SPDMGetSignedMeasurements
+            spiffe-service-id/nico-api:
+              - GET /custom/api
+            spiffe-service-id/nv-dps:
+              - GET /custom/dps
+    asserts:
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: 'allowed_principals = \["spiffe-service-id/nico-api","spiffe-service-id/nv-dps","spiffe-service-id/inventory-reader"\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: 'spiffe_service_base_paths = \["/nico-system/sa/","/default/sa/","/inventory/sa/"\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '(?s)"spiffe-service-id/nico-api" = \[.*"/\*\*",\s+"GET /custom/api",\s+\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '"GET /redfish/v1/TaskService/Tasks/\*",\s+"GET /custom/dps",\s+\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '"spiffe-service-id/inventory-reader" = \["GET /redfish/v1/\*\*","POST /redfish/v1/ComponentIntegrity/\*/Actions/ComponentIntegrity.SPDMGetSignedMeasurements"\]'
+  - it: retains custom API identity and namespace while appending authorization
+    set:
+      nico-bmc-proxy:
+        auth:
+          apiPrincipal: custom-api
+          namespace: custom-system
+          additionalAcls:
+            spiffe-service-id/custom-api:
+              - GET /custom/api
+    asserts:
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: 'allowed_principals = \["spiffe-service-id/custom-api","spiffe-service-id/nv-dps"\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: 'spiffe_service_base_paths = \["/custom-system/sa/","/default/sa/"\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '(?s)"spiffe-service-id/custom-api" = \[.*"/\*\*",\s+"GET /custom/api",\s+\]'
+  - it: leaves a complete custom config authoritative
+    set:
+      nico-bmc-proxy:
+        configFiles:
+          nicoBmcProxyConfig: 'listen = "127.0.0.1:9443"'
+        bmcProxy:
+          allowedPrincipals:
+            - spiffe-service-id/inventory-reader
+        auth:
+          additionalServiceBasePaths:
+            - /inventory/sa/
+          additionalAcls:
+            spiffe-service-id/inventory-reader:
+              - GET /redfish/v1/**
+    asserts:
+      - equal:
+          path: data["nico-bmc-proxy.toml"]
+          value: |
+            listen = "127.0.0.1:9443"
+      - equal:
+          path: data["carbide-bmc-proxy.toml"]
+          value: |
+            listen = "127.0.0.1:9443"

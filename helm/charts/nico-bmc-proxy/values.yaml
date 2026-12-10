@@ -102,6 +102,10 @@ auth:
   namespace: ""
   ## SPIFFE service-id of the API allowed full access (allowed_principals + ACL).
   apiPrincipal: nico-api
+  ## Append trusted SPIFFE service paths to the deployment namespace and /default/sa/.
+  additionalServiceBasePaths: []
+  ## Append string ACL rules per principal, preserving the default API and DPS rules.
+  additionalAcls: {}
 
 ## nico-api Service the default config dials,
 ## configFiles.nicoBmcProxyConfig replaces the default config
@@ -112,6 +116,7 @@ configFiles:
 
 bmcProxy:
   listen: "[::]:1079"
+  ## Append principals to the default API and DPS allowlist.
   allowedPrincipals: []
   ## Redirect handling mode: follow_same_origin (default) or return_to_client (experimental).
   redirectMode: follow_same_origin
