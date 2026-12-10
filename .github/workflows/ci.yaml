@@ -246,6 +246,7 @@ jobs:
       proto_files_changed: ${{ steps.base-container-gate.outputs.proto_files_changed }}
       core_rpc_proto_files_changed: ${{ steps.base-container-gate.outputs.core_rpc_proto_files_changed }}
       source_files_changed: ${{ steps.base-container-gate.outputs.source_files_changed }}
+      lint_sources_changed: ${{ steps.base-container-gate.outputs.source_files_changed == 'true' || steps.build-container-changes.outputs.lint_sources == 'true' }}
       machine_lifecycle_changed: ${{ steps.base-container-gate.outputs.machine_lifecycle_changed }}
       control_plane_dpu_changed: ${{ steps.base-container-gate.outputs.control_plane_dpu_changed }}
       kea_version: ${{ steps.kea-version.outputs.version }}
@@ -333,6 +334,8 @@ jobs:
               - 'rest-api/go.mod'
               - 'rest-api/go.sum'
               - 'rest-api/proto/core/**'
+            lint_sources:
+              - 'lints/**'
             machine_lifecycle:
               - 'tests/machine-lifecycle/**'
               - '.github/workflows/ci.yaml'
@@ -2389,7 +2392,7 @@ jobs:
     needs:
       - prepare
       - build-container-x86_64
-    if: ${{ !failure() && !cancelled() && needs.prepare.outputs.source_files_changed == 'true' && (contains(github.ref, 'pull-request/') || github.event_name == 'merge_group') }}
+    if: ${{ !failure() && !cancelled() && needs.prepare.outputs.lint_sources_changed == 'true' && (contains(github.ref, 'pull-request/') || github.event_name == 'merge_group') }}
     runs-on: linux-amd64-cpu32
     container:
       image: ${{ needs.prepare.outputs.lint_container_ref }}
@@ -2430,6 +2433,9 @@ jobs:
 
       - name: Run carbide lints
         run: cargo make carbide-lints
+
+      - name: Test carbide lint diagnostics
+        run: cargo make test-carbide-lints
 
       - name: Check error message style
         run: cargo make lint-error-messages
