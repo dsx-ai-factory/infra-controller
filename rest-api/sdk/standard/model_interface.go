@@ -59,10 +59,8 @@ type Interface struct {
 	RequestedIpAddress NullableString `json:"requestedIpAddress"`
 	// Inline interface-local routing profile options. Only valid for VPC-backed interfaces.
 	InlineRoutingProfile NullableInterfaceInlineRoutingProfile `json:"inlineRoutingProfile"`
-	// Optional RoCE runtime QoS settings for this interface (trust mode, PFC priorities, and ToS).
-	// Values are stored and returned on read; they are not applied to the NIC in this release.
-	// Valid on Subnet, VPC Prefix, and VPC selection interfaces.
-	RoceConfig NullableInterfaceRoceConfig `json:"roceConfig"`
+	// Optional RoCE runtime QoS settings for this interface (trust mode, PFC priorities, and ToS). Values are stored and returned on read; they are not applied to the NIC in this release. Valid on Subnet, VPC Prefix, and VPC selection interfaces.
+	RoceConfig NullableInterfaceRoceConfig `json:"roceConfig,omitempty"`
 	// Status of the Interface
 	Status InterfaceStatus `json:"status"`
 	// Date/time when the Interface was created
@@ -552,16 +550,6 @@ func (o *Interface) SetInlineRoutingProfile(v InterfaceInlineRoutingProfile) {
 	o.InlineRoutingProfile.Set(&v)
 }
 
-// SetInlineRoutingProfileNil sets the value for InlineRoutingProfile to be an explicit nil
-func (o *Interface) SetInlineRoutingProfileNil() {
-	o.InlineRoutingProfile.Set(nil)
-}
-
-// UnsetInlineRoutingProfile ensures that no value is present for InlineRoutingProfile, not even an explicit nil
-func (o *Interface) UnsetInlineRoutingProfile() {
-	o.InlineRoutingProfile.Unset()
-}
-
 // GetRoceConfig returns the RoceConfig field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Interface) GetRoceConfig() InterfaceRoceConfig {
 	if o == nil || IsNil(o.RoceConfig.Get()) {
@@ -708,7 +696,9 @@ func (o Interface) ToMap() (map[string]interface{}, error) {
 	toSerialize["ipPrefixes"] = o.IpPrefixes
 	toSerialize["requestedIpAddress"] = o.RequestedIpAddress.Get()
 	toSerialize["inlineRoutingProfile"] = o.InlineRoutingProfile.Get()
-	toSerialize["roceConfig"] = o.RoceConfig.Get()
+	if o.RoceConfig.IsSet() {
+		toSerialize["roceConfig"] = o.RoceConfig.Get()
+	}
 	toSerialize["status"] = o.Status
 	toSerialize["created"] = o.Created
 	toSerialize["updated"] = o.Updated

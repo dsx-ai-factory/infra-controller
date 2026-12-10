@@ -29817,10 +29817,9 @@ components:
             - type: 'null'
           description: |-
             Optional RoCE runtime QoS settings for this interface (trust mode,
-            PFC priorities, and ToS). Values are stored and returned on read.
-            The DPU agent applies trust and PFC on host PF/VF netdevs via
-            `mlnx_qos`. Valid on Subnet, VPC Prefix, and VPC selection
-            interfaces.
+            PFC priorities, and ToS). Values are stored and returned on read;
+            they are not applied to the NIC in this release. Valid on Subnet,
+            VPC Prefix, and VPC selection interfaces.
         status:
           $ref: '#/components/schemas/InterfaceStatus'
           description: 'Status of the Interface'
@@ -29869,7 +29868,9 @@ components:
       description: |-
         How the NIC classifies traffic for RoCE QoS. `Dscp` trusts the IP
         Differentiated Services field; `Pcp` trusts the VLAN Priority Code
-        Point. Typical default when omitted by clients is `Dscp`.
+        Point. Omission or null leaves the stored trust mode unset; no default
+        is supplied. Values are stored and returned on read; they are not
+        applied to the NIC in this release.
       enum:
         - Dscp
         - Pcp
@@ -29879,8 +29880,8 @@ components:
       description: |-
         Optional RoCE runtime QoS settings for an Instance interface: trust
         mode, PFC priorities, and IPv4 ToS. Distinct from persistent DPU
-        firmware nvconfig. Values are stored and the DPU agent applies trust
-        and PFC on host PF/VF netdevs via `mlnx_qos`. Allowed on Subnet, VPC
+        firmware nvconfig. Values are stored and returned on read; they are
+        not applied to the NIC in this release. Allowed on Subnet, VPC
         Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`,
         which Subnet interfaces reject).
       examples:
@@ -29893,12 +29894,17 @@ components:
           oneOf:
             - $ref: '#/components/schemas/InterfaceRoceTrustMode'
             - type: 'null'
-          description: Traffic classification trust mode. Typical default is `Dscp`.
+          description: |-
+            Traffic classification trust mode. Omission or null leaves the
+            stored trust mode unset when `roceConfig` is present. Specify
+            `Dscp` or `Pcp` to set it explicitly. Not applied to the NIC in
+            this release.
         pfcPriorities:
           type: array
           description: |-
             IEEE 802.1Q priorities (0-7) with priority flow control enabled.
             Entries must be unique. An empty list means no PFC priorities.
+            Stored only; not applied to the NIC in this release.
           default: []
           uniqueItems: true
           items:
@@ -29910,7 +29916,10 @@ components:
           type:
             - integer
             - 'null'
-          description: IPv4 Type of Service octet (0-255). Typical default is 0.
+          description: |-
+            IPv4 Type of Service octet (0-255). Stored and returned on read,
+            but not applied to traffic. Omission or null leaves the stored
+            value unset; no default is supplied.
           minimum: 0
           maximum: 255
           example: 0
@@ -29981,10 +29990,13 @@ components:
             - $ref: '#/components/schemas/InterfaceRoceConfig'
             - type: 'null'
           description: |-
-            Optional RoCE runtime QoS settings (trust mode, PFC priorities, ToS).
-            Stored and applied by the DPU agent via `mlnx_qos` on host PF/VF
-            netdevs. Allowed for Subnet, VPC Prefix, and VPC selection
-            interfaces.
+            Optional RoCE runtime QoS settings for this interface. Allowed for
+            Subnet, VPC Prefix, and VPC selection interfaces. When supplying a
+            replacement Interface list, include the configuration to retain it:
+            omission or null removes the stored configuration. An empty object
+            stores an empty configuration (no trust mode, empty PFC list).
+            Values are stored and returned on read; they are not applied to the
+            NIC in this release.
         isPhysical:
           type: boolean
           description: Specifies whether this network should be attached to the Instance over a physical interface.

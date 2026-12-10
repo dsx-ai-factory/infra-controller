@@ -214,7 +214,6 @@ func TestAPIInterfaceVpcSelectionRoundTrip(t *testing.T) {
 	apiInterface := NewAPIInterface(&cdbm.Interface{
 		ID:              uuid.New(),
 		InstanceID:      uuid.New(),
-		IsPhysical:      true,
 		VpcID:           &vpcID,
 		VpcIPFamilyMode: &familyMode,
 		VpcPrefixID:     &resolvedVpcPrefixID,
@@ -248,7 +247,6 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "VPC Prefix interface accepts IPv4 and IPv6 anycast prefixes",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  true,
 				InlineRoutingProfile: &APIInterfaceInlineRoutingProfile{
 					AllowedAnycastPrefixes: []string{"192.0.2.0/24", "2001:db8::/64"},
 				},
@@ -259,7 +257,6 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "explicit empty routing profile stays non-nil with empty anycast prefixes",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID:          cutil.GetPtr(uuid.NewString()),
-				IsPhysical:           true,
 				InlineRoutingProfile: &APIInterfaceInlineRoutingProfile{},
 			},
 			wantAllowedAnycastPrefixes: []string{},
@@ -269,7 +266,6 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "invalid anycast prefix returns field-specific error",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  true,
 				InlineRoutingProfile: &APIInterfaceInlineRoutingProfile{
 					AllowedAnycastPrefixes: []string{"not-a-prefix"},
 				},
@@ -296,7 +292,6 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "VPC Prefix interface accepts nil routing profile",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  true,
 			},
 		},
 	}
@@ -526,7 +521,6 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcID:      cutil.GetPtr(uuid.NewString()),
 				IPFamilies: []IPFamily{IPFamilyIPv6, IPFamilyIPv4, IPFamilyIPv6, IPFamilyIPv4},
-				IsPhysical: true,
 			},
 			wantErr:        false,
 			wantIPFamilies: []IPFamily{IPFamilyIPv4, IPFamilyIPv6},
@@ -629,7 +623,6 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcID:      cutil.GetPtr(uuid.NewString()),
 				IPFamilies: []IPFamily{IPFamilyIPv6},
-				IsPhysical: true,
 			},
 			wantErr:        false,
 			wantIPFamilies: []IPFamily{IPFamilyIPv6},
@@ -639,7 +632,6 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcID:      cutil.GetPtr(uuid.NewString()),
 				IPFamilies: []IPFamily{IPFamilyIPv4, IPFamilyIPv6},
-				IsPhysical: true,
 			},
 			wantErr:        false,
 			wantIPFamilies: []IPFamily{IPFamilyIPv4, IPFamilyIPv6},
@@ -779,7 +771,6 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcPrefixID: cutil.GetPtr(uuid.New().String()),
 				IPAddress:   cutil.GetPtr("192.0.2.10"),
-				IsPhysical:  true,
 			},
 			wantErr: true,
 		},
@@ -788,7 +779,6 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcPrefixID: cutil.GetPtr(uuid.New().String()),
 				IPAddress:   cutil.GetPtr("not-an-ip"),
-				IsPhysical:  true,
 			},
 			wantErr: true,
 		},
