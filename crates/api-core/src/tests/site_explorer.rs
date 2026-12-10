@@ -1029,8 +1029,9 @@ async fn test_get_machine_position_info(pool: PgPool) -> Result<(), Box<dyn std:
 }
 
 /// A GB200 host reports the distinct SKUs of the GPU chassis in its BMC's Site
-/// Explorer report. Each board serial appears on two GPU chassis with different
-/// SKUs, as on real GB200 trays, so no single GPU gets a SKU.
+/// Explorer report. A serial on two GPU chassis with different SKUs, as on real
+/// GB200 trays, gives its GPU no SKU, while a serial whose chassis agree gives
+/// its GPU that SKU.
 #[sqlx_test]
 async fn test_find_machines_by_ids_reports_gpu_skus_from_host_bmc_report(
     pool: PgPool,
@@ -1059,6 +1060,8 @@ async fn test_find_machines_by_ids_reports_gpu_skus_from_host_bmc_report(
             ("HGX_GPU_1", "1654422005699", "0xF3050000"),
             ("HGX_GPU_2", "1754422005699", "0xF1050000"),
             ("HGX_GPU_3", "1754422005699", "0xF3050000"),
+            ("HGX_GPU_4", "1854422005699", "0xF1050000"),
+            ("HGX_GPU_5", "1854422005699", "0xF1050000"),
         ]
         .map(|(id, serial_number, sku)| Chassis {
             id: id.to_string(),
@@ -1096,7 +1099,7 @@ async fn test_find_machines_by_ids_reports_gpu_skus_from_host_bmc_report(
         vec![
             ("1654422005699", None),
             ("1754422005699", None),
-            ("1854422005699", None),
+            ("1854422005699", Some("0xF1050000")),
             ("1954422005699", None),
         ],
     );

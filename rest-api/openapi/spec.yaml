@@ -34985,7 +34985,6 @@ components:
         - dmiData
         - bmcInfo
         - gpus
-        - gpuSkus
         - disks
         - networkInterfaces
         - infinibandInterfaces
