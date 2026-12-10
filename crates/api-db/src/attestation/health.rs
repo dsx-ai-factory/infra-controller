@@ -79,6 +79,20 @@ pub async fn update_and_record(
     Ok(())
 }
 
+/// [`update_and_record`] after an attester of `job_id` finished, recording the
+/// job's end once none of its attesters is unfinished.
+pub async fn update_and_record_job_end(
+    txn: &mut Transaction<'_>,
+    machine_id: &MachineId,
+    job_id: &uuid::Uuid,
+) -> Result<(), DatabaseError> {
+    // Check under the machine lock. Without it, two attesters finishing at once
+    // can each see the other unfinished, and neither records the job's end.
+    lock_machine(txn, machine_id).await?;
+    let what_changed = message::job_end(&mut *txn, machine_id, job_id).await?;
+    update_and_record(txn, machine_id, what_changed).await
+}
+
 async fn lock_machine(txn: &mut PgConnection, machine_id: &MachineId) -> Result<(), DatabaseError> {
     // Serialize rebuilds per machine. The reads below take no lock of their own,
     // so under READ COMMITTED two devices finishing at once would each build a
@@ -242,17 +256,31 @@ async fn selected_attesters(
 /// Run at startup with SPDM off. Records each affected machine's final
 /// `SpdmDisabled` message, then deletes every attestation result and its
 /// history, and clears each machine's standing waiver, scheduling decision,
-/// and `attestation` health alerts. Returns the machines it changed.
+/// and `attestation` health alerts. Returns the machines it cleared.
 pub async fn clear_when_spdm_disabled(
     txn: &mut PgConnection,
 ) -> Result<Vec<MachineId>, DatabaseError> {
     message::lock_startup_check(txn).await?;
 
-    let query = "SELECT id FROM machines \
+    // Lock the results before any machine row. A replica with SPDM on locks a
+    // result and then its machine, so the opposite order here can deadlock.
+    let query = "SELECT 1 FROM spdm_machine_devices_attestation \
+                 ORDER BY machine_id, device_id, job_id FOR UPDATE";
+    sqlx::query(query)
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    // A machine whose last message is not `SpdmDisabled` gets one, even with
+    // nothing to clear, such as after `SpdmEnabled`.
+    let query = "SELECT id FROM machines m \
                  WHERE id IN (SELECT machine_id FROM spdm_machine_devices_attestation) \
                  OR attestation_standing_waiver_set_at IS NOT NULL \
                  OR attestation_scheduling IS NOT NULL \
                  OR health_reports->'merges' ? 'attestation' \
+                 OR EXISTS (SELECT 1 FROM attestation_last_messages l \
+                            WHERE l.machine_id = m.id AND l.machine_created_at = m.created \
+                            AND l.message->'what_changed'->>'kind' <> 'SpdmDisabled') \
                  ORDER BY id";
     let affected: Vec<MachineId> = sqlx::query_scalar(query)
         .fetch_all(&mut *txn)

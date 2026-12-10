@@ -101,10 +101,8 @@ impl StateControllerIO for SpdmStateControllerIO {
         // This is the whole list rather than this device's part of it, so it
         // does not matter whether scheduling or another device wrote it last.
         if matches!(write, ConditionalWrite::Applied(())) && new_controller_state.is_terminal() {
-            let machine_id = &object_id.0;
-            let what_changed =
-                db::attestation::message::job_end(&mut *txn, machine_id, &object_id.2).await?;
-            db::attestation::health::update_and_record(txn, machine_id, what_changed).await?;
+            db::attestation::health::update_and_record_job_end(txn, &object_id.0, &object_id.2)
+                .await?;
         }
 
         Ok(write)
