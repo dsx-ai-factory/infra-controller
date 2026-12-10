@@ -2498,6 +2498,7 @@ func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteI
 	}
 
 	result := &siteInstanceNetwork{}
+	interfaceIndices := make(map[string]int, len(network.GetInterfaces()))
 	for idx, interfaceConfig := range network.GetInterfaces() {
 		if interfaceConfig == nil {
 			return nil, fmt.Errorf("interface %d config is nil", idx)
@@ -2574,6 +2575,14 @@ func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteI
 			return nil, fmt.Errorf("interface %d has unsupported network details", idx)
 		}
 
+		// Recovery inserts the Interfaces before inventory reconciles their status.
+		// Do not create rows that inventory cannot distinguish by its matching key.
+		key := siteInterfaceKey(interfaceConfig)
+		previous, exists := interfaceIndices[key]
+		if exists {
+			return nil, fmt.Errorf("interfaces %d and %d share a reconciliation key", previous, idx)
+		}
+		interfaceIndices[key] = idx
 		result.interfaces = append(result.interfaces, ifc)
 	}
 
@@ -2581,9 +2590,11 @@ func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteI
 }
 
 // createOrUpdateInstanceFromSite creates a REST Instance from Site inventory, or undeletes
-// a matching soft-deleted row, and assigns its Machine. Interfaces and SSH Key Group
-// associations are recreated from the Site config; UpdateInstancesInDB then reconciles
-// their reported status. Returns nil when skipped or on failure.
+// a matching soft-deleted row, and assigns its Machine. Ethernet Interfaces and SSH Key
+// Group associations are recreated from the Site config. After commit, UpdateInstancesInDB
+// reconciles Ethernet status and recovers InfiniBand, NVLink, and SpectrumX children, which
+// can be retried independently when their dependencies arrive in REST. Returns nil when
+// skipped or on failure.
 func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
@@ -2621,14 +2632,6 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	status, _ := getNICoInstanceStatus(controllerInstance.GetStatus().GetTenant().GetState())
 	if status == cdbm.InstanceStatusTerminating || status == cdbm.InstanceStatusTerminated {
 		logger.Info().Msgf("skipping create or undelete of Instance from Site inventory: Site reports status %s", status)
-		return nil
-	}
-
-	// TODO: Recover InfiniBand Interfaces, NVLink Interfaces, and SpectrumX Attachments.
-	if len(config.GetInfiniband().GetIbInterfaces()) > 0 ||
-		len(config.GetNvlink().GetGpuConfigs()) > 0 ||
-		len(config.GetSpxconfig().GetSpxAttachments()) > 0 {
-		logger.Warn().Msg("unable to create Instance found on Site: recovery of Instances with InfiniBand, NVLink, or SpectrumX configuration is not supported")
 		return nil
 	}
 
