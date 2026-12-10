@@ -7,7 +7,7 @@ use serde_json::Value;
 mod schema;
 
 use schema::ConfigSchema;
-pub use schema::NvueImplementation;
+pub use schema::{ConfigSchemaError, NvueImplementation};
 
 /// A reusable validator for NVUE configurations.
 ///
@@ -33,6 +33,35 @@ impl ConfigValidator {
             .and_then(ConfigSchema::compile)
             .map(Self)
             .expect("bundled NVUE schemas must compile")
+    }
+
+    /// Compiles a self-contained NVUE Schema Object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid schema, or one that references remote
+    /// schemas.
+    pub fn from_schema(schema: Value) -> Result<Self, ConfigSchemaError> {
+        ConfigSchema::from_json_value(schema)
+            .and_then(ConfigSchema::compile)
+            .map(Self)
+    }
+
+    /// Build a config validator using an NVUE OpenAPI spec. This will look
+    /// for the configuration (aka "root patch") schema object and construct
+    /// the validator from there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the schema is missing, invalid, or references other
+    /// parts of the document. Bundle such references into the Schema Object first.
+    pub fn from_openapi(mut document: Value) -> Result<Self, ConfigSchemaError> {
+        let schema = document
+            .pointer_mut("/paths/~1/patch/requestBody/content/application~1json/schema")
+            .ok_or(ConfigSchemaError::InvalidSchema(
+                "missing JSON schema for the OpenAPI root PATCH request",
+            ))?;
+        Self::from_schema(schema.take())
     }
 
     /// Validates an NVUE configuration against the schema.
