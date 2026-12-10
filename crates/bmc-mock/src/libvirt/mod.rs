@@ -490,20 +490,8 @@ impl LibvirtBackend {
         &mut self,
         boot_source_override: &BootSourceOverride,
     ) -> Result<(), ActionError> {
-        let devices = match (
-            boot_source_override.duration,
-            boot_source_override.target.as_deref(),
-        ) {
-            (Some(BootSourceOverrideEnabled::Disabled), _) | (_, Some("None")) => &["hd"][..],
-            (_, Some("Cd")) => &["cdrom", "hd"][..],
-            (_, Some("Hdd")) => &["hd"][..],
-            (_, Some("Pxe" | "UefiHttp")) => &["network", "hd"][..],
-            (_, Some(target)) => {
-                return Err(ActionError::BadRequest(eyre::eyre!(
-                    "unsupported boot source override target: {target}"
-                )));
-            }
-            (_, None) => return Ok(()),
+        let Some(devices) = override_boot_devices(boot_source_override)? else {
+            return Ok(());
         };
         self.apply_boot_devices(devices)
             .await
@@ -543,6 +531,32 @@ impl<C: Callbacks> From<&SingleSystemState<C>> for AppliedState {
             boot_source_override: system.boot_source_override(),
         }
     }
+}
+
+/// The libvirt boot devices an override selects, or None when it names no target.
+///
+/// `UsbCd` is the virtual CD of BMCs that attach it over USB, such as Supermicro's; the domain's
+/// virtual media CD-ROM stands in for it, as for `Cd`.
+fn override_boot_devices(
+    boot_source_override: &BootSourceOverride,
+) -> Result<Option<&'static [&'static str]>, ActionError> {
+    Ok(Some(
+        match (
+            boot_source_override.duration,
+            boot_source_override.target.as_deref(),
+        ) {
+            (Some(BootSourceOverrideEnabled::Disabled), _) | (_, Some("None")) => &["hd"][..],
+            (_, Some("Cd" | "UsbCd")) => &["cdrom", "hd"][..],
+            (_, Some("Hdd")) => &["hd"][..],
+            (_, Some("Pxe" | "UefiHttp")) => &["network", "hd"][..],
+            (_, Some(target)) => {
+                return Err(ActionError::BadRequest(eyre::eyre!(
+                    "unsupported boot source override target: {target}"
+                )));
+            }
+            (_, None) => return Ok(None),
+        },
+    ))
 }
 
 fn boot_source_override_is_active(boot_source_override: &BootSourceOverride) -> bool {

@@ -241,7 +241,7 @@ async fn hpe_integrated_event_log_records_only_successful_backend_commands() {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition: false,
-            },
+                },
             stop.clone().drop_guard(),
         );
         let callbacks = Arc::new(callbacks);
@@ -329,7 +329,7 @@ impl StubDomain {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition,
-            },
+                },
             stop.clone().drop_guard(),
         );
         let callbacks = Arc::new(configure(callbacks, directory.path()));
@@ -722,4 +722,32 @@ async fn aux_power_cycle_reports_a_failed_tray_power_cycle() {
         Err(ActionError::Internal(_))
     ));
     domain.stop().await;
+}
+
+#[test]
+fn a_usb_cd_override_boots_the_virtual_media_cd_like_cd() {
+    let devices = |duration, target: &str| {
+        override_boot_devices(&BootSourceOverride {
+            mode: Some("UEFI".to_owned()),
+            duration: Some(duration),
+            target: Some(target.to_owned()),
+        })
+        .map_err(|error| error.to_string())
+    };
+    for duration in [
+        BootSourceOverrideEnabled::Once,
+        BootSourceOverrideEnabled::Continuous,
+    ] {
+        assert_eq!(devices(duration, "UsbCd"), devices(duration, "Cd"));
+        assert_eq!(
+            devices(duration, "UsbCd"),
+            Ok(Some(&["cdrom", "hd"][..])),
+            "{duration:?}"
+        );
+    }
+    assert_eq!(
+        devices(BootSourceOverrideEnabled::Disabled, "UsbCd"),
+        Ok(Some(&["hd"][..]))
+    );
+    assert!(devices(BootSourceOverrideEnabled::Once, "Floppy").is_err());
 }
