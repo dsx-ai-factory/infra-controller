@@ -581,24 +581,25 @@ as `oneOf` with the `$ref` and `{ type: 'null' }`.
   When a schema is shared, mark a property `required` only when `Validate()`
   requires it on requests and every supported release sends it in responses;
   allow `'null'` only when `null` is valid in both directions.
-- **`oneOf` object variants:** Prefer a `discriminator` when a `oneOf` has
-  multiple object variants. Without a `discriminator`, give every object variant
-  at least one distinct `required` property so no variant's `required` set is a
-  subset of another's. Otherwise an unknown field from a newer server misses all
-  variants on the strict pass, then matches multiple variants on the lenient
-  fallback and fails `UnmarshalJSON`. Do not combine `additionalProperties` with
-  another object variant in an undiscriminated `oneOf`, because its generated
-  `UnmarshalJSON` accepts arbitrary keys on the strict pass so both variants can
-  match.
 - **Lenient Go SDK decoding:** Templates in `openapi/templates/go/` keep
   `sdk/standard/` struct and enum `UnmarshalJSON` lenient on omitted keys, `null`
   values and unrecognized enum strings while `decodeOneOfVariant` preserves
-  required-field matching for `oneOf` schemas. `oneOf` decoding rejects unknown
-  fields first and tolerates them only when no variant matches, so a property
-  added by a newer server decodes without error. Keep `openapi/spec.yaml`
-  accurate for supported wire responses rather than relying on lenient Go
-  decoding, because OpenAPI `required` and nullability still drive generated Go
-  field types, `Has*`/`Nullable*` helpers and non-Go clients.
+  required-field matching for `oneOf` schemas. `oneOf` `UnmarshalJSON` tries
+  variants with unknown fields rejected first, then retries while ignoring
+  unknown fields when no variant matched so a property added by a newer server
+  decodes without error. Keep `openapi/spec.yaml` accurate for supported wire
+  responses rather than relying on lenient Go decoding, because OpenAPI
+  `required` and nullability still drive generated Go field types,
+  `Has*`/`Nullable*` helpers and non-Go clients.
+- **`oneOf` object variants:** Prefer a `discriminator` when a `oneOf` has
+  multiple object variants. Without a `discriminator` on a response `oneOf`,
+  give every object variant at least one distinct `required` property so no
+  variant's `required` set is a subset of another's; otherwise a response with
+  an unknown field from a newer server matches multiple variants when unknown
+  fields are ignored and fails `UnmarshalJSON`. Do not combine
+  `additionalProperties` with another object variant in any undiscriminated
+  `oneOf`, because arbitrary keys can match both variants and fail
+  `UnmarshalJSON`.
 
 ## Commits, PRs, and CI
 
