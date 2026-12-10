@@ -3898,6 +3898,7 @@ name = "carbide-spdm-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bmc-backend",
  "bmc-platform",
  "carbide-api-db",
@@ -8429,10 +8430,12 @@ dependencies = [
  "async-trait",
  "base64",
  "carbide-instrument",
+ "carbide-test-support",
  "clap",
  "fmt",
  "jsonwebtoken",
  "mockito",
+ "rcgen",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",
