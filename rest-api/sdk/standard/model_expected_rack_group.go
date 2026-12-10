@@ -32,7 +32,7 @@ type ExpectedRackGroup struct {
 	// ID of the Site the Expected Rack Group belongs to
 	SiteId string `json:"siteId"`
 	// Summary of the Site, present when requested through includeRelation
-	Site *SiteSummary `json:"site,omitempty"`
+	Site NullableSiteSummary `json:"site,omitempty"`
 	// External group-level NVLink topology identifier.
 	Topology string `json:"topology"`
 	// Rack fabric protocol, or null when unspecified.
@@ -153,36 +153,47 @@ func (o *ExpectedRackGroup) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetSite returns the Site field value if set, zero value otherwise.
+// GetSite returns the Site field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedRackGroup) GetSite() SiteSummary {
-	if o == nil || IsNil(o.Site) {
+	if o == nil || IsNil(o.Site.Get()) {
 		var ret SiteSummary
 		return ret
 	}
-	return *o.Site
+	return *o.Site.Get()
 }
 
 // GetSiteOk returns a tuple with the Site field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedRackGroup) GetSiteOk() (*SiteSummary, bool) {
-	if o == nil || IsNil(o.Site) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Site, true
+	return o.Site.Get(), o.Site.IsSet()
 }
 
 // HasSite returns a boolean if a field has been set.
 func (o *ExpectedRackGroup) HasSite() bool {
-	if o != nil && !IsNil(o.Site) {
+	if o != nil && o.Site.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+// SetSite gets a reference to the given NullableSiteSummary and assigns it to the Site field.
 func (o *ExpectedRackGroup) SetSite(v SiteSummary) {
-	o.Site = &v
+	o.Site.Set(&v)
+}
+
+// SetSiteNil sets the value for Site to be an explicit nil
+func (o *ExpectedRackGroup) SetSiteNil() {
+	o.Site.Set(nil)
+}
+
+// UnsetSite ensures that no value is present for Site, not even an explicit nil
+func (o *ExpectedRackGroup) UnsetSite() {
+	o.Site.Unset()
 }
 
 // GetTopology returns the Topology field value
@@ -392,8 +403,8 @@ func (o ExpectedRackGroup) ToMap() (map[string]interface{}, error) {
 	toSerialize["id"] = o.Id
 	toSerialize["rackGroupId"] = o.RackGroupId
 	toSerialize["siteId"] = o.SiteId
-	if !IsNil(o.Site) {
-		toSerialize["site"] = o.Site
+	if o.Site.IsSet() {
+		toSerialize["site"] = o.Site.Get()
 	}
 	toSerialize["topology"] = o.Topology
 	toSerialize["protocol"] = o.Protocol.Get()

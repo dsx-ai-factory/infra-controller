@@ -38307,7 +38307,9 @@ components:
           description: ID of the Site the Expected Rack Group belongs to
           readOnly: true
         site:
-          $ref: '#/components/schemas/SiteSummary'
+          oneOf:
+            - $ref: '#/components/schemas/SiteSummary'
+            - type: 'null'
           description: Summary of the Site, present when requested through includeRelation
           readOnly: true
         topology:

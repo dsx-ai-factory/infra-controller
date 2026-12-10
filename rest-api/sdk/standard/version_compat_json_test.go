@@ -209,6 +209,47 @@ func TestCrossVersionResponse_UnmarshalJSON(t *testing.T) {
 		assert.False(t, step.HasFailedComponents())
 		assert.False(t, step.HasTargets())
 	})
+
+	t.Run("v2.3 ExpectedRackGroup with null site and v2.6 omitting site", func(t *testing.T) {
+		var v23Group ExpectedRackGroup
+		err := json.Unmarshal([]byte(`{
+			"id":"497f6eca-6276-4993-bfeb-53cbbbba6f08",
+			"rackGroupId":"nvl5-gp1-jhb01",
+			"siteId":"f97df110-f4de-492e-8849-4a6af68026b0",
+			"site":null,
+			"topology":"gb200_nvl72r1_c2g4",
+			"protocol":"NVLINK_V6",
+			"racks":[],
+			"name":"NVL rack group 1",
+			"description":"Production NVL rack group in row A",
+			"labels":{},
+			"created":"2026-08-24T14:15:22Z",
+			"updated":"2026-08-24T14:15:22Z"
+		}`), &v23Group)
+		require.NoError(t, err)
+		site, ok := v23Group.GetSiteOk()
+		assert.True(t, ok)
+		assert.Nil(t, site)
+
+		var v26Group ExpectedRackGroup
+		err = json.Unmarshal([]byte(`{
+			"id":"497f6eca-6276-4993-bfeb-53cbbbba6f08",
+			"rackGroupId":"nvl5-gp1-jhb01",
+			"siteId":"f97df110-f4de-492e-8849-4a6af68026b0",
+			"topology":"gb200_nvl72r1_c2g4",
+			"protocol":null,
+			"racks":[],
+			"name":"NVL rack group 1",
+			"description":"Production NVL rack group in row A",
+			"labels":{},
+			"created":"2026-08-24T14:15:22Z",
+			"updated":"2026-08-24T14:15:22Z"
+		}`), &v26Group)
+		require.NoError(t, err)
+		site, ok = v26Group.GetSiteOk()
+		assert.False(t, ok)
+		assert.Nil(t, site)
+	})
 }
 
 func TestEnum_UnmarshalJSON(t *testing.T) {
