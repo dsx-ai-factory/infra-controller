@@ -25,6 +25,7 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
+	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/expectedmachine"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/labstack/echo/v4"
@@ -739,6 +740,7 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 		}},
 		{name: "Core failure rolls back replacement", run: testReplaceAllExpectedMachinesRollsBackOnCoreFailure},
 		{name: "retained machine loopback intent", run: testReplaceAllExpectedMachinesLoopbacks},
+		{name: "GET and replace-all preserve a server name imported from Core", run: testReplaceAllExpectedMachinesServerNameRoundTrip},
 		{name: "requested SKU among larger Site inventory", run: testReplaceAllExpectedMachinesFindsRequestedSKUAmongLargerSiteInventory},
 		{name: "SKU recreated on another Site before attachment", run: func(t *testing.T) {
 			testExpectedMachineRejectsRecreatedSKU(t, "replace all")
@@ -747,6 +749,63 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, test.run)
 	}
+}
+
+func testReplaceAllExpectedMachinesServerNameRoundTrip(t *testing.T) {
+	t.Helper()
+	dbSession := testExpectedMachineInitDB(t)
+	t.Cleanup(dbSession.Close)
+	ctx := context.Background()
+	const org = "test-org"
+	const serverName = "core-server"
+	const path = "/v2/org/test-org/nico/expected-machine"
+	_, site := testExpectedMachineSetupTestData(t, dbSession, org)
+	user := &cdbm.User{
+		ID: uuid.New(), StarfleetID: cutil.GetPtr("server-name-user"),
+		OrgData: cdbm.OrgData{org: cdbm.Org{Name: org, Roles: []string{"FORGE_PROVIDER_ADMIN"}}},
+	}
+	_, err := dbSession.DB.NewInsert().Model(user).Exec(ctx)
+	require.NoError(t, err)
+
+	manager := expectedmachine.NewManageExpectedMachine(dbSession, nil)
+	err = manager.UpdateExpectedMachinesInDB(ctx, site.ID, &corev1.ExpectedMachineInventory{
+		InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+		ExpectedMachines: []*corev1.ExpectedMachine{{
+			Id:                  &corev1.UUID{Value: uuid.NewString()},
+			BmcMacAddress:       "00:11:22:33:AA:BB",
+			ChassisSerialNumber: "SN-CORE",
+			ServerName:          cutil.GetPtr(serverName),
+		}},
+	})
+	require.NoError(t, err)
+
+	cfg := common.GetTestConfig()
+	getHandler := NewGetAllExpectedMachineHandler(dbSession, cfg)
+	list := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodGet, path, nil, site.ID.String(), getHandler.Handle)
+	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
+	var listed []model.APIExpectedMachine
+	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &listed))
+	require.Len(t, listed, 1)
+	require.Equal(t, cutil.GetPtr(serverName), listed[0].ServerName)
+
+	client := &tmocks.Client{}
+	run := &tmocks.WorkflowRun{}
+	client.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, mock.Anything).
+		Run(func(args mock.Arguments) {
+			var captured corev1.ExpectedMachineList
+			testDecodeExpectedComponentPatch(t, args.Get(3), site.ID.String(), &captured)
+			require.Len(t, captured.ExpectedMachines, 1)
+			require.Equal(t, serverName, captured.ExpectedMachines[0].GetServerName())
+		}).Return(run, nil).Once()
+	run.On("Get", mock.Anything, mock.Anything).Return(nil).Once()
+	pool := sc.NewClientPool(nil)
+	pool.IDClientMap[site.ID.String()] = client
+	replaceHandler := NewReplaceAllExpectedMachinesHandler(dbSession, pool, cfg)
+	body := fmt.Sprintf(`{"siteId":%q,"expectedMachines":%s}`, site.ID.String(), list.Body.Bytes())
+	result := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, path+"/all", strings.NewReader(body), "", replaceHandler.Handle)
+	require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+	client.AssertExpectations(t)
+	run.AssertExpectations(t)
 }
 
 func testReplaceAllExpectedMachinesLoopbacks(t *testing.T) {

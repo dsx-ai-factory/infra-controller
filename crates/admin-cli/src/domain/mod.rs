@@ -34,8 +34,7 @@ pub(crate) enum Cmd {
         about = "Create a Domain",
         long_about = "Create a Domain.\n\n\
             On success, JSON mode prints the created domain as pretty JSON. Other output modes \
-            print labelled fields: ID, NAME, DEFAULT TTL, CREATED, UPDATED, and DELETED.\n\n\
-            The inherited --extended and --sort-by options have no effect on this command."
+            print labelled fields: ID, NAME, DEFAULT TTL, CREATED, UPDATED, and DELETED."
     )]
     Create(create::Args),
     #[clap(about = "Update domain default TTL")]

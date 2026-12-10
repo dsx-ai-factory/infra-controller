@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/uuid"
@@ -889,6 +890,7 @@ func TestManageInstance_clearMachineIsAssigned(t *testing.T) {
 	}
 }
 
+// TestManageInstance_UpdateInstancesInDB verifies reported resource state persists, including recent deployment writes and service VPC selections during cleanup.
 func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	ctx := context.Background()
 
@@ -1657,10 +1659,12 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	dpuExtServiceDeployment2 := util.TestBuildDpuExtensionServiceDeployment(t, dbSession, dpuExtensionService2.ID, site.ID, tenant.ID, instance1.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, ipu)
 	assert.NotNil(t, dpuExtServiceDeployment2)
 
-	// Set updated earlier than the inventory receipt interval for dpuExtServiceDeployment2 so it can be deleted
-	_, err = dbSession.DB.Exec("UPDATE dpu_extension_service_deployment SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), dpuExtServiceDeployment2.ID.String())
+	// Age both deployments so inventory can update the first and delete the second.
+	_, err = dbSession.DB.Exec("UPDATE dpu_extension_service_deployment SET updated = ? WHERE id IN (?, ?)", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), dpuExtServiceDeployment1.ID.String(), dpuExtServiceDeployment2.ID.String())
 	assert.NoError(t, err)
 
+	// Distinguish the recovered deployment's selection to catch joins between different services.
+	recoveredServiceVpcID := uuid.NewString()
 	instanceInventory := &corev1.InstanceInventory{
 		NetworkSecurityGroupPropagations: []*corev1.NetworkSecurityGroupPropagationObjectStatus{
 			&corev1.NetworkSecurityGroupPropagationObjectStatus{
@@ -1707,12 +1711,14 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 					DpuExtensionServices: &corev1.InstanceDpuExtensionServicesConfig{
 						ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{
 							{
-								ServiceId: dpuExtensionService1.ID.String(),
-								Version:   "1.0.0",
+								ServiceId:     dpuExtensionService1.ID.String(),
+								Version:       "1.0.0",
+								ServiceVpcIds: []*corev1.VpcId{{Value: vpc.ID.String()}},
 							},
 							{
-								ServiceId: dpuExtensionService3.ID.String(),
-								Version:   "1.0.0",
+								ServiceId:     dpuExtensionService3.ID.String(),
+								Version:       "1.0.0",
+								ServiceVpcIds: []*corev1.VpcId{{Value: recoveredServiceVpcID}}, // Keep this identity's selection distinct.
 							},
 						},
 					},
@@ -2387,7 +2393,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	_, err = dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlifcDelG1.ID.String())
 	require.NoError(t, err)
 
-	// Instance H: the Site reports only NVLink config and no status at all.
+	// Instance H: the Site reports NVLink config without NVLink status.
 	machineNvlH := util.TestBuildMachine(t, dbSession, ip.ID, site4.ID, nil, cutil.GetPtr(true), cdbm.MachineStatusReady)
 	nvlinkDelInstH, err := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
 		Name: "test-instance-nvlink-H", TenantID: tenant.ID, InfrastructureProviderID: ip.ID, SiteID: site4.ID,
@@ -2569,6 +2575,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 						},
 					},
 				},
+				Status: &corev1.InstanceStatus{},
 			},
 		},
 	}
@@ -2747,11 +2754,81 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		gpuGUID        *string
 	}
 
+	// Use a separate Site so these focused inventory cases cannot alter the earlier fixtures.
+	serviceVpcSite := util.TestBuildSite(t, dbSession, ip, "service-vpc-site", cdbm.SiteStatusRegistered, nil, ipu)
+	serviceVpc := util.TestBuildVpc(t, dbSession, ip, serviceVpcSite, tenant, "service-vpc")
+	serviceVpcService := util.TestBuildDpuExtensionService(t, dbSession, "service-vpc-service", serviceVpcSite, tenant, cdbm.DpuExtensionServiceServiceTypeDpfHelmChart, cutil.GetPtr("1.0.0"), nil, []string{"1.0.0"}, cdbm.DpuExtensionServiceStatusReady, ipu)
+	var serviceVpcReports []*corev1.InstanceInventory
+	var serviceVpcDeployments []*cdbm.DpuExtensionServiceDeployment
+	for _, deploymentCase := range []struct {
+		terminating bool
+		recent      bool
+	}{
+		// A Running report must replace a different selection without a status change.
+		{},
+		// An older deployment remains eligible for a reported termination update.
+		{terminating: true},
+		// A recent Pending write models accepted reattachment before this terminating report is processed.
+		{terminating: true, recent: true},
+	} {
+		// Keep ordinary cases Running so active inventory must update the selection alone.
+		instance, createErr := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
+			Name: uuid.NewString(), TenantID: tenant.ID, InfrastructureProviderID: ip.ID,
+			SiteID: serviceVpcSite.ID, VpcID: serviceVpc.ID, Status: cdbm.InstanceStatusReady, CreatedBy: tnu.ID,
+		})
+		require.NoError(t, createErr)
+		storedSelection := cdbm.DpuExtensionServiceVpcIDs{uuid.NewString()}
+		storedStatus := cdbm.DpuExtensionServiceDeploymentStatusRunning
+		reportedConfig := &corev1.InstanceDpuExtensionServicesConfig{ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{{
+			ServiceId: serviceVpcService.ID.String(), Version: "1.0.0", ServiceVpcIds: []*corev1.VpcId{{Value: serviceVpc.ID.String()}},
+		}}}
+		reportedStatus := corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_RUNNING
+		if deploymentCase.terminating {
+			// Core retains status during cleanup after removing the active config entry.
+			storedSelection = cdbm.DpuExtensionServiceVpcIDs{serviceVpc.ID.String()}
+			reportedConfig = nil
+			reportedStatus = corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_TERMINATING
+		}
+		if deploymentCase.recent {
+			// Preserve Pending as the local reattachment intent that stale termination must not replace.
+			storedStatus = cdbm.DpuExtensionServiceDeploymentStatusPending
+		}
+		deployment, createErr := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).Create(ctx, nil, cdbm.DpuExtensionServiceDeploymentCreateInput{
+			SiteID: serviceVpcSite.ID, TenantID: tenant.ID, InstanceID: instance.ID,
+			DpuExtensionServiceID: serviceVpcService.ID, Version: "1.0.0", ServiceVpcIDs: storedSelection,
+			Status: storedStatus, CreatedBy: tnu.ID,
+		})
+		require.NoError(t, createErr)
+		// Age the Instance so its freshness check cannot hide deployment-specific protection.
+		oldTimestamp := time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval) * 2)
+		_, ageErr := dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE id = ?", oldTimestamp, instance.ID)
+		require.NoError(t, ageErr)
+		if !deploymentCase.recent {
+			// Older writes remain eligible for inventory reconciliation.
+			_, ageErr = dbSession.DB.Exec("UPDATE dpu_extension_service_deployment SET updated = ? WHERE id = ?", oldTimestamp, deployment.ID)
+			require.NoError(t, ageErr)
+		}
+		serviceVpcDeployments = append(serviceVpcDeployments, deployment)
+		serviceVpcReports = append(serviceVpcReports, &corev1.InstanceInventory{
+			Instances: []*corev1.Instance{{
+				Id:     &corev1.InstanceId{Value: instance.ID.String()},
+				Config: &corev1.InstanceConfig{DpuExtensionServices: reportedConfig},
+				Status: &corev1.InstanceStatus{DpuExtensionServices: &corev1.InstanceDpuExtensionServicesStatus{DpuExtensionServices: []*corev1.InstanceDpuExtensionServiceStatus{{
+					ServiceId: serviceVpcService.ID.String(), Version: "1.0.0", DeploymentStatus: reportedStatus,
+				}}}},
+			}},
+			// An incomplete inventory page does not declare the other Instance missing.
+			InventoryPage: &corev1.InventoryPage{CurrentPage: 1, TotalPages: 2, PageSize: 25},
+			Timestamp:     timestamppb.Now(), InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+		})
+	}
+
 	type recoveredDpuExtensionServiceDeployment struct {
-		instanceID uuid.UUID
-		serviceID  uuid.UUID
-		version    string
-		status     string
+		instanceID    uuid.UUID
+		serviceID     uuid.UUID
+		version       string
+		status        string
+		serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
 	}
 
 	tests := []struct {
@@ -2785,6 +2862,8 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		deviceLessFNNVirtualInterface         *cdbm.Interface
 		deletedInfiniBandInterfaces           []*cdbm.InfiniBandInterface
 		readyInfiniBandInterfaces             []*cdbm.InfiniBandInterface
+		serviceVpcDeployment                  *cdbm.DpuExtensionServiceDeployment
+		serviceVpcDeploymentStatus            string
 		updatedDpuExtServiceDeployments       []*cdbm.DpuExtensionServiceDeployment
 		deletedDpuExtServiceDeployments       []*cdbm.DpuExtensionServiceDeployment
 		recoveredDpuExtServiceDeployments     []recoveredDpuExtensionServiceDeployment
@@ -2834,10 +2913,11 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 			updatedDpuExtServiceDeployments:       []*cdbm.DpuExtensionServiceDeployment{dpuExtServiceDeployment1},
 			deletedDpuExtServiceDeployments:       []*cdbm.DpuExtensionServiceDeployment{dpuExtServiceDeployment2},
 			recoveredDpuExtServiceDeployments: []recoveredDpuExtensionServiceDeployment{{
-				instanceID: instance1.ID,
-				serviceID:  dpuExtensionService3.ID,
-				version:    "1.0.0",
-				status:     cdbm.DpuExtensionServiceDeploymentStatusRunning,
+				instanceID:    instance1.ID,
+				serviceID:     dpuExtensionService3.ID,
+				version:       "1.0.0",
+				status:        cdbm.DpuExtensionServiceDeploymentStatusRunning,
+				serviceVpcIDs: cdbm.DpuExtensionServiceVpcIDs{recoveredServiceVpcID},
 			}},
 			readyNVLinkInterfaces:         []*cdbm.NVLinkInterface{nvlinkInterface1, nvlinkInterface2},
 			deletingNVLinkInterfaces:      []*cdbm.NVLinkInterface{nvlinkInterface3},
@@ -2974,6 +3054,27 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				{instanceID: nvlinkDelInstG.ID, deviceInstance: 0, status: cdbm.NVLinkInterfaceStatusPending},
 				{instanceID: nvlinkDelInstH.ID, deviceInstance: 0, status: cdbm.NVLinkInterfaceStatusPending},
 			},
+		},
+		// Selection changes must persist even when deployment status is unchanged.
+		{
+			name:   "updates service VPC selection without a status change",
+			siteID: serviceVpcSite.ID, clientPoolSiteID: serviceVpcSite.ID.String(), clientPoolClient: mtc1,
+			instanceInventory: serviceVpcReports[0], serviceVpcDeployment: serviceVpcDeployments[0],
+			serviceVpcDeploymentStatus: cdbm.DpuExtensionServiceDeploymentStatusRunning,
+		},
+		// A missing active config cannot erase a deployment that still reports termination.
+		{
+			name:   "preserves terminating deployment without active config",
+			siteID: serviceVpcSite.ID, clientPoolSiteID: serviceVpcSite.ID.String(), clientPoolClient: mtc1,
+			instanceInventory: serviceVpcReports[1], serviceVpcDeployment: serviceVpcDeployments[1],
+			serviceVpcDeploymentStatus: cdbm.DpuExtensionServiceDeploymentStatusTerminating,
+		},
+		// A stale termination report must not overwrite recent Pending intent on the same deployment row.
+		{
+			name:   "preserves recent reattachment against a terminating report",
+			siteID: serviceVpcSite.ID, clientPoolSiteID: serviceVpcSite.ID.String(), clientPoolClient: mtc1,
+			instanceInventory: serviceVpcReports[2], serviceVpcDeployment: serviceVpcDeployments[2],
+			serviceVpcDeploymentStatus: cdbm.DpuExtensionServiceDeploymentStatusPending,
 		},
 		{
 			name:              "test Interface recovery and matching from Site inventory",
@@ -3357,6 +3458,15 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				}
 			}
 
+			// Reload to prove active selections update and terminating selections survive config omission.
+			// Recent deployment writes must also survive stale termination reports.
+			if tc.serviceVpcDeployment != nil {
+				persisted, readErr := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetByID(ctx, nil, tc.serviceVpcDeployment.ID, nil)
+				require.NoError(t, readErr)
+				assert.Equal(t, tc.serviceVpcDeploymentStatus, persisted.Status)
+				assert.Equal(t, cdbm.DpuExtensionServiceVpcIDs{serviceVpc.ID.String()}, persisted.ServiceVpcIDs)
+			}
+
 			// Verify DPU Extension Service Deployment updates
 			if tc.updatedDpuExtServiceDeployments != nil {
 				desdDAO := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession)
@@ -3364,6 +3474,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 					updatedDesd, err := desdDAO.GetByID(ctx, nil, desd.ID, nil)
 					assert.Nil(t, err)
 					assert.Equal(t, cdbm.DpuExtensionServiceDeploymentStatusRunning, updatedDesd.Status)
+					assert.Equal(t, cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()}, updatedDesd.ServiceVpcIDs)
 				}
 			}
 
@@ -3387,6 +3498,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				require.Equal(t, 1, count)
 				require.Len(t, deployments, 1)
 				assert.Equal(t, expected.status, deployments[0].Status)
+				assert.Equal(t, expected.serviceVpcIDs, deployments[0].ServiceVpcIDs)
 			}
 
 			for instanceID, check := range tc.reconciledInterfaces {
@@ -3431,6 +3543,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	}
 }
 
+// TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite checks recovery restores selections so later PATCH requests retain service connectivity.
 func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *testing.T) {
 	const version = "1.0.0"
 
@@ -3570,6 +3683,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 				instance,
 				reported,
 				cdbm.DpuExtensionServiceDeploymentStatusRunning,
+				cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()},
 			)
 			require.NoError(t, err)
 
@@ -3587,6 +3701,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 						instance,
 						reported,
 						cdbm.DpuExtensionServiceDeploymentStatusRunning,
+						cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()},
 					)
 					require.NoError(t, repeatErr)
 					require.NotNil(t, repeated)
@@ -3614,6 +3729,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 				require.Equal(t, 1, count)
 				require.Len(t, deployments, 1)
 				if tc.wantActive {
+					assert.Equal(t, cdbm.DpuExtensionServiceVpcIDs{vpc.ID.String()}, deployments[0].ServiceVpcIDs)
 					assert.Nil(t, deployments[0].Deleted)
 				} else {
 					assert.NotNil(t, deployments[0].Deleted)
@@ -5894,4 +6010,226 @@ func TestUpdateInstancesInDB_InfiniBandInterfaceReconciliation(t *testing.T) {
 		assert.Nil(t, ibifcs[0].GUID)
 		assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[0].Status)
 	})
+}
+
+func TestManageInstance_UpdateInstanceMetadata(t *testing.T) {
+	fullConfig := &corev1.InstanceConfig{
+		Tenant: &corev1.TenantConfig{
+			TenantOrganizationId: "test-tenant-org-1",
+			TenantKeysetIds:      []string{"keyset-1"},
+			Hostname:             cutil.GetPtr("node-1.example.com"),
+		},
+		Os: &corev1.InstanceOperatingSystemConfig{
+			PhoneHomeEnabled: true,
+			Variant: &corev1.InstanceOperatingSystemConfig_Ipxe{
+				Ipxe: &corev1.InlineIpxe{IpxeScript: "#!ipxe\nboot"},
+			},
+		},
+		Network: &corev1.InstanceNetworkConfig{
+			Interfaces: []*corev1.InstanceInterfaceConfig{{
+				FunctionType:     corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				NetworkSegmentId: &corev1.NetworkSegmentId{Value: uuid.NewString()},
+			}},
+		},
+		Infiniband: &corev1.InstanceInfinibandConfig{
+			IbInterfaces: []*corev1.InstanceIBInterfaceConfig{{
+				Device:         "MT2910 Family [ConnectX-7]",
+				DeviceInstance: 0,
+				FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				IbPartitionId:  &corev1.IBPartitionId{Value: uuid.NewString()},
+			}},
+		},
+		DpuExtensionServices: &corev1.InstanceDpuExtensionServicesConfig{
+			ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{{
+				ServiceId: uuid.NewString(),
+				Version:   "V1-T1761856992374052",
+			}},
+		},
+		Nvlink: &corev1.InstanceNVLinkConfig{
+			GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{{
+				DeviceInstance:     0,
+				LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: uuid.NewString()},
+			}},
+		},
+		NetworkSecurityGroupId: cutil.GetPtr(uuid.NewString()),
+		Spxconfig: &corev1.InstanceSpxConfig{
+			SpxAttachments: []*corev1.InstanceSpxAttachment{{
+				SpxPartitionId: &corev1.SpxPartitionId{Value: uuid.NewString()},
+				Device:         testSpectrumXDevice,
+				DeviceInstance: 0,
+				AttachmentType: corev1.SpxAttachmentType_Physical,
+			}},
+		},
+		PowerProfile: cutil.GetPtr("high-performance"),
+	}
+
+	promotedConfig := proto.Clone(fullConfig).(*corev1.InstanceConfig)
+	promotedConfig.Network = &corev1.InstanceNetworkConfig{
+		Interfaces: []*corev1.InstanceInterfaceConfig{
+			fullConfig.Network.Interfaces[0],
+			{
+				FunctionType:      corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+				VirtualFunctionId: cutil.GetPtr(uint32(1)),
+				NetworkSegmentId:  &corev1.NetworkSegmentId{Value: uuid.NewString()},
+			},
+		},
+	}
+
+	syncedNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_SYNCED,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_SYNCED,
+		},
+	}
+
+	pendingNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_PENDING,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_PENDING,
+		},
+	}
+
+	tests := []struct {
+		name                   string
+		dbDescription          *string
+		dbLabels               map[string]string
+		configVersion          string
+		reportedConfig         *corev1.InstanceConfig
+		reportedStatus         *corev1.InstanceStatus
+		expectDeferred         bool
+		followUpConfig         *corev1.InstanceConfig
+		followUpStatus         *corev1.InstanceStatus
+		expectedConfig         *corev1.InstanceConfig
+		expectedIfVersionMatch *string
+	}{
+		{
+			name:                   "preserves full reported InstanceConfig and sets IfVersionMatch",
+			dbDescription:          cutil.GetPtr("updated-description"),
+			dbLabels:               map[string]string{"env": "prod"},
+			configVersion:          "V5-T1761856992374052",
+			reportedConfig:         fullConfig,
+			reportedStatus:         syncedNetworkStatus,
+			expectedConfig:         fullConfig,
+			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
+		},
+		{
+			name:           "omits IfVersionMatch and defaults nil Config when absent",
+			expectedConfig: &corev1.InstanceConfig{},
+		},
+		{
+			name:                   "defers staged network snapshot until Network reports SYNCED with promoted Interfaces",
+			dbDescription:          cutil.GetPtr("updated-description"),
+			dbLabels:               map[string]string{"env": "prod"},
+			configVersion:          "V5-T1761856992374052",
+			reportedConfig:         fullConfig,
+			reportedStatus:         pendingNetworkStatus,
+			expectDeferred:         true,
+			followUpConfig:         promotedConfig,
+			followUpStatus:         syncedNetworkStatus,
+			expectedConfig:         promotedConfig,
+			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
+		},
+		{
+			name:           "defers metadata sync when Network config is present without Network status",
+			reportedConfig: fullConfig,
+			expectDeferred: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newSpectrumXInventoryFixture(t)
+			ctx := context.Background()
+
+			if tt.dbDescription != nil || tt.dbLabels != nil {
+				err := cdb.WithTx(ctx, fx.dbSession, func(tx *cdb.Tx) error {
+					updated, updateErr := cdbm.NewInstanceDAO(fx.dbSession).Update(ctx, tx, cdbm.InstanceUpdateInput{
+						InstanceID: fx.instance.ID,
+						InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{
+							Description: tt.dbDescription,
+							Labels:      tt.dbLabels,
+						},
+					})
+					if updateErr != nil {
+						return updateErr
+					}
+					fx.instance = updated
+					return nil
+				})
+				require.NoError(t, err)
+			}
+
+			controllerInstance := &corev1.Instance{
+				Id:            &corev1.InstanceId{Value: fx.instance.ControllerInstanceID.String()},
+				ConfigVersion: tt.configVersion,
+				Config:        tt.reportedConfig,
+				Status:        tt.reportedStatus,
+				Metadata: &corev1.Metadata{
+					Name:        "stale-site-name",
+					Description: "stale-site-description",
+					Labels: []*corev1.Label{
+						{Key: "cloud-unsafe-op", Value: cutil.GetPtr("true")},
+					},
+				},
+			}
+
+			temporalClient := &tmocks.Client{}
+			if tt.expectDeferred {
+				err := fx.manager.UpdateInstanceMetadata(ctx, fx.site.ID, temporalClient, fx.instance.ID, controllerInstance)
+				require.NoError(t, err)
+				temporalClient.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				if tt.followUpConfig == nil {
+					return
+				}
+				controllerInstance.Config = tt.followUpConfig
+				controllerInstance.Status = tt.followUpStatus
+			}
+
+			workflowRun := &tmocks.WorkflowRun{}
+			workflowRun.On("GetID").Return("test-workflow-id")
+			var capturedRequest *corev1.InstanceConfigUpdateRequest
+			temporalClient.Mock.On(
+				"ExecuteWorkflow",
+				mock.Anything,
+				client.StartWorkflowOptions{
+					ID:        "site-instance-update-metadata-" + fx.instance.ID.String(),
+					TaskQueue: queue.SiteTaskQueue,
+				},
+				"UpdateInstance",
+				mock.Anything,
+			).Run(func(args mock.Arguments) {
+				var ok bool
+				capturedRequest, ok = args.Get(3).(*corev1.InstanceConfigUpdateRequest)
+				require.True(t, ok)
+			}).Return(workflowRun, nil).Once()
+
+			err := fx.manager.UpdateInstanceMetadata(ctx, fx.site.ID, temporalClient, fx.instance.ID, controllerInstance)
+			require.NoError(t, err)
+			require.NotNil(t, capturedRequest)
+
+			assert.Equal(t, fx.instance.ControllerInstanceID.String(), capturedRequest.GetInstanceId().GetValue())
+			assert.Equal(t, tt.expectedIfVersionMatch, capturedRequest.IfVersionMatch)
+			assert.Equal(t, fx.instance.Name, capturedRequest.GetMetadata().GetName())
+
+			expectedDescription := ""
+			if tt.dbDescription != nil {
+				expectedDescription = *tt.dbDescription
+			}
+			assert.Equal(t, expectedDescription, capturedRequest.GetMetadata().GetDescription())
+
+			gotLabels := make(map[string]string, len(capturedRequest.GetMetadata().GetLabels()))
+			for _, label := range capturedRequest.GetMetadata().GetLabels() {
+				gotLabels[label.GetKey()] = label.GetValue()
+			}
+			expectedLabels := map[string]string{}
+			for k, v := range tt.dbLabels {
+				expectedLabels[k] = v
+			}
+			assert.Equal(t, expectedLabels, gotLabels)
+			assert.True(t, proto.Equal(tt.expectedConfig, capturedRequest.GetConfig()), "expected InstanceConfig to be preserved intact")
+
+			temporalClient.AssertExpectations(t)
+			workflowRun.AssertExpectations(t)
+		})
+	}
 }

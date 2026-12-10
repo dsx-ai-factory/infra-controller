@@ -11,8 +11,8 @@ device NIC firmware from explored Redfish data.
 
 ```text
 nico-admin-cli site-explorer mlx-devices [--host]
-[--nic-mode-only] [--expected-version] [--extended]
-[--sort-by] [-h|--help]
+[--nic-mode-only] [--expected-version]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -34,24 +34,6 @@ have a SuperNIC SKU and the mode is unknown
 `--expected-version <EXPECTED_VERSION>`
 
 Only devices whose NIC firmware is below this version (e.g. 32.42.1000)
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

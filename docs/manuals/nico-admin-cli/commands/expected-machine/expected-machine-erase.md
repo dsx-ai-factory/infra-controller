@@ -10,8 +10,7 @@ nico-admin-cli-expected-machine-erase - Erase all expected machines
 
 ```text
 nico-admin-cli expected-machine erase [--confirm]
-[--allow-delete-with-actual-inventory] [--extended]
-[--sort-by] [-h|--help]
+[--allow-delete-with-actual-inventory] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -28,24 +27,6 @@ Required to erase all expected machine records.
 
 Allow erase even if a machine or explored endpoint still exists for a
 BMC MAC.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

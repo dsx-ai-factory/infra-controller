@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -28,9 +28,10 @@ use temp_dir::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
+const UPGRADE_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/upgrade.sh");
 const SCRIPT_WATCHDOG: Duration = Duration::from_secs(30);
 
-/// `ScriptFixture` owns a temporary script file and its private release listener.
+/// `ScriptFixture` owns the script link, its release settings, and the private listener.
 /// Keep it until the script finishes; it does not own the launched process.
 pub struct ScriptFixture {
     _directory: TempDir,
@@ -56,8 +57,9 @@ impl ScriptFixture {
 /// `script_setup` creates firmware configuration with a shell script that waits
 /// for release through the returned fixture.
 ///
-/// Requires a Tokio runtime with I/O enabled. Panics if listener registration,
-/// temporary-directory creation, or writing the executable script fails.
+/// Requires a Tokio runtime with I/O enabled and the executable script under
+/// `tests/fixtures` in the firmware crate at its build-time path.
+/// Panics if listener registration, temporary-directory creation, or script setup fails.
 pub fn script_setup() -> (ScriptFixture, HashMap<String, Firmware>) {
     script_setup_with_read_timeout(SCRIPT_WATCHDOG)
 }
@@ -73,35 +75,15 @@ fn script_setup_with_read_timeout(
     let port = listener.local_addr().unwrap().port();
     let listener = TcpListener::from_std(listener).expect("register firmware script listener");
     let tmpdir = TempDir::with_prefix("test_script_upgrade").unwrap();
-    let mut filename = tmpdir.path().to_path_buf();
-    filename.push("testscript_delete_me.sh");
+    let script = tmpdir.path().join("upgrade.sh");
+    // Another test can fork while setup is writing and inherit the writer.
+    // Executing that inode would fail with ETXTBSY, so write only the settings.
     fs::write(
-        &filename,
-        format!(
-            r#"#!/bin/bash
-
-echo BMC_IP $BMC_IP
-echo BMC_USERNAME $BMC_USERNAME
-echo BMC_PASSWORD $BMC_PASSWORD
-if ! echo $BMC_IP | grep -q ^192; then
-    echo "Wrong BMC IP"
-    exit 1
-fi
-exec 3<>/dev/tcp/127.0.0.1/{port} || exit 1
-IFS= read -r -t {read_timeout_seconds} <&3
-release_status=$?
-if (( release_status != 0 )); then
-    echo "Release connection closed or timed out before a newline"
-    exit "$release_status"
-fi
-cat /proc/self/stat
-exit 0
-"#,
-            read_timeout_seconds = read_timeout.as_secs_f64(),
-        ),
+        tmpdir.path().join("release-settings"),
+        format!("{port} {}\n", read_timeout.as_secs_f64()),
     )
-    .unwrap();
-    fs::set_permissions(&filename, fs::Permissions::from_mode(0o755)).unwrap();
+    .expect("write firmware script release settings");
+    symlink(UPGRADE_SCRIPT, &script).expect("link firmware test script");
 
     let config = HashMap::from([(
         "1".to_string(),
@@ -116,7 +98,7 @@ exit 0
                     preingest_upgrade_when_below: Some("1234".to_string()),
                     known_firmware: vec![FirmwareEntry::standard_script(
                         "1234",
-                        filename.to_str().unwrap(),
+                        script.to_str().unwrap(),
                     )],
                 },
             )]),
@@ -171,6 +153,7 @@ impl CacheGate {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::{ExitStatus, Stdio};
 
     use tokio::io::AsyncWriteExt;
@@ -178,12 +161,15 @@ mod tests {
 
     use super::*;
 
-    fn spawn_script(config: &HashMap<String, Firmware>, bmc_ip: &str) -> Child {
-        let script = config["1"].components[&FirmwareComponentType::Bmc].known_firmware[0]
+    fn configured_script(config: &HashMap<String, Firmware>) -> &Path {
+        config["1"].components[&FirmwareComponentType::Bmc].known_firmware[0]
             .script
-            .as_ref()
-            .expect("configured fixture script");
-        Command::new(script)
+            .as_deref()
+            .expect("configured fixture script")
+    }
+
+    fn spawn_script(config: &HashMap<String, Firmware>, bmc_ip: &str) -> Child {
+        Command::new(configured_script(config))
             .env("BMC_IP", bmc_ip)
             .stdout(Stdio::null())
             .kill_on_drop(true)
@@ -234,6 +220,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixture_links_to_the_checked_in_executable() {
+        let (_fixture, config) = script_setup();
+        let target = fs::read_link(configured_script(&config)).expect("read firmware script link");
+        assert_eq!(target, Path::new(UPGRADE_SCRIPT));
+    }
+
+    #[tokio::test]
     async fn script_succeeds_after_newline_release() {
         let (fixture, config) = script_setup();
         let mut child = spawn_script(&config, "192.0.2.1");
@@ -244,7 +237,7 @@ mod tests {
                 .expect("check pending fixture script")
                 .is_none()
         );
-        write_script_release(&mut connection, &mut child, b"\n").await;
+        write_script_release(&mut connection, &mut child, b"release\n").await;
         let status = wait_for_script_exit(&mut child).await;
         assert!(status.success(), "{status}");
         // Success must come from the newline, while EOF is still impossible.
@@ -291,7 +284,7 @@ mod tests {
     async fn script_rejects_invalid_bmc_ip_before_connecting() {
         // A bad BMC IP must fail before opening the release connection.
         let (fixture, config) = script_setup();
-        let mut child = spawn_script(&config, "203.0.113.1");
+        let mut child = spawn_script(&config, "198.51.100.192");
         assert_eq!(wait_for_script_exit(&mut child).await.code(), Some(1));
         // Reap first, then inspect the nonblocking backlog so exit and accept
         // readiness cannot race each other.

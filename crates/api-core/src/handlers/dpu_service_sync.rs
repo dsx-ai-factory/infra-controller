@@ -143,14 +143,11 @@ async fn project(
         .filter_map(|action| HostMachineId::try_from(action.machine_id).ok())
         .collect();
     let states = machine_states(api.pg_pool(), &machine_ids).await?;
-    let instances = db::instance::find_by_machine_ids(
-        &mut api.db_reader(),
-        &machine_ids.iter().collect::<Vec<_>>(),
-    )
-    .await?
-    .into_iter()
-    .map(|instance| (instance.machine_id, instance.id))
-    .collect::<HashMap<_, _>>();
+    let instances = db::instance::find_by_machine_ids(&mut api.db_reader(), &machine_ids)
+        .await?
+        .into_iter()
+        .map(|instance| (instance.machine_id, instance.id))
+        .collect::<HashMap<_, _>>();
 
     actions
         .into_iter()

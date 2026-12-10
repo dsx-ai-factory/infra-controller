@@ -20,11 +20,16 @@ request fields, validation constraints, permissions, and responses.
 
 Rack groups describe membership; they do not create the individual machine,
 switch, power-shelf, or rack records. Each group member has a component type,
-manufacturer, opaque external device identifier, and a rack-unit (U) `position`
-when declared. Supply the position from your inventory as an integer from 0 through
-4294967295. Legacy members can return `position: null`. New create or replacement
-requests and PATCH requests supplying `racks` must provide it for every member.
-The removed `cartridgeIndex` field is not converted to `position`.
+manufacturer, opaque external device identifier, and an optional rack-unit (U)
+`position`. Supply an integer from 0 through 4294967295 when known. If omitted
+or null, the member is returned with `position: null`.
+Upgrade both the REST API and the site's Core service before sending declarations
+that omit a member's position or set it to null.
+
+If your Go SDK client previously passed the position as a fourth argument to
+`NewExpectedRackGroupMemberRequest`, call the constructor with just the type,
+manufacturer, and ID. For a known position, call `SetPosition(u)` on the
+returned member request, including `SetPosition(0)` for U0.
 
 In an otherwise valid PATCH request, omit `racks` or set it to `null` to preserve
 membership. An array replaces the full list. An empty array clears the list when

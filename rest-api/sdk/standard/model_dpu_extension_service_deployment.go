@@ -31,6 +31,8 @@ type DpuExtensionServiceDeployment struct {
 	DpuExtensionService NullableDpuExtensionServiceSummary `json:"dpuExtensionService"`
 	// Deployed version of the DPU Extension Service
 	Version string `json:"version"`
+	// Selected VPC IDs in registered service-interface order. Empty when no service VPC is selected. Retained while the deployment is terminating.
+	ServiceVpcIds []string `json:"serviceVpcIds,omitempty"`
 	// Status of the DPU Extension Service Deployment
 	Status DpuExtensionServiceDeploymentStatus `json:"status"`
 	// Date/time when this version of the DPU Extension Service Deployment was created
@@ -138,6 +140,38 @@ func (o *DpuExtensionServiceDeployment) SetVersion(v string) {
 	o.Version = v
 }
 
+// GetServiceVpcIds returns the ServiceVpcIds field value if set, zero value otherwise.
+func (o *DpuExtensionServiceDeployment) GetServiceVpcIds() []string {
+	if o == nil || IsNil(o.ServiceVpcIds) {
+		var ret []string
+		return ret
+	}
+	return o.ServiceVpcIds
+}
+
+// GetServiceVpcIdsOk returns a tuple with the ServiceVpcIds field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *DpuExtensionServiceDeployment) GetServiceVpcIdsOk() ([]string, bool) {
+	if o == nil || IsNil(o.ServiceVpcIds) {
+		return nil, false
+	}
+	return o.ServiceVpcIds, true
+}
+
+// HasServiceVpcIds returns a boolean if a field has been set.
+func (o *DpuExtensionServiceDeployment) HasServiceVpcIds() bool {
+	if o != nil && !IsNil(o.ServiceVpcIds) {
+		return true
+	}
+
+	return false
+}
+
+// SetServiceVpcIds gets a reference to the given []string and assigns it to the ServiceVpcIds field.
+func (o *DpuExtensionServiceDeployment) SetServiceVpcIds(v []string) {
+	o.ServiceVpcIds = v
+}
+
 // GetStatus returns the Status field value
 func (o *DpuExtensionServiceDeployment) GetStatus() DpuExtensionServiceDeploymentStatus {
 	if o == nil {
@@ -223,6 +257,9 @@ func (o DpuExtensionServiceDeployment) ToMap() (map[string]interface{}, error) {
 	toSerialize["id"] = o.Id
 	toSerialize["dpuExtensionService"] = o.DpuExtensionService.Get()
 	toSerialize["version"] = o.Version
+	if !IsNil(o.ServiceVpcIds) {
+		toSerialize["serviceVpcIds"] = o.ServiceVpcIds
+	}
 	toSerialize["status"] = o.Status
 	toSerialize["created"] = o.Created
 	toSerialize["updated"] = o.Updated

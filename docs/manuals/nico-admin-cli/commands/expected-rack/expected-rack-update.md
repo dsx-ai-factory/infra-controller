@@ -10,8 +10,8 @@ nico-admin-cli-expected-rack-update - Update expected rack
 
 ```text
 nico-admin-cli expected-rack update [--meta-name]
-[--meta-description] [--label] [--extended]
-[--sort-by] [-h|--help] <RACK_ID>
+[--meta-description] [--label] [-h|--help]
+<RACK_ID>
 ```
 
 ## DESCRIPTION
@@ -34,24 +34,6 @@ created Rack
 
 A label that will be added as metadata for the newly created Rack. The
 labels key and value must be separated by a : character
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

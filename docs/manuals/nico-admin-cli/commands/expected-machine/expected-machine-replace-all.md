@@ -12,7 +12,7 @@ expected machines table with the entries from an inputted json file.
 ```text
 nico-admin-cli expected-machine replace-all
 <-f|--filename> [--allow-delete-with-actual-inventory]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -37,24 +37,6 @@ Example json file: { "expected_machines": [ { "bmc_mac_address":
 
 Allow the file to omit an expected machine even if a machine or explored
 endpoint still exists for its BMC MAC.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

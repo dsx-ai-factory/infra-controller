@@ -333,7 +333,7 @@ API DELETE /v2/org/{org}/nico/vpc-prefix/{vpcPrefixId} removed the success respo
 # New declarations must provide it; legacy stored declarations remain readable with null.
 
 # Expected switches require operator-declared NVOS ports; discovery no longer fills them.
-# Compatibility exception and migration: fern/changelog/2026-10-19.mdx.
+# Compatibility exception and migration: https://docs.nvidia.com/infra-controller/documentation/release-notes/2026/12/1#v24-expected-switch-nvos-declarations
 # Cartridge indexes are required for submitted rack-group members; clients and servers upgrade together.
 API POST /v2/org/{org}/nico/expected-rack-group added the new required request property `racks/items/members/items/cartridgeIndex`
 API PUT /v2/org/{org}/nico/expected-rack-group added the new required request property `expectedRackGroups/items/racks/items/members/items/cartridgeIndex`
@@ -702,12 +702,6 @@ API PUT /v2/org/{org}/nico/firmware-config/host the `ordering/items/` response's
 # HostFirmwareComponentType includes Cx8 for responses. Core still rejects Cx8 catalog updates. If stored Cx8 entries exist, they previously serialized as empty strings that old SDKs also reject. Supported existing configurations keep their response values.
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `200` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `201` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
-
-# RackGroup members use rack U position instead of cartridgeIndex.
-API POST /v2/org/{org}/nico/expected-rack-group added the new required request property `racks/items/members/items/position`
-API PUT /v2/org/{org}/nico/expected-rack-group added the new required request property `expectedRackGroups/items/racks/items/members/items/position`
-API PUT /v2/org/{org}/nico/expected-rack-group/all added the new required request property `expectedRackGroups/items/racks/items/members/items/position`
-API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added the new required request property `racks/items/members/items/position`
 
 # Response pointer fields already serialize null when unset; align the OpenAPI contracts across oasdiff v1.21 and v1.27.
 API GET /v2/org/{org}/nico/audit added `#/components/schemas/User, subschema #2` to the `items/user` response property `oneOf` list for the response status `200`

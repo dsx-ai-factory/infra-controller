@@ -20,7 +20,7 @@ import (
 )
 
 type APIExpectedRackGroupMember struct {
-	// Position is the required rack-unit (U) position; legacy responses may contain null.
+	// Position is the rack-unit (U) position, or nil when unknown.
 	Position     *uint32 `json:"position"`
 	Type         string  `json:"type"`
 	Manufacturer string  `json:"manufacturer"`
@@ -61,11 +61,6 @@ func (rack *APIExpectedRackGroupRack) FromDBModel(value cdbm.ExpectedRackGroupRa
 func (group APIExpectedRackGroup) validateRacks(_ interface{}) error {
 	dbModel := cdbm.ExpectedRackGroup{Racks: make([]cdbm.ExpectedRackGroupRack, 0, len(group.Racks))}
 	for _, rack := range group.Racks {
-		for _, member := range rack.Members {
-			if member.Position == nil {
-				return errors.New("member position is required")
-			}
-		}
 		dbModel.Racks = append(dbModel.Racks, rack.ToDBModel())
 	}
 	return dbModel.Validate()

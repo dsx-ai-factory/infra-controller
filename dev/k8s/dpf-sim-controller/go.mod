@@ -1,6 +1,6 @@
 module github.com/nvidia/infra-controller/dev/k8s/dpf-sim-controller
 
-go 1.27.3
+go 1.27.4
 
 // doca-platform is pinned to the DPF v26.4.0 release for its Go types. The
 // module tags as v26.4.0 but its module path is unversioned
