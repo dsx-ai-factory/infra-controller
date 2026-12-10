@@ -19,7 +19,7 @@ import (
 	"gopkg.in/validator.v2"
 )
 
-// DpuExtensionServiceUpdateRequestData - Replacement deployment spec using the create request's format. Omission or null leaves the existing configuration unchanged.
+// DpuExtensionServiceUpdateRequestData - Replacement deployment spec using the create request's format. Omission or null is accepted only for a name or description update with unchanged `serviceVpcInterfaces` and no `credentials` or `observability`. All definition changes require a complete valid deployment specification, including changes to `serviceVpcInterfaces` for `DpfHelmChart`.
 type DpuExtensionServiceUpdateRequestData struct {
 	DpuExtensionServiceDpfHelmChartData *DpuExtensionServiceDpfHelmChartData
 	String                              *string

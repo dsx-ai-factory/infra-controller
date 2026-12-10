@@ -288,6 +288,11 @@ where
         &self.bmc
     }
 
+    /// Returns the cached Redfish service root.
+    pub(crate) fn service_root(&self) -> &ServiceRoot<B> {
+        &self.service_root
+    }
+
     pub(crate) fn replace_redfish(&mut self, bmc: Arc<B>, service_root: Arc<ServiceRoot<B>>) {
         self.bmc = bmc;
         self.service_root = service_root;

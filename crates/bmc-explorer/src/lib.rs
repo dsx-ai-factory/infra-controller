@@ -122,6 +122,10 @@ fn is_bluefield_system_id(id: &str) -> bool {
     matches!(id, "Bluefield" | "BlueField_0")
 }
 
+fn is_hgx_baseboard_system_id(id: &str) -> bool {
+    id.starts_with("HGX_Baseboard_")
+}
+
 /// Selects a Redfish chassis whose Assembly link should be followed.
 pub type ChassisAssemblyFilter<'a> =
     &'a (dyn Fn(&nv_redfish::schema::chassis::Chassis) -> bool + Sync);
@@ -195,10 +199,11 @@ fn build_chassis_explore_config<'a, B: Bmc>(
     }
 }
 
-/// Index of the host system among a BMC's systems. BMCs that list a host
-/// beside baseboards report a BIOS only on the host, so the first system after
-/// the first that reports one wins, otherwise the first. `None` when the BMC
-/// lists no systems.
+/// Index of the host system among a BMC's systems: the first that reports a
+/// BIOS and is not an HGX GPU baseboard, otherwise the first. BMCs list
+/// baseboards before or after the host, and a baseboard can carry a BIOS link
+/// aggregated from the HMC, so neither member order nor the link alone
+/// identifies the host. `None` when the BMC lists no systems.
 pub fn primary_system_index<B: Bmc>(
     systems: &[nv_redfish::computer_system::ComputerSystem<B>],
 ) -> Option<usize> {
@@ -208,10 +213,10 @@ pub fn primary_system_index<B: Bmc>(
     Some(
         systems
             .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, system)| system.raw().bios.is_some())
-            .map_or(0, |(index, _)| index),
+            .position(|system| {
+                system.raw().bios.is_some() && !is_hgx_baseboard_system_id(&system.raw().id)
+            })
+            .unwrap_or(0),
     )
 }
 

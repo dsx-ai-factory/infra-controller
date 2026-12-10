@@ -33,7 +33,9 @@ fn inventory_id(component: FirmwareComponent) -> Result<Option<String>, Platform
         FirmwareComponent::PcieSwitch(index) => format!("PCIeSwitch_{index}"),
         FirmwareComponent::PcieRetimer(index) => format!("PCIeRetimer_{index}"),
         FirmwareComponent::HgxBmc => "HGX_FW_BMC_0".to_string(),
-        FirmwareComponent::CpldPdb => return Err(PlatformError::Unsupported),
+        FirmwareComponent::CpldPdb | FirmwareComponent::DpuOs => {
+            return Err(PlatformError::Unsupported);
+        }
     }))
 }
 

@@ -79,6 +79,7 @@ pub mod network_monitor;
 pub mod nvue; // pub so that integration tests can read nvue::PATH
 mod ovs;
 mod periodic_config_fetcher;
+mod runtime;
 mod service_network;
 mod supplemental_config;
 mod sysfs;

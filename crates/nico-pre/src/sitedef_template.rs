@@ -290,10 +290,10 @@ const TEMPLATE: &[Entry] = &[
     },
     Block {
         path: &["network", "segments", "controlPlaneOob"],
-        comment: "the site controllers' OOB segment",
+        comment: "the site controllers' OOB segments: one entry when they and their DPUs share a prefix, else one per controller or per kind of address",
         required: true,
-        body: "prefix: REQUIRED\ngateway: REQUIRED\nmtu: REQUIRED",
-        sample: "prefix: 10.10.248.48/28\ngateway: 10.10.248.62\nmtu: 1500",
+        body: "- prefix: REQUIRED\n  gateway: REQUIRED\n  mtu: REQUIRED",
+        sample: "- prefix: 10.10.248.48/28\n  gateway: 10.10.248.62\n  mtu: 1500",
     },
     Block {
         path: &["network", "segments", "managedHostBmc"],
@@ -2473,6 +2473,26 @@ mod tests {
         assert_eq!(
             reread["hosts"]["siteControllers"][0]["hostName"],
             existing["hosts"]["siteControllers"][0]["hostName"]
+        );
+    }
+
+    /// A carried `controlPlaneOob` is a list like `siteControllers`: each entry gains the key it
+    /// lacks.
+    #[test]
+    fn carried_oob_segments_gain_their_missing_keys() {
+        let mut existing: Value = serde_yaml::from_str(SAMPLE).expect("sample is yaml");
+        existing["network"]["segments"]["controlPlaneOob"] = serde_yaml::from_str(
+            "[{ prefix: 10.10.248.48/28, gateway: 10.10.248.62 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]",
+        )
+        .unwrap();
+        let decisions = crate::sitedef::decisions_of(&existing).unwrap();
+        let text = site_def(Some(&existing), &decisions, Register::builtin());
+        let from = text.find("controlPlaneOob:").unwrap();
+        let end = text[from..].find("managedHostBmc:").unwrap();
+        let block: Vec<&str> = text[from..from + end].lines().skip(1).collect();
+        assert_eq!(
+            block.join("\n").trim_end(),
+            "      - prefix: 10.10.248.48/28\n        gateway: 10.10.248.62\n        mtu: REQUIRED\n      - prefix: 10.10.249.48/28\n        gateway: 10.10.249.62\n        mtu: 1500"
         );
     }
 

@@ -31,6 +31,8 @@ type ExpectedRack struct {
 	RackId string `json:"rackId"`
 	// ID of the Site the Expected Rack belongs to
 	SiteId string `json:"siteId"`
+	// Summary of the Site, present when requested through includeRelation
+	Site *SiteSummary `json:"site,omitempty"`
 	// Identifier of the Rack Profile this rack conforms to
 	RackProfileId string `json:"rackProfileId"`
 	// External rack group ID selected and persisted at creation together with rackProfileId. Null for legacy rows without a recorded group; metadata updates preserve it.
@@ -146,6 +148,38 @@ func (o *ExpectedRack) GetSiteIdOk() (*string, bool) {
 // SetSiteId sets field value
 func (o *ExpectedRack) SetSiteId(v string) {
 	o.SiteId = v
+}
+
+// GetSite returns the Site field value if set, zero value otherwise.
+func (o *ExpectedRack) GetSite() SiteSummary {
+	if o == nil || IsNil(o.Site) {
+		var ret SiteSummary
+		return ret
+	}
+	return *o.Site
+}
+
+// GetSiteOk returns a tuple with the Site field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedRack) GetSiteOk() (*SiteSummary, bool) {
+	if o == nil || IsNil(o.Site) {
+		return nil, false
+	}
+	return o.Site, true
+}
+
+// HasSite returns a boolean if a field has been set.
+func (o *ExpectedRack) HasSite() bool {
+	if o != nil && !IsNil(o.Site) {
+		return true
+	}
+
+	return false
+}
+
+// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+func (o *ExpectedRack) SetSite(v SiteSummary) {
+	o.Site = &v
 }
 
 // GetRackProfileId returns the RackProfileId field value
@@ -331,6 +365,9 @@ func (o ExpectedRack) ToMap() (map[string]interface{}, error) {
 	toSerialize["id"] = o.Id
 	toSerialize["rackId"] = o.RackId
 	toSerialize["siteId"] = o.SiteId
+	if !IsNil(o.Site) {
+		toSerialize["site"] = o.Site
+	}
 	toSerialize["rackProfileId"] = o.RackProfileId
 	toSerialize["rackGroupId"] = o.RackGroupId.Get()
 	toSerialize["name"] = o.Name

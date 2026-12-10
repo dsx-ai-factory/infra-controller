@@ -17,14 +17,17 @@
 
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use carbide_authn::middleware::Principal;
 use carbide_utils::HostPortPair;
 use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSubtypeTrait};
 use tokio::net::lookup_host;
+use tokio::time::Instant;
+use tonic::Request;
 
 use crate::CarbideError;
-use crate::api::{Api, log_machine_id};
+use crate::api::{Api, RequestReceivedAt, log_machine_id};
 use crate::auth::AuthContext;
 
 const DEFAULT_BMC_HTTPS_PORT: u16 = 443;
@@ -46,6 +49,44 @@ pub(crate) fn updated_by(auth_context: Option<&AuthContext>) -> String {
         })
         .unwrap_or(&Principal::Anonymous)
         .audit_identity()
+}
+
+/// Converts the standard grpc-timeout using the original ingress clock. Direct
+/// handler callers without listener middleware start at handler receipt instead.
+/// Returns `None` when absent, `Some(deadline)` for valid metadata, and an
+/// invalid-argument error for malformed metadata or clock overflow.
+pub(super) fn grpc_request_deadline<T>(
+    request: &Request<T>,
+) -> Result<Option<Instant>, CarbideError> {
+    let Some(timeout) = request.metadata().get("grpc-timeout") else {
+        return Ok(None);
+    };
+    let invalid = || CarbideError::InvalidArgument("invalid grpc-timeout".into());
+    let text = timeout.to_str().map_err(|_| invalid())?;
+    let (digits, unit) = text
+        .split_at_checked(text.len().saturating_sub(1))
+        .ok_or_else(invalid)?;
+    // gRPC TimeoutValue permits at most eight ASCII digits.
+    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let amount = digits.parse::<u64>().map_err(|_| invalid())?;
+    let duration = match unit {
+        "H" => Duration::from_secs(amount * 3600),
+        "M" => Duration::from_secs(amount * 60),
+        "S" => Duration::from_secs(amount),
+        "m" => Duration::from_millis(amount),
+        "u" => Duration::from_micros(amount),
+        "n" => Duration::from_nanos(amount),
+        _ => return Err(invalid()),
+    };
+    request
+        .extensions()
+        .get::<RequestReceivedAt>()
+        .map_or_else(Instant::now, |at| at.0)
+        .checked_add(duration)
+        .map(Some)
+        .ok_or_else(invalid)
 }
 
 /// `resolve_bmc_address` selects the first address from [`resolve_bmc_addresses`].
@@ -209,6 +250,50 @@ mod tests {
     use carbide_test_support::value_scenarios;
 
     use super::*;
+
+    /// The listener's clock includes queue delay. Parsing must never restart the
+    /// caller's budget at handler entry, and all standard wire units remain valid.
+    #[tokio::test(start_paused = true)]
+    async fn caller_timeout_uses_ingress_and_validates_units() {
+        let received = Instant::now();
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        for (text, duration) in [
+            ("1H", Duration::from_secs(3600)),
+            ("1M", Duration::from_secs(60)),
+            ("1S", Duration::from_secs(1)),
+            ("1m", Duration::from_millis(1)),
+            ("1u", Duration::from_micros(1)),
+            ("5n", Duration::from_nanos(5)),
+            ("0n", Duration::ZERO),
+        ] {
+            let mut request = Request::new(());
+            request.extensions_mut().insert(RequestReceivedAt(received));
+            request
+                .metadata_mut()
+                .insert("grpc-timeout", text.parse().unwrap());
+            assert_eq!(
+                grpc_request_deadline(&request).unwrap(),
+                Some(received + duration),
+                "{text}"
+            );
+        }
+        for text in ["S", "123456789S", "1s", "-1S", "1.0S"] {
+            let mut request = Request::new(());
+            request
+                .metadata_mut()
+                .insert("grpc-timeout", text.parse().unwrap());
+            assert!(grpc_request_deadline(&request).is_err(), "{text}");
+        }
+        assert_eq!(grpc_request_deadline(&Request::new(())).unwrap(), None);
+        let handler_received = Instant::now();
+        let mut direct = Request::new(());
+        direct.set_timeout(Duration::from_secs(1));
+        assert_eq!(
+            grpc_request_deadline(&direct).unwrap(),
+            Some(handler_received + Duration::from_secs(1))
+        );
+    }
 
     #[test]
     fn parses_numeric_bmc_addresses_with_the_expected_port() {

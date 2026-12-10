@@ -29,8 +29,8 @@ use carbide_resource_pool::PoolDefinitionSource;
 use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType, PredictedHostMachineId};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::machine::{
-    CleanupContext, CleanupState, DpuDiscoveringState, FailureCause, FailureDetails, FailureSource,
-    ManagedHostState, ResetState, StateMachineArea,
+    CleanupContext, CleanupState, DecommissioningState, DpuDiscoveringState, FailureCause,
+    FailureDetails, FailureSource, ManagedHostState, ResetState, StateMachineArea,
 };
 use model::resource_pool::allocation::AllocationState;
 use model::resource_pool::common::VPC_DPU_LOOPBACK;
@@ -1070,6 +1070,53 @@ async fn host_state(env: &TestEnv, managed_host: &TestManagedHost) -> ManagedHos
         .await
         .current_state()
         .clone()
+}
+
+#[crate::sqlx_test]
+async fn decommission_clears_only_a_started_reset(pool: sqlx::PgPool) {
+    let env = reset_controller_env(pool, DpfCrs::Present { dpu_count: 1 }).await;
+    for reset_started in [false, true] {
+        let host = dpf_ingested_host(&env).await;
+        if reset_started {
+            enter_deleting_crs(&env, &host).await;
+        } else {
+            host.mark_machine_for_updates().await;
+            env.api
+                .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                .await
+                .unwrap();
+        }
+        let reset = host
+            .host()
+            .db_machine(&env.pool)
+            .await
+            .reset_requested
+            .unwrap();
+        assert_eq!(reset.started_at.is_some(), reset_started);
+
+        env.api
+            .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
+                machine_id: Some(host.id),
+            }))
+            .await
+            .unwrap();
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+
+        let after = host.host().db_machine(&env.pool).await;
+        assert_eq!(
+            after.state.value,
+            ManagedHostState::Decommissioning {
+                decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+            }
+        );
+        assert_eq!(
+            after
+                .reset_requested
+                .map(|request| (request.requested_at, request.started_at)),
+            (!reset_started).then_some((reset.requested_at, None))
+        );
+    }
 }
 
 /// Registration refuses a CR that still carries a `deletionTimestamp`, so `DeletingCrs`

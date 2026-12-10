@@ -809,6 +809,7 @@ dependencies = [
  "nv-redfish 0.23.1",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1526,6 +1527,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",
@@ -2394,6 +2396,7 @@ dependencies = [
  "carbide-uuid",
  "carbide-version",
  "chrono",
+ "chrono-tz",
  "criterion",
  "dashmap",
  "figment",
@@ -2410,6 +2413,7 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
+ "mimalloc",
  "nv-redfish 0.23.1",
  "nv-telemetry-redfish",
  "opentelemetry",
@@ -3895,6 +3899,7 @@ name = "carbide-spdm-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bmc-backend",
  "bmc-platform",
  "carbide-api-db",
@@ -7501,6 +7506,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libnmxc"
 version = "0.1.0"
 dependencies = [
@@ -7875,6 +7889,15 @@ dependencies = [
  "rand_xoshiro",
  "rapidhash",
  "sketches-ddsketch",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -8408,10 +8431,12 @@ dependencies = [
  "async-trait",
  "base64",
  "carbide-instrument",
+ "carbide-test-support",
  "clap",
  "fmt",
  "jsonwebtoken",
  "mockito",
+ "rcgen",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",
