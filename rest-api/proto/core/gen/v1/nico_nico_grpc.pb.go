@@ -989,6 +989,23 @@ type ForgeClient interface {
 	//
 	// AdminForceDeleteMachine is a lower level admin tool for cases where there is no
 	// appropriate customer-facing workflow available or where those workflows fail.
+	// Machine database preparation is limited to 300 seconds, or a shorter valid
+	// grpc-timeout measured from request receipt, including earlier queue waits.
+	// Detected row or advisory contention on Machine, history, interface, or
+	// network-group locks releases the attempt before waiting and rechecking
+	// host_query and deletion options. Relation-lock waits can still retain earlier
+	// locks until the preparation deadline. Cleanup requires current DPU row locks
+	// even when wait_for_instance_dpu=false; that flag controls acknowledgement.
+	// When the preparation timer expires, it returns DeadlineExceeded with
+	// NICO-API-504. Clients and admission middleware can impose an earlier limit
+	// on the whole request, including later cleanup, and can return DeadlineExceeded
+	// without that code. A commit already in flight can still succeed; inspect
+	// current state before retrying after a timeout.
+	// Preparation may mark an Instance deleted to request graceful service removal.
+	// Final Instance removal, external work, and resource cleanup follow commit.
+	// Those later steps are outside the preparation cap and can fail after
+	// ForceDeletion commits. This operation is not atomic across external work
+	// or API restarts.
 	AdminForceDeleteMachine(ctx context.Context, in *AdminForceDeleteMachineRequest, opts ...grpc.CallOption) (*AdminForceDeleteMachineResponse, error)
 	// List the IP addresses of parked reservations that outlived their interface,
 	// optionally filtered by owning MAC or by address. The IP addresses are ids for
@@ -8004,6 +8021,23 @@ type ForgeServer interface {
 	//
 	// AdminForceDeleteMachine is a lower level admin tool for cases where there is no
 	// appropriate customer-facing workflow available or where those workflows fail.
+	// Machine database preparation is limited to 300 seconds, or a shorter valid
+	// grpc-timeout measured from request receipt, including earlier queue waits.
+	// Detected row or advisory contention on Machine, history, interface, or
+	// network-group locks releases the attempt before waiting and rechecking
+	// host_query and deletion options. Relation-lock waits can still retain earlier
+	// locks until the preparation deadline. Cleanup requires current DPU row locks
+	// even when wait_for_instance_dpu=false; that flag controls acknowledgement.
+	// When the preparation timer expires, it returns DeadlineExceeded with
+	// NICO-API-504. Clients and admission middleware can impose an earlier limit
+	// on the whole request, including later cleanup, and can return DeadlineExceeded
+	// without that code. A commit already in flight can still succeed; inspect
+	// current state before retrying after a timeout.
+	// Preparation may mark an Instance deleted to request graceful service removal.
+	// Final Instance removal, external work, and resource cleanup follow commit.
+	// Those later steps are outside the preparation cap and can fail after
+	// ForceDeletion commits. This operation is not atomic across external work
+	// or API restarts.
 	AdminForceDeleteMachine(context.Context, *AdminForceDeleteMachineRequest) (*AdminForceDeleteMachineResponse, error)
 	// List the IP addresses of parked reservations that outlived their interface,
 	// optionally filtered by owning MAC or by address. The IP addresses are ids for

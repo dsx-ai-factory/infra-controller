@@ -556,6 +556,50 @@ pub async fn lock_service_vpc_dpus(
     Ok(())
 }
 
+/// Tries the same attached and retained DPU rows used by service termination.
+/// The caller must retain the Instance, host, and host interfaces to keep the
+/// endpoint configuration and group membership stable. A rejected row can be
+/// busy or removed; roll back all acquired locks before waiting and reselecting.
+async fn try_lock_service_vpc_dpus(
+    txn: &mut PgConnection,
+    host_id: HostMachineId,
+    endpoint_dpu_ids: &[DpuMachineId],
+) -> DatabaseResult<Option<MachineId>> {
+    let query = r#"
+        SELECT m.id FROM machines AS m
+        WHERE m.id != $1
+          AND (m.id IN (SELECT id FROM machine_group_member_ids($1)) OR m.id = ANY($2))
+        ORDER BY m.id COLLATE "C"
+    "#;
+    let ids: Vec<MachineId> = sqlx::query_scalar(query)
+        .bind(host_id)
+        .bind(endpoint_dpu_ids)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    for id in ids {
+        if !crate::machine::try_lock_by_id_for_update(&mut *txn, &id).await? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Tries the Instance lock needed by graceful force deletion before its Machine lock.
+/// False means missing or busy; release the entire attempt before waiting or reselecting.
+pub async fn try_lock_force_delete_instance(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT id FROM instances WHERE id = $1 FOR UPDATE SKIP LOCKED";
+    sqlx::query_scalar::<_, InstanceId>(query)
+        .bind(instance_id)
+        .fetch_optional(txn)
+        .await
+        .map(|id| id.is_some())
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 pub async fn find_id_by_machine_id(
     db: impl DbReader<'_>,
     machine_id: &MachineId,
@@ -1273,8 +1317,16 @@ pub async fn update_service_network_config(
         new_network_config,
         increment_versions,
         true,
+        ServiceVpcMachineLocks::Acquire,
     )
     .await
+}
+
+// Only the termination owner can bypass blocking Machine acquisition, after
+// admitting its current and retained DPU set without waiting in this transaction.
+enum ServiceVpcMachineLocks {
+    Acquire,
+    Held,
 }
 
 /// Conditionally writes both configurations while allowing observed cleanup to finish on a
@@ -1291,6 +1343,7 @@ async fn update_service_network_config_inner(
     new_network_config: &InstanceNetworkConfig,
     increment_versions: bool,
     require_live: bool,
+    machine_locks: ServiceVpcMachineLocks,
 ) -> Result<
     ConditionalWrite<InstanceServiceNetworkVersions, InstanceServiceNetworkNotCurrent>,
     DatabaseError,
@@ -1436,13 +1489,15 @@ async fn update_service_network_config_inner(
         if !exclusions.is_empty() {
             // Host-group writes may follow this combined write, so acquire the host and all
             // attached or retained endpoint DPUs before touching shared selector rows.
-            crate::machine::lock_by_id_for_update(&mut *txn, &machine_id.into()).await?;
-            let endpoint_dpu_ids = new_network_config
-                .service_interfaces
-                .iter()
-                .map(|endpoint| endpoint.dpu_id)
-                .collect::<Vec<_>>();
-            lock_service_vpc_dpus(txn, machine_id, &endpoint_dpu_ids).await?;
+            if matches!(machine_locks, ServiceVpcMachineLocks::Acquire) {
+                crate::machine::lock_by_id_for_update(&mut *txn, &machine_id.into()).await?;
+                let endpoint_dpu_ids = new_network_config
+                    .service_interfaces
+                    .iter()
+                    .map(|endpoint| endpoint.dpu_id)
+                    .collect::<Vec<_>>();
+                lock_service_vpc_dpus(txn, machine_id, &endpoint_dpu_ids).await?;
+            }
             let service_ids = exclusions
                 .iter()
                 .map(|(service_id, _, _, _)| *service_id)
@@ -1517,10 +1572,66 @@ pub async fn terminate_service_vpc_attachments(
     instance_id: InstanceId,
     removed_at: DateTime<Utc>,
 ) -> Result<bool, DatabaseError> {
-    // Termination changes only Instance configurations and selectors; address rows remain owned
-    // until final reclamation, so release may already hold the Instance lock here.
-    let Some(current) = find_by_id_for_update(&mut *txn, instance_id).await? else {
+    let Some((current, terminating)) =
+        prepare_service_vpc_termination(txn, instance_id, removed_at).await?
+    else {
         return Ok(false);
+    };
+    write_service_vpc_termination(
+        txn,
+        instance_id,
+        &current,
+        &terminating,
+        ServiceVpcMachineLocks::Acquire,
+    )
+    .await
+}
+
+/// Tries the Machine locks for termination without waiting. The caller must
+/// already hold the Instance, host and host-interface locks. A busy or removed
+/// Machine returns `Break(id)`; roll back the whole attempt before waiting.
+/// `Continue` has the same changed/unchanged meaning as blocking termination.
+/// No second Machine scan can acquire an unadmitted row later in this write.
+/// Roll back the whole transaction on `Err` as well as `Break`: a selector
+/// error can follow configuration writes. `Break` also covers a Machine that
+/// disappeared after the scan; retained endpoint DPUs absent at the scan are skipped.
+pub async fn try_terminate_service_vpc_attachments(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+    removed_at: DateTime<Utc>,
+) -> Result<std::ops::ControlFlow<MachineId, bool>, DatabaseError> {
+    let Some((current, terminating)) =
+        prepare_service_vpc_termination(txn, instance_id, removed_at).await?
+    else {
+        return Ok(std::ops::ControlFlow::Continue(false));
+    };
+    let endpoint_dpu_ids = current
+        .network_config
+        .service_interfaces
+        .iter()
+        .map(|endpoint| endpoint.dpu_id)
+        .collect::<Vec<_>>();
+    if let Some(id) = try_lock_service_vpc_dpus(txn, current.machine_id, &endpoint_dpu_ids).await? {
+        return Ok(std::ops::ControlFlow::Break(id));
+    }
+    write_service_vpc_termination(
+        txn,
+        instance_id,
+        &current,
+        &terminating,
+        ServiceVpcMachineLocks::Held,
+    )
+    .await
+    .map(std::ops::ControlFlow::Continue)
+}
+
+async fn prepare_service_vpc_termination(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+    removed_at: DateTime<Utc>,
+) -> Result<Option<(InstanceForUpdate, InstanceExtensionServicesConfig)>, DatabaseError> {
+    let Some(current) = find_by_id_for_update(txn, instance_id).await? else {
+        return Ok(None);
     };
     let Some(terminating) =
         model::instance::config::extension_services::terminate_networked_attachments(
@@ -1529,21 +1640,31 @@ pub async fn terminate_service_vpc_attachments(
             removed_at,
         )
     else {
-        return Ok(false);
+        return Ok(None);
     };
+    Ok(Some((current, terminating)))
+}
 
+async fn write_service_vpc_termination(
+    txn: &mut PgConnection,
+    instance_id: InstanceId,
+    current: &InstanceForUpdate,
+    terminating: &InstanceExtensionServicesConfig,
+    machine_locks: ServiceVpcMachineLocks,
+) -> Result<bool, DatabaseError> {
     // Allow recovery after soft deletion while keeping user-requested writes live-only.
     match update_service_network_config_inner(
         txn,
         instance_id,
         current.extension_services_config_version,
         &current.extension_services_config,
-        &terminating,
+        terminating,
         current.network_config_version,
         &current.network_config,
         &current.network_config,
         true,
         false,
+        machine_locks,
     )
     .await?
     {
@@ -1675,6 +1796,7 @@ pub async fn reclaim_service_vpc_attachment(
         &new_network_config,
         true,
         false,
+        ServiceVpcMachineLocks::Acquire,
     )
     .await?
     {
