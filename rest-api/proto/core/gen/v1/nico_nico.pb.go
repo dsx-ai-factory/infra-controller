@@ -25959,8 +25959,11 @@ func (x *MachineHealthHistoriesRequest) GetEndTime() *timestamppb.Timestamp {
 
 type HealthHistories struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The Health History for each Machine
-	Histories     map[string]*HealthHistoryRecords `protobuf:"bytes,1,rep,name=histories,proto3" json:"histories,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Health history keyed by the requested resource ID.
+	Histories map[string]*HealthHistoryRecords `protobuf:"bytes,1,rep,name=histories,proto3" json:"histories,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Present for paged rack history replies. Empty marks the last page.
+	// Absent for full-history replies, including those from older servers.
+	NextPageToken *string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3,oneof" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -26002,7 +26005,14 @@ func (x *HealthHistories) GetHistories() map[string]*HealthHistoryRecords {
 	return nil
 }
 
-// A list of health history records, starting by the oldest
+func (x *HealthHistories) GetNextPageToken() string {
+	if x != nil && x.NextPageToken != nil {
+		return *x.NextPageToken
+	}
+	return ""
+}
+
+// Health history records in descending record ID order.
 type HealthHistoryRecords struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Records       []*HealthHistoryRecord `protobuf:"bytes,1,rep,name=records,proto3" json:"records,omitempty"`
@@ -55698,7 +55708,16 @@ type RackHealthHistoriesRequest struct {
 	// Optional: Start time of the range (inclusive) for filtering health history
 	StartTime *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=start_time,json=startTime,proto3" json:"start_time,omitempty"`
 	// Optional: End time of the range (inclusive) for filtering health history
-	EndTime       *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=end_time,json=endTime,proto3" json:"end_time,omitempty"`
+	EndTime *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=end_time,json=endTime,proto3" json:"end_time,omitempty"`
+	// Zero or omitted returns all matching records. A positive value limits the
+	// total records per page across racks, capped at RuntimeConfig.max_find_by_ids.
+	// Pages are separate reads in descending history record ID order. Retention
+	// may remove older records between requests.
+	PageSize uint32 `protobuf:"varint,4,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Empty on the first page. Copy the preceding next_page_token and keep the
+	// rack IDs and time bounds unchanged. Invalid tokens or a token without a
+	// positive page_size return INVALID_ARGUMENT.
+	PageToken     string `protobuf:"bytes,5,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -55752,6 +55771,20 @@ func (x *RackHealthHistoriesRequest) GetEndTime() *timestamppb.Timestamp {
 		return x.EndTime
 	}
 	return nil
+}
+
+func (x *RackHealthHistoriesRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *RackHealthHistoriesRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
 }
 
 type DeleteRackRequest struct {
@@ -86169,12 +86202,14 @@ const file_nico_nico_proto_rawDesc = "" +
 	"machineIds\x129\n" +
 	"\n" +
 	"start_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tstartTime\x125\n" +
-	"\bend_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aendTime\"\xb1\x01\n" +
+	"\bend_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aendTime\"\xf2\x01\n" +
 	"\x0fHealthHistories\x12C\n" +
-	"\thistories\x18\x01 \x03(\v2%.forge.HealthHistories.HistoriesEntryR\thistories\x1aY\n" +
+	"\thistories\x18\x01 \x03(\v2%.forge.HealthHistories.HistoriesEntryR\thistories\x12+\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tH\x00R\rnextPageToken\x88\x01\x01\x1aY\n" +
 	"\x0eHistoriesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x121\n" +
-	"\x05value\x18\x02 \x01(\v2\x1b.forge.HealthHistoryRecordsR\x05value:\x028\x01\"L\n" +
+	"\x05value\x18\x02 \x01(\v2\x1b.forge.HealthHistoryRecordsR\x05value:\x028\x01B\x12\n" +
+	"\x10_next_page_token\"L\n" +
 	"\x14HealthHistoryRecords\x124\n" +
 	"\arecords\x18\x01 \x03(\v2\x1a.forge.HealthHistoryRecordR\arecords\"s\n" +
 	"\x13HealthHistoryRecord\x12,\n" +
@@ -89107,12 +89142,15 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x0ehealth_sources\x18\b \x03(\v2\x19.forge.HealthSourceOriginR\rhealthSources\x124\n" +
 	"\tlifecycle\x18\t \x01(\v2\x16.forge.LifecycleStatusR\tlifecycle\"F\n" +
 	"\x19RackStateHistoriesRequest\x12)\n" +
-	"\brack_ids\x18\x01 \x03(\v2\x0e.common.RackIdR\arackIds\"\xb9\x01\n" +
+	"\brack_ids\x18\x01 \x03(\v2\x0e.common.RackIdR\arackIds\"\xf5\x01\n" +
 	"\x1aRackHealthHistoriesRequest\x12)\n" +
 	"\brack_ids\x18\x01 \x03(\v2\x0e.common.RackIdR\arackIds\x129\n" +
 	"\n" +
 	"start_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tstartTime\x125\n" +
-	"\bend_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aendTime\"#\n" +
+	"\bend_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aendTime\x12\x1b\n" +
+	"\tpage_size\x18\x04 \x01(\rR\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x05 \x01(\tR\tpageToken\"#\n" +
 	"\x11DeleteRackRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"F\n" +
 	"\x1bAdminForceDeleteRackRequest\x12'\n" +
@@ -97088,6 +97126,7 @@ func file_nico_nico_proto_init() {
 	file_nico_nico_proto_msgTypes[248].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[255].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[261].OneofWrappers = []any{}
+	file_nico_nico_proto_msgTypes[266].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[270].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[275].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[276].OneofWrappers = []any{}

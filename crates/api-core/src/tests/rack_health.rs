@@ -230,6 +230,7 @@ async fn rack_health_history(
             rack_ids: vec![id.clone()],
             start_time: start_time.map(Into::into),
             end_time: end_time.map(Into::into),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -291,7 +292,7 @@ async fn test_rack_health_history_records_and_deduplicates(
 
 /// The `FindRackHealthHistories` handler must forward both time bounds from the
 /// request into the shared query. This proves the rack-specific wiring; the
-/// shared range-filtering query in `find_by_object_ids` is also exercised by
+/// shared range-filtering query in `find_page_by_object_ids` is also exercised by
 /// the machine time-range test.
 #[crate::sqlx_test]
 async fn test_rack_health_history_respects_time_range(
@@ -334,20 +335,135 @@ async fn test_rack_health_history_respects_time_range(
 }
 
 #[crate::sqlx_test]
-async fn test_find_rack_health_histories_rejects_empty_ids(
+async fn test_rack_health_history_pages_match_full_reply(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = test_env(pool).await;
-    let status = env
-        .api
-        .find_rack_health_histories(Request::new(rpc_forge::RackHealthHistoriesRequest {
-            rack_ids: vec![],
-            start_time: None,
-            end_time: None,
-        }))
-        .await
-        .expect_err("empty rack_ids must be rejected");
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    let mut config = get_config();
+    config.max_find_by_ids = 2;
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides {
+            config: Some(Box::new(config)),
+            ..TestEnvOverrides::no_network_segments()
+        },
+    )
+    .await;
+    let rack_a = RackId::new("page-test-a");
+    let rack_b = RackId::new("page-test-b");
+    let start = chrono::DateTime::UNIX_EPOCH;
+    let step = chrono::Duration::seconds(1);
+    let end = start + step;
+    let insert = async |rack: &RackId, source: &str, time: chrono::DateTime<chrono::Utc>| {
+        let health = empty_healthy_report(source);
+        sqlx::query(
+            "INSERT INTO rack_health_history (object_id, health, health_hash, time)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(rack.as_str())
+        .bind(sqlx::types::Json(&health))
+        .bind(source)
+        .bind(time)
+        .execute(&env.pool)
+        .await?;
+        Ok::<_, sqlx::Error>(rpc_forge::HealthHistoryRecord {
+            health: Some(health.into()),
+            time: Some(time.into()),
+        })
+    };
+
+    // Inserts assign increasing IDs. Observation times tie across the page boundary.
+    let oldest = insert(&rack_a, "a-oldest", end).await?;
+    insert(&RackId::new("page-test-c"), "unrequested", start).await?;
+    insert(&rack_b, "after-end", end + step).await?;
+    let middle = insert(&rack_a, "a-middle", start).await?;
+    let other = insert(&rack_b, "b-only", start).await?;
+    insert(&rack_a, "before-start", start - step).await?;
+    let newest = insert(&rack_a, "a-newest", end).await?;
+
+    let fetch = async |page_size, page_token: &str| {
+        env.api
+            .find_rack_health_histories(Request::new(rpc_forge::RackHealthHistoriesRequest {
+                rack_ids: vec![rack_a.clone(), rack_b.clone()],
+                start_time: Some(start.into()),
+                end_time: Some(end.into()),
+                page_size,
+                page_token: page_token.to_string(),
+            }))
+            .await
+            .map(tonic::Response::into_inner)
+    };
+    let full = fetch(0, "").await?;
+    assert!(full.next_page_token.is_none());
+
+    let first = fetch(3, "").await?;
+    assert_eq!(first.histories.len(), 2);
+    assert_eq!(first.histories[rack_a.as_str()].records, [newest]);
+    assert_eq!(first.histories[rack_b.as_str()].records, [other]);
+    let next = first.next_page_token.as_deref().unwrap();
+    assert!(!next.is_empty());
+
+    insert(&rack_b, "between-pages", end).await?;
+    let second = fetch(2, next).await?;
+    assert_eq!(second.histories.len(), 1);
+    assert_eq!(second.histories[rack_a.as_str()].records, [middle, oldest]);
+    assert_eq!(second.next_page_token.as_deref(), Some(""));
+
+    let mut pages = first.histories;
+    for (rack, history) in second.histories {
+        pages
+            .entry(rack)
+            .or_default()
+            .records
+            .extend(history.records);
+    }
+    assert_eq!(pages, full.histories);
+
+    // Reuse the cursor after its remaining records have disappeared.
+    sqlx::query("DELETE FROM rack_health_history WHERE object_id = $1")
+        .bind(rack_a.as_str())
+        .execute(&env.pool)
+        .await?;
+    let empty = fetch(2, next).await?;
+    assert!(empty.histories.is_empty());
+    assert_eq!(empty.next_page_token.as_deref(), Some(""));
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn test_find_rack_health_histories_rejects_invalid_requests(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use carbide_test_support::Outcome::FailsWith;
+    use carbide_test_support::{Case, check_cases_async};
+
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::no_network_segments()).await;
+    let rack = RackId::new("page-test");
+    let invalid_requests = [
+        ("empty rack IDs", vec![], 0, ""),
+        ("malformed token", vec![rack.clone()], 1, "bad"),
+        ("zero history ID", vec![rack.clone()], 1, "0"),
+        ("token without a page size", vec![rack], 0, "1"),
+    ];
+    check_cases_async(
+        invalid_requests.map(|(scenario, rack_ids, page_size, page_token)| Case {
+            scenario,
+            input: rpc_forge::RackHealthHistoriesRequest {
+                rack_ids,
+                page_size,
+                page_token: page_token.to_string(),
+                ..Default::default()
+            },
+            expect: FailsWith(tonic::Code::InvalidArgument),
+        }),
+        |request| async {
+            env.api
+                .find_rack_health_histories(Request::new(request))
+                .await
+                .map(|_| ())
+                .map_err(|status| status.code())
+        },
+    )
+    .await;
     Ok(())
 }
 

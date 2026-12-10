@@ -6,8 +6,6 @@
 //! Compact lifecycle state reads for operator listings. Collect every page before
 //! rendering so a failed read cannot leave output that looks like a complete fleet.
 
-use std::time::Duration;
-
 use carbide_uuid::machine::MachineId;
 use clap::Parser;
 use eyre::{Context, eyre};
@@ -27,10 +25,6 @@ use crate::errors::CarbideCliResult;
 use crate::rpc::PAGED_LIST_FETCH_CONCURRENCY;
 use crate::table_utils::MaxWidthArgs;
 use crate::{async_write, async_write_table_as_csv, async_writeln};
-
-// Core's client timeout covers headers only. Include response bodies in the
-// configured deadline, using the same 300-second default when it is unset.
-const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -88,7 +82,7 @@ pub(crate) struct Args {
 
 impl Run for Args {
     async fn run(self, ctx: &mut RuntimeContext) -> CarbideCliResult<()> {
-        let read_timeout = ctx.config.request_timeout.unwrap_or(READ_TIMEOUT);
+        let read_timeout = ctx.config.page_read_timeout();
         let mut ids = if self.machine_ids.is_empty() {
             timeout(
                 read_timeout,
