@@ -29,7 +29,8 @@ func init() {
 		fmt.Print(" [up migration] Added 'roce_config' column to 'interface' table successfully. ")
 		return nil
 	}, func(ctx context.Context, db *bun.DB) error {
-		if _, err := db.ExecContext(ctx, `ALTER TABLE "interface" DROP COLUMN IF EXISTS roce_config`); err != nil {
+		_, err := db.ExecContext(ctx, `ALTER TABLE "interface" DROP COLUMN IF EXISTS roce_config`)
+		if err != nil {
 			return err
 		}
 		fmt.Print(" [down migration] Dropped 'roce_config' column from 'interface' table successfully. ")

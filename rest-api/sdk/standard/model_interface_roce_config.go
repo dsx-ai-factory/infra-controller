@@ -20,13 +20,13 @@ import (
 // checks if the InterfaceRoceConfig type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &InterfaceRoceConfig{}
 
-// InterfaceRoceConfig Optional RoCE runtime QoS settings for an Instance interface: trust mode, PFC priorities, and IPv4 ToS. Distinct from persistent DPU firmware nvconfig. Values are stored and the DPU agent applies trust and PFC on host PF/VF netdevs via `mlnx_qos`. Allowed on Subnet, VPC Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`, which Subnet interfaces reject).
+// InterfaceRoceConfig Optional RoCE runtime QoS settings for an Instance interface: trust mode, PFC priorities, and IPv4 ToS. Distinct from persistent DPU firmware nvconfig. Values are stored and returned on read; they are not applied to the NIC in this release. Allowed on Subnet, VPC Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`, which Subnet interfaces reject).
 type InterfaceRoceConfig struct {
-	// Traffic classification trust mode. Typical default is `Dscp`.
+	// Traffic classification trust mode. Omission or null leaves the stored trust mode unset when `roceConfig` is present. Specify `Dscp` or `Pcp` to set it explicitly. Not applied to the NIC in this release.
 	TrustMode NullableInterfaceRoceTrustMode `json:"trustMode,omitempty"`
-	// IEEE 802.1Q priorities (0-7) with priority flow control enabled. Entries must be unique. An empty list means no PFC priorities.
+	// IEEE 802.1Q priorities (0-7) with priority flow control enabled. Entries must be unique. An empty list means no PFC priorities. Stored only; not applied to the NIC in this release.
 	PfcPriorities []int32 `json:"pfcPriorities,omitempty"`
-	// IPv4 Type of Service octet (0-255). Typical default is 0.
+	// IPv4 Type of Service octet (0-255). Stored and returned on read, but not applied to traffic. Omission or null leaves the stored value unset; no default is supplied.
 	Tos NullableInt32 `json:"tos,omitempty"`
 }
 

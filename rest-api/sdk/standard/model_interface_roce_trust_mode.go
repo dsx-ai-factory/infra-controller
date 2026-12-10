@@ -19,8 +19,9 @@ import (
 )
 
 // InterfaceRoceTrustMode How the NIC classifies traffic for RoCE QoS. `Dscp` trusts the IP
-// Differentiated Services field; `Pcp` trusts the VLAN Priority Code Point. Typical default when
-// omitted by clients is `Dscp`.
+// Differentiated Services field; `Pcp` trusts the VLAN Priority Code Point. Omission or null leaves
+// the stored trust mode unset; no default is supplied. Values are stored and returned on read; they
+// are not applied to the NIC in this release.
 type InterfaceRoceTrustMode string
 
 // List of InterfaceRoceTrustMode

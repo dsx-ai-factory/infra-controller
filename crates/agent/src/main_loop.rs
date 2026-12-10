@@ -72,7 +72,7 @@ use crate::{
     FMDS_MINIMUM_HBN_VERSION, HBNDeviceNames, NVUE_MINIMUM_HBN_VERSION, astra_weave, command_line,
     ethernet_virtualization, extension_services, get_non_empty_str, hbn, health,
     instance_metadata_endpoint, lldp, machine_inventory_updater, managed_files, mtu, netlink, nvue,
-    periodic_config_fetcher, pretty_cmd, roce_qos, sysfs, upgrade,
+    periodic_config_fetcher, pretty_cmd, sysfs, upgrade,
 };
 
 /// Runs the DPU main loop with network configuration and instance metadata fetched over Core gRPC.
