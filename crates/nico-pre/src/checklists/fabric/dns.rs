@@ -34,7 +34,7 @@ use std::net::IpAddr;
 
 use eyre::eyre;
 
-use super::super::config::DPF_HELM_REPO_DEFAULTS;
+use super::super::config::{DPF_HELM_REPO_DEFAULTS, DPF_IMAGE_REPO_DEFAULT};
 use super::vantage::probe_hosts;
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner};
@@ -113,7 +113,24 @@ fn host_name(url: &str) -> Option<String> {
         return None;
     }
     let host = rest.split(['/', ':']).next()?;
-    (!host.is_empty() && host.parse::<IpAddr>().is_err()).then(|| host.to_string())
+    (host.parse::<IpAddr>().is_err() && is_dns_name(host)).then(|| host.to_string())
+}
+
+/// A DNS name: dot-separated labels of letters, digits, `-` and `_`, none empty or over 63
+/// characters, the whole at most 253, and not starting with `-` (which `dig` would take for an
+/// option). The text of a registry URL or a repository value reaches a shell command, so only
+/// such a name does: anything else is not looked up.
+fn is_dns_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.starts_with('-')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 /// The host of the registry URL, when it is a name.
@@ -131,14 +148,17 @@ fn dpf_repo_names(ctx: &Ctx) -> Vec<String> {
     let cmd = SetupCommand::parse(setup);
     let mut urls: Vec<&str> = Vec::new();
     for (var, default) in DPF_HELM_REPO_DEFAULTS {
+        // setup.sh reads `${VAR:-default}`: an empty value is the default too.
         match cmd.variable(var, setup) {
             Resolved::Plain(v) if !v.is_empty() => urls.push(v),
-            Resolved::Absent => urls.push(default),
+            Resolved::Plain(_) | Resolved::Absent => urls.push(default),
             _ => {}
         }
     }
-    if let Resolved::Plain(v) = cmd.variable("NICO_DPF_IMAGE_REPO", setup) {
-        urls.push(v);
+    match cmd.variable("NICO_DPF_IMAGE_REPO", setup) {
+        Resolved::Plain(v) if !v.is_empty() => urls.push(v),
+        Resolved::Plain(_) | Resolved::Absent => urls.push(DPF_IMAGE_REPO_DEFAULT),
+        _ => {}
     }
     let mut names: Vec<String> = Vec::new();
     for name in urls.into_iter().filter_map(host_name) {
@@ -203,10 +223,11 @@ fn script(resolver: IpAddr, queries: &[&Query]) -> String {
     let mut s = String::new();
     for (i, q) in queries.iter().enumerate() {
         let _ = write!(s, "echo '@@{i}'; dig @{resolver} ");
+        // The subject is a validated name or an address; it is quoted all the same.
         if q.reverse {
-            let _ = write!(s, "-x {} ", q.subject);
+            let _ = write!(s, "-x '{}' ", q.subject);
         } else {
-            let _ = write!(s, "{} A ", q.subject);
+            let _ = write!(s, "'{}' A ", q.subject);
         }
         let _ = writeln!(s, "{} +answer 2>&1", DIG.join(" "));
     }
@@ -221,6 +242,8 @@ enum Reply {
         status: String,
         /// The data of each answer record: an address, or a name without its final dot.
         data: Vec<String>,
+        /// The type of each answer record (`A`, `CNAME`, `PTR`), as `data`.
+        kinds: Vec<String>,
     },
     /// No server answered: unreachable, refused or timed out.
     NoServer,
@@ -249,25 +272,27 @@ fn parse_dig(text: &str) -> Reply {
                 .to_string(),
         );
     };
-    let data = text
+    let (data, kinds): (Vec<String>, Vec<String>) = text
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with(';'))
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let (_name, _ttl, class) = (f.next()?, f.next()?, f.next()?);
             (class == "IN").then_some(())?;
-            let _kind = f.next()?;
-            Some(
+            let kind = f.next()?.to_string();
+            Some((
                 f.collect::<Vec<_>>()
                     .join(" ")
                     .trim_end_matches('.')
                     .to_string(),
-            )
+                kind,
+            ))
         })
-        .collect();
+        .unzip();
     Reply::Got {
         status: status.trim().to_string(),
         data,
+        kinds,
     }
 }
 
@@ -279,8 +304,12 @@ enum Verdict {
 }
 
 fn judge(q: &Query, reply: &Reply) -> Verdict {
-    let (status, data) = match reply {
-        Reply::Got { status, data } => (status.as_str(), data),
+    let (status, data, kinds) = match reply {
+        Reply::Got {
+            status,
+            data,
+            kinds,
+        } => (status.as_str(), data, kinds),
         Reply::NoServer => return Verdict::Fail("no answer from the resolver".to_string()),
         Reply::Missing => return Verdict::Fail("`dig` is not installed".to_string()),
         Reply::Other(why) => return Verdict::Fail(why.clone()),
@@ -293,6 +322,11 @@ fn judge(q: &Query, reply: &Reply) -> Verdict {
     }
     match &q.expect {
         Expect::Ptr if data.is_empty() => Verdict::Warn("no PTR record".to_string()),
+        // A CNAME that leads to no PTR answers NOERROR with a name in it, which is not a
+        // reverse record.
+        Expect::Ptr if !kinds.iter().any(|k| k == "PTR") => {
+            Verdict::Warn(format!("answers {} but no PTR record", data.join(", ")))
+        }
         Expect::Ptr => Verdict::Ok(data.join(", ")),
         _ if data.is_empty() => Verdict::Fail("answers with no records".to_string()),
         // A CNAME that leads nowhere answers NOERROR with no address in it.
@@ -433,10 +467,22 @@ mod tests {
             .unwrap_or_else(|| panic!("no `{section}` in the fixture"))
     }
 
+    /// A reply whose records are addresses (`A`) or, for a name, a `PTR`.
     fn got(status: &str, data: &[&str]) -> Reply {
         Reply::Got {
             status: status.to_string(),
             data: data.iter().map(|d| d.to_string()).collect(),
+            kinds: data
+                .iter()
+                .map(|d| {
+                    if d.parse::<IpAddr>().is_ok() {
+                        "A"
+                    } else {
+                        "PTR"
+                    }
+                    .to_string()
+                })
+                .collect(),
         }
     }
 
@@ -725,19 +771,26 @@ mod tests {
         let from =
             "    NICO_DPF_HELM_REPO_CARBIDE: oci://registry.site1.dc1.example.net/nico-charts";
         for (to, want) in [
-            // An address, a source and an empty value resolve to nothing to look up (an empty
-            // value is not setup.sh's default either: config reports it).
+            // An address and a source resolve to nothing to look up; an empty value is
+            // setup.sh's default (`${VAR:-default}`), and an unset image repository is too.
             (
                 "    NICO_DPF_HELM_REPO_CARBIDE: oci://10.10.250.30/nico-charts\n    NICO_DPF_IMAGE_REPO: images.site1.example.net/nico",
                 vec!["nvcr.io", "helm.ngc.nvidia.com", "images.site1.example.net"],
             ),
             (
                 "    NICO_DPF_HELM_REPO_CARBIDE: { from: file, path: ./charts-repo }\n    NICO_DPF_HELM_REPO_OCI: \"\"",
-                vec!["helm.ngc.nvidia.com"],
+                vec!["nvcr.io", "helm.ngc.nvidia.com"],
             ),
             (
                 "    NICO_DPF_HELM_REPO_CARBIDE: https://charts.example.net/a\n    NICO_DPF_HELM_REPO_OCI: charts.example.net/b\n    NICO_DPF_HELM_REPO_HTTPS: https://charts.example.net:8443",
-                vec!["charts.example.net"],
+                // Every helm repository is on one host, and the image repository, unset, is
+                // setup.sh's default on NGC.
+                vec!["charts.example.net", "nvcr.io"],
+            ),
+            // An image repository the setup states replaces the default.
+            (
+                "    NICO_DPF_HELM_REPO_CARBIDE: https://charts.example.net/a\n    NICO_DPF_HELM_REPO_OCI: charts.example.net/b\n    NICO_DPF_HELM_REPO_HTTPS: https://charts.example.net:8443\n    NICO_DPF_IMAGE_REPO: images.example.net/dpf",
+                vec!["charts.example.net", "images.example.net"],
             ),
         ] {
             let example = Example::new();
@@ -776,9 +829,9 @@ mod tests {
         ];
         let refs: Vec<&Query> = q.iter().collect();
         let s = script("10.10.0.11".parse().unwrap(), &refs);
-        assert!(s.contains("echo '@@0'; dig @10.10.0.11 api.site1.dc1.example.net A +time=2 +tries=2 +noall +comments +answer 2>&1"), "{s}");
+        assert!(s.contains("echo '@@0'; dig @10.10.0.11 'api.site1.dc1.example.net' A +time=2 +tries=2 +noall +comments +answer 2>&1"), "{s}");
         assert!(
-            s.contains("echo '@@1'; dig @10.10.0.11 -x 10.10.126.208 +time=2"),
+            s.contains("echo '@@1'; dig @10.10.0.11 -x '10.10.126.208' +time=2"),
             "{s}"
         );
     }
@@ -795,31 +848,31 @@ mod tests {
         let body = format!(
             r#"for last; do :; done
 case "$last" in
-  *"api.site1.dc1.example.net A"*)
+  *"api.site1.dc1.example.net"*)
     echo '@@0'
     echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 2'
     echo ';; ANSWER SECTION:'
     echo 'api.site1.dc1.example.net. 300 IN A {api_answer}' ;;
 esac
 case "$last" in
-  *"-x 10.10.126.208"*) echo '@@1'; {ptr_block};;
+  *"-x "*"10.10.126.208"*) echo '@@1'; {ptr_block};;
 esac
 case "$last" in
-  *"registry.site1.dc1.example.net A"*)
+  *"registry.site1.dc1.example.net"*)
     echo '@@2'
     echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 3'
     echo ';; ANSWER SECTION:'
     echo 'registry.site1.dc1.example.net. 300 IN A 10.10.250.30' ;;
 esac
 case "$last" in
-  *"nvcr.io A"*)
+  *"nvcr.io"*)
     echo '@@3'
     echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 4'
     echo ';; ANSWER SECTION:'
     echo 'nvcr.io. 300 IN A 10.10.250.31' ;;
 esac
 case "$last" in
-  *"helm.ngc.nvidia.com A"*)
+  *"helm.ngc.nvidia.com"*)
     echo '@@4'
     echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 5'
     echo ';; ANSWER SECTION:'
@@ -936,5 +989,73 @@ printf '\n@nico-pre-exit=0@\n' >&2"#
                 "{outcome:?}"
             );
         });
+    }
+    /// The text of a registry URL or a repository value reaches a shell command, so only a DNS
+    /// name does: shell syntax, a name that starts like an option and an over-long label are not
+    /// looked up, and the script quotes what it does look up.
+    #[test]
+    fn only_a_dns_name_reaches_the_script() {
+        for bad in [
+            "reg$(id).example.net",
+            "reg;reboot",
+            "a b.example.net",
+            "reg`id`.example.net",
+            "-x.example.net",
+            "reg..example.net",
+            "reg.example.net.",
+            "",
+        ] {
+            assert!(!is_dns_name(bad), "{bad:?}");
+            assert_eq!(host_name(&format!("oci://{bad}/charts")), None, "{bad:?}");
+        }
+        for good in [
+            "registry.site1.dc1.example.net",
+            "nvcr.io",
+            "a-b_c.d9.example",
+        ] {
+            assert!(is_dns_name(good), "{good}");
+        }
+        assert!(!is_dns_name(&format!("{}.example", "a".repeat(64))));
+        assert_eq!(host_name("oci://reg$(id).example.net/x"), None);
+        let q = Query {
+            subject: "nvcr.io".to_string(),
+            ..query(Expect::Resolves)
+        };
+        let s = script("10.10.0.11".parse().unwrap(), &[&q]);
+        assert!(s.contains("dig @10.10.0.11 'nvcr.io' A"), "{s}");
+
+        // Run as written with a stand-in `dig`, the shell hands it the bare name.
+        let dir = tempfile::tempdir().unwrap();
+        probe::write_script(&dir.path().join("dig"), "echo \"ARGS: $*\"");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&s)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("ARGS: @10.10.0.11 nvcr.io A "), "{text}");
+    }
+
+    /// A reverse lookup is a pass only with a PTR record: a CNAME that leads to none is a
+    /// warning, and a CNAME followed by its PTR passes.
+    #[test]
+    fn a_reverse_lookup_needs_a_ptr_record() {
+        let q = Query {
+            reverse: true,
+            subject: "10.10.126.208".to_string(),
+            ..query(Expect::Ptr)
+        };
+        let header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; ANSWER SECTION:\n";
+        let cname = "208.126.10.10.in-addr.arpa. 300 IN CNAME 208.0-25.126.10.10.in-addr.arpa.\n";
+        let ptr = "208.0-25.126.10.10.in-addr.arpa. 300 IN PTR api.site1.dc1.example.net.\n";
+        assert_eq!(
+            judge(&q, &parse_dig(&format!("{header}{cname}"))),
+            Verdict::Warn("answers 208.0-25.126.10.10.in-addr.arpa but no PTR record".to_string())
+        );
+        assert_eq!(
+            judge(&q, &parse_dig(&format!("{header}{cname}{ptr}"))),
+            Verdict::Ok("208.0-25.126.10.10.in-addr.arpa, api.site1.dc1.example.net".to_string())
+        );
     }
 }

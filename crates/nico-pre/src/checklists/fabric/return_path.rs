@@ -517,6 +517,11 @@ fn check(
             "no boot-path VIP shares an address family with a prefix it must answer".to_string(),
         ));
     }
+    if sd.hosts.site_controllers.is_empty() {
+        return Ok(Outcome::Skip(
+            "no site controller is stated, so no reply was looked up".to_string(),
+        ));
+    }
     let derived = derived_values::derive(sd, control_plane_dpu);
     let script = script(&pairs);
     let mut hosts = Vec::new();
@@ -1029,6 +1034,21 @@ mod tests {
             assert!(
                 err.contains("sc1") && err.contains("Could not resolve"),
                 "{err}"
+            );
+        });
+    }
+    /// With no site controller stated nothing was looked up: a skip, not a pass that names no
+    /// next hop.
+    #[test]
+    fn no_site_controller_is_a_skip_not_a_pass() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let mut sd = crate::sitedef::load(ctx.site_def_path).unwrap();
+            sd.hosts.site_controllers.clear();
+            let outcome = check(&sd, true, None, &Runner::default()).unwrap();
+            assert!(
+                matches!(&outcome, Outcome::Skip(w) if w.contains("no site controller is stated")),
+                "{outcome:?}"
             );
         });
     }

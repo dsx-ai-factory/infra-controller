@@ -24,6 +24,8 @@
 //! four timestamps. The offset is measured against the probe host's own clock, so a probe host
 //! whose clock is wrong shows every server as off.
 
+use std::time::Duration;
+
 use eyre::eyre;
 use serde::Deserialize;
 
@@ -124,7 +126,22 @@ fn judge(r: &Reply) -> Verdict {
 }
 
 /// Queries `servers` from `target`: one reply per server, in order.
+/// The longest one server can take in [`QUERY`]: two tries, each waiting 2 seconds.
+const SERVER_SECONDS: u64 = 4;
+/// What the connection and the program's start can take, and the least the command is given.
+const SETUP_SECONDS: u64 = 10;
+const MIN_DEADLINE_SECONDS: u64 = 30;
+
+/// How long the command may run for `servers` servers asked one after the other: each can use
+/// its whole two tries, so a long list of silent servers still finishes and is reported server
+/// by server, not as a timeout of the whole.
+fn deadline(servers: usize) -> Duration {
+    let needed = SETUP_SECONDS + SERVER_SECONDS * servers as u64;
+    Duration::from_secs(needed.max(MIN_DEADLINE_SECONDS))
+}
+
 fn query(runner: &Runner, target: &Target, servers: &[String]) -> Result<Vec<Reply>, String> {
+    let runner = runner.clone().with_timeout(deadline(servers.len()));
     let mut argv = vec!["python3", "-c", QUERY];
     argv.extend(servers.iter().map(String::as_str));
     let out = runner.run(target, &argv, None).map_err(|e| e.to_string())?;
@@ -516,5 +533,19 @@ mod tests {
                 "{outcome:?}"
             );
         });
+    }
+    /// The deadline grows with the list: eight silent servers take 32 seconds, which the default
+    /// 30 could not hold, and a short list keeps the default.
+    #[test]
+    fn the_deadline_holds_every_server_its_two_tries() {
+        assert_eq!(deadline(1), Duration::from_secs(30));
+        assert_eq!(deadline(5), Duration::from_secs(30));
+        assert_eq!(deadline(8), Duration::from_secs(42));
+        for n in 1..40 {
+            assert!(
+                deadline(n).as_secs() > SERVER_SECONDS * n as u64,
+                "{n} servers"
+            );
+        }
     }
 }

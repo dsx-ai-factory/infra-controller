@@ -29,6 +29,7 @@
 use std::net::IpAddr;
 
 use eyre::eyre;
+use ipnet::IpNet;
 
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
@@ -48,23 +49,28 @@ pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
 struct Segment {
     name: String,
     gateway: IpAddr,
+    /// The segment's prefix: a probe host measures it only from an address inside it.
+    prefix: IpNet,
     /// The size the segment must carry: its MTU, at most the path MTU.
     mtu: u32,
     vantage: Option<Vantage>,
     /// What is missing when there is no vantage point.
-    missing: &'static str,
+    missing: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Vantage {
     name: String,
     target: Target,
+    /// The probe host's address; none for this host, which a scope takes to be on the segment.
+    address: Option<IpAddr>,
 }
 
 fn vantage(name: String, address: IpAddr) -> Vantage {
     Vantage {
         name,
         target: Target::Ssh(address.to_string()),
+        address: Some(address),
     }
 }
 
@@ -80,41 +86,46 @@ fn segments(sd: &SiteDef) -> Vec<Segment> {
     let mut out = vec![Segment {
         name: "admin".to_string(),
         gateway: n.segments.admin.gateway,
+        prefix: n.segments.admin.prefix,
         mtu: size(n.segments.admin.mtu),
         vantage: match scope {
             // With a scope the tool runs on the host that has the admin segment.
             Some(_) => Some(Vantage {
                 name: "this host".to_string(),
                 target: Target::Local,
+                address: None,
             }),
             None => probes
                 .and_then(|p| p.admin)
                 .map(|a| vantage(format!("probeHosts.admin {a}"), a)),
         },
-        missing: "no hosts.probeHosts.admin",
+        missing: "no hosts.probeHosts.admin".to_string(),
     }];
     for (suffix, s) in n.segments.control_plane_oob_labelled() {
         out.push(Segment {
             name: format!("controlPlaneOob{suffix}"),
             gateway: s.gateway,
+            prefix: s.prefix,
             mtu: size(s.mtu),
             vantage: bmc_probe.clone(),
-            missing: "no hosts.bmcProbeHost",
+            missing: "no hosts.bmcProbeHost".to_string(),
         });
     }
     for s in &n.segments.managed_host_bmc {
         out.push(Segment {
             name: format!("managedHostBmc {}", s.switch_name),
             gateway: s.gateway,
+            prefix: s.prefix,
             mtu: size(s.mtu),
             vantage: bmc_probe.clone(),
-            missing: "no hosts.bmcProbeHost",
+            missing: "no hosts.bmcProbeHost".to_string(),
         });
     }
     for s in &n.segments.host_inband {
         out.push(Segment {
             name: format!("hostInband {}", s.name),
             gateway: s.gateway,
+            prefix: s.prefix,
             mtu: size(s.mtu),
             vantage: probes
                 .and_then(|p| p.host_inband.iter().find(|h| h.name == s.name))
@@ -124,14 +135,26 @@ fn segments(sd: &SiteDef) -> Vec<Segment> {
                         h.address,
                     )
                 }),
-            missing: "no hosts.probeHosts.hostInband entry of that name",
+            missing: "no hosts.probeHosts.hostInband entry of that name".to_string(),
         });
+    }
+    // A probe host measures a segment only from inside it. A gateway pinged from another segment
+    // is reached by routing, which can carry a packet the segment's own hosts could not send, so
+    // that segment is left unmeasured and named.
+    for seg in &mut out {
+        if let Some(v) = &seg.vantage
+            && let Some(address) = v.address
+            && !seg.prefix.contains(&address)
+        {
+            seg.missing = format!("{} is not in {}", v.name, seg.prefix);
+            seg.vantage = None;
+        }
     }
     // Before the DPU is set up only the admin segment is reachable from this host.
     if scope == Some(super::Scope::PreDpu) {
         for seg in out.iter_mut().skip(1) {
             seg.vantage = None;
-            seg.missing = "outside --scope pre-dpu";
+            seg.missing = "outside --scope pre-dpu".to_string();
         }
     }
     out
@@ -260,14 +283,19 @@ fn measure(
         }
         _ => return Ok(Measured::NoBaseline),
     }
-    // The MTU a router or the local link names is the largest that passes, when it is smaller.
+    let (mut passes, mut drops) = (small, mtu);
+    // The MTU a router or the local link names is where the search starts, but it speaks for one
+    // hop: a later hop can carry less, so it is probed before it is reported as passing.
     if let Answer::TooLong(Some(hint)) = top
         && hint >= small
         && hint < mtu
     {
-        return Ok(Measured::Largest(hint));
+        match ask_again(ask, hint, TRIES_STEP)? {
+            Answer::Reply => return Ok(Measured::Largest(hint)),
+            Answer::Missing => return Err("`ping` is not installed there".to_string()),
+            _ => drops = hint,
+        }
     }
-    let (mut passes, mut drops) = (small, mtu);
     while drops - passes > 1 {
         let mid = passes + (drops - passes) / 2;
         match ask_again(ask, mid, TRIES_STEP)? {
@@ -486,12 +514,12 @@ mod tests {
                 most_probes: 40,
             },
             Case {
-                name: "a named MTU is taken without a search",
+                name: "a named MTU is confirmed with one probe, not searched for",
                 mtu: 9000,
                 limit: 1500,
                 hint: true,
                 want: Ok(Measured::Largest(1500)),
-                most_probes: 2,
+                most_probes: 3,
             },
             Case {
                 name: "one byte below the full size",
@@ -603,9 +631,9 @@ mod tests {
             lines(&example),
             [
                 "admin 10.10.60.1 9000 probeHosts.admin 10.10.60.250",
-                "controlPlaneOob 10.10.248.62 1500 hosts.bmcProbeHost 10.10.250.20",
+                "controlPlaneOob 10.10.248.62 1500 hosts.bmcProbeHost 10.10.250.20 is not in 10.10.248.48/28",
                 "managedHostBmc dc1-m01-ipmitor-01 10.10.250.1 1500 hosts.bmcProbeHost 10.10.250.20",
-                "managedHostBmc dc1-m02-ipmitor-01 10.10.250.129 1500 hosts.bmcProbeHost 10.10.250.20",
+                "managedHostBmc dc1-m02-ipmitor-01 10.10.250.129 1500 hosts.bmcProbeHost 10.10.250.20 is not in 10.10.250.128/25",
                 "hostInband rack1 10.10.72.1 9000 probeHosts.hostInband[rack1] 10.10.72.250",
             ]
         );
@@ -644,8 +672,9 @@ mod tests {
                     .map(|v| (&v.name[..], v.target == Target::Local)),
                 Some(("this host", true))
             );
+            // The BMC probe host stays in `services`, for the segment it is in.
             assert!(
-                services[1].vantage.is_some(),
+                services[2].vantage.is_some(),
                 "the BMC probe host stays in `services`"
             );
 
@@ -695,9 +724,15 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
             // A link that carries everything the segments ask for.
             let runner = probe_host(dir.path(), 9000);
             let outcome = check(ctx.sd, &runner).unwrap();
+            // The BMC probe host is in one BMC segment: the other two are named, not measured.
             assert_eq!(
                 outcome,
-                Outcome::Pass("5 segments: each carries its MTU (1500, 9000)".to_string())
+                Outcome::Pass(
+                    "3 segments: each carries its MTU (1500, 9000); deferred: controlPlaneOob \
+                     (hosts.bmcProbeHost 10.10.250.20 is not in 10.10.248.48/28), managedHostBmc \
+                     dc1-m02-ipmitor-01 (hosts.bmcProbeHost 10.10.250.20 is not in 10.10.250.128/25)"
+                        .to_string()
+                )
             );
 
             // A link that carries 1500: the 9000-byte segments fail, each naming what passes, and
@@ -712,7 +747,10 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
                 "{observed}"
             );
             assert!(observed.contains("hostInband rack1"), "{observed}");
-            assert!(!observed.contains("controlPlaneOob"), "{observed}");
+            assert!(
+                !observed.contains("controlPlaneOob from"),
+                "a 1500-byte segment is not a failure: {observed}"
+            );
         });
 
         let example = Example::new();
@@ -766,6 +804,62 @@ printf '\n@nico-pre-exit=%s@\n' "$status" >&2"#
             let runner = Runner::default().with_ssh_program(path);
             let err = check(ctx.sd, &runner).unwrap_err().to_string();
             assert!(err.contains("`ping` is not installed there"), "{err}");
+        });
+    }
+    /// A named MTU speaks for one hop: when a later hop carries less, the named size is not
+    /// reported as passing, and the search goes on below it.
+    #[test]
+    fn a_named_mtu_that_a_later_hop_does_not_carry_is_not_reported() {
+        let mut asked = Vec::new();
+        let got = measure(9000, &mut |mtu| {
+            asked.push(mtu);
+            Ok(if mtu > 1500 {
+                // The local link names 1500.
+                Answer::TooLong(Some(1500))
+            } else if mtu > 1400 {
+                // A router further on drops anything above 1400, and says nothing.
+                Answer::NoReply
+            } else {
+                Answer::Reply
+            })
+        });
+        assert_eq!(got, Ok(Measured::Largest(1400)), "{asked:?}");
+        assert!(
+            asked.contains(&1500),
+            "the named size was probed: {asked:?}"
+        );
+    }
+
+    /// A probe host measures only the segment whose prefix holds its address: the others it could
+    /// only reach by routing are named and left unmeasured.
+    #[test]
+    fn a_probe_host_measures_only_the_segment_it_is_in() {
+        let example = Example::new();
+        example.splice(
+            "site-def.yaml",
+            "  bmcProbeHost: 10.10.250.20",
+            "  bmcProbeHost: 10.10.250.140",
+        );
+        example.with_ctx(|ctx| {
+            let got: Vec<(String, bool)> = segments(ctx.sd)
+                .into_iter()
+                .map(|s| (s.name, s.vantage.is_some()))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("admin".to_string(), true),
+                    ("controlPlaneOob".to_string(), false),
+                    ("managedHostBmc dc1-m01-ipmitor-01".to_string(), false),
+                    ("managedHostBmc dc1-m02-ipmitor-01".to_string(), true),
+                    ("hostInband rack1".to_string(), true),
+                ]
+            );
+            let m01 = &segments(ctx.sd)[2];
+            assert_eq!(
+                m01.missing,
+                "hosts.bmcProbeHost 10.10.250.140 is not in 10.10.250.0/25"
+            );
         });
     }
 }

@@ -206,9 +206,14 @@ pub(crate) const CHECKS: &[Check] = &[
                  host.\n\
                  Fail: the packet is dropped and a smaller one passes; observed names the \
                  segment, the vantage point and the largest size that passed, found from the \
-                 MTU `ping` reports or by halving; fix: the switch or interface MTU on the path.\n\
+                 MTU `ping` reports (probed before it is reported as passing, since a later hop can \
+                 carry less) or by halving; fix: the switch or interface MTU on the path.\n\
                  Skip: when no segment has a vantage point stated; a segment without one is \
-                 listed as deferred in the others' result. A probe host without `ping`, or whose \
+                 listed as deferred in the others' result. A probe host measures only the \
+                 segment whose prefix holds its address: a gateway pinged from another \
+                 segment is reached by routing, which can carry a packet the segment's own \
+                 hosts could not send, so that segment is deferred, naming the host and the \
+                 prefix. A probe host without `ping`, or whose \
                  `ping` cannot send the probe at all (no `-M`, no route), is an error, not a \
                  pass.\n\
                  Test: the search over a modelled path (passes at once; a drop is searched down \
@@ -312,11 +317,13 @@ pub(crate) const CHECKS: &[Check] = &[
                  advertises to the DPU.\n\
                  Warn: a multipath default that holds the next hop and others; fix: leave the \
                  DPU's next hop only.\n\
-                 Skip: when `defaultRoute` is not stated. A controller without `dpuSsh` has its \
-                 DPU listed as deferred, and with `no DPU` no DPU is read. A controller or DPU \
+                 Skip: when `defaultRoute` is not stated or no site controller is. A controller \
+                 without `dpuSsh` has its DPU listed as deferred, and with `no DPU` no DPU is read. A controller or DPU \
                  that cannot be read (no `ip`, no running `doca-hbn` container, unreadable \
-                 output, a refused `sudo`; the error carries the first line of stderr) is an \
-                 error, not a pass.\n\
+                 output, a refused `sudo`, which is told from an empty container list; the error \
+                 carries the first line of stderr) is an error, not a pass, and is named next \
+                 to a failure when there is one. A multipath default with a member that has \
+                 no gateway beside the right next hop is a warning too.\n\
                  Test: the judges over each way a host or a DPU can answer; FRR's JSON as FRR \
                  9.1 printed it for static and kernel defaults and for no route (captured in a \
                  container) and as BGP prints it (written by hand, not captured); the whole \
@@ -357,7 +364,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  traffic to another table when there is one; fix: the host default route or its \
                  static route in netplan, or that rule. A controller that cannot be reached is \
                  named next to a failure, and alone is an error, not a pass.\n\
-                 Skip: when no VIP shares an address family with a prefix it must answer.\n\
+                 Skip: when no VIP shares an address family with a prefix it must answer, or when \
+                 no site controller is stated.\n\
                  Limit: it proves the controller's own routing only. The DPU's and the ToR's \
                  route imports stay with the EVPN checks. An `externalTrafficPolicy: Cluster` \
                  Service, which can answer from another node, is not read before Kubernetes \
@@ -399,15 +407,17 @@ pub(crate) const CHECKS: &[Check] = &[
                  the built-in unbound for) and the VIPs `serviceVips` gives each; with `dpf` \
                  `Install`, the host of `hosts.registryHost.url` when it is a name, and the hosts of \
                  the DPF helm repositories (`NICO_DPF_HELM_REPO_CARBIDE`, `_OCI`, `_HTTPS`, \
-                 setup.sh's default where one is unset) and of `NICO_DPF_IMAGE_REPO`, each \
-                 once, none for an address or a value that comes from a source. One `dig` \
+                 setup.sh's default where one is unset or empty) and of `NICO_DPF_IMAGE_REPO` \
+                 (default `nvcr.io/nvidia/doca/dpf-system`), each once, none for an address, \
+                 a value that comes from a source, or text that is not a DNS name (it reaches \
+                 a shell command, so only a name does, and it is quoted). One `dig` \
                  script over SSH on `hosts.probeHosts.admin` (which stands for the DPU network \
                  with DPF, and runs the registry and repository lookups) and on \
                  `hosts.bmcProbeHost`.\n\
                  Pass: every lookup answers the expected record; observed `2 vantage points, 4 \
                  lookups through 10.10.0.11 ok; api.site1.dc1.example.net -> 10.10.126.208`.\n\
-                 Warn: the reverse lookup of the API VIP has no PTR record; fix: add it to the \
-                 reverse zone.\n\
+                 Warn: the reverse lookup of the API VIP has no PTR record, or only a CNAME that \
+                 leads to none; fix: add it to the reverse zone.\n\
                  Fail: NXDOMAIN, SERVFAIL, REFUSED, no answer from the resolver (after two \
                  tries), an answer with no records or with no address (a CNAME that leads \
                  nowhere), or `apiHostname` (or a `.forge` name) resolving to other addresses \
@@ -437,7 +447,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  Pass: each server answers from each probe host with stratum 1 to 15, a leap \
                  indicator other than 3 and an offset under one second; observed `2 servers \
                  from 2 vantage points: stratum 2 to 3, largest offset 10 ms`.\n\
-                 Fail: no answer to two tries of 2 seconds each, stratum 16 or leap indicator 3 \
+                 Fail: no answer to two tries of 2 seconds each (the command's deadline grows with \
+                 the number of servers, 4 seconds each, at least 30), stratum 16 or leap indicator 3 \
                  (unsynchronised), stratum 0 (a kiss-o'-death reply), a reply that is not from \
                  a server, or an offset of a second or more; observed names the server, the \
                  vantage point and the reason; fix: the NTP source, its reachability on UDP \

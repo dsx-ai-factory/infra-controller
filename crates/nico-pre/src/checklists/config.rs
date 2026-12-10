@@ -2975,7 +2975,12 @@ fn not_setup_sh(cmd: &SetupCommand) -> Outcome {
     }
 }
 
-/// `setup.sh`'s defaults for the Argo CD helm repository URLs, when the variables are unset.
+/// `setup.sh`'s default for the DPF operator image repository (`${NICO_DPF_IMAGE_REPO:-...}`),
+/// used when the variable is unset or empty.
+pub(in crate::checklists) const DPF_IMAGE_REPO_DEFAULT: &str = "nvcr.io/nvidia/doca/dpf-system";
+
+/// `setup.sh`'s defaults for the Argo CD helm repository URLs, when the variables are unset or
+/// empty (`${VAR:-...}`).
 pub(in crate::checklists) const DPF_HELM_REPO_DEFAULTS: [(&str, &str); 3] = [
     (
         "NICO_DPF_HELM_REPO_CARBIDE",

@@ -36,8 +36,11 @@ use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
 use crate::sitedef::{DefaultRoute, SiteController, SiteDef};
 
-/// The script a DPU runs: `vtysh` in the HBN container, whose id `crictl` finds.
-const DPU_SCRIPT: &str = r#"id=$(sudo crictl ps --name doca-hbn -q | head -n 1)
+/// The script a DPU runs: `vtysh` in the HBN container, whose id `crictl` finds. A listing that
+/// fails (a refused `sudo`) is told apart from one that is empty: the first stops with the reason
+/// on stderr, only the second says no container is running.
+const DPU_SCRIPT: &str = r#"ps=$(sudo crictl ps --name doca-hbn -q) || exit 4
+id=$(printf '%s\n' "$ps" | head -n 1)
 [ -n "$id" ] || { echo 'no doca-hbn container is running'; exit 3; }
 sudo crictl exec "$id" vtysh -c 'show ip route 0.0.0.0/0 json'"#;
 
@@ -64,13 +67,44 @@ struct HostRoute {
 struct NextHop {
     #[serde(default)]
     gateway: Option<IpAddr>,
+    #[serde(default)]
+    dev: Option<String>,
+}
+
+/// One way a default route leaves: by a gateway, or onto a link with none.
+#[derive(Debug, Clone, PartialEq)]
+struct Member {
+    gateway: Option<IpAddr>,
+    dev: Option<String>,
+}
+
+impl Member {
+    fn show(&self) -> String {
+        match (&self.gateway, &self.dev) {
+            (Some(g), Some(d)) => format!("{g} on {d}"),
+            (Some(g), None) => g.to_string(),
+            (None, Some(d)) => format!("dev {d} (no gateway)"),
+            (None, None) => "no gateway".to_string(),
+        }
+    }
 }
 
 impl HostRoute {
-    fn gateways(&self) -> Vec<IpAddr> {
-        self.gateway
-            .into_iter()
-            .chain(self.nexthops.iter().filter_map(|n| n.gateway))
+    /// Every way the route leaves, a member with no gateway included: traffic sent that way
+    /// leaves the host another way than via the next hop.
+    fn members(&self) -> Vec<Member> {
+        if self.nexthops.is_empty() {
+            return vec![Member {
+                gateway: self.gateway,
+                dev: self.dev.clone(),
+            }];
+        }
+        self.nexthops
+            .iter()
+            .map(|n| Member {
+                gateway: n.gateway,
+                dev: n.dev.clone(),
+            })
             .collect()
     }
 }
@@ -81,12 +115,11 @@ enum HostFinding {
     Ok(String),
     NoDefault,
     WrongNextHop {
-        found: Vec<IpAddr>,
-        dev: Option<String>,
+        found: Vec<String>,
     },
     /// A multipath default that holds the next hop and others: part of the traffic leaves by them.
     ExtraNextHops {
-        found: Vec<IpAddr>,
+        found: Vec<String>,
     },
 }
 
@@ -95,21 +128,22 @@ fn judge_host(routes: &[HostRoute], next_hop: IpAddr) -> HostFinding {
     let Some(best) = routes.iter().min_by_key(|r| r.metric.unwrap_or(0)) else {
         return HostFinding::NoDefault;
     };
-    let gateways = best.gateways();
-    if gateways.contains(&next_hop) && gateways.iter().any(|g| *g != next_hop) {
-        HostFinding::ExtraNextHops { found: gateways }
-    } else if gateways.contains(&next_hop) {
-        HostFinding::Ok(format!(
+    let members = best.members();
+    let held = members.iter().find(|m| m.gateway == Some(next_hop));
+    let others = members.iter().any(|m| m.gateway != Some(next_hop));
+    match held {
+        Some(_) if others => HostFinding::ExtraNextHops {
+            found: members.iter().map(Member::show).collect(),
+        },
+        Some(m) => HostFinding::Ok(format!(
             "via {next_hop}{}",
-            best.dev
+            m.dev
                 .as_deref()
                 .map_or(String::new(), |d| format!(" on {d}"))
-        ))
-    } else {
-        HostFinding::WrongNextHop {
-            found: gateways,
-            dev: best.dev.clone(),
-        }
+        )),
+        None => HostFinding::WrongNextHop {
+            found: members.iter().map(Member::show).collect(),
+        },
     }
 }
 
@@ -245,6 +279,11 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
             "network.defaultRoute is not stated".to_string(),
         ));
     };
+    if sd.hosts.site_controllers.is_empty() {
+        return Ok(Outcome::Skip(
+            "no site controller is stated, so no default route was measured".to_string(),
+        ));
+    }
     let derived = derived_values::derive(sd, control_plane_dpu);
     let mut fails = Vec::new();
     let mut warns = Vec::new();
@@ -262,25 +301,16 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
                 HostFinding::ExtraNextHops { found } => warns.push(format!(
                     "{}: the default route is multipath via {}; only {next_hop} is {why}",
                     sc.host_name,
-                    found
-                        .iter()
-                        .map(IpAddr::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    found.join(", ")
                 )),
                 HostFinding::NoDefault => fails.push(format!(
                     "{}: no default route; expected one via {next_hop} ({why})",
                     sc.host_name
                 )),
-                HostFinding::WrongNextHop { found, dev } => fails.push(format!(
-                    "{}: default route via {}{}, not via {next_hop} ({why})",
+                HostFinding::WrongNextHop { found } => fails.push(format!(
+                    "{}: default route via {}, not via {next_hop} ({why})",
                     sc.host_name,
-                    found
-                        .iter()
-                        .map(IpAddr::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    dev.map_or(String::new(), |d| format!(" on {d}"))
+                    found.join(", ")
                 )),
             },
         }
@@ -320,8 +350,15 @@ fn check(sd: &SiteDef, control_plane_dpu: bool, runner: &Runner) -> eyre::Result
         format!("; deferred: {}", deferred.join(", "))
     };
     if !fails.is_empty() {
+        // A controller that could not be read is named beside the failures, so the operator
+        // does not learn of it only by running the check again.
+        let unread = if unreached.is_empty() {
+            String::new()
+        } else {
+            format!("; could not read: {}", unreached.join("; "))
+        };
         return Ok(Outcome::Fail {
-            observed: format!("{}{note}", fails.join("; ")),
+            observed: format!("{}{unread}{note}", fails.join("; ")),
             fix: "the host's default route in netplan (a static route via the DPU), or the BGP \
                   session and the default route the ToR advertises to the DPU"
                 .to_string(),
@@ -393,9 +430,11 @@ mod tests {
             nexthops: vec![
                 NextHop {
                     gateway: Some("10.10.248.89".parse().unwrap()),
+                    dev: None,
                 },
                 NextHop {
                     gateway: Some("10.30.0.1".parse().unwrap()),
+                    dev: None,
                 },
             ],
         };
@@ -438,7 +477,10 @@ mod tests {
                     gateway: None,
                     dev: None,
                     metric: Some(100),
-                    nexthops: vec![NextHop { gateway: Some(hop) }],
+                    nexthops: vec![NextHop {
+                        gateway: Some(hop),
+                        dev: None,
+                    }],
                 }],
                 None,
             ),
@@ -455,8 +497,8 @@ mod tests {
                 (HostFinding::ExtraNextHops { found }, Some("also")) => {
                     assert_eq!(found.len(), 2, "{name}: {found:?}");
                 }
-                (HostFinding::WrongNextHop { found, dev }, Some(want)) => {
-                    let text = format!("{found:?} {dev:?}");
+                (HostFinding::WrongNextHop { found }, Some(want)) => {
+                    let text = format!("{found:?}");
                     assert!(text.contains(want), "{name}: {text}");
                 }
                 (got, want) => panic!("{name}: {got:?}, wanted {want:?}"),
@@ -672,5 +714,121 @@ printf '\n@nico-pre-exit=0@\n' >&2"#
                 "{outcome:?}"
             );
         });
+    }
+    /// A member of a multipath default with no gateway (it leaves onto a link) beside the right
+    /// next hop is a warning that names it; the right next hop alone still passes.
+    #[test]
+    fn a_device_only_next_hop_beside_the_right_one_is_a_warning() {
+        let hop: IpAddr = "10.10.248.89".parse().unwrap();
+        let multipath = |members: Vec<(Option<&str>, &str)>| HostRoute {
+            gateway: None,
+            dev: None,
+            metric: Some(100),
+            nexthops: members
+                .into_iter()
+                .map(|(g, d)| NextHop {
+                    gateway: g.map(|g| g.parse().unwrap()),
+                    dev: Some(d.to_string()),
+                })
+                .collect(),
+        };
+        let both = multipath(vec![(Some("10.10.248.89"), "ens1f0np0"), (None, "ens2f0")]);
+        assert_eq!(
+            judge_host(&[both], hop),
+            HostFinding::ExtraNextHops {
+                found: vec![
+                    "10.10.248.89 on ens1f0np0".to_string(),
+                    "dev ens2f0 (no gateway)".to_string()
+                ]
+            }
+        );
+        let alone = multipath(vec![(Some("10.10.248.89"), "ens1f0np0")]);
+        assert_eq!(
+            judge_host(&[alone], hop),
+            HostFinding::Ok("via 10.10.248.89 on ens1f0np0".to_string())
+        );
+        let none = multipath(vec![(None, "ens2f0")]);
+        assert_eq!(
+            judge_host(&[none], hop),
+            HostFinding::WrongNextHop {
+                found: vec!["dev ens2f0 (no gateway)".to_string()]
+            }
+        );
+    }
+
+    /// With no site controller stated nothing was measured: a skip, not a pass.
+    #[test]
+    fn no_site_controller_is_a_skip_not_a_pass() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let mut sd = crate::sitedef::load(ctx.site_def_path).unwrap();
+            sd.hosts.site_controllers.clear();
+            let outcome = check(&sd, false, &Runner::default()).unwrap();
+            assert!(
+                matches!(&outcome, Outcome::Skip(w) if w.contains("no site controller is stated")),
+                "{outcome:?}"
+            );
+        });
+    }
+
+    /// A failure is named beside a controller that could not be read, so the operator sees both.
+    #[test]
+    fn a_controller_that_cannot_be_read_is_named_beside_a_failure() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let gateway = ctx.sd.network.segments.admin.gateway;
+            let path = dir.path().join("ssh");
+            probe::write_script(
+                &path,
+                &format!(
+                    "case \"$*\" in\n  *sc2*) echo 'ssh: Could not resolve hostname sc2' >&2; exit 255;;\n  *sc1*) echo '[]';;\n  *) echo '[{{\"gateway\":\"{gateway}\",\"dev\":\"eno1\"}}]';;\nesac\nprintf '\\n@nico-pre-exit=0@\\n' >&2"
+                ),
+            );
+            let runner = Runner::default().with_ssh_program(path);
+            let outcome = check(ctx.sd, false, &runner).unwrap();
+            let Outcome::Fail { observed, .. } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert!(
+                observed.starts_with("sc1: no default route")
+                    && observed.contains("could not read: sc2:"),
+                "{observed}"
+            );
+        });
+    }
+
+    /// The DPU script, run as written with a stand-in `sudo`: a listing that fails stops with its
+    /// own message and status, an empty listing says no container runs, and a listed container
+    /// is entered.
+    #[test]
+    fn the_dpu_script_tells_a_failed_listing_from_an_empty_one() {
+        let run = |listing: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            probe::write_script(&dir.path().join("sudo"), listing);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(DPU_SCRIPT)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            (
+                out.status.code().unwrap(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            )
+        };
+        let (status, out, err) = run("echo 'sudo: a password is required' >&2\nexit 1");
+        assert_eq!(
+            (status, out.as_str(), err.as_str()),
+            (4, "", "sudo: a password is required")
+        );
+        let (status, out, _) = run("exit 0");
+        assert_eq!(
+            (status, out.as_str()),
+            (3, "no doca-hbn container is running")
+        );
+        let (status, out, _) = run("case \"$*\" in *ps*) echo abc123;; *exec*) echo '{}';; esac");
+        assert_eq!((status, out.as_str()), (0, "{}"));
     }
 }
