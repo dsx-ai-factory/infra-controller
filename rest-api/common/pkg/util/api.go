@@ -88,8 +88,8 @@ func (a *APIError) WithCause(cause error) *APIError {
 	return a
 }
 
-// WithRetryable classifies a definite rejection. True permits a bounded retry;
-// it does not promise availability or eventual success.
+// WithRetryable sets retry guidance. True permits bounded retries with backoff
+// without guaranteeing success. False prohibits automatic retries.
 func (a *APIError) WithRetryable(retryable bool) *APIError {
 	a.Retryable = &retryable
 	return a

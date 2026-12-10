@@ -519,9 +519,10 @@ func testComponentSchema(t *testing.T, path string) *jsonschema.Schema {
 	compiler := jsonschema.NewCompiler()
 	compiler.DefaultDraft(jsonschema.Draft2020)
 	compiler.AssertFormat()
-	require.NoError(t, compiler.AddResource("component.json", document))
+	const specURL = "file:///openapi-spec.json"
+	require.NoError(t, compiler.AddResource(specURL, document))
 
-	schema, err := compiler.Compile("component.json#/components/schemas/" + path)
+	schema, err := compiler.Compile(specURL + "#/components/schemas/" + path)
 
 	require.NoError(t, err)
 	return schema
