@@ -1873,69 +1873,13 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		Str("Instance ID", instance.ID.String()).
 		Logger()
 
-	// REST never sends an IPv6 interface configuration, so it cannot persist one.
-	if interfaceConfig.GetIpv6InterfaceConfig() != nil {
-		logger.Warn().Msg("unable to recover Interface: IPv6 interface configuration is not supported")
+	ifc, err := siteInterfaceFromProto(interfaceConfig)
+	if err != nil {
+		logger.Warn().Msgf("unable to recover Interface: %s", err)
 		return nil, nil
 	}
-
-	input := cdbm.InterfaceCreateInput{
-		InstanceID:         instance.ID,
-		IsPhysical:         interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
-		RequestedIpAddress: interfaceConfig.IpAddress,
-		Status:             cdbm.InterfaceStatusPending,
-	}
-	if interfaceConfig.Device != nil {
-		input.Device = interfaceConfig.Device
-		input.DeviceInstance = cwutil.GetPtr(int(interfaceConfig.GetDeviceInstance()))
-	}
-	if !input.IsPhysical && interfaceConfig.VirtualFunctionId != nil {
-		input.VirtualFunctionID = cwutil.GetPtr(int(interfaceConfig.GetVirtualFunctionId()))
-	}
-	if interfaceConfig.GetRoutingProfile() != nil {
-		input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
-		input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
-	}
-
-	// The Site names Subnets by Network Segment ID and VPCs by Controller VPC ID, which are
-	// resolved below. VPC Prefix IDs are shared with the Site.
-	var segmentID, controllerVpcID *uuid.UUID
-	parseID := func(name, value string) (*uuid.UUID, bool) {
-		id, err := uuid.Parse(value)
-		if err != nil {
-			logger.Warn().Msgf("unable to recover Interface: failed to parse %s, not a valid UUID %s", name, value)
-			return nil, false
-		}
-		return &id, true
-	}
-	var parsed bool
-	switch networkDetails := interfaceConfig.GetNetworkDetails().(type) {
-	case *corev1.InstanceInterfaceConfig_SegmentId:
-		segmentID, parsed = parseID("Segment ID", networkDetails.SegmentId.GetValue())
-	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
-		input.VpcPrefixID, parsed = parseID("VPC Prefix ID", networkDetails.VpcPrefixId.GetValue())
-	case *corev1.InstanceInterfaceConfig_Vpc:
-		controllerVpcID, parsed = parseID("VPC ID", networkDetails.Vpc.GetVpcId().GetValue())
-		var familyMode cdbm.InterfaceVpcIPFamilyMode
-		switch networkDetails.Vpc.GetFamilyMode() {
-		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY:
-			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv4Only
-		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV6_ONLY:
-			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv6Only
-		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK:
-			familyMode = cdbm.InterfaceVpcIPFamilyModeDualStack
-		default:
-			logger.Warn().Msgf("unable to recover Interface: unsupported VPC IP family mode %s", networkDetails.Vpc.GetFamilyMode())
-			return nil, nil
-		}
-		input.VpcIPFamilyMode = &familyMode
-	case nil:
-		// Older Site Controllers report Subnet Interfaces only through the legacy field.
-		segmentID, parsed = parseID("Network Segment ID", interfaceConfig.GetNetworkSegmentId().GetValue())
-	}
-	if !parsed {
-		return nil, nil
-	}
+	input := &ifc.input
+	input.InstanceID = instance.ID
 
 	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.Interface, error) {
 		// Instance updates write the Instance before changing its Interfaces. Taking the same
@@ -1957,54 +1901,18 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 			return nil, nil
 		}
 
-		switch {
-		case segmentID != nil:
-			subnets, _, rerr := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
-				ControllerNetworkSegmentIDs: []uuid.UUID{*segmentID}, SiteIDs: []uuid.UUID{site.ID},
-			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
-			if rerr != nil {
-				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve Subnet, DB error: %w", rerr)
-			}
-			if len(subnets) == 0 {
-				// The Subnet inventory activity creates a missing Subnet, so retry next inventory.
-				logger.Warn().Msgf("unable to recover Interface: no Subnet was found for Segment ID: %s", segmentID)
-				return nil, nil
-			}
-			if subnets[0].TenantID != lockedInstance.TenantID || subnets[0].VpcID != lockedInstance.VpcID {
-				logger.Warn().Msgf("unable to recover Interface: Subnet for Segment %s differs in Tenant or VPC from Instance", segmentID)
-				return nil, nil
-			}
-			input.SubnetID = &subnets[0].ID
-		case input.VpcPrefixID != nil:
-			vpcPrefix, rerr := cdbm.NewVpcPrefixDAO(mi.dbSession).GetByID(ctx, tx, *input.VpcPrefixID, nil)
-			if rerr != nil {
-				if rerr == cdb.ErrDoesNotExist {
-					logger.Warn().Msgf("unable to recover Interface: no VPC Prefix was found for ID: %s", input.VpcPrefixID)
-					return nil, nil
-				}
-				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve VPC Prefix, DB error: %w", rerr)
-			}
-			if vpcPrefix.SiteID != site.ID {
-				logger.Warn().Msgf("unable to recover Interface: VPC Prefix %s belongs to a different Site", input.VpcPrefixID)
-				return nil, nil
-			}
-		default:
-			vpcs, _, rerr := cdbm.NewVpcDAO(mi.dbSession).GetAll(ctx, tx, cdbm.VpcFilterInput{
-				ControllerVpcIDs: []uuid.UUID{*controllerVpcID}, SiteIDs: []uuid.UUID{site.ID},
-			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
-			if rerr != nil {
-				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve VPC, DB error: %w", rerr)
-			}
-			if len(vpcs) == 0 {
-				// The VPC inventory activity creates a missing VPC, so retry next inventory.
-				logger.Warn().Msgf("unable to recover Interface: no VPC was found for Controller ID: %s", controllerVpcID)
-				return nil, nil
-			}
-			if vpcs[0].IsCreationPendingOrRejected() {
-				logger.Warn().Msgf("unable to recover Interface: VPC creation for Controller ID %s does not establish ownership of the Site VPC", controllerVpcID)
-				return nil, nil
-			}
-			input.VpcID = &vpcs[0].ID
+		vpcID, reason, rerr := mi.resolveSiteInterfaceNetwork(ctx, tx, site.ID, lockedInstance.TenantID, ifc)
+		if rerr != nil {
+			return nil, fmt.Errorf("unable to recover Interface: %w", rerr)
+		}
+		if vpcID == nil {
+			logger.Warn().Msgf("unable to recover Interface: %s", reason)
+			return nil, nil
+		}
+		// REST requires Subnet Interfaces to use the Instance VPC.
+		if input.SubnetID != nil && *vpcID != lockedInstance.VpcID {
+			logger.Warn().Msgf("unable to recover Interface: Subnet for Segment %s belongs to a different VPC than the Instance", ifc.segmentID)
+			return nil, nil
 		}
 
 		// Subnet Interfaces match by Subnet alone, so only those rows are loaded for them.
@@ -2135,7 +2043,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		}
 
 		input.CreatedBy = lockedInstance.CreatedBy
-		created, createErr := interfaceDAO.Create(ctx, tx, input)
+		created, createErr := interfaceDAO.Create(ctx, tx, *input)
 		if createErr != nil {
 			return nil, fmt.Errorf("unable to recover Interface: failed to create Interface, DB error: %w", createErr)
 		}
@@ -2440,24 +2348,152 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 	})
 }
 
-// siteInstanceNetwork is the REST network intent reconstructed from a Site Instance config.
-type siteInstanceNetwork struct {
-	autoNetwork         bool
-	autoControllerVpcID *uuid.UUID
-	interfaces          []siteInstanceInterface
-}
-
-// siteInstanceInterface pairs an Interface create input with the Site network it selects.
-// Site Subnet and VPC IDs are controller IDs; recovery resolves them into the REST IDs on
-// input. VPC Prefix IDs are shared with the Site, so input carries them directly.
-type siteInstanceInterface struct {
+// siteInterface is an Interface create input parsed from a Site Interface config. The Site
+// names Subnets by Network Segment ID and VPCs by Controller VPC ID, which
+// resolveSiteInterfaceNetwork translates into REST IDs on input. VPC Prefix IDs are shared
+// with the Site, so input carries them directly.
+type siteInterface struct {
 	input           cdbm.InterfaceCreateInput
 	segmentID       *uuid.UUID
 	controllerVpcID *uuid.UUID
 }
 
-// siteInstanceNetworkFromProto converts the Site network config into the intent REST
-// persists for the Instance. It rejects configs that REST Instance creation cannot produce.
+// siteInterfaceFromProto parses a Site Interface config. It rejects configs that REST
+// Interface creation cannot produce.
+func siteInterfaceFromProto(interfaceConfig *corev1.InstanceInterfaceConfig) (*siteInterface, error) {
+	// REST never sends an IPv6 interface configuration, so it cannot persist one.
+	if interfaceConfig.GetIpv6InterfaceConfig() != nil {
+		return nil, errors.New("IPv6 interface configuration is not supported")
+	}
+
+	ifc := &siteInterface{input: cdbm.InterfaceCreateInput{
+		IsPhysical:         interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+		RequestedIpAddress: interfaceConfig.IpAddress,
+		Status:             cdbm.InterfaceStatusPending,
+	}}
+	input := &ifc.input
+	if interfaceConfig.Device != nil {
+		input.Device = interfaceConfig.Device
+		input.DeviceInstance = cwutil.GetPtr(int(interfaceConfig.GetDeviceInstance()))
+	}
+	if !input.IsPhysical && interfaceConfig.VirtualFunctionId != nil {
+		input.VirtualFunctionID = cwutil.GetPtr(int(interfaceConfig.GetVirtualFunctionId()))
+	}
+	if interfaceConfig.GetRoutingProfile() != nil {
+		input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
+		input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
+	}
+
+	parseID := func(name, value string) (*uuid.UUID, error) {
+		id, err := uuid.Parse(value)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s, not a valid UUID %s", name, value)
+		}
+		return &id, nil
+	}
+	var err error
+	switch networkDetails := interfaceConfig.GetNetworkDetails().(type) {
+	case *corev1.InstanceInterfaceConfig_SegmentId:
+		ifc.segmentID, err = parseID("Segment ID", networkDetails.SegmentId.GetValue())
+	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
+		input.VpcPrefixID, err = parseID("VPC Prefix ID", networkDetails.VpcPrefixId.GetValue())
+	case *corev1.InstanceInterfaceConfig_Vpc:
+		ifc.controllerVpcID, err = parseID("VPC ID", networkDetails.Vpc.GetVpcId().GetValue())
+		var familyMode cdbm.InterfaceVpcIPFamilyMode
+		switch networkDetails.Vpc.GetFamilyMode() {
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv4Only
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV6_ONLY:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv6Only
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeDualStack
+		default:
+			return nil, fmt.Errorf("unsupported VPC IP family mode %s", networkDetails.Vpc.GetFamilyMode())
+		}
+		input.VpcIPFamilyMode = &familyMode
+	case nil:
+		// Older Site Controllers report Subnet Interfaces only through the legacy field.
+		ifc.segmentID, err = parseID("Network Segment ID", interfaceConfig.GetNetworkSegmentId().GetValue())
+	default:
+		return nil, errors.New("unsupported network details")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return ifc, nil
+}
+
+// resolveSiteInterfaceNetwork translates the Subnet or VPC a Site Interface names into REST IDs
+// on its input, and returns the VPC the Interface uses. The Subnet, VPC Prefix, or VPC must be
+// on the Site, and a Subnet must also belong to the Tenant. A VPC Prefix or VPC may belong to
+// another Tenant, as REST allows for cross-Tenant Interfaces. When the network is not in REST,
+// it returns a nil VPC ID and the reason. The inventory activities for those objects create
+// them, so callers retry on a later inventory.
+func (mi ManageInstance) resolveSiteInterfaceNetwork(
+	ctx context.Context,
+	tx *cdb.Tx,
+	siteID uuid.UUID,
+	tenantID uuid.UUID,
+	ifc *siteInterface,
+) (*uuid.UUID, string, error) {
+	switch {
+	case ifc.segmentID != nil:
+		subnets, _, err := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
+			ControllerNetworkSegmentIDs: []uuid.UUID{*ifc.segmentID}, SiteIDs: []uuid.UUID{siteID},
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to retrieve Subnet, DB error: %w", err)
+		}
+		if len(subnets) == 0 {
+			return nil, fmt.Sprintf("no Subnet was found for Segment ID: %s", ifc.segmentID), nil
+		}
+		if subnets[0].TenantID != tenantID {
+			return nil, fmt.Sprintf("Subnet for Segment %s belongs to a different Tenant", ifc.segmentID), nil
+		}
+		ifc.input.SubnetID = &subnets[0].ID
+		return &subnets[0].VpcID, "", nil
+	case ifc.input.VpcPrefixID != nil:
+		vpcPrefix, err := cdbm.NewVpcPrefixDAO(mi.dbSession).GetByID(ctx, tx, *ifc.input.VpcPrefixID, nil)
+		if err != nil {
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				return nil, fmt.Sprintf("no VPC Prefix was found for ID: %s", ifc.input.VpcPrefixID), nil
+			}
+			return nil, "", fmt.Errorf("failed to retrieve VPC Prefix, DB error: %w", err)
+		}
+		if vpcPrefix.SiteID != siteID {
+			return nil, fmt.Sprintf("VPC Prefix %s belongs to a different Site", ifc.input.VpcPrefixID), nil
+		}
+		return &vpcPrefix.VpcID, "", nil
+	default:
+		vpcs, _, err := cdbm.NewVpcDAO(mi.dbSession).GetAll(ctx, tx, cdbm.VpcFilterInput{
+			ControllerVpcIDs: []uuid.UUID{*ifc.controllerVpcID}, SiteIDs: []uuid.UUID{siteID},
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to retrieve VPC, DB error: %w", err)
+		}
+		if len(vpcs) == 0 {
+			return nil, fmt.Sprintf("no VPC was found for Controller ID: %s", ifc.controllerVpcID), nil
+		}
+		if vpcs[0].IsCreationPendingOrRejected() {
+			return nil, fmt.Sprintf("VPC creation for Controller ID %s does not establish ownership of the Site VPC", ifc.controllerVpcID), nil
+		}
+		ifc.input.VpcID = &vpcs[0].ID
+		return &vpcs[0].ID, "", nil
+	}
+}
+
+// siteInstanceNetwork is the Site network config that decides a recovered Instance's VPC.
+type siteInstanceNetwork struct {
+	autoNetwork         bool
+	autoControllerVpcID *uuid.UUID
+	// primary is the Interface that must use the Instance VPC.
+	primary *siteInterface
+}
+
+// siteInstanceNetworkFromProto finds what decides the Instance VPC in a Site network config.
+// Like REST Instance creation, the primary Interface is the physical Interface on device
+// instance 0, else the first physical Interface. Other Interfaces can use secondary or
+// cross-Tenant VPCs, so they are not checked here.
 func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteInstanceNetwork, error) {
 	if network == nil {
 		return nil, errors.New("site is reporting no network configuration")
@@ -2478,104 +2514,39 @@ func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteI
 		return nil, errors.New("site is reporting no network interfaces")
 	}
 
-	result := &siteInstanceNetwork{}
-	interfaceIndices := make(map[string]int, len(network.GetInterfaces()))
+	var primary *corev1.InstanceInterfaceConfig
 	for idx, interfaceConfig := range network.GetInterfaces() {
 		if interfaceConfig == nil {
 			return nil, fmt.Errorf("interface %d config is nil", idx)
 		}
-		if interfaceConfig.GetIpv6InterfaceConfig() != nil {
-			return nil, fmt.Errorf("interface %d IPv6 configuration is not supported", idx)
+		if interfaceConfig.GetFunctionType() != corev1.InterfaceFunctionType_PHYSICAL_FUNCTION {
+			continue
 		}
-
-		ifc := siteInstanceInterface{}
-		input := &ifc.input
-		input.IsPhysical = interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
-		input.RequestedIpAddress = interfaceConfig.IpAddress
-		input.Status = cdbm.InterfaceStatusPending
-		if interfaceConfig.Device != nil {
-			input.Device = interfaceConfig.Device
-			input.DeviceInstance = cwutil.GetPtr(int(interfaceConfig.GetDeviceInstance()))
+		if interfaceConfig.Device != nil && interfaceConfig.GetDeviceInstance() == 0 {
+			primary = interfaceConfig
+			break
 		}
-		if !input.IsPhysical && interfaceConfig.VirtualFunctionId != nil {
-			input.VirtualFunctionID = cwutil.GetPtr(int(interfaceConfig.GetVirtualFunctionId()))
+		if primary == nil {
+			primary = interfaceConfig
 		}
-		// Inventory reconciliation keys device-bound virtual functions by their ID.
-		if input.Device != nil && !input.IsPhysical && input.VirtualFunctionID == nil {
-			return nil, fmt.Errorf("interface %d is a device-bound virtual function without a virtual function ID", idx)
-		}
-		if interfaceConfig.GetRoutingProfile() != nil {
-			input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
-			input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
-		}
-
-		var networkID string
-		switch networkDetails := interfaceConfig.GetNetworkDetails().(type) {
-		case *corev1.InstanceInterfaceConfig_SegmentId:
-			networkID = networkDetails.SegmentId.GetValue()
-			id, err := uuid.Parse(networkID)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse Interface %d Segment ID, not a valid UUID %s", idx, networkID)
-			}
-			ifc.segmentID = &id
-		case *corev1.InstanceInterfaceConfig_VpcPrefixId:
-			networkID = networkDetails.VpcPrefixId.GetValue()
-			id, err := uuid.Parse(networkID)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse Interface %d VPC Prefix ID, not a valid UUID %s", idx, networkID)
-			}
-			input.VpcPrefixID = &id
-		case *corev1.InstanceInterfaceConfig_Vpc:
-			networkID = networkDetails.Vpc.GetVpcId().GetValue()
-			id, err := uuid.Parse(networkID)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse Interface %d VPC ID, not a valid UUID %s", idx, networkID)
-			}
-			var familyMode cdbm.InterfaceVpcIPFamilyMode
-			switch networkDetails.Vpc.GetFamilyMode() {
-			case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY:
-				familyMode = cdbm.InterfaceVpcIPFamilyModeIPv4Only
-			case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV6_ONLY:
-				familyMode = cdbm.InterfaceVpcIPFamilyModeIPv6Only
-			case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK:
-				familyMode = cdbm.InterfaceVpcIPFamilyModeDualStack
-			default:
-				return nil, fmt.Errorf("interface %d has unsupported VPC IP family mode %s", idx, networkDetails.Vpc.GetFamilyMode())
-			}
-			ifc.controllerVpcID = &id
-			input.VpcIPFamilyMode = &familyMode
-		case nil:
-			// Older Site Controllers report Subnet Interfaces only through the legacy field.
-			networkID = interfaceConfig.GetNetworkSegmentId().GetValue()
-			id, err := uuid.Parse(networkID)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse Interface %d Network Segment ID, not a valid UUID %s", idx, networkID)
-			}
-			ifc.segmentID = &id
-		default:
-			return nil, fmt.Errorf("interface %d has unsupported network details", idx)
-		}
-
-		// Recovery inserts the Interfaces before inventory reconciles their status.
-		// Do not create rows that inventory cannot distinguish by its matching key.
-		key := siteInterfaceKey(interfaceConfig)
-		previous, exists := interfaceIndices[key]
-		if exists {
-			return nil, fmt.Errorf("interfaces %d and %d share a reconciliation key", previous, idx)
-		}
-		interfaceIndices[key] = idx
-		result.interfaces = append(result.interfaces, ifc)
+	}
+	// REST requires a physical Interface only for VPC Prefix and VPC selection Interfaces.
+	if primary == nil {
+		primary = network.GetInterfaces()[0]
 	}
 
-	return result, nil
+	ifc, err := siteInterfaceFromProto(primary)
+	if err != nil {
+		return nil, fmt.Errorf("primary Interface: %w", err)
+	}
+	return &siteInstanceNetwork{primary: ifc}, nil
 }
 
 // createOrUpdateInstanceFromSite creates a REST Instance from Site inventory, or undeletes
-// a matching soft-deleted row, and assigns its Machine. Ethernet Interfaces and SSH Key
-// Group associations are recreated from the Site config. After commit, UpdateInstancesInDB
-// reconciles Ethernet status and recovers InfiniBand, NVLink, and SpectrumX children, which
-// can be retried independently when their dependencies arrive in REST. Returns nil when
-// skipped or on failure.
+// a matching soft-deleted row, and assigns its Machine. SSH Key Group associations are
+// recreated from the Site config. After commit, UpdateInstancesInDB recovers the Ethernet,
+// InfiniBand, NVLink, and SpectrumX children, and retries each one independently when its
+// dependencies arrive in REST. Returns nil when skipped or on failure.
 func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
@@ -2804,92 +2775,38 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			}
 		}
 
-		// Every Interface must resolve to the Instance's single VPC.
+		// The automatic network or the primary Interface decides the Instance VPC.
 		vpcDAO := cdbm.NewVpcDAO(mi.dbSession)
-		getVpcByControllerID := func(controllerVpcID uuid.UUID) (*cdbm.Vpc, error) {
-			vpcs, _, verr := vpcDAO.GetAll(ctx, tx, cdbm.VpcFilterInput{
-				ControllerVpcIDs: []uuid.UUID{controllerVpcID}, SiteIDs: []uuid.UUID{site.ID},
-			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
-			if verr != nil || len(vpcs) == 0 {
-				return nil, verr
-			}
-			return &vpcs[0], nil
-		}
-
 		var vpc *cdbm.Vpc
 		if network.autoControllerVpcID != nil {
-			vpc, serr = getVpcByControllerID(*network.autoControllerVpcID)
-			if serr != nil {
-				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC, DB error: %w", serr)
+			vpcs, _, verr := vpcDAO.GetAll(ctx, tx, cdbm.VpcFilterInput{
+				ControllerVpcIDs: []uuid.UUID{*network.autoControllerVpcID}, SiteIDs: []uuid.UUID{site.ID},
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+			if verr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC, DB error: %w", verr)
 			}
-			if vpc == nil {
+			if len(vpcs) == 0 {
 				// The VPC inventory activity will create a missing VPC, so retry next inventory.
 				logger.Warn().Msgf("unable to create Instance found on Site: no VPC was found for Controller ID: %s", network.autoControllerVpcID)
 				return nil, nil
 			}
-		}
-
-		for i := range network.interfaces {
-			ifc := &network.interfaces[i]
-			var ifcVpcID uuid.UUID
-			switch {
-			case ifc.segmentID != nil:
-				subnets, _, rerr := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
-					ControllerNetworkSegmentIDs: []uuid.UUID{*ifc.segmentID}, SiteIDs: []uuid.UUID{site.ID},
-				}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
-				if rerr != nil {
-					return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Subnet, DB error: %w", rerr)
-				}
-				if len(subnets) == 0 {
-					// The Subnet inventory activity will create a missing Subnet, so retry next inventory.
-					logger.Warn().Msgf("unable to create Instance found on Site: no Subnet was found for Segment ID: %s", ifc.segmentID)
-					return nil, nil
-				}
-				if subnets[0].TenantID != tenant.ID {
-					logger.Warn().Msgf("unable to create Instance found on Site: Subnet for Segment %s belongs to a different Tenant", ifc.segmentID)
-					return nil, nil
-				}
-				ifc.input.SubnetID = &subnets[0].ID
-				ifcVpcID = subnets[0].VpcID
-			case ifc.input.VpcPrefixID != nil:
-				vpcPrefix, rerr := cdbm.NewVpcPrefixDAO(mi.dbSession).GetByID(ctx, tx, *ifc.input.VpcPrefixID, nil)
-				if rerr != nil {
-					if errors.Is(rerr, cdb.ErrDoesNotExist) {
-						logger.Warn().Msgf("unable to create Instance found on Site: no VPC Prefix was found for ID: %s", ifc.input.VpcPrefixID)
-						return nil, nil
-					}
-					return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC Prefix, DB error: %w", rerr)
-				}
-				if vpcPrefix.SiteID != site.ID || vpcPrefix.TenantID != tenant.ID {
-					logger.Warn().Msgf("unable to create Instance found on Site: VPC Prefix %s differs in REST cache and Site record", ifc.input.VpcPrefixID)
-					return nil, nil
-				}
-				ifcVpcID = vpcPrefix.VpcID
-			default:
-				selectedVpc, rerr := getVpcByControllerID(*ifc.controllerVpcID)
-				if rerr != nil {
-					return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC, DB error: %w", rerr)
-				}
-				if selectedVpc == nil {
-					logger.Warn().Msgf("unable to create Instance found on Site: no VPC was found for Controller ID: %s", ifc.controllerVpcID)
-					return nil, nil
-				}
-				ifc.input.VpcID = &selectedVpc.ID
-				ifcVpcID = selectedVpc.ID
+			vpc = &vpcs[0]
+		} else {
+			vpcID, reason, rerr := mi.resolveSiteInterfaceNetwork(ctx, tx, site.ID, tenant.ID, network.primary)
+			if rerr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: primary Interface: %w", rerr)
 			}
-
-			if vpc == nil {
-				vpc, serr = vpcDAO.GetByID(ctx, tx, ifcVpcID, nil)
-				if serr != nil {
-					if errors.Is(serr, cdb.ErrDoesNotExist) {
-						logger.Warn().Msgf("unable to create Instance found on Site: no VPC was found for ID: %s", ifcVpcID)
-						return nil, nil
-					}
-					return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC, DB error: %w", serr)
-				}
-			} else if vpc.ID != ifcVpcID {
-				logger.Warn().Msg("unable to create Instance found on Site: Interfaces reference different VPCs")
+			if vpcID == nil {
+				logger.Warn().Msgf("unable to create Instance found on Site: primary Interface: %s", reason)
 				return nil, nil
+			}
+			vpc, serr = vpcDAO.GetByID(ctx, tx, *vpcID, nil)
+			if serr != nil {
+				if errors.Is(serr, cdb.ErrDoesNotExist) {
+					logger.Warn().Msgf("unable to create Instance found on Site: no VPC was found for ID: %s", vpcID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve VPC, DB error: %w", serr)
 			}
 		}
 
@@ -3041,18 +2958,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			}
 		}
 
-		// Deletion soft-deleted the previous children, so both paths recreate them from the Site config.
-		interfaceDAO := cdbm.NewInterfaceDAO(mi.dbSession)
-		for _, ifc := range network.interfaces {
-			input := ifc.input
-			input.InstanceID = instance.ID
-			input.CreatedBy = createdBy
-			_, serr = interfaceDAO.Create(ctx, tx, input)
-			if serr != nil {
-				return nil, fmt.Errorf("unable to create Instance found on Site: failed to create Interface, DB error: %w", serr)
-			}
-		}
-
+		// Deletion soft-deleted the previous associations, so both paths recreate them from the Site config.
 		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(mi.dbSession)
 		for _, sshKeyGroupID := range sshKeyGroupIDs {
 			_, serr = skgiaDAO.Create(ctx, tx, cdbm.SSHKeyGroupInstanceAssociationCreateInput{
