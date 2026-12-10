@@ -26,8 +26,7 @@ one row per card in saved order; an empty machine profile cell means inherit. \
 Card ordering has no selection significance.
 
 An unknown host fails. Output defaults to stdout; --output must name a new \
-file and creates it before the read, even on failure. --sort-by and --extended \
-have no effect. No configuration, readiness, or hardware is changed.",
+file and creates it before the read, even on failure. No configuration, readiness, or hardware is changed.",
     after_long_help = "\
 EXAMPLES:
 

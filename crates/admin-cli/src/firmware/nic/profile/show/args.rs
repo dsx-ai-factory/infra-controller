@@ -20,8 +20,7 @@ input; YAML output is not accepted as input. Table and CSV output has one row pe
 Keep the observed version for a later update or delete.
 
 Output defaults to stdout. --output requires a path that does not exist; the \
-file is created before the operation, even if the operation later fails. \
---sort-by and --extended have no effect.",
+file is created before the operation, even if the operation later fails.",
     after_long_help = "\
 EXAMPLES:
 

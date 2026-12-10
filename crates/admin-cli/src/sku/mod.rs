@@ -35,6 +35,7 @@ use crate::cfg::dispatch::Dispatch;
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum Cmd {
     #[clap(about = "Show SKU information", visible_alias = "s")]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Show(show::Args),
     #[clap(about = "Show what machines are assigned a SKU")]
     ShowMachines(show_machines::Args),
@@ -42,6 +43,7 @@ pub(crate) enum Cmd {
         about = "Generate SKU information from an existing machine",
         visible_alias = "g"
     )]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Generate(generate::Args),
     #[clap(about = "Create SKUs from a file", visible_alias = "c")]
     Create(create::Args),

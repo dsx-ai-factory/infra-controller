@@ -11,8 +11,7 @@ quarantine. Prevents any network access on the host machine
 
 ```text
 nico-admin-cli managed-host quarantine on <--host>
-<--reason> [--extended] [--sort-by]
-[-h|--help]
+<--reason> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -29,24 +28,6 @@ Managed Host ID
 `--reason <REASON>`
 
 Reason for quarantining this host
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

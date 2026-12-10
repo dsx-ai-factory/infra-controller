@@ -9,15 +9,26 @@ nico-admin-cli-instance-show - Display instance information
 ## SYNOPSIS
 
 ```text
-nico-admin-cli instance show [-e|--extrainfo]
-[-t|--tenant-org-id] [-v|--vpc-id]
-[--label-key] [--label-value] [--instance-type-id]
-[--extended] [--sort-by] [-h|--help] [ID]
+nico-admin-cli instance show [OPTIONS] [ID]
 ```
 
 ## DESCRIPTION
 
-Display instance information
+Display instance information. A single instance includes its extension
+services, desired service VPCs, attachment IDs, and deployment status.
+RUNNING reflects the deployment Core observed. For Helm services without
+service interfaces, RUNNING means Core observed placement on each target
+DPU. With service interfaces, RUNNING also requires current DPU network
+acknowledgement and converged DPF ServiceChain evidence for every
+endpoint on its retained Node. Verify workload health and traffic
+separately. For IPv4 service interfaces, also verify DHCP leases
+separately. Service VPC IDs can be blank for services without a desired
+VPC, including terminating attachments. Config Status shows Removing
+when Core marks an attachment as removed, even if its last observed
+Deployment Status is RUNNING. Attachment ID and both status columns can
+be blank if the response has no status for the service, and legacy
+attachments can lack an ID. For a retained VPC selection during cleanup,
+use extension-service show-instances.
 
 ## OPTIONS
 
@@ -43,17 +54,9 @@ The value of label instance to query
 
 The instance type ID to query.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--sort-by <SORT_BY> [default: primary-id]`
 
-Sort output by specified field
+Sort list output by the specified field
 
 *Possible values:*
 

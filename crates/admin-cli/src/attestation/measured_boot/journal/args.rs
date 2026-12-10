@@ -42,17 +42,33 @@ use crate::errors::CarbideCliError;
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum CmdJournal {
     #[clap(about = "Delete a journal entry.", visible_alias = "d")]
+    #[command(
+        long_about = "Delete a journal entry. In JSON, YAML, and table output, --extended adds profile_id and bundle_id to each journal entry. The table also includes report_id with --extended.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Delete(Delete),
 
     #[clap(about = "Show a journal entry by ID, or all.", visible_alias = "s")]
+    #[command(
+        long_about = "Show one or all journal entries. In JSON, YAML, and table output, --extended adds profile_id and bundle_id to each journal entry. When showing one entry by ID, --extended also adds report_id to its table.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Show(Show),
 
     #[clap(about = "List all journal IDs and machines.", visible_alias = "l")]
+    #[command(
+        long_about = "List journal entries. In JSON, YAML, and table output, --extended adds profile_id and bundle_id to each journal entry.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     List(List),
 
     #[clap(
         about = "Promote a journal entry report to a bundle.",
         visible_alias = "p"
+    )]
+    #[command(
+        long_about = "Promote a journal entry's report to a bundle. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
     )]
     Promote(Promote),
 }
