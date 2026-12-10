@@ -251,6 +251,13 @@ test("base-container decisions preserve event-specific rebuild requests", async 
       field: "script", indent: 12,
     }),
   );
+  const lookupReleaseTarget = new AsyncFunction(
+    "github", "context", "core",
+    readWorkflowScript({
+      workflow: "ci.yaml", section: "      - name: check if PR targets release",
+      field: "script", indent: 12,
+    }),
+  );
   const baseImages = [
     "build-container-x86_64",
     "runtime-container-x86_64",
@@ -274,6 +281,14 @@ test("base-container decisions preserve event-specific rebuild requests", async 
       name: "dispatch targeting release/v2.5 without override", eventName: "workflow_dispatch",
       eventMessage: "", capturedMessage: "Update source code", rebuild: false,
       baseRef: "release/v2.5", reuseTag: "v2.5-latest",
+    },
+    {
+      name: "push targeting release/v2.5 uses the release artifact tag", eventName: "push",
+      eventMessage: "", rebuild: false, baseRef: "release/v2.5", reuseTag: "v2.5-latest",
+    },
+    {
+      name: "push falls back to latest when the PR lookup fails", eventName: "push",
+      eventMessage: "", rebuild: false, baseRef: "release/v2.5", prLookupFails: true,
     },
     // Push overrides must keep working without consulting Git for another message.
     {
@@ -311,18 +326,36 @@ test("base-container decisions preserve event-specific rebuild requests", async 
   ];
   for (const scenario of cases) {
     await t.test(scenario.name, async (t) => {
-      const dispatchOutputs = {};
+      const prOutputs = {};
       if (scenario.baseRef) {
-        await validateDispatch(
-          githubFor({ baseRef: scenario.baseRef }),
-          { ref: "refs/heads/pull-request/123", sha: currentSha, repo: { owner: request.owner, repo: request.repo } },
-          { setOutput: (name, value) => { dispatchOutputs[name] = value; } },
-          { env: { EXPECTED_SHA: currentSha, COMMENT_ID: String(request.commentId) } },
-          (modulePath) => {
-            assert.equal(modulePath, "./.github/ci/pr_push.cjs");
-            return { authorizePush };
-          },
-        );
+        const github = githubFor({ baseRef: scenario.baseRef });
+        const context = {
+          ref: "refs/heads/pull-request/123",
+          sha: currentSha,
+          repo: { owner: request.owner, repo: request.repo },
+        };
+        const warnings = [];
+        const core = {
+          setOutput: (name, value) => { prOutputs[name] = value; },
+          warning: (message) => warnings.push(message),
+        };
+        if (scenario.prLookupFails) {
+          github.rest.pulls.get = async () => { throw new Error("GitHub unavailable"); };
+        }
+
+        if (scenario.eventName === "push") {
+          await lookupReleaseTarget(github, context, core);
+        } else {
+          await validateDispatch(
+            github, context, core,
+            { env: { EXPECTED_SHA: currentSha, COMMENT_ID: String(request.commentId) } },
+            (modulePath) => {
+              assert.equal(modulePath, "./.github/ci/pr_push.cjs");
+              return { authorizePush };
+            },
+          );
+        }
+        assert.equal(warnings.length, scenario.prLookupFails ? 1 : 0);
       }
 
       const rebuildRequest = runWorkflowScript(t, {
@@ -365,7 +398,7 @@ test("base-container decisions preserve event-specific rebuild requests", async 
           TARGET_REGISTRY: targetRegistry, SOURCE_REGISTRY: sourceRegistry,
           VERSION: version, GITHUB_SHA: currentSha, CAN_PUBLISH_BASES: "true",
           GITHUB_REF: ref, TRUSTED_PUBLISH: String(trustedPublish), FORCE_REBUILD: forceRebuild,
-          RELEASE_PR: String(dispatchOutputs.release_pr ?? ""),
+          RELEASE_PR: String(prOutputs.release_pr ?? ""),
           BUILD_CONTAINER_X86_64_REF: `${sourceRegistry}/build-container-x86_64@${digest}`,
           RUNTIME_CONTAINER_X86_64_REF: `${sourceRegistry}/runtime-container-x86_64@${digest}`,
           RUNTIME_CONTAINER_AARCH64_REF: `${sourceRegistry}/runtime-container-aarch64@${digest}`,
