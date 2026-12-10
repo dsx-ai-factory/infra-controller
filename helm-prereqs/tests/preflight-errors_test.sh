@@ -118,9 +118,12 @@ fi
 
 # Run the actual setup prefix through its preflight source line in a temporary
 # script directory. The stub preflight supplies the real output section with
-# one ordinary error; kubectl is stubbed because the prefix checks for the
-# retired Flow manager workload before sourcing preflight.
+# one ordinary error. The prefix requires kubectl, helm, and jq and runs the
+# Flow manager and ESO upgrade guards before sourcing preflight, so the stubs
+# report no Flow workload and no external-secrets or nico-prereqs release, and
+# the real helmfile.yaml supplies the ESO chart version.
 mkdir -p "${TEST_TMP_DIR}/setup/bin"
+cp "${SCRIPT_DIR}/../helmfile.yaml" "${TEST_TMP_DIR}/setup/helmfile.yaml"
 awk '
     { print }
     /source "\$\{SCRIPT_DIR\}\/preflight.sh"/ { exit }
@@ -144,7 +147,22 @@ if [[ "${1:-}" != "get" ]]; then
 fi
 exit 0
 KUBECTL_STUB
-chmod +x "${TEST_TMP_DIR}/setup/bin/kubectl"
+cat > "${TEST_TMP_DIR}/setup/bin/helm" <<'HELM_STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" != "list" ]]; then
+    echo "unexpected helm operation: $*" >&2
+    exit 42
+fi
+printf '[]\n'
+HELM_STUB
+# Every query runs against the empty helm list, where each filter yields "".
+cat > "${TEST_TMP_DIR}/setup/bin/jq" <<'JQ_STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+printf '\n'
+JQ_STUB
+chmod +x "${TEST_TMP_DIR}/setup/bin/kubectl" "${TEST_TMP_DIR}/setup/bin/helm" \
+    "${TEST_TMP_DIR}/setup/bin/jq"
 export TEST_SUMMARY_FILE="${TEST_TMP_DIR}/output.sh"
 export TEST_INSTALL_MARKER="${TEST_TMP_DIR}/setup/install-reached"
 
