@@ -178,6 +178,11 @@ pub struct Config {
     /// Native libvirt keeps the running configuration across a restart; leave this
     /// unset for it.
     pub restart_loads_persistent_definition: bool,
+    /// Deadline for a command that changes virtual media, in place of the 30-second
+    /// deadline of other commands. A connection that imports the image when it is
+    /// inserted, instead of opening it in place, can need longer for a large image.
+    /// `None` keeps the 30-second deadline.
+    pub virtual_media_timeout: Option<Duration>,
 }
 
 /// Backend handle that sends operations to one sequential libvirt actor.
@@ -186,7 +191,8 @@ pub struct Config {
 /// Power observations are published to Redfish, initially Off, updated at actor startup,
 /// after power commands and refresh notifications, and by polling with a five-second
 /// delay after each attempt. Actor work can delay polling; each virsh attempt has a 30-second
-/// deadline and up to five seconds of cleanup. Failed or unrecognized observations retain the last state.
+/// deadline, or the configured virtual media deadline for a media change, and up to five
+/// seconds of cleanup. Failed or unrecognized observations retain the last state.
 /// Power commands wait up to 40 seconds for the first recognized domain observation
 /// before validation, then return once enqueued. Expiry returns an internal error
 /// without enqueueing. Backend exit closes the readiness channel, and the caller
@@ -421,6 +427,10 @@ impl LibvirtBackend {
             path: &self.config.virsh_path,
             uri: &self.config.uri,
             domain: &self.config.domain,
+            media_timeout: self
+                .config
+                .virtual_media_timeout
+                .unwrap_or(VIRSH_COMMAND_TIMEOUT),
         }
     }
 
