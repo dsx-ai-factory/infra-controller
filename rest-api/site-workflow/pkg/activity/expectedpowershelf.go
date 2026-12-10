@@ -6,13 +6,13 @@ package activity
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	tClient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -23,13 +23,10 @@ import (
 
 // ManageExpectedPowerShelfInventory is an activity wrapper for Expected Power Shelf inventory collection and publishing
 type ManageExpectedPowerShelfInventory struct {
-	siteID                uuid.UUID
-	coreGrpcAtomicClient  *cclient.CoreGrpcAtomicClient
-	temporalPublishClient tClient.Client
-	temporalPublishQueue  string
-	cloudPageSize         int
+	config ManageInventoryConfig
 }
 
+// linkedExpectedPowerShelfInfo pairs an Expected Power Shelf with its linked record, so both are published on the same page
 type linkedExpectedPowerShelfInfo struct {
 	expectedPowerShelf       *corev1.ExpectedPowerShelf
 	linkedExpectedPowerShelf *corev1.LinkedExpectedPowerShelf
@@ -40,165 +37,76 @@ func (mepsi *ManageExpectedPowerShelfInventory) DiscoverExpectedPowerShelfInvent
 	logger := log.With().Str("Activity", "DiscoverExpectedPowerShelfInventory").Logger()
 	logger.Info().Msg("Starting activity")
 
-	// Define workflow options
-	workflowOptions := tClient.StartWorkflowOptions{
-		ID:        "update-expectedpowershelf-inventory-" + mepsi.siteID.String(),
-		TaskQueue: mepsi.temporalPublishQueue,
+	inventoryImpl := manageInventoryImpl[string, linkedExpectedPowerShelfInfo, *corev1.ExpectedPowerShelfInventory]{
+		itemType:               "ExpectedPowerShelf",
+		config:                 mepsi.config,
+		internalFindIDs:        expectedPowerShelfFindIDs,
+		internalFindByIDs:      expectedPowerShelfFindByIDs,
+		internalPagedInventory: expectedPowerShelfPagedInventory,
+		internalFindFallback: func(ctx context.Context, grpcClient *cclient.CoreGrpcClient) ([]string, []linkedExpectedPowerShelfInfo, error) {
+			return expectedPowerShelfFindFallback(ctx, &logger, grpcClient)
+		},
 	}
+	return inventoryImpl.CollectAndPublishInventory(ctx, &logger)
+}
 
-	// Get Site Controller gRPC client
-	grpcClient := mepsi.coreGrpcAtomicClient.GetClient()
-	if grpcClient == nil {
-		return cclient.ErrCoreGrpcClientNotConnected
-	}
+// Core has no paged find API for Expected Power Shelves, so the ID-based collection path is
+// unimplemented and collection goes through the fallback.
+func expectedPowerShelfFindIDs(ctx context.Context, grpcClient *cclient.CoreGrpcClient) ([]string, error) {
+	return nil, status.Error(codes.Unimplemented, "")
+}
+
+func expectedPowerShelfFindByIDs(ctx context.Context, grpcClient *cclient.CoreGrpcClient, ids []string) ([]linkedExpectedPowerShelfInfo, error) {
+	return nil, status.Error(codes.Unimplemented, "")
+}
+
+// expectedPowerShelfFindFallback returns every Expected Power Shelf on the Site paired with its linked record.
+// A record without an ID is left out of both results, so the two stay the same length.
+func expectedPowerShelfFindFallback(ctx context.Context, logger *zerolog.Logger, grpcClient *cclient.CoreGrpcClient) ([]string, []linkedExpectedPowerShelfInfo, error) {
 	grpcServiceClient := grpcClient.GrpcServiceClient()
 
 	// Call GetAllExpectedPowerShelves to get full list of ExpectedPowerShelves on Site
 	epsList, err := grpcServiceClient.GetAllExpectedPowerShelves(ctx, &emptypb.Empty{})
 	if err != nil {
 		logger.Warn().Err(err).Msg("Failed to retrieve ExpectedPowerShelves using Core gRPC API")
-
-		// Error encountered before we've published anything, report inventory collection error to Cloud
-		inventory := &corev1.ExpectedPowerShelfInventory{
-			Timestamp: &timestamppb.Timestamp{
-				Seconds: time.Now().Unix(),
-			},
-			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_FAILED,
-			StatusMsg:       err.Error(),
-		}
-
-		_, serr := mepsi.temporalPublishClient.ExecuteWorkflow(context.Background(), workflowOptions, "UpdateExpectedPowerShelfInventory", mepsi.siteID, inventory)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("Failed to publish ExpectedPowerShelf inventory error to Cloud")
-			return serr
-		}
-		return err
+		return nil, nil, err
 	}
 
 	// Call GetAllExpectedPowerShelvesLinked to get linked Power Shelf IDs
-	linkedList, lerr := grpcServiceClient.GetAllExpectedPowerShelvesLinked(ctx, &emptypb.Empty{})
-	if lerr != nil {
-		logger.Warn().Err(lerr).Msg("Failed to retrieve linked Power Shelf IDs using Core gRPC API")
-
-		// Fatal error - report inventory collection error to Cloud
-		inventory := &corev1.ExpectedPowerShelfInventory{
-			Timestamp: &timestamppb.Timestamp{
-				Seconds: time.Now().Unix(),
-			},
-			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_FAILED,
-			StatusMsg:       lerr.Error(),
-		}
-
-		_, serr := mepsi.temporalPublishClient.ExecuteWorkflow(context.Background(), workflowOptions, "UpdateExpectedPowerShelfInventory", mepsi.siteID, inventory)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("Failed to publish ExpectedPowerShelf inventory error to Cloud")
-			return serr
-		}
-		return lerr
+	linkedList, err := grpcServiceClient.GetAllExpectedPowerShelvesLinked(ctx, &emptypb.Empty{})
+	if err != nil {
+		logger.Warn().Err(err).Msg("Failed to retrieve linked Power Shelf IDs using Core gRPC API")
+		return nil, nil, err
 	}
 
-	// LinkedExpectedPowerShelf data is missing ExpectedPowerShelf ID so we build an intermediate map using MAC address
+	// Linked records are paired with their Expected Power Shelf by BMC MAC address
 	linkedPowerShelvesByKey := make(map[string]*corev1.LinkedExpectedPowerShelf)
-	for _, linked := range linkedList.ExpectedPowerShelves {
+	for _, linked := range linkedList.GetExpectedPowerShelves() {
 		linkedPowerShelvesByKey[linked.BmcMacAddress] = linked
 	}
 
-	// Build list of ExpectedPowerShelf paired with LinkedExpectedPowerShelf
-	linkedExpectedPowerShelvesInfo := []linkedExpectedPowerShelfInfo{}
-	allExpectedPowerShelfIDs := []string{}
-	for _, eps := range epsList.ExpectedPowerShelves {
+	ids := []string{}
+	items := []linkedExpectedPowerShelfInfo{}
+	for _, eps := range epsList.GetExpectedPowerShelves() {
 		// Discard records without ID
 		if eps.ExpectedPowerShelfId == nil || eps.ExpectedPowerShelfId.Value == "" {
 			logger.Warn().Str("MAC", eps.BmcMacAddress).Str("Serial", eps.ShelfSerialNumber).Msg("Discarding ExpectedPowerShelf without ID")
 			continue
 		}
-		allExpectedPowerShelfIDs = append(allExpectedPowerShelfIDs, eps.ExpectedPowerShelfId.Value)
-		// Find matching LinkedPowerShelf record by MAC address if it exists
-		linked := linkedPowerShelvesByKey[eps.BmcMacAddress]
-		linkedExpectedPowerShelvesInfo = append(linkedExpectedPowerShelvesInfo, linkedExpectedPowerShelfInfo{
+		ids = append(ids, eps.ExpectedPowerShelfId.Value)
+		items = append(items, linkedExpectedPowerShelfInfo{
 			expectedPowerShelf:       eps,
-			linkedExpectedPowerShelf: linked,
+			linkedExpectedPowerShelf: linkedPowerShelvesByKey[eps.BmcMacAddress],
 		})
 	}
-	totalCount := len(linkedExpectedPowerShelvesInfo)
 
-	logger.Info().Int("ExpectedPowerShelf Count", totalCount).Msg("Built ExpectedPowerShelf list")
-
-	if totalCount == 0 {
-		inventoryPage := getPagedExpectedPowerShelfInventory([]linkedExpectedPowerShelfInfo{}, allExpectedPowerShelfIDs, totalCount, 1, mepsi.cloudPageSize, corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, "No ExpectedPowerShelves reported by Site Controller")
-
-		_, serr := mepsi.temporalPublishClient.ExecuteWorkflow(context.Background(), workflowOptions, "UpdateExpectedPowerShelfInventory", mepsi.siteID, inventoryPage)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("Failed to publish ExpectedPowerShelf inventory to Cloud")
-			return serr
-		}
-		return nil
-	}
-
-	// Calculate total pages needed for Cloud
-	totalCloudPages := totalCount / mepsi.cloudPageSize
-	if totalCount%mepsi.cloudPageSize > 0 {
-		totalCloudPages++
-	}
-
-	// Publish ExpectedPowerShelf inventory to Cloud in separate chunks
-	for cloudPage := 1; cloudPage <= totalCloudPages; cloudPage++ {
-		startIndex := (cloudPage - 1) * mepsi.cloudPageSize
-		endIndex := startIndex + mepsi.cloudPageSize
-		if endIndex > totalCount {
-			endIndex = totalCount
-		}
-
-		pagedWorkflowOptions := tClient.StartWorkflowOptions{
-			ID:        fmt.Sprintf("%v-%v", workflowOptions.ID, cloudPage),
-			TaskQueue: workflowOptions.TaskQueue,
-		}
-
-		// Create an inventory page with the subset of ExpectedPowerShelves
-		// Slice the list directly for this page
-		pagedInfo := linkedExpectedPowerShelvesInfo[startIndex:endIndex]
-		inventoryPage := getPagedExpectedPowerShelfInventory(
-			pagedInfo,
-			allExpectedPowerShelfIDs,
-			totalCount,
-			cloudPage,
-			mepsi.cloudPageSize,
-			corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
-			"Successfully retrieved ExpectedPowerShelves from Site Controller",
-		)
-
-		logger.Info().Msgf("Publishing ExpectedPowerShelf inventory page %d to Cloud", cloudPage)
-
-		_, serr := mepsi.temporalPublishClient.ExecuteWorkflow(context.Background(), pagedWorkflowOptions, "UpdateExpectedPowerShelfInventory", mepsi.siteID, inventoryPage)
-		if serr != nil {
-			logger.Error().Err(serr).Int("Cloud Page", cloudPage).Msg("Failed to publish ExpectedPowerShelf inventory to Cloud")
-			return serr
-		}
-	}
-
-	return nil
+	return ids, items, nil
 }
 
-// getPagedExpectedPowerShelfInventory returns a subset of ExpectedPowerShelfInventory for a given page
-func getPagedExpectedPowerShelfInventory(
-	pagedInfo []linkedExpectedPowerShelfInfo,
-	allExpectedPowerShelfIDs []string,
-	totalCount int,
-	page int,
-	pageSize int,
-	status corev1.InventoryStatus,
-	statusMessage string,
-) *corev1.ExpectedPowerShelfInventory {
-	totalPages := totalCount / pageSize
-	if totalCount%pageSize > 0 {
-		totalPages++
-	}
-
-	// Build lists for this page from the sliced info list
-	pagedExpectedPowerShelves := make([]*corev1.ExpectedPowerShelf, 0, len(pagedInfo))
-	pagedLinkedPowerShelves := make([]*corev1.LinkedExpectedPowerShelf, 0, len(pagedInfo))
-
-	for _, info := range pagedInfo {
+func expectedPowerShelfPagedInventory(allItemIDs []string, pagedItems []linkedExpectedPowerShelfInfo, input *pagedInventoryInput) *corev1.ExpectedPowerShelfInventory {
+	pagedExpectedPowerShelves := make([]*corev1.ExpectedPowerShelf, 0, len(pagedItems))
+	pagedLinkedPowerShelves := make([]*corev1.LinkedExpectedPowerShelf, 0, len(pagedItems))
+	for _, info := range pagedItems {
 		pagedExpectedPowerShelves = append(pagedExpectedPowerShelves, info.expectedPowerShelf)
 		// Only add LinkedExpectedPowerShelf if it exists (it may be nil if no match was found)
 		if info.linkedExpectedPowerShelf != nil {
@@ -207,34 +115,26 @@ func getPagedExpectedPowerShelfInventory(
 	}
 
 	// Create an inventory page with the subset of ExpectedPowerShelves and matching LinkedPowerShelves
-	inventoryPage := &corev1.ExpectedPowerShelfInventory{
+	inventory := &corev1.ExpectedPowerShelfInventory{
 		ExpectedPowerShelves: pagedExpectedPowerShelves,
 		LinkedPowerShelves:   pagedLinkedPowerShelves,
 		Timestamp: &timestamppb.Timestamp{
 			Seconds: time.Now().Unix(),
 		},
-		InventoryStatus: status,
-		StatusMsg:       statusMessage,
-		InventoryPage: &corev1.InventoryPage{
-			TotalPages:  int32(totalPages),
-			CurrentPage: int32(page),
-			PageSize:    int32(pageSize),
-			TotalItems:  int32(totalCount),
-			ItemIds:     itemIDsForPage(page, totalPages, allExpectedPowerShelfIDs),
-		},
+		InventoryStatus: input.status,
+		StatusMsg:       input.statusMessage,
+		InventoryPage:   input.buildPage(),
 	}
-
-	return inventoryPage
+	if inventory.InventoryPage != nil {
+		inventory.InventoryPage.ItemIds = allItemIDs
+	}
+	return inventory
 }
 
 // NewManageExpectedPowerShelfInventory returns a ManageInventory implementation for Expected Power Shelf activity
-func NewManageExpectedPowerShelfInventory(siteID uuid.UUID, coreGrpcAtomicClient *cclient.CoreGrpcAtomicClient, temporalPublishClient tClient.Client, temporalPublishQueue string, cloudPageSize int) ManageExpectedPowerShelfInventory {
+func NewManageExpectedPowerShelfInventory(config ManageInventoryConfig) ManageExpectedPowerShelfInventory {
 	return ManageExpectedPowerShelfInventory{
-		siteID:                siteID,
-		coreGrpcAtomicClient:  coreGrpcAtomicClient,
-		temporalPublishClient: temporalPublishClient,
-		temporalPublishQueue:  temporalPublishQueue,
-		cloudPageSize:         cloudPageSize,
+		config: config,
 	}
 }
 

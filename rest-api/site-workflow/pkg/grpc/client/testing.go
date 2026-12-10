@@ -49,6 +49,12 @@ const (
 	MockDropInstancesPerPage
 	// MockSiteFabricPrefixes supplies the mock Core runtime configuration.
 	MockSiteFabricPrefixes
+	// MockExpectedMachinePadBytes controls padding added to mock Expected Machine responses.
+	MockExpectedMachinePadBytes
+	// MockExpectedItemsWithoutID sets how many mock Expected Machines, Switches, or Power Shelves lack an ID.
+	MockExpectedItemsWithoutID
+	// MockExpectedMachinesLinkedError injects an error from the mock linked Expected Machine call only.
+	MockExpectedMachinesLinkedError
 )
 
 // mockSitePrefixContextKey isolates SitePrefix fixtures from other mock settings.
@@ -1255,19 +1261,35 @@ func (mcgsc *MockCoreGrpcServiceClient) GetAllExpectedMachines(ctx context.Conte
 
 	out := &corev1.ExpectedMachineList{}
 
+	// Inflates every Expected Machine so a published inventory page can outgrow the Temporal blob budget.
+	var metadata *corev1.Metadata
+	padBytes, _ := ctx.Value(MockExpectedMachinePadBytes).(int)
+	if padBytes > 0 {
+		metadata = &corev1.Metadata{Description: strings.Repeat("a", padBytes)}
+	}
+
+	// Stands in for records Core returns without an ID.
+	withoutID, _ := ctx.Value(MockExpectedItemsWithoutID).(int)
+
 	// we generate predictable unique IDs and values
 	count, ok := ctx.Value(MockWantCount).(int)
 	if ok {
 		mac, _ := net.ParseMAC("02:00:00:00:00:00")
-		for range count {
+		for i := range count {
 			// Create a 16-byte array for UUID from MAC address (6 bytes) + padding
 			var uuidBytes [16]byte
 			copy(uuidBytes[:6], mac)
 			emID, _ := uuid.FromBytes(uuidBytes[:])
-			out.ExpectedMachines = append(out.ExpectedMachines, &corev1.ExpectedMachine{
+			em := &corev1.ExpectedMachine{
 				Id:                  &corev1.UUID{Value: emID.String()},
 				BmcMacAddress:       mac.String(),
-				ChassisSerialNumber: "serial-" + mac.String()})
+				ChassisSerialNumber: "serial-" + mac.String(),
+				Metadata:            metadata,
+			}
+			if i < withoutID {
+				em.Id = nil
+			}
+			out.ExpectedMachines = append(out.ExpectedMachines, em)
 			incrementMAC(mac)
 		}
 	}
@@ -1289,6 +1311,12 @@ func (mcgsc *MockCoreGrpcServiceClient) GetAllExpectedMachinesLinked(ctx context
 		if status.Code(err) == codes.Internal {
 			return nil, status.Error(codes.Internal, "failed to retrieve linked expected machines")
 		}
+	}
+
+	// Fails this call alone, so GetAllExpectedMachines still succeeds.
+	linkedErr, ok := ctx.Value(MockExpectedMachinesLinkedError).(error)
+	if ok {
+		return nil, linkedErr
 	}
 
 	out := &corev1.LinkedExpectedMachineList{}
@@ -1362,17 +1390,25 @@ func (mcgsc *MockCoreGrpcServiceClient) GetAllExpectedPowerShelves(ctx context.C
 
 	out := &corev1.ExpectedPowerShelfList{}
 
+	// Stands in for records Core returns without an ID.
+	withoutID, _ := ctx.Value(MockExpectedItemsWithoutID).(int)
+
 	count, ok := ctx.Value(MockWantCount).(int)
 	if ok {
 		mac, _ := net.ParseMAC("02:00:00:00:00:00")
-		for range count {
+		for i := range count {
 			var uuidBytes [16]byte
 			copy(uuidBytes[:6], mac)
 			epsID, _ := uuid.FromBytes(uuidBytes[:])
-			out.ExpectedPowerShelves = append(out.ExpectedPowerShelves, &corev1.ExpectedPowerShelf{
+			eps := &corev1.ExpectedPowerShelf{
 				ExpectedPowerShelfId: &corev1.UUID{Value: epsID.String()},
 				BmcMacAddress:        mac.String(),
-				ShelfSerialNumber:    "shelf-serial-" + mac.String()})
+				ShelfSerialNumber:    "shelf-serial-" + mac.String(),
+			}
+			if i < withoutID {
+				eps.ExpectedPowerShelfId = nil
+			}
+			out.ExpectedPowerShelves = append(out.ExpectedPowerShelves, eps)
 			incrementMAC(mac)
 		}
 	}
@@ -1457,17 +1493,25 @@ func (mcgsc *MockCoreGrpcServiceClient) GetAllExpectedSwitches(ctx context.Conte
 
 	out := &corev1.ExpectedSwitchList{}
 
+	// Stands in for records Core returns without an ID.
+	withoutID, _ := ctx.Value(MockExpectedItemsWithoutID).(int)
+
 	count, ok := ctx.Value(MockWantCount).(int)
 	if ok {
 		mac, _ := net.ParseMAC("02:00:00:00:00:00")
-		for range count {
+		for i := range count {
 			var uuidBytes [16]byte
 			copy(uuidBytes[:6], mac)
 			esID, _ := uuid.FromBytes(uuidBytes[:])
-			out.ExpectedSwitches = append(out.ExpectedSwitches, &corev1.ExpectedSwitch{
+			es := &corev1.ExpectedSwitch{
 				ExpectedSwitchId:   &corev1.UUID{Value: esID.String()},
 				BmcMacAddress:      mac.String(),
-				SwitchSerialNumber: "switch-serial-" + mac.String()})
+				SwitchSerialNumber: "switch-serial-" + mac.String(),
+			}
+			if i < withoutID {
+				es.ExpectedSwitchId = nil
+			}
+			out.ExpectedSwitches = append(out.ExpectedSwitches, es)
 			incrementMAC(mac)
 		}
 	}

@@ -116,7 +116,7 @@ func TestExpectedInventorySubscribersRegisterLegacyFlowActivities(t *testing.T) 
 func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 	e := elektratypes.NewElektraTypes()
 	e.Conf.Temporal.ClusterID = uuid.NewString()
-	// Not 25, so a row that wants 25 proves its publisher does not read the setting.
+	// Not 25 or 100, so a row that wants either proves its publisher does not read the setting.
 	e.Conf.Temporal.InventoryCloudPageSize = 40
 	manager, err := managers.NewInstance(e)
 	require.NoError(t, err)
@@ -144,12 +144,13 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 		{name: "Tenant", register: manager.API.Tenant.RegisterPublisher},
 		{name: "InstanceType", register: manager.API.InstanceType.RegisterPublisher},
 		{name: "NetworkSecurityGroup", register: manager.API.NetworkSecurityGroup.RegisterPublisher},
-		{name: "ExpectedMachine", register: manager.API.ExpectedMachine.RegisterPublisher},
-		{name: "ExpectedPowerShelf", register: manager.API.ExpectedPowerShelf.RegisterPublisher},
+		// Expected Machine, Expected Power Shelf, and Expected Switch stay at 100 and do not read the configured page size.
+		{name: "ExpectedMachine", register: manager.API.ExpectedMachine.RegisterPublisher, cloudWorkflow: "UpdateExpectedMachineInventory", wantPageSize: 100},
+		{name: "ExpectedPowerShelf", register: manager.API.ExpectedPowerShelf.RegisterPublisher, cloudWorkflow: "UpdateExpectedPowerShelfInventory", wantPageSize: 100},
 		// Expected Rack and Expected Rack Group stay at 25 and do not read the configured page size.
 		{name: "ExpectedRack", register: manager.API.ExpectedRack.RegisterPublisher, cloudWorkflow: "UpdateExpectedRackInventory", wantPageSize: 25},
 		{name: "ExpectedRackGroup", register: manager.API.ExpectedRackGroup.RegisterPublisher, cloudWorkflow: "UpdateExpectedRackGroupInventory", wantPageSize: 25},
-		{name: "ExpectedSwitch", register: manager.API.ExpectedSwitch.RegisterPublisher},
+		{name: "ExpectedSwitch", register: manager.API.ExpectedSwitch.RegisterPublisher, cloudWorkflow: "UpdateExpectedSwitchInventory", wantPageSize: 100},
 		{name: "SKU", register: manager.API.SKU.RegisterPublisher},
 		{name: "DpuExtensionService", register: manager.API.DpuExtensionService.RegisterPublisher},
 		{name: "NVLinkLogicalPartition", register: manager.API.NVLinkLogicalPartition.RegisterPublisher},

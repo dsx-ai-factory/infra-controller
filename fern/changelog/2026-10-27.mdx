@@ -218,7 +218,9 @@ Refer to [`Fmds`](../../docs/architecture/health/health_probe_ids.md#fmds) for e
 
 ### Site Agent scaling
 
-[PR #TBD](https://github.com/dsx-ai-factory/infra-controller/pull/TBD)
+[PR #10310](https://github.com/dsx-ai-factory/infra-controller/pull/10310)
+
+The Site Agent gets higher default resource limits, bounds on its Temporal worker, one page size setting for more inventory types, and Expected inventory pages that fit the Temporal payload limit.
 
 #### Before upgrading
 
@@ -247,3 +249,7 @@ Three environment variables change these values. The Site Agent reads them once 
 The Site Agent setting `INVENTORY_CLOUD_PAGE_SIZE` now sets the Cloud page size of every paged inventory except five. Expected Machine, Expected Switch, and Expected Power Shelf keep up to 100 items per page. Expected Rack and Expected Rack Group keep up to 25 items per page, and stay at 25 until their publishers can split a page that exceeds the Temporal payload budget. Before, only Machine and Instance inventory read it, and the other types that read it now published up to 25 items per page. The default stays `25` and the range stays `1` to `100`, so a Site that does not set the variable publishes the same pages as before.
 
 A Site that changed the value for Machines and Instances changes the page size of the other types too on upgrade. A lower value means more page workflows per cycle. A higher value also applies to Instance Type and SSH Key Group, whose Cloud activity timeouts were sized for 25 objects per page in [`inventory/options.go`](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/workflow/internal/inventory/options.go) and [`sshkeygroup/update.go`](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/workflow/pkg/workflow/sshkeygroup/update.go). Cloud retries a page that runs past its timeout once. If the retry also times out, Cloud does not finish applying that page in that cycle. Refer to [Optional environment variables](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#optional-environment-variables) for the full contract.
+
+#### Expected inventory pages fit the Temporal payload limit
+
+The Site Agent now splits an Expected Machine, Expected Switch, or Expected Power Shelf inventory page that would exceed the Temporal payload limit. When a Core read fails, each activity attempt reports the inventory status `FAILED` to Cloud once and returns the Core error. Page publishing stops at the 2-minute activity deadline. Pages still hold up to 100 items, and the change needs no configuration.
