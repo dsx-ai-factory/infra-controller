@@ -14,3 +14,15 @@ tags: ["unreleased", "deployment", "provisioning"]
 - Preserve custom lease filenames where configured and the server identity. The stock IPv4 chart has no lease volume; release tooling must provide lease retention and writer coordination before applying the guide's retained-storage backup and rollback procedure. Exercise upgrade, renewal, and rollback. Reconcile allocations made since the backup before restoring older state.
 
 Follow [Upgrade Kea to 3.0 LTS](../../docs/provisioning/kea-lts-upgrade.md) for exact configuration changes, candidate validation, AppArmor requirements, and recovery steps.
+
+### Scout boot artifacts move to Ubuntu 26.04 LTS
+
+Builds containing [PR #10216](https://github.com/dsx-ai-factory/infra-controller/pull/10216)
+use Ubuntu 26.04 LTS (Resolute) for Scout, the Scout loader, and the QCOW imager.
+Scout uses the NVIDIA HWE kernel (`linux-nvidia-hwe-26.04` on x86-64 and
+`linux-nvidia-64k-hwe-26.04` on Arm64).
+
+Before rolling out the new boot artifacts, retest any site-specific
+[discovery cloud-init snippets](../../docs/provisioning/discovery-os-cloud-init.md)
+that install packages or depend on kernel modules. Run them during a discovery
+boot with the new Scout image on each architecture where you use them.
