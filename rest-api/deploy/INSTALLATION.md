@@ -995,6 +995,18 @@ Each agent pod also reports its own bootstrap, Temporal, and Core gRPC state as 
 | `TEMPORAL_CERT_PATH` | `/etc/temporal-certs` | Path to mounted Temporal TLS certs |
 | `BOOTSTRAP_SECRET_NAME` | `site-registration` | Name of the registration Secret mounted at `/etc/sitereg`. When Cloud rotates the Temporal certificate, the Site Agent writes the new OTP to this Secret's `otp` key. The binary falls back to `bootstrap-info` when it is unset |
 
+### Site Agent resources and sizing
+
+The `nico-rest-site-agent` Helm chart defaults each Site Agent pod to requests of `100m` CPU and `128Mi` memory and limits of `1000m` CPU and `1Gi` memory, under `resources`. The chart sets `GOMEMLIMIT` in the Site Agent ConfigMap to 85 percent of `resources.limits.memory`, rounded down to whole MiB. It sets none when that limit is absent, when it is not a whole number of `Mi` or `Gi` with at most nine digits, such as `1.5Gi` or `2G`, or when the result is below 1 MiB. At the default limit, it sets `870MiB`. The Go runtime reads `GOMEMLIMIT` once, when the Site Agent starts.
+
+An `envConfig.GOMEMLIMIT` value replaces the derived value. This chart has no `extraEnv` key, so `extraEnv.GOMEMLIMIT` has no effect and gives no error. Write the value as a quoted string, for example `"1500MiB"`, or `"off"` or `""` for no limit. A `null` value counts as unset, so the chart sets the derived value. Any other value that is not a string fails the render with `envConfig.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"`. In a values file, an unquoted `off` or `false` is a boolean and an unquoted number is a number. The chart does not check a string value. Apart from `off` and the empty string, the Go runtime accepts only digits with an optional `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix. Any other string, such as `1Gi`, stops the Site Agent at startup.
+
+A change to `resources`, including a chart upgrade that changes these defaults, changes the pod template, so the pods restart. A change to `envConfig` alone, including `envConfig.GOMEMLIMIT`, does not restart the pods. It applies at their next restart. A chart upgrade that changes only the ConfigMap also applies at the next restart. One example is an upgrade that adds the derived `GOMEMLIMIT` to a release that sets both limits itself.
+
+The Kustomize base in `base/site-agent/statefulset.yaml` keeps limits of `500m` CPU and `512Mi` memory and sets no `GOMEMLIMIT`. To use the chart defaults with Kustomize, set the limits and `GOMEMLIMIT` in an overlay.
+
+Site Agent CPU and memory use at the default limits was not measured.
+
 ### Secrets mounted at runtime
 
 | Secret | Mount path | Description |

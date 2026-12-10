@@ -215,3 +215,15 @@ Until FMDS accepts the current instance configuration, the instance reports `con
 A failed push does not hold back network configuration acknowledgements or instance release. Agents that use the embedded metadata service behave as before. The change needs no configuration and applies to a DPU after its agent runs such a build.
 
 Refer to [`Fmds`](../../docs/architecture/health/health_probe_ids.md#fmds) for each case, including why a `Ready` instance does not prove that FMDS holds its metadata.
+
+### Site Agent scaling
+
+[PR #TBD](https://github.com/dsx-ai-factory/infra-controller/pull/TBD)
+
+#### Before upgrading
+
+A namespace quota on limits must allow `1000m` CPU and `1Gi` memory for each Site Agent pod. The new limits change the pod template, so the Site Agent pods restart once during the upgrade. A release that sets both `resources.limits` values itself keeps its pod template and does not restart. The `GOMEMLIMIT` derived from its memory limit then applies at each pod's next restart.
+
+#### Resource limits and GOMEMLIMIT
+
+The `nico-rest-site-agent` Helm chart now defaults each Site Agent pod to limits of `1000m` CPU and `1Gi` memory, where it set `500m` and `512Mi`. Requests stay at `100m` CPU and `128Mi` memory. The chart also sets `GOMEMLIMIT` in the Site Agent ConfigMap to 85 percent of `resources.limits.memory`, `870MiB` at the default, when that limit is a whole number of `Mi` or `Gi`. To replace the derived value, set `envConfig.GOMEMLIMIT` to a quoted string, such as `"1500MiB"`, or `"off"` for no limit. A value that is neither a string nor `null` fails the chart render. Refer to [Site Agent resources and sizing](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#site-agent-resources-and-sizing) for the full rule.

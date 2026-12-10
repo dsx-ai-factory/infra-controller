@@ -49,13 +49,17 @@ livenessProbe:
     port: http
   periodSeconds: 30
 
+# Requests and limits for each Site Agent pod. `limits.memory` also sets GOMEMLIMIT to
+# 85 percent of it, rounded down to whole MiB, only when it is a whole number of Mi or Gi.
+# `envConfig.GOMEMLIMIT` replaces that value and must be a quoted string, for example
+# "1500MiB", or "off" for no limit.
 resources:
   requests:
     memory: "128Mi"
     cpu: "100m"
   limits:
-    memory: "512Mi"
-    cpu: "500m"
+    memory: "1Gi"
+    cpu: "1000m"
 
 secrets:
   siteRegistration: site-registration
@@ -99,6 +103,8 @@ bootstrap:
     address: nico-rest-site-manager.nico-rest:8100
     tlsSecret: site-manager-tls
 
+# Free-form map of environment variable name to value, rendered into the ConfigMap the
+# Site Agent container loads. The values here are chart defaults.
 envConfig:
   DEV_MODE: "true"
   ENABLE_DEBUG: "true"
