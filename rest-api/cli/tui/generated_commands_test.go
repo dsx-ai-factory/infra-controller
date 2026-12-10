@@ -742,6 +742,11 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, []string{
+		"attestation job action|jobId",
+		"attestation job get|jobId",
+		"attestation profile delete|hardwareClass",
+		"attestation profile get|hardwareClass",
+		"attestation profile update|hardwareClass",
 		"dns-domain delete|id",
 		"dns-domain get|id",
 		"dns-domain update|id",
