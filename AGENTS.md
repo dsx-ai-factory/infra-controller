@@ -100,6 +100,12 @@ without the relevant experts.
   with its caller. That exception applies only when the consumer is already
   planned and usually already written; it does not permit landing code with no
   planned consumer.
+- Documentation for a code change goes in its own pull request. Link it from the
+  code pull request, or state that the change needs none. A code pull request
+  that links its documentation pull request is complete; this replaces
+  CONTRIBUTING.md's advice to keep documentation in sync within the same change,
+  and the [documentation review](#documentation-review) checks apply to the
+  documentation pull request.
 - Generated files count toward the domain of the source that produces them.
 - A purely mechanical change counts toward no domain when it applies the same
   edit across the repository, such as a copyright header, string, or typo fix,
