@@ -1396,29 +1396,8 @@ fn collect_nonempty_json_strings<'a>(value: &'a serde_json::Value, strings: &mut
     }
 }
 
-enum ChassisRead {
-    Collection,
-    Member,
-}
-
-impl ChassisRead {
-    fn from_path(path: &str) -> Option<Self> {
-        match path
-            .trim_end_matches('/')
-            .strip_prefix("/redfish/v1/Chassis")?
-        {
-            "" => Some(Self::Collection),
-            member if member.strip_prefix('/').is_some_and(|id| !id.contains('/')) => {
-                Some(Self::Member)
-            }
-            _ => None,
-        }
-    }
-}
-
 struct ChassisUuidRepair<'a, R> {
     upstream: &'a R,
-    read: Option<ChassisRead>,
     request_path: &'a str,
     bmc_address: &'a str,
 }
@@ -1450,16 +1429,21 @@ impl<R> ChassisUuidRepair<'_, R> {
 impl<R: Repair> Repair for ChassisUuidRepair<'_, R> {
     fn repair(&self, document: &mut Value) {
         self.upstream.repair(document);
-        match self.read {
-            Some(ChassisRead::Member) => self.repair_member(document),
-            Some(ChassisRead::Collection) => {
-                if let Some(members) = document.get_mut("Members").and_then(Value::as_array_mut) {
-                    for member in members {
-                        self.repair_member(member);
-                    }
+        let Some(suffix) = self
+            .request_path
+            .trim_end_matches('/')
+            .strip_prefix("/redfish/v1/Chassis")
+        else {
+            return;
+        };
+        if suffix.is_empty() {
+            if let Some(members) = document.get_mut("Members").and_then(Value::as_array_mut) {
+                for member in members {
+                    self.repair_member(member);
                 }
             }
-            None => {}
+        } else if suffix.strip_prefix('/').is_some_and(|id| !id.contains('/')) {
+            self.repair_member(document);
         }
     }
 }
@@ -1483,7 +1467,6 @@ impl HttpClient for InstrumentedHttpClient {
         // transport decodes and caches them. Other GETs use the SDK repair alone.
         let repair = ChassisUuidRepair {
             upstream: repair,
-            read: ChassisRead::from_path(request_url.path()),
             request_path: request_url.path(),
             bmc_address: &self.server_address,
         };
