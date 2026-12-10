@@ -224,7 +224,9 @@ different DUIDs or IAIDs on the same NIC. After Kea reclaims the lease, Core
 can reassign its address to another known NIC in the same Kea subnet while the
 old row is still present. REQUEST or jointly enabled Rapid Commit persists the
 new owner. Ordinary SOLICIT preserves the previous row. Stale renewals cannot
-restore the previous identity, and failed lease writes preserve the target for retry.
+restore the previous identity. If a lease append fails and rollback succeeds,
+the old lease remains available for retry. If truncation fails, Kea exits and
+the retained file needs inspection and possible repair.
 
 Deploy the NICo hook with the patched Kea runtime from the same repository
 revision. External images using stock Kea, or an older NICo patch, fail DHCPv6
@@ -233,10 +235,11 @@ version alone is insufficient. No chart value or lease-file schema change is
 required. DHCPv4 does not require this DHCPv6 contract.
 
 Allocation-time handoff preserves Core's assignment, including an expired or
-released firmware lease. Normal background expiry remains enabled and can
-remove the Core allocation when `dhcp_lease_expiry_handling` is enabled.
-The chart uses ephemeral lease storage; retaining leases across container or pod
-replacement requires operator-provided storage.
+released firmware lease. With `dhcp_lease_expiry_handling` enabled, background
+expiry removes only a dynamic DHCP allocation matching the IPv6 address and MAC.
+Static assignments survive. The DHCPv6 chart's `emptyDir` retains lease files
+when the container restarts in the same Pod. Retaining leases across Pod
+replacement requires durable storage and a single writer.
 
 See [Lease Handoff and Refusal](../../docs/provisioning/dhcpv6-deployment.md#lease-handoff-and-refusal)
 for ownership, concurrency, recovery, and custom native D2 constraints.
