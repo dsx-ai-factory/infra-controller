@@ -195,7 +195,7 @@ async fn initializing_enters_error_when_a_multi_port_switch_has_no_primary(
         .expect("switch exists");
     assert!(matches!(
         switch.controller_state.value,
-        SwitchControllerState::Error { ref cause }
+        SwitchControllerState::Error { ref cause, .. }
             if cause.contains("No primary NVOS port")
     ));
     Ok(())
@@ -1030,7 +1030,7 @@ async fn test_configure_certificate_failure_retries_then_errors(
         } else {
             assert!(matches!(
                 switch.controller_state.value,
-                SwitchControllerState::Error { ref cause }
+                SwitchControllerState::Error { ref cause, .. }
                     if cause.contains("cert install failed")
                         && cause.contains("after 10 attempts")
                         && cause.contains("mTLS restoration is incomplete")
@@ -1111,7 +1111,7 @@ async fn test_configure_certificate_restoration_is_never_skipped_without_compone
         assert!(
             matches!(
                 switch.controller_state.value,
-                SwitchControllerState::Error { ref cause }
+                SwitchControllerState::Error { ref cause, .. }
                     if cause.contains("component manager not configured")
             ),
             "retry_count {retry_count}, mtls_removed {mtls_removed}: {:?}",
@@ -1173,7 +1173,7 @@ async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
             check: |state| {
                 matches!(
                     state,
-                    SwitchControllerState::Error { cause }
+                    SwitchControllerState::Error { cause, .. }
                         if cause.contains(JOB_ID) && cause.contains("unavailable")
                 )
             },
@@ -1244,6 +1244,78 @@ async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
 }
 
 #[sqlx_test]
+async fn test_rejected_submission_clears_nvos_unreachable_timer(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = ControllerEnv::new(pool.clone()).await;
+    let switch_id = new_switch(&env, None, None).await?;
+
+    let bmc_mac_address = db_switch::find_switch_endpoints_by_ids(&pool, &[switch_id])
+        .await?
+        .first()
+        .expect("switch endpoint row")
+        .bmc_mac;
+    env.test_credential_manager
+        .set_credentials(
+            &CredentialKey::SwitchNvosAdmin { bmc_mac_address },
+            &Credentials::UsernamePassword {
+                username: "admin".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .await
+        .expect("failed to set NVOS credentials");
+
+    let mut txn = pool.txn_begin().await?;
+    set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::Start,
+                retry_count: 0,
+                retry_at: None,
+                mtls_removed: true,
+                unknown_since: Some(chrono::Utc::now() - chrono::Duration::minutes(14)),
+            },
+        },
+    )
+    .await?;
+    txn.commit().await?;
+
+    // NVOS answers but the component manager rejects the submission.
+    let mut services = cert_services(&env, &pool, crate::common::reachable_prober());
+    services.component_manager = Some(mock_component_manager(Arc::new(
+        MockNvSwitchManager::default().with_certificate_submission_rejected(),
+    )));
+    run_switch_controller_with_services(pool.clone(), env.api.work_lock_manager_handle(), services)
+        .await;
+
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(
+        matches!(
+            switch.controller_state.value,
+            SwitchControllerState::Configuring {
+                config_state: ConfiguringState::ConfigureCertificate {
+                    configure_certificate: ConfigureCertificateState::Start,
+                    unknown_since: None,
+                    retry_at: Some(_),
+                    mtls_removed: true,
+                    ..
+                },
+            }
+        ),
+        "got {:?}",
+        switch.controller_state.value
+    );
+
+    Ok(())
+}
+
+#[sqlx_test]
 async fn test_configure_certificate_start_waits_for_nvos_reachable(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1284,18 +1356,78 @@ async fn test_configure_certificate_start_waits_for_nvos_reachable(
     )
     .await;
 
+    // First failed probe starts the unreachable clock.
     let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
-    assert_eq!(
+    assert!(matches!(
         switch.controller_state.value,
-        configure_certificate_start_state()
-    );
+        SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::Start,
+                unknown_since: Some(_),
+                ..
+            },
+        }
+    ));
+
+    // Within the limit the switch keeps waiting.
+    run_switch_controller_with_services(
+        pool.clone(),
+        env.api.work_lock_manager_handle(),
+        cert_services(&env, &pool, prober.clone()),
+    )
+    .await;
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
     assert!(matches!(
         switch.controller_state_outcome.as_ref(),
         Some(PersistentStateHandlerOutcome::Wait { reason, .. })
             if reason.contains("waiting for NVOS to be reachable")
     ));
+
+    // Past the limit it errors; then restore a fresh clock for the next phase.
+    let unreachable_state = |ago: chrono::Duration| SwitchControllerState::Configuring {
+        config_state: ConfiguringState::ConfigureCertificate {
+            configure_certificate: ConfigureCertificateState::Start,
+            retry_count: 0,
+            retry_at: None,
+            mtls_removed: true,
+            unknown_since: Some(chrono::Utc::now() - ago),
+        },
+    };
+    let mut txn = pool.txn_begin().await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        unreachable_state(chrono::Duration::minutes(16)),
+    )
+    .await?;
+    txn.commit().await?;
+    run_switch_controller_with_services(
+        pool.clone(),
+        env.api.work_lock_manager_handle(),
+        cert_services(&env, &pool, prober.clone()),
+    )
+    .await;
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(matches!(
+        &switch.controller_state.value,
+        SwitchControllerState::Error { cause, resume_bring_up: true }
+            if cause.contains("NVOS unreachable since")
+                && cause.contains("mTLS restoration is incomplete")
+    ));
+    let mut txn = pool.txn_begin().await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        unreachable_state(chrono::Duration::minutes(1)),
+    )
+    .await?;
+    txn.commit().await?;
 
     prober.set_reachable(true);
     run_switch_controller_with_services(
@@ -2280,7 +2412,7 @@ async fn test_switch_waiting_for_nvos_upgrade_transitions_to_error_on_failure(
         .expect("switch should exist");
     assert!(matches!(
         switch.controller_state.value,
-        SwitchControllerState::Error { ref cause } if cause == "image install failed"
+        SwitchControllerState::Error { ref cause, .. } if cause == "image install failed"
     ));
     assert!(switch.switch_reprovisioning_requested.is_none());
 

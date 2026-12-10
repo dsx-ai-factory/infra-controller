@@ -75,6 +75,10 @@ pub enum StartDisableSwitchMtlsResult {
 /// Result of attempting to start switch certificate configuration.
 pub enum StartConfigureSwitchCertificateResult {
     JobStarted(String),
+    /// NVOS did not answer the reachability probe.
+    NvosUnreachable(String),
+    /// NVOS answered but the component manager rejected the submission.
+    SubmissionFailed(StateHandlerError),
     EarlyTransition(StateHandlerOutcome<model::switch::SwitchControllerState>),
 }
 
@@ -134,6 +138,7 @@ pub async fn start_configure_switch_certificate(
                         cause: format!(
                             "Switch {switch_id} {context}: switch has no rack association"
                         ),
+                        resume_bring_up: false,
                     }),
                 )
             }
@@ -154,6 +159,7 @@ pub async fn start_configure_switch_certificate(
                 cause: format!(
                     "Switch {switch_id} {context}: no certificate services to configure"
                 ),
+                resume_bring_up: false,
             },
         };
 
@@ -184,6 +190,7 @@ pub async fn start_configure_switch_certificate(
                         cause: format!(
                             "Switch {switch_id} {context}: component manager not configured"
                         ),
+                        resume_bring_up: false,
                     }),
                 )
             }
@@ -194,6 +201,7 @@ pub async fn start_configure_switch_certificate(
         return Ok(StartConfigureSwitchCertificateResult::EarlyTransition(
             StateHandlerOutcome::transition(model::switch::SwitchControllerState::Error {
                 cause: "No BMC MAC address on switch".to_string(),
+                resume_bring_up: false,
             }),
         ));
     }
@@ -212,6 +220,7 @@ pub async fn start_configure_switch_certificate(
                     cause: format!(
                         "Switch {switch_id}: cannot resolve switch endpoint for certificate configuration: {error}"
                     ),
+                    resume_bring_up: false,
                 }),
             ));
         }
@@ -221,21 +230,26 @@ pub async fn start_configure_switch_certificate(
     if mode != ConfigureSwitchCertificateMode::Reconfigure
         && let Err(reason) = ctx.services.nvos_prober.probe(endpoint.nvos_ip).await
     {
-        return Ok(StartConfigureSwitchCertificateResult::EarlyTransition(
-            StateHandlerOutcome::wait(format!("waiting for NVOS to be reachable: {reason}")),
+        return Ok(StartConfigureSwitchCertificateResult::NvosUnreachable(
+            reason,
         ));
     }
 
-    let job_id = component_manager
+    let job_id = match component_manager
         .configure_switch_certificate(&endpoint, domain_name, Some(&services))
         .await
-        .map_err(|error| {
-            StateHandlerError::GenericError(eyre::eyre!(
-                "switch {:?}: failed to start switch certificate configuration: {}",
-                switch_id,
-                error
-            ))
-        })?;
+    {
+        Ok(job_id) => job_id,
+        Err(error) => {
+            return Ok(StartConfigureSwitchCertificateResult::SubmissionFailed(
+                StateHandlerError::GenericError(eyre::eyre!(
+                    "switch {:?}: failed to start switch certificate configuration: {}",
+                    switch_id,
+                    error
+                )),
+            ));
+        }
+    };
 
     tracing::info!(
         %job_id,
@@ -325,6 +339,7 @@ pub async fn start_disable_switch_mtls(
         return Ok(StartDisableSwitchMtlsResult::EarlyTransition(
             StateHandlerOutcome::transition(SwitchControllerState::Error {
                 cause: "No BMC MAC address on switch".to_string(),
+                resume_bring_up: false,
             }),
         ));
     }
@@ -343,6 +358,7 @@ pub async fn start_disable_switch_mtls(
                     cause: format!(
                         "Switch {switch_id}: cannot resolve switch endpoint for disabling mTLS: {error}"
                     ),
+                    resume_bring_up: false,
                 }),
             ));
         }
@@ -376,6 +392,7 @@ pub async fn start_disable_switch_mtls(
                         "Switch {switch_id}: disabling existing mTLS bindings has an unknown outcome; \
                          certificate configuration was not attempted: {error}"
                     ),
+                    resume_bring_up: false,
                 }),
             ))
         }

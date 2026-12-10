@@ -390,7 +390,8 @@ pub enum ConfiguringState {
         /// installing certificates may not be skipped.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mtls_removed: bool,
-        /// When the job's status first became unreadable; bounds the wait.
+        /// When the job status first became unreadable (`WaitForComplete`) or
+        /// NVOS first became unreachable (`Start`); bounds the wait.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unknown_since: Option<DateTime<Utc>>,
     },
@@ -535,7 +536,13 @@ pub enum SwitchControllerState {
         reprovisioning_state: ReProvisioningState,
     },
     /// There is error in Switch; Switch can not be used if it's in error.
-    Error { cause: String },
+    Error {
+        cause: String,
+        /// Initial certificate configuration gave up; a `ReconfigureCertificate`
+        /// request resumes bring-up instead of returning to `Ready`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_bring_up: bool,
+    },
     /// The Switch is in the process of deleting.
     Deleting,
 }
@@ -902,8 +909,19 @@ mod tests {
             "error carries its cause" {
                 SwitchControllerState::Error {
                     cause: "cause goes here".to_string(),
+                    resume_bring_up: false,
                 } => Yields(
                     r#"{"state":"error","cause":"cause goes here"}"#.to_string(),
+                ),
+            }
+
+            "error that resumes bring-up" {
+                SwitchControllerState::Error {
+                    cause: "cause goes here".to_string(),
+                    resume_bring_up: true,
+                } => Yields(
+                    r#"{"state":"error","cause":"cause goes here","resume_bring_up":true}"#
+                        .to_string(),
                 ),
             }
 
@@ -988,6 +1006,7 @@ mod tests {
             "error" {
                 r#"{"state":"error","cause":"boom"}"# => Yields(SwitchControllerState::Error {
                     cause: "boom".to_string(),
+                    resume_bring_up: false,
                 }),
             }
 

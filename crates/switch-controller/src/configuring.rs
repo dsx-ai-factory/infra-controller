@@ -99,7 +99,10 @@ async fn handle_rotate_os_password(
         )),
         NvosPasswordRotationOutcome::Waiting(reason) => Ok(StateHandlerOutcome::wait(reason)),
         NvosPasswordRotationOutcome::CredentialError(cause) => Ok(StateHandlerOutcome::transition(
-            SwitchControllerState::Error { cause },
+            SwitchControllerState::Error {
+                cause,
+                resume_bring_up: false,
+            },
         )),
     }
 }
@@ -375,6 +378,9 @@ const MAX_CERTIFICATE_ATTEMPTS: u32 = 10;
 /// How long an unreadable certificate job status is tolerated before `Error`.
 const CERTIFICATE_STATUS_UNKNOWN_TIMEOUT: chrono::Duration = chrono::Duration::minutes(10);
 
+/// How long NVOS may stay unreachable before a certificate install is abandoned.
+const NVOS_UNREACHABLE_TIMEOUT: chrono::Duration = chrono::Duration::minutes(15);
+
 /// Pause after a failed install before resubmitting.
 const CERTIFICATE_RETRY_DELAY: chrono::Duration = chrono::Duration::seconds(30);
 
@@ -423,7 +429,7 @@ fn certificate_wait_state(
 
 /// Where initial ingestion continues once mTLS removal is done or skipped.
 /// Persist that bindings were removed before the first install attempt.
-fn configure_certificate_start(mtls_removed: bool) -> SwitchControllerState {
+pub(crate) fn configure_certificate_start(mtls_removed: bool) -> SwitchControllerState {
     configure_certificate_state(ConfigureCertificateState::Start, 0, mtls_removed)
 }
 
@@ -475,6 +481,7 @@ async fn handle_disable_mtls_wait_for_complete(
                     "Switch {switch_id}: disabling existing mTLS bindings failed; \
                      certificate configuration was not attempted: {cause}"
                 ),
+                resume_bring_up: false,
             },
         )),
         DisableSwitchMtlsPollOutcome::InProgress => Ok(StateHandlerOutcome::wait(format!(
@@ -503,8 +510,18 @@ async fn handle_configure_certificate(
                     "retrying certificate configuration after {retry_at}"
                 )));
             }
-            handle_configure_certificate_start(switch_id, state, ctx, retry_count, mtls_removed)
-                .await
+            handle_configure_certificate_start(
+                switch_id,
+                state,
+                ctx,
+                CertificateProgress {
+                    retry_count,
+                    retry_at,
+                    mtls_removed,
+                    unknown_since,
+                },
+            )
+            .await
         }
         ConfigureCertificateState::WaitForComplete { job_id } => {
             handle_configure_certificate_wait_for_complete(
@@ -583,9 +600,14 @@ async fn handle_configure_certificate_start(
     switch_id: &SwitchId,
     state: &Switch,
     ctx: &mut StateHandlerContext<'_, SwitchStateHandlerContextObjects>,
-    retry_count: u32,
-    mtls_removed: bool,
+    progress: CertificateProgress,
 ) -> Result<StateHandlerOutcome<SwitchControllerState>, StateHandlerError> {
+    let CertificateProgress {
+        retry_count,
+        mtls_removed,
+        unknown_since: unreachable_since,
+        ..
+    } = progress;
     if let Some(outcome) = ensure_certificate_operation_credentials(switch_id, state, ctx).await? {
         return Ok(outcome);
     }
@@ -606,6 +628,60 @@ async fn handle_configure_certificate_start(
     .await?
     {
         StartConfigureSwitchCertificateResult::EarlyTransition(outcome) => Ok(outcome),
+        // Give up visibly rather than wait forever.
+        StartConfigureSwitchCertificateResult::NvosUnreachable(reason) => {
+            let Some(since) = unreachable_since else {
+                return Ok(StateHandlerOutcome::transition(
+                    SwitchControllerState::Configuring {
+                        config_state: ConfiguringState::ConfigureCertificate {
+                            configure_certificate: ConfigureCertificateState::Start,
+                            retry_count,
+                            retry_at: None,
+                            mtls_removed,
+                            unknown_since: Some(Utc::now()),
+                        },
+                    },
+                ));
+            };
+            if Utc::now() - since >= NVOS_UNREACHABLE_TIMEOUT {
+                let consequence = if mtls_removed || retry_count > 0 {
+                    "mTLS restoration is incomplete"
+                } else {
+                    "certificate configuration not completed"
+                };
+                return Ok(StateHandlerOutcome::transition(
+                    SwitchControllerState::Error {
+                        cause: format!(
+                            "Switch {switch_id}: NVOS unreachable since {since}; \
+                             {consequence}: {reason}"
+                        ),
+                        resume_bring_up: true,
+                    },
+                ));
+            }
+            Ok(StateHandlerOutcome::wait(format!(
+                "waiting for NVOS to be reachable: {reason}"
+            )))
+        }
+        // NVOS answered, so the outage ended even though submission failed.
+        // Clear the timer and back off before the next attempt.
+        StartConfigureSwitchCertificateResult::SubmissionFailed(error) => {
+            if unreachable_since.is_none() {
+                return Err(error);
+            }
+            tracing::warn!(%switch_id, %error, "Switch: certificate submission failed; retrying");
+            Ok(StateHandlerOutcome::transition(
+                SwitchControllerState::Configuring {
+                    config_state: ConfiguringState::ConfigureCertificate {
+                        configure_certificate: ConfigureCertificateState::Start,
+                        retry_count,
+                        retry_at: Some(Utc::now() + CERTIFICATE_RETRY_DELAY),
+                        mtls_removed,
+                        unknown_since: None,
+                    },
+                },
+            ))
+        }
         StartConfigureSwitchCertificateResult::JobStarted(job_id) => Ok(
             StateHandlerOutcome::transition(configure_certificate_state(
                 ConfigureCertificateState::WaitForComplete { job_id },
@@ -649,6 +725,7 @@ async fn handle_configure_certificate_wait_for_complete(
                             "Switch {switch_id}: certificate configuration failed after \
                              {attempts} attempts; mTLS restoration is incomplete: {cause}"
                         ),
+                        resume_bring_up: true,
                     },
                 ));
             }
@@ -691,6 +768,7 @@ async fn handle_configure_certificate_wait_for_complete(
                             "Switch {switch_id}: status of certificate job {job_id} unavailable \
                              since {since}; mTLS restoration may be incomplete: {cause}"
                         ),
+                        resume_bring_up: true,
                     },
                 ));
             }

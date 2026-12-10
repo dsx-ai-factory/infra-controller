@@ -181,6 +181,7 @@ async fn park_switch(env: &ControllerEnv, switch_id: &SwitchId) -> TestResult {
         switch_id,
         SwitchControllerState::Error {
             cause: "case finished".to_string(),
+            resume_bring_up: false,
         },
     )
     .await?;
@@ -286,7 +287,7 @@ async fn test_disable_mtls_start_skips_or_fails_without_resubmitting(
             check: |state| {
                 matches!(
                     state,
-                    SwitchControllerState::Error { cause }
+                    SwitchControllerState::Error { cause, .. }
                         if cause.contains("unknown outcome")
                             && cause.contains("certificate configuration was not attempted")
                 )
@@ -353,7 +354,7 @@ async fn test_disable_mtls_wait_outcomes_gate_certificate_configuration(
             check: |state| {
                 matches!(
                     state,
-                    SwitchControllerState::Error { cause }
+                    SwitchControllerState::Error { cause, .. }
                         if cause.contains("ssh login failed")
                             && cause.contains("certificate configuration was not attempted")
                 )
@@ -367,7 +368,7 @@ async fn test_disable_mtls_wait_outcomes_gate_certificate_configuration(
             check: |state| {
                 matches!(
                     state,
-                    SwitchControllerState::Error { cause } if cause.contains("job expired")
+                    SwitchControllerState::Error { cause, .. } if cause.contains("job expired")
                 )
             },
         },
