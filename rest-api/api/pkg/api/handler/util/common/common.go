@@ -2097,17 +2097,21 @@ func ExecutePowerControlWorkflow(
 	workflowID string,
 	entityName string,
 	executionMode *string,
+	deviceCredentialOverrides *flowv1.DeviceCredentialOverrides,
+	siteID string,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
 	if executionMode != nil && *executionMode == cam.ExecutionModeBestEffort {
 		workflowID += "-best-effort"
 	}
 
+	var operation flowv1.PowerControlOperation
 	var fullMethod string
 	var flowRequest proto.Message
 	ruleUUID := GetFlowUUIDPtr(ruleID)
 
 	switch state {
 	case cam.PowerControlStateOn:
+		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_POWER_ON
 		fullMethod = flowv1.Flow_PowerOnRack_FullMethodName
 		flowRequest = &flowv1.PowerOnRackRequest{
 			TargetSpec:             targetSpec,
@@ -2117,6 +2121,7 @@ func ExecutePowerControlWorkflow(
 			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateOff:
+		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_POWER_OFF
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
 		flowRequest = &flowv1.PowerOffRackRequest{
 			TargetSpec:             targetSpec,
@@ -2126,6 +2131,7 @@ func ExecutePowerControlWorkflow(
 			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateCycle:
+		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_RESTART
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
 		flowRequest = &flowv1.PowerResetRackRequest{
 			TargetSpec:             targetSpec,
@@ -2135,6 +2141,7 @@ func ExecutePowerControlWorkflow(
 			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateForceOff:
+		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_FORCE_POWER_OFF
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
 		flowRequest = &flowv1.PowerOffRackRequest{
 			TargetSpec:             targetSpec,
@@ -2145,6 +2152,7 @@ func ExecutePowerControlWorkflow(
 			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateForceCycle:
+		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_FORCE_RESTART
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
 		flowRequest = &flowv1.PowerResetRackRequest{
 			TargetSpec:             targetSpec,
@@ -2155,6 +2163,7 @@ func ExecutePowerControlWorkflow(
 			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateACCycle:
+		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_COLD_RESET
 		fullMethod = flowv1.Flow_ACPowerCycleRack_FullMethodName
 		flowRequest = &flowv1.ACPowerCycleRackRequest{
 			TargetSpec:             targetSpec,
@@ -2168,12 +2177,26 @@ func ExecutePowerControlWorkflow(
 	}
 
 	var flowResponse flowv1.SubmitTaskResponse
-	proxyErr := ProxyFlowGRPC(
-		ctx, logger, stc,
-		fullMethod,
-		flowRequest, &flowResponse,
-		workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
-	)
+	var proxyErr *cutil.APIError
+	if deviceCredentialOverrides == nil {
+		proxyErr = ProxyFlowGRPC(ctx, logger, stc, fullMethod, flowRequest, &flowResponse,
+			workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING)
+	} else {
+		// A credential-bearing request must not attach to another request's execution.
+		request := &flowv1.PowerControlWithCredentialsRequest{
+			TargetSpec:                targetSpec,
+			Operation:                 operation,
+			Description:               fmt.Sprintf("API power control %s", entityName),
+			RuleId:                    ruleUUID,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+		}
+
+		proxyErr = ProxyFlowGRPCWithSecrets(ctx, logger, stc, flowv1.Flow_PowerControlWithCredentials_FullMethodName, request, &flowResponse,
+			workflowID+"-"+uuid.NewString(), temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED,
+			siteID, "deviceCredentialOverrides")
+	}
 	if proxyErr != nil {
 		return nil, proxyErr
 	}

@@ -49,6 +49,8 @@ service Flow {
     rpc PowerOffRack(PowerOffRackRequest) returns (SubmitTaskResponse);
     rpc PowerResetRack(PowerResetRackRequest) returns (SubmitTaskResponse);
     rpc ACPowerCycleRack(ACPowerCycleRackRequest) returns (SubmitTaskResponse);
+    // Submits direct power control with required per-request device logins.
+    rpc PowerControlWithCredentials(PowerControlWithCredentialsRequest) returns (SubmitTaskResponse);
     // Restores NVOS or SDN configuration defaults on switches. Accepted work is polled;
     // uncertain submissions are never automatically repeated. No reprovisioning.
     rpc FactoryResetSwitches(FactoryResetSwitchesRequest) returns (SubmitTaskResponse);
@@ -926,6 +928,19 @@ message ACPowerCycleRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
+}
+
+message PowerControlWithCredentialsRequest {
+    OperationTargetSpec target_spec = 1;
+    PowerControlOperation operation = 2;
+    string description = 3;
+    optional QueueOptions queue_options = 4;
+    optional UUID rule_id = 5;
+    ExecutionMode execution_mode = 6;
+    // Required with at least one complete pair. Omitted pairs retain configured lookup.
+    DeviceCredentialOverrides device_credential_overrides = 7;
+    // Must be true for direct dispatch.
+    bool override_readiness_check = 8;
 }
 
 message BringUpRackRequest {

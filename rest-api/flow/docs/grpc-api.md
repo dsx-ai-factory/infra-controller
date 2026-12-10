@@ -196,6 +196,7 @@
   - [PowerActionDetails](#v1-PowerActionDetails)
   - [PowerActualDetails](#v1-PowerActualDetails)
   - [PowerControlTaskOperation](#v1-PowerControlTaskOperation)
+  - [PowerControlWithCredentialsRequest](#v1-PowerControlWithCredentialsRequest)
   - [PowerDesiredDetails](#v1-PowerDesiredDetails)
   - [PowerOffRackRequest](#v1-PowerOffRackRequest)
   - [PowerOnRackRequest](#v1-PowerOnRackRequest)
@@ -2351,6 +2352,21 @@ A Core observation, including its per-device failure, or a Flow read failure.
 | operation | [PowerControlOperation](#v1-PowerControlOperation) |  | Required. UNSPECIFIED and unknown values are rejected. |
 | override_readiness_check | [bool](#bool) |  | Bypasses the component readiness gate when the task executes. |
 
+<a name="v1-PowerControlWithCredentialsRequest"></a>
+
+### PowerControlWithCredentialsRequest
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| target_spec | [OperationTargetSpec](#v1-OperationTargetSpec) |  |  |
+| operation | [PowerControlOperation](#v1-PowerControlOperation) |  |  |
+| description | [string](#string) |  |  |
+| queue_options | [QueueOptions](#v1-QueueOptions) | optional |  |
+| rule_id | [UUID](#v1-UUID) | optional |  |
+| execution_mode | [ExecutionMode](#v1-ExecutionMode) |  |  |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Required with at least one complete pair. Omitted pairs retain configured lookup. |
+| override_readiness_check | [bool](#bool) |  | Must be true for direct dispatch. |
+
 <a name="v1-PowerDesiredDetails"></a>
 
 ### PowerDesiredDetails
@@ -3755,6 +3771,7 @@ Task kinds include rack lifecycle work not represented by OperationType.
 | PowerOffRack | [PowerOffRackRequest](#v1-PowerOffRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | PowerResetRack | [PowerResetRackRequest](#v1-PowerResetRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | ACPowerCycleRack | [ACPowerCycleRackRequest](#v1-ACPowerCycleRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
+| PowerControlWithCredentials | [PowerControlWithCredentialsRequest](#v1-PowerControlWithCredentialsRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) | Submits direct power control with required per-request device logins. |
 | FactoryResetSwitches | [FactoryResetSwitchesRequest](#v1-FactoryResetSwitchesRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) | Restores NVOS or SDN configuration defaults on switches. Accepted work is polled; uncertain submissions are never automatically repeated. No reprovisioning. |
 | GetComponentInfoByID | [GetComponentInfoByIDRequest](#v1-GetComponentInfoByIDRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) | Component CRUD |
 | GetComponentInfoBySerial | [GetComponentInfoBySerialRequest](#v1-GetComponentInfoBySerialRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) |  |

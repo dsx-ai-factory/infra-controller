@@ -532,7 +532,7 @@ func (h UpdateNVLinkDomainPowerStateHandler) Handle(c echo.Context) error {
 		identity.RuleID,
 		request.OverrideReadinessCheck,
 		identity.powerWorkflowID(request.State, request.OverrideReadinessCheck),
-		"NVLink Domain", request.ExecutionMode)
+		"NVLink Domain", request.ExecutionMode, nil, "")
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
@@ -651,7 +651,7 @@ func (h BatchUpdateNVLinkDomainPowerStateHandler) Handle(c echo.Context) error {
 		identity.RuleID,
 		request.OverrideReadinessCheck,
 		identity.powerWorkflowID(request.State, request.OverrideReadinessCheck),
-		"NVLink Domains", request.ExecutionMode)
+		"NVLink Domains", request.ExecutionMode, nil, "")
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}

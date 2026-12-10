@@ -49,6 +49,7 @@ func (a *Activities) All() map[string]any {
 		NameNVOSResetCompleted:               a.NVOSResetCompleted,
 		NameInjectExpectation:                a.InjectExpectation,
 		NamePowerControl:                     a.PowerControl,
+		NamePowerControlWithCredentials:      a.PowerControl,
 		NameGetPowerStatus:                   a.GetPowerStatus,
 		NameUpdateTaskStatus:                 a.UpdateTaskStatus,
 		NameUpdateTaskReport:                 a.UpdateTaskReport,

@@ -33425,6 +33425,16 @@ components:
             on the owning rack for rack-scoped components) are reported as not
             ready by their persisted status. Intended for operator-supervised
             maintenance.
+        deviceCredentialOverrides:
+          oneOf:
+            - $ref: '#/components/schemas/PowerDeviceCredentialOverrides'
+            - type: 'null'
+          writeOnly: true
+          description: |-
+            Optional per-request device logins for direct tray power dispatch.
+            Requires overrideReadinessCheck to be true. Omission or null uses
+            configured credentials. This field applies only to tray power
+            endpoints. The same supplied pairs apply to each tray that reaches dispatch.
     BatchRackFirmwareUpdateRequest:
       title: BatchRackFirmwareUpdateRequest
       type: object
@@ -35146,6 +35156,16 @@ components:
             on the owning rack for rack-scoped components) are reported as not
             ready by their persisted status. Intended for operator-supervised
             maintenance.
+        deviceCredentialOverrides:
+          oneOf:
+            - $ref: '#/components/schemas/PowerDeviceCredentialOverrides'
+            - type: 'null'
+          writeOnly: true
+          description: |-
+            Optional per-request device logins for direct tray power dispatch.
+            Requires overrideReadinessCheck to be true. Omission or null uses
+            configured credentials. This field applies only to tray power
+            endpoints. The same supplied pairs apply to each tray that reaches dispatch.
       examples:
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           state: 'On'
@@ -35197,6 +35217,36 @@ components:
         nvos:
           username: admin
           password: example-nvos-password
+    PowerDeviceCredentialOverrides:
+      title: PowerDeviceCredentialOverrides
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: |-
+        BMC and/or NVOS login pairs used for direct tray power dispatch. At
+        least one non-null pair is required. Omitted pairs retain configured
+        credential lookup. NVOS is for NVSwitch trays only. Unsupported
+        managers or target types can fail the corresponding asynchronous task.
+        Power state observation continues through the existing inventory path.
+      properties:
+        bmc:
+          oneOf:
+            - $ref: '#/components/schemas/DeviceLogin'
+            - type: 'null'
+          description: Compute or switch BMC, or power-shelf PMC login.
+        nvos:
+          oneOf:
+            - $ref: '#/components/schemas/DeviceLogin'
+            - type: 'null'
+          description: NVSwitch NVOS login.
+      not:
+        patternProperties:
+          '^(bmc|nvos)$':
+            type: 'null'
+      example:
+        bmc:
+          username: operator
+          password: example-device-password
     DeviceLogin:
       title: DeviceLogin
       type: object

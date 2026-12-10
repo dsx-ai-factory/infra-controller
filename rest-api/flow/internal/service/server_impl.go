@@ -831,6 +831,7 @@ func (rs *FlowServerImpl) PowerOnRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		nil,
 	)
 }
 
@@ -854,6 +855,7 @@ func (rs *FlowServerImpl) PowerOffRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		nil,
 	)
 }
 
@@ -877,6 +879,7 @@ func (rs *FlowServerImpl) PowerResetRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		nil,
 	)
 }
 
@@ -896,6 +899,33 @@ func (rs *FlowServerImpl) ACPowerCycleRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		nil,
+	)
+}
+
+// PowerControlWithCredentials requires a receiver that understands per-request device credentials.
+func (rs *FlowServerImpl) PowerControlWithCredentials(
+	ctx context.Context,
+	req *pb.PowerControlWithCredentialsRequest,
+) (*pb.SubmitTaskResponse, error) {
+	credentials := req.GetDeviceCredentialOverrides()
+	if credentials == nil {
+		return nil, status.Error(codes.InvalidArgument, "device credential overrides are required")
+	}
+	op, err := protobuf.PowerControlOperationFrom(req.GetOperation())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	forced := op == operations.PowerOperationForcePowerOn ||
+		op == operations.PowerOperationForcePowerOff || op == operations.PowerOperationForceRestart
+	return rs.handlePowerControlTask(ctx,
+		req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(), req.GetRuleId(),
+		&operations.PowerControlTaskInfo{
+			Operation:              op,
+			Forced:                 forced,
+			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
+		},
+		req.GetExecutionMode(), credentials,
 	)
 }
 
@@ -1099,6 +1129,7 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
 ) (*pb.SubmitTaskResponse, error) {
 	if rs.taskManager == nil {
 		return nil, errors.New("task manager is not available")
@@ -1114,6 +1145,16 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 
 	if ruleID != nil {
 		info.RuleID = ruleID.String()
+	}
+
+	if credentials != nil {
+		if !info.OverrideReadinessCheck {
+			return nil, status.Error(codes.InvalidArgument, "device credential overrides require override_readiness_check")
+		}
+		info.DeviceCredentials, err = firmwareauth.EncryptPowerDeviceCredentials(rs.dataCipher, credentials)
+		if err != nil {
+			return nil, protectedAuthenticationStatusError(err)
+		}
 	}
 
 	// Convert pb.OperationTargetSpec to internal operation.Request
@@ -1611,12 +1652,12 @@ func (rs *FlowServerImpl) UpgradeFirmware(
 		}
 		info.DeviceCredentials, err = firmwareauth.EncryptDeviceCredentials(rs.dataCipher, req.GetDeviceCredentialOverrides())
 		if err != nil {
-			return nil, firmwareAuthenticationStatusError(err)
+			return nil, protectedAuthenticationStatusError(err)
 		}
 	}
 	err = rs.encryptFirmwareAuthenticationData(info, req.GetAuthenticationData())
 	if err != nil {
-		return nil, firmwareAuthenticationStatusError(err)
+		return nil, protectedAuthenticationStatusError(err)
 	}
 
 	// Parse optional time parameters for scheduled upgrade
@@ -1672,7 +1713,7 @@ func (rs *FlowServerImpl) encryptFirmwareAuthenticationData(
 	return nil
 }
 
-func firmwareAuthenticationStatusError(err error) error {
+func protectedAuthenticationStatusError(err error) error {
 	if firmwareauth.IsInvalidData(err) {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}

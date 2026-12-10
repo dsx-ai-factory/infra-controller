@@ -281,3 +281,36 @@ func TestExecuteFirmwareControlActionDeviceCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestGenericComponentStepWorkflowPowerCredentialOverrides(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	target := common.Target{Type: devicetypes.ComponentTypeNVSwitch, Identifiers: []string{"switch-1"}}
+	envelope := &secret.EncryptedData{Version: 1, KeyID: "test-key", Ciphertext: []byte("ciphertext-only")}
+	dispatch := func(_ context.Context, _ common.Target, info operations.PowerControlTaskInfo) error {
+		require.Equal(t, operations.PowerOperationPowerOff, info.Operation)
+		require.Equal(t, envelope, info.DeviceCredentials)
+		require.True(t, info.OverrideReadinessCheck)
+		require.Nil(t, info.CredentialOverrides)
+		return nil
+	}
+	env.RegisterActivityWithOptions(dispatch, activity.RegisterOptions{Name: activitypkg.NamePowerControlWithCredentials})
+	env.ExecuteWorkflow(genericComponentStepWorkflow,
+		operationrules.SequenceStep{
+			ComponentType: devicetypes.ComponentTypeNVSwitch,
+			Timeout:       time.Second,
+			MainOperation: operationrules.ActionConfig{
+				Name:       operationrules.ActionPowerControl,
+				Parameters: map[string]any{operationrules.ParamOperation: "power_off"},
+			},
+		},
+		target,
+		&operations.PowerControlTaskInfo{
+			Operation:              operations.PowerOperationRestart,
+			OverrideReadinessCheck: true,
+			DeviceCredentials:      envelope,
+		},
+		map[devicetypes.ComponentType]common.Target{target.Type: target},
+	)
+	require.NoError(t, env.GetWorkflowError())
+}

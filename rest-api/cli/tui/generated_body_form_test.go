@@ -749,7 +749,7 @@ func testGeneratedBodyFormRealSchemaUnscopedTrayFlowUsesSelectedSite(t *testing.
 		})
 	}
 	prompter := &queuedGeneratedBodyPrompter{
-		choices: []string{"guided", "on"},
+		choices: []string{"skip", "guided", "on"},
 		confirms: []bool{
 			false, // executionMode (omitted; defaults to Strict)
 			true,  // filter.ids

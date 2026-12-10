@@ -214,3 +214,46 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestFlowServerImpl_PowerControlWithCredentials(t *testing.T) {
+	cipher := newServiceTestCipher(t)
+	credentials := &pb.DeviceCredentialOverrides{Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-secret"}}
+	for _, tc := range []struct {
+		name     string
+		direct   bool
+		key      *secret.Cipher
+		wantCode codes.Code
+	}{
+		{"encrypts before submitting", true, cipher, codes.OK},
+		{"direct dispatch required", false, cipher, codes.InvalidArgument},
+		{"missing key rejects before submission", true, nil, codes.FailedPrecondition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := &firmwareTaskManager{}
+			server := &FlowServerImpl{taskManager: manager, dataCipher: tc.key}
+			_, err := server.PowerControlWithCredentials(context.Background(), &pb.PowerControlWithCredentialsRequest{
+				Operation: pb.PowerControlOperation_POWER_CONTROL_OPERATION_POWER_ON,
+				TargetSpec: &pb.OperationTargetSpec{
+					Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{
+						Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}},
+					}},
+				},
+				OverrideReadinessCheck:    tc.direct,
+				DeviceCredentialOverrides: credentials,
+			})
+			require.Equal(t, tc.wantCode, status.Code(err))
+			if tc.wantCode != codes.OK {
+				require.Nil(t, manager.request)
+				return
+			}
+			require.NotContains(t, string(manager.request.Operation.Info), "device-secret")
+			var info operations.PowerControlTaskInfo
+			require.NoError(t, info.Unmarshal(manager.request.Operation.Info))
+			opened, err := firmwareauth.DecryptPowerDeviceCredentials(cipher, info.DeviceCredentials)
+			require.NoError(t, err)
+			require.Equal(t, "device-secret", opened.GetBmc().GetPassword())
+			_, err = firmwareauth.DecryptDeviceCredentials(cipher, info.DeviceCredentials)
+			require.Error(t, err, "power ciphertext cannot be used for firmware")
+		})
+	}
+}

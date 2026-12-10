@@ -27,7 +27,7 @@ func TaskOperationFrom(spec *pb.TaskOperation) (operations.Operation, error) {
 			return nil, fmt.Errorf("power control operation is required")
 		}
 
-		powerOperation, err := powerControlOperationFrom(
+		powerOperation, err := PowerControlOperationFrom(
 			typed.PowerControl.GetOperation(),
 		)
 		if err != nil {
@@ -175,7 +175,8 @@ func pbTimestampUnixSeconds(value *timestamppb.Timestamp) (int64, error) {
 	return seconds, nil
 }
 
-func powerControlOperationFrom(
+// PowerControlOperationFrom converts a wire power operation to the task action.
+func PowerControlOperationFrom(
 	operation pb.PowerControlOperation,
 ) (operations.PowerOperation, error) {
 	switch operation {

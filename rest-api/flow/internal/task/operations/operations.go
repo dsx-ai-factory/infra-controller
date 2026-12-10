@@ -120,11 +120,18 @@ type PowerControlTaskInfo struct {
 	// supervised maintenance windows and is recorded as a warning log on
 	// the worker that executes the task; authorisation lives upstream.
 	OverrideReadinessCheck bool `json:"override_readiness_check,omitempty"`
+	// DeviceCredentials stores the encrypted login pairs for power dispatch.
+	DeviceCredentials *secret.EncryptedData `json:"device_credentials,omitempty"`
+	// CredentialOverrides is populated only inside the dispatch activity.
+	CredentialOverrides *corev1.ComponentCredentialOverrides `json:"-"`
 }
 
 func (t *PowerControlTaskInfo) Validate() error {
 	if t == nil {
 		return fmt.Errorf("power control operation is required")
+	}
+	if t.DeviceCredentials != nil && !t.OverrideReadinessCheck {
+		return fmt.Errorf("device credential overrides require override_readiness_check")
 	}
 	if _, ok := powerOperationCodes[t.Operation]; !ok {
 		return fmt.Errorf("invalid power control operation")
@@ -138,6 +145,13 @@ func (t *PowerControlTaskInfo) Clone() Operation {
 		return nil
 	}
 	cloned := *t
+	if t.DeviceCredentials != nil {
+		envelope := *t.DeviceCredentials
+		envelope.Ciphertext = slices.Clone(envelope.Ciphertext)
+		cloned.DeviceCredentials = &envelope
+	}
+	// Plaintext is only populated for a single dispatch and never cloned.
+	cloned.CredentialOverrides = nil
 	return &cloned
 }
 
