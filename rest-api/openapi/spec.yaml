@@ -117,7 +117,7 @@ tags:
 
       Deprecation history:
 
-      - `capabilities.targetedInstanceCreation` was deprecated in favor of `tenantAccount.siteCapabilities` and will be removed on October 1st, 2026 0:00 UTC. The value returned on GET `/tenant/current` is computed from Ready Tenant Account configuration; embedded `TenantSummary.capabilities` in nested resources always omits the property, so it serializes as `{}`.
+      - `capabilities.targetedInstanceCreation` was deprecated in favor of `tenantAccount.siteCapabilities`. Its removal was scheduled for October 1st, 2026 0:00 UTC; that date has passed and the attribute has not been removed. The value returned on GET `/tenant/current` is computed from Ready Tenant Account configuration; embedded `TenantSummary.capabilities` in nested resources always omits the property, so it serializes as `{}`.
   - name: Tenant Account
     description: |-
       Tenant Account connects a Tenant with an Infrastructure Provider. It represents/contains any information pertaining to their relationship.
@@ -126,7 +126,7 @@ tags:
 
       Deprecation history:
 
-      - `accountNumber`, `subscriptionId`, and `subscriptionTier` attributes were deprecated and will be removed on September 10th, 2026 0:00 UTC. Please update your usage accordingly.
+      - `accountNumber`, `subscriptionId`, and `subscriptionTier` attributes were deprecated and were removed on September 10th, 2026 0:00 UTC.
   - name: Site
     description: |-
       Site is a datacenter that contains physical hardware and networking resources. All resources created by Provider or Tenant are directly or indirectly anchored to the Site object.
@@ -161,7 +161,7 @@ tags:
 
       Deprecation history:
 
-      - `ResourceTypeID` attribute on Allocation Constraint was deprecated in favor of `resourceTypeId` and will be removed on July 9th, 2026 0:00 UTC. Please use `resourceTypeId` instead.
+      - `ResourceTypeID` attribute on Allocation Constraint was deprecated in favor of `resourceTypeId` and was removed on September 10th, 2026 0:00 UTC. Please use `resourceTypeId` instead.
   - name: VPC
     x-displayName: VPC
     description: |-
@@ -231,7 +231,7 @@ tags:
 
       Deprecation history:
 
-      - `nvLinklogicalPartitionId` attribute on NVLink Interface was deprecated in favor of `nvLinkLogicalPartitionId` and will be removed on July 9th, 2026 0:00 UTC. Please use `nvLinkLogicalPartitionId` instead.
+      - `nvLinklogicalPartitionId` attribute on NVLink Interface was deprecated in favor of `nvLinkLogicalPartitionId` and was removed on September 10th, 2026 0:00 UTC. Please use `nvLinkLogicalPartitionId` instead.
   - name: Operating System
     description: |-
       Operating Systems in NICo are typically iPXE scripts that are used to boot Machines.
@@ -286,7 +286,7 @@ tags:
 
       Deprecation history:
 
-      - `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and will be removed on July 9th, 2026 0:00 UTC. Please use `objectId` instead.
+      - `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and was removed on September 10th, 2026 0:00 UTC. Please use `objectId` instead.
   - name: DHCP Option Set
     description: |-
       DHCP Option Set is a Tenant-defined set of DHCP values (boot file URL and DNS servers, for IPv4 and IPv6) that replace NICo's defaults in DHCP replies.
@@ -383,12 +383,27 @@ tags:
       - `PUT /expected-rack` and `PUT /expected-rack-group` are deprecated in favor of the explicit full-Site mutation paths `PUT /expected-rack/all` and `PUT /expected-rack-group/all`. The deprecated routes preserve identical request, response, Site scoping, authorization, validation, and mutation semantics for backward compatibility; no removal release is scheduled.
 
       Instance:
-      - `infrastructureProviderId` query parameter on the list Instances endpoint was deprecated and will be removed on October 10th, 2026 0:00 UTC. Instances will no longer be filtered by Infrastructure Provider; results are scoped to the org's Tenant. Use the `siteId` parameter to scope results to a specific Infrastructure Provider's Sites.
+      - `infrastructureProviderId` query parameter on the list Instances endpoint was deprecated. Its removal was scheduled for October 10th, 2026 0:00 UTC; that date has passed and the parameter is still accepted and still filters by Infrastructure Provider. Use the `siteId` parameter to scope results to a specific Infrastructure Provider's Sites.
 
       Tenant:
-      - `capabilities.targetedInstanceCreation` attribute was deprecated in favor of `tenantAccount.siteCapabilities` and will be removed on October 1st, 2026 0:00 UTC. Please use `tenantAccount.siteCapabilities` instead.
+      - `capabilities.targetedInstanceCreation` attribute was deprecated in favor of `tenantAccount.siteCapabilities`. Its removal was scheduled for October 1st, 2026 0:00 UTC; that date has passed and the attribute is still returned. Please use `tenantAccount.siteCapabilities` instead.
 
       Recent Deprecations:
+
+      Tenant Account:
+      - `accountNumber`, `subscriptionId`, and `subscriptionTier` attributes were deprecated and were removed on September 10th, 2026 0:00 UTC.
+
+      Allocation:
+      - `ResourceTypeID` attribute on Allocation Constraint was deprecated in favor of `resourceTypeId` and was removed on September 10th, 2026 0:00 UTC. Please use `resourceTypeId` instead.
+
+      Instance Type:
+      - `id` attribute on Machine Instance Type association was deprecated in favor of `machineId` and was removed on August 9th, 2026 0:00 UTC. Please use `machineId` instead.
+
+      NVLink Logical Partition:
+      - `nvLinklogicalPartitionId` attribute on NVLink Interface was deprecated in favor of `nvLinkLogicalPartitionId` and was removed on September 10th, 2026 0:00 UTC. Please use `nvLinkLogicalPartitionId` instead.
+
+      Network Security Group:
+      - `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and was removed on September 10th, 2026 0:00 UTC. Please use `objectId` instead.
 
       Site:
       - `rackLevelAdministration` capability attribute was deprecated in favor of `flow` and was removed on May 13th, 2026 0:00 UTC. Please use `flow` instead.
