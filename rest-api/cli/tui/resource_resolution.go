@@ -59,7 +59,7 @@ func CanonicalGeneratedResourceType(commandName, parameter string) string {
 		return "tray-component"
 	case "run":
 		return "task-run"
-	case "vpc1", "vpc2", "secondary-vpc":
+	case "vpc1", "vpc2", "secondary-vpc", "service-vpc":
 		return "vpc"
 	default:
 		return resourceType

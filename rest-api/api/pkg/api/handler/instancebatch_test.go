@@ -413,7 +413,8 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	// DPU Extension Service for testing DPU Extension Service Deployments
 	desVersion1 := "V1-T1761856992374052"
 	desVersion2 := "V2-T1761856992374052"
-	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, desVersion1, cdbm.DpuExtensionServiceStatusReady, tnu1)
+	// A separate FNN VPC keeps service networking independent of the batch's OS interfaces.
+	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, desVersion1, cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, des1)
 	// Allow multiple active versions for regression/positive tests.
 	des1.ActiveVersions = []string{desVersion1, desVersion2}
@@ -1435,6 +1436,41 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		// Batch creation has its own validation call and must reject inaccessible service VPCs before writing members.
+		{
+			name:   "rejects another Tenant's service VPC on batch create without crossTenantInterfaceCreation",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIBatchInstanceCreateRequest{
+					NamePrefix: "foreign-service-vpc", Count: 2, TenantID: tn1.ID.String(), InstanceTypeID: ist1.ID.String(),
+					VpcID: vpc1.ID.String(), Interfaces: createInterfacesForCount(2, subnet1.ID.String()), IpxeScript: cutil.GetPtr("test script"),
+					DpuExtensionServiceDeployments: []model.APIDpuExtensionServiceDeploymentRequest{{
+						DpuExtensionServiceID: des1.ID.String(), Version: desVersion1, ServiceVpcIDs: []string{crossTenantVpcFNN.ID.String()},
+					}},
+				},
+				reqOrg: tnOrg, reqUser: tnu1, respCode: http.StatusForbidden,
+				respMsg: "Tenant does not have crossTenantInterfaceCreation capability enabled",
+				prepareReq: func(t *testing.T, _ *model.APIBatchInstanceCreateRequest) {
+					disableCrossTenantInterfaceCreation(t)
+					// Snapshot resources and calls before the batch handler checks VPC access.
+					beforeCalls := len(tsc.Calls)
+					beforeInstances, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{})
+					require.NoError(t, err)
+					_, beforeDeployments, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						// Neither a batch member nor its deployment may persist after rejection.
+						afterInstances, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{})
+						require.NoError(t, err)
+						_, afterDeployments, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+						require.NoError(t, err)
+						assert.Equal(t, beforeInstances, afterInstances)
+						assert.Equal(t, beforeDeployments, afterDeployments)
+						assert.Len(t, tsc.Calls, beforeCalls)
+					})
+				},
+			},
+		},
 		// DPU Extension Service Deployments test - covering DPU deployment creation branch
 		{
 			name: "test batch instance create API endpoint succeeds with DPU Extension Service Deployments",
@@ -1457,6 +1493,7 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 						{
 							DpuExtensionServiceID: des1.ID.String(),
 							Version:               desVersion1,
+							ServiceVpcIDs:         []string{crossTenantVpcFNN.ID.String()}, // The Site grant permits this service-only foreign selection.
 						},
 					},
 				},
@@ -2019,6 +2056,23 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 						if reqIfc.InlineRoutingProfile != nil {
 							hasInlineRoutingProfile = true
 							break
+						}
+					}
+
+					if len(tt.args.reqData.DpuExtensionServiceDeployments) > 0 {
+						// Compare each batch member's response and persisted rows with its Core request.
+						var sentBatch *corev1.BatchInstanceAllocationRequest
+						for _, call := range tsc.Calls {
+							if call.Method == "ExecuteWorkflow" && call.Arguments[2] == "CreateInstances" {
+								sentBatch = call.Arguments[3].(*corev1.BatchInstanceAllocationRequest)
+							}
+						}
+						require.NotNil(t, sentBatch)
+						require.Len(t, sentBatch.InstanceRequests, len(response))
+						for i := range response {
+							assert.Equal(t, response[i].ID, sentBatch.InstanceRequests[i].InstanceId.GetValue())
+							require.Len(t, sentBatch.InstanceRequests[i].Config.GetNetwork().GetInterfaces(), len(tt.args.reqData.Interfaces))
+							assertInstanceServiceVpcs(t, dbSession, tt.args.reqData.DpuExtensionServiceDeployments, &response[i], sentBatch.InstanceRequests[i].Config)
 						}
 					}
 

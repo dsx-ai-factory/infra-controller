@@ -9499,6 +9499,7 @@ paths:
                             latestVersion: V1-T1761856992374052
                             status: Ready
                           version: V1-T1761856992374052
+                          serviceVpcIds: []
                           status: Running
                           created: '2019-08-24T14:15:22Z'
                           updated: '2019-08-24T14:15:22Z'
@@ -9964,6 +9965,7 @@ paths:
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10504,6 +10506,7 @@ paths:
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10699,6 +10702,7 @@ paths:
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10712,6 +10716,7 @@ paths:
                           latestVersion: V1-T1762294647497908
                           status: Ready
                         version: V1-T1762294647497908
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10750,8 +10755,21 @@ paths:
           description: A resource conflict prevents the update.
           $ref: '#/components/responses/GenericHttpError'
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
-          $ref: '#/components/responses/GenericHttpError'
+          description: |-
+            The following independent conditions return HTTP 412:
+
+            - The Site's `dpsPowerManagement` capability is `false`, and the request supplies a nonempty `powerProfile`.
+            - A requested DPU Extension Service reattachment is blocked because cleanup of the previous service interfaces is incomplete.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Example 1:
+                  value:
+                    source: nico
+                    message: Error handling API request
+                    data: null
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
       description: |-
@@ -28505,6 +28523,7 @@ components:
                 latestVersion: V1-T1761856992374052
                 status: Ready
               version: V1-T1761856992374052
+              serviceVpcIds: []
               status: Running
               created: '2019-08-24T14:15:22Z'
               updated: '2019-08-24T14:15:22Z'
@@ -41321,6 +41340,7 @@ components:
             latestVersion: V1-T1761856992374052
             status: Ready
           version: V1-T1761856992374052
+          serviceVpcIds: []
           status: Running
           created: '2019-08-24T14:15:22Z'
           updated: '2019-08-24T14:15:22Z'
@@ -41345,6 +41365,13 @@ components:
         version:
           type: string
           description: Deployed version of the DPU Extension Service
+        serviceVpcIds:
+          type: array
+          maxItems: 1
+          description: Selected VPC IDs in registered service-interface order. Empty when no service VPC is selected. Retained while the deployment is terminating.
+          items:
+            type: string
+            format: uuid
         status:
           $ref: '#/components/schemas/DpuExtensionServiceDeploymentStatus'
           description: Status of the DPU Extension Service Deployment
@@ -41384,6 +41411,17 @@ components:
         version:
           type: string
           description: Version of the DPU Extension Service to deploy
+        serviceVpcIds:
+          type:
+            - array
+            - 'null'
+          maxItems: 1
+          description: VPC IDs in registered service-interface order. Supported for demand-driven DpfHelmChart services and FNN VPCs. VPCs must be `Ready` for a new attachment or reattachment and must belong to the Instance's Site. A new attachment to a VPC owned by another Tenant requires the Instance Tenant's effective `crossTenantInterfaceCreation` capability at that Site. A new attachment must match the service's registered interface requirements. Omission, null, or an empty array preserves the selection on an existing attachment. An existing deployment whose status is not `Terminating` can retain its selection after capability revocation when `serviceVpcIds` is unchanged, omitted, null, or empty. Reattaching a `Terminating` deployment to another Tenant's VPC requires the effective capability even when `serviceVpcIds` is omitted, null, or empty. A nonempty selection must match the existing selection. A different selection returns 400 while the deployment remains in the Instance GET response. To change VPCs, remove the deployment and wait until it disappears from that response before retrying reattachment. Service VPCs do not add tenant OS interfaces and do not need to appear in vpcId or secondaryVpcIds.
+          items:
+            type: string
+            format: uuid
+          examples:
+            - [497f6eca-6276-4993-bfeb-53cbbbba6f08]
     User:
       title: User
       type: object
