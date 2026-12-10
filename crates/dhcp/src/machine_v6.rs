@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::borrow::Cow;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
 use ::rpc::carbide_tls_client::{self, ApiConfig, CarbideClientConfig};
 use ::rpc::forge as rpc;
@@ -23,7 +23,6 @@ use dhcproto::v6::{Architecture, DhcpOption, Message, MessageType, OptionCode};
 use http::Uri;
 use ipnetwork::IpNetwork;
 
-use crate::discovery::Discovery;
 use crate::discovery_v6::{
     RelayContext, V6DecodeError, V6Discovery, decode_with_relay_context, message_kind_for,
 };
@@ -207,6 +206,11 @@ fn boot_options(
     result
 }
 
+#[unsafe(no_mangle)]
+pub static DUID_LEASE_VALID_SECONDS: u32 = carbide_dhcpv6::DUID_LEASE_VALID_SECONDS;
+#[unsafe(no_mangle)]
+pub static DUID_LEASE_EXCHANGE_SECONDS: u32 = carbide_dhcpv6::DUID_LEASE_EXCHANGE_SECONDS;
+
 /// Result values returned to the C++ DHCPv6 hook callouts.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -222,6 +226,9 @@ pub enum V6HookResult {
     InvalidMachinePointer = 8,
     FetchMachineError = 9,
     TooManyFailuresError = 10,
+    DuidLease = 11,
+    DuidLeaseEnd = 12,
+    DuidLeaseRefused = 13,
 }
 
 /// Return a stable C string for a DHCPv6 hook result.
@@ -230,6 +237,9 @@ pub extern "C" fn carbide_v6_hook_result_as_str(result: V6HookResult) -> *const 
     // If you add a variant here, keep the string null-terminated for C.
     match result {
         V6HookResult::Success => "success\0",
+        V6HookResult::DuidLease => "duid_lease\0",
+        V6HookResult::DuidLeaseEnd => "duid_lease_end\0",
+        V6HookResult::DuidLeaseRefused => "duid_lease_refused\0",
         V6HookResult::Ignore => "ignore\0",
         V6HookResult::ConfirmNotOnLink => "confirm_not_on_link\0",
         V6HookResult::InvalidPacket => "invalid_packet\0",
@@ -245,12 +255,12 @@ pub extern "C" fn carbide_v6_hook_result_as_str(result: V6HookResult) -> *const 
     .cast()
 }
 
-/// Build the Carbide DHCP discovery request for a decoded DHCPv6 packet.
-fn build_discovery(v6: &V6Discovery) -> rpc::DhcpDiscovery {
+/// Select offer or committed-request semantics for both identity types.
+fn api_message_kind(v6: &V6Discovery) -> Option<rpc::MessageKind> {
     let rapid_commit_enabled = crate::hook_get_config_rapid_commit_v6();
     // An opted-in stateful SOLICIT completes allocation in one exchange, so
     // the API must apply request semantics before Kea persists the lease.
-    let message_kind = if rapid_commit_enabled
+    if rapid_commit_enabled
         && v6.message_type == MessageType::Solicit
         && v6.has_ia_na
         && v6.rapid_commit_requested
@@ -258,10 +268,12 @@ fn build_discovery(v6: &V6Discovery) -> rpc::DhcpDiscovery {
         Some(rpc::MessageKind::V6Request)
     } else {
         message_kind_for(v6.message_type, v6.has_ia_na)
-    };
+    }
+}
 
+fn build_discovery(v6: &V6Discovery, mac: mac_address::MacAddress) -> rpc::DhcpDiscovery {
     rpc::DhcpDiscovery {
-        mac_address: v6.selected_mac.to_string(),
+        mac_address: mac.to_string(),
         relay_address: v6
             .relay_link
             .map(|addr| addr.to_string())
@@ -272,7 +284,7 @@ fn build_discovery(v6: &V6Discovery) -> rpc::DhcpDiscovery {
         remote_id: v6.remote_id.as_deref().map(hex_encode),
         desired_address: v6.desired_addr.map(|addr| addr.to_string()),
         address_family: Some(rpc::AddressFamily::V6 as i32),
-        message_kind: message_kind.map(|kind| kind as i32),
+        message_kind: api_message_kind(v6).map(|kind| kind as i32),
         duid: Some(v6.duid.clone()),
     }
 }
@@ -281,22 +293,20 @@ impl Machine {
     /// Fetch a DHCPv6 machine record from Carbide using the decoded v6 discovery.
     async fn try_fetch_v6(
         discovery: V6Discovery,
+        selected_mac: mac_address::MacAddress,
         carbide_api_url: &str,
         client_config: &CarbideClientConfig,
     ) -> Result<Self, String> {
         let api_config = ApiConfig::new(carbide_api_url, client_config);
         match carbide_tls_client::CarbideTlsClient::retry_build(&api_config).await {
             Ok(mut client) => {
-                let request = tonic::Request::new(build_discovery(&discovery));
+                let request = tonic::Request::new(build_discovery(&discovery, selected_mac));
                 client
                     .discover_dhcp(request)
                     .await
                     .map(|response| Machine {
                         inner: response.into_inner(),
-                        // Machine is shared with the DHCPv4 path and still
-                        // stores the legacy Discovery shape for option/cache
-                        // helpers; the RPC above carries the v6-only fields.
-                        discovery_info: legacy_discovery(&discovery),
+                        selected_mac: discovery.selected_mac,
                         vendor_class: None,
                     })
                     .map_err(|error| {
@@ -308,17 +318,77 @@ impl Machine {
     }
 }
 
-/// Build the legacy IPv4-shaped discovery snapshot kept on Machine handles.
-fn legacy_discovery(discovery: &V6Discovery) -> Discovery {
-    Discovery {
-        relay_address: Ipv4Addr::UNSPECIFIED,
-        mac_address: discovery.selected_mac,
-        _client_system: None,
-        vendor_class: discovery.vendor_class.clone(),
-        link_select_address: None,
-        circuit_id: discovery.interface_id.as_deref().map(hex_encode),
-        remote_id: discovery.remote_id.as_deref().map(hex_encode),
-        desired_address: None,
+/// Each offer and committed exchange goes to Core, including retransmissions and renewals.
+fn fetch_duid_lease(discovery: &V6Discovery, machine_ptr_out: *mut *mut Machine) -> V6HookResult {
+    use rpc::dhcpv6_duid_lease_request::Operation;
+    let Some(link) = discovery.relay_link else {
+        return V6HookResult::InvalidPacket;
+    };
+    let lease_end = matches!(
+        discovery.message_type,
+        MessageType::Release | MessageType::Decline
+    );
+    let operation = if lease_end {
+        Operation::Lookup
+    } else {
+        match api_message_kind(discovery) {
+            Some(rpc::MessageKind::V6Solicit) => Operation::Offer,
+            Some(rpc::MessageKind::V6Request) => Operation::Commit,
+            _ => return V6HookResult::InvalidPacket,
+        }
+    };
+    let lease = rpc::Dhcpv6DuidLeaseRequest {
+        link_address: link.to_string(),
+        duid: discovery.duid.clone(),
+        iaid: discovery.iaid,
+        operation: operation.into(),
+    };
+    let url = CONFIG.read().unwrap().api_endpoint.clone();
+    let config = tls::build_carbide_client_config();
+    let api = ApiConfig::new(&url, &config);
+    let result = CarbideDhcpContext::get_tokio_runtime().block_on(async {
+        let mut client = carbide_tls_client::CarbideTlsClient::retry_build(&api)
+            .await
+            .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+        client
+            .acquire_dhcpv6_duid_lease(lease)
+            .await
+            .map(|r| r.into_inner())
+    });
+    match result {
+        Ok(inner)
+            if inner.address.parse::<Ipv6Addr>().is_ok()
+                && inner.segment_id.is_some()
+                && inner.machine_interface_id.is_none()
+                && inner.mac_address.is_empty() =>
+        {
+            let machine = Machine {
+                inner,
+                selected_mac: None,
+                vendor_class: None,
+            };
+            // SAFETY: the FFI entry point validated this output slot for the duration of the call.
+            unsafe {
+                *machine_ptr_out = Box::into_raw(Box::new(machine));
+            }
+            if lease_end {
+                V6HookResult::DuidLeaseEnd
+            } else {
+                V6HookResult::DuidLease
+            }
+        }
+        Ok(_) => V6HookResult::FetchMachineError,
+        Err(error) if error.code() == tonic::Code::FailedPrecondition => {
+            log::warn!(
+                "Core refused a DUID-only DHCPv6 lease on {link}: {}",
+                error.message()
+            );
+            V6HookResult::DuidLeaseRefused
+        }
+        Err(error) => {
+            log::error!("DUID-only DHCPv6 discovery on {link} failed: {error}");
+            V6HookResult::FetchMachineError
+        }
     }
 }
 
@@ -396,6 +466,10 @@ pub unsafe extern "C" fn carbide_pkt6_receive(
             }
         };
 
+        if discovery.selected_mac.is_none() {
+            return fetch_duid_lease(&discovery, machine_ptr_out);
+        }
+
         match discovery.message_type {
             // RELEASE/DECLINE are receive-side validation only. Kea owns the
             // immediate reply, and Carbide/API synchronization happens, if
@@ -464,7 +538,7 @@ fn fetch_machine_from_cache(
     match cache::get_classed(
         rpc::AddressFamily::V6,
         cache::CacheClass::Lease,
-        discovery.selected_mac,
+        discovery.selected_mac?,
         link_address,
         &circuit_id,
         &remote_id,
@@ -514,7 +588,7 @@ fn fetch_machine_from_cache_any_vendor(
     let matches = cache::get_classed_any_vendor(
         rpc::AddressFamily::V6,
         cache::CacheClass::Lease,
-        discovery.selected_mac,
+        discovery.selected_mac?,
         link_address,
         circuit_id,
         remote_id,
@@ -565,7 +639,9 @@ fn fetch_machine(discovery: V6Discovery, machine_ptr_out: *mut *mut Machine) -> 
     let circuit_id = discovery.interface_id.as_deref().map(hex_encode);
     let remote_id = discovery.remote_id.as_deref().map(hex_encode);
     let vendor_id = discovery.vendor_class.as_deref().unwrap_or("").to_string();
-    let selected_mac = discovery.selected_mac;
+    let Some(selected_mac) = discovery.selected_mac else {
+        return V6HookResult::NoMacNoOption79;
+    };
     let mut cache_entry_status = cache::CacheEntryStatus::DiscoveryFailing(0);
 
     if let Some(cache_entry) = cache::get_classed(
@@ -610,6 +686,7 @@ fn fetch_machine(discovery: V6Discovery, machine_ptr_out: *mut *mut Machine) -> 
     let carbide_client_config = tls::build_carbide_client_config();
     match runtime.block_on(Machine::try_fetch_v6(
         discovery,
+        selected_mac,
         url,
         &carbide_client_config,
     )) {
@@ -947,7 +1024,8 @@ mod tests {
 
     fn discovery(message_type: MessageType, has_ia_na: bool) -> V6Discovery {
         V6Discovery {
-            selected_mac: "02:00:00:00:00:01".parse().unwrap(),
+            selected_mac: Some("02:00:00:00:00:01".parse().unwrap()),
+            iaid: Some(1),
             duid_mac: Some("02:00:00:00:00:01".parse().unwrap()),
             duid: vec![0, 3, 0, 1, 2, 0, 0, 0, 0, 1],
             message_type,
@@ -966,7 +1044,10 @@ mod tests {
     #[test]
     fn builds_stateful_v6_discovery_request() {
         // The hook owns the v6 transport fields before calling the API.
-        let request = build_discovery(&discovery(MessageType::Solicit, true));
+        let request = build_discovery(
+            &discovery(MessageType::Solicit, true),
+            "02:00:00:00:00:01".parse().unwrap(),
+        );
 
         assert_eq!(request.mac_address, "02:00:00:00:00:01");
         assert_eq!(request.relay_address, "2001:db8::1");
@@ -990,7 +1071,8 @@ mod tests {
             MessageType::Renew,
             MessageType::Rebind,
         ] {
-            let request = build_discovery(&discovery(message_type, true));
+            let v6 = discovery(message_type, true);
+            let request = build_discovery(&v6, v6.selected_mac.unwrap());
 
             assert_eq!(
                 request.message_kind,

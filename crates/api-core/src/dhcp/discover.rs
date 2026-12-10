@@ -183,6 +183,92 @@ fn ensure_dhcpv6_enabled(segment: &NetworkSegment) -> Result<(), CarbideError> {
     }
 }
 
+/// Allocate only on an explicitly enabled, unambiguously identified provisioning link.
+pub(crate) async fn acquire_duid_lease(
+    api: &Api,
+    request: rpc::Dhcpv6DuidLeaseRequest,
+) -> Result<Response<rpc::DhcpRecord>, CarbideError> {
+    use rpc::dhcpv6_duid_lease_request::Operation;
+
+    let enabled = &api.runtime_config.dhcpv6_duid_lease_segments;
+    let refused = || {
+        CarbideError::FailedPrecondition(
+            "DUID-only DHCPv6 allocation is disabled on this link".into(),
+        )
+    };
+    if enabled.is_empty() {
+        return Err(refused());
+    }
+    let link: std::net::Ipv6Addr = request.link_address.parse()?;
+    if link.is_unspecified()
+        || link.is_multicast()
+        || !matches!(
+            carbide_dhcpv6::extract_mac_from_duid(&request.duid),
+            Ok(carbide_dhcpv6::DuidMac::NoLinkLayerMac)
+        )
+    {
+        return Err(CarbideError::InvalidArgument(
+            "expected a relay link-address and a valid DUID without an Ethernet MAC".into(),
+        ));
+    }
+    let iaid = request.iaid.ok_or(CarbideError::MissingArgument("iaid"))?;
+    let hold_seconds = match request.operation() {
+        Operation::Offer => Some(carbide_dhcpv6::DUID_LEASE_EXCHANGE_SECONDS),
+        Operation::Commit => Some(
+            carbide_dhcpv6::DUID_LEASE_VALID_SECONDS + carbide_dhcpv6::DUID_LEASE_EXCHANGE_SECONDS,
+        ),
+        Operation::Lookup => None,
+        Operation::Unspecified => {
+            return Err(CarbideError::InvalidArgument(
+                "expected a DUID lease operation".into(),
+            ));
+        }
+    };
+    let link = IpAddr::V6(link);
+    let _permit = db::machine_interface::admin_lock_admission().await;
+    let mut txn = api.txn_begin().await?;
+    let segment = db::network_segment::for_relay(&mut txn, link)
+        .await?
+        .ok_or_else(refused)?;
+    if !enabled.contains(&segment.config.name) || segment.config.segment_type.is_tenant() {
+        return Err(refused());
+    }
+    let prefix = db::network_segment::lock_duid_allocation_prefix(&mut txn, &segment, link)
+        .await?
+        .ok_or_else(refused)?;
+    let address = if let Some(seconds) = hold_seconds {
+        db::machine_interface::acquire_duid_address(
+            &mut txn,
+            &segment,
+            &prefix,
+            link,
+            &request.duid,
+            iaid,
+            seconds as i32,
+        )
+        .await?
+    } else {
+        db::machine_interface::find_live_duid_address(txn.as_mut(), segment.id, &request.duid, iaid)
+            .await?
+            .ok_or_else(|| {
+                CarbideError::FailedPrecondition("no live DUID lease on this link".into())
+            })?
+    };
+    if !prefix.prefix.contains(address) || address == link {
+        return Err(CarbideError::FailedPrecondition(
+            "existing DUID lease is unusable on this relay link".into(),
+        ));
+    }
+    txn.commit().await?;
+    Ok(Response::new(rpc::DhcpRecord {
+        address: address.to_string(),
+        prefix: prefix.prefix.to_string(),
+        segment_id: Some(segment.id),
+        mtu: segment.config.mtu,
+        ..Default::default()
+    }))
+}
+
 /// Build an options-only DHCPv6 response for a segment without observing an interface.
 async fn options_only_dhcpv6_record_from_segment(
     txn: &mut PgConnection,

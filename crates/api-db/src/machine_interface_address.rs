@@ -136,7 +136,7 @@ pub async fn find_by_address(
 #[derive(Debug, FromRow)]
 struct AddressOwner {
     interface_id: Option<MachineInterfaceId>,
-    mac_address: MacAddress,
+    mac_address: Option<MacAddress>,
     segment_id: Option<NetworkSegmentId>,
     allocation_type: AllocationType,
 }
@@ -298,6 +298,25 @@ pub async fn delete_by_interface_and_address(
     Ok(removed)
 }
 
+/// Reclaim expired DHCPv6 holds before a writer claims this address or prefix.
+pub(crate) async fn reclaim_expired_duid_addresses(
+    txn: &mut PgConnection,
+    first: IpAddr,
+    last: IpAddr,
+) -> Result<(), DatabaseError> {
+    if first.is_ipv6() {
+        let query = "DELETE FROM machine_interface_addresses
+            WHERE address BETWEEN $1::inet AND $2::inet AND duid_expires_at <= statement_timestamp()";
+        sqlx::query(query)
+            .bind(first)
+            .bind(last)
+            .execute(txn)
+            .await
+            .map_err(|error| DatabaseError::query(query, error))?;
+    }
+    Ok(())
+}
+
 /// `insert` assigns an unowned address to an interface.
 ///
 /// `ON CONFLICT DO NOTHING` leaves the caller's transaction usable so we can
@@ -313,6 +332,7 @@ pub async fn insert(
     address: IpAddr,
     allocation_type: AllocationType,
 ) -> Result<(), DatabaseError> {
+    reclaim_expired_duid_addresses(txn, address, address).await?;
     let query = "INSERT INTO machine_interface_addresses (interface_id, address, allocation_type)
         VALUES ($1::uuid, $2::inet, $3)
         ON CONFLICT DO NOTHING
@@ -354,9 +374,14 @@ pub async fn insert(
     {
         return Ok(());
     }
+    let mac_address = address_owner.mac_address.ok_or_else(|| {
+        DatabaseError::FailedPrecondition(format!(
+            "address {address} is held by a DHCPv6 DUID lease"
+        ))
+    })?;
     Err(AddressAlreadyInUseError {
         address,
-        mac_address: address_owner.mac_address,
+        mac_address,
         segment_id: address_owner.segment_id,
         interface_id: address_owner.interface_id,
     }
@@ -379,6 +404,7 @@ pub async fn insert_reserved(
     address: IpAddr,
     allocation_type: AllocationType,
 ) -> Result<(), DatabaseError> {
+    reclaim_expired_duid_addresses(txn, address, address).await?;
     let query =
         "INSERT INTO machine_interface_addresses (address, allocation_type, reserved_by_mac)
         VALUES ($1::inet, $2, $3::macaddr)
@@ -398,15 +424,20 @@ pub async fn insert_reserved(
     // The address is already owned, or this MAC already reserves an address in
     // the same family. Distinguish the two so callers get an actionable error.
     if let Some(owner) = find_address_owner(&mut *txn, address).await? {
+        let mac_address = owner.mac_address.ok_or_else(|| {
+            DatabaseError::FailedPrecondition(format!(
+                "address {address} is held by a DHCPv6 DUID lease"
+            ))
+        })?;
         if owner.interface_id.is_none()
-            && owner.mac_address == reserved_by_mac
+            && mac_address == reserved_by_mac
             && owner.allocation_type == allocation_type
         {
             return Ok(());
         }
         return Err(AddressAlreadyInUseError {
             address,
-            mac_address: owner.mac_address,
+            mac_address,
             segment_id: owner.segment_id,
             interface_id: owner.interface_id,
         }
@@ -1425,7 +1456,7 @@ mod tests {
             .await?
             .expect("reserved owner should be found");
         assert_eq!(owner.interface_id, None);
-        assert_eq!(owner.mac_address, reserved_mac);
+        assert_eq!(owner.mac_address, Some(reserved_mac));
         assert_eq!(owner.segment_id, None);
 
         txn.rollback().await?;
@@ -1473,6 +1504,127 @@ mod tests {
         .await?;
 
         txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn duid_ownership_migration_preserves_active_and_parked_assignments(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        sqlx::raw_sql(
+            "ALTER TABLE machine_interface_addresses
+            DROP CONSTRAINT machine_interface_addresses_owner_check, DROP COLUMN duid_segment_id,
+            DROP COLUMN duid, DROP COLUMN iaid, DROP COLUMN duid_expires_at,
+            ADD CONSTRAINT machine_interface_addresses_owner_check
+                CHECK (interface_id IS NOT NULL OR reserved_by_mac IS NOT NULL)",
+        )
+        .execute(&mut *txn)
+        .await?;
+        let segment: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version)
+            VALUES ('duid-migration', 'V1-T0') RETURNING id",
+        )
+        .fetch_one(&mut *txn)
+        .await?;
+        let mac: MacAddress = "02:00:00:00:00:26".parse()?;
+        let interface = create_test_interface(&mut txn, segment, mac, "migration").await?;
+        sqlx::query(
+            "INSERT INTO machine_interface_addresses(interface_id, address, reserved_by_mac)
+            VALUES ($1, '2001:db8::1', $2), (NULL, '2001:db8::2', '02:00:00:00:00:27')",
+        )
+        .bind(interface)
+        .bind(mac)
+        .execute(&mut *txn)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261201172500_dhcpv6_duid_ownership.sql"
+        ))
+        .execute(&mut *txn)
+        .await?;
+        // A running predecessor can still write its original two-column shape.
+        sqlx::query("INSERT INTO machine_interface_addresses(interface_id, address) VALUES ($1, '192.0.2.1')")
+            .bind(interface).execute(&mut *txn).await?;
+        let preserved: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM machine_interface_addresses
+            WHERE (interface_id = $1 OR reserved_by_mac = '02:00:00:00:00:27') AND duid IS NULL",
+        )
+        .bind(interface)
+        .fetch_one(&mut *txn)
+        .await?;
+        assert_eq!(preserved, 3);
+        txn.commit().await?;
+
+        for (duid, reserved_mac) in [(None, None), (Some(vec![0u8, 2, 1]), Some(mac))] {
+            let error = sqlx::query(
+                "INSERT INTO machine_interface_addresses
+                (address, duid_segment_id, duid, iaid, duid_expires_at, reserved_by_mac)
+                VALUES ('2001:db8::9', $1, $2, 1, now(), $3)",
+            )
+            .bind(segment)
+            .bind(duid)
+            .bind(reserved_mac)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.as_database_error().and_then(|e| e.constraint()),
+                Some("machine_interface_addresses_owner_check")
+            );
+        }
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn static_assignments_reclaim_only_expired_duid_leases(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let segment_id: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version)
+             VALUES ('duid-static', 'V1-T0') RETURNING id",
+        )
+        .fetch_one(&mut *txn)
+        .await?;
+        let mac = "02:00:00:00:00:25".parse()?;
+        let interface = create_test_interface(&mut txn, segment_id, mac, "duid-static").await?;
+        let active = "2001:db8::10".parse()?;
+        let parked = "2001:db8::11".parse()?;
+        for (iaid, address) in [(0i64, active), (1, parked)] {
+            sqlx::query(
+                "INSERT INTO machine_interface_addresses
+                    (address, allocation_type, duid_segment_id, duid, iaid, duid_expires_at)
+                 VALUES ($1, 'dhcp', $2, decode('000201', 'hex'), $3, now() + interval '1 hour')",
+            )
+            .bind(address)
+            .bind(segment_id)
+            .bind(iaid)
+            .execute(&mut *txn)
+            .await?;
+        }
+        assert!(matches!(
+            insert(&mut txn, interface, active, AllocationType::Static).await,
+            Err(DatabaseError::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            insert_reserved(&mut txn, mac, parked, AllocationType::Static).await,
+            Err(DatabaseError::FailedPrecondition(_))
+        ));
+        let expired = sqlx::query(
+            "UPDATE machine_interface_addresses SET duid_expires_at = now()
+                                   WHERE duid_segment_id = $1",
+        )
+        .bind(segment_id)
+        .execute(&mut *txn)
+        .await?;
+        assert_eq!(expired.rows_affected(), 2);
+        insert(&mut txn, interface, active, AllocationType::Static).await?;
+        insert_reserved(&mut txn, mac, parked, AllocationType::Static).await?;
+        for (address, expected_interface) in [(active, Some(interface)), (parked, None)] {
+            let owner = find_address_owner(&mut txn, address).await?.unwrap();
+            assert_eq!(owner.interface_id, expected_interface);
+            assert_eq!(owner.mac_address, Some(mac));
+        }
         Ok(())
     }
 

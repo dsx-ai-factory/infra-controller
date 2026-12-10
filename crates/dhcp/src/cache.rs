@@ -285,7 +285,7 @@ pub(super) fn invalidate_v6_lease(address: Ipv6Addr, mac_address: MacAddress) ->
 
         // Expiry is scoped to the API-owned address and hook-selected MAC.
         if let CacheEntryStatus::ValidEntry(machine) = &entry.status
-            && machine.discovery_info.mac_address == mac_address
+            && machine.selected_mac == Some(mac_address)
             && machine.inner.address.parse::<IpAddr>() == Ok(IpAddr::V6(address))
         {
             matched_keys.push(key.clone());
@@ -311,9 +311,9 @@ pub(super) fn clear_v6_lease_invalidation(address: Ipv6Addr, mac_address: MacAdd
 /// Return whether a Machine points at a recently expired DHCPv6 lease.
 pub(super) fn machine_matches_invalidated_v6_lease(machine: &Machine) -> bool {
     match machine.inner.address.parse::<IpAddr>() {
-        Ok(IpAddr::V6(address)) => {
-            is_v6_lease_invalidated(address, machine.discovery_info.mac_address)
-        }
+        Ok(IpAddr::V6(address)) => machine
+            .selected_mac
+            .is_some_and(|mac| is_v6_lease_invalidated(address, mac)),
         Ok(IpAddr::V4(_)) | Err(_) => false,
     }
 }
@@ -427,12 +427,11 @@ impl CacheEntryStatus {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv6Addr};
 
     use ::rpc::forge as rpc;
 
     use super::*;
-    use crate::discovery::Discovery;
 
     fn test_machine(mac_address: MacAddress, address: Ipv6Addr) -> Machine {
         Machine {
@@ -441,16 +440,7 @@ mod tests {
                 address: address.to_string(),
                 ..Default::default()
             },
-            discovery_info: Discovery {
-                relay_address: Ipv4Addr::UNSPECIFIED,
-                mac_address,
-                _client_system: None,
-                vendor_class: None,
-                link_select_address: None,
-                circuit_id: None,
-                remote_id: None,
-                desired_address: None,
-            },
+            selected_mac: Some(mac_address),
             vendor_class: None,
         }
     }

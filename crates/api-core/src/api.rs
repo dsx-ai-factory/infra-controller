@@ -1217,6 +1217,13 @@ impl Forge for Api {
         Ok(crate::dhcp::discover::discover_dhcp(self, request).await?)
     }
 
+    async fn acquire_dhcpv6_duid_lease(
+        &self,
+        request: Request<rpc::Dhcpv6DuidLeaseRequest>,
+    ) -> Result<Response<rpc::DhcpRecord>, Status> {
+        Ok(crate::dhcp::discover::acquire_duid_lease(self, request.into_inner()).await?)
+    }
+
     async fn expire_dhcp_lease(
         &self,
         request: Request<rpc::ExpireDhcpLeaseRequest>,
