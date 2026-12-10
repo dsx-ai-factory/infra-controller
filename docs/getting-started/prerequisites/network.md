@@ -115,7 +115,8 @@ These are defaults and can be changed, as long as all components agree on the va
 **Import/export policies**:
 
 - Managed-host DPU VRFs and network-device VRFs that need to reach control-plane VIPs import the full service VIP route target, conventionally `<asn>:50100`.
-- The controller-side VRF must import `:50200` through `:50500` as applicable to route replies to the admin network and the tenant networks that use NICo services.
+- The controller-side VRF must import the full route targets exported by the admin and tenant networks that use NICo services. The conventional
+  targets are `<datacenter-asn>:50200` through `<datacenter-asn>:50500`, as applicable.
 
 <Note>While many deployments align the route target number with the VNI for administrative simplicity, the routing policy is strictly governed by the route target import/export configuration, not the VNI itself.</Note>
 
@@ -127,14 +128,13 @@ NICo's control plane pods (DHCP, DNS, API, PXE, SSH console, and others) must be
 - The admin network
 - Tenant VPCs
 
-In the reference architecture, MetalLB advertises Layer 3 `LoadBalancer` VIPs
-to BGP peers on the site controller DPUs or, without DPUs, on the ToR switches.
+In the reference architecture, MetalLB advertises Layer 3 `LoadBalancer` VIPs to BGP peers on the site controller DPUs. If the site controller
+nodes have no DPUs, MetalLB peers with the top-of-rack (ToR) switches.
 
-For FNN sites, export the routes to NICo service endpoints into EVPN with the
-site controller's service VIP route target. Use the same full target in every
-VRF that needs to import those routes. See
-[NICo service VIP reachability](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability)
-for the Core TOML fields and the fabric policies for both directions.
+For Fabric Nearest Neighbor (FNN) sites, export the routes to NICo service endpoints into EVPN with the site controller's service VIP route
+target. Use the same full target in every VRF that needs to import those routes. Refer to
+[NICo service VIP reachability](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability) for the Core TOML fields and the fabric
+policies for both directions.
 
 ## Switch Configuration
 

@@ -40,9 +40,10 @@ NICo's control plane pods (DHCP, DNS, API, PXE, SSH console, and others) must be
 - The admin network
 - Tenant VPCs
 
-In the reference architecture, MetalLB advertises Layer 3 `LoadBalancer` VIPs to BGP peers on the site controller DPUs or, without DPUs, on the ToR
-switches. For FNN sites, refer to the [NICo service VIP reachability](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability) section
-to determine the EVPN route target (`<asn>:50100` by convention) and the import and export policies for both topologies.
+In the reference architecture, MetalLB advertises Layer 3 `LoadBalancer` VIPs to BGP peers on the site controller DPUs. If the site controller
+nodes have no DPUs, MetalLB peers with the top-of-rack (ToR) switches. For Fabric Nearest Neighbor (FNN) sites, refer to
+[NICo service VIP reachability](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability) for the EVPN route target
+(`<asn>:50100` by convention) and the import and export policies for both topologies.
 
 ## Compute Systems (Managed Hosts)
 
