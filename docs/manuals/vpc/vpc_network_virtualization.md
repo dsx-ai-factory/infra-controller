@@ -31,7 +31,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 │                                                                         │
 │  API server config                                                      │
 │    asn              ──────────────────────────────► DPU BGP ASN pool    │
-│    datacenter_asn   ──────────────────────────────► route-target ASN    │
+│    datacenter_asn   ───────────────────► native VPC route-target ASN    │
 │                                                                         │
 │  fnn config                                                             │
 │    routing_profiles[EXTERNAL/INTERNAL/…]                                │
@@ -83,9 +83,8 @@ Pool definitions (ranges, prefix sizes) are configured in the API server `pools`
 
 ### Why `datacenter_asn` and `asn` are separate
 
-`datacenter_asn` is the ASN component embedded in route-targets (`<datacenter_asn>:<vni>`). It
-identifies the datacenter to the network fabric and must match the route-target values programmed
-on network devices.
+NICo uses `datacenter_asn` for native VPC route targets (`<datacenter_asn>:<vpc_vni>`).
+Configure the fabric to use that ASN for those targets.
 
 `asn` is a site-wide fallback ASN inherited from the earlier
 Ethernet Virtualizer model. Each DPU is now allocated a unique ASN from the `fnn-asn` pool for
@@ -396,7 +395,7 @@ In the API server configuration file:
 
 ```toml
 asn = <site-asn>
-datacenter_asn = <datacenter-asn>        # must match network device route-target config
+datacenter_asn = <datacenter-asn>        # ASN for native VPC route targets
 
 [fnn]
 additional_route_target_imports = [
