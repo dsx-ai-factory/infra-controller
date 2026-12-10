@@ -20,6 +20,7 @@ import (
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tp "go.temporal.io/sdk/temporal"
 
@@ -408,9 +409,10 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 	// after the DB transaction unwinds.
 	var timeoutResp func() error
 
-	// vpcCreatedInCore records that the create workflow returned the VPC, so a
-	// later local failure must not delete the DPS resource group it references.
-	vpcCreatedInCore := false
+	// coreMayHoldVPC records that Core returned the VPC or that the outcome of
+	// a dispatched create is unknown, so a later failure must not delete the DPS
+	// resource group the VPC references.
+	coreMayHoldVPC := false
 
 	err = cdb.WithTx(ctx, cvh.dbSession, func(tx *cdb.Tx) error {
 		vpcInput := cdbm.VpcCreateInput{
@@ -480,6 +482,9 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			ID:                       "vpc-create-" + vpc.ID.String(),
 			TaskQueue:                queue.SiteTaskQueue,
 			WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
+			// A run for this VPC ID that is still active belongs to an earlier
+			// request. Fail the start instead of adopting that run's result.
+			WorkflowExecutionErrorWhenAlreadyStarted: true,
 		}
 
 		logger.Info().Msg("triggering VPC create workflow")
@@ -489,6 +494,15 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 
 		we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "CreateVPCV2", createVpcRequest)
 		if wferr != nil {
+			var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+			if errors.As(wferr, &alreadyStarted) {
+				logger.Warn().Err(wferr).Msg("an earlier create workflow for the VPC is still running")
+				return cutil.NewAPIError(http.StatusConflict, "A create request for the VPC with specified ID is still in progress", validation.Errors{
+					"id": errors.New(vpc.ID.String()),
+				})
+			}
+			// The Site can have accepted the workflow before the start failed.
+			coreMayHoldVPC = true
 			logger.Error().Err(wferr).Msg("failed to synchronously start Temporal workflow to create VPC")
 			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed start sync workflow to create VPC on Site: %s", wferr), nil)
 		}
@@ -510,10 +524,14 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			}
 
 			code, unwrapped := common.UnwrapWorkflowError(wferr)
+			// Only a Core rejection proves that Core did not create the VPC.
+			// An unclassified, unavailable or deadline-exceeded result leaves
+			// that outcome unknown.
+			coreMayHoldVPC = code == http.StatusInternalServerError || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
 			logger.Error().Err(unwrapped).Msg("failed to synchronously execute Temporal workflow to create VPC")
 			return cutil.NewAPIError(code, fmt.Sprintf("Failed to execute sync workflow to create VPC on Site: %s", unwrapped), nil)
 		}
-		vpcCreatedInCore = true
+		coreMayHoldVPC = true
 
 		statusDetails = []cdbm.StatusDetail{*ssd}
 		controllerVpcModel := &cdbm.Vpc{}
@@ -573,12 +591,22 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		var apiErr *cutil.APIError
 		if !errors.As(err, &apiErr) || timeoutResp == nil {
 			// Delete the DPS resource group this request created unless Core
-			// already holds the VPC. VPC inventory then restores the entry
-			// rolled back here along with its group.
-			if dpsGroupCreated && !vpcCreatedInCore {
-				cleanupErr := cvh.dps.DeleteResourceGroup(context.WithoutCancel(ctx), *apiRequest.PowerResourceGroup)
+			// holds or may hold the VPC. VPC inventory then restores any Core
+			// VPC along with its group, while EnsureResourceGroup lets a
+			// same-ID retry reuse it.
+			if dpsGroupCreated && !coreMayHoldVPC {
+				cleanupCtx := context.WithoutCancel(ctx)
+				// A concurrent request for the same VPC ID can have reused this
+				// group and saved its VPC first, so keep a group a VPC references.
+				_, groupUsers, cleanupErr := vpcDAO.GetAll(cleanupCtx, nil, cdbm.VpcFilterInput{PowerResourceGroup: apiRequest.PowerResourceGroup}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
 				if cleanupErr != nil {
-					logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group after VPC creation failure")
+					logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("db error checking for VPCs using DPS resource group, retaining it")
+				}
+				if cleanupErr == nil && groupUsers == 0 {
+					cleanupErr = cvh.dps.DeleteResourceGroup(cleanupCtx, *apiRequest.PowerResourceGroup)
+					if cleanupErr != nil {
+						logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group after VPC creation failure")
+					}
 				}
 			}
 			return common.HandleTxError(c, logger, err, "Failed to create VPC due to DB transaction error")
@@ -832,7 +860,7 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 			}
 
 			for _, nvlIfc := range nvlIfcs {
-				if nvlIfc.NVLinkLogicalPartitionID == *vpc.NVLinkLogicalPartitionID {
+				if vpc.NVLinkLogicalPartitionID != nil && nvlIfc.NVLinkLogicalPartitionID == *vpc.NVLinkLogicalPartitionID {
 					logger.Error().Msg("Existing default NVLink Logical Partition is already being used by an Instance from the VPC")
 					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Existing default NVLink Logical Partition is already being used by an Instance from the VPC", nil)
 				}
@@ -924,6 +952,12 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 				}
 				assignments := make([]powerutil.MachinePowerAssignment, 0, len(instances))
 				for _, instance := range instances {
+					// The filter also matches Instances that only attach a
+					// secondary Interface to this VPC. Their Machines stay in
+					// the power resource group of their own VPC.
+					if instance.VpcID != vpc.ID {
+						continue
+					}
 					if instance.MachineID == nil {
 						return cutil.NewAPIError(http.StatusConflict, "Cannot change the power resource group while a VPC instance has no machine", nil)
 					}
