@@ -1472,6 +1472,14 @@ async fn component_firmware_details_use_direct_core_and_effective_host_defaults(
     };
     assert_eq!(expected.entries[0].version, "runtime-default");
     assert_eq!(expected.entries[0].component, "bmc");
+    assert_eq!(
+        expected.entries[0].component_ref,
+        Some(rpc::HostFirmwareComponentRef {
+            r#type: rpc::HostFirmwareComponentType::Bmc as i32,
+            drive_model: None,
+        }),
+        "effective defaults include the typed component for API consumers"
+    );
     assert!(entry.desired.as_ref().unwrap().observed_at.is_none());
     let backend = entry.actions.as_ref().unwrap().backend.as_ref().unwrap();
     assert_eq!(
@@ -2187,7 +2195,12 @@ async fn component_firmware_details_keep_owning_sources_and_target_identity(
         .unwrap()
         .current[0];
     assert!(
-        matches!(current.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.as_deref() == Some("frozen-host-version"))
+        matches!(current.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.as_deref() == Some("frozen-host-version")
+        && target.component.as_deref() == Some("bmc")
+        && target.component_ref == Some(rpc::HostFirmwareComponentRef {
+            r#type: rpc::HostFirmwareComponentType::Bmc as i32,
+            drive_model: None,
+        }))
     );
     let pending = &response.entries[2]
         .actions
@@ -2198,7 +2211,7 @@ async fn component_firmware_details_keep_owning_sources_and_target_identity(
         .unwrap()
         .outstanding_requests[0];
     assert!(
-        matches!(pending.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.is_none())
+        matches!(pending.target.as_ref().unwrap().target, Some(rpc::component_firmware_work_target::Target::Host(ref target)) if target.version.is_none() && target.component.is_none() && target.component_ref.is_none())
     );
     assert!(
         response.entries[0]

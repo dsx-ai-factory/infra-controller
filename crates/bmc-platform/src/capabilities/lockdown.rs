@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use nv_redfish::core::Bmc;
 use serde::{Deserialize, Serialize};
 
-use crate::{DriverOutcome, OpCx, PlatformError};
+use crate::{DriverOutcome, FixedBiosSettings, OpCx, PlatformError};
 
 /// Observed lockdown state for a host or BMC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -80,6 +80,11 @@ pub struct LockdownStatus {
 /// with no lockdown select no driver, so callers never reach this trait.
 #[async_trait]
 pub trait Lockdown<B: Bmc>: Send + Sync {
+    /// The BIOS attributes this driver writes itself; the default is empty.
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::default()
+    }
+
     async fn status(&self, cx: &OpCx<'_, B>) -> Result<LockdownStatus, PlatformError>;
 
     async fn set(

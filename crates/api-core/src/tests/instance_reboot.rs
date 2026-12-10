@@ -171,6 +171,7 @@ async fn instance_reboot_queue_is_disabled_by_default(pool: sqlx::PgPool) {
             machine_id: *host.id,
             instance_id: instance.id,
             bmc: machine(&env, *host.id).await.status.bmc_info,
+            first_attempt_at: None,
             last_attempt_at: None,
             reconcile_after: None,
         },
@@ -397,6 +398,15 @@ async fn instance_reboot_cancels_only_unsent_work_when_provisioning_fails(pool: 
     }
 }
 
+/// A fault or page specific to one event-log filter, leaving the other filter usable.
+#[derive(Clone)]
+enum FilteredLogPage {
+    Entries(Vec<LogEntry>),
+    AfterWiderQuery(Vec<LogEntry>),
+    Error,
+    Stall,
+}
+
 /// Controls BMC preparation and responses. An absent gate proceeds immediately;
 /// an absent log models a BMC that cannot report restart events.
 #[derive(Default)]
@@ -409,6 +419,9 @@ struct Evidence {
     calls: AtomicUsize,
     nonretry_clients: AtomicUsize,
     log: Mutex<Option<Vec<LogEntry>>>,
+    // A filtered request can see a different first page than the wider query.
+    log_page: Mutex<Option<(DateTime<Utc>, FilteredLogPage)>>,
+    wider_query: tokio::sync::Notify,
     log_requests: Mutex<Vec<(String, Option<DateTime<Utc>>)>>,
     block_log: AtomicBool,
     power_states: Mutex<VecDeque<PowerState>>,
@@ -554,6 +567,23 @@ impl Redfish for Client {
                 .push((self.host.clone(), from));
             if self.evidence.block_log.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
+            }
+            let filtered_page = self.evidence.log_page.lock().unwrap().clone();
+            if let Some((cutoff, page)) = filtered_page {
+                if Some(cutoff) == from {
+                    return match page {
+                        FilteredLogPage::Entries(entries) => Ok(entries),
+                        FilteredLogPage::AfterWiderQuery(entries) => {
+                            self.evidence.wider_query.notified().await;
+                            Ok(entries)
+                        }
+                        FilteredLogPage::Error => Err(RedfishError::GenericError {
+                            error: "event log query failed".into(),
+                        }),
+                        FilteredLogPage::Stall => std::future::pending().await,
+                    };
+                }
+                self.evidence.wider_query.notify_one();
             }
             self.evidence
                 .log
@@ -1986,6 +2016,253 @@ async fn instance_reboot_recovers_lost_reply_without_scout(pool: sqlx::PgPool) {
     }
 }
 
+/// Both sends lose their replies. The controller can settle from either BMC
+/// event once the retry has expired, without overwriting newer reboot bookkeeping.
+#[crate::sqlx_test]
+async fn instance_reboot_recognizes_delayed_log_after_retry(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let segment = env.create_vpc_and_tenant_segment().await;
+    let host = create_managed_host(&env).await;
+    let instance = create_instance(&env, &host, false, segment).await;
+    let now = db::machine::database_now(&env.pool).await.unwrap();
+    let interval = env
+        .api
+        .runtime_config
+        .machine_state_controller
+        .failure_retry_time
+        .max(chrono::Duration::minutes(1));
+    let first = now - interval * 4;
+    let retry = now - interval * 2;
+    let second = chrono::Duration::seconds(1);
+    let delayed = first + second;
+    let address = machine(&env, *host.id)
+        .await
+        .status
+        .bmc_info
+        .ip
+        .unwrap()
+        .to_string();
+    let restart_log = |created: DateTime<Utc>| {
+        serde_json::from_value(serde_json::json!({
+            "@odata.id": "/reset", "@odata.type": "#LogEntry.v1_15_0.LogEntry",
+            "Created": created.to_rfc3339(), "EntryType": "Event", "Id": "reset",
+            "Message": "Server reset.", "Name": "Restart", "Severity": "OK"
+        }))
+        .unwrap()
+    };
+    let age_attempt = async |mut pending: HardwareDispatch, attempt_at: DateTime<Utc>| {
+        // Keep enqueue before both sends and within the controller's retry window.
+        // Age only the latest checkpoint and its reservation, preserving the earliest
+        // timestamp that production wrote when it authorized the retry.
+        pending.started_at = first - second * 2;
+        let HardwareDispatchOwner::InstanceReboot {
+            last_attempt_at,
+            reconcile_after,
+            ..
+        } = &mut pending.owner
+        else {
+            panic!("expected the saved instance reboot");
+        };
+        *last_attempt_at = Some(attempt_at);
+        *reconcile_after = Some(attempt_at + second);
+        sqlx::query("UPDATE machines SET hardware_dispatch = $2 WHERE id = $1")
+            .bind(*host.id)
+            .bind(sqlx::types::Json(&pending))
+            .execute(&env.pool)
+            .await
+            .unwrap();
+    };
+
+    let fallback_reads = &[retry, first][..];
+    let latest_read = &[retry][..];
+    let rounded_retry = DateTime::from_timestamp(retry.timestamp(), 0).unwrap();
+    for (
+        name,
+        before_retry,
+        latest_page,
+        wider_event_at,
+        previous_reboot_at,
+        expected_reboot_write_at,
+        expected_reads,
+    ) in [
+        // Keep the match from the rounded cutoff if the wider page has no restart.
+        (
+            "rounded retry cutoff and empty wider page",
+            vec![],
+            FilteredLogPage::Entries(vec![restart_log(rounded_retry)]),
+            None,
+            first - second,
+            Some(first),
+            fallback_reads,
+        ),
+        // The retry event can become visible between reading the two pages.
+        (
+            "rounded retry cutoff followed by retry event",
+            vec![],
+            FilteredLogPage::Entries(vec![restart_log(rounded_retry)]),
+            Some(retry + second),
+            first - second,
+            Some(retry),
+            fallback_reads,
+        ),
+        // Rounding can return an entry just before the first send. A later, valid
+        // entry still cannot replace independent bookkeeping recorded after that send.
+        (
+            "intervening bookkeeping",
+            vec![restart_log(first - chrono::Duration::microseconds(1))],
+            FilteredLogPage::Entries(vec![]),
+            Some(delayed),
+            delayed + second,
+            None,
+            fallback_reads,
+        ),
+        // A wide first page can contain only an older event. The latest page verifies the retry.
+        (
+            "latest attempt",
+            vec![],
+            FilteredLogPage::Entries(vec![restart_log(retry + second)]),
+            Some(delayed),
+            first - second,
+            Some(retry),
+            latest_read,
+        ),
+        // The wider query can still report the first reset when the latest filter fails.
+        (
+            "failed latest query",
+            vec![],
+            FilteredLogPage::Error,
+            Some(delayed),
+            first - second,
+            Some(first),
+            fallback_reads,
+        ),
+        // A stalled latest query must leave time for that same evidence before a third send.
+        (
+            "stalled latest query",
+            vec![],
+            FilteredLogPage::Stall,
+            Some(delayed),
+            first - second,
+            Some(first),
+            fallback_reads,
+        ),
+        // The wider filter can miss. Its empty page must not cause a third reset while
+        // the original query is still returning the retry's restart event.
+        (
+            "latest reply after a wider miss",
+            vec![],
+            FilteredLogPage::AfterWiderQuery(vec![restart_log(retry + second)]),
+            None,
+            first - second,
+            Some(retry),
+            fallback_reads,
+        ),
+        // If the wider page can verify only the first send, retain the later
+        // checkpoint when the original query returns before the observation deadline.
+        (
+            "latest reply after an earlier match",
+            vec![],
+            FilteredLogPage::AfterWiderQuery(vec![restart_log(retry + second)]),
+            Some(delayed),
+            first - second,
+            Some(retry),
+            fallback_reads,
+        ),
+    ] {
+        env.api
+            .invoke_instance_power(request(instance.id))
+            .await
+            .unwrap();
+        let queued = dispatch(&env, *host.id).await;
+        let evidence = Arc::new(Evidence {
+            handling_budget: Some(std::time::Duration::from_secs(4)),
+            ..Default::default()
+        });
+        *evidence.log.lock().unwrap() = Some(before_retry);
+        let transport = Arc::new(Pool {
+            sim: env.redfish_sim.clone(),
+            evidence: evidence.clone(),
+        });
+        let actions = env.redfish_sim.timepoint();
+        for send_count in 1..=2 {
+            evidence.lose_reply.store(true, Ordering::SeqCst);
+            let error = iterate(&env, &host, transport.clone()).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("lost reply after accepted restart"),
+                "{name}: {error}"
+            );
+            assert_eq!(
+                env.redfish_sim.actions_since(&actions).all_hosts(),
+                vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart); send_count],
+                "{name}"
+            );
+            let pending = dispatch(&env, *host.id).await;
+            assert!(pending.is_pending());
+            assert_eq!(pending.token, queued.token);
+            // The retry's one-second reservation just expired, but its cooldown is still active.
+            let attempt_at = if send_count == 1 {
+                first
+            } else {
+                db::machine::database_now(&env.pool).await.unwrap() - second
+            };
+            age_attempt(pending, attempt_at).await;
+        }
+        // Both worker reservations have expired. The first send is past its cooldown,
+        // but the recent retry still prevents a log read or another reset.
+        let waiting = dispatch(&env, *host.id).await;
+        iterate(&env, &host, transport.clone()).await.unwrap();
+        assert_eq!(dispatch(&env, *host.id).await, waiting, "{name}");
+        assert_eq!(
+            *evidence.log_requests.lock().unwrap(),
+            vec![(address.clone(), Some(first))],
+            "{name}"
+        );
+        assert_eq!(evidence.calls.load(Ordering::SeqCst), 2, "{name}");
+
+        age_attempt(waiting, retry).await;
+        *evidence.log.lock().unwrap() = Some(wider_event_at.into_iter().map(restart_log).collect());
+        *evidence.log_page.lock().unwrap() = Some((retry, latest_page));
+        let previous = model::machine::MachineLastRebootRequested {
+            time: previous_reboot_at,
+            mode: model::machine::MachineLastRebootRequestedMode::Reboot,
+            restart_verified: Some(false),
+            verification_attempts: Some(0),
+        };
+        let mut txn = env.pool.txn_begin().await.unwrap();
+        db::machine::record_reboot_request(&host.id.into(), &mut txn, &previous)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        iterate(&env, &host, transport).await.unwrap();
+        let after = machine(&env, *host.id).await;
+        let settled = after.status.hardware_dispatch.unwrap();
+        assert_eq!(settled.token, queued.token);
+        assert!(!settled.is_pending());
+        let expected = expected_reboot_write_at.map_or(previous, |time| {
+            model::machine::MachineLastRebootRequested {
+                time,
+                restart_verified: Some(true),
+                ..previous
+            }
+        });
+        assert_eq!(after.status.last_reboot_requested, Some(expected), "{name}");
+        let reads: Vec<_> = std::iter::once(first)
+            .chain(expected_reads.iter().copied())
+            .map(|cutoff| (address.clone(), Some(cutoff)))
+            .collect();
+        assert_eq!(*evidence.log_requests.lock().unwrap(), reads, "{name}");
+        assert_eq!(
+            evidence.nonretry_clients.load(Ordering::SeqCst),
+            2,
+            "{name}"
+        );
+        assert_eq!(evidence.calls.load(Ordering::SeqCst), 2, "{name}");
+    }
+}
+
 /// An operator hold and the existing bounded recovery window stop resends, not observation.
 #[crate::sqlx_test]
 async fn instance_reboot_bounds_automatic_retries(pool: sqlx::PgPool) {
@@ -2489,6 +2766,7 @@ async fn instance_reboot_rechecks_reset_after_preparation(pool: sqlx::PgPool) {
             machine_id: *host.id,
             instance_id: instance.id,
             bmc: before.status.bmc_info.clone(),
+            first_attempt_at: None,
             last_attempt_at: None,
             reconcile_after: None,
         },

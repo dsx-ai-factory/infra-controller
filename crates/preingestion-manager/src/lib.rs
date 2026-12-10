@@ -34,7 +34,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
-use bmc_platform::{LockdownDesiredState, LockdownScope, PlatformError, PowerState, ResetType};
+use bmc_platform::{
+    FirmwareComponent as PlatformFirmwareComponent, FirmwareFile, ImageUpdate,
+    LockdownDesiredState, LockdownScope, OperationReference, OperationStatus, PlatformError,
+    PowerState, ResetType,
+};
 use bmc_runtime::{ConnectError, DriverConnector, ExploredConnectError};
 use carbide_firmware::{
     ArtifactStatus, FirmwareConfigSnapshot, FirmwareDownloader, ResolvedFirmwareArtifactSource,
@@ -42,7 +46,7 @@ use carbide_firmware::{
 };
 use carbide_instrument::Instrumentation;
 use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
-use carbide_redfish::libredfish::conv::IntoLibredfish;
+use carbide_redfish::conv::IntoPlatform as _;
 use carbide_redfish::libredfish::{RedfishClientCreationError, RedfishClientPool};
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialReader, Credentials,
@@ -57,9 +61,6 @@ use db::explored_endpoints::EndpointReportNotCurrent;
 use db::work_lock_manager::WorkLockManagerHandle;
 use db::{DatabaseError, WithTransaction};
 use futures_util::FutureExt;
-use libredfish::model::task::TaskState;
-use libredfish::model::update_service::TransferProtocolType;
-use libredfish::{Redfish, RedfishError};
 use model::DpuModel;
 use model::firmware::{Firmware, FirmwareComponent, FirmwareComponentType, FirmwareEntry};
 use model::rack_type::RackProfileConfig;
@@ -69,7 +70,6 @@ use model::site_explorer::{
 };
 use opentelemetry::metrics::Meter;
 use sqlx::PgPool;
-use tokio::fs::File;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -79,11 +79,10 @@ use crate::bfb_rshim_copier::BfbRshimCopier;
 use crate::errors::{PreingestionManagerError, PreingestionManagerResult};
 use crate::metrics::{
     BfbCopyFinished, FirmwareComponentLabel, FirmwareUpgradeTaskFinished, FirmwareUploadFinished,
-    FirmwareUploadMethod, MultipartFirmwareUploadUnsupported, PowerControlLog, PowerControlStep,
-    PowerOperation, PreingestionMetrics, UpgradeTaskFinalState, instrument_power_op,
+    FirmwareUploadMethod, PowerControlLog, PowerControlStep, PowerOperation, PreingestionMetrics,
+    UpgradeTaskFinalState, instrument_power_op,
 };
 
-const NOT_FOUND: u16 = 404;
 const LEGACY_NO_URL_SENTINEL: &str = "file://dev/null";
 
 /// Fallback timeout for BFB copy. SSH layer has 30-min timeout that should fire first;
@@ -631,6 +630,23 @@ async fn one_endpoint(
 }
 
 impl PreingestionManagerStatic {
+    /// Whether the BMC at `address` answers an anonymous service-root read on
+    /// the port its machine interface records; the error says why it does not.
+    /// The read spends no login attempt, so it is safe to repeat while a BMC
+    /// restarts.
+    async fn bmc_answers(&self, address: IpAddr) -> Result<(), String> {
+        let access =
+            db::machine_interface::lookup_bmc_access_info(&self.database_connection, address, None)
+                .await
+                .map_err(|error| error.to_string())?;
+        let address = std::net::SocketAddr::new(address, access.port.unwrap_or(443));
+        self.bmc_connector
+            .anonymous_service_root(address)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// Connects to the BMC at `address` through the configured `bmc_backend`,
     /// loading its explored endpoint only for the drivers.
     async fn connect_bmc(&self, address: IpAddr) -> PreingestionManagerResult<BackendBmc> {
@@ -969,7 +985,7 @@ impl PreingestionManagerStatic {
                 None => {
                     tracing::debug!(
                         bmc_ip_address = %endpoint.address,
-                        firmware_type = ?fw_type,
+                        firmware_type = %fw_type,
                         "Firmware upgrade not needed"
                     );
                     Ok((false, false))
@@ -982,7 +998,9 @@ impl PreingestionManagerStatic {
                     let Ok(_active) = self.upload_limiter.try_acquire() else {
                         tracing::debug!(
                             bmc_ip_address = %endpoint.address,
-                            ?to_install,
+                            firmware_type = %fw_type,
+                            final_version = %to_install.version,
+                            firmware_number = 0,
                             "Deferring firmware installation because too many uploads are active"
                         );
                         return Ok((true, true)); // Don't check others
@@ -995,7 +1013,9 @@ impl PreingestionManagerStatic {
 
                     tracing::info!(
                         bmc_ip_address = %endpoint.address,
-                        ?to_install,
+                        firmware_type = %fw_type,
+                        final_version = %to_install.version,
+                        firmware_number = 0,
                         "Installing firmware"
                     );
 
@@ -1028,12 +1048,8 @@ impl PreingestionManagerStatic {
             args.firmware_number,
         );
 
-        let redfish_client = match self
-            .redfish_client_pool
-            .create_client_for_ingested_host(endpoint.address, &self.database_connection)
-            .await
-        {
-            Ok(redfish_client) => redfish_client,
+        let bmc = match self.connect_bmc(endpoint.address).await {
+            Ok(bmc) => bmc,
             Err(e) => {
                 tracing::warn!(
                     bmc_ip_address = %endpoint.address,
@@ -1043,22 +1059,29 @@ impl PreingestionManagerStatic {
                 return Ok(());
             }
         };
+        let reference = match OperationReference::decode_task_id(task_id) {
+            Ok(reference) => reference,
+            Err(e) => {
+                tracing::warn!(
+                    bmc_ip_address = %endpoint.address,
+                    error = %e,
+                    "Unreadable firmware upgrade task"
+                );
+                return Ok(());
+            }
+        };
 
-        match redfish_client.get_task(task_id).await {
-            Ok(task_info) => {
-                match task_info.task_state {
-                    Some(TaskState::New)
-                    | Some(TaskState::Starting)
-                    | Some(TaskState::Running)
-                    | Some(TaskState::Pending) => {
+        match bmc.operation_status(&reference).await {
+            Ok(status) => {
+                match status {
+                    OperationStatus::Running { .. } | OperationStatus::AwaitingReset => {
                         tracing::debug!(
                             bmc_ip_address = %endpoint.address,
-                            task_state = ?task_info.task_state,
-                            task_messages = ?task_info.messages,
+                            task_status = ?status,
                             "Firmware upgrade task not yet complete"
                         );
                     }
-                    Some(TaskState::Completed) => {
+                    OperationStatus::Completed => {
                         // Task has completed, update is done and we can clean up.  Site explorer will ingest this next time it runs on this endpoint.
                         //
                         // The completion event fires only once the state moves
@@ -1082,7 +1105,8 @@ impl PreingestionManagerStatic {
                             }) {
                                 tracing::info!(
                                     bmc_ip_address = %endpoint.address,
-                                    ?selected_firmware,
+                                    firmware_type = %upgrade_type,
+                                    final_version = %selected_firmware.version,
                                     firmware_number,
                                     "Installing firmware chain step"
                                 );
@@ -1139,14 +1163,8 @@ impl PreingestionManagerStatic {
                             )
                             .await;
                     }
-                    Some(
-                        state @ (TaskState::Exception
-                        | TaskState::Interrupted
-                        | TaskState::Killed
-                        | TaskState::Cancelled),
-                    ) => {
-                        let task_message =
-                            task_info.messages.last().map_or("", |m| m.message.as_str());
+                    OperationStatus::Failed { state, message } => {
+                        let task_message = message.as_deref().unwrap_or_default();
                         let msg = format!(
                             "Failure in firmware upgrade for {}: {} {:?}",
                             endpoint.address, state, task_message,
@@ -1191,57 +1209,56 @@ impl PreingestionManagerStatic {
                         self.instrumentation
                             .emit(FirmwareUpgradeTaskFinished::Error {
                                 firmware: FirmwareComponentLabel(*upgrade_type),
-                                final_state: UpgradeTaskFinalState::from_failed_task_state(state),
+                                final_state: UpgradeTaskFinalState::from_failed_task_state(&state),
 
                                 address: endpoint.address,
                                 error: task_message.to_string(),
                             });
                     }
-                    _ => {
-                        // Unexpected state
+                    OperationStatus::NeedsIntervention { state } => {
                         tracing::warn!(
                             bmc_ip_address = %endpoint.address,
-                            task_state = ?task_info.task_state,
-                            "Unrecognized firmware upgrade task state"
+                            task_state = %state,
+                            "Firmware upgrade task needs operator intervention"
                         );
                     }
                 };
             }
             Err(e) => match e {
-                RedfishError::HTTPErrorCode { status_code, .. } => {
-                    if status_code == NOT_FOUND {
-                        // Dells (maybe others) have been observed to not have report the job any more after completing a host reboot for a UEFI upgrade.  If we get a 404 but see that we're at the right version, we're done with that upgrade.
-                        if let Some(fw_info) = self.find_fw_info_for_host(endpoint).await?
-                            && let Some(current_version) =
-                                endpoint.find_version(&fw_info, *upgrade_type)
-                            && current_version == final_version
-                        {
-                            tracing::debug!(
-                                bmc_ip_address = %endpoint.address,
-                                "Marking missing firmware upgrade Redfish task complete"
-                            );
-                            self.with_txn(|txn| {
-                                db::explored_endpoints::set_preingestion_recheck_versions(
-                                    endpoint.address,
-                                    txn,
-                                )
-                                .boxed()
-                            })
-                            .await??;
-                            // The BMC dropped the task record after finishing;
-                            // the confirmed new version is the completion
-                            // evidence, so this task still counts as completed.
-                            self.instrumentation.emit(FirmwareUpgradeTaskFinished::Ok {
-                                firmware: FirmwareComponentLabel(*upgrade_type),
-                                final_state: UpgradeTaskFinalState::Completed,
-                            });
-                        }
+                PlatformError::Bmc {
+                    status: 404 | 410, ..
+                } => {
+                    // Dells (maybe others) have been observed to not have report the job any more after completing a host reboot for a UEFI upgrade.  If we get a 404 but see that we're at the right version, we're done with that upgrade.
+                    if let Some(fw_info) = self.find_fw_info_for_host(endpoint).await?
+                        && let Some(current_version) =
+                            endpoint.find_version(&fw_info, *upgrade_type)
+                        && current_version == final_version
+                    {
+                        tracing::debug!(
+                            bmc_ip_address = %endpoint.address,
+                            "Marking missing firmware upgrade Redfish task complete"
+                        );
+                        self.with_txn(|txn| {
+                            db::explored_endpoints::set_preingestion_recheck_versions(
+                                endpoint.address,
+                                txn,
+                            )
+                            .boxed()
+                        })
+                        .await??;
+                        // The BMC dropped the task record after finishing;
+                        // the confirmed new version is the completion
+                        // evidence, so this task still counts as completed.
+                        self.instrumentation.emit(FirmwareUpgradeTaskFinished::Ok {
+                            firmware: FirmwareComponentLabel(*upgrade_type),
+                            final_state: UpgradeTaskFinalState::Completed,
+                        });
                     }
                 }
                 _ => {
                     tracing::warn!(
                         bmc_ip_address = %endpoint.address,
-                        error = %e,
+                        error = %firmware_platform_error(&e),
                         "Getting Redfish task failed"
                     );
                 }
@@ -1596,8 +1613,15 @@ impl PreingestionManagerStatic {
             // Will not be reporting the new version yet, we need to wait.
             need_wait = true;
         }
-        if *upgrade_type == FirmwareComponentType::HGXBmc
-            || *upgrade_type == FirmwareComponentType::Gpu
+        // On Lenovo, a power drain above has already AC power cycled the host and retried
+        // the power-on until the BMC answered. Other vendors' drains do not AC power cycle,
+        // so they still need the fixed-delay cycle to activate the firmware.
+        // `last_power_drain_operation` is set only after a drain step ran.
+        let drain_did_ac_power_cycle =
+            last_power_drain_operation.is_some() && bmc_vendor.is_lenovo();
+        if !drain_did_ac_power_cycle
+            && (*upgrade_type == FirmwareComponentType::HGXBmc
+                || *upgrade_type == FirmwareComponentType::Gpu)
         {
             // Needs a host power reset
             if power_off_for_hgx_reset(&bmc, endpoint.address, &self.instrumentation)
@@ -1721,8 +1745,13 @@ impl PreingestionManagerStatic {
                 // This path should only happen if something strange happened with the version definitions
                 tracing::error!(
                     bmc_ip_address = %endpoint.address,
-                    firmware_info = ?fw_info,
-                    ?upgrade_type,
+                    vendor = %fw_info.vendor,
+                    model = %fw_info.model,
+                    final_version,
+                    firmware_type = %upgrade_type,
+                    current_version_reported_as = fw_info.components.get(upgrade_type)
+                        .and_then(|component| component.current_version_reported_as.as_ref())
+                        .map(|regex| regex.as_str()),
                     "Could not find current version while waiting for firmware upgrade"
                 );
                 // Make sure we wait for the new version
@@ -1910,23 +1939,8 @@ impl PreingestionManagerStatic {
                 Ok(false)
             }
             InitialBmcResetPhase::WaitForBmc => {
-                let redfish_client = match self
-                    .redfish_client_pool
-                    .create_client_for_ingested_host(endpoint.address, &self.database_connection)
-                    .await
-                {
-                    Ok(client) => client,
-                    Err(e) => {
-                        tracing::warn!(
-                            bmc_ip_address = %endpoint.address,
-                            error = %e,
-                            "Redfish connection failed; will retry waiting for BMC"
-                        );
-                        return Ok(false);
-                    }
-                };
-                match redfish_client.get_service_root().await {
-                    Ok(_) => {
+                match self.bmc_answers(endpoint.address).await {
+                    Ok(()) => {
                         // BMC is back. Wait for a fresh exploration before running
                         // checks, so pairing/ingestion reads the post-reset
                         // inventory (e.g. a DPU that reappeared), not the stale
@@ -2176,50 +2190,41 @@ impl PreingestionManagerStatic {
     /// Returns true if successful, false if any step failed
     async fn execute_wait_bmc_and_power_on(
         &self,
-        redfish_client: &dyn libredfish::Redfish,
         bmc: &BackendBmc,
         endpoint: &ExploredEndpoint,
     ) -> bool {
-        if let Err(e) = redfish_client.get_tasks().await {
-            tracing::info!(
-                bmc_ip_address = %endpoint.address,
-                error = %e,
-                "Waiting for BMC reset to complete"
-            );
-            return false;
-        }
+        let state = match power_state(bmc).await {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::info!(
+                    bmc_ip_address = %endpoint.address,
+                    error = %e,
+                    "Waiting for BMC reset to complete"
+                );
+                return false;
+            }
+        };
 
         // A BlueField-3 left Paused by the earlier ForceOff ignores On, so restart it
         // directly, as the machine controller does.
-        if endpoint.report.identify_dpu() == Some(DpuModel::BlueField3) {
-            match power_state(bmc).await {
-                Ok(Some(PowerState::Paused)) => {
-                    tracing::warn!(
-                        bmc_ip_address = %endpoint.address,
-                        "BlueField-3 is Paused after BMC reset; force-restarting it"
-                    );
-                    // Returning true advances to the boot wait, which decides whether the restart worked.
-                    return instrument_power_op(
-                        PowerOperation::ForceRestart,
-                        set_power(bmc, ResetType::ForceRestart),
-                        PowerControlLog::RecoverySequence {
-                            bmc_ip_address: endpoint.address,
-                        },
-                        &self.instrumentation,
-                    )
-                    .await
-                    .is_ok();
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        bmc_ip_address = %endpoint.address,
-                        error = %e,
-                        "Could not get power state"
-                    );
-                    return false;
-                }
-            }
+        if state == Some(PowerState::Paused)
+            && endpoint.report.identify_dpu() == Some(DpuModel::BlueField3)
+        {
+            tracing::warn!(
+                bmc_ip_address = %endpoint.address,
+                "BlueField-3 is Paused after BMC reset; force-restarting it"
+            );
+            // Returning true advances to the boot wait, which decides whether the restart worked.
+            return instrument_power_op(
+                PowerOperation::ForceRestart,
+                set_power(bmc, ResetType::ForceRestart),
+                PowerControlLog::RecoverySequence {
+                    bmc_ip_address: endpoint.address,
+                },
+                &self.instrumentation,
+            )
+            .await
+            .is_ok();
         }
 
         match instrument_power_op(
@@ -2284,22 +2289,6 @@ impl PreingestionManagerStatic {
         phase: Option<&InitialResetPhase>,
         last_time: Option<&DateTime<Utc>>,
     ) -> Result<(), DatabaseError> {
-        let redfish_client = match self
-            .redfish_client_pool
-            .create_client_for_ingested_host(endpoint.address, &self.database_connection)
-            .await
-        {
-            Ok(redfish_client) => redfish_client,
-            Err(e) => {
-                tracing::warn!(
-                    bmc_ip_address = %endpoint.address,
-                    error = %e,
-                    "Redfish connection failed"
-                );
-                return Ok(());
-            }
-        };
-
         let bmc = match self.connect_bmc(endpoint.address).await {
             Ok(bmc) => bmc,
             Err(e) => {
@@ -2333,10 +2322,7 @@ impl PreingestionManagerStatic {
                 Ok(())
             }
             InitialResetPhase::BMCWasReset => {
-                if !self
-                    .execute_wait_bmc_and_power_on(redfish_client.as_ref(), &bmc, endpoint)
-                    .await
-                {
+                if !self.execute_wait_bmc_and_power_on(&bmc, endpoint).await {
                     if Utc::now().signed_duration_since(last_time.unwrap_or(&Utc::now()))
                         > BMC_RESET_POWER_ON_TIMEOUT
                     {
@@ -2442,22 +2428,6 @@ impl PreingestionManagerStatic {
         // instead of going terminal on the first miss.
         const MAX_TIME_SYNC_RESET_ATTEMPTS: u32 = 3;
 
-        let redfish_client = match self
-            .redfish_client_pool
-            .create_client_for_ingested_host(endpoint.address, &self.database_connection)
-            .await
-        {
-            Ok(redfish_client) => redfish_client,
-            Err(e) => {
-                tracing::warn!(
-                    bmc_ip_address = %endpoint.address,
-                    error = %e,
-                    "Redfish connection failed"
-                );
-                return Ok(false);
-            }
-        };
-
         let bmc = match self.connect_bmc(endpoint.address).await {
             Ok(bmc) => bmc,
             Err(e) => {
@@ -2500,10 +2470,7 @@ impl PreingestionManagerStatic {
                 Ok(false)
             }
             TimeSyncResetPhase::BMCWasReset => {
-                if !self
-                    .execute_wait_bmc_and_power_on(redfish_client.as_ref(), &bmc, endpoint)
-                    .await
-                {
+                if !self.execute_wait_bmc_and_power_on(&bmc, endpoint).await {
                     // Count a host that never turns on as a failed cycle so the attempt budget applies.
                     if Utc::now().signed_duration_since(last_time.unwrap_or(&Utc::now()))
                         > BMC_RESET_POWER_ON_TIMEOUT
@@ -2986,7 +2953,7 @@ impl PreingestionManagerStatic {
     async fn is_ingested_host(&self, endpoint: &ExploredEndpoint) -> bool {
         match db::machine_topology::find_machine_id_by_bmc_ip(
             &self.database_connection,
-            &endpoint.address.to_string(),
+            endpoint.address,
         )
         .await
         {
@@ -3155,13 +3122,11 @@ impl PreingestionManagerStatic {
                 .await??;
             }
             BfbPlatformPowercyclePhase::WaitingForDpuBmc => {
+                // The fixed port, not the DPU's machine interface, so a DPU whose
+                // interface is gone still reaches validate_bfb_target to be rejected.
                 let dpu_addr = std::net::SocketAddr::new(address, 443);
-                match self
-                    .redfish_client_pool
-                    .probe_redfish_endpoint(dpu_addr)
-                    .await
-                {
-                    Ok(()) if post_install => {
+                match self.bmc_connector.anonymous_service_root(dpu_addr).await {
+                    Ok(_) if post_install => {
                         // Guard completion against a probe answered by a different device.
                         if self
                             .validate_bfb_target(endpoint, *host_bmc_ip)
@@ -3191,7 +3156,7 @@ impl PreingestionManagerStatic {
                         })
                         .await??;
                     }
-                    Ok(()) => {
+                    Ok(_) => {
                         tracing::info!(bmc_ip_address = %address, "DPU BMC online after host power-cycle, starting BFB copy");
                         self.start_bfb_copy(endpoint, *host_bmc_ip).await?;
                     }
@@ -3782,13 +3747,8 @@ impl PreingestionManagerStatic {
             }
         }
 
-        // Setup the Redfish connection
-        let redfish_client = match self
-            .redfish_client_pool
-            .create_client_for_ingested_host(endpoint_clone.address, &self.database_connection)
-            .await
-        {
-            Ok(redfish_client) => redfish_client,
+        let bmc = match self.connect_bmc(endpoint_clone.address).await {
+            Ok(bmc) => bmc,
             Err(e) => {
                 tracing::debug!(
                     bmc_ip_address = %endpoint_clone.address,
@@ -3801,22 +3761,17 @@ impl PreingestionManagerStatic {
 
         // Re-ingested XCC hosts may retain firmware lockdown from their
         // previous lifecycle. HostInit restores policy after pre-ingestion.
-        if endpoint_clone.report.vendor == Some(bmc_vendor::BMCVendor::Lenovo) {
-            let unlock = match self.connect_bmc(endpoint_clone.address).await {
-                Ok(bmc) => bmc
-                    .set_lockdown(LockdownScope::Bmc, LockdownDesiredState::Disabled)
-                    .await
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            if let Err(error) = unlock {
-                tracing::warn!(
-                    bmc_ip_address = %endpoint_clone.address,
-                    %error,
-                    "Failed to unlock Lenovo firmware updates; upload deferred"
-                );
-                return Ok(false);
-            }
+        if endpoint_clone.report.vendor == Some(bmc_vendor::BMCVendor::Lenovo)
+            && let Err(error) = bmc
+                .set_lockdown(LockdownScope::Bmc, LockdownDesiredState::Disabled)
+                .await
+        {
+            tracing::warn!(
+                bmc_ip_address = %endpoint_clone.address,
+                %error,
+                "Failed to unlock Lenovo firmware updates; upload deferred"
+            );
+            return Ok(false);
         }
 
         tracing::debug!(
@@ -3824,20 +3779,8 @@ impl PreingestionManagerStatic {
             "Started firmware upload"
         );
 
-        let redfish_component_type: libredfish::model::update_service::ComponentType =
-            match to_install.install_only_specified {
-                false => libredfish::model::update_service::ComponentType::Unknown,
-                true => firmware_type.into_libredfish(),
-            };
-
-        let task = if is_bfb_artifact(&artifact.local_path) {
-            let enable_rshim = match self.connect_bmc(endpoint_clone.address).await {
-                Ok(bmc) => async { bmc.dpu()?.enable_bmc_rshim().await }
-                    .await
-                    .map_err(|error: PlatformError| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            if let Err(error) = enable_rshim {
+        let (method, uploaded) = if is_bfb_artifact(&artifact.local_path) {
+            if let Err(error) = async { bmc.dpu()?.enable_bmc_rshim().await }.await {
                 tracing::error!(
                     bmc_ip_address = %endpoint_clone.address,
                     %error,
@@ -3846,93 +3789,66 @@ impl PreingestionManagerStatic {
             }
             tracing::debug!(
                 bmc_ip_address = %endpoint_clone.address,
-                image_uri = artifact.bfb_image_uri.as_str(),
+                %firmware_type,
+                final_version = %to_install.version,
+                firmware_number,
+                filename = artifact.local_path.file_name().and_then(|name| name.to_str())
+                    .filter(|name| !name.contains([':', '@', '?', '#'])),
                 "Using simple update for firmware upload"
             );
-            match redfish_client
-                .update_firmware_simple_update(
-                    artifact.bfb_image_uri.as_str(),
-                    vec!["redfish/v1/UpdateService/FirmwareInventory/DPU_OS".to_string()],
-                    TransferProtocolType::HTTP,
-                )
-                .await
-            {
-                Ok(task) => {
-                    self.instrumentation
-                        .emit(FirmwareUploadFinished::Succeeded {
-                            method: FirmwareUploadMethod::SimpleUpdate,
-                        });
-                    task.id
-                }
-                Err(e) => {
-                    self.instrumentation
-                        .emit(FirmwareUploadFinished::SimpleUpdateFailed {
-                            bmc_ip_address: endpoint_clone.address,
-                            error: e.to_string(),
-                        });
-                    return Ok(false);
-                }
-            }
+            let update = ImageUpdate {
+                image_uri: artifact.bfb_image_uri.clone(),
+                component: PlatformFirmwareComponent::DpuOs,
+            };
+            (
+                FirmwareUploadMethod::SimpleUpdate,
+                async { bmc.firmware()?.simple_update(&update).await }.await,
+            )
         } else {
-            match redfish_client
-                .update_firmware_multipart(
-                    artifact.local_path.as_path(),
-                    true,
-                    Duration::from_secs(120),
-                    redfish_component_type,
-                )
-                .await
-            {
-                Ok(task) => {
-                    self.instrumentation
-                        .emit(FirmwareUploadFinished::Succeeded {
-                            method: FirmwareUploadMethod::Multipart,
-                        });
-                    task
-                }
-                Err(RedfishError::NotSupported(err)) => {
-                    self.instrumentation
-                        .emit(MultipartFirmwareUploadUnsupported {
-                            bmc_ip_address: endpoint_clone.address,
-                            error: err,
-                        });
-                    let file = match File::open(artifact.local_path.as_path()).await {
-                        Ok(f) => f,
-                        Err(e) => {
-                            tracing::error!(
-                                bmc_ip_address = %endpoint_clone.address,
-                                error = %e,
-                                "Failed to open firmware file"
-                            );
-                            return Ok(false);
-                        }
-                    };
-                    match redfish_client.update_firmware(file).await {
-                        Ok(task) => {
-                            self.instrumentation
-                                .emit(FirmwareUploadFinished::Succeeded {
-                                    method: FirmwareUploadMethod::HttpPush,
-                                });
-                            task.id
-                        }
-                        Err(e) => {
-                            self.instrumentation
-                                .emit(FirmwareUploadFinished::HttpPushFailed {
-                                    bmc_ip_address: endpoint_clone.address,
-                                    error: e.to_string(),
-                                });
-                            return Ok(false);
+            let file = FirmwareFile {
+                path: artifact.local_path.clone(),
+                component: if to_install.install_only_specified {
+                    firmware_type.into_platform()
+                } else {
+                    PlatformFirmwareComponent::Unknown
+                },
+                apply_immediately: true,
+                timeout: Duration::from_secs(120),
+            };
+            (
+                FirmwareUploadMethod::Multipart,
+                async { bmc.firmware()?.multipart_update(&file).await }.await,
+            )
+        };
+        let task = match uploaded.and_then(|outcome| {
+            outcome
+                .references()
+                .next()
+                .map(OperationReference::encode_task_id)
+                .ok_or(PlatformError::InvalidResponse {
+                    message: "the firmware upload started no work to wait on".to_string(),
+                })
+        }) {
+            Ok(task) => {
+                self.instrumentation
+                    .emit(FirmwareUploadFinished::Succeeded { method });
+                task
+            }
+            Err(e) => {
+                let bmc_ip_address = endpoint_clone.address;
+                self.instrumentation.emit(match method {
+                    FirmwareUploadMethod::SimpleUpdate => {
+                        FirmwareUploadFinished::SimpleUpdateFailed {
+                            bmc_ip_address,
+                            error: firmware_platform_error(&e),
                         }
                     }
-                }
-                Err(e) => {
-                    self.instrumentation
-                        .emit(FirmwareUploadFinished::MultipartFailed {
-                            bmc_ip_address: endpoint_clone.address,
-                            error: e.to_string(),
-                        });
-                    return Ok(false);
-                }
+                    FirmwareUploadMethod::Multipart => FirmwareUploadFinished::MultipartFailed {
+                        bmc_ip_address,
+                        error: e.to_string(),
+                    },
+                });
+                return Ok(false);
             }
         };
 
@@ -4019,40 +3935,23 @@ fn legacy_bfb_image_uri(to_install: &FirmwareEntry, local_path: &Path) -> String
     format!("{}/{}", to_install.get_url(), local_path.display())
 }
 
+/// Both upload and task lookup errors can include a signed ImageURI from the BMC.
+fn firmware_platform_error(error: &PlatformError) -> String {
+    match error {
+        PlatformError::Bmc { status, .. } => format!("Redfish HTTP {status}"),
+        PlatformError::Auth(error) => error.to_string(),
+        PlatformError::Unreachable { .. } => "Redfish connection failed".into(),
+        PlatformError::Unsupported => "Redfish request unsupported".into(),
+        _ => "Redfish request failed".into(),
+    }
+}
+
 fn is_bfb_artifact(path: &Path) -> bool {
     path.ends_with("bfb")
         || path
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("bfb"))
-}
-
-trait CreateClientForIngestedHost {
-    async fn create_client_for_ingested_host(
-        &self,
-        ip: IpAddr,
-        db_pool: &PgPool,
-    ) -> PreingestionManagerResult<Box<dyn Redfish>>;
-}
-
-impl CreateClientForIngestedHost for Arc<dyn RedfishClientPool> {
-    async fn create_client_for_ingested_host(
-        &self,
-        ip: IpAddr,
-        db_pool: &PgPool,
-    ) -> PreingestionManagerResult<Box<dyn Redfish>> {
-        let bmc_access_info =
-            db::machine_interface::lookup_bmc_access_info(db_pool, ip, None).await?;
-
-        self.client_by_info(&bmc_access_info)
-            .await
-            .map_err(|e| match e {
-                RedfishClientCreationError::RedfishError(e) => {
-                    PreingestionManagerError::RedfishError(e)
-                }
-                _ => PreingestionManagerError::internal(format!("{e}")),
-            })
-    }
 }
 
 /// Requests `reset_type` from `bmc`'s system.
@@ -4123,6 +4022,7 @@ async fn power_off_for_hgx_reset(
 #[cfg(test)]
 mod tests {
     use carbide_test_support::value_scenarios;
+    use libredfish::RedfishError;
 
     use super::*;
 
@@ -4238,6 +4138,30 @@ mod tests {
                 sha256: "abc123".to_string(),
             }
         );
+    }
+
+    /// Both structured HTTP failures and unstructured BMC errors can echo the request URI.
+    #[test]
+    fn firmware_platform_error_omits_reflected_image_uri() {
+        let uri = "https://firmware.invalid/dpu.bfb?sig=private-query";
+        for (error, expected) in [
+            (
+                PlatformError::Bmc {
+                    status: 400,
+                    message_id: None,
+                    message: format!("invalid ImageURI {uri}"),
+                },
+                "Redfish HTTP 400",
+            ),
+            (
+                PlatformError::InvalidResponse {
+                    message: uri.into(),
+                },
+                "Redfish request failed",
+            ),
+        ] {
+            assert_eq!(firmware_platform_error(&error), expected);
+        }
     }
 
     #[test]

@@ -151,12 +151,14 @@ pub(crate) async fn run_baseline_test_environment(
                     MockBmcHandle::Ssh(s) => Some(s.port),
                     MockBmcHandle::Ipmi(_) => None,
                 },
+                serial_console_ipmi_port: None,
                 ipmi_port: match &bmc_handle {
                     MockBmcHandle::Ssh(_) => None,
                     MockBmcHandle::Ipmi(i) => Some(i.port),
                 },
                 bmc_user: "root".to_string(),
                 bmc_password: "password".to_string(),
+                console_spec: None,
             };
 
             Ok::<_, eyre::Error>(MockMachine {
@@ -219,7 +221,7 @@ struct MockMachine {
 }
 
 #[derive(Debug)]
-struct KnownHostname(String);
+pub(crate) struct KnownHostname(pub(crate) String);
 
 impl HostnameQuerying for KnownHostname {
     fn get_hostname(&'_ self) -> Cow<'_, str> {

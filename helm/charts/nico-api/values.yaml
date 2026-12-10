@@ -229,6 +229,7 @@ service:
       - spdm_attestation
       - ib_partition
       - nvlink_domain
+      - extension_service
 
 sshConsole:
   serviceName: nico-ssh-console-rs
@@ -632,6 +633,11 @@ auth:
 ## contention, so tune it against measured time to ready.
 machineStateController:
   maxConcurrency: 10
+
+## Power shelf state controller. Enable rack firmware reprovisioning when the
+## site supports the power shelf firmware workflow. The default matches the binary.
+powerShelfStateController:
+  rackFirmwareReprovisioningEnabled: false
 
 ## API admission control. enabled must be true or false, and the chart default
 ## matches the binary default. Keep it enabled on real hardware. Disable it for

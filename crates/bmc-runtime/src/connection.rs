@@ -20,12 +20,11 @@ use std::sync::Arc;
 
 use bmc_drivers::Rules;
 use bmc_platform::{
-    AuthError, ChassisIdentity, IpmiOps, PlatformError, PlatformIdentity, ServiceRootIdentity,
+    AuthError, ChassisIdentity, ConsoleSpec, IpmiOps, PlatformError, PlatformIdentity,
+    ServiceRootIdentity,
 };
 use carbide_ipmi::IPMITool;
-use carbide_redfish::nv_redfish::{
-    NvRedfishClientPool, NvRedfishConnection, RedfishBmc, ServiceRoot,
-};
+use carbide_redfish::nv_redfish::{NvRedfishClientPool, NvRedfishConnection, RedfishBmc};
 use carbide_secrets::credentials::{CredentialReader, Credentials};
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
 use model::site_explorer::EndpointExplorationReport;
@@ -37,7 +36,7 @@ use crate::observe::observe;
 use crate::{
     BmcRef, BmcRefError, ConnectError, ConnectedBmc, CredentialRequest, CredentialRequestError,
     DriverConnectorError, EndpointIpmiOps, ExploredBmcRefError, ExploredConnectError,
-    RuntimeAuthMode, RuntimeCredentialProvider, StoredRootCredentials,
+    ExploredConsoleSpecError, RuntimeAuthMode, RuntimeCredentialProvider, StoredRootCredentials,
 };
 
 /// Constructs and refreshes concrete pooled Redfish connections on behalf of
@@ -365,16 +364,18 @@ impl DriverConnector {
         ))
     }
 
-    /// Reads and returns the service root of the BMC at `address` with no
-    /// credentials on the direct pool: a readiness probe that spends no login
-    /// attempt, so it works against a BMC still on its factory password.
+    /// Reads the identity the service root of the BMC at `address` reports
+    /// with no credentials, on the direct pool: a readiness probe that spends
+    /// no login attempt, so it works against a BMC still on its factory
+    /// password.
     pub async fn anonymous_service_root(
         &self,
         address: SocketAddr,
-    ) -> Result<Arc<ServiceRoot>, PlatformError> {
+    ) -> Result<ServiceRootIdentity, PlatformError> {
         self.direct_pool
             .anonymous_service_root(address)
             .await
+            .map(|root| ServiceRootIdentity::from_service_root(&root))
             .map_err(PlatformError::from_redfish)
     }
 
@@ -446,6 +447,15 @@ impl DriverConnector {
             .invalidate_service_roots_for_bmc(address);
         self.direct_pool.invalidate_service_roots_for_bmc(address);
     }
+
+    /// Resolves the serial-console transport for an explored BMC without
+    /// opening a Redfish connection.
+    pub fn console_spec(
+        &self,
+        report: &EndpointExplorationReport,
+    ) -> Result<ConsoleSpec, ExploredConsoleSpecError> {
+        crate::console_spec(report, &self.rules)
+    }
 }
 
 fn ipmi_address(endpoint: &BmcRef, report: &EndpointExplorationReport) -> SocketAddr {
@@ -495,7 +505,7 @@ mod tests {
     use bmc_drivers::Rules;
     use bmc_mock::CombinedServer;
     use bmc_mock::test_support::{lenovo_thinksystem_sr670_router, serve_https};
-    use bmc_platform::{AuthError, PlatformError};
+    use bmc_platform::{AuthError, PlatformError, UnreachableCause};
     use carbide_redfish::nv_redfish::{
         NvRedfishClientPool, RedfishBmc, new_pool, new_proxied_pool,
     };
@@ -702,6 +712,12 @@ mod tests {
     fn ipmi_uses_the_first_managers_port_or_the_standard_one() {
         value_scenarios!(run = |ipmi_ports: Vec<Option<u16>>| {
             let report = EndpointExplorationReport {
+                // Give SOL a distinct port to verify that management still uses
+                // the first manager's IPMI port or falls back to 623.
+                systems: vec![ComputerSystem {
+                    serial_console_ipmi_port: Some(2623),
+                    ..Default::default()
+                }],
                 managers: ipmi_ports
                     .into_iter()
                     .map(|ipmi_port| Manager { ipmi_port, ..Default::default() })
@@ -730,7 +746,10 @@ mod tests {
             "return directly" {
                 PlatformError::Auth(AuthError::PasswordChangeRequired { account_uri: None }) => false,
                 PlatformError::Unsupported => false,
-                PlatformError::Unreachable => false,
+                PlatformError::Unreachable {
+                    cause: UnreachableCause::Other,
+                    message: "connection reset".to_string(),
+                } => false,
                 PlatformError::LockedDown => false,
             }
         );
@@ -805,10 +824,10 @@ mod tests {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let unanswered = silent.local_addr().unwrap();
         drop(silent);
-        assert_eq!(
-            connector.anonymous_service_root(unanswered).await.err(),
-            Some(PlatformError::Unreachable)
-        );
+        assert!(matches!(
+            connector.anonymous_service_root(unanswered).await,
+            Err(PlatformError::Unreachable { .. })
+        ));
     }
 
     /// Without an exploration report, a power shelf (whose `ServiceRoot` omits

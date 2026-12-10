@@ -55,7 +55,7 @@ The following table lists these overview transitions:
 | `Ready` | `Measuring` | Redo Measurements Request |
 | `Ready` | `BomValidating` | BOM Validation Request |
 | `Ready` | `Validation` | Machine Validation Request |
-| `Ready` | `Decommissioning` | Decommission Request |
+| Any state except `ForceDeletion` and `Decommissioning` | `Decommissioning/SuppressingSiteExplorer` | Pending decommission request and no attached instance |
 | `Assigned` | `PostAssignedMeasuring` | Measurements required |
 | `Assigned` | `WaitingForCleanup` | Cleanup |
 | `Assigned` | `HostReprovision` | Host reprovision needed |
@@ -176,7 +176,7 @@ A locked changed card needs its MAC and settled current IKM version; a rotation 
 
 Admission freezes ordered targets, profile revisions, artifacts and digests, activation options, delivery mode, and original lockdown policies. Only the committed admitted state reserves the host. NIC requests are considered oldest request first, then host ID, after the DPU and host update modules. Admitted NIC work joins the union of active host IDs, including `NicFirmwareUpdating/Failed` until state departure. Refer to [Managed-Machine Scheduling](../../operations/firmware-updates/configuration.md#managed-machine-scheduling) for the shared budget. If both `machine_updater.max_concurrent_machine_updates_absolute` and `machine_updater.max_concurrent_machine_updates_percent` are unset, effective capacity is zero. Changed NIC work requires positive effective capacity and an available slot. Pending checks do not add a budget entry.
 
-The model also supports a queued idle check that continues to `Ready`. It remains allocatable; allocation invalidates it while retaining the allocation's frozen selection. An idle check yields to a queued decommission request. Required initial preparation, release restoration, and readiness qualification finish before `Ready` consumes that request. There is no production idle-check producer or allocation admission entry point.
+The model also supports a queued idle check that continues to `Ready`. It remains allocatable; allocation invalidates it while retaining the allocation's frozen selection. There is no production idle-check producer or allocation admission entry point.
 
 Baseline restoration uses the current baseline policy rather than the previous tenant's frozen selection. Exact cards requiring restoration remain recorded across teardown. An unrelated approved card cannot clear a missing card's obligation; restoration waits for a current target or operator reconciliation. Matching versions alone do not prove an optional configuration artifact was applied to a dirty card. Recorded artifacts identify the approved selection; ordinary inventory reports identity and installed/running versions, not image-byte identity.
 
@@ -700,6 +700,7 @@ stateDiagram-v2
     state bv_validation_context <<choice>>
 
     state "Validation/RebootHost" as Validation_V_RebootHost
+    state "Validation/MachineValidating" as Validation_V_MachineValidating
     state "HostInit/Discovered" as HostInit_HI_Discovered
 
     HostInitState_HI_WFL_WaitForDPUUp --> BV_MatchingSku
@@ -732,7 +733,8 @@ stateDiagram-v2
     BV_MatchingSku --> bv_validation_context : BOM validation disabled OR (SKU Present and matched)
     BV_VerifyingSku --> bv_validation_context : SKU diff is empty
 
-    bv_validation_context --> Validation_V_RebootHost : Machine validation context present
+    bv_validation_context --> Validation_V_RebootHost : All other cases with a validation context
+    bv_validation_context --> Validation_V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     bv_validation_context --> HostInit_HI_Discovered : No machine validation context
 ```
 
@@ -755,7 +757,8 @@ stateDiagram-v2
     state Failed
 
     Ready --> V_RebootHost : validation is requested
-    BomValidating_bv_validation_context --> V_RebootHost : Machine validation context present
+    BomValidating_bv_validation_context --> V_RebootHost : All other cases with a validation context
+    BomValidating_bv_validation_context --> V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     V_RebootHost --> V_MachineValidating : Validation enabled
     V_RebootHost --> HostInit_HI_Discovered : Validation skipped, no Cleanup NIC readiness qualification obligation
     V_RebootHost --> HostInit_HI_WaitingForPlatformConfiguration : Validation skipped, Cleanup NIC readiness qualification required
@@ -805,12 +808,22 @@ stateDiagram-v2
     Ready --> Assigned_A_WaitingForNetworkSegmentToBeReady : Instance assigned
     Ready --> Measuring_M_WaitingForMeasurements : Redo measuring requested
     Ready --> HostInit_HI_UefiSetup_HI_USS_UnlockHost : Need setup BIOS password
-    Ready --> Decommissioning_SuppressingSiteExplorer : Decommission requested
+    Ready --> Decommissioning_SuppressingSiteExplorer : Decommission requested, no instance
 ```
 
 ## Decommissioning State Details
 
-Decommissioning starts only from `Ready` and follows this top-level sequence:
+The controller handles a pending decommission request before normal lifecycle
+work if the host has no attached instance and is outside `ForceDeletion` and
+`Decommissioning`. On entry to `SuppressingSiteExplorer`, it clears the request
+and the recorded failure details for the host and its attached DPUs. If a host
+reset has already started, takeover clears its reset request. A queued reset
+remains pending and can interrupt cleanup when normal state handling resumes
+on the next iteration. A new failure can also interrupt cleanup.
+A repeated request preserves the step while the host is in
+`Decommissioning`, including the terminal `Decommissioned` substate. A new
+request from `Failed` starts again at `SuppressingSiteExplorer`. Earlier hardware
+operations can continue or retry after takeover.
 
 ```mermaid
 stateDiagram-v2
@@ -829,7 +842,7 @@ stateDiagram-v2
     state "DeletingManagedCredentials" as DeletingManagedCredentials
     state "Decommissioned (terminal)" as Decommissioned
 
-    [*] --> SuppressingSiteExplorer
+    [*] --> SuppressingSiteExplorer : Take over unassigned host
     SuppressingSiteExplorer --> DeconfiguringHost : Site Explorer acknowledges suppressions
     DeconfiguringHost --> DeconfiguringDpus : Host firmware configuration reset
     DeconfiguringDpus --> SuppressingOobDhcp : DPUs run preingestion BFB
@@ -1234,11 +1247,14 @@ stateDiagram-v2
     Assigned_A_WaitingForNetworkReconfig --> C_Init
     state "NicFirmwareUpdating/Pending" as C_NicPending
     C_Init --> C_NicPending : Deprovision cleanup, NIC check required
-    C_Init --> C_SEB_UnlockHost : NIC check completed or not required, Boss controller present
-    C_Init --> C_HostCleanup : NIC check completed or not required, no Boss controller
+    C_Init --> C_SEB_SecureEraseBoss : Initial discovery, BOSS has drives or drive count is unknown
+    C_Init --> C_SEB_UnlockHost : Reset or deprovision after any required NIC check, BOSS has drives or drive count is unknown
+    C_Init --> C_HostCleanup : NIC check completed or not required, no BOSS controller or BOSS reports zero drives
 
-    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss
-    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion
+    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss : Otherwise, continue with the saved controller ID
+    C_SEB_UnlockHost --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
+    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : Otherwise, submit erase for the saved controller ID
+    C_SEB_SecureEraseBoss --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
     C_SEB_WaitForJobCompletion --> C_HostCleanup : Job success
     C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job fail
     C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : Wait job to complete
@@ -1246,11 +1262,11 @@ stateDiagram-v2
     C_SEB_HandleJobFailure --> C_SEB_SecureEraseBoss : Retry
     C_SEB_HandleJobFailure --> C_SEB_HandleJobFailure : Power cycle (Off / On)
     C_HostCleanup --> C_HostCleanup : Wait for cleanup
-    C_HostCleanup --> C_SBV_CreateBossVolume : if Boss controller present
+    C_HostCleanup --> C_SBV_CreateBossVolume : if BOSS cleanup ran
     state c_return_context <<choice>>
     state "HostInit/WaitingForDiscovery" as C_InitialDiscovery
     state "Reset/DeletingCrs" as C_Reset
-    C_HostCleanup --> c_return_context : No Boss controller
+    C_HostCleanup --> c_return_context : No BOSS controller or BOSS reports zero drives
 
     C_SBV_CreateBossVolume --> C_SBV_WaitForJobScheduled
     C_SBV_WaitForJobScheduled --> C_SBV_RebootHost

@@ -18,10 +18,11 @@
 # Hook/ordering notes:
 #   - All multi-release sequencing is done in setup.sh (helmfile sync -l name=X
 #     called in order), NOT via helmfile hooks or needs.
-#   - helmfile v1.4 postSync hooks do NOT block dependent releases — avoid
-#     using postSync hooks for cross-release sequencing.
-#   - nico-prereqs release uses preSync/postSync hooks for local setup that
-#     doesn't need cross-release ordering guarantees.
+#   - helmfile event names are lowercase (presync, postsync). A hook with any
+#     other spelling never runs.
+#   - postsync hooks do NOT block dependent releases and still run after a
+#     failed sync, so none are used.
+#   - kamaji and maintenance-operator apply their chart CRDs in presync hooks.
 # =============================================================================
 
 repositories:
@@ -183,14 +184,17 @@ releases:
     hooks:
       # Upstream applies chart CRDs before sync (deploy/helmfiles/apply-crds.sh)
       # because helm only installs crds/ on first install, never on upgrade.
-      - events: ["preSync"]
+      - events: ["presync"]
+        showlogs: true
         command: "bash"
         args:
           - -c
           - |
-            helm show crds oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 \
-              | kubectl apply --server-side --field-manager=helmfile --force-conflicts -f - \
-              || echo "WARNING: CRD apply for kamaji failed; continuing" >&2
+            set -euo pipefail
+            crds="$(helm show crds oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0)"
+            kubectl apply --server-side --field-manager=helmfile --force-conflicts -f - <<<"${crds}"
+            # helm does not wait for CRDs that already exist.
+            kubectl wait --for=condition=Established --timeout=60s -f - <<<"${crds}"
 
   - name: maintenance-operator
     namespace: dpf-operator-system
@@ -204,14 +208,17 @@ releases:
     values:
       - operators/values/maintenance-operator.yaml
     hooks:
-      - events: ["preSync"]
+      - events: ["presync"]
+        showlogs: true
         command: "bash"
         args:
           - -c
           - |
-            helm show crds oci://ghcr.io/mellanox/maintenance-operator-chart --version 0.3.0 \
-              | kubectl apply --server-side --field-manager=helmfile --force-conflicts -f - \
-              || echo "WARNING: CRD apply for maintenance-operator failed; continuing" >&2
+            set -euo pipefail
+            crds="$(helm show crds oci://ghcr.io/mellanox/maintenance-operator-chart --version 0.3.0)"
+            kubectl apply --server-side --field-manager=helmfile --force-conflicts -f - <<<"${crds}"
+            # helm does not wait for CRDs that already exist.
+            kubectl wait --for=condition=Established --timeout=60s -f - <<<"${crds}"
 
   - name: node-feature-discovery
     namespace: dpf-operator-system
@@ -241,7 +248,6 @@ releases:
   # nico-system namespace Helm ownership is set by unseal_vault.sh (or by
   # setup.sh phase 4 with --skip-vault) before this runs.
   # ssh-host-key is generated inline by Helm (_helpers.tpl genPrivateKey "ed25519").
-  # postSync hook: labels nico-system for ESO selection, waits for nico-roots.
   # ---------------------------------------------------------------------------
   - name: nico-prereqs
     chart: "."
@@ -252,17 +258,3 @@ releases:
     values:
       - values.yaml
       - values/nico-prereqs-dynamic.yaml.gotmpl
-    hooks:
-      - events: ["postSync"]
-        command: "bash"
-        args:
-          - -c
-          - |
-            set -euo pipefail
-            kubectl label namespace nico-system \
-                nico.nvidia.com/managed=true --overwrite
-            kubectl annotate externalsecret nico-roots-eso -n nico-system \
-                force-sync="$(date +%s)" --overwrite 2>/dev/null || true
-            echo "Waiting for nico-roots secret to be synced by ESO..."
-            until kubectl get secret nico-roots -n nico-system &>/dev/null; do sleep 3; done
-            echo "nico-roots ready"

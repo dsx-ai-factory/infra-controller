@@ -18,6 +18,7 @@
 //! Operator-requested managed host reset, as reached through
 //! `managed-host reset set|clear|list`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,8 +29,8 @@ use carbide_resource_pool::PoolDefinitionSource;
 use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType, PredictedHostMachineId};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::machine::{
-    CleanupContext, CleanupState, DpuDiscoveringState, FailureCause, FailureDetails, FailureSource,
-    ManagedHostState, ResetState, StateMachineArea,
+    CleanupContext, CleanupState, DecommissioningState, DpuDiscoveringState, FailureCause,
+    FailureDetails, FailureSource, ManagedHostState, ResetState, StateMachineArea,
 };
 use model::resource_pool::allocation::AllocationState;
 use model::resource_pool::common::VPC_DPU_LOOPBACK;
@@ -83,6 +84,7 @@ async fn reset_preempts_a_pending_instance_reboot(pool: sqlx::PgPool) {
             machine_id: *host.id,
             instance_id: instance.id,
             bmc: before.status.bmc_info.clone(),
+            first_attempt_at: None,
             last_attempt_at: None,
             reconcile_after: None,
         },
@@ -145,6 +147,8 @@ fn provisioning_mock() -> MockDpfOperations {
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -1068,6 +1072,53 @@ async fn host_state(env: &TestEnv, managed_host: &TestManagedHost) -> ManagedHos
         .clone()
 }
 
+#[crate::sqlx_test]
+async fn decommission_clears_only_a_started_reset(pool: sqlx::PgPool) {
+    let env = reset_controller_env(pool, DpfCrs::Present { dpu_count: 1 }).await;
+    for reset_started in [false, true] {
+        let host = dpf_ingested_host(&env).await;
+        if reset_started {
+            enter_deleting_crs(&env, &host).await;
+        } else {
+            host.mark_machine_for_updates().await;
+            env.api
+                .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                .await
+                .unwrap();
+        }
+        let reset = host
+            .host()
+            .db_machine(&env.pool)
+            .await
+            .reset_requested
+            .unwrap();
+        assert_eq!(reset.started_at.is_some(), reset_started);
+
+        env.api
+            .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
+                machine_id: Some(host.id),
+            }))
+            .await
+            .unwrap();
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+
+        let after = host.host().db_machine(&env.pool).await;
+        assert_eq!(
+            after.state.value,
+            ManagedHostState::Decommissioning {
+                decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+            }
+        );
+        assert_eq!(
+            after
+                .reset_requested
+                .map(|request| (request.requested_at, request.started_at)),
+            (!reset_started).then_some((reset.requested_at, None))
+        );
+    }
+}
+
 /// Registration refuses a CR that still carries a `deletionTimestamp`, so `DeletingCrs`
 /// waits for the delete to drain rather than for it to be accepted. Re-ingesting early
 /// would recreate nothing and strand the host.
@@ -1208,8 +1259,8 @@ async fn reset_completes_while_the_host_carries_a_failure_record(pool: sqlx::PgP
     );
 }
 
-/// Reset must use the controller's configured registry when a tenant and Admin
-/// share a DPU. Only the tenant grant can be returned after Admin acknowledgment.
+/// Targeted Instance cleanup preserves the DPU's Admin grant. A subsequent
+/// reset returns only the tenant grant through the configured provider.
 #[crate::sqlx_test]
 async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
     database: sqlx::PgPool,
@@ -1238,6 +1289,29 @@ async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
         .expect("Admin VPC");
     let (_, tenant_grant) = fixture.attach_vpc_loopback(dpu, tenant).await?;
     let (admin_ip, admin_grant) = fixture.attach_vpc_loopback(dpu, admin).await?;
+
+    // Present the Admin pair as a removed Instance membership to the shared
+    // cleanup path. Only the Admin segment still needs this grant.
+    let mut txn = env.db_txn().await;
+    db::instance::find_by_id_for_update(&mut txn, instance.id)
+        .await?
+        .expect("live loopback owner");
+    let removed = db::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
+        &mut txn,
+        instance.id,
+        &HashSet::from([(dpu, admin)]),
+        &HashSet::new(),
+    )
+    .await?;
+    carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+        &env.api.instrumentation,
+        &env.api.resource_pool_registry,
+        &env.common_pools,
+        &mut txn,
+        removed,
+    )
+    .await?;
+    txn.commit().await?;
 
     // Resume a saved reset. The first iteration switches to Admin networking.
     let reset = ManagedHostState::Reset {

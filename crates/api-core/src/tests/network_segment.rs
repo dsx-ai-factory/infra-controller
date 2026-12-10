@@ -20,7 +20,6 @@ use std::fmt::Display;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
 use carbide_network::virtualization::VpcVirtualizationType;
@@ -327,9 +326,9 @@ async fn test_overlapping_prefix(pool: sqlx::PgPool) -> Result<(), eyre::Report>
 /// the deleted segment.
 #[crate::sqlx_test]
 async fn test_vlan_reallocate(db_pool: sqlx::PgPool) -> Result<(), eyre::Report> {
-    let env =
-        create_test_env_with_overrides(db_pool.clone(), TestEnvOverrides::no_network_segments())
-            .await;
+    let mut overrides = TestEnvOverrides::no_network_segments();
+    overrides.network_segments_drain_period = Some(chrono::Duration::zero());
+    let env = create_test_env_with_overrides(db_pool.clone(), overrides).await;
 
     // create_test_env makes a vlan-id pool, so clean that up first
     let mut txn = db_pool.txn_begin().await?;
@@ -385,8 +384,6 @@ async fn test_vlan_reallocate(db_pool: sqlx::PgPool) -> Result<(), eyre::Report>
     env.run_network_segment_controller_iteration().await;
     // DrainAllocatedIPs
     env.run_network_segment_controller_iteration().await;
-    // Wait for the drain period
-    tokio::time::sleep(Duration::from_secs(1)).await;
     // Deleting
     env.run_network_segment_controller_iteration().await;
     // DBDelete
@@ -800,6 +797,18 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
 ) -> Result<(), eyre::Report> {
     let env =
         create_test_env_with_overrides(db_pool, TestEnvOverrides::no_network_segments()).await;
+    let request = rpc::forge::NetworkSegmentCreationRequest {
+        name: "allocation-metrics-test".to_string(),
+        mtu: Some(1500),
+        prefixes: vec![rpc::forge::NetworkPrefix {
+            prefix: "198.51.100.0/24".to_string(),
+            gateway: Some("198.51.100.1".to_string()),
+            reserve_first: 1,
+            ..Default::default()
+        }],
+        segment_type: rpc::forge::NetworkSegmentType::Admin as i32,
+        ..Default::default()
+    };
     for (pool_name, diagnostic) in [
         (env.common_pools.ethernet.pool_vlan_id.name(), "vlan_id"),
         (env.common_pools.ethernet.pool_vni.name(), "vni"),
@@ -824,18 +833,7 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
         let metrics = MetricsCapture::for_registry(env.test_meter.registry());
         let error = env
             .api
-            .create_network_segment(Request::new(rpc::forge::NetworkSegmentCreationRequest {
-                name: "allocation-metrics-test".to_string(),
-                mtu: Some(1500),
-                prefixes: vec![rpc::forge::NetworkPrefix {
-                    prefix: "198.51.100.0/24".to_string(),
-                    gateway: Some("198.51.100.1".to_string()),
-                    reserve_first: 1,
-                    ..Default::default()
-                }],
-                segment_type: rpc::forge::NetworkSegmentType::Admin as i32,
-                ..Default::default()
-            }))
+            .create_network_segment(Request::new(request.clone()))
             .await
             .expect_err("the exhausted pool must reject creation");
         assert_eq!(error.code(), tonic::Code::ResourceExhausted, "{pool_name}");
@@ -867,10 +865,125 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
 
         let mut txn = env.pool.txn_begin().await?;
         assert_eq!(
-            db::resource_pool::release(&source_pool, &mut txn, 1, owner_type, owner_id).await?,
+            db::resource_pool::release(
+                &env.api.instrumentation,
+                &source_pool,
+                &mut txn,
+                1,
+                owner_type,
+                owner_id
+            )
+            .await?,
             db::ConditionalWrite::Applied(()),
         );
         txn.commit().await?;
+    }
+    // An uncached VNI binding that this API cannot serve must not hide VLAN
+    // exhaustion. Once the VLAN is free, it can reach the missing VNI range.
+    let vlan_pool = &env.common_pools.ethernet.pool_vlan_id;
+    let vni_name = env.common_pools.ethernet.pool_vni.name();
+    let owner_type = model::resource_pool::OwnerType::NetworkSegment;
+    let owner_id = "reserved-for-precedence-test";
+    let mut txn = env.pool.txn_begin().await?;
+    // The preceding failed request may still be rolling back its VLAN allocation.
+    // Reserve the known fixture value with a row-lock wait instead of SKIP LOCKED.
+    db::resource_pool::allocate_exact(vlan_pool, &mut txn, owner_type, owner_id, 1).await?;
+    for query in [
+        "DELETE FROM resource_pool WHERE name = $1",
+        "DELETE FROM resource_pool_def WHERE name = $1",
+    ] {
+        sqlx::query(query).bind(vni_name).execute(&mut *txn).await?;
+    }
+    let vni_binding = sqlx::query(
+        "UPDATE resource_pool_binding SET backend_kind = 'grpc', authority_id = 'test-provider' WHERE pool_name = $1",
+    )
+    .bind(vni_name)
+    .execute(&mut *txn)
+    .await?;
+    assert_eq!(vni_binding.rows_affected(), 1);
+    txn.commit().await?;
+    let api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_runtime_config(env.config.clone())
+    .with_instrumentation(env.api.instrumentation.clone())
+    .build();
+    for (release_vlan, remove_binding, code, message, failure) in [
+        (
+            false,
+            false,
+            tonic::Code::ResourceExhausted,
+            "pool vlan_id",
+            "exhausted",
+        ),
+        (
+            true,
+            false,
+            tonic::Code::FailedPrecondition,
+            "pool \"vni\" selects an unsupported allocation authority",
+            "unsupported authority",
+        ),
+        (
+            false,
+            true,
+            tonic::Code::FailedPrecondition,
+            "resource-pool `vni` has no automatic allocation range",
+            "configuration",
+        ),
+    ] {
+        // Free the VLAN first so the request reaches the saved VNI binding. Only the final case removes it.
+        if remove_binding {
+            sqlx::query("DELETE FROM resource_pool_binding WHERE pool_name = $1")
+                .bind(vni_name)
+                .execute(&env.pool)
+                .await?;
+        }
+        if release_vlan {
+            let mut txn = env.pool.txn_begin().await?;
+            assert_eq!(
+                db::resource_pool::release(
+                    &env.api.instrumentation,
+                    vlan_pool,
+                    &mut txn,
+                    1,
+                    owner_type,
+                    owner_id
+                )
+                .await?,
+                db::ConditionalWrite::Applied(())
+            );
+            txn.commit().await?;
+        }
+        let before = db::resource_pool::stats(&env.pool, vlan_pool.name()).await?;
+        let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+        let error = api
+            .create_network_segment(Request::new(request.clone()))
+            .await
+            .expect_err("Integrated allocation precedence");
+        assert_eq!(error.code(), code, "{failure}: {error}");
+        assert_eq!(error.message(), message, "{failure}");
+        assert_eq!(
+            db::resource_pool::stats(&env.pool, vlan_pool.name()).await?,
+            before
+        );
+        for candidate in ["exhausted", "configuration"] {
+            assert_eq!(
+                metrics.counter_delta(
+                    "carbide_resource_pool_lifecycle_failures_total",
+                    &[
+                        ("operation", "allocate"),
+                        ("failure", candidate),
+                        ("failure_policy", "required"),
+                        ("allocation_mode", "automatic"),
+                        ("value_type", "integer"),
+                    ],
+                ),
+                f64::from(u8::from(candidate == failure)),
+                "{failure}: {candidate}",
+            );
+        }
     }
     Ok(())
 }
@@ -1764,6 +1877,90 @@ async fn test_update_svi_ip_dual_stack_segment(
     Ok(())
 }
 
+/// Integrated startup retains the configured segment when best-effort SVI
+/// backfill fails. A second-prefix conflict must roll back the first prefix's
+/// SVI too; releasing only the conflicting park makes the next backfill succeed.
+#[crate::sqlx_test]
+async fn startup_svi_backfill_retries_after_parked_second_prefix_is_released(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let name = "parked-dual-stack-svi";
+    create_stretchable_segment_for_svi_test_with_vpc_type(
+        &mut txn,
+        name,
+        VpcVirtualizationType::Fnn,
+        vec![
+            NewNetworkPrefix {
+                prefix: "198.18.43.0/24".parse()?,
+                gateway: Some("198.18.43.1".parse()?),
+                dhcpv6_link_address: None,
+                num_reserved: 3,
+            },
+            NewNetworkPrefix {
+                prefix: "2001:db8:4043::/64".parse()?,
+                gateway: None,
+                dhcpv6_link_address: None,
+                num_reserved: 3,
+            },
+        ],
+    )
+    .await?;
+    let address = "2001:db8:4043::2".parse()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        address,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
+    txn.commit().await?;
+    let reservations =
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address)).await?;
+    let segment = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(segment.prefixes.len(), 2);
+    assert!(segment.prefixes[0].prefix.is_ipv4());
+
+    // The real startup backfill logs this per-segment error and continues.
+    // Reload both prefixes: an error alone would not prove the first write rolled back.
+    db_init::update_network_segments_svi_ip(&pool).await?;
+    let failed = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(failed.id, segment.id);
+    assert_eq!(failed.prefixes.len(), 2);
+    assert!(failed.prefixes.iter().all(|prefix| prefix.svi_ip.is_none()));
+    assert_eq!(
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address),).await?,
+        reservations
+    );
+
+    // A committed, explicitly scoped operator release permits an unchanged retry.
+    let mut txn = pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::release_reserved(txn.as_mut(), Some(mac), Some(address),)
+            .await?,
+        [address]
+    );
+    txn.commit().await?;
+    db_init::update_network_segments_svi_ip(&pool).await?;
+    let recovered = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(recovered.id, segment.id);
+    assert_eq!(
+        recovered
+            .prefixes
+            .iter()
+            .map(|prefix| prefix.svi_ip)
+            .collect::<Vec<_>>(),
+        [Some("198.18.43.2".parse()?), Some(address)]
+    );
+    assert!(
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address),)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
 /// Verifies that startup SVI backfill repairs partially populated dual-stack
 /// segments instead of skipping them when one prefix already has an SVI IP.
 #[crate::sqlx_test]
@@ -1960,8 +2157,17 @@ async fn test_update_svi_ip_post_instance_allocation(
     )
     .await?;
 
-    // Leave 192.0.4.2 available for the first instance, so SVI allocation
-    // must use 192.0.4.3.
+    // A physical MAC reserves .2, but the first tenant instance may use the
+    // same number. The tenant SVI must skip that instance's allocation.
+    let parked = "192.0.4.2".parse::<IpAddr>()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        parked,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
     sqlx::query(query)
         .bind(segments[0].prefixes[0].id)
         .execute(&mut *txn)
@@ -1987,6 +2193,12 @@ async fn test_update_svi_ip_post_instance_allocation(
 
     // The first instance has committed 192.0.4.2 before SVI allocation.
     let mut txn = env.pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), Some(parked))
+            .await?
+            .len(),
+        1
+    );
     let addresses = db::instance_address::find_by_segment_id(txn.as_mut(), &segment_id).await?;
     assert_eq!(addresses.len(), 1);
     assert_eq!(addresses[0].instance_id, first_instance.id);
@@ -2070,6 +2282,11 @@ async fn test_update_svi_ip_post_instance_allocation(
         addresses[2].prefix,
         "2001:db8::3/128".parse::<ipnetwork::IpNetwork>()?
     );
+    let reservations =
+        db::machine_interface_address::find_reserved(&env.pool, Some(mac), Some(parked)).await?;
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].address, parked);
+    assert_eq!(reservations[0].reserved_by_mac, mac);
 
     let mut segments = db::network_segment::find_by(
         &mut env.db_reader(),

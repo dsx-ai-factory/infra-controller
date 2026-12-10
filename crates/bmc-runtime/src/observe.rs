@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use bmc_drivers::CatalogError;
 use bmc_platform::{Capability, PlatformError};
-use carbide_instrument::{Event, emit, red};
+use carbide_instrument::{Event, Instrumentation, red};
 use tracing::Instrument;
 
 use crate::BmcRef;
@@ -75,7 +75,7 @@ struct BmcDriverUnservable {
 /// the transport has not already logged. Only the call is timed. `capability`
 /// is `None` for an operation no capability driver runs.
 pub(crate) async fn observe<T>(
-    instrumentation: &carbide_instrument::Instrumentation,
+    instrumentation: &Instrumentation,
     endpoint: &BmcRef,
     capability: Option<Capability>,
     operation: &'static str,
@@ -104,7 +104,7 @@ pub(crate) async fn observe<T>(
         if let Err(error) = &result
             && needs_failure_log(error)
         {
-            emit(BmcOperationFailed {
+            instrumentation.emit(BmcOperationFailed {
                 bmc,
                 operation,
                 error: error.to_string(),
@@ -128,7 +128,12 @@ fn needs_failure_log(error: &PlatformError) -> bool {
 
 /// Reports why `endpoint` has no driver for `capability`. A capability the
 /// selection marks unsupported is an answer rather than a fault.
-pub(crate) fn driver_unavailable(endpoint: &BmcRef, capability: Capability, error: &CatalogError) {
+pub(crate) fn driver_unavailable(
+    instrumentation: &Instrumentation,
+    endpoint: &BmcRef,
+    capability: Capability,
+    error: &CatalogError,
+) {
     let bmc = endpoint.address();
     match error {
         CatalogError::Unsupported { .. } => tracing::debug!(
@@ -136,7 +141,7 @@ pub(crate) fn driver_unavailable(endpoint: &BmcRef, capability: Capability, erro
             capability = capability.as_str(),
             "BMC capability is unsupported"
         ),
-        error => emit(BmcDriverUnservable {
+        error => instrumentation.emit(BmcDriverUnservable {
             bmc,
             capability,
             error: error.to_string(),
@@ -147,6 +152,7 @@ pub(crate) fn driver_unavailable(endpoint: &BmcRef, capability: Capability, erro
 #[cfg(test)]
 mod tests {
     use bmc_drivers::Driver;
+    use bmc_platform::UnreachableCause;
     use carbide_instrument::testing::{MetricsCapture, capture_logs, capture_logs_async};
 
     use super::*;
@@ -164,7 +170,14 @@ mod tests {
         let cases = [
             ("ok", Ok(()), false),
             ("unsupported", Err(PlatformError::Unsupported), false),
-            ("error", Err(PlatformError::Unreachable), true),
+            (
+                "error",
+                Err(PlatformError::Unreachable {
+                    cause: UnreachableCause::Other,
+                    message: "connection reset".to_string(),
+                }),
+                true,
+            ),
             (
                 "error",
                 Err(PlatformError::from_http_response(500, "internal error")),
@@ -202,7 +215,10 @@ mod tests {
             if let Some(failure) = failures.first() {
                 assert_eq!(failure.field("operation"), Some("power.set"));
                 assert_eq!(failure.field("bmc"), Some("192.0.2.10:443"));
-                assert_eq!(failure.field("error"), Some("BMC is unreachable"));
+                assert_eq!(
+                    failure.field("error"),
+                    Some("BMC is unreachable: the transport failed: connection reset")
+                );
             }
         }
     }
@@ -230,7 +246,14 @@ mod tests {
             ),
         ];
         for (error, event_name, level) in cases {
-            let logs = capture_logs(|| driver_unavailable(&endpoint, Capability::Lockdown, &error));
+            let logs = capture_logs(|| {
+                driver_unavailable(
+                    &Instrumentation::noop(),
+                    &endpoint,
+                    Capability::Lockdown,
+                    &error,
+                )
+            });
             assert_eq!(logs.len(), 1, "{error}");
             assert_eq!(logs[0].field("event_name"), event_name, "{error}");
             assert_eq!(logs[0].level, level, "{error}");

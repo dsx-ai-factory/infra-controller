@@ -23,7 +23,8 @@ use std::time::Duration;
 use bmc_backend::{BackendBmc, BmcConnector};
 use bmc_platform::{
     AuthError, BiosSettings, BootInterfaceSelector, LockdownDesiredState, LockdownScope,
-    LockdownState, NicMode, PlatformError, PowerState, ResetType,
+    LockdownState, NicMode, PlatformError, PowerState, ResetType, ServiceRootIdentity,
+    UnreachableCause,
 };
 use bmc_runtime::DriverConnector;
 use carbide_credential_rotation::bmc_accounts;
@@ -228,23 +229,6 @@ impl RedfishClient {
             .await
     }
 
-    async fn create_anon_redfish_client(
-        &self,
-        bmc_ip_address: SocketAddr,
-    ) -> Result<Box<dyn Redfish>, RedfishClientCreationError> {
-        // This currently uses a "standard" client without any vendor
-        // specific implementations. If we end up ever needing vendor
-        // specific support for a caller using this, we could simply
-        // just drop in vendor: Option<RedfishVendor> to support an
-        // override of using RedfishVendor::Unknown.
-        self.create_redfish_client(
-            bmc_ip_address,
-            RedfishAuth::Anonymous,
-            Some(RedfishVendor::Unknown),
-        )
-        .await
-    }
-
     async fn create_direct_redfish_client(
         &self,
         bmc_ip_address: SocketAddr,
@@ -268,68 +252,16 @@ impl RedfishClient {
             .await
     }
 
-    pub(super) async fn get_redfish_product(
+    /// The identity the BMC's service root reports without credentials: the
+    /// one read exploration makes before it authenticates.
+    pub(super) async fn anonymous_service_root(
         &self,
         bmc_ip_address: SocketAddr,
-    ) -> Result<Option<String>, EndpointExplorationError> {
-        let client = self
-            .create_anon_redfish_client(bmc_ip_address)
+    ) -> Result<ServiceRootIdentity, EndpointExplorationError> {
+        self.bmc_connector()
+            .anonymous_service_root(bmc_ip_address)
             .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        let service_root = client.get_service_root().await.map_err(map_redfish_error)?;
-
-        Ok(service_root.product)
-    }
-
-    pub(super) async fn get_redfish_vendor(
-        &self,
-        bmc_ip_address: SocketAddr,
-    ) -> Result<RedfishVendor, EndpointExplorationError> {
-        let client = self
-            .create_anon_redfish_client(bmc_ip_address)
-            .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        let service_root = client.get_service_root().await.map_err(map_redfish_error)?;
-
-        // Do not gate on the raw `Vendor` field: some BMCs (e.g. Supermicro
-        // SYS-121H-TNR) leave ServiceRoot.Vendor null but still identify
-        // themselves via the `Oem` key. libredfish's `vendor()` already
-        // consults Oem as a fallback, so resolve through it and only reject
-        // when the result is genuinely unrecognized. See NVBug 6338388.
-        match service_root.vendor() {
-            Some(vendor) if vendor != RedfishVendor::Unknown => Ok(vendor),
-            _ => {
-                let observed = service_root.vendor_string();
-                Err(EndpointExplorationError::MissingVendor { observed })
-            }
-        }
-    }
-
-    /// Probe the DPU model from the unauthenticated Redfish service root `Product` field.
-    ///
-    /// BlueField BMCs populate `ServiceRoot.Product` with a human-readable model string
-    /// (e.g. `"BlueField-3 DPU"`). This makes a single anonymous `/redfish/v1` call and
-    /// parses that field. Returns `DpuModel::Unknown` on any error or unrecognized string
-    /// so callers can fall back to the catch-all factory credential.
-    pub(super) async fn get_dpu_model_hint(
-        &self,
-        bmc_ip_address: SocketAddr,
-    ) -> ::bmc_vendor::DpuModel {
-        let client = match self.create_anon_redfish_client(bmc_ip_address).await {
-            Ok(c) => c,
-            Err(_) => return ::bmc_vendor::DpuModel::Unknown,
-        };
-        let service_root = match client.get_service_root().await {
-            Ok(s) => s,
-            Err(_) => return ::bmc_vendor::DpuModel::Unknown,
-        };
-        service_root
-            .product
-            .as_deref()
-            .map(::bmc_vendor::DpuModel::from_service_root_product)
-            .unwrap_or_default()
+            .map_err(map_platform_error)
     }
 
     /// Checks that the root `credentials` of an unexplored BMC authenticate,
@@ -1200,9 +1132,21 @@ fn bmc_access(bmc_ip_address: SocketAddr, bmc_mac_address: MacAddress) -> BmcAcc
 
 pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationError {
     match &error {
-        PlatformError::Unreachable => EndpointExplorationError::Unreachable {
-            details: Some(error.to_string()),
-        },
+        PlatformError::Unreachable { cause, .. } => {
+            let details = error.to_string();
+            match cause {
+                UnreachableCause::ConnectFailed => {
+                    EndpointExplorationError::ConnectionRefused { details }
+                }
+                UnreachableCause::TimedOut => EndpointExplorationError::ConnectionTimeout {
+                    details,
+                    consecutive_count: 1,
+                },
+                UnreachableCause::Other => EndpointExplorationError::Unreachable {
+                    details: Some(details),
+                },
+            }
+        }
         PlatformError::Auth(_) => EndpointExplorationError::Unauthorized {
             details: error.to_string(),
             response_body: None,
@@ -1219,6 +1163,14 @@ pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationErr
             response_code: None,
         },
     }
+}
+
+/// Some BMCs answer an unlicensed Redfish request with 403 even when the
+/// credentials are valid. That is not an auth failure and must not count
+/// toward lockout, so both mappers keep it as a plain Redfish error. The text
+/// is matched in any capitalization.
+fn not_licensed(status: http::StatusCode, body: &str) -> bool {
+    status == http::StatusCode::FORBIDDEN && body.to_ascii_lowercase().contains("not licensed")
 }
 
 pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError {
@@ -1242,7 +1194,10 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
             status_code,
             response_body,
             url,
-        } if *status_code == http::StatusCode::FORBIDDEN && url.contains("FirmwareInventory") => {
+        } if *status_code == http::StatusCode::FORBIDDEN
+            && url.contains("FirmwareInventory")
+            && !not_licensed(*status_code, response_body) =>
+        {
             EndpointExplorationError::VikingFWInventoryForbiddenError {
                 details: format!(
                     "HTTP {status_code} at {url} - this is a known, intermittent issue for DGX H100 BMCs."
@@ -1255,8 +1210,9 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
             status_code,
             response_body,
             url,
-        } if *status_code == http::StatusCode::UNAUTHORIZED
-            || *status_code == http::StatusCode::FORBIDDEN =>
+        } if (*status_code == http::StatusCode::UNAUTHORIZED
+            || *status_code == http::StatusCode::FORBIDDEN)
+            && !not_licensed(*status_code, response_body) =>
         {
             let code_str = status_code.as_str();
             EndpointExplorationError::Unauthorized {
@@ -1347,7 +1303,8 @@ fn map_nv_redfish_explore_error(
                     match status {
                         // Disclaimer: this is original libredfish code...
                         http::StatusCode::FORBIDDEN
-                            if url.as_str().contains("FirmwareInventory") =>
+                            if url.as_str().contains("FirmwareInventory")
+                                && !not_licensed(status, &text) =>
                         {
                             EndpointExplorationError::VikingFWInventoryForbiddenError {
                                 details: format!(
@@ -1357,7 +1314,9 @@ fn map_nv_redfish_explore_error(
                                 response_code: Some(status.as_u16()),
                             }
                         }
-                        http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN => {
+                        http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
+                            if !not_licensed(status, &text) =>
+                        {
                             EndpointExplorationError::Unauthorized {
                                 details: format!(
                                     "HTTP {status} {} at {context} ({url})",
@@ -1442,8 +1401,8 @@ mod tests {
         BmcAccess, BmcCredentialType, BootInterfaceTarget, CredentialKey, DriverConnector,
         EndpointExplorationError, EndpointExplorationReport, EstablishedBmc,
         InternalLockdownStatus, LockdownState, MachineSetupStatus, PowerDispatch, PowerState,
-        ProxiedPools, RedfishClient, ResetType, lockdown_report, nv_bmc_explore_config,
-        record_evaluated_boot_interface,
+        ProxiedPools, RedfishClient, ResetType, lockdown_report, map_nv_redfish_explore_error,
+        map_redfish_error, nv_bmc_explore_config, record_evaluated_boot_interface,
     };
 
     fn test_addr() -> SocketAddr {
@@ -1474,6 +1433,71 @@ mod tests {
             }
             "unclassified" {
                 LockdownState::Unknown => InternalLockdownStatus::Partial,
+            }
+        );
+    }
+
+    /// Both mappers keep a 403 for an unlicensed request as a Redfish error
+    /// with its status and body, ahead of the FirmwareInventory special case,
+    /// so it does not count toward BMC lockout. Other auth failures do not change.
+    #[test]
+    fn not_licensed_forbidden_is_a_redfish_error_in_both_mappers() {
+        const NOT_LICENSED: &str = r#"{"error":{"code":"Base.1.10.GeneralError","message":"Not licensed to perform this request."}}"#;
+        fn kind(error: EndpointExplorationError) -> (&'static str, Option<u16>, Option<String>) {
+            match error {
+                EndpointExplorationError::RedfishError {
+                    response_code,
+                    response_body,
+                    ..
+                } => ("RedfishError", response_code, response_body),
+                EndpointExplorationError::Unauthorized {
+                    response_code,
+                    response_body,
+                    ..
+                } => ("Unauthorized", response_code, response_body),
+                EndpointExplorationError::VikingFWInventoryForbiddenError {
+                    response_code,
+                    response_body,
+                    ..
+                } => ("VikingFWInventoryForbidden", response_code, response_body),
+                other => panic!("unexpected mapping: {other:?}"),
+            }
+        }
+        value_scenarios!(run = |(status, path, body): (http::StatusCode, &str, &str)| {
+            let url = format!("https://192.0.2.10/redfish/v1/{path}");
+            let from_libredfish = kind(map_redfish_error(libredfish::RedfishError::HTTPErrorCode {
+                url: url.clone(),
+                status_code: status,
+                response_body: body.to_string(),
+            }));
+            let from_nv_redfish = kind(map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
+                context: "test",
+                err: Box::new(carbide_redfish::nv_redfish::Error::Bmc(
+                    carbide_redfish::nv_redfish::BmcError::InvalidResponse {
+                        url: url.parse().unwrap(),
+                        status,
+                        text: body.to_string(),
+                    },
+                )),
+            }));
+            assert_eq!(from_libredfish, from_nv_redfish, "{status} {path}");
+            from_libredfish
+        };
+            "not licensed" {
+                (http::StatusCode::FORBIDDEN, "Systems/1", NOT_LICENSED)
+                    => ("RedfishError", Some(403), Some(NOT_LICENSED.to_string())),
+                (http::StatusCode::FORBIDDEN, "UpdateService/FirmwareInventory", NOT_LICENSED)
+                    => ("RedfishError", Some(403), Some(NOT_LICENSED.to_string())),
+                (http::StatusCode::FORBIDDEN, "Systems/1", "NOT LICENSED")
+                    => ("RedfishError", Some(403), Some("NOT LICENSED".to_string())),
+            }
+            "other auth failures" {
+                (http::StatusCode::FORBIDDEN, "Systems/1", "")
+                    => ("Unauthorized", Some(403), Some(String::new())),
+                (http::StatusCode::UNAUTHORIZED, "Systems/1", "")
+                    => ("Unauthorized", Some(401), Some(String::new())),
+                (http::StatusCode::FORBIDDEN, "UpdateService/FirmwareInventory", "")
+                    => ("VikingFWInventoryForbidden", Some(403), Some(String::new())),
             }
         );
     }
@@ -2360,5 +2384,30 @@ mod tests {
                 (Method::PATCH, "/redfish/v1/AccountService".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn an_unreachable_bmc_reports_how_it_failed_to_answer() {
+        let unreachable = |cause| {
+            super::map_platform_error(bmc_platform::PlatformError::Unreachable {
+                cause,
+                message: "connection refused".to_string(),
+            })
+        };
+        assert!(matches!(
+            unreachable(bmc_platform::UnreachableCause::ConnectFailed),
+            EndpointExplorationError::ConnectionRefused { .. }
+        ));
+        assert!(matches!(
+            unreachable(bmc_platform::UnreachableCause::TimedOut),
+            EndpointExplorationError::ConnectionTimeout {
+                consecutive_count: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            unreachable(bmc_platform::UnreachableCause::Other),
+            EndpointExplorationError::Unreachable { details: Some(_) }
+        ));
     }
 }

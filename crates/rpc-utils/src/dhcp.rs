@@ -84,6 +84,11 @@ pub struct DhcpConfig {
     /// Optional NICo PXE service URL carried in the agent's DHCP configuration.
     /// Omission means unconfigured; supplied strings, including empty strings,
     /// are preserved unchanged.
+    ///
+    /// For IPv4 HTTP boot, an explicit `booturl` takes precedence. For the default
+    /// filename, the DHCP server uses a nonempty service URL if the resulting
+    /// filename fits in 255 bytes. Otherwise it uses the provisioning IPv4
+    /// address on port 8080.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nico_pxe_service_url: Option<String>,
 }

@@ -17,11 +17,13 @@
 
 //! DPF SDK trait abstraction for testability.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use carbide_dpf::crds::dpus_generated::DpuStatusPhase;
 use carbide_dpf::types::{
     DetachedDpfResourceObservation, DetachedDpuServiceChainDefinition,
     DetachedDpuServiceDefinition, DetachedDpuServiceInterfaceDefinition, DpfDeletePreconditions,
@@ -31,7 +33,7 @@ use carbide_dpf::types::{
 };
 use carbide_dpf::{
     AstraRoutePrefixes, BmcCredentialObservation, BmcPasswordProvider, DPU_ENABLED_NODE_LABEL,
-    DpfError, DpfSdk, DpuDeploymentType, DpuDeviceInfo, DpuNodeInfo, DpuPhaseObservation,
+    DpfError, DpfSdk, DpuDeploymentType, DpuDeviceInfo, DpuEvent, DpuNodeInfo, DpuPhaseObservation,
     DpuWatcher, KubeRepository, ResourceLabeler, node_id_from_dpu_node_cr_name,
 };
 use carbide_uuid::machine::{DpuMachineId, HostMachineId};
@@ -42,6 +44,7 @@ use model::machine_pending_action::{MachinePendingAction, MachinePendingActionKi
 use sqlx::PgPool;
 use state_controller::controller::Enqueuer;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 pub(crate) mod deployment;
 pub use deployment::validate_reprovision_compatibility;
@@ -60,6 +63,11 @@ const CONTROLLED_DEVICE_LABEL: &str = "carbide.nvidia.com/controlled.device";
 /// Host BMC address on DPUDevice and DPUNode resources.
 /// IPv4 uses dotted decimal; IPv6 uses eight four-digit hexadecimal groups separated by hyphens.
 pub const HOST_BMC_IP_LABEL: &str = "carbide.nvidia.com/host-bmc-ip";
+
+/// Label key used by [`CarbideDPFLabeler`] to stamp the carbide `MachineId` of
+/// the host onto its DPUNode. Registration may stamp a predicted host ID;
+/// host discovery replaces it with the stable ID.
+pub const HOST_MACHINE_ID_LABEL: &str = "carbide.nvidia.com/host-machine-id";
 
 /// Trait for DPF SDK operations used by Carbide.
 ///
@@ -203,6 +211,16 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         node_name: &str,
         deployment_type: DpuDeploymentType,
     ) -> Result<bool, DpfError>;
+
+    /// Sets the host machine ID label on an existing DPUNode.
+    /// Registration can label the node with a predicted host ID; this replaces it
+    /// once discovery has committed the stable ID. A missing DPUNode returns a
+    /// not-found error.
+    async fn set_dpu_node_host_machine_id(
+        &self,
+        node_name: &str,
+        host_machine_id: &str,
+    ) -> Result<(), DpfError>;
 
     /// Atomically moves a DPUNode from one deployment selector to another.
     ///
@@ -470,7 +488,8 @@ pub async fn dpf_dpudevices_and_dpunode_crs_noexist(
 /// - DPUNode static labels (`node_labels`) are used by DPUDeployment's
 ///   `dpuNodeSelector` to match nodes, and also propagate to DPU CRs.
 /// - DPUNode contextual labels (`node_context_labels`) are only set at
-///   creation and propagate to DPU CRs, but are not part of selectors.
+///   creation and propagate to DPU CRs, but are not part of selectors. The host
+///   machine ID label is replaced once host discovery commits the stable ID.
 pub struct CarbideDPFLabeler {
     node_label_key: String,
     /// Per-deployment-type node selector labels: DpuDeploymentType → labels.
@@ -539,10 +558,16 @@ impl ResourceLabeler for CarbideDPFLabeler {
     }
 
     fn node_context_labels(&self, info: &DpuNodeInfo) -> BTreeMap<String, String> {
-        BTreeMap::from([(
-            HOST_BMC_IP_LABEL.to_string(),
-            host_bmc_ip_label_value(info.host_bmc_ip),
-        )])
+        BTreeMap::from([
+            (
+                HOST_BMC_IP_LABEL.to_string(),
+                host_bmc_ip_label_value(info.host_bmc_ip),
+            ),
+            (
+                HOST_MACHINE_ID_LABEL.to_string(),
+                info.host_machine_id.clone(),
+            ),
+        ])
     }
 
     fn dpu_label_selector(&self) -> Option<String> {
@@ -727,15 +752,23 @@ impl DpfSdkOps {
         let registration_db_pool = db_pool.clone();
         let watcher = sdk
             .watcher()
-            .on_dpu_event(|event| async move {
-                tracing::debug!(
-                    dpu_name = %event.dpu_name,
-                    device_name = %event.device_name,
-                    node = %event.node_name,
-                    phase = ?event.phase,
-                    "DPF DPU event"
-                );
-                Ok(())
+            .on_dpu_event({
+                // One record of the phases seen so far serves every event.
+                let phases = Arc::new(Mutex::new(WatchedPhases::default()));
+                move |event| {
+                    let phases = phases.clone();
+                    async move {
+                        tracing::debug!(
+                            dpu_name = %event.dpu_name,
+                            device_name = %event.device_name,
+                            node = %event.node_name,
+                            phase = ?event.phase,
+                            "DPF DPU event"
+                        );
+                        warn_if_phase_stuck(&phases, &event);
+                        Ok(())
+                    }
+                }
             })
             .on_reboot_required({
                 let db_pool = db_pool.clone();
@@ -813,6 +846,169 @@ impl DpfSdkOps {
             db_pool: registration_db_pool,
         })
     }
+}
+
+/// How long DPF may keep a DPU in one watched phase before NICo warns about it.
+const DPU_PHASE_WARN_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// How long a DPU that was warned about stays quiet while it remains in the same phase.
+const DPU_PHASE_WARN_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Whether NICo watches how long a DPU stays in `phase`.
+///
+/// A phase is watched when DPF neither limits it nor moves a DPU that overstays to the Error
+/// phase. Every phase is listed, so a phase that DPF adds has to be placed here before this
+/// compiles.
+fn is_watched_phase(phase: &DpuStatusPhase) -> bool {
+    match phase {
+        // DPF sets no time limit on these, and a healthy DPU passes through each in seconds to
+        // minutes.
+        DpuStatusPhase::Initializing
+        | DpuStatusPhase::InitializeInterface
+        | DpuStatusPhase::ConfigFwParameters
+        | DpuStatusPhase::PrepareBfb
+        | DpuStatusPhase::DpuConfig
+        | DpuStatusPhase::DpuClusterConfig
+        | DpuStatusPhase::HostNetworkConfiguration
+        | DpuStatusPhase::ServiceReadiness => true,
+        // DPF limits the number of restarts here, not the time, and moves a DPU that uses them
+        // up to the Error phase.
+        DpuStatusPhase::PerformArmForceRestart => true,
+        // DPF's `node-effect-removal-timeout` defaults to 0, which means no limit, and NICo does
+        // not set it. A DPU that cannot finish here never reaches the Error phase. A DPU also
+        // stays here until every other DPU of its node has reached this phase, so a warning can
+        // name a DPU that is waiting for another one.
+        DpuStatusPhase::NodeEffectRemoval => true,
+        // DPF queues DPUs here behind `maxDPUParallelInstallations` (50 by default, not set by
+        // NICo). A DPU under a maintenance hold keeps its place in that limit, so a healthy DPU
+        // can wait here for days.
+        DpuStatusPhase::Pending => false,
+        // NICo sets `provisioningController.osInstallTimeout` to 90 minutes in
+        // `helm-prereqs/operators/dpf/dpfoperatorconfig.yaml.tmpl`, after which DPF moves the DPU
+        // to the Error phase.
+        DpuStatusPhase::OsInstalling => false,
+        // DPF's `firmware-update-timeout` defaults to 45 minutes, after which DPF moves the DPU
+        // to the Error phase. The same limit covers the BMC restart that follows a firmware
+        // bundle activation.
+        DpuStatusPhase::UpdateFirmware | DpuStatusPhase::BmcForceRestart => false,
+        // The maintenance hold, which lasts until NICo or an operator releases it.
+        DpuStatusPhase::NodeEffect => false,
+        // This waits for the host reboot that NICo carries out.
+        DpuStatusPhase::Rebooting => false,
+        // DPF's API lists this phase, but DPF never puts a DPU in it.
+        DpuStatusPhase::CheckingHostRebootRequired => false,
+        // Provisioning has ended. The Error phase has its own log line on every event.
+        DpuStatusPhase::Ready | DpuStatusPhase::Deleting | DpuStatusPhase::Error => false,
+    }
+}
+
+/// The watched phase each DPU was last seen in, and since when.
+///
+/// Time is counted by this process from the watcher events it receives, so a restart begins
+/// every count again. DPF's `lastTransitionTime` is not used: it records a status change, not
+/// the start of a phase.
+///
+/// A DPU has an entry only while its latest event shows a watched phase. A DPU that is removed
+/// while the watcher receives no events keeps its entry until the process restarts.
+#[derive(Default)]
+struct WatchedPhases {
+    dpus: HashMap<String, ObservedPhase>,
+}
+
+struct ObservedPhase {
+    /// UID of the DPU resource the rest of this record describes.
+    uid: Option<String>,
+    /// The variant name of the phase.
+    phase: &'static str,
+    /// When this process first saw the DPU in `phase`.
+    since: Instant,
+    /// When a warning was last due for the DPU in `phase`.
+    warned_at: Option<Instant>,
+}
+
+impl WatchedPhases {
+    /// Records the phase a DPU is in and, when a warning is due, returns how long it has been
+    /// there.
+    ///
+    /// A warning is due once the DPU has been in one watched phase for
+    /// [`DPU_PHASE_WARN_AFTER`], and again every [`DPU_PHASE_WARN_INTERVAL`] for as long as it
+    /// stays. Moving to another watched phase begins the count again, as does a replacement DPU
+    /// that reuses the name under another `uid`, and a phase that is not watched forgets the DPU.
+    fn observe(
+        &mut self,
+        dpu_name: &str,
+        uid: Option<&str>,
+        phase: &DpuStatusPhase,
+        now: Instant,
+    ) -> Option<Duration> {
+        if !is_watched_phase(phase) {
+            self.dpus.remove(dpu_name);
+            return None;
+        }
+        let phase: &'static str = phase.into();
+        let first_seen = || ObservedPhase {
+            uid: uid.map(str::to_owned),
+            phase,
+            since: now,
+            warned_at: None,
+        };
+        let observed = self
+            .dpus
+            .entry(dpu_name.to_owned())
+            .or_insert_with(first_seen);
+        if observed.phase != phase || observed.uid.as_deref() != uid {
+            *observed = first_seen();
+        }
+
+        let time_in_phase = now.duration_since(observed.since);
+        let due = match observed.warned_at {
+            Some(warned_at) => now.duration_since(warned_at) >= DPU_PHASE_WARN_INTERVAL,
+            None => time_in_phase >= DPU_PHASE_WARN_AFTER,
+        };
+        if !due {
+            return None;
+        }
+        observed.warned_at = Some(now);
+        Some(time_in_phase)
+    }
+}
+
+/// Warns when `event` shows a DPU that DPF has kept in one watched phase for too long.
+///
+/// The DPU's conditions do not decide this. The one DPF changed last is added for the reader,
+/// with its status because that can be `True`.
+fn warn_if_phase_stuck(phases: &Mutex<WatchedPhases>, event: &DpuEvent) {
+    // A poisoned lock still guards a usable map: the worst a panic leaves behind is one late or
+    // repeated warning.
+    let time_in_phase = phases
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .observe(
+            &event.dpu_name,
+            event.uid.as_deref(),
+            &event.status_phase,
+            Instant::now(),
+        );
+    let Some(time_in_phase) = time_in_phase else {
+        return;
+    };
+
+    let latest = event.latest_condition.as_ref();
+    tracing::warn!(
+        dpu_name = %event.dpu_name,
+        device_name = %event.device_name,
+        node = %event.node_name,
+        dpu_machine_id = event.labels.get(DPU_MACHINE_ID_LABEL).map(String::as_str),
+        phase = %event.status_phase,
+        time_in_phase_minutes = time_in_phase.as_secs() / 60,
+        condition_type = latest.map(|condition| condition.type_.as_str()),
+        condition_status = latest.map(|condition| condition.status.as_str()),
+        reason = latest.map(|condition| condition.reason.as_str()),
+        condition_message = latest.map(|condition| condition.message.as_str()),
+        condition_last_transition_time = latest
+            .map(|condition| tracing::field::display(&condition.last_transition_time.0)),
+        "DPF DPU has not left its provisioning phase"
+    );
 }
 
 /// Records that a host owes `kind`, returning the stored action.
@@ -1229,6 +1425,22 @@ impl DpfOperations for DpfSdkOps {
             .await
     }
 
+    async fn set_dpu_node_host_machine_id(
+        &self,
+        node_name: &str,
+        host_machine_id: &str,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .merge_dpu_node_labels(
+                node_name,
+                BTreeMap::from([(
+                    HOST_MACHINE_ID_LABEL.to_string(),
+                    host_machine_id.to_string(),
+                )]),
+            )
+            .await
+    }
+
     async fn transfer_dpu_node_deployment_labels(
         &self,
         node_name: &str,
@@ -1636,6 +1848,224 @@ mod bmc_password_tests {
 }
 
 #[cfg(test)]
+mod watched_phase_tests {
+    use carbide_dpf::DpuPhase;
+    use carbide_instrument::testing::capture_logs;
+    use carbide_test_support::value_scenarios;
+    use serde_json::json;
+
+    use super::*;
+
+    const NODE_NAME: &str = "node-aa-bb-cc-dd-ee-ff";
+    const DEVICE_NAME: &str = "device-11-22-33-44-55-66";
+    const DPU_NAME: &str = "node-aa-bb-cc-dd-ee-ff-device-11-22-33-44-55-66";
+    const SECOND_DPU_NAME: &str = "node-aa-bb-cc-dd-ee-ff-device-11-22-33-44-55-67";
+    const DPU_MACHINE_ID: &str = "fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng";
+    const TRANSITION_TIME: &str = "2026-01-01T10:40:00Z";
+
+    /// Verifies the placements that decide what an operator sees: a phase DPF never ends is
+    /// watched, while its queue, the phases it times out itself, the maintenance hold and a
+    /// provisioned DPU stay silent however long a DPU is in them.
+    #[test]
+    fn phases_dpf_never_ends_are_watched() {
+        value_scenarios!(
+            // Whether a DPU seen in the phase is due a warning once it has been there for the
+            // threshold.
+            run = |phase: DpuStatusPhase| {
+                let start = Instant::now();
+                let mut phases = WatchedPhases::default();
+                phases.observe(DPU_NAME, None, &phase, start);
+                phases
+                    .observe(DPU_NAME, None, &phase, start + DPU_PHASE_WARN_AFTER)
+                    .is_some()
+            };
+
+            "DPF never ends the phase" {
+                DpuStatusPhase::DpuClusterConfig => true,
+                // DPF's limit on this one is off by default.
+                DpuStatusPhase::NodeEffectRemoval => true,
+            }
+
+            "hold, queue, DPF's own timeout, provisioned, or failed" {
+                DpuStatusPhase::NodeEffect => false,
+                DpuStatusPhase::Pending => false,
+                DpuStatusPhase::OsInstalling => false,
+                DpuStatusPhase::UpdateFirmware => false,
+                DpuStatusPhase::Ready => false,
+                // The Error phase has its own log line.
+                DpuStatusPhase::Error => false,
+            }
+        );
+    }
+
+    /// Verifies that a DPU is due a warning only after DPF has kept it in one watched phase for
+    /// the threshold, that the warning repeats no faster than the interval, and that leaving the
+    /// phase starts over, so normal progress and redelivered events stay silent.
+    #[test]
+    fn warning_is_due_after_time_in_one_watched_phase() {
+        value_scenarios!(
+            // Each sighting is `(minutes since the first sighting, phase)`. The result is the time
+            // in phase, in minutes, reported for each sighting that is due a warning.
+            run = |sightings: Vec<(u64, DpuStatusPhase)>| {
+                let start = Instant::now();
+                let mut phases = WatchedPhases::default();
+                sightings
+                    .into_iter()
+                    .map(|(minutes, phase)| {
+                        let now = start + Duration::from_secs(minutes * 60);
+                        phases
+                            .observe(DPU_NAME, None, &phase, now)
+                            .map(|time_in_phase| time_in_phase.as_secs() / 60)
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            "same phase before and at the threshold" {
+                vec![
+                    (0, DpuStatusPhase::DpuClusterConfig),
+                    (29, DpuStatusPhase::DpuClusterConfig),
+                    (30, DpuStatusPhase::DpuClusterConfig),
+                ] => vec![None, None, Some(30)],
+            }
+
+            "same phase before and at the reminder interval" {
+                // The interval runs from the previous warning, not from the threshold.
+                vec![
+                    (0, DpuStatusPhase::DpuClusterConfig),
+                    (45, DpuStatusPhase::DpuClusterConfig),
+                    (74, DpuStatusPhase::DpuClusterConfig),
+                    (75, DpuStatusPhase::DpuClusterConfig),
+                ] => vec![None, Some(45), None, Some(75)],
+            }
+
+            "another watched phase" {
+                vec![
+                    (0, DpuStatusPhase::PrepareBfb),
+                    (20, DpuStatusPhase::DpuClusterConfig),
+                    (49, DpuStatusPhase::DpuClusterConfig),
+                    (50, DpuStatusPhase::DpuClusterConfig),
+                ] => vec![None, None, None, Some(30)],
+            }
+
+            "phase that is not watched, then back" {
+                // The wait for a host reboot is silent however long it lasts, and the time before
+                // it counts for nothing, so a DPU that keeps cycling through one is never due.
+                vec![
+                    (0, DpuStatusPhase::DpuConfig),
+                    (20, DpuStatusPhase::Rebooting),
+                    (60, DpuStatusPhase::Rebooting),
+                    (65, DpuStatusPhase::DpuConfig),
+                    (94, DpuStatusPhase::DpuConfig),
+                    (95, DpuStatusPhase::DpuConfig),
+                ] => vec![None, None, None, None, None, Some(30)],
+            }
+        );
+    }
+
+    /// Verifies that a DPU created under the name of an earlier one starts its own count, so it is
+    /// not reported as stuck for the time its predecessor spent in the same phase.
+    #[test]
+    fn replacement_dpu_with_the_same_name_starts_its_own_count() {
+        let start = Instant::now();
+        let mut phases = WatchedPhases::default();
+        let mut observe = |minutes: u64, uid| {
+            phases.observe(
+                DPU_NAME,
+                Some(uid),
+                &DpuStatusPhase::Initializing,
+                start + Duration::from_secs(minutes * 60),
+            )
+        };
+
+        assert_eq!(observe(0, "uid-1"), None);
+        assert_eq!(observe(30, "uid-2"), None);
+        assert_eq!(observe(59, "uid-2"), None);
+        assert_eq!(observe(60, "uid-2"), Some(DPU_PHASE_WARN_AFTER));
+    }
+
+    /// Verifies the warning an operator searches for. It is written once the DPU has been seen in
+    /// one watched phase for the threshold, with a separate count for each DPU. It carries the
+    /// DPU's identity, the phase, the time in it and the condition DPF changed last, and leaves
+    /// out the fields the DPU has no value for.
+    #[tokio::test(start_paused = true)]
+    async fn stuck_dpu_is_warned_with_identity_phase_and_latest_condition() {
+        let condition_fields = [
+            "condition_type",
+            "condition_status",
+            "reason",
+            "condition_message",
+            "condition_last_transition_time",
+        ];
+        let firmware_check = [
+            "DPUClusterReady",
+            "False",
+            "CheckFwVersionError",
+            "DPU UEFI version 4.9.0 was not updated, expected 4.13.0",
+            TRANSITION_TIME,
+        ];
+
+        for (machine_id, latest) in [(Some(DPU_MACHINE_ID), Some(firmware_check)), (None, None)] {
+            let phases = Mutex::new(WatchedPhases::default());
+            let warnings = |event: &DpuEvent| {
+                capture_logs(|| warn_if_phase_stuck(&phases, event))
+                    .into_iter()
+                    .filter(|log| log.level == tracing::Level::WARN)
+                    .collect::<Vec<_>>()
+            };
+            let event = DpuEvent {
+                dpu_name: DPU_NAME.to_string(),
+                uid: None,
+                device_name: DEVICE_NAME.to_string(),
+                node_name: NODE_NAME.to_string(),
+                phase: DpuPhase::from(DpuStatusPhase::DpuClusterConfig),
+                status_phase: DpuStatusPhase::DpuClusterConfig,
+                labels: machine_id
+                    .map(|id| (DPU_MACHINE_ID_LABEL.to_string(), id.to_string()))
+                    .into_iter()
+                    .collect(),
+                latest_condition: latest.map(|[condition_type, status, reason, message, time]| {
+                    serde_json::from_value(json!({
+                        "type": condition_type,
+                        "status": status,
+                        "reason": reason,
+                        "message": message,
+                        "lastTransitionTime": time,
+                    }))
+                    .expect("condition fixture deserializes")
+                }),
+            };
+            // The node's other DPU is in a different phase and must not disturb this one's count.
+            let sibling = DpuEvent {
+                dpu_name: SECOND_DPU_NAME.to_string(),
+                phase: DpuPhase::from(DpuStatusPhase::PrepareBfb),
+                status_phase: DpuStatusPhase::PrepareBfb,
+                ..event.clone()
+            };
+
+            assert!(warnings(&event).is_empty());
+            tokio::time::advance(DPU_PHASE_WARN_AFTER / 2).await;
+            assert!(warnings(&sibling).is_empty());
+            tokio::time::advance(DPU_PHASE_WARN_AFTER / 2).await;
+            let logs = warnings(&event);
+
+            assert_eq!(logs.len(), 1, "{machine_id:?}");
+            let log = &logs[0];
+            assert_eq!(log.message, "DPF DPU has not left its provisioning phase");
+            assert_eq!(log.field("dpu_name"), Some(DPU_NAME));
+            assert_eq!(log.field("device_name"), Some(DEVICE_NAME));
+            assert_eq!(log.field("node"), Some(NODE_NAME));
+            assert_eq!(log.field("dpu_machine_id"), machine_id);
+            assert_eq!(log.field("phase"), Some("DpuClusterConfig"));
+            assert_eq!(log.field("time_in_phase_minutes"), Some("30"));
+            assert_eq!(
+                condition_fields.map(|field| log.field(field)),
+                latest.map_or([None; 5], |values| values.map(Some)),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod label_tests {
     use super::*;
 
@@ -1659,6 +2089,7 @@ mod label_tests {
             let node = DpuNodeInfo {
                 node_id: "node-1".to_string(),
                 host_bmc_ip,
+                host_machine_id: "host-machine-1".to_string(),
                 device_ids: vec![device.device_id.clone()],
                 deployment_type: DpuDeploymentType::Bf3,
             };
@@ -1672,5 +2103,21 @@ mod label_tests {
                 host_bmc_ip
             );
         }
+    }
+
+    #[test]
+    fn node_context_labels_identify_host_machine() {
+        let labeler = CarbideDPFLabeler::new("test/deployment".to_string());
+        let node = DpuNodeInfo {
+            node_id: "node-1".to_string(),
+            host_bmc_ip: "192.0.2.10".parse().unwrap(),
+            host_machine_id: "host-machine-1".to_string(),
+            device_ids: vec!["device-1".to_string()],
+            deployment_type: DpuDeploymentType::Bf3,
+        };
+        assert_eq!(
+            labeler.node_context_labels(&node)[HOST_MACHINE_ID_LABEL],
+            "host-machine-1"
+        );
     }
 }

@@ -708,7 +708,7 @@ type APIExpectedMachine struct {
 	// SiteID is the ID of the site this machine belongs to
 	SiteID uuid.UUID `json:"siteId"`
 	// Site is the site information
-	Site *APISite `json:"site,omitempty"`
+	Site *APISiteSummary `json:"site,omitempty"`
 	// ChassisSerialNumber is the serial number of the expected machine's chassis
 	ChassisSerialNumber string `json:"chassisSerialNumber"`
 	// FallbackDPUSerialNumbers is the serial numbers of the expected machine's fallback DPUs
@@ -798,8 +798,7 @@ func NewAPIExpectedMachine(dibp *cdbm.ExpectedMachine) *APIExpectedMachine {
 
 	// Expand Site details if available
 	if dibp.Site != nil {
-		site := NewAPISite(*dibp.Site, []cdbm.StatusDetail{}, nil)
-		apiem.Site = &site
+		apiem.Site = NewAPISiteSummary(dibp.Site)
 	}
 
 	// Expand SKU details if available

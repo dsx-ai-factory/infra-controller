@@ -209,9 +209,7 @@ func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
 	requiredProperties := []string{
 		"vpcId",
 		"version",
-		"routingProfile",
 		"activeVni",
-		"retainedAllocation",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -222,15 +220,16 @@ func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"routingProfile":     {},
-		"retainedAllocation": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["routingProfile"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "routingProfile")
+	}
+	if _, exists := allProperties["retainedAllocation"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "retainedAllocation")
 	}
 
 	varVpcRoutingState := _VpcRoutingState{}

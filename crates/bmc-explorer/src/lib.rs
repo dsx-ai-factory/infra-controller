@@ -78,7 +78,7 @@ use model::site_explorer::{
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::ODataId;
 use nv_redfish::oem::ami::config_bmc::{
-    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState, LockoutHostControlState,
+    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState,
 };
 use nv_redfish::oem::lenovo::computer_system::{FpMode, PortSwitchingTo};
 use nv_redfish::oem::lenovo::manager::KcsState;
@@ -120,6 +120,10 @@ pub fn nv_redfish_error_class(
 
 fn is_bluefield_system_id(id: &str) -> bool {
     matches!(id, "Bluefield" | "BlueField_0")
+}
+
+fn is_hgx_baseboard_system_id(id: &str) -> bool {
+    id.starts_with("HGX_Baseboard_")
 }
 
 /// Selects a Redfish chassis whose Assembly link should be followed.
@@ -195,10 +199,11 @@ fn build_chassis_explore_config<'a, B: Bmc>(
     }
 }
 
-/// Index of the host system among a BMC's systems. BMCs that list a host
-/// beside baseboards report a BIOS only on the host, so the first system after
-/// the first that reports one wins, otherwise the first. `None` when the BMC
-/// lists no systems.
+/// Index of the host system among a BMC's systems: the first that reports a
+/// BIOS and is not an HGX GPU baseboard, otherwise the first. BMCs list
+/// baseboards before or after the host, and a baseboard can carry a BIOS link
+/// aggregated from the HMC, so neither member order nor the link alone
+/// identifies the host. `None` when the BMC lists no systems.
 pub fn primary_system_index<B: Bmc>(
     systems: &[nv_redfish::computer_system::ComputerSystem<B>],
 ) -> Option<usize> {
@@ -208,10 +213,10 @@ pub fn primary_system_index<B: Bmc>(
     Some(
         systems
             .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, system)| system.raw().bios.is_some())
-            .map_or(0, |(index, _)| index),
+            .position(|system| {
+                system.raw().bios.is_some() && !is_hgx_baseboard_system_id(&system.raw().id)
+            })
+            .unwrap_or(0),
     )
 }
 
@@ -312,8 +317,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
             need_boot_options: need_inventory,
             need_ethernet_interfaces: need_inventory,
             need_secure_boot: need_inventory,
-            need_processors: root.vendor() == Some(Vendor::new("NVIDIA"))
-                && root.product() == Some(Product::new("VR NVL72"))
+            need_processors: root.product() == Some(Product::new("VR NVL72"))
                 && system.raw().id == "HGX_Baseboard_0",
             need_oem_nvidia_bluefield: is_bluefield_system,
             ignore_500_on_bios_fetch: is_bluefield_system,
@@ -673,6 +677,10 @@ pub(crate) fn hw_type<B: Bmc>(
         }
     }
 
+    if root.product() == Some(Product::new("VR NVL72")) {
+        return Some(hw::HwType::VeraRubin);
+    }
+
     root.vendor()
         .map(|v| v.into_inner())
         .or_else(|| (oem_id == Some("Supermicro")).then_some("Supermicro"))
@@ -693,9 +701,6 @@ pub(crate) fn hw_type<B: Bmc>(
             "Supermicro" => Some(hw::HwType::Supermicro),
             "HPE" => Some(hw::HwType::Hpe),
             "Nvidia" if is_bluefield_system_id(&system.raw().id) => Some(hw::HwType::Bluefield),
-            "NVIDIA" if root.product() == Some(Product::new("VR NVL72")) => {
-                Some(hw::HwType::VeraRubin)
-            }
             "WIWYNN" | "NVIDIA"
                 if root.product() == Some(Product::new("GB200 NVL"))
                     || root.product() == Some(Product::new("GB BMC")) =>
@@ -1005,12 +1010,6 @@ fn lenovo_ami_lockdown_status(
     interface: Option<bool>,
 ) -> LockdownStatus {
     let descr = [
-        (
-            "LockoutHostControl",
-            attrs
-                .lockout_host_control
-                .map(|v| v == LockoutHostControlState::Enable),
-        ),
         (
             "LockdownBiosSettingsChange",
             attrs
@@ -1641,7 +1640,7 @@ mod tests {
         ] {
             let attrs = serde_json::from_value(serde_json::json!({
                 "@odata.id": "/redfish/v1/Managers/Self/Oem/ConfigBMC",
-                "LockoutHostControl": value,
+                "LockoutHostControl": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockoutBiosVariableWriteMode": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockdownBiosSettingsChange": value,
                 "LockdownBiosUpgradeDowngrade": value,

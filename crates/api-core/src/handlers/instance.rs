@@ -1303,6 +1303,7 @@ pub(crate) async fn invoke_power(
                 machine_id,
                 instance_id,
                 bmc: bmc.clone(),
+                first_attempt_at: None,
                 last_attempt_at: None,
                 reconcile_after: None,
             },
@@ -2763,6 +2764,7 @@ pub(super) async fn force_delete_instance(
     }
 
     carbide_machine_controller::handler::release_vpc_dpu_loopback(
+        &api.instrumentation,
         &snapshot,
         Some(api.common_pools.as_ref()),
         &api.resource_pool_registry,

@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bmc_explorer::test_support::generate_managed_host_reports;
@@ -33,6 +34,7 @@ use carbide_test_harness::test_support::fixture_config::{
 use carbide_uuid::machine::{MachineId, MachineType};
 use db::explored_endpoints::EndpointReportNotCurrent;
 use db::sku::CURRENT_SKU_VERSION;
+use db::work_lock_manager::{self, AcquireLockError, WorkerId};
 use db::{ConditionalWrite, ObjectFilter, TransactionVending as _};
 use itertools::Itertools;
 use mac_address::MacAddress;
@@ -55,11 +57,102 @@ use model::site_explorer::{
 use model::test_support::{DpuConfig, ManagedHostConfig};
 use rpc::forge::GetSiteExplorationRequest;
 use rpc::site_explorer::ExploredDpu as RpcExploredDpu;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tonic::Request;
 
 use crate::env::{self, Env};
 
 const LAST_RUN_MISSING_CREDENTIAL_KEY: &str = "machines/bmc/site/root";
+
+#[sqlx_test]
+async fn background_explorer_keeps_work_lock_between_iterations(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep using the key that an older replica would request for one iteration.
+    const WORK_KEY: &str = "SiteExplorer::run_single_iteration";
+    let env = Env::new(pool).await;
+    let config = SiteExplorerConfig {
+        run_interval: Duration::from_millis(200),
+        ..SiteExplorerConfig::default()
+    };
+    let enabled = config.enabled.clone();
+    let explorer = env.test_site_explorer(config);
+    let mut contender_tasks = JoinSet::new();
+    let contender = work_lock_manager::start(
+        &mut contender_tasks,
+        env.pool.clone(),
+        Default::default(),
+        env.api().instrumentation().clone(),
+    )
+    .await?;
+
+    let mut explorer_tasks = JoinSet::new();
+    let cancel = CancellationToken::new();
+    explorer.start(&mut explorer_tasks, cancel.clone())?;
+
+    let wait_for_run = async |after: Option<chrono::DateTime<chrono::Utc>>| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run) = db::site_explorer_run_status::fetch(&env.pool)
+                    .await
+                    .unwrap()
+                    && after.is_none_or(|after| run.started_at > after)
+                {
+                    assert!(run.success, "Site Explorer failed: {:?}", run.error);
+                    return run.finished_at;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Site Explorer did not finish an iteration")
+    };
+    let worker_id = async || {
+        sqlx::query_scalar::<_, WorkerId>("SELECT worker_id FROM work_locks WHERE work_key = $1")
+            .bind(WORK_KEY)
+            .fetch_one(&env.pool)
+            .await
+            .expect("Site Explorer did not hold the lock after the iteration")
+    };
+
+    let first_run = wait_for_run(None).await;
+    let owner = worker_id().await;
+    assert!(matches!(
+        contender.try_acquire_lock(WORK_KEY.into()).await,
+        Err(AcquireLockError::WorkAlreadyLocked(_))
+    ));
+    wait_for_run(Some(first_run)).await;
+    assert_eq!(worker_id().await, owner, "the lease changed between runs");
+
+    enabled.store(false, Ordering::Relaxed);
+    let contender_lock = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match contender.try_acquire_lock(WORK_KEY.into()).await {
+                Err(AcquireLockError::WorkAlreadyLocked(_)) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await??;
+    contender_lock.release().await?;
+    let resumed_at = chrono::Utc::now();
+    enabled.store(true, Ordering::Relaxed);
+    wait_for_run(Some(resumed_at)).await;
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), explorer_tasks.join_next())
+        .await?
+        .expect("Site Explorer task did not start")?;
+    contender
+        .try_acquire_lock(WORK_KEY.into())
+        .await?
+        .release()
+        .await?;
+    Ok(())
+}
 
 trait EnvExt {
     fn new_machine(&self, mac: &str, vendor: &str) -> FakeMachine;
@@ -232,6 +325,44 @@ fn cached_suppression_report(details: &str) -> EndpointExplorationReport {
         }),
         ..Default::default()
     }
+}
+
+#[sqlx_test]
+async fn test_stale_endpoint_cleanup_preserves_power_shelves_without_interfaces(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let stale_ip = "192.0.2.10".parse()?;
+    let shelf_ip = "192.0.2.11".parse()?;
+    let bmc_report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let shelf_report = EndpointExplorationReport {
+        chassis: vec![Chassis {
+            id: "powershelf".into(),
+            ..Default::default()
+        }],
+        ..bmc_report.clone()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::insert(stale_ip, &bmc_report, false, &mut txn).await?;
+    db::explored_endpoints::insert(shelf_ip, &shelf_report, false, &mut txn).await?;
+    txn.commit().await?;
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 0,
+        create_machines: Arc::new(false.into()),
+        create_power_shelves: Arc::new(false.into()),
+        ..Default::default()
+    });
+    explorer.run_single_iteration().await?;
+
+    let retained = db::explored_endpoints::find_by_ips(&env.pool, vec![stale_ip, shelf_ip]).await?;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].address, shelf_ip);
+    assert_eq!(retained[0].report, shelf_report);
+    Ok(())
 }
 
 #[sqlx_test]
@@ -1346,10 +1477,11 @@ async fn test_suppression_acknowledgement_waits_for_in_flight_exploration(
 async fn test_exploration_failure_logs_error_once(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use carbide_instrument::testing::capture_logs;
+    use carbide_instrument::testing::capture_logs_on_current_thread;
     use carbide_test_support::value_scenarios;
     use model::machine_interface_address::MachineInterfaceAssociation;
 
+    let target_port = 8443;
     let env = Env::new(pool).await;
     let mut machines = vec![
         env.new_machine("02:00:00:00:15:01", "Vendor1"),
@@ -1390,6 +1522,7 @@ async fn test_exploration_failure_logs_error_once(
         retained_boot_interface_window: None,
         explorations_per_run: 2,
         concurrent_explorations: 1,
+        override_target_port: Some(target_port),
         create_machines: Arc::new(false.into()),
         ..Default::default()
     });
@@ -1400,25 +1533,27 @@ async fn test_exploration_failure_logs_error_once(
         explorer.insert_endpoint_result(machine.ip.parse()?, Err(error.clone()));
     }
 
-    let (result, logs) = tokio::task::spawn_blocking(move || {
-        let mut result = None;
-        // Keep the subscriber active until the exploration runtime has shut down.
-        let logs = capture_logs(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("create site-explorer test runtime");
-            result = Some(runtime.block_on(explorer.run_single_iteration()));
-        });
-        (result.expect("site-explorer iteration ran"), logs)
-    })
-    .await?;
-    result?;
+    // Keep pooled connections on the test runtime for the report reads below.
+    let (guard, read_logs) = capture_logs_on_current_thread();
+    explorer.run_single_iteration().await?;
+    drop(guard);
+    let logs = read_logs();
+    for machine in &machines {
+        let report = db::explored_endpoints::find_report_by_ip(&env.pool, machine.ip.parse()?)
+            .await?
+            .expect("the first failure must produce a stored report");
+        assert_eq!(report.last_exploration_error.as_ref(), Some(&error));
+        assert!(report.last_exploration_latency.is_some());
+    }
     let expected_error = error.to_string();
 
     value_scenarios!(
         run = |index: usize| {
-            let endpoint = format!("{}:443", machines[index].ip);
+            let endpoint = format!("{}:{target_port}", machines[index].ip);
+            assert!(logs.iter().any(|log| {
+                log.message == "Endpoint is getting explored"
+                    && log.field("bmc_ip_address") == Some(endpoint.as_str())
+            }), "expected a probe to {endpoint}");
             let mut events = logs.iter().filter(|log| {
                 log.message == "Failed to explore endpoint"
                     && log.field("endpoint") == Some(endpoint.as_str())
@@ -1446,6 +1581,7 @@ async fn test_handle_redfish_error_powers_on_machine(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
+    let target_port = 8443;
 
     let mut machine = env.new_machine("6a:6b:6c:6d:6e:70", "Vendor1");
     machine.discover_dhcp(env.api()).await?;
@@ -1471,6 +1607,7 @@ async fn test_handle_redfish_error_powers_on_machine(
         retained_boot_interface_window: None,
         explorations_per_run: 1,
         concurrent_explorations: 1,
+        override_target_port: Some(target_port),
         run_interval: std::time::Duration::from_secs(1),
         create_machines: Arc::new(true.into()),
         ..Default::default()
@@ -1501,7 +1638,10 @@ async fn test_handle_redfish_error_powers_on_machine(
             .unwrap();
         assert_eq!(
             calls.as_slice(),
-            &[(std::net::SocketAddr::new(bmc_ip, 443), ResetType::On)]
+            &[(
+                std::net::SocketAddr::new(bmc_ip, target_port),
+                ResetType::On
+            )]
         );
     }
 

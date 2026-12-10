@@ -1,8 +1,8 @@
 ---
-tags: ["current", "deployment", "dpu", "health", "networking", "provisioning", "rack-level-administration", "rest-api", "telemetry", "validation"]
+tags: ["maintenance", "deployment", "dpu", "health", "networking", "provisioning", "rack-level-administration", "rest-api", "telemetry", "validation"]
 ---
 
-## NVIDIA Infra Controller v2.3 <Badge intent="launch">Current</Badge>
+## NVIDIA Infra Controller v2.3 <Badge intent="warning">Maintenance</Badge>
 
 NICo v2.3 adds IPv6 provisioning, tenant network controls, rack-group inventory, and container-based machine validation. It also expands REST administration and corrects the site-wide firmware-update concurrency calculation.
 
@@ -39,7 +39,7 @@ Update automation for these v2.3 contracts. The [REST OpenAPI specification at v
 | Instance and Operating System user data | Keep effective `userData`, including defaults and phone-home content, within 32 KiB. Existing oversized records must be reduced before updating ([#5633](https://github.com/dsx-ai-factory/infra-controller/pull/5633)). |
 | Core protobuf clients | Replace removed flat Machine and NetworkSegment fields with their configuration/status structures ([#6727](https://github.com/dsx-ai-factory/infra-controller/pull/6727), [#4450](https://github.com/dsx-ai-factory/infra-controller/pull/4450)). |
 | Trace headers | Read `X-Nico-Trace-Id` instead of `X-Ngc-Trace-Id`. Legacy `ot-tracer-*` propagation requires `OTEL_PROPAGATORS=tracecontext,baggage,ottrace` ([#5975](https://github.com/dsx-ai-factory/infra-controller/pull/5975)). |
-| Reverse DNS | PTR answers derive from inventory. Reverse-zone SOA service and authoritative negative caching are removed, and reverse-root domain creation is rejected ([#6430](https://github.com/dsx-ai-factory/infra-controller/pull/6430)). |
+| Reverse DNS | PTR answers derive from inventory. Reverse-zone SOA service and authoritative negative caching are removed, and domain creation at or below `in-addr.arpa` and `ip6.arpa` is rejected ([#6430](https://github.com/dsx-ai-factory/infra-controller/pull/6430)). |
 
 ### Networking
 
@@ -72,6 +72,14 @@ Review the [firmware policy and concurrency settings](https://github.com/dsx-ai-
 - Preserve a VPC's network security group during metadata synchronization ([#7596](https://github.com/dsx-ai-factory/infra-controller/pull/7596)).
 - Serialize full-Site inventory mutations and Spectrum-X partition creation, attachment, and deletion ([#7611](https://github.com/dsx-ai-factory/infra-controller/pull/7611), [#7871](https://github.com/dsx-ai-factory/infra-controller/pull/7871), [#7903](https://github.com/dsx-ai-factory/infra-controller/pull/7903)).
 - Keep a host powered off when an AC power cycle is unsupported, and include Supermicro boot, BIOS setup, and AC power-cycle detection fixes ([#8354](https://github.com/dsx-ai-factory/infra-controller/pull/8354), [#8272](https://github.com/dsx-ai-factory/infra-controller/pull/8272), [#8444](https://github.com/dsx-ai-factory/infra-controller/pull/8444)).
+
+### Disk selector support in REST and Admin CLI
+
+REST image-based operating system create and update requests and `nico-admin-cli os-image create` accept `smallest` and stable `/dev/disk/by-id/` whole-disk selectors. [#5542](https://github.com/dsx-ai-factory/infra-controller/pull/5542), [#5696](https://github.com/dsx-ai-factory/infra-controller/pull/5696)
+
+### v2.3.5 firmware fix
+
+NICo follows Lenovo XCC3 firmware install jobs through the Redfish task-to-job handoff. The catalog now matches `BMC-Primary` and `UEFI` exactly, so a pending BMC inventory entry cannot keep the host waiting for a firmware version. After deploying the fix, re-submit the affected BMC and UEFI components through the catalog API to update saved matchers. [v2.3.5 release](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.3.5), [#9661](https://github.com/dsx-ai-factory/infra-controller/pull/9661)
 
 <br /><br />
 

@@ -1462,11 +1462,7 @@ func (umh UpdateMachineHandler) Handle(c echo.Context) error {
 				_, hasOnlineRepairLabel := inst.Labels[model.InstanceLabelOnlineRepairAllowAutoDeletion]
 
 				// Check if Machine health includes the online repair health alert
-				hasOnlineRepairHealthAlert := false
-				health, err := machine.GetHealth()
-				if err == nil && health != nil {
-					hasOnlineRepairHealthAlert = health.HasAlertID(model.MachineHealthAlertIDOnlineRepair)
-				}
+				hasOnlineRepairHealthAlert := machine.GetHealth().HasAlertID(model.MachineHealthAlertIDOnlineRepair)
 
 				// Validate if Instance is in Repairing state, has the online repair marker label, or the Machine health includes the online repair health alert
 				if inst.Status != cdbm.InstanceStatusRepairing && !hasOnlineRepairLabel && !hasOnlineRepairHealthAlert {

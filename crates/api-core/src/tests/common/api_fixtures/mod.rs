@@ -1773,7 +1773,6 @@ async fn create_test_env_with_overrides_inner(
             SpdmStateHandlerServices {
                 instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
-                redfish_client_pool: redfish_sim.clone(),
                 bmc_connector: BmcConnector::Libredfish(redfish_sim.clone()),
             }
             .into(),
@@ -1812,11 +1811,13 @@ async fn create_test_env_with_overrides_inner(
         .build_for_manual_iterations(cancel_token.clone())
         .expect("Unable to build state controller");
 
+    // `delete_instance` relies on a zero drain period for manual cleanup.
+    // Tests can override it; allocated-IP checks still apply at zero.
     let network_swap = SwapHandler {
         inner: Arc::new(Mutex::new(NetworkSegmentStateHandler::new(
             overrides
                 .network_segments_drain_period
-                .unwrap_or(chrono::Duration::milliseconds(500)),
+                .unwrap_or(chrono::Duration::zero()),
             common_pools.ethernet.pool_vlan_id.clone(),
             common_pools.ethernet.pool_vni.clone(),
         ))),
@@ -1832,7 +1833,9 @@ async fn create_test_env_with_overrides_inner(
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
             }
             .into(),
         )

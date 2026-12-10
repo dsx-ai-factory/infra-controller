@@ -17,6 +17,7 @@
 use ::rpc::forge::{self as rpc};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bmc_backend::BackendBmc;
 use carbide_machine_controller::handler::attestation::{
     select_machine_attesters, trigger_attestation,
 };
@@ -119,9 +120,9 @@ pub(crate) async fn trigger_machine_attestation(
     // Called only if selection needs BMC inventory: creating a client authenticates
     // against it, which profile-only outcomes report without.
     let connect = async || {
-        let redfish_client_future = api.redfish_pool.client_by_info(&bmc_access_info);
-        match tt::timeout(redfish_timeout_duration, redfish_client_future).await {
-            Ok(redfish_result) => redfish_result.map_err(StateHandlerError::from),
+        let bmc_future = api.connect_bmc(&bmc_access_info);
+        match tt::timeout(redfish_timeout_duration, bmc_future).await {
+            Ok(bmc_result) => bmc_result.map_err(StateHandlerError::from),
             Err(_) => Err(StateHandlerError::GenericError(eyre::eyre!(
                 "redfish creation could not finish in {} seconds",
                 redfish_timeout_duration.as_secs()
@@ -144,9 +145,7 @@ pub(crate) async fn trigger_machine_attestation(
         // an operator gets the reachability mitigation that carries rather
         // than a generic attestation failure.
         StateHandlerError::ExternalServiceError(redfish) => {
-            CarbideError::RedfishError(libredfish::RedfishError::GenericError {
-                error: redfish.to_string(),
-            })
+            CarbideError::BmcConnection(redfish.to_string())
         }
         other => CarbideError::AttestationError(format!("trigger error: {other}")),
     })?;
@@ -219,12 +218,12 @@ pub(crate) async fn waive_attestation(
 /// later attestation of that machine rebuilt them. A DPU is attested only
 /// when an operator asks, so for one there may be no later attestation.
 async fn republish_attestation_alerts(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     machine_ids: &[MachineId],
 ) -> Result<(), db::DatabaseError> {
     for machine_id in machine_ids {
-        let report = db::attestation::health::build_health_report(&mut *txn, machine_id).await?;
-        db::machine::update_attestation_health_report(&mut *txn, machine_id, &report).await?;
+        let report = db::attestation::health::build_health_report(txn, machine_id).await?;
+        db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
     }
     Ok(())
 }
@@ -423,7 +422,7 @@ struct MachineAttestationAssessment {
 /// the status transaction; selected devices without results make it `InProgress`.
 async fn assess_machine_attestation(
     db_pool: &PgPool,
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     bmc_info: &BmcInfo,
     machine_id: &MachineId,
     redfish_timeout_duration: std::time::Duration,
@@ -447,7 +446,7 @@ async fn assess_machine_attestation(
     let mut device_ids = selection
         .attesters
         .into_iter()
-        .map(|attester| attester.id)
+        .map(|attester| attester.id.clone())
         .collect_vec();
     device_ids.sort();
     device_ids.dedup();
@@ -525,8 +524,7 @@ async fn assess_single_machine(
                 db::machine_interface::lookup_bmc_access_info(&mut reader, address, bmc_info.port)
                     .await?;
             drop(reader);
-            api.redfish_pool
-                .client_by_info(&access)
+            api.connect_bmc(&access)
                 .await
                 .map_err(StateHandlerError::from)
         };
@@ -541,9 +539,7 @@ async fn assess_single_machine(
         .await
         .map_err(|error| match error {
             StateHandlerError::ExternalServiceError(redfish) => {
-                CarbideError::RedfishError(libredfish::RedfishError::GenericError {
-                    error: redfish.to_string(),
-                })
+                CarbideError::BmcConnection(redfish.to_string())
             }
             StateHandlerError::DBError(error) => CarbideError::from(*error),
             StateHandlerError::TransactionError(error) => CarbideError::DBError(
@@ -795,17 +791,9 @@ pub(crate) async fn attest_quote(
         .collect::<Vec<String>>()
         .into();
 
-    // In this case, we're not doing anything with
-    // the resulting report (at least not yet), so just
-    // throw it away.
     let report = db::measured_boot::report::new(&mut txn, machine_id, &pcr_values.0)
         .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!(
-                "Failed storing measurement report: (machine_id: {}, err: {})",
-                machine_id, e
-            ),
-        })?;
+        .map_err(|error| attest_report_status(machine_id, error))?;
 
     // if the attestation was successful and enabled, we can now vend the certs
     // - get attestation result
@@ -852,6 +840,22 @@ pub(crate) async fn attest_quote(
     }))
 }
 
+#[cfg(feature = "linux-build")]
+fn attest_report_status(machine_id: MachineId, error: db::DatabaseError) -> Status {
+    match error {
+        db::DatabaseError::UnconfirmedMeasurementProfile { .. } => {
+            CarbideError::AttestQuoteAborted(error.to_string()).into()
+        }
+        db::DatabaseError::Sqlx(error) => CarbideError::DBError(*error).into(),
+        error => CarbideError::Internal {
+            message: format!(
+                "failed storing measurement report: (machine_id: {machine_id}, err: {error})"
+            ),
+        }
+        .into(),
+    }
+}
+
 #[cfg(not(feature = "linux-build"))]
 #[allow(clippy::unused_async)]
 pub(crate) async fn attest_quote(
@@ -864,6 +868,37 @@ pub(crate) async fn attest_quote(
 #[cfg(test)]
 mod tests {
     use super::{SchedulingOutcome, reported_outcome, rpc};
+
+    #[cfg(feature = "linux-build")]
+    #[test]
+    fn attest_report_status_aborts_only_a_changed_profile() {
+        use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
+        use carbide_uuid::measured_boot::MeasurementSystemProfileId;
+
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x79; 32],
+            MachineType::Host,
+        );
+        let drift = db::DatabaseError::UnconfirmedMeasurementProfile {
+            machine_id,
+            expected: MeasurementSystemProfileId::new(),
+            current: None,
+        };
+        let other = db::DatabaseError::FailedPrecondition("unrelated precondition".into());
+        assert_eq!(
+            super::attest_report_status(machine_id, drift).code(),
+            tonic::Code::Aborted
+        );
+        assert_eq!(
+            super::attest_report_status(machine_id, other).code(),
+            tonic::Code::Internal
+        );
+        let database_error = db::DatabaseError::new("test query context", sqlx::Error::RowNotFound);
+        let status = super::attest_report_status(machine_id, database_error);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "internal database error");
+    }
 
     /// One outcome is spelled twice: `LabelValue` snake-cases the variant for
     /// the metric, and protobuf screaming-cases it for the wire. Two derives,
