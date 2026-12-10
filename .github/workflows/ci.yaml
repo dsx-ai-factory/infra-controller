@@ -2357,7 +2357,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.4"
           cache: false
 
       - name: Restore Go caches
@@ -2955,7 +2955,7 @@ jobs:
       - name: Stage bluefield binaries for upload
         run: |
           mkdir -p bluefield-binaries-dir/target/aarch64-unknown-linux-gnu/release
-          cp target/aarch64-unknown-linux-gnu/release/{forge-dpu-agent,forge-dhcp-server,forge-dpu-otel-agent,carbide-fmds} \
+          cp target/aarch64-unknown-linux-gnu/release/{forge-dpu-agent,nico-service-vpc-ipam,forge-dhcp-server,forge-dpu-otel-agent,carbide-fmds} \
             bluefield-binaries-dir/target/aarch64-unknown-linux-gnu/release/
 
       - name: Upload bluefield binaries

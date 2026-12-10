@@ -99,14 +99,20 @@ docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) \
     "--bin" \
     "forge-dpu-agent" \
     "--bin" \
+    "nico-service-vpc-ipam" \
+    "--bin" \
     "forge-dhcp-server"
     docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) build-artifacts-container-cross-aarch64:latest "aarch64-linux-gnu-strip" \
     "/carbide/target/aarch64-unknown-linux-gnu/release/forge-dpu-agent"
+    docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) build-artifacts-container-cross-aarch64:latest "aarch64-linux-gnu-strip" \
+    "/carbide/target/aarch64-unknown-linux-gnu/release/nico-service-vpc-ipam"
     docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) build-artifacts-container-cross-aarch64:latest "aarch64-linux-gnu-strip" \
     "/carbide/target/aarch64-unknown-linux-gnu/release/forge-dhcp-server"
 for path in \
     "${REPO_ROOT}/target/aarch64-unknown-linux-gnu/release/forge-dpu-agent" \
     "${REPO_ROOT}/target/release/forge-dpu-agent" \
+    "${REPO_ROOT}/target/aarch64-unknown-linux-gnu/release/nico-service-vpc-ipam" \
+    "${REPO_ROOT}/target/release/nico-service-vpc-ipam" \
     "${REPO_ROOT}/target/aarch64-unknown-linux-gnu/release/forge-dhcp-server" \
     "${REPO_ROOT}/target/release/forge-dhcp-server"; do
     bash "${REPO_ROOT}/scripts/check-aarch64-pagesize.sh" --allow-empty "${path}"
@@ -124,10 +130,12 @@ description = "Referring to the prebuilt 'build' task doesn't work here, since i
 script = '''
 set -e
 
-cargo build --release --bin forge-dpu-agent --bin forge-dhcp-server
+cargo build --release --bin forge-dpu-agent --bin nico-service-vpc-ipam --bin forge-dhcp-server
 for path in \
     "${REPO_ROOT}/target/aarch64-unknown-linux-gnu/release/forge-dpu-agent" \
     "${REPO_ROOT}/target/release/forge-dpu-agent" \
+    "${REPO_ROOT}/target/aarch64-unknown-linux-gnu/release/nico-service-vpc-ipam" \
+    "${REPO_ROOT}/target/release/nico-service-vpc-ipam" \
     "${REPO_ROOT}/target/aarch64-unknown-linux-gnu/release/forge-dhcp-server" \
     "${REPO_ROOT}/target/release/forge-dhcp-server"; do
     bash "${REPO_ROOT}/scripts/check-aarch64-pagesize.sh" --allow-empty "${path}"
@@ -256,7 +264,7 @@ description = "Download go"
 workspace = false
 condition = { files_not_exist = ["{REPO_ROOT}/bluefield/otel/go"] }
 script = '''
-  GO_VERSION="1.27.3"
+  GO_VERSION="1.27.4"
   PLATFORM=$(uname -m | sed 's/x86_64/amd64/' | sed 's/aarch64/arm64/')
   TARFILE=go${GO_VERSION}.linux-${PLATFORM}.tar.gz
   OTEL=${REPO_ROOT}/bluefield/otel

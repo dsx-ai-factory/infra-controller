@@ -17,23 +17,24 @@
 
 use std::sync::Arc;
 
-use bmc_backend::{BackendBmc, BmcConnectError};
-use bmc_platform::PlatformError;
+use bmc_backend::{
+    BackendAttestation, BackendBmc, BackendEvidenceProgress, BackendPendingTask, BmcConnectError,
+};
+use bmc_platform::{Cancellation, OperationReference, PlatformError};
 use carbide_instrument::{Event, LabelValue, Outcome};
-use carbide_redfish::libredfish::conv::IntoModel;
-use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use db::TransactionVending as _;
 use itertools::Itertools;
-use libredfish::Redfish;
-use libredfish::model::task::TaskState;
 use model::attestation::spdm::{
-    CaCertificate, DeviceType, SlotInfo, SpdmAttestationState, SpdmCancellationTarget,
+    CaCertificate, DeviceType, Evidence, SlotInfo, SpdmAttestationState, SpdmCancellationTarget,
     SpdmDeviceAttestation, SpdmHandlerError, SpdmMachineDeviceMetadata, SpdmObjectId, Verifier,
 };
 use model::bmc_info::BmcInfo;
 use nras::{DeviceAttestationInfo, EvidenceCertificate, RawAttestationOutcome, VerifierClient};
+use nv_redfish::component_integrity::SpdmGetSignedMeasurementsResponse;
 use nv_redfish::schema::certificate::Certificate;
+use nv_redfish::schema::message::Message;
+use nv_redfish::schema::task::TaskState;
 use state_controller::state_handler::{
     StateHandler, StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
@@ -92,28 +93,22 @@ impl SpdmAttestationStateHandler {
                 };
                 // The waiting state records that cancellation was already requested;
                 // a transient request failure remains here for the next iteration.
-                let client = redfish_client(&snapshot.bmc_info, ctx).await?;
-                let task = match client.get_task(task_id).await {
-                    Ok(task) => task,
-                    Err(libredfish::RedfishError::HTTPErrorCode { status_code, .. })
-                        if matches!(status_code.as_u16(), 404 | 410) =>
-                    {
-                        // The BMC may remove a stopped task before cleanup begins.
-                        return self.complete_fail_waive(object_id, ctx).await;
-                    }
-                    Err(error) => return Err(redfish_error("get_task_state", error)),
-                };
-                if evidence_collection_task_stopped(task.task_state.as_ref()) {
+                let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
+                let reference = OperationReference::decode_task_id(task_id)
+                    .map_err(|error| platform_error("get_task_state", error))?;
+                if is_task_stopped(&bmc, &reference).await? {
                     return self.complete_fail_waive(object_id, ctx).await;
                 }
                 // Finish immediately when the BMC confirms cancellation; otherwise poll.
-                match client.cancel_task(task_id).await {
-                    Ok(true) => return self.complete_fail_waive(object_id, ctx).await,
-                    Ok(false) => {}
-                    Err(libredfish::RedfishError::NotSupported(_)) => {
+                match bmc.cancel_operation(&reference).await {
+                    Ok(Cancellation::Stopped) => {
+                        return self.complete_fail_waive(object_id, ctx).await;
+                    }
+                    Ok(Cancellation::Requested) => {}
+                    Err(PlatformError::Unsupported) => {
                         tracing::warn!(%object_id, %task_id, "BMC task cancellation is unsupported; waiting for collection to stop");
                     }
-                    Err(error) => return Err(redfish_error("cancel_task", error)),
+                    Err(error) => return Err(platform_error("cancel_task", error)),
                 }
                 // Count time spent waiting for the controller to handle the first request.
                 return Ok(StateHandlerOutcome::transition(
@@ -157,27 +152,6 @@ impl SpdmAttestationStateHandler {
         };
         Ok(StateHandlerOutcome::transition(next_state).with_txn(txn))
     }
-}
-
-async fn redfish_client(
-    bmc_info: &BmcInfo,
-    ctx: &mut StateHandlerContext<'_, SpdmStateHandlerContextObjects>,
-) -> Result<Box<dyn Redfish>, StateHandlerError> {
-    let ip_addr = bmc_info
-        .ip_addr()
-        .map_err(StateHandlerError::GenericError)?;
-    let bmc_access_info = db::machine_interface::lookup_bmc_access_info(
-        &ctx.services.db_pool,
-        ip_addr,
-        bmc_info.port,
-    )
-    .await?;
-
-    ctx.services
-        .redfish_client_pool
-        .client_by_info(&bmc_access_info)
-        .await
-        .map_err(StateHandlerError::from)
 }
 
 /// Connects to the BMC in `bmc_info` through the configured `bmc_backend`,
@@ -254,6 +228,85 @@ fn ca_certificate_model(certificate: &Certificate) -> Result<CaCertificate, Plat
         name: certificate.name.clone(),
         spdm: SlotInfo { slot_id },
     })
+}
+
+fn select_attestation(bmc: &BackendBmc) -> Result<BackendAttestation<'_>, StateHandlerError> {
+    bmc.attestation()
+        .map_err(|error| platform_error("select attestation driver", error.into()))
+}
+
+async fn is_task_stopped(
+    bmc: &BackendBmc,
+    reference: &OperationReference,
+) -> Result<bool, StateHandlerError> {
+    match bmc.operation_status(reference).await {
+        Ok(status) => Ok(status.is_terminal()),
+        Err(PlatformError::Bmc {
+            status: 404 | 410, ..
+        }) => Ok(true),
+        Err(error) => Err(platform_error("get_task_state", error)),
+    }
+}
+
+fn evidence_model(measurements: SpdmGetSignedMeasurementsResponse) -> Evidence {
+    Evidence {
+        hashing_algorithm: measurements.hashing_algorithm,
+        signed_measurements: measurements.signed_measurements,
+        signing_algorithm: measurements.signing_algorithm,
+        version: measurements.version,
+    }
+}
+
+fn joined_message_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .filter_map(|message| message.message.as_deref())
+        .join("\n")
+}
+
+fn schedule_redfish_retry(
+    retry_count: i32,
+    redfish_retry_count: i32,
+) -> StateHandlerOutcome<SpdmAttestationState> {
+    StateHandlerOutcome::transition(SpdmAttestationState::TriggerEvidenceCollection {
+        retry_count,
+        redfish_retry_count: redfish_retry_count + 1,
+        last_redfish_failure_tstamp: Some(chrono::Utc::now()),
+    })
+}
+
+async fn release_lock_and_transition(
+    object_id: &SpdmObjectId,
+    next_state: SpdmAttestationState,
+    ctx: &mut StateHandlerContext<'_, SpdmStateHandlerContextObjects>,
+) -> Result<StateHandlerOutcome<SpdmAttestationState>, StateHandlerError> {
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
+    db::attestation::spdm::release_evidence_collection_lock(&mut txn, object_id).await?;
+    Ok(StateHandlerOutcome::transition(next_state).with_txn(txn))
+}
+
+async fn finish_evidence_collection(
+    object_id: &SpdmObjectId,
+    measurements: SpdmGetSignedMeasurementsResponse,
+    ctx: &mut StateHandlerContext<'_, SpdmStateHandlerContextObjects>,
+) -> Result<StateHandlerOutcome<SpdmAttestationState>, StateHandlerError> {
+    let SpdmObjectId(machine_id, device_id, job_id) = object_id;
+    let evidence = evidence_model(measurements);
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
+    db::attestation::spdm::update_evidence(&mut txn, machine_id, device_id, job_id, &evidence)
+        .await?;
+    db::attestation::spdm::release_evidence_collection_lock(&mut txn, object_id).await?;
+    Ok(StateHandlerOutcome::transition(SpdmAttestationState::NrasVerification).with_txn(txn))
 }
 
 #[async_trait::async_trait]
@@ -397,23 +450,15 @@ impl StateHandler for SpdmAttestationStateHandler {
                         }
                         // This is a best-effort cutoff, not confirmation that collection stopped.
                         tracing::warn!(%object_id, "SPDM evidence collection retries exhausted; releasing the evidence collection lock without BMC confirmation after the cancellation timeout");
-                        let mut txn = ctx
-                            .services
-                            .db_pool
-                            .txn_begin()
-                            .await
-                            .map_err(StateHandlerError::from_transaction)?;
-                        db::attestation::spdm::release_evidence_collection_lock(
-                            &mut txn, object_id,
-                        )
-                        .await?;
-                        return Ok(
-                            StateHandlerOutcome::transition(SpdmAttestationState::Failed(
+                        return release_lock_and_transition(
+                            object_id,
+                            SpdmAttestationState::Failed(
                                 "Exceeded redfish retry limit while attempting to collect evidence"
                                     .to_string(),
-                            ))
-                            .with_txn(txn),
-                        );
+                            ),
+                            ctx,
+                        )
+                        .await;
                     }
                     if chrono::Utc::now() < *last_failure_time + chrono::Duration::minutes(1) {
                         return Ok(StateHandlerOutcome::wait(
@@ -425,15 +470,8 @@ impl StateHandler for SpdmAttestationStateHandler {
 
                 // firmware version and certificate are collected. Let's trigger the
                 // measurement collection now.
-                let redfish_client = redfish_client(&snapshot.bmc_info, ctx).await?;
-                let Some(url) = &snapshot.evidence_target else {
-                    // This is an unrecoverable error due to db discrepancy.
-                    return Ok(StateHandlerOutcome::transition(
-                        SpdmAttestationState::Failed(
-                            "Could not get evidence_target from DB".to_string(),
-                        ),
-                    ));
-                };
+                let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
+                let attestation = select_attestation(&bmc)?;
                 // only try and obtain the lock if we don't already hold it
                 if !snapshot.evidence_collection_locked {
                     let mut txn = ctx
@@ -461,19 +499,58 @@ impl StateHandler for SpdmAttestationStateHandler {
                 // Ownership must survive both this transaction and a process
                 // restart, including an ambiguous failure of the following POST.
 
-                let nonce = snapshot.nonce_hex();
-                match redfish_client
-                    .trigger_evidence_collection(url.as_str(), nonce.as_str())
+                let nonce = snapshot.nonce_bytes();
+                match attestation
+                    .request_evidence(device_id, &nonce, snapshot.evidence_target.as_deref())
                     .await
-                    .map_err(|error| redfish_error("trigger measurement collection", error))
                 {
-                    Ok(task) => Ok(StateHandlerOutcome::transition(
-                        SpdmAttestationState::PollEvidenceCollection {
-                            task_id: task.id,
-                            retry_count: *retry_count,
-                        },
-                    )),
+                    Ok(BackendEvidenceProgress::Ready(measurements)) => {
+                        finish_evidence_collection(object_id, measurements, ctx).await
+                    }
+                    Ok(BackendEvidenceProgress::Pending { reference, .. }) => {
+                        Ok(StateHandlerOutcome::transition(
+                            SpdmAttestationState::PollEvidenceCollection {
+                                task_id: reference.encode_task_id(),
+                                retry_count: *retry_count,
+                            },
+                        ))
+                    }
+                    Ok(BackendEvidenceProgress::Failed { state, messages }) => {
+                        tracing::warn!(
+                            %machine_id,
+                            %device_id,
+                            %job_id,
+                            ?state,
+                            error = %joined_message_text(&messages),
+                            retry_count = *retry_count,
+                            "SPDM evidence collection failed synchronously; releasing lock"
+                        );
+                        let next_state = if *retry_count > 4 {
+                            SpdmAttestationState::Failed(
+                                "Too many retries triggering evidence collection".to_string(),
+                            )
+                        } else {
+                            SpdmAttestationState::TriggerEvidenceCollection {
+                                retry_count: retry_count + 1,
+                                redfish_retry_count: 0,
+                                last_redfish_failure_tstamp: None,
+                            }
+                        };
+                        release_lock_and_transition(object_id, next_state, ctx).await
+                    }
+                    Err(PlatformError::Unsupported) => {
+                        release_lock_and_transition(
+                            object_id,
+                            SpdmAttestationState::Failed(
+                                "BMC does not support SPDM evidence collection for this component"
+                                    .to_string(),
+                            ),
+                            ctx,
+                        )
+                        .await
+                    }
                     Err(error) => {
+                        let error = platform_error("trigger measurement collection", error);
                         tracing::warn!(
                             %machine_id,
                             %device_id,
@@ -483,20 +560,13 @@ impl StateHandler for SpdmAttestationStateHandler {
                             redfish_retry_count = *redfish_retry_count + 1,
                             "Failed to trigger SPDM evidence collection; scheduling retry"
                         );
-                        Ok(StateHandlerOutcome::transition(
-                            SpdmAttestationState::TriggerEvidenceCollection {
-                                retry_count: *retry_count,
-                                redfish_retry_count: redfish_retry_count + 1,
-                                last_redfish_failure_tstamp: Some(chrono::Utc::now()),
-                            },
-                        ))
+                        Ok(schedule_redfish_retry(*retry_count, *redfish_retry_count))
                     }
                 }
             }
             SpdmAttestationState::PollEvidenceCollection {
                 task_id,
                 retry_count,
-                ..
             } => {
                 if !snapshot.evidence_collection_locked {
                     return Err(StateHandlerError::InvalidState(
@@ -504,15 +574,22 @@ impl StateHandler for SpdmAttestationStateHandler {
                             .to_string(),
                     ));
                 }
-                let redfish_client = redfish_client(&snapshot.bmc_info, ctx).await?;
-                let task = match redfish_client.get_task(task_id).await {
-                    Ok(task) => task,
-                    Err(libredfish::RedfishError::HTTPErrorCode { status_code, .. })
-                        if matches!(status_code.as_u16(), 404 | 410) =>
-                    {
+                let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
+                let attestation = select_attestation(&bmc)?;
+                let reference = OperationReference::decode_task_id(task_id)
+                    .map_err(|error| platform_error("get_task_state", error))?;
+                let progress = match attestation
+                    .poll_evidence(&reference, snapshot.evidence_target.as_deref())
+                    .await
+                {
+                    Ok(progress) => progress,
+                    Err(PlatformError::Bmc {
+                        status: status_code @ (404 | 410),
+                        ..
+                    }) => {
                         // Cancellation may finish before its state transition is persisted.
                         // Reconcile the missing task through the bounded cleanup state.
-                        tracing::warn!(%object_id, %task_id, status_code = status_code.as_u16(), "BMC evidence collection task disappeared; entering cancellation cleanup");
+                        tracing::warn!(%object_id, %task_id, status_code, "BMC evidence collection task disappeared; entering cancellation cleanup");
                         return Ok(StateHandlerOutcome::transition(
                             SpdmAttestationState::WaitForTaskCancellation {
                                 task_id: task_id.clone(),
@@ -521,65 +598,49 @@ impl StateHandler for SpdmAttestationStateHandler {
                             },
                         ));
                     }
-                    Err(error) => return Err(redfish_error("get_task_state", error)),
+                    Err(PlatformError::Unsupported) => {
+                        return release_lock_and_transition(
+                            object_id,
+                            SpdmAttestationState::Failed(
+                                "BMC does not support SPDM evidence collection for this component"
+                                    .to_string(),
+                            ),
+                            ctx,
+                        )
+                        .await;
+                    }
+                    Err(error) => return Err(platform_error("get_task_state", error)),
                 };
                 let time_in_state = snapshot.state_version.since_state_change();
 
-                match classify_evidence_collection_task_state(task.task_state.as_ref()) {
-                    EvidenceCollectionTaskStateClass::Completed => {
-                        // read the result
-                        let Some(url) = &snapshot.evidence_target else {
-                            // This is an unrecoverable error due to db discrepancy.
-                            let mut txn = ctx
-                                .services
-                                .db_pool
-                                .txn_begin()
-                                .await
-                                .map_err(StateHandlerError::from_transaction)?;
-                            db::attestation::spdm::release_evidence_collection_lock(
-                                &mut txn, object_id,
-                            )
-                            .await?;
-                            return Ok(StateHandlerOutcome::transition(
-                                SpdmAttestationState::Failed(
-                                    "Could not get evidence target from DB".to_string(),
-                                ),
-                            )
-                            .with_txn(txn));
-                        };
-                        let evidence = redfish_client
-                            .get_evidence(url)
-                            .await
-                            .map_err(|e| redfish_error("get_task_state", e))?;
-                        let mut txn = ctx
-                            .services
-                            .db_pool
-                            .txn_begin()
-                            .await
-                            .map_err(StateHandlerError::from_transaction)?;
-                        db::attestation::spdm::update_evidence(
-                            &mut txn,
-                            &object_id.0,
-                            device_id,
-                            job_id,
-                            &evidence.into_model(),
-                        )
-                        .await?;
-                        db::attestation::spdm::release_evidence_collection_lock(
-                            &mut txn, object_id,
-                        )
-                        .await?;
-                        Ok(
-                            StateHandlerOutcome::transition(SpdmAttestationState::NrasVerification)
-                                .with_txn(txn),
-                        )
+                let (task_state, percent_complete, messages) = match progress {
+                    BackendEvidenceProgress::Ready(measurements) => {
+                        return finish_evidence_collection(object_id, measurements, ctx).await;
                     }
+                    BackendEvidenceProgress::Pending {
+                        task:
+                            Some(BackendPendingTask {
+                                state,
+                                percent_complete,
+                                messages,
+                            }),
+                        ..
+                    } => (state, percent_complete, messages),
+                    BackendEvidenceProgress::Pending { task: None, .. } => {
+                        (Some(TaskState::Running), None, Vec::new())
+                    }
+                    BackendEvidenceProgress::Failed { state, messages } => {
+                        (Some(state), None, messages)
+                    }
+                };
+
+                match classify_evidence_collection_task_state(task_state.as_ref()) {
                     EvidenceCollectionTaskStateClass::InProgress
                         if time_in_state < EVIDENCE_COLLECTION_POLL_TIMEOUT =>
                     {
                         Ok(StateHandlerOutcome::wait(format!(
                             "Measurement collection is pending {}%",
-                            task.percent_complete.unwrap_or_default(),
+                            percent_complete.unwrap_or_default(),
                         )))
                     }
                     task_state_class @ (EvidenceCollectionTaskStateClass::InProgress
@@ -587,7 +648,7 @@ impl StateHandler for SpdmAttestationStateHandler {
                         // Only confirmed termination permits another collection. Request
                         // cancellation for expired tasks before entering the cleanup state.
                         let next_action = EvidenceCollectionNextAction::for_retry(
-                            task.task_state.as_ref(),
+                            task_state.as_ref(),
                             *retry_count,
                             time_in_state,
                         );
@@ -603,11 +664,7 @@ impl StateHandler for SpdmAttestationStateHandler {
                                     device_id: device_id.clone(),
                                     task_id: task_id.clone(),
                                     retry_count: *retry_count,
-                                    error: task
-                                        .messages
-                                        .iter()
-                                        .map(|t| t.message.as_str())
-                                        .join("\n"),
+                                    error: joined_message_text(&messages),
                                 },
                             );
                         }
@@ -620,9 +677,10 @@ impl StateHandler for SpdmAttestationStateHandler {
                         }
                         if next_action == EvidenceCollectionNextAction::Cancel {
                             // Ask the BMC to stop before allowing another collection.
-                            let is_stopped = match redfish_client.cancel_task(task_id).await {
-                                Ok(stopped) => stopped,
-                                Err(libredfish::RedfishError::NotSupported(_)) => {
+                            let is_stopped = match bmc.cancel_operation(&reference).await {
+                                Ok(Cancellation::Stopped) => true,
+                                Ok(Cancellation::Requested) => false,
+                                Err(PlatformError::Unsupported) => {
                                     tracing::warn!(%object_id, %task_id, "BMC task cancellation is unsupported; waiting for collection to stop");
                                     false
                                 }
@@ -646,34 +704,19 @@ impl StateHandler for SpdmAttestationStateHandler {
                         }
 
                         // A confirmed stop permits releasing the claim before retrying or failing.
-                        let mut txn = ctx
-                            .services
-                            .db_pool
-                            .txn_begin()
-                            .await
-                            .map_err(StateHandlerError::from_transaction)?;
-                        db::attestation::spdm::release_evidence_collection_lock(
-                            &mut txn, object_id,
-                        )
-                        .await?;
                         // A synchronous cancellation also needs to honour the retry budget.
-                        if *retry_count > 4 {
-                            Ok(
-                                StateHandlerOutcome::transition(SpdmAttestationState::Failed(
-                                    "Too many retries triggering evidence collection".to_string(),
-                                ))
-                                .with_txn(txn),
+                        let next_state = if *retry_count > 4 {
+                            SpdmAttestationState::Failed(
+                                "Too many retries triggering evidence collection".to_string(),
                             )
                         } else {
-                            Ok(StateHandlerOutcome::transition(
-                                SpdmAttestationState::TriggerEvidenceCollection {
-                                    retry_count: retry_count + 1,
-                                    redfish_retry_count: 0,
-                                    last_redfish_failure_tstamp: None,
-                                },
-                            )
-                            .with_txn(txn))
-                        }
+                            SpdmAttestationState::TriggerEvidenceCollection {
+                                retry_count: retry_count + 1,
+                                redfish_retry_count: 0,
+                                last_redfish_failure_tstamp: None,
+                            }
+                        };
+                        release_lock_and_transition(object_id, next_state, ctx).await
                     }
                 }
             }
@@ -693,25 +736,17 @@ impl StateHandler for SpdmAttestationStateHandler {
                 let started_at = snapshot
                     .cancellation_cleanup_started_at
                     .or(snapshot.cancellation_requested_at)
-                    .into_iter()
-                    .fold(*cleanup_started_at, |earliest, time| earliest.min(time));
+                    .map_or(*cleanup_started_at, |time| (*cleanup_started_at).min(time));
                 let timed_out = chrono::Utc::now() - started_at >= self.cancellation_timeout;
                 // Check the deadline before Redfish so transport failures cannot keep
                 // either a cancelled or a failed job's claim locked indefinitely.
                 if timed_out {
                     tracing::warn!(%object_id, %task_id, "SPDM task cancellation timed out; releasing the evidence collection lock without BMC confirmation");
                 } else {
-                    let client = redfish_client(&snapshot.bmc_info, ctx).await?;
-                    let is_stopped =
-                        match client.get_task(task_id).await {
-                            Ok(task) => evidence_collection_task_stopped(task.task_state.as_ref()),
-                            // Redfish may remove the task when cancellation finishes.
-                            Err(libredfish::RedfishError::HTTPErrorCode {
-                                status_code, ..
-                            }) if matches!(status_code.as_u16(), 404 | 410) => true,
-                            Err(error) => return Err(redfish_error("get_task_state", error)),
-                        };
-                    if !is_stopped {
+                    let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
+                    let reference = OperationReference::decode_task_id(task_id)
+                        .map_err(|error| platform_error("get_task_state", error))?;
+                    if !is_task_stopped(&bmc, &reference).await? {
                         return Ok(StateHandlerOutcome::wait(
                             "Waiting for BMC evidence collection to stop after cancellation"
                                 .to_string(),
@@ -740,15 +775,7 @@ impl StateHandler for SpdmAttestationStateHandler {
                         last_redfish_failure_tstamp: None,
                     }
                 };
-                let mut txn = ctx
-                    .services
-                    .db_pool
-                    .txn_begin()
-                    .await
-                    .map_err(StateHandlerError::from_transaction)?;
-                db::attestation::spdm::release_evidence_collection_lock(&mut txn, object_id)
-                    .await?;
-                Ok(StateHandlerOutcome::transition(next_state).with_txn(txn))
+                release_lock_and_transition(object_id, next_state, ctx).await
             }
             SpdmAttestationState::NrasVerification => {
                 let client = self.verifier.client(self.nras_config.clone());
@@ -812,7 +839,6 @@ fn evidence_collection_task_stopped(task_state: Option<&TaskState>) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EvidenceCollectionTaskStateClass {
-    Completed,
     InProgress,
     Unexpected(UnexpectedEvidenceCollectionTaskState),
 }
@@ -835,7 +861,6 @@ fn classify_evidence_collection_task_state(
     task_state: Option<&TaskState>,
 ) -> EvidenceCollectionTaskStateClass {
     match task_state {
-        Some(TaskState::Completed) => EvidenceCollectionTaskStateClass::Completed,
         Some(TaskState::New) | Some(TaskState::Starting) | Some(TaskState::Running) => {
             EvidenceCollectionTaskStateClass::InProgress
         }
@@ -866,9 +891,11 @@ fn classify_evidence_collection_task_state(
         Some(TaskState::Cancelled) => EvidenceCollectionTaskStateClass::Unexpected(
             UnexpectedEvidenceCollectionTaskState::Cancelled,
         ),
-        None => EvidenceCollectionTaskStateClass::Unexpected(
-            UnexpectedEvidenceCollectionTaskState::Missing,
-        ),
+        None | Some(TaskState::Completed | TaskState::UnsupportedValue) => {
+            EvidenceCollectionTaskStateClass::Unexpected(
+                UnexpectedEvidenceCollectionTaskState::Missing,
+            )
+        }
     }
 }
 
@@ -1079,6 +1106,7 @@ async fn perform_attestation(
 mod tests {
 
     use carbide_instrument::testing::{MetricsCapture, capture_logs};
+    use carbide_redfish::libredfish::conv::IntoModel;
     use carbide_test_support::value_scenarios;
 
     use super::EvidenceCollectionNextAction::{Cancel, Fail, Retry, Wait};
@@ -1166,8 +1194,7 @@ mod tests {
 
         let task_state = match classify_evidence_collection_task_state(input.task_state.as_ref()) {
             EvidenceCollectionTaskStateClass::Unexpected(task_state) => Some(task_state),
-            EvidenceCollectionTaskStateClass::Completed
-            | EvidenceCollectionTaskStateClass::InProgress => None,
+            EvidenceCollectionTaskStateClass::InProgress => None,
         };
         // Exercise the production decision before checking its log and metric labels.
         let next_action = EvidenceCollectionNextAction::for_retry(

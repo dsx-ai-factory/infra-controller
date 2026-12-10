@@ -386,11 +386,30 @@ pub(crate) struct AsnLayout {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Segments {
     pub(crate) admin: Segment,
-    pub(crate) control_plane_oob: Segment,
+    pub(crate) control_plane_oob: Vec<Segment>,
     #[serde(default)]
     pub(crate) managed_host_bmc: Vec<SwitchSegment>,
     #[serde(default)]
     pub(crate) host_inband: Vec<NamedSegment>,
+}
+
+impl Segments {
+    /// Each control-plane OOB segment with the suffix that names it in a row: empty for the
+    /// only one, `[<prefix>]` when there are several, so a site with one keeps its names.
+    pub(crate) fn control_plane_oob_labelled(&self) -> Vec<(String, &Segment)> {
+        let several = self.control_plane_oob.len() > 1;
+        self.control_plane_oob
+            .iter()
+            .map(|s| {
+                let suffix = if several {
+                    format!("[{}]", s.prefix)
+                } else {
+                    String::new()
+                };
+                (suffix, s)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -737,6 +756,10 @@ pub(crate) fn parse(text: &str) -> Result<SiteDef> {
             }
         );
     }
+    // Read as a tree first: the typed read keeps the last of two equal keys in a map (the
+    // decisions, `setup.env`, the route targets), where the tree refuses them naming the key
+    // and the place. A key written twice is a file its author did not mean.
+    serde_yaml::from_str::<serde_yaml::Value>(text)?;
     let sd: SiteDef = serde_yaml::from_str(text)?;
     eyre::ensure!(
         sd.schema_version == SCHEMA_VERSION,
@@ -759,6 +782,66 @@ mod tests {
     use super::*;
 
     pub(crate) const SAMPLE: &str = include_str!("../examples/site-def.yaml");
+
+    /// `controlPlaneOob` is a list of segments, one or several; the single mapping it used to
+    /// be, a scalar and a misspelt key in an entry are refused.
+    #[test]
+    fn control_plane_oob_is_a_list_of_segments() {
+        let single =
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]";
+        let two = "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]";
+        let prefixes = |text: &str| -> Result<Vec<String>> {
+            Ok(parse(text)?
+                .network
+                .segments
+                .control_plane_oob
+                .iter()
+                .map(|s| s.prefix.to_string())
+                .collect())
+        };
+        let with = |to: &str| SAMPLE.replacen(single, to, 1);
+        assert_eq!(prefixes(SAMPLE).unwrap(), ["10.10.248.48/28"]);
+        assert_eq!(
+            prefixes(&with(two)).unwrap(),
+            ["10.10.248.48/28", "10.10.249.48/28"]
+        );
+        for (name, to, said) in [
+            (
+                "a scalar",
+                "controlPlaneOob: 10.10.248.48/28",
+                "expected a sequence",
+            ),
+            (
+                "the single mapping of earlier versions",
+                "controlPlaneOob: { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }",
+                "controlPlaneOob: invalid type: map, expected a sequence",
+            ),
+            (
+                "a misspelt key in an entry",
+                "controlPlaneOob: [{ prefix: 10.10.248.48/28, gatway: 10.10.248.62, mtu: 1500 }]",
+                "gatway",
+            ),
+        ] {
+            let err = format!("{:#}", prefixes(&with(to)).unwrap_err());
+            assert!(err.contains(said), "{name}: {err}");
+        }
+    }
+
+    /// A YAML tag on the list or on an entry is ignored, as a tag on any other mapping of the
+    /// site definition is.
+    #[test]
+    fn a_tag_on_control_plane_oob_is_ignored() {
+        let single =
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]";
+        for to in [
+            "controlPlaneOob: !oob [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+            "controlPlaneOob: [!oob { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+        ] {
+            let sd =
+                parse(&SAMPLE.replacen(single, to, 1)).unwrap_or_else(|e| panic!("{to}: {e:#}"));
+            assert_eq!(sd.network.segments.control_plane_oob.len(), 1, "{to}");
+        }
+    }
 
     /// `uuidSource` takes `setup`, a bare UUID, or the older quoted `fixed: <uuid>`; anything
     /// else is refused naming the key.
@@ -786,6 +869,39 @@ mod tests {
                     "{text}: {got:?}"
                 ),
             }
+        }
+    }
+
+    /// A key written twice is refused, naming the key: in the decisions, `setup.env` and the
+    /// route targets, the maps the typed read would have settled by keeping the last one.
+    /// The same text with the repeat removed still parses.
+    #[test]
+    fn a_repeated_key_is_refused_naming_it() {
+        for (original, repeated, key) in [
+            (
+                "  staging-host: Air-gapped with a transfer path\n",
+                "  staging-host: Air-gapped with a transfer path\n  staging-host: Connected\n",
+                "staging-host",
+            ),
+            (
+                "    NICO_CORE_IMAGE_TAG: v2026.10.15\n",
+                "    NICO_CORE_IMAGE_TAG: v2026.10.15\n    NICO_CORE_IMAGE_TAG: v1\n",
+                "NICO_CORE_IMAGE_TAG",
+            ),
+            (
+                "routeTargets: { managedNodeBmc: 900,",
+                "routeTargets: { managedNodeBmc: 900, managedNodeBmc: 901,",
+                "managedNodeBmc",
+            ),
+        ] {
+            assert!(SAMPLE.contains(original), "{original}");
+            let text = SAMPLE.replacen(original, repeated, 1);
+            let err = format!("{:#}", parse(&text).unwrap_err());
+            assert!(
+                err.contains(&format!("duplicate entry with key \"{key}\"")),
+                "{key}: {err}"
+            );
+            assert!(parse(SAMPLE).is_ok());
         }
     }
 

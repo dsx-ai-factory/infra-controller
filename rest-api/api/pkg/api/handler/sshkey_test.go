@@ -661,6 +661,22 @@ func TestSSHKeyHandler_GetAll(t *testing.T) {
 			verifyChildSpanner:  true,
 		},
 		{
+			name:           "error case, malformed sshkeygroupid",
+			reqOrgName:     tnOrg,
+			user:           tnu1,
+			qSshKeyGroupID: cutil.GetPtr("not-a-uuid"),
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "error case, sshkeygroupid not found",
+			reqOrgName:     tnOrg,
+			user:           tnu1,
+			qSshKeyGroupID: cutil.GetPtr(uuid.NewString()),
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
 			name:                "success case, with paging",
 			reqOrgName:          tnOrg,
 			user:                tnu1,

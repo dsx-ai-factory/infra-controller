@@ -75,7 +75,7 @@ pub(in crate::checks) async fn sent_or_dropped(
 ) -> Result<DriverOutcome, Outcome> {
     cx.trace(format!("{operation} …"));
     match request.await {
-        Err(PlatformError::Unreachable) => {
+        Err(PlatformError::Unreachable { .. }) => {
             cx.trace(format!(
                 "{operation}: the BMC dropped before answering; waiting for it"
             ));
@@ -267,7 +267,7 @@ pub(super) async fn poll_operation(
         async || match status().await {
             Ok(OperationStatus::Completed) => Attempt::Done(Seen::Completed),
             Ok(OperationStatus::AwaitingReset) if reset_ends => Attempt::Done(Seen::AwaitingReset),
-            Ok(state @ (OperationStatus::Running | OperationStatus::AwaitingReset)) => {
+            Ok(state @ (OperationStatus::Running { .. } | OperationStatus::AwaitingReset)) => {
                 Attempt::NotYet(format!("{} is {state:?}", reference.uri()))
             }
             Ok(ended) => Attempt::Failed(ended_outcome(reference, ended)),

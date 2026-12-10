@@ -2764,6 +2764,7 @@ pub(super) async fn force_delete_instance(
     }
 
     carbide_machine_controller::handler::release_vpc_dpu_loopback(
+        &api.instrumentation,
         &snapshot,
         Some(api.common_pools.as_ref()),
         &api.resource_pool_registry,

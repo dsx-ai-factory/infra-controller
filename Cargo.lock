@@ -802,10 +802,11 @@ dependencies = [
  "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
+ "hex",
  "http",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "serde_json",
  "tokio",
 ]
@@ -830,7 +831,7 @@ dependencies = [
  "futures",
  "libc",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "rand 0.10.1",
  "serde",
  "serde_json",
@@ -850,15 +851,17 @@ dependencies = [
  "bmc-platform",
  "carbide-test-support",
  "carbide-utils",
+ "futures",
  "hex",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "serde",
  "serde_json",
  "strum",
  "thiserror 2.0.18",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
  "url",
 ]
 
@@ -879,7 +882,7 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "regex",
  "serde_json",
  "tokio",
@@ -929,9 +932,9 @@ dependencies = [
  "lazy_static",
  "mac_address",
  "nix 0.31.3",
- "nv-redfish",
- "nv-redfish-csdl-compiler",
- "nv-redfish-schema",
+ "nv-redfish 0.23.1",
+ "nv-redfish-csdl-compiler 0.23.1",
+ "nv-redfish-schema 0.23.1",
  "nv-redfish-server-core",
  "quick-xml 0.39.4",
  "rand 0.10.1",
@@ -963,13 +966,15 @@ dependencies = [
  "async-trait",
  "carbide-test-support",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "serde",
  "serde_json",
  "strum",
  "strum_macros",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "version-compare 0.2.1",
 ]
 
@@ -992,7 +997,7 @@ dependencies = [
  "carbide-utils",
  "eyre",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1208,6 +1213,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -1372,7 +1378,7 @@ dependencies = [
  "mqttea",
  "nras",
  "num_cpus",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "nv-redfish-dispatcher",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -2307,6 +2313,8 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-tracing",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.0",
  "sqlx",
  "temp-dir",
@@ -2386,11 +2394,13 @@ dependencies = [
  "carbide-uuid",
  "carbide-version",
  "chrono",
+ "chrono-tz",
  "criterion",
  "dashmap",
  "figment",
  "flate2",
  "futures",
+ "glob",
  "http",
  "http-body-util",
  "humantime",
@@ -2401,7 +2411,9 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
- "nv-redfish",
+ "mimalloc",
+ "nv-redfish 0.23.1",
+ "nv-telemetry-redfish",
  "opentelemetry",
  "opentelemetry-proto",
  "prometheus",
@@ -2595,7 +2607,6 @@ dependencies = [
  "carbide-instrument",
  "carbide-instrument-macros",
  "carbide-test-support",
- "ctor",
  "dashmap",
  "futures-util",
  "logfmt",
@@ -2820,7 +2831,7 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "prost",
  "rand 0.10.1",
  "reqwest 0.13.4",
@@ -2889,7 +2900,7 @@ dependencies = [
  "libredfish",
  "mac_address",
  "mockall",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "opentelemetry",
  "prometheus",
  "prost",
@@ -3080,6 +3091,7 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-instrument",
  "carbide-resource-pool",
  "carbide-test-support",
  "carbide-utils",
@@ -3120,11 +3132,14 @@ dependencies = [
  "carbide-instrument",
  "carbide-macros",
  "carbide-sqlx-testing",
+ "carbide-uuid",
+ "chrono",
  "config-version",
  "sqlx",
  "state-controller",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -3425,7 +3440,7 @@ dependencies = [
  "http",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "rcgen",
  "reqwest 0.13.4",
  "rustls",
@@ -3676,6 +3691,7 @@ dependencies = [
 name = "carbide-scout"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "carbide-host-support",
  "carbide-instrument",
@@ -3803,7 +3819,7 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
@@ -3898,7 +3914,7 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "nras",
- "nv-redfish",
+ "nv-redfish 0.23.1",
  "opentelemetry",
  "serde_json",
  "sqlx",
@@ -7487,6 +7503,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libnmxc"
 version = "0.1.0"
 dependencies = [
@@ -7531,7 +7556,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.0#6f0efc87bd953a7ffb0567fcd3f2d4d15038b6ee"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.2#7369ae18c6756b8f822213233524a78a37e88932"
 dependencies = [
  "chrono",
  "clap",
@@ -7861,6 +7886,15 @@ dependencies = [
  "rand_xoshiro",
  "rapidhash",
  "sketches-ddsketch",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -8537,11 +8571,27 @@ checksum = "d1e4a7bf9a7ea269a5d7a3bdf27b935638c77297c442e744d0d849449370186c"
 dependencies = [
  "futures-core",
  "futures-util",
+ "nv-redfish-core 0.22.2",
+ "nv-redfish-csdl-compiler 0.22.2",
+ "nv-redfish-quirks 0.22.2",
+ "nv-redfish-schema 0.22.2",
+ "serde",
+ "serde_json",
+ "tagged-types",
+]
+
+[[package]]
+name = "nv-redfish"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76b4a3e1ef6fcb220b80b383cb2c708d78afc0188d2a144f6fd192cbe235fc3c"
+dependencies = [
+ "futures-util",
  "nv-redfish-bmc-http",
- "nv-redfish-core",
- "nv-redfish-csdl-compiler",
- "nv-redfish-quirks",
- "nv-redfish-schema",
+ "nv-redfish-core 0.23.1",
+ "nv-redfish-csdl-compiler 0.23.1",
+ "nv-redfish-quirks 0.23.1",
+ "nv-redfish-schema 0.23.1",
  "serde",
  "serde_json",
  "tagged-types",
@@ -8549,25 +8599,24 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-bmc-http"
-version = "0.22.2"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e187e123ee1df480fdc7722e86efd39e84539c5548e4eae295c6abad45003ff9"
+checksum = "0f3065ba457f5f78afd66b950444c4f02eeeeeed0ff06e23a2992707d78639a1"
 dependencies = [
  "bytes",
- "futures-core",
  "futures-util",
  "http",
- "nv-redfish-core",
- "reqwest 0.12.28",
+ "nv-redfish-core 0.23.1",
+ "percent-encoding",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sse-stream",
- "time",
  "tokio",
  "tokio-util",
  "url",
- "uuid",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -8575,6 +8624,22 @@ name = "nv-redfish-core"
 version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eccb48644cc42e3e5c6bb49e3e3892ebdf93887e7690283123c3b806069f1ca6"
+dependencies = [
+ "futures-core",
+ "futures-io",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-redfish-core"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f28dacf569e3e681f8d5dc5daece3d0d06c09f02eb2a03ef612376ba84dcb9"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -8605,10 +8670,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "nv-redfish-dispatcher"
-version = "0.22.2"
+name = "nv-redfish-csdl-compiler"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0348da99833843c3ef79ac634b10e566606fd4ccfa27bfa26035fa979e010c9b"
+checksum = "e7c4b9f1bd919caa0a8d4a1690a6f841fe689821f72bc40aa7fa08c6a253686d"
+dependencies = [
+ "clap",
+ "prettyplease",
+ "proc-macro2",
+ "quick-xml 0.42.0",
+ "quote",
+ "serde",
+ "syn 2.0.117",
+ "tagged-types",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "nv-redfish-dispatcher"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf61cbd6eac0f1f13a8f9be6b4aa094b3eda83e1f23db1ebfd2a41984c4cf4dc"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -8621,7 +8703,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3013caab4f3aa20144e7d8e87eaa87eb7730da4aa904add6940da5f61b3cc3ac"
 dependencies = [
  "futures-util",
- "nv-redfish-core",
+ "nv-redfish-core 0.22.2",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
+name = "nv-redfish-quirks"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f76eecab3f58d0a94d9902942ede7d1c892be3f0a3bc719d19ca2953aacde2db"
+dependencies = [
+ "futures-util",
+ "nv-redfish-core 0.23.1",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -8637,14 +8732,58 @@ dependencies = [
 ]
 
 [[package]]
-name = "nv-redfish-server-core"
-version = "0.22.2"
+name = "nv-redfish-schema"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d7df3130441a8b4521c8a481beac08b16e4f8e54eb78b30e98dddbf6deb65ee"
+checksum = "37471df723e571dd1c88e1d90b6133f7b9a724083a85e0a476837fc8ee14b5ab"
+dependencies = [
+ "glob",
+]
+
+[[package]]
+name = "nv-redfish-server-core"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a91481aeffe508dfed24aafb8ecf7b9986fdc9353175247b3cab974994e6c9db"
 dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-model"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583eb439e5aaacdea4baea5b2deaa09f9aa4e33b8d4599026faa8cb59b01ace8"
+dependencies = [
+ "prost",
+]
+
+[[package]]
+name = "nv-telemetry-redfish"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb56ffad1f820b38a0698ece885f355c1f45cef6344e228305e956bd4c29411b"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "nv-redfish 0.22.2",
+ "nv-telemetry-model",
+ "nv-telemetry-source",
+ "serde",
+ "serde_json",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-source"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "904a06695ea7198bc03f015cdda08e59c7e54b540808251eef09635a34abfefb"
+dependencies = [
+ "nv-telemetry-model",
 ]
 
 [[package]]
@@ -9830,6 +9969,16 @@ name = "quick-xml"
 version = "0.39.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
  "serde",
@@ -13282,9 +13431,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.11"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
 ]

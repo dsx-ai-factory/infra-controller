@@ -665,5 +665,9 @@ func instanceAllocation(cfg probeapi.ConfigResponse, s InstanceSettings) error {
 	if !validRead(cfg.Rest.ReadInfo) || s.sidecar == nil && !validRead(cfg.RestSite.ReadInfo) || allocation.Tenant != s.Instance.TenantID || allocation.InstanceType != s.Instance.InstanceTypeID {
 		return instanceIssue("allocation scope or source freshness unproven")
 	}
+	// A read that began before setup cannot include the allocation setup wrote.
+	if !s.setupAt.IsZero() && !cfg.Rest.ReadStart.After(s.setupAt) {
+		return instanceObservationError(fmt.Errorf("allocation read started %s, before fixture setup finished %s: %w", cfg.Rest.ReadStart.UTC().Format(time.RFC3339), s.setupAt.UTC().Format(time.RFC3339), &probe.Error{Kind: probe.NoCompleteSweep}))
+	}
 	return nil
 }

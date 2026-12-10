@@ -1,0 +1,24 @@
+{{- $networks := .Values.serviceVpcNetworks | default dict }}
+{{- $ipv6 := get $networks "ipv6" | default dict }}
+{{- if get $ipv6 "enabled" }}
+{{- $config := dict
+  "cniVersion" "0.4.0"
+  "name" "nico-service-vpc-ipv6"
+  "type" "ovs"
+  "bridge" "br-sfc"
+  "interface_type" "dpdk"
+  "mtu" 9000
+  "ipam" (dict "type" "nico-service-vpc-ipam")
+}}
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: nico-service-vpc-ipv6
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nico-dhcp-server.labels" . | nindent 4 }}
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: nvidia.com/bf_sf
+spec:
+  config: {{ $config | toJson | quote }}
+{{- end }}

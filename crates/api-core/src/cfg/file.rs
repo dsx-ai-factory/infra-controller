@@ -87,8 +87,8 @@ const MAX_SITE_PREFIX_ISOLATION_RULES: u32 = 64;
 
 // Deployment selectors must never reuse labels whose values NICo supplies independently.
 // The shared marker would make every deployment select every DPUNode, while the contextual
-// host-BMC label is overwritten with an address during registration and would match none.
-const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 2] = [
+// host-BMC and host-machine-ID labels are overwritten during registration and would match none.
+const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 3] = [
     (
         carbide_dpf::DPU_ENABLED_NODE_LABEL,
         "the shared DPF-enabled node marker",
@@ -96,6 +96,10 @@ const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 2] = [
     (
         carbide_machine_controller::dpf::HOST_BMC_IP_LABEL,
         "the per-node host BMC address",
+    ),
+    (
+        carbide_machine_controller::dpf::HOST_MACHINE_ID_LABEL,
+        "the per-node host machine ID",
     ),
 ];
 
@@ -2161,6 +2165,19 @@ pub struct DpfConfig {
     /// endpoints plus fixed allocations.
     #[serde(default = "default_dpf_pf_total_sf_reserved")]
     pub pf_total_sf_reserved: u32,
+    /// Chains the DHCP server on every static VF (VF0 through VF13) for topology-free BF3,
+    /// BF3 GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF7 subset.
+    ///
+    /// Defaults to false, which keeps existing ServiceInterfaces and SF use unchanged. When true,
+    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and consumes one more SF,
+    /// so the managed endpoints must fit `pf_total_sf_reserved`. NICo counts 33 endpoints for
+    /// BF3 or 34 for generic BF4 with the default 16-VF inventory and rejects a smaller pool at
+    /// startup; DPF and DPU services can use a few SFs that NICo does not count, so use 40.
+    /// Enabling or disabling it on a site with ingested DPUs is an inventory transition that
+    /// requires controlled cleanup and DPU re-ingestion. Ignored when intercept bridging is
+    /// configured, which already chains DHCP on every selected VF, and for BF4 Astra.
+    #[serde(default)]
+    pub dhcp_on_all_static_vfs: bool,
     /// Whether carbide automatically releases DPF maintenance holds for changed
     /// DPUDeployment-owned DPUService revisions whose upgrade policy enables NodeEffect.
     ///
@@ -2238,6 +2255,7 @@ impl Default for DpfConfig {
             enable_pci_switch_emulation: false,
             deployment_scoped_service_interfaces: false,
             pf_total_sf_reserved: default_dpf_pf_total_sf_reserved(),
+            dhcp_on_all_static_vfs: false,
             dpu_service_sync_enabled: default_to_true(),
             docker_image_pull_secret: None,
             dpu_agent_bootstrap_ca: DpfDpuAgentBootstrapCa::default(),
@@ -2757,11 +2775,12 @@ pub struct DpfDeploymentConfig {
     /// BF4 uses 16 MiB per SF per PF; the ceiling declares an envelope, not physical qualification.
     #[serde(default = "default_dpf_max_sf_per_pf")]
     pub max_sf_per_pf: u32,
-    /// Address families whose external DHCP CNI and raw NAD have been installed
+    /// Address families whose CNI runtime and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
-    /// BF3 GB200. Registration is enabled globally when any supported
-    /// deployment enables a family; omission retains this deployment and any
-    /// derivative in the map with no enabled family.
+    /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
+    /// Registration is enabled globally when any supported deployment enables an
+    /// implemented family (IPv4 only). IPv6 registrations remain deferred.
+    /// Omission retains this deployment and any derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
     /// Optional per-deployment override of the mandatory Helm services. When set,
@@ -2958,9 +2977,9 @@ impl DpfDeploymentsConfig {
     }
 
     /// Validates the final Kubernetes identifiers, their uniqueness, and reserved labels.
-    /// `DPU_ENABLED_NODE_LABEL` and `HOST_BMC_IP_LABEL` are reserved for the
-    /// shared DPF node marker and host BMC IP. Neither can be used as the
-    /// `node_label_key` for an individual deployment.
+    /// `DPU_ENABLED_NODE_LABEL`, `HOST_BMC_IP_LABEL` and `HOST_MACHINE_ID_LABEL` are
+    /// reserved for the shared DPF node marker, host BMC IP and host machine ID. None can
+    /// be used as the `node_label_key` for an individual deployment.
     /// Returns every error so the operator can fix them all in one pass.
     pub fn validate_unique_identifiers(&self) -> eyre::Result<()> {
         let bf3_gb200 = self.bf3.bf3_gb200();
@@ -7701,6 +7720,8 @@ path = "credentials.yaml"
             0
         );
         assert!(!config.dpu_config.allow_service_vpc_tenant_overlap);
+        // Omitted headroom must not change Astra's SF commitment.
+        assert_eq!(config.dpu_config.additional_managed_sf, 0);
         assert_eq!(config.dpf.deployments.bf3.max_sf_per_pf, 126);
         assert_eq!(config.listen, "[::]:1081".parse().unwrap());
         assert_eq!(config.metrics_endpoint, None);
@@ -8059,6 +8080,10 @@ path = "credentials.yaml"
                 "10",
             ),
             ("{{ .Values.apiAdmissionControl.enabled }}", "true"),
+            (
+                "{{ .Values.powerShelfStateController.rackFirmwareReprovisioningEnabled }}",
+                "false",
+            ),
             (
                 "{{ default list .Values.service.perObjectStateMetrics.objectTypes | toJson }}",
                 "[]",
@@ -9073,6 +9098,7 @@ additional_managed_sf = 2
 
     /// Verifies partial DPU blocks keep service-VPC defaults independent so setting slots,
     /// `additional_managed_sf`, or overlap cannot enable any omitted service-VPC setting.
+    /// Omitted headroom stays zero to avoid reserving Astra SFs without an explicit headroom setting.
     #[test]
     fn service_vpc_counts_default_independently() {
         value_scenarios!(
@@ -9083,19 +9109,20 @@ additional_managed_sf = 2
                     config.service_vpc_slot_count,
                     config.max_active_service_vpc_interfaces_per_dpu,
                     config.allow_service_vpc_tenant_overlap,
+                    config.additional_managed_sf,
                 )
             };
             "partial service configuration" {
-                // An explicitly empty block retains both disabled counts.
-                "" => (0, 0, false),
+                // An explicitly empty block retains both disabled counts and zero independent headroom.
+                "" => (0, 0, false, 0),
                 // Generic capacity remains independent of service-VPC provisioning and admission.
-                "additional_managed_sf = 5" => (0, 0, false),
+                "additional_managed_sf = 5" => (0, 0, false, 5),
                 // Slots may be provisioned before any endpoint admission is enabled.
-                "service_vpc_slot_count = 5" => (5, 0, false),
+                "service_vpc_slot_count = 5" => (5, 0, false, 0),
                 // Explicit false retains the same restrictive overlap policy as omission.
-                "allow_service_vpc_tenant_overlap = false" => (0, 0, false),
+                "allow_service_vpc_tenant_overlap = false" => (0, 0, false, 0),
                 // The overlap escape hatch is independent of physical service capacity.
-                "allow_service_vpc_tenant_overlap = true" => (0, 0, true),
+                "allow_service_vpc_tenant_overlap = true" => (0, 0, true, 0),
             }
         );
     }
@@ -10573,6 +10600,13 @@ helm_repo_url = "oci://registry.example.test/doca"
                 (
                     "carbide.nvidia.com/bf4",
                     carbide_machine_controller::dpf::HOST_BMC_IP_LABEL,
+                ) => false,
+            }
+
+            "contextual host machine ID label" {
+                (
+                    "carbide.nvidia.com/bf4",
+                    carbide_machine_controller::dpf::HOST_MACHINE_ID_LABEL,
                 ) => false,
             }
         );

@@ -26,6 +26,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::ops::Deref;
 use std::str::FromStr;
 
+use carbide_instrument::Instrumentation;
 use carbide_uuid::dpa_interface::DpaInterfaceId;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::instance_type::InstanceTypeId;
@@ -170,7 +171,7 @@ impl<T> ExactSizeIterator for MachineRowLockOrderIter<T> {}
 /// Existing machines retain their allocations.
 pub async fn get_or_create(
     txn: &mut PgConnection,
-    common_pools: Option<&CommonPools>,
+    common_pools: Option<(&CommonPools, &Instrumentation)>,
     stable_machine_id: &MachineId,
     interface: &MachineInterfaceSnapshot,
 ) -> DatabaseResult<AnyMachine> {
@@ -1371,6 +1372,22 @@ pub async fn lookup_managed_host_state(
     Ok(Some(json.0))
 }
 
+/// Read the current state, or `None` for a missing host. The row's
+/// `FOR NO KEY UPDATE` lock protects the inventory decision until the
+/// transaction ends. Callers that also change state must lock history first.
+pub async fn lock_managed_host_state(
+    txn: &mut Transaction<'_>,
+    machine_id: &HostMachineId,
+) -> DatabaseResult<Option<ManagedHostState>> {
+    let query = "SELECT controller_state FROM machines WHERE id = $1 FOR NO KEY UPDATE";
+    sqlx::query_scalar::<_, sqlx::types::Json<ManagedHostState>>(query)
+        .bind(machine_id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map(|state| state.map(|json| json.0))
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// `find_host_nic_firmware_operations` reads only frozen operations from current
 /// stable or predicted host controller states, paired with each owning host ID.
 /// DPU copies and historical states are excluded. Callers validate operations
@@ -1874,6 +1891,34 @@ pub async fn update_spx_multiplane_status(
 /// ownership and completeness. Accepted reports get `received_at` from the
 /// database clock; any value supplied by the caller is replaced.
 pub async fn update_mlx_device_observation(
+    txn: &mut PgConnection,
+    machine_id: &HostMachineId,
+    observation: &MlxDeviceObservation,
+) -> Result<ConditionalWrite<(), MachineObservationNotCurrent>, DatabaseError> {
+    let mut seen = std::collections::HashSet::new();
+    if observation
+        .devices
+        .iter()
+        .filter_map(|row| row.base_mac)
+        .any(|mac| !seen.insert(mac))
+    {
+        // Even when the next scan omits a peer, this scan cannot let the active
+        // firmware update claim the old image at a MAC shared by both NICs.
+        let mut txn = Transaction::begin_inner(txn).await?;
+        let updated = store_mlx_observation(&mut txn, machine_id, observation).await?;
+        if matches!(updated, ConditionalWrite::Applied(())) {
+            crate::nic_firmware::baseline::update(&mut txn, *machine_id, |baseline| {
+                baseline.note_ambiguous_macs(&observation.devices);
+            })
+            .await?;
+        }
+        txn.commit().await?;
+        return Ok(updated);
+    }
+    store_mlx_observation(txn, machine_id, observation).await
+}
+
+async fn store_mlx_observation(
     txn: &mut PgConnection,
     machine_id: &HostMachineId,
     observation: &MlxDeviceObservation,
@@ -2673,14 +2718,13 @@ pub async fn clear_failure_details(
 /// Callers preparing resources separately pass `None` and attach them after interface writes.
 pub async fn create(
     txn: &mut PgConnection,
-    common_pools: Option<&CommonPools>,
+    common_pools: Option<(&CommonPools, &Instrumentation)>,
     stable_machine_id: &MachineId,
     state: ManagedHostState,
     expected_machine_data: Option<&ExpectedMachineData>,
     state_model_version: i16,
 ) -> DatabaseResult<AnyMachine> {
     let stable_machine_id_string = stable_machine_id.to_string();
-    let asn_pool = common_pools.map(|pools| &pools.ethernet.pool_fnn_asn);
 
     let default_metadata = &Metadata::default();
     let metadata = expected_machine_data
@@ -2716,8 +2760,15 @@ pub async fn create(
     let network_config_version = ConfigVersion::initial();
     let loopback_ip_v6 = if stable_machine_id.machine_type() == MachineType::Dpu {
         match common_pools {
-            Some(common_pools) => {
-                allocate_loopback_ip_v6(common_pools, txn, &stable_machine_id_string, None).await?
+            Some((common_pools, instrumentation)) => {
+                allocate_loopback_ip_v6(
+                    common_pools,
+                    instrumentation,
+                    txn,
+                    &stable_machine_id_string,
+                    None,
+                )
+                .await?
             }
             None => None,
         }
@@ -2729,7 +2780,8 @@ pub async fn create(
         ..Default::default()
     };
     let asn: Option<i64> = if stable_machine_id.machine_type() == MachineType::Dpu {
-        if let Some(asn_pool) = asn_pool {
+        if let Some((pools, instrumentation)) = common_pools {
+            let asn_pool = &pools.ethernet.pool_fnn_asn;
             match crate::resource_pool::allocate(
                 asn_pool,
                 txn,
@@ -2742,6 +2794,7 @@ pub async fn create(
                 Ok(asn) => Some(asn as i64),
                 Err(e) => {
                     crate::resource_pool::emit_best_effort_dpu_asn_allocation_failure(
+                        instrumentation,
                         asn_pool.value_type,
                         &stable_machine_id_string,
                         &e,
@@ -3485,8 +3538,8 @@ pub async fn try_update_controller_state(
 /// `lock_controller_state` locks history retention before the host row and
 /// checks the snapshot used by controller reconciliation. A missing host or stale
 /// version returns `NotApplied(ControllerStateNotCurrent)` without any writes.
-/// Locks remain in the caller's transaction, which must perform its state CAS
-/// before committing related writes. Any instance lock must be acquired first.
+/// Locks remain in the caller's transaction while it records a command handout
+/// or commits a state change. Take any instance lock first.
 pub async fn lock_controller_state(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
@@ -3549,9 +3602,10 @@ pub async fn has_recorded_managed_host_failure(
 /// defer completion. Rejection rolls back the helper's savepoint and releases
 /// locks acquired inside it.
 /// Success retains the owner, host, every host-interface row, and each attached
-/// non-BMC DPU's history and row locks in the caller's transaction. The caller
-/// must perform its guarded state transition before committing. This helper checks
-/// neither firmware evidence nor other readiness and changes no state or history.
+/// non-BMC DPU's history and row locks in the caller's transaction. Record
+/// firmware delivery or commit the completion transition in that transaction.
+/// This helper checks neither firmware evidence nor pending hardware commands
+/// and changes no state or history.
 pub async fn prepare_nic_firmware_completion(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
@@ -3906,6 +3960,7 @@ pub async fn find_dpu_infos(conn: impl DbReader<'_>) -> Result<Vec<DpuInfo>, Dat
 /// a value already owned by this DPU is reused either way.
 pub async fn allocate_loopback_ip_v6(
     common_pools: &CommonPools,
+    instrumentation: &Instrumentation,
     txn: &mut PgConnection,
     owner_id: &str,
     requested_value: Option<Ipv6Addr>,
@@ -3947,7 +4002,7 @@ pub async fn allocate_loopback_ip_v6(
             ),
         ) => {
             crate::resource_pool::emit_allocation_failure(
-                &carbide_instrument::Instrumentation::global(),
+                instrumentation,
                 pool.value_type,
                 owner_id,
                 false,
@@ -3960,7 +4015,7 @@ pub async fn allocate_loopback_ip_v6(
         }
         Err(error) => {
             crate::resource_pool::emit_allocation_failure(
-                &carbide_instrument::Instrumentation::global(),
+                instrumentation,
                 pool.value_type,
                 owner_id,
                 false,
@@ -4894,6 +4949,7 @@ mod test {
     use std::str::FromStr;
     use std::sync::Arc;
 
+    use carbide_instrument::Instrumentation;
     use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
     use carbide_uuid::machine::{
         DpuMachineId, HostMachineId, HostMachineIdSubtypeTrait, MachineId, MachineIdSource,
@@ -9279,11 +9335,11 @@ mod test {
                 (0, usize::from(exhaust_pool)),
                 "{scenario}: verify the pool state before creating the DPU"
             );
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
 
             let (machine, logs) = capture_logs_async(super::create(
                 txn.as_mut(),
-                Some(&common_pools),
+                Some((&common_pools, metrics.instrumentation())),
                 &dpu_id,
                 ManagedHostState::Ready,
                 None,
@@ -9623,6 +9679,7 @@ mod test {
         assert_eq!(
             super::allocate_loopback_ip_v6(
                 &common_pools,
+                &Instrumentation::noop(),
                 txn.as_mut(),
                 &dpu_machine_id.to_string(),
                 None,
@@ -9634,6 +9691,7 @@ mod test {
         assert!(
             super::allocate_loopback_ip_v6(
                 &common_pools,
+                &Instrumentation::noop(),
                 txn.as_mut(),
                 &dpu_machine_id.to_string(),
                 Some("2001:db8::20".parse()?)
@@ -9644,7 +9702,7 @@ mod test {
 
         let dpu = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, &Instrumentation::noop())),
             &dpu_machine_id,
             ManagedHostState::Ready,
             None,
@@ -9662,6 +9720,8 @@ mod test {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let common_pools = common_pools(&pool, Some("2001:db8:1::1/128")).await?;
+        let first = MetricsCapture::owned();
+        let second = MetricsCapture::owned();
         let first_dpu_id =
             MachineId::from_str("fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80")?;
         let second_dpu_id =
@@ -9670,7 +9730,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let first_dpu = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, first.instrumentation())),
             &first_dpu_id,
             ManagedHostState::Ready,
             None,
@@ -9686,6 +9746,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let reused = super::allocate_loopback_ip_v6(
             &common_pools,
+            first.instrumentation(),
             txn.as_mut(),
             &first_dpu_id.to_string(),
             None,
@@ -9700,7 +9761,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let error = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, second.instrumentation())),
             &second_dpu_id,
             ManagedHostState::Ready,
             None,
@@ -9709,6 +9770,16 @@ mod test {
         .await
         .expect_err("a configured but exhausted IPv6 loopback pool must fail DPU creation");
         assert!(matches!(error, crate::DatabaseError::ResourceExhausted(_)));
+        let labels = &[
+            ("operation", "allocate"),
+            ("failure", "exhausted"),
+            ("failure_policy", "required"),
+            ("allocation_mode", "automatic"),
+            ("value_type", "ipv6"),
+        ];
+        let metric = "carbide_resource_pool_lifecycle_failures_total";
+        assert_eq!(first.counter_delta(metric, labels), 0.0);
+        assert_eq!(second.counter_delta(metric, labels), 1.0);
         txn.rollback().await?;
 
         let stats = crate::resource_pool::stats(&pool, LOOPBACK_IP_V6).await?;
@@ -9728,7 +9799,7 @@ mod test {
         let mut txn = pool.txn_begin().await?;
         let dpu = super::create(
             txn.as_mut(),
-            Some(&common_pools),
+            Some((&common_pools, &Instrumentation::noop())),
             &dpu_machine_id,
             ManagedHostState::Ready,
             None,
@@ -9784,6 +9855,7 @@ mod test {
 
         let reused = super::allocate_loopback_ip_v6(
             &common_pools,
+            &Instrumentation::noop(),
             txn.as_mut(),
             &dpu_machine_id.to_string(),
             None,

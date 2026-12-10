@@ -32,15 +32,18 @@ carbide-instrument = { path = "../instrument" }
 carbide-redfish = { path = "../redfish" }
 carbide-secrets = { path = "../secrets", default-features = false }
 carbide-utils = { path = "../utils", default-features = false }
+hex = { workspace = true }
 libredfish = { workspace = true }
 nv-redfish = { features = [
     "accounts",
     "component-integrity",
     "computer-systems",
     "secure-boot",
+    "task-service",
     "update-service",
 ], workspace = true }
 serde_json = { workspace = true }
+tokio = { features = ["fs"], workspace = true }
 
 [dev-dependencies]
 carbide-redfish = { path = "../redfish", features = ["test-support"] }
