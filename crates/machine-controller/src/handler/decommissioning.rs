@@ -744,10 +744,10 @@ pub(super) async fn handle_deconfiguring_dpus(
                     )))
                 }
                 Err(error) => {
-                    let command = bfb_retry_command(dpu)?;
-                    Err(StateHandlerError::ManualInterventionRequired(format!(
-                        "failed to verify vanilla BFB installation on DPU {dpu_id}: {error}\nRetry on the DPU BMC with:\n{command}"
-                    )))
+                    // The cursor no longer describes this log generation. A fresh
+                    // install is the only path with a trustworthy new baseline.
+                    tracing::warn!(%dpu_id, %error, "OBMC console log cursor is invalid; restarting vanilla BFB install");
+                    Ok(transition_dpu(DeconfiguringDpuState::InstallingBfb))
                 }
             }
         }
