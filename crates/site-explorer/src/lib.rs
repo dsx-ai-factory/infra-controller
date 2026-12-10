@@ -1206,6 +1206,7 @@ impl SiteExplorer {
                             &candidate.endpoint,
                             dpu_matches,
                             candidate.host_dpu_policy,
+                            already_ingested_bmc_ips.contains(&candidate.endpoint.address),
                             metrics,
                         )
                         .await
@@ -1492,7 +1493,8 @@ impl SiteExplorer {
         Ok((explored_dpus, explored_hosts, already_ingested_bmc_ips))
     }
 
-    /// Applies the DPU policy and checks whether host ingestion can proceed.
+    /// Checks the DPU policy and whether host ingestion can proceed.
+    /// Only hosts not yet ingested may have their DPU modes changed.
     ///
     /// Returns `None` on the reset/wait paths, handling rate-limited host resets.
     /// A host ready for ingestion may have an empty DPU list.
@@ -1501,13 +1503,16 @@ impl SiteExplorer {
         ep: &ExploredEndpoint,
         matches: HostDpuMatches<'_>,
         host_dpu_policy: HostDpuPolicy,
+        host_is_ingested: bool,
         metrics: &mut SiteExplorationMetrics,
     ) -> Option<Vec<ExploredDpu>> {
         let HostDpuMatches {
             expected_total,
             matched_dpus,
         } = matches;
-        let cfg_status = self.configure_matched_dpus(ep, matched_dpus, metrics).await;
+        let cfg_status = self
+            .configure_matched_dpus(ep, matched_dpus, host_is_ingested, metrics)
+            .await;
 
         if cfg_status.configuration_requests > 0 {
             // A queued `set_nic_mode` only takes effect after a host
@@ -1610,13 +1615,17 @@ impl SiteExplorer {
         &self,
         host_ep: &ExploredEndpoint,
         matched_dpus: Vec<MatchedDpu<'_>>,
+        host_is_ingested: bool,
         metrics: &mut SiteExplorationMetrics,
     ) -> DpuConfigStatus {
         let mut cfg_status = DpuConfigStatus::new();
         for matched_dpu in matched_dpus {
             // Only a successful mode-change request marks the host for reset.
             let mode_check = Some(match matched_dpu.target_operating_mode {
-                Some(target) => self.update_dpu_mode(&matched_dpu, target, metrics).await,
+                Some(target) => {
+                    self.update_dpu_mode(&matched_dpu, target, host_is_ingested, metrics)
+                        .await
+                }
                 None => Ok(true),
             });
 
@@ -1643,7 +1652,7 @@ impl SiteExplorer {
         Ok(())
     }
 
-    /// Sends a mode-setting request when the DPU reports a different current mode.
+    /// Records mode mismatches, configuring DPUs only for uningested hosts.
     ///
     /// Returns `false` after a successful request, `true` when no request is
     /// sent (including an unknown current mode), or an error if the request fails.
@@ -1651,6 +1660,7 @@ impl SiteExplorer {
         &self,
         matched_dpu: &MatchedDpu<'_>,
         target_operating_mode: BlueFieldOperatingMode,
+        host_is_ingested: bool,
         metrics: &mut SiteExplorationMetrics,
     ) -> SiteExplorerResult<bool> {
         let dpu_ep = matched_dpu.endpoint;
@@ -1670,9 +1680,15 @@ impl SiteExplorer {
             bmc_ip_address = %dpu_ep.address,
             %observed,
             ?target_operating_mode,
-            "site explorer found a DPU with a mode that does not match the target; will try to reconfigure"
+            host_is_ingested,
+            "site explorer found a DPU with a mode that does not match the target"
         );
         metrics.increment_dpu_migration_signal(DpuMigrationSignal::ModeMismatchFound);
+        // Managed-host lifecycle operations own subsequent mode changes and resets.
+        // Keep rediscovery observations without staging a change for a later reboot.
+        if host_is_ingested {
+            return Ok(true);
+        }
         let bmc_target_port = self.config.override_target_port.unwrap_or(443);
         let bmc_target_addr = SocketAddr::new(dpu_ep.address, bmc_target_port);
 

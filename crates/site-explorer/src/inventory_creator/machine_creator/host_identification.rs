@@ -287,9 +287,7 @@ impl MachineCreator {
 
         // For `Nic` hosts, don't attach DPUs even if matching
         // discovered some: the operator has declared "treat this host
-        // as zero-DPU". Any DPU hardware has already had `set_nic_mode`
-        // issued by the caller's check-and-configure step if it was in
-        // DPU mode; this cycle we just emit a bare host.
+        // as zero-DPU". Only initial ingestion can request a mode change.
         // For `Ignore` hosts, we should have already returned/continued
         // earlier on after detecting the host policy as such, so
         // this shouldn't fire.
