@@ -4915,11 +4915,14 @@ message MachineHealthHistoriesRequest {
 }
 
 message HealthHistories {
-  // The Health History for each Machine
+  // Health history keyed by the requested resource ID.
   map<string, HealthHistoryRecords> histories = 1;
+  // Present for paged rack history replies. Empty marks the last page.
+  // Absent for full-history replies, including those from older servers.
+  optional string next_page_token = 2;
 }
 
-// A list of health history records, starting by the oldest
+// Health history records in descending record ID order.
 message HealthHistoryRecords {
   repeated HealthHistoryRecord records = 1;
 }
@@ -9923,6 +9926,15 @@ message RackHealthHistoriesRequest {
   google.protobuf.Timestamp start_time = 2;
   // Optional: End time of the range (inclusive) for filtering health history
   google.protobuf.Timestamp end_time = 3;
+  // Zero or omitted returns all matching records. A positive value limits the
+  // total records per page across racks, capped at RuntimeConfig.max_find_by_ids.
+  // Pages are separate reads in descending history record ID order. Retention
+  // may remove older records between requests.
+  uint32 page_size = 4;
+  // Empty on the first page. Copy the preceding next_page_token and keep the
+  // rack IDs and time bounds unchanged. Invalid tokens or a token without a
+  // positive page_size return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
 message DeleteRackRequest {

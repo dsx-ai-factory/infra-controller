@@ -1305,8 +1305,7 @@ pub(super) async fn fetch_rack_health_history(
         .find_rack_health_histories(tonic::Request::new(
             ::rpc::forge::RackHealthHistoriesRequest {
                 rack_ids: vec![rack_id.clone()],
-                start_time: None,
-                end_time: None,
+                ..Default::default()
             },
         ))
         .await
