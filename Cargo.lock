@@ -809,6 +809,7 @@ dependencies = [
  "nv-redfish",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
