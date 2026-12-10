@@ -58,8 +58,8 @@ SuperNIC)
 ## Examples
 
 ```sh
-nico-admin-cli dpa ensure 12345678-1234-5678-90ab-cdef01234567 00:11:22:33:44:55 BlueField3 5e:00.0
-nico-admin-cli dpa ensure 12345678-1234-5678-90ab-cdef01234567 00:11:22:33:44:55 BlueField3 5e:00.0 "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC"
+nico-admin-cli dpa ensure 12345678-1234-5678-90ab-cdef01234567 00:11:22:33:44:55 BlueField3 5e:00.0 svpc
+nico-admin-cli dpa ensure 12345678-1234-5678-90ab-cdef01234567 00:11:22:33:44:55 BlueField3 5e:00.0 svpc "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC"
 ```
 
 ---
