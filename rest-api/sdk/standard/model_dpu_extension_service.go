@@ -36,6 +36,8 @@ type DpuExtensionService struct {
 	DeploymentType DpuExtensionServiceDeploymentType `json:"deploymentType"`
 	// Immutable host-scoped placement for `DemandDriven` Helm services; null for `Baseline` Helm and KubernetesPod services
 	DpuTarget NullableDpuExtensionServiceDpuTarget `json:"dpuTarget"`
+	// Service-facing interface requirements in attachment ordinal order. Reported values can lag configuration changes. An empty array can mean that no interfaces are required or that requirements have not yet been reported. Servers with service VPC support always return this array. Earlier servers can omit the field.
+	ServiceVpcInterfaces []ServiceVpcInterfaceRequirement `json:"serviceVpcInterfaces,omitempty"`
 	// ID for the Site the DPU Extension Service belongs to
 	SiteId string `json:"siteId"`
 	// ID for the Tenant the DPU Extension Service belongs to
@@ -238,6 +240,38 @@ func (o *DpuExtensionService) GetDpuTargetOk() (*DpuExtensionServiceDpuTarget, b
 // SetDpuTarget sets field value
 func (o *DpuExtensionService) SetDpuTarget(v DpuExtensionServiceDpuTarget) {
 	o.DpuTarget.Set(&v)
+}
+
+// GetServiceVpcInterfaces returns the ServiceVpcInterfaces field value if set, zero value otherwise.
+func (o *DpuExtensionService) GetServiceVpcInterfaces() []ServiceVpcInterfaceRequirement {
+	if o == nil || IsNil(o.ServiceVpcInterfaces) {
+		var ret []ServiceVpcInterfaceRequirement
+		return ret
+	}
+	return o.ServiceVpcInterfaces
+}
+
+// GetServiceVpcInterfacesOk returns a tuple with the ServiceVpcInterfaces field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *DpuExtensionService) GetServiceVpcInterfacesOk() ([]ServiceVpcInterfaceRequirement, bool) {
+	if o == nil || IsNil(o.ServiceVpcInterfaces) {
+		return nil, false
+	}
+	return o.ServiceVpcInterfaces, true
+}
+
+// HasServiceVpcInterfaces returns a boolean if a field has been set.
+func (o *DpuExtensionService) HasServiceVpcInterfaces() bool {
+	if o != nil && !IsNil(o.ServiceVpcInterfaces) {
+		return true
+	}
+
+	return false
+}
+
+// SetServiceVpcInterfaces gets a reference to the given []ServiceVpcInterfaceRequirement and assigns it to the ServiceVpcInterfaces field.
+func (o *DpuExtensionService) SetServiceVpcInterfaces(v []ServiceVpcInterfaceRequirement) {
+	o.ServiceVpcInterfaces = v
 }
 
 // GetSiteId returns the SiteId field value
@@ -477,6 +511,9 @@ func (o DpuExtensionService) ToMap() (map[string]interface{}, error) {
 	toSerialize["serviceType"] = o.ServiceType
 	toSerialize["deploymentType"] = o.DeploymentType
 	toSerialize["dpuTarget"] = o.DpuTarget.Get()
+	if !IsNil(o.ServiceVpcInterfaces) {
+		toSerialize["serviceVpcInterfaces"] = o.ServiceVpcInterfaces
+	}
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["tenantId"] = o.TenantId
 	toSerialize["version"] = o.Version.Get()

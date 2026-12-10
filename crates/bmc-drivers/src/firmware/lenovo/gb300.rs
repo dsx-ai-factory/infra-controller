@@ -12,9 +12,10 @@ use nv_redfish::core::Bmc;
 use crate::firmware::standard::StandardFirmware;
 use crate::firmware::support::RedfishFirmwareExt as _;
 
-/// Lenovo GB300 AMI: a BMC image goes to the `HttpPushUri`, the only update
-/// path verified on this platform, even where `MultipartHttpPushUri` is also
-/// advertised. Other images are unsupported.
+/// Lenovo GB300 AMI: a BMC image, or one that names its own target, goes to
+/// the `HttpPushUri`, the only update path verified on this platform, even
+/// where `MultipartHttpPushUri` is also advertised. The push carries no
+/// target, so other images are unsupported.
 pub(crate) struct Gb300Firmware;
 
 #[async_trait]
@@ -28,7 +29,10 @@ impl<B: Bmc> Firmware<B> for Gb300Firmware {
         cx: &OpCx<'_, B>,
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
-        if upload.component != FirmwareComponent::Bmc {
+        if !matches!(
+            upload.component,
+            FirmwareComponent::Bmc | FirmwareComponent::Unknown
+        ) {
             return Err(PlatformError::Unsupported);
         }
         let service = cx.http_push_update_service().await?;
@@ -79,36 +83,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bmc_image_is_pushed_raw_to_the_http_push_uri() {
-        let bmc = fixture(json!({
-            "@odata.id": UPDATE_SERVICE,
-            "Id": "UpdateService",
-            "Name": "Update Service",
-            "HttpPushUri": UPDATE_SERVICE,
-            "MultipartHttpPushUri": "/redfish/v1/UpdateService/upload",
-        }))
-        .build()
-        .await;
-        let cx = bmc.cx().await;
-
-        let outcome = Gb300Firmware
-            .multipart_update(&cx, upload(FirmwareComponent::Bmc))
-            .await;
-
-        assert_eq!(
-            outcome,
-            Ok(DriverOutcome::accepted(OperationReference::RedfishTask {
-                uri: "/redfish/v1/TaskService/Tasks/7".to_string().into(),
-                retry_after_seconds: None,
-                task: None,
+    async fn untargeted_images_are_pushed_raw_to_the_http_push_uri() {
+        for (scenario, component) in [
+            ("a BMC image", FirmwareComponent::Bmc),
+            (
+                "an image that names its own target",
+                FirmwareComponent::Unknown,
+            ),
+        ] {
+            let bmc = fixture(json!({
+                "@odata.id": UPDATE_SERVICE,
+                "Id": "UpdateService",
+                "Name": "Update Service",
+                "HttpPushUri": UPDATE_SERVICE,
+                "MultipartHttpPushUri": "/redfish/v1/UpdateService/upload",
             }))
-        );
-        let writes = bmc.writes();
-        let pushed: Vec<_> = writes
-            .iter()
-            .map(|request| (path(request), request.body.as_slice()))
-            .collect();
-        assert_eq!(pushed, [(UPDATE_SERVICE, IMAGE)]);
+            .build()
+            .await;
+            let cx = bmc.cx().await;
+
+            let outcome = Gb300Firmware.multipart_update(&cx, upload(component)).await;
+
+            assert_eq!(
+                outcome,
+                Ok(DriverOutcome::accepted(OperationReference::RedfishTask {
+                    uri: "/redfish/v1/TaskService/Tasks/7".to_string().into(),
+                    retry_after_seconds: None,
+                    task: None,
+                })),
+                "{scenario}"
+            );
+            let writes = bmc.writes();
+            let pushed: Vec<_> = writes
+                .iter()
+                .map(|request| (path(request), request.body.as_slice()))
+                .collect();
+            assert_eq!(pushed, [(UPDATE_SERVICE, IMAGE)], "{scenario}");
+        }
     }
 
     #[tokio::test]

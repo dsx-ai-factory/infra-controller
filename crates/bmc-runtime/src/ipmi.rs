@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bmc_platform::{IpmiOps, PlatformError};
+use bmc_platform::{IpmiOps, PlatformError, UnreachableCause};
 use carbide_ipmi::IPMITool;
 use carbide_secrets::credentials::{CredentialKey, Credentials};
 
@@ -71,9 +71,9 @@ impl EndpointIpmiOps {
         self
     }
 
-    /// Logs why `operation` failed, which `Unreachable` cannot carry. The
-    /// password reaches `ipmitool` through its environment, so the error holds
-    /// no credential.
+    /// Logs why `operation` failed and carries it in the error. The password
+    /// reaches `ipmitool` through its environment, so the error holds no
+    /// credential.
     fn unreachable(&self, operation: &'static str, error: &impl Display) -> PlatformError {
         tracing::warn!(
             bmc = %self.address,
@@ -81,7 +81,10 @@ impl EndpointIpmiOps {
             error = %format_args!("{error:#}"),
             "IPMI command failed"
         );
-        PlatformError::Unreachable
+        PlatformError::Unreachable {
+            cause: UnreachableCause::Other,
+            message: format!("{operation}: {error:#}"),
+        }
     }
 }
 
@@ -180,7 +183,14 @@ mod tests {
                 }
             })
             .await;
-            assert_eq!(result, Err(PlatformError::Unreachable), "{operation}");
+            assert_eq!(
+                result,
+                Err(PlatformError::Unreachable {
+                    cause: UnreachableCause::Other,
+                    message: format!("{operation}: {cause}"),
+                }),
+                "{operation}"
+            );
             let log = logs
                 .iter()
                 .find(|log| log.message == "IPMI command failed")

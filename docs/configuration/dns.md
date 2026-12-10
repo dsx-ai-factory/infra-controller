@@ -1,4 +1,4 @@
-# DNS <Badge intent="info">v2.0</Badge>
+# DNS
 
 NICo answers DNS for everything it manages. Records are never authored by hand: they derive from the machine, BMC, and instance inventory in the `nico-api` database, appear when an interface or instance gains an address, and disappear when it loses one. This page covers the names NICo serves, site zones and per-segment subdomains, reverse (PTR) resolution, and IPv6 Service configuration. For the overall DNS deployment, including the recursive resolver and fixed infrastructure service names, refer to [IP and Network Configuration](../provisioning/ip-and-network-configuration.md#3-dns-configuration).
 

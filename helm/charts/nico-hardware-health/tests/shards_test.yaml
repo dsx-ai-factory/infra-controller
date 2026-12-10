@@ -1,0 +1,167 @@
+suite: hardware-health shards
+templates:
+  - templates/deployment.yaml
+  - templates/statefulset.yaml
+tests:
+  - it: renders only the Deployment and rejects nothing new when shards is null
+    set:
+      shards: null
+      replicas: 2
+      env.CARBIDE_HEALTH__SHARDS_COUNT: "1"
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: templates/deployment.yaml
+      - isKind:
+          of: Deployment
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.replicas
+          value: 2
+        template: templates/deployment.yaml
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'NICO_HEALTH__SHARD'
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_NAME
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+          any: true
+        template: templates/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/statefulset.yaml
+
+  - it: renders a StatefulSet with one pod per shard in place of the Deployment
+    set:
+      shards: 3
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/deployment.yaml
+      - isKind:
+          of: StatefulSet
+        template: templates/statefulset.yaml
+      - equal:
+          path: spec.replicas
+          value: 3
+        template: templates/statefulset.yaml
+      - equal:
+          path: spec.serviceName
+          value: nico-hardware-health
+        template: templates/statefulset.yaml
+      - equal:
+          path: spec.podManagementPolicy
+          value: Parallel
+        template: templates/statefulset.yaml
+      - notExists:
+          path: spec.strategy
+        template: templates/statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+            value: "3"
+        template: templates/statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        template: templates/statefulset.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'cannot set the shard" >&2\n\s+exit 1'
+        template: templates/statefulset.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'export NICO_HEALTH__SHARD="\$\{POD_NAME##\*-\}"'
+        template: templates/statefulset.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'export CARBIDE_HEALTH__SHARD="\$\{POD_NAME##\*-\}"'
+        template: templates/statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARDS_COUNT
+            value: "3"
+        template: templates/statefulset.yaml
+
+  - it: accepts a quoted whole number
+    set:
+      shards: "2"
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 2
+        template: templates/statefulset.yaml
+
+  - it: rejects zero at render time instead of falling back to one shard
+    template: templates/deployment.yaml
+    set:
+      shards: 0
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: shards (0) must be a whole number of 1 or more"
+
+  - it: rejects a whole number too large to convert instead of rendering no workload
+    template: templates/deployment.yaml
+    set:
+      shards: "99999999999999999999"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: shards (99999999999999999999) must be a whole number of 1 or more"
+
+  - it: rejects a shard count above the StatefulSet replica limit
+    template: templates/deployment.yaml
+    set:
+      shards: "2147483648"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: shards (2147483648) exceeds the StatefulSet replica limit of 2147483647"
+
+  - it: rejects replicas above 1 together with shards
+    template: templates/deployment.yaml
+    set:
+      shards: 2
+      replicas: 2
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: replicas (2) must be 1 when shards (2) is above 1, the chart runs one pod per shard"
+
+  - it: rejects a chart-managed shard variable in env together with shards
+    template: templates/deployment.yaml
+    set:
+      shards: 2
+      env.CARBIDE_HEALTH__SHARDS_COUNT: "2"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: env.CARBIDE_HEALTH__SHARDS_COUNT must not be set when shards (2) is above 1, the chart sets the shard variables"
+
+  - it: rejects a mixed-case spelling of a chart-managed shard setting
+    template: templates/deployment.yaml
+    set:
+      shards: 3
+      env.NICO_HEALTH__shards_count: "4"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: env.NICO_HEALTH__shards_count must not be set when shards (3) is above 1, the chart sets the shard variables"
+
+  - it: keeps the termination grace period check with shards
+    template: templates/deployment.yaml
+    set:
+      shards: 2
+      terminationGracePeriodSeconds: 20
+    asserts:
+      - failedTemplate:
+          errorMessage: terminationGracePeriodSeconds (20) must exceed hardware-health's shutdown_timeout (20s)

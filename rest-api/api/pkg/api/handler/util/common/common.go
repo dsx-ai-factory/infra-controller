@@ -1239,21 +1239,31 @@ func GetAllocationResourceTypeMaps(ctx context.Context, logger zerolog.Logger, d
 	return alcsInstanceTypeMap, alcsIPBlockMap, nil
 }
 
-func TerminateWorkflowOnTimeOut(echoCtx echo.Context, logger zerolog.Logger, temporalClient tclient.Client, workflowID string, originalError error, objectType string, workflowName string) error {
-	return TerminateWorkflowOnTimeOutError(logger, temporalClient, workflowID, originalError, objectType, workflowName).Send(echoCtx)
+// TerminateWorkflowOnTimeOut attempts timeout cleanup and sends the resulting error response.
+// An optional runID selects the observed execution; omission retains ID-only cleanup.
+func TerminateWorkflowOnTimeOut(echoCtx echo.Context, logger zerolog.Logger, temporalClient tclient.Client, workflowID string, originalError error, objectType string, workflowName string, runID ...string) error {
+	return TerminateWorkflowOnTimeOutError(logger, temporalClient, workflowID, originalError, objectType, workflowName, runID...).Send(echoCtx)
 }
 
 // TerminateWorkflowOnTimeOutError performs the existing timeout cleanup without
 // sending a response, so callers can classify recovery after the DB tx unwinds.
-func TerminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclient.Client, workflowID string, originalError error, objectType string, workflowName string) *cutil.APIError {
+// An optional runID targets the observed execution; omission retains cleanup
+// of the current execution for existing callers.
+func TerminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclient.Client, workflowID string, originalError error, objectType string, workflowName string, runID ...string) *cutil.APIError {
 	logger.Error().Err(originalError).Msgf("failed to perform %s for %s - timeout occurred executing workflow on Site.", workflowName, objectType)
 
 	// Create a new context deadline
 	newctx, newcancel := context.WithTimeout(context.Background(), cutil.WorkflowContextNewAfterTimeout)
 	defer newcancel()
 
+	// Preserve current-execution cleanup for existing callers that omit a run ID.
+	targetRunID := ""
+	if len(runID) > 0 {
+		targetRunID = runID[0]
+	}
+
 	// Initiate termination workflow
-	serr := temporalClient.TerminateWorkflow(newctx, workflowID, "", fmt.Sprintf("timeout occurred executing %s workflow for %s", workflowName, objectType))
+	serr := temporalClient.TerminateWorkflow(newctx, workflowID, targetRunID, fmt.Sprintf("timeout occurred executing %s workflow for %s", workflowName, objectType))
 	if serr != nil {
 		logger.Error().Err(serr).Msgf("failed to execute terminate Temporal workflow for %s %s workflow", objectType, workflowName)
 		return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to terminate synchronous %s %s workflow after timeout, Cloud and Site data may be de-synced: %s", objectType, workflowName, serr), nil)

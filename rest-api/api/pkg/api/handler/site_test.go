@@ -1412,12 +1412,29 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 	}
 }
 
+func assertSiteRegistrationToken(t *testing.T, apiSite *model.APISite, site *cdbm.Site, wantVisible bool) {
+	t.Helper()
+	require.NotNil(t, site.RegistrationToken)
+	require.NotNil(t, site.RegistrationTokenExpiration)
+	require.NotNil(t, apiSite)
+	assert.Equal(t, site.ID.String(), apiSite.ID)
+	if wantVisible {
+		assert.Equal(t, site.RegistrationToken, apiSite.RegistrationToken)
+		require.NotNil(t, apiSite.RegistrationTokenExpiration)
+		assert.True(t, site.RegistrationTokenExpiration.Equal(*apiSite.RegistrationTokenExpiration))
+	} else {
+		assert.Nil(t, apiSite.RegistrationToken)
+		assert.Nil(t, apiSite.RegistrationTokenExpiration)
+	}
+}
+
 func TestGetSiteHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testSiteInitDB(t)
 	defer dbSession.Close()
 
 	testSiteSetupSchema(t, dbSession)
+	require.NoError(t, dbSession.DB.ResetModel(ctx, (*cdbm.TenantAccount)(nil)))
 
 	ipOrg := "test-provider-org"
 	ipRoles := []string{authz.ProviderAdminRole}
@@ -1490,6 +1507,13 @@ func TestGetSiteHandler_Handle(t *testing.T) {
 	testSiteBuildAllocation(t, dbSession, st2, mtn, "test-mixed-allocation", ipu2)
 	common.TestBuildTenantSite(t, dbSession, mtn, st2, ipu2)
 
+	dualOrg := "site-token-dual-role"
+	dualUser := common.TestBuildUser(t, dbSession, "site-token-dual-reader", dualOrg, []string{authz.ProviderViewerRole, authz.TenantAdminRole})
+	dualProvider := common.TestBuildInfrastructureProvider(t, dbSession, "dual-provider", dualOrg, dualUser)
+	dualSite := testSiteBuildSite(t, dbSession, dualProvider, "dual-site", cdbm.SiteStatusRegistered, dualUser, nil, nil, nil)
+	dualTenant := common.TestBuildTenant(t, dbSession, "dual-tenant", dualOrg, dualUser)
+	common.TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, sip, &dualTenant.ID, dualOrg, cdbm.TenantAccountStatusReady, dualUser)
+
 	// Setup echo server/context
 	e := echo.New()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1523,7 +1547,52 @@ func TestGetSiteHandler_Handle(t *testing.T) {
 		wantErr               bool
 		verifyIncludeRelation bool
 		verifyChildSpanner    bool
+		wantToken             *bool
 	}{
+		{
+			name:   "site owner sees registration token and expiration",
+			fields: fields{dbSession: dbSession, cfg: cfg},
+			args: args{
+				org:  ipOrg,
+				user: ipu,
+				site: st,
+			},
+			wantRespCode: http.StatusOK,
+			wantToken:    cutil.GetPtr(true),
+		},
+		{
+			name:   "privileged tenant sees null registration token and expiration",
+			fields: fields{dbSession: dbSession, cfg: cfg},
+			args: args{
+				org:  tnOrg3,
+				user: tnu3,
+				site: st,
+			},
+			wantRespCode: http.StatusOK,
+			wantToken:    cutil.GetPtr(false),
+		},
+		{
+			name:   "dual-role caller sees registration token and expiration for owned site",
+			fields: fields{dbSession: dbSession, cfg: cfg},
+			args: args{
+				org:  dualOrg,
+				user: dualUser,
+				site: dualSite,
+			},
+			wantRespCode: http.StatusOK,
+			wantToken:    cutil.GetPtr(true),
+		},
+		{
+			name:   "dual-role caller sees null registration token and expiration for tenant site",
+			fields: fields{dbSession: dbSession, cfg: cfg},
+			args: args{
+				org:  dualOrg,
+				user: dualUser,
+				site: ss,
+			},
+			wantRespCode: http.StatusOK,
+			wantToken:    cutil.GetPtr(false),
+		},
 		{
 			name: "test Site retrieval by Provider Admin success",
 			fields: fields{
@@ -1750,6 +1819,10 @@ func TestGetSiteHandler_Handle(t *testing.T) {
 				t.Fatal(serr)
 			}
 
+			if tt.wantToken != nil {
+				assertSiteRegistrationToken(t, rst, tt.args.site, *tt.wantToken)
+			}
+
 			assert.Equal(t, rst.ID, tt.args.site.ID.String())
 			assert.Equal(t, rst.Name, tt.args.site.Name)
 			assert.Equal(t, *rst.Description, *st.Description)
@@ -1907,6 +1980,15 @@ func TestGetAllSiteHandler_Handle(t *testing.T) {
 	_, updateErr = stDAO.Update(ctx, nil, cdbm.SiteUpdateInput{Config: &cdbm.SiteConfigUpdateInput{NativeNetworking: cutil.GetPtr(true), NetworkSecurityGroup: cutil.GetPtr(true), NVLinkPartition: cutil.GetPtr(true), Flow: cutil.GetPtr(true)}, SiteID: sts[5].ID})
 	require.NoError(t, updateErr)
 
+	dualOrg := "site-token-dual-role"
+	dualUser := common.TestBuildUser(t, dbSession, "site-token-dual-reader", dualOrg, []string{authz.ProviderViewerRole, authz.TenantAdminRole})
+	dualProvider := common.TestBuildInfrastructureProvider(t, dbSession, "dual-provider", dualOrg, dualUser)
+	dualSite := testSiteBuildSite(t, dbSession, dualProvider, "dual-site", cdbm.SiteStatusRegistered, dualUser, nil, nil, nil)
+	dualTenant := common.TestBuildTenant(t, dbSession, "dual-tenant", dualOrg, dualUser)
+	common.TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, sip, &dualTenant.ID, dualOrg, cdbm.TenantAccountStatusReady, dualUser)
+	common.TestBuildStatusDetail(t, dbSession, dualSite.ID.String(), cdbm.SiteStatusPending, nil)
+	common.TestBuildStatusDetail(t, dbSession, dualSite.ID.String(), cdbm.SiteStatusRegistered, nil)
+
 	// Setup echo server/context
 	e := echo.New()
 
@@ -1945,7 +2027,45 @@ func TestGetAllSiteHandler_Handle(t *testing.T) {
 		wantGpuStats           map[string]int
 		verifyTenantAttributes bool
 		verifyChildSpanner     bool
+		tokenSites             []*cdbm.Site
 	}{
+		{
+			name:   "site owner sees registration token and expiration",
+			fields: fields{dbSession: dbSession, cfg: cfg},
+			args: args{
+				org:   ipOrg2,
+				user:  ipu2,
+				query: url.Values{"query": []string{stdemo2.Name}},
+			},
+			wantRespCode:   http.StatusOK,
+			wantCount:      1,
+			wantTotalCount: 1,
+			tokenSites:     []*cdbm.Site{stdemo2},
+		},
+		{
+			name:   "privileged tenant sees null registration token and expiration",
+			fields: fields{dbSession: dbSession, cfg: cfg},
+			args: args{
+				org:  blockedTnOrg,
+				user: blockedTnu,
+			},
+			wantRespCode:   http.StatusOK,
+			wantCount:      1,
+			wantTotalCount: 1,
+			tokenSites:     []*cdbm.Site{stdemo2},
+		},
+		{
+			name:   "dual-role caller sees registration token and expiration only for owned site",
+			fields: fields{dbSession: dbSession, cfg: cfg},
+			args: args{
+				org:  dualOrg,
+				user: dualUser,
+			},
+			wantRespCode:   http.StatusOK,
+			wantCount:      2,
+			wantTotalCount: 2,
+			tokenSites:     []*cdbm.Site{dualSite, ss},
+		},
 		{
 			name: "get all Sites by Provider admin success",
 			fields: fields{
@@ -2535,6 +2655,17 @@ func TestGetAllSiteHandler_Handle(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.wantCount, len(resp))
+
+			if tt.tokenSites != nil {
+				apiSites := make(map[string]*model.APISite, len(resp))
+				for i := range resp {
+					apiSites[resp[i].ID] = &resp[i]
+				}
+				require.Len(t, apiSites, len(tt.tokenSites))
+				for _, site := range tt.tokenSites {
+					assertSiteRegistrationToken(t, apiSites[site.ID.String()], site, site.Org == tt.args.org)
+				}
+			}
 
 			if tt.wantFirstEntry != nil {
 				assert.Equal(t, tt.wantFirstEntry.Name, resp[0].Name)

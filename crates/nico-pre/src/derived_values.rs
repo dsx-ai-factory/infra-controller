@@ -224,20 +224,24 @@ pub(crate) fn derive(sd: &SiteDef, control_plane_dpu: bool) -> Derived {
         addresses: addresses(prefix),
     };
     let s = &n.segments;
-    let mut segments = vec![
-        seg(
-            "admin".into(),
-            &s.admin.prefix,
-            s.admin.gateway,
-            s.admin.mtu,
-        ),
-        seg(
-            "controlPlaneOob".into(),
-            &s.control_plane_oob.prefix,
-            s.control_plane_oob.gateway,
-            s.control_plane_oob.mtu,
-        ),
-    ];
+    let mut segments = vec![seg(
+        "admin".into(),
+        &s.admin.prefix,
+        s.admin.gateway,
+        s.admin.mtu,
+    )];
+    segments.extend(
+        s.control_plane_oob_labelled()
+            .into_iter()
+            .map(|(suffix, o)| {
+                seg(
+                    format!("controlPlaneOob{suffix}"),
+                    &o.prefix,
+                    o.gateway,
+                    o.mtu,
+                )
+            }),
+    );
     segments.extend(s.managed_host_bmc.iter().map(|b| {
         seg(
             format!("managedHostBmc {}", b.switch_name),
@@ -438,6 +442,41 @@ mod tests {
     use crate::fixture::Example;
     use crate::harness::Ctx;
     use crate::register::Register;
+
+    /// A site with several control-plane OOB segments lists each, named by its prefix; one
+    /// segment keeps the name `controlPlaneOob`.
+    #[test]
+    fn control_plane_oob_segments_are_named_by_prefix_when_there_are_several() {
+        let names = |ex: &Example| {
+            let sd = crate::sitedef::load(&ex.path("site-def.yaml")).expect("loads");
+            derive(&sd, true)
+                .segments
+                .into_iter()
+                .filter(|s| s.name.starts_with("controlPlaneOob"))
+                .map(|s| (s.name, s.prefix))
+                .collect::<Vec<_>>()
+        };
+        let one = Example::new();
+        assert_eq!(
+            names(&one),
+            [("controlPlaneOob".to_string(), "10.10.248.48/28".to_string())]
+        );
+        let two = Example::new();
+        two.splice("site-def.yaml", "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]", "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]");
+        assert_eq!(
+            names(&two),
+            [
+                (
+                    "controlPlaneOob[10.10.248.48/28]".to_string(),
+                    "10.10.248.48/28".to_string()
+                ),
+                (
+                    "controlPlaneOob[10.10.249.48/28]".to_string(),
+                    "10.10.249.48/28".to_string()
+                ),
+            ]
+        );
+    }
 
     /// The values for the example copy `ex`, and what `check` observes on the same copy.
     fn derive_and_observe(ex: &Example, check: &str) -> (Derived, String) {

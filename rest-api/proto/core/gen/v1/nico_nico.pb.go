@@ -513,12 +513,11 @@ func (JwksKind) EnumDescriptor() ([]byte, []int) {
 	return file_nico_nico_proto_rawDescGZIP(), []int{7}
 }
 
-// Determines machine ingestion state in relation to the power on gate
+// Reports machine ingestion state relative to ingestion and power-on permission.
 // NotDiscovered - the machine has not been discovered.
-// WaitingForIngestion - the machine is stuck at the gate, will not be powered on yet.
+// WaitingForIngestion - the BMC was discovered and pause_ingestion_and_poweron is true.
+// IngestionMachineNotCreated - the BMC was discovered and pause_ingestion_and_poweron is false, but the host has not been created.
 // IngestionMachineCreated - the machine is past the gate and has been ingested.
-// IngestionMachineNotCreated - the machine is past the gate, but the entry
-// in the DB hasn't been created yet.
 type MachineIngestionState int32
 
 const (
@@ -20367,7 +20366,7 @@ type ExpectedRackGroupMember struct {
 	Manufacturer string `protobuf:"bytes,2,opt,name=manufacturer,proto3" json:"manufacturer,omitempty"`
 	// Non-blank external inventory identifier.
 	Id string `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
-	// Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+	// Optional rack-unit (U) position. Zero is valid.
 	Position      *uint32 `protobuf:"varint,5,opt,name=position,proto3,oneof" json:"position,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -24584,8 +24583,12 @@ type Instance struct {
 	// Current version of the extension service configuration that is applied on the instance
 	DpuExtensionServiceVersion string `protobuf:"bytes,205,opt,name=dpu_extension_service_version,json=dpuExtensionServiceVersion,proto3" json:"dpu_extension_service_version,omitempty"`
 	NvlinkConfigVersion        string `protobuf:"bytes,206,opt,name=nvlink_config_version,json=nvlinkConfigVersion,proto3" json:"nvlink_config_version,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// Version of the desired SPX configuration of the instance. It advances when
+	// the SPX configuration changes, before the change is applied;
+	// status.spx_status.configs_synced reports whether it has been applied.
+	SpxConfigVersion string `protobuf:"bytes,207,opt,name=spx_config_version,json=spxConfigVersion,proto3" json:"spx_config_version,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Instance) Reset() {
@@ -24698,6 +24701,13 @@ func (x *Instance) GetDpuExtensionServiceVersion() string {
 func (x *Instance) GetNvlinkConfigVersion() string {
 	if x != nil {
 		return x.NvlinkConfigVersion
+	}
+	return ""
+}
+
+func (x *Instance) GetSpxConfigVersion() string {
+	if x != nil {
+		return x.SpxConfigVersion
 	}
 	return ""
 }
@@ -84161,9 +84171,13 @@ func (*ForgeAgentControlResponse_MlxDeviceLockdown_Unlock) isForgeAgentControlRe
 }
 
 // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-// The report has no correlation token. Core keeps it only when the report's
-// own timestamp is at least as new as the stored inventory, and acknowledges
-// an older report without replacing that inventory.
+// The report has no correlation token. A confirmed empty inventory is accepted
+// only if Scout collected it strictly after the current request's cutoff and
+// Core is still requesting inventory. Core can advance the cutoff after
+// activation when it needs another collection.
+// Eligible collection times are compared at the database's
+// microsecond precision. An older report is acknowledged without replacing the
+// stored inventory; equal times may replace it.
 type ForgeAgentControlResponse_MlxDeviceInfoReport struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -86599,7 +86613,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x0econfigs_synced\x18e \x01(\x0e2\x10.forge.SyncStateR\rconfigsSynced\"\x92\x01\n" +
 	"\x14InstanceNVLinkStatus\x12A\n" +
 	"\fgpu_statuses\x18\x01 \x03(\v2\x1e.forge.InstanceNVLinkGpuStatusR\vgpuStatuses\x127\n" +
-	"\x0econfigs_synced\x18e \x01(\x0e2\x10.forge.SyncStateR\rconfigsSynced\"\x86\x05\n" +
+	"\x0econfigs_synced\x18e \x01(\x0e2\x10.forge.SyncStateR\rconfigsSynced\"\xb5\x05\n" +
 	"\bInstance\x12\"\n" +
 	"\x02id\x18\x01 \x01(\v2\x12.common.InstanceIdR\x02id\x120\n" +
 	"\n" +
@@ -86613,7 +86627,8 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x11ib_config_version\x18\xca\x01 \x01(\tR\x0fibConfigVersion\x12&\n" +
 	"\x0econfig_version\x18\xcb\x01 \x01(\tR\rconfigVersion\x12B\n" +
 	"\x1ddpu_extension_service_version\x18\xcd\x01 \x01(\tR\x1adpuExtensionServiceVersion\x123\n" +
-	"\x15nvlink_config_version\x18\xce\x01 \x01(\tR\x13nvlinkConfigVersionB\x13\n" +
+	"\x15nvlink_config_version\x18\xce\x01 \x01(\tR\x13nvlinkConfigVersion\x12-\n" +
+	"\x12spx_config_version\x18\xcf\x01 \x01(\tR\x10spxConfigVersionB\x13\n" +
 	"\x11_instance_type_idB\x15\n" +
 	"\x13_tpm_ek_certificateJ\x06\b\xcc\x01\x10\xcd\x01\"\xee\x02\n" +
 	"\x14InstanceUpdateStatus\x12:\n" +
