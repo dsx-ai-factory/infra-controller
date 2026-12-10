@@ -1478,20 +1478,6 @@ fn machine_setup_status<B: Bmc>(
         }
 
         hw::HwType::Lpx => {
-            let masks = explored_system.bios.as_ref().and_then(|bios| {
-                Some((
-                    u32::try_from(bios.attribute("OpRomRpDisMask_low")?.integer_value()?).ok()?,
-                    u32::try_from(bios.attribute("OpRomRpDisMask_high")?.integer_value()?).ok()?,
-                ))
-            });
-            // A boot entry can remain visible while the boot NIC's option ROM is disabled.
-            if !masks.is_some_and(|(low, high)| (low != 0 || high != 0) && low & (1 << 16) == 0) {
-                diffs.push(MachineSetupDiff {
-                    key: "NicOptionRom".to_string(),
-                    expected: "enabled for CX9/BF network boot".to_string(),
-                    actual: "disabled or unavailable".to_string(),
-                });
-            }
             if explored_system
                 .secure_boot_status()
                 .is_ok_and(|s| s.is_some_and(|s| s.is_enabled))
