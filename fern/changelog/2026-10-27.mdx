@@ -227,3 +227,15 @@ A namespace quota on limits must allow `1000m` CPU and `1Gi` memory for each Sit
 #### Resource limits and GOMEMLIMIT
 
 The `nico-rest-site-agent` Helm chart now defaults each Site Agent pod to limits of `1000m` CPU and `1Gi` memory, where it set `500m` and `512Mi`. Requests stay at `100m` CPU and `128Mi` memory. The chart also sets `GOMEMLIMIT` in the Site Agent ConfigMap to 85 percent of `resources.limits.memory`, `870MiB` at the default, when that limit is a whole number of `Mi` or `Gi`. To replace the derived value, set `envConfig.GOMEMLIMIT` to a quoted string, such as `"1500MiB"`, or `"off"` for no limit. A value that is neither a string nor `null` fails the chart render. Refer to [Site Agent resources and sizing](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#site-agent-resources-and-sizing) for the full rule.
+
+#### Temporal worker bounds
+
+The Site Agent now sets the poller counts and the activity limit of its Temporal worker. Before this change it used the Temporal SDK defaults. Each Site Agent pod now holds up to 10 activity task and 10 workflow task long polls to Temporal, where it held 2 and 2, and runs at most 128 activities at once, where the limit was 1000. The activity limit caps concurrency and does not bound memory.
+
+Three environment variables change these values. The Site Agent reads them once at startup and exits on a value that is not an integer or is outside its range. With the `nico-rest-site-agent` Helm chart, set them under `envConfig`. Refer to [Optional environment variables](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#optional-environment-variables).
+
+| Environment variable | Default | Range |
+| --- | --- | --- |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS` | `10` | `1` to `20` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS` | `10` | `2` to `20` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE` | `128` | `1` to `1000` |

@@ -130,3 +130,12 @@ envConfig:
   TEMPORAL_INVENTORY_SCHEDULE: "@every 3m"
   TEMPORAL_CERT_PATH: "/etc/temporal-certs"
   TEMPORAL_CERT: "temporal-client-site-agent-certs"
+  # Temporal worker tuning, per pod. The chart sets none of these, so the Site Agent
+  # defaults apply. The Site Agent reads them once at startup and exits on a value
+  # that is not an integer in the stated range.
+  # Concurrent activity task pollers, 1 to 20. Default 10.
+  # TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS: "10"
+  # Concurrent workflow task pollers, 2 to 20. Default 10.
+  # TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS: "10"
+  # Activities one pod runs at once, 1 to 1000. Default 128.
+  # TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE: "128"

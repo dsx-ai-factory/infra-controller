@@ -995,6 +995,18 @@ Each agent pod also reports its own bootstrap, Temporal, and Core gRPC state as 
 | `TEMPORAL_CERT_PATH` | `/etc/temporal-certs` | Path to mounted Temporal TLS certs |
 | `BOOTSTRAP_SECRET_NAME` | `site-registration` | Name of the registration Secret mounted at `/etc/sitereg`. When Cloud rotates the Temporal certificate, the Site Agent writes the new OTP to this Secret's `otp` key. The binary falls back to `bootstrap-info` when it is unset |
 
+### Optional environment variables
+
+The base ConfigMap does not set the variables in this table, so the Site Agent uses its built-in defaults. To change one, add it to the `nico-rest-site-agent-config` ConfigMap. The `nico-rest-site-agent` Helm chart sets none of them either. With the chart, set `envConfig.<NAME>`, which the chart renders into that ConfigMap.
+
+Each value is an integer and applies to one Site Agent pod. The Site Agent reads it once at startup, so a change takes effect when the pod restarts. Changing the ConfigMap does not restart the pods. An unset or empty variable uses the default. Zero is outside every range, and no value is clamped. A value that is not an integer stops the Site Agent at startup with `error loading config, <NAME> "<value>" is not a valid integer`, even when the flag is set. A `TEMPORAL_WORKER_*` value outside its range, from the variable or the flag, stops it with `error loading config, <NAME> (flag -<flag>) <value> must be between <minimum> and <maximum>`. The flag named in each row overrides the environment variable.
+
+| Variable | Binary default | Range | Description |
+|---|---|---|---|
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS` | `10` | `1` to `20` | Maximum number of activity task pollers the Temporal worker runs. Each poller holds one long poll to Temporal. Flag: `-temporalWorkerMaxConcurrentActivityPollers` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS` | `10` | `2` to `20` | Maximum number of workflow task pollers the Temporal worker runs. Each poller holds one long poll to Temporal. The minimum is `2` because the Temporal SDK rejects `1`. Flag: `-temporalWorkerMaxConcurrentWorkflowTaskPollers` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE` | `128` | `1` to `1000` | Maximum number of activities the Temporal worker runs at once. It caps concurrency and does not bound memory. Flag: `-temporalWorkerMaxConcurrentActivityExecutionSize` |
+
 ### Site Agent resources and sizing
 
 The `nico-rest-site-agent` Helm chart defaults each Site Agent pod to requests of `100m` CPU and `128Mi` memory and limits of `1000m` CPU and `1Gi` memory, under `resources`. The chart sets `GOMEMLIMIT` in the Site Agent ConfigMap to 85 percent of `resources.limits.memory`, rounded down to whole MiB. It sets none when that limit is absent, when it is not a whole number of `Mi` or `Gi` with at most nine digits, such as `1.5Gi` or `2G`, or when the result is below 1 MiB. At the default limit, it sets `870MiB`. The Go runtime reads `GOMEMLIMIT` once, when the Site Agent starts.
