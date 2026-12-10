@@ -41,13 +41,14 @@ use nv_redfish::core::query::{ExpandQuery, FilterQuery};
 use nv_redfish::core::repair::decode;
 use nv_redfish::core::upload::{HttpPushUriUpdateRequest, MultipartUpdateRequest, UploadReader};
 use nv_redfish::core::{
-    Action, Bmc, BoxTryStream, EntityTypeRef, Expandable, ModificationResponse, ODataETag, ODataId,
-    Raw, Repair, RepairError, SessionCreateResponse, StreamEvent,
+    Action, Bmc, BoxTryStream, EdmGuid, EntityTypeRef, Expandable, ModificationResponse, ODataETag,
+    ODataId, Raw, Repair, RepairError, SessionCreateResponse, StreamEvent,
 };
 use nv_redfish::schema::sensor::Sensor;
 use nv_telemetry_redfish::TransportFault;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use tokio::sync::{Mutex, OnceCell, RwLock, Semaphore};
 use url::Url;
 
@@ -1395,6 +1396,74 @@ fn collect_nonempty_json_strings<'a>(value: &'a serde_json::Value, strings: &mut
     }
 }
 
+enum ChassisRead {
+    Collection,
+    Member,
+}
+
+impl ChassisRead {
+    fn from_path(path: &str) -> Option<Self> {
+        match path
+            .trim_end_matches('/')
+            .strip_prefix("/redfish/v1/Chassis")?
+        {
+            "" => Some(Self::Collection),
+            member if member.strip_prefix('/').is_some_and(|id| !id.contains('/')) => {
+                Some(Self::Member)
+            }
+            _ => None,
+        }
+    }
+}
+
+struct ChassisUuidRepair<'a, R> {
+    upstream: &'a R,
+    read: Option<ChassisRead>,
+    request_path: &'a str,
+    bmc_address: &'a str,
+}
+
+impl<R> ChassisUuidRepair<'_, R> {
+    fn repair_member(&self, document: &mut Value) {
+        let Some(uuid) = document.get_mut("UUID") else {
+            return;
+        };
+        if uuid
+            .as_str()
+            .is_some_and(|uuid| EdmGuid::parse_str(uuid).is_err())
+        {
+            *uuid = Value::Null;
+            let resource_uri = document
+                .get("@odata.id")
+                .and_then(Value::as_str)
+                .unwrap_or(self.request_path);
+            tracing::warn!(
+                bmc_address = self.bmc_address,
+                resource_uri,
+                field = "UUID",
+                "Ignoring malformed optional chassis UUID"
+            );
+        }
+    }
+}
+
+impl<R: Repair> Repair for ChassisUuidRepair<'_, R> {
+    fn repair(&self, document: &mut Value) {
+        self.upstream.repair(document);
+        match self.read {
+            Some(ChassisRead::Member) => self.repair_member(document),
+            Some(ChassisRead::Collection) => {
+                if let Some(members) = document.get_mut("Members").and_then(Value::as_array_mut) {
+                    for member in members {
+                        self.repair_member(member);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 impl HttpClient for InstrumentedHttpClient {
     type Error = BmcError;
 
@@ -1410,11 +1479,19 @@ impl HttpClient for InstrumentedHttpClient {
         T: DeserializeOwned + Send + Sync,
     {
         let request_url = url.clone();
+        // Apply the same repair on direct and expanded Chassis reads before the
+        // transport decodes and caches them. Other GETs use the SDK repair alone.
+        let repair = ChassisUuidRepair {
+            upstream: repair,
+            read: ChassisRead::from_path(request_url.path()),
+            request_path: request_url.path(),
+            bmc_address: &self.server_address,
+        };
         // Measure only the transport future and stop as soon as it resolves.
         let started = Instant::now();
         let result = self
             .inner
-            .get::<T>(url, credentials, etag, custom_headers, repair)
+            .get::<T>(url, credentials, etag, custom_headers, &repair)
             .await;
         let external_duration = started.elapsed();
 
@@ -2265,7 +2342,7 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
 
-    use carbide_instrument::testing::{CapturedFieldKind, capture_logs};
+    use carbide_instrument::testing::{CapturedFieldKind, capture_logs, capture_logs_async};
     use carbide_test_support::value_scenarios;
     use mac_address::MacAddress;
     use nv_redfish::bmc_http::reqwest::ClientParams as ReqwestClientParams;
@@ -3664,6 +3741,129 @@ mod tests {
 
     fn client_against(base_url: Url) -> (BmcClient, Arc<AtomicUsize>) {
         client_against_with_metrics(base_url, None)
+    }
+
+    #[tokio::test]
+    async fn chassis_reads_tolerate_malformed_uuid_strings() {
+        use axum::extract::OriginalUri;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use bmc_mock::test_support::serve_https;
+        use nv_redfish::schema::chassis::Chassis;
+        use nv_redfish::schema::computer_system::ComputerSystem;
+        use serde_json::json;
+
+        let root: Value = serde_json::from_str(SERVICE_ROOT_BODY).expect("valid service root");
+        let mut root = root.as_object().expect("service root object").clone();
+        root.remove("Vendor");
+        root.remove("Product");
+        root.insert(
+            "Chassis".into(),
+            json!({ "@odata.id": "/redfish/v1/Chassis" }),
+        );
+        root.insert(
+            "ProtocolFeaturesSupported".into(),
+            json!({ "ExpandQuery": { "NoLinks": true } }),
+        );
+        let chassis = json!({
+            "@odata.id": "/redfish/v1/Chassis/1",
+            "@odata.type": "#Chassis.v1_22_0.Chassis",
+            "Id": "1",
+            "Name": "Chassis 1",
+            "ChassisType": "RackMount",
+            "ThermalSubsystem": { "@odata.id": "/redfish/v1/Chassis/1/ThermalSubsystem" },
+            "UUID": "N/A",
+        });
+        let collection = json!({
+            "@odata.id": "/redfish/v1/Chassis",
+            "@odata.type": "#ChassisCollection.ChassisCollection",
+            "Name": "Chassis collection",
+            "Members": [chassis.clone()],
+        });
+        let mut wrong_type = chassis.clone();
+        wrong_type["@odata.id"] = json!("/redfish/v1/Chassis/2");
+        wrong_type["UUID"] = json!(42);
+        let app = Router::new()
+            .route("/redfish/v1", get(|| async { Json(root) }))
+            .route(
+                "/redfish/v1/Chassis",
+                get(|OriginalUri(uri): OriginalUri| async move {
+                    assert_eq!(uri.query(), Some("$expand=."));
+                    Json(collection)
+                }),
+            )
+            .route("/redfish/v1/Chassis/1", get(|| async { Json(chassis) }))
+            .route("/redfish/v1/Chassis/2", get(|| async { Json(wrong_type) }))
+            .route(
+                "/redfish/v1/Systems/1",
+                get(|| async {
+                    Json(json!({
+                        "@odata.id": "/redfish/v1/Systems/1",
+                        "@odata.type": "#ComputerSystem.v1_19_0.ComputerSystem",
+                        "Id": "1",
+                        "Name": "Computer system",
+                        "UUID": "N/A",
+                    }))
+                }),
+            );
+        let (_server, base_url) = serve_https("chassis-uuid", app);
+        let (client, _) = client_against(base_url);
+        let client = Arc::new(client);
+
+        let (_, logs) = capture_logs_async(async {
+            let root = nv_redfish::ServiceRoot::new(client.clone())
+                .await
+                .expect("read service root");
+            let members = root
+                .chassis()
+                .await
+                .expect("read expanded chassis collection")
+                .expect("chassis collection exists")
+                .members()
+                .await
+                .expect("decode expanded chassis");
+            assert_eq!(members.len(), 1);
+            let standalone = client
+                .get::<Chassis>(&"/redfish/v1/Chassis/1".to_string().into())
+                .await
+                .expect("decode standalone chassis");
+            for chassis in [members[0].raw(), standalone] {
+                assert_eq!(chassis.uuid, Some(None));
+                assert_eq!(
+                    chassis
+                        .thermal_subsystem
+                        .as_ref()
+                        .map(|link| link.id().to_string()),
+                    Some("/redfish/v1/Chassis/1/ThermalSubsystem".to_string())
+                );
+            }
+        })
+        .await;
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|log| log.message == "Ignoring malformed optional chassis UUID")
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        for log in warnings {
+            assert_eq!(log.level, tracing::Level::WARN);
+            assert_eq!(log.field("resource_uri"), Some("/redfish/v1/Chassis/1"));
+            assert_eq!(log.field("field"), Some("UUID"));
+        }
+
+        let bad_chassis = client
+            .get::<Chassis>(&"/redfish/v1/Chassis/2".to_string().into())
+            .await
+            .expect_err("a numeric chassis UUID is a schema type error");
+        let bad_system = client
+            .get::<ComputerSystem>(&"/redfish/v1/Systems/1".to_string().into())
+            .await
+            .expect_err("the chassis repair must not normalize a ComputerSystem UUID");
+        for error in [bad_chassis, bad_system] {
+            assert!(matches!(
+                bmc_source_error(&error),
+                Some(BmcError::JsonError(error)) if error.path().to_string() == "UUID"
+            ));
+        }
     }
 
     fn client_against_with_metrics(
