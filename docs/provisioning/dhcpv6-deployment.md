@@ -14,8 +14,7 @@ verifies the release source checksum and rebuilds the allocation and CSV utility
 [`kea-lease6-replacement.patch`](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/kea-lease6-replacement.patch).
 It preserves the other ISC package libraries and files. The patch provides safe
 lease replacement, existing-lease validation, reclamation refusal, and correct
-memfile pool accounting after restart. The Kea 2
-null-result backport is unnecessary in Kea 3.
+memfile pool accounting after restart.
 
 The DHCPv6 hook checks `nico_kea_lease6_handoff_contract` at startup. Stock Kea
 and an older NICo patch lack that contract and fail with
@@ -196,21 +195,25 @@ Both MACs must be identifiable. The hook refuses declined leases and leases
 from another subnet. A replacement NIC must start a new allocation even if
 the OS retained its DUID and IAID. RENEW and REBIND cannot transfer the reclaimed row.
 Ordinary SOLICIT preserves the old row. REQUEST or jointly enabled Rapid
-Commit persists the replacement in one native update. A failed update leaves
-the old target available for retry. This handoff does not expire Core's
-assignment for the target address. Reclamation of another expired allocation
+Commit persists the replacement in one native update. If a lease append fails
+and Kea successfully rolls it back, the old target remains available for retry.
+This handoff does not expire Core's assignment for the target address.
+Reclamation of another expired allocation
 candidate is a separate operation and can succeed before the target write fails.
 Firmware RELEASE ends the local Kea lease without expiring Core's assignment.
 Once Kea considers the released lease expired, the OS can reuse it without
 waiting for a background reclamation pass. Hinted reuse validates the stored subnet
 and MAC before changing the selected expired or released target. It defers retirement
-until the replacement write succeeds, preserving the old row and DNS metadata on
-failure. If the OS never retries, the retained row remains eligible for background
-reclamation and its scoped Core expiry notification.
+until the replacement write succeeds. Successful rollback of a failed append
+preserves the old row and its DNS metadata. If the OS never retries, the
+retained row remains eligible for background reclamation and its scoped Core
+expiry notification.
 Background reclamation retains the normal scoped expiry notification, including
 released firmware leases that the OS has not yet reclaimed. If Core's
-`dhcp_lease_expiry_handling` is enabled, that notification removes the matching
-Core allocation; the next discovery must allocate again. It is disabled by default.
+`dhcp_lease_expiry_handling` is enabled, Core removes a dynamic DHCP allocation
+only when its IPv6 address and MAC both match the notification. After removal,
+the next discovery must allocate again. Static assignments survive expiry.
+Expiry handling is disabled by default.
 
 Kea 3 enables multithreading by default; the repository chart explicitly disables
 it. For configurations that enable multithreading, the hook holds MAC and address guards
@@ -227,11 +230,10 @@ one Kea process, not external lease writers or multiple active servers.
 
 A failed retirement write vetoes native reclamation before counters change and
 before allocation or renewal continues. Kea 3's default memfile failure policy
-stops the server on fatal storage I/O errors. With native or externally mounted
-lease storage, restore storage and restart with the retained lease files before
-retrying. The chart does not mount a volume at `/var/lib/kea`: its lease files
-live in ephemeral container storage and are lost on container or pod replacement.
-Retained-file recovery requires operator-provided storage and a single writer.
+stops the server on fatal storage I/O errors. The DHCPv6 chart mounts an
+`emptyDir` at `/var/lib/kea`. Lease files survive a container restart in the
+same Pod. To retain leases across Pod replacement, provide durable storage
+and keep a single writer.
 A custom `serve-retry-continue` policy permits in-process retries, but still
 cannot bypass a refused retirement. Delayed RENEW or REBIND with the previous DUID or IAID is dropped with
 `stale_lease_identity` and does not extend or replace the new owner's lease.
@@ -243,14 +245,21 @@ remaining valid lifetime (the chart default is 7200 seconds). Refusal in the
 native existing-lease path can return an IA-scoped failure. Inspect the `reason` label on
 `carbide_dhcp_v6_requests_dropped_total` when diagnosing retries across boot stages.
 
-The IPv6 memfile writer closes and truncates a failed append to its previous
-offset before reopening it. Refused buffered rows cannot be replayed by a later
-append or graceful shutdown. Recovery reopens the existing file without a create/truncate fallback.
-If truncation fails, Kea stops even with `serve-retry-continue`; inspect and
-repair any retained lease file before restart. Reopen failures retain fatal-error handling. This is not a power-loss
-or cross-process transaction guarantee.
+After a failed append, the IPv6 memfile writer closes the file and attempts to
+truncate it to the previous offset. Successful truncation removes any refused
+bytes before Kea reopens the existing file without a create/truncate fallback.
+A reopen failure follows the configured fatal-error policy. These guarantees
+apply to failed appends in a single process and exclude power loss.
 
-The chart does not enable native D2 updates. If a custom configuration enables
+If truncation fails, the on-disk state is uncertain. Kea exits even with
+`serve-retry-continue`. The stock Deployment automatically restarts the
+container with the same lease file. Keep the Pod if you need to recover that
+file. Deleting the Pod or scaling the Deployment to zero discards its
+`emptyDir`. Recovery requires inspecting the retained file with the writer
+stopped, repairing it if needed, and resuming service with the verified file.
+For operator-controlled recovery across Pod replacement, use durable storage.
+
+The chart leaves Kea's DHCP-DDNS service (D2) disabled. If a custom configuration enables
 D2, successful replacement uses Kea 3's native chained request to remove the
 old target's DUID/FQDN ownership before adding the new identity. This applies
 when the hostname stays the same, changes, or is generated by Kea after allocation. If the new lease
