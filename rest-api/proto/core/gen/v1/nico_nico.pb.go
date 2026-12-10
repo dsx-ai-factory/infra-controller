@@ -36200,8 +36200,14 @@ type PxeInstructions struct {
 	// segment). When set, nico-pxe uses these instead of its global
 	// env var URLs, allowing external hosts to reach services via an
 	// alternate hostname or IP that they can resolve.
-	ApiUrlOverride       *string `protobuf:"bytes,2,opt,name=api_url_override,json=apiUrlOverride,proto3,oneof" json:"api_url_override,omitempty"`
-	PxeUrlOverride       *string `protobuf:"bytes,3,opt,name=pxe_url_override,json=pxeUrlOverride,proto3,oneof" json:"pxe_url_override,omitempty"`
+	ApiUrlOverride *string `protobuf:"bytes,2,opt,name=api_url_override,json=apiUrlOverride,proto3,oneof" json:"api_url_override,omitempty"`
+	// PXE service URL for boot script rendering. nico-api supplies an applicable
+	// external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
+	// If this field is absent, nico-pxe uses its CARBIDE_PXE_URL fallback.
+	PxeUrlOverride *string `protobuf:"bytes,3,opt,name=pxe_url_override,json=pxeUrlOverride,proto3,oneof" json:"pxe_url_override,omitempty"`
+	// Static artifact URL override for external clients.
+	// When present, this field takes precedence over CARBIDE_STATIC_PXE_URL and
+	// DHCP discovery for artifact downloads.
 	StaticPxeUrlOverride *string `protobuf:"bytes,4,opt,name=static_pxe_url_override,json=staticPxeUrlOverride,proto3,oneof" json:"static_pxe_url_override,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
@@ -36501,6 +36507,9 @@ type CloudInitInstructions struct {
 	// env var URLs, allowing external hosts to reach services via an
 	// alternate hostname or IP that they can resolve.
 	ApiUrlOverride *string `protobuf:"bytes,4,opt,name=api_url_override,json=apiUrlOverride,proto3,oneof" json:"api_url_override,omitempty"`
+	// PXE service URL for generated cloud-init resource links. nico-api supplies
+	// an applicable external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
+	// If this field is absent, nico-pxe uses its CARBIDE_PXE_URL fallback.
 	PxeUrlOverride *string `protobuf:"bytes,5,opt,name=pxe_url_override,json=pxeUrlOverride,proto3,oneof" json:"pxe_url_override,omitempty"`
 	// MAC addresses of the host NICs behind the instance's physical
 	// interfaces, in instance interface order, without duplicates. Virtual

@@ -584,33 +584,44 @@ mod tests {
         let mut state = test_app_state_with_templates();
         state.static_dir = root.path().to_str().unwrap().to_string();
 
-        let response = user_data(machine_with_interface(None), State(state))
-            .await
-            .into_response();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
+        for (pxe_url_override, expected_base) in [
+            (None, "http://carbide-pxe.forge"),
+            (
+                Some("http://boot.example:8080/"),
+                "http://boot.example:8080",
+            ),
+        ] {
+            let mut machine = machine_with_interface(None);
+            machine.instructions.pxe_url_override = pxe_url_override.map(str::to_owned);
 
-        assert!(
-            body.starts_with("#include\n"),
-            "a configured site must get an #include document, got:\n{body}"
-        );
+            let response = user_data(machine, State(state.clone()))
+                .await
+                .into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
 
-        let first =
-            format!("http://carbide-pxe.forge{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/10-first.yaml");
-        let second =
-            format!("http://carbide-pxe.forge{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/20-second.yaml");
-        assert!(body.contains(&first), "missing {first} in:\n{body}");
-        assert!(body.contains(&second), "missing {second} in:\n{body}");
-        assert!(
-            body.find(&first).unwrap() < body.find(&second).unwrap(),
-            "snippets must be listed in filename order, got:\n{body}"
-        );
+            assert!(
+                body.starts_with("#include\n"),
+                "a configured site must get an #include document, got:\n{body}"
+            );
 
-        // Operator documentation ships with the list, not only the no-op form.
-        assert!(body.contains("DO NOT REBOOT FROM A SNIPPET."));
-        assert!(body.contains("NO SECRETS."));
+            let first =
+                format!("{expected_base}{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/10-first.yaml");
+            let second =
+                format!("{expected_base}{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/20-second.yaml");
+            assert!(body.contains(&first), "missing {first} in:\n{body}");
+            assert!(body.contains(&second), "missing {second} in:\n{body}");
+            assert!(
+                body.find(&first).unwrap() < body.find(&second).unwrap(),
+                "snippets must be listed in filename order, got:\n{body}"
+            );
+
+            // Operator documentation ships with the list, not only the no-op form.
+            assert!(body.contains("DO NOT REBOOT FROM A SNIPPET."));
+            assert!(body.contains("NO SECRETS."));
+        }
     }
 
     /// A discovery host is told its own name, so console and log lines can be

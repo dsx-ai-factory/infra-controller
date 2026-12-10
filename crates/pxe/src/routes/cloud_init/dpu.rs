@@ -289,7 +289,7 @@ mod tests {
     use carbide_test_support::{Check, check_values};
 
     use super::*;
-    use crate::common::test_app_state;
+    use crate::common::{test_app_state, test_app_state_with_templates};
 
     const TEST_DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../pxe/test_data");
 
@@ -736,6 +736,41 @@ mod tests {
             context.get("hostname").map(String::as_str),
             Some("node-02.new.forge.example.com"),
         );
+    }
+
+    #[tokio::test]
+    async fn user_data_renders_ca_and_apt_urls_from_pxe_override() {
+        let state = test_app_state_with_templates();
+        let machine = Machine {
+            instructions: forge::CloudInitInstructions {
+                discovery_instructions: Some(forge::CloudInitDiscoveryInstructions {
+                    machine_interface: Some(forge::MachineInterface {
+                        id: Some("91609f10-c91d-470d-a260-6293ea0c1234".parse().unwrap()),
+                        hostname: "dpu".to_string(),
+                        ..Default::default()
+                    }),
+                    domain: Some(PxeDomain {
+                        domain: Some(forge::pxe_domain::Domain::NewDomain(rpc::dns::Domain {
+                            name: "forge.example.com".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    bootstrap_ca_source: forge::BootstrapCaSource::LegacyDownload as i32,
+                    ..Default::default()
+                }),
+                pxe_url_override: Some("http://boot.example:8080".to_string()),
+                ..Default::default()
+            },
+        };
+
+        let response = user_data(machine, State(state)).await.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("http://boot.example:8080/api/v0/tls/root_ca"));
+        assert!(body.contains("http://boot.example:8080/public/blobs/internal/apt/ focal main"));
     }
 
     /// A DPU that resolves to no instructions at all is an error rather than

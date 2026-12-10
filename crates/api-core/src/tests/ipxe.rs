@@ -16,6 +16,7 @@
  */
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::Arc;
 
 use carbide_host_support::bootstrap_ca::BootstrapCaSource;
 use carbide_uuid::machine::{MachineId, MachineInterfaceId};
@@ -39,6 +40,7 @@ use model::test_support::ManagedHostConfig;
 use rpc::forge::CloudInitInstructionsRequest;
 use rpc::forge::forge_server::Forge;
 
+use crate::test_support::builder::TestApiBuilder;
 use crate::test_support::fixture_config::FixtureDefault as _;
 use crate::test_support::mac_address_pool::DPU_OOB_MAC_ADDRESS_POOL;
 use crate::tests::common;
@@ -701,69 +703,120 @@ async fn preallocate_external_interface(
 }
 
 #[crate::sqlx_test]
-async fn test_pxe_url_overrides_for_external_host(pool: sqlx::PgPool) {
+async fn test_boot_instruction_pxe_url_selection(pool: sqlx::PgPool) {
     let env = create_env_with_external_urls(pool).await;
-
-    // Use an IP outside any managed prefix so it lands on static-assignments.
-    let (interface_id, _ip) =
+    let (_, external_ip) =
         preallocate_external_interface(&env, "AA:BB:CC:DD:EE:01", "10.99.0.50").await;
 
-    let instructions = get_pxe_instructions(
-        &env,
-        interface_id,
-        rpc::forge::MachineArchitecture::X86,
-        None,
-    )
-    .await;
-
-    // The interface is on the static-assignments segment, so the API should
-    // return the configured external URLs as overrides.
-    assert_eq!(
-        instructions.api_url_override.as_deref(),
-        Some("https://10.99.0.1:1079"),
-        "expected api_url_override for external host"
-    );
-    assert_eq!(
-        instructions.pxe_url_override.as_deref(),
-        Some("http://10.99.0.1:8080"),
-        "expected pxe_url_override for external host"
-    );
-    assert_eq!(
-        instructions.static_pxe_url_override.as_deref(),
-        Some("http://10.99.0.1:8081"),
-        "expected static_pxe_url_override for external host"
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_cloud_init_url_overrides_for_external_host(pool: sqlx::PgPool) {
-    let env = create_env_with_external_urls(pool).await;
-
-    let (_interface_id, ip) =
-        preallocate_external_interface(&env, "AA:BB:CC:DD:EE:02", "10.99.0.51").await;
-
-    let cloud_init = env
-        .api
-        .get_cloud_init_instructions(tonic::Request::new(CloudInitInstructionsRequest { ip }))
+    let mac = "AA:BB:CC:DD:EE:03";
+    env.api
+        .discover_dhcp(DhcpDiscovery::builder(mac, "192.0.2.1").tonic_request())
         .await
-        .expect("get_cloud_init_instructions returned an error")
-        .into_inner();
+        .unwrap();
+    let interfaces = db::machine_interface::find_by_mac_address(&env.pool, mac.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(interfaces.len(), 1);
+    let internal_ip = interfaces[0].addresses[0].to_string();
 
-    assert!(
-        cloud_init.discovery_instructions.is_some(),
-        "expected discovery instructions for external host"
-    );
+    let mut api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_runtime_config(env.config.clone())
+    .build();
 
-    assert_eq!(
-        cloud_init.api_url_override.as_deref(),
-        Some("https://10.99.0.1:1079"),
-        "expected api_url_override for external host cloud-init"
-    );
-    assert_eq!(
-        cloud_init.pxe_url_override.as_deref(),
-        Some("http://10.99.0.1:8080"),
-        "expected pxe_url_override for external host cloud-init"
-    );
+    let service_url = Some("http://Boot.Example:8080/");
+    let external_url = Some("http://10.99.0.1:8080");
+    for (scenario, client_ip, service_url, external_pxe_url, expect) in [
+        (
+            "internal uses service URL",
+            &internal_ip,
+            service_url,
+            external_url,
+            service_url,
+        ),
+        (
+            "external without override uses service URL",
+            &external_ip,
+            service_url,
+            None,
+            service_url,
+        ),
+        (
+            "external override takes precedence",
+            &external_ip,
+            service_url,
+            external_url,
+            external_url,
+        ),
+        (
+            "empty external override retains precedence",
+            &external_ip,
+            service_url,
+            Some(""),
+            Some(""),
+        ),
+        (
+            "omitted service URL leaves field absent",
+            &internal_ip,
+            None,
+            external_url,
+            None,
+        ),
+        (
+            "empty service URL leaves field absent",
+            &internal_ip,
+            Some(""),
+            external_url,
+            None,
+        ),
+    ] {
+        let config = Arc::make_mut(&mut api.runtime_config);
+        config.nico_pxe_service_url = service_url.map(str::to_owned);
+        config.external_pxe_url = external_pxe_url.map(str::to_owned);
+
+        let pxe = api
+            .get_pxe_instructions(tonic::Request::new(rpc::forge::PxeInstructionRequest {
+                arch: rpc::forge::MachineArchitecture::X86 as i32,
+                client_ip: Some(client_ip.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let cloud_init = api
+            .get_cloud_init_instructions(tonic::Request::new(CloudInitInstructionsRequest {
+                ip: client_ip.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(pxe.pxe_url_override.as_deref(), expect, "{scenario} (PXE)");
+        assert_eq!(
+            cloud_init.pxe_url_override.as_deref(),
+            expect,
+            "{scenario} (cloud-init)"
+        );
+        assert!(cloud_init.discovery_instructions.is_some(), "{scenario}");
+
+        let is_external = client_ip == &external_ip;
+        let api_override = is_external.then_some("https://10.99.0.1:1079");
+        let static_override = is_external.then_some("http://10.99.0.1:8081");
+        assert_eq!(pxe.api_url_override.as_deref(), api_override, "{scenario}");
+        assert_eq!(
+            cloud_init.api_url_override.as_deref(),
+            api_override,
+            "{scenario}"
+        );
+        assert_eq!(
+            pxe.static_pxe_url_override.as_deref(),
+            static_override,
+            "{scenario}"
+        );
+    }
 }
 
 #[crate::sqlx_test]
@@ -855,87 +908,6 @@ async fn test_boot_instructions_without_static_assignments_omit_url_overrides(po
     assert!(cloud_init.discovery_instructions.is_some());
     assert_eq!(cloud_init.api_url_override, None);
     assert_eq!(cloud_init.pxe_url_override, None);
-}
-
-#[crate::sqlx_test]
-async fn test_pxe_url_overrides_none_for_internal_host(pool: sqlx::PgPool) {
-    let env = create_env_with_external_urls(pool).await;
-
-    // Create a normal managed host -- its interface is on the admin segment, not
-    // static-assignments.
-    let (host_id, _dpu_id) = common::api_fixtures::create_managed_host(&env).await.into();
-    let host_interface_id = db::machine_interface::find_by_machine_ids(&env.pool, &[host_id])
-        .await
-        .unwrap()[&host_id][0]
-        .id;
-
-    let instructions = get_pxe_instructions(
-        &env,
-        host_interface_id,
-        rpc::forge::MachineArchitecture::X86,
-        None,
-    )
-    .await;
-
-    // Internal hosts should NOT get URL overrides.
-    assert_eq!(
-        instructions.api_url_override, None,
-        "internal host should not get api_url_override"
-    );
-    assert_eq!(
-        instructions.pxe_url_override, None,
-        "internal host should not get pxe_url_override"
-    );
-    assert_eq!(
-        instructions.static_pxe_url_override, None,
-        "internal host should not get static_pxe_url_override"
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_cloud_init_url_overrides_none_for_internal_host(pool: sqlx::PgPool) {
-    let env = create_env_with_external_urls(pool).await;
-
-    // Discover a regular DHCP interface on a managed segment.
-    let mac_address = "AA:BB:CC:DD:EE:03".to_string();
-    // Use the admin segment gateway IP as the relay so the interface lands
-    // on the admin segment.
-    env.api
-        .discover_dhcp(DhcpDiscovery::builder(&mac_address, "192.0.2.1").tonic_request())
-        .await
-        .unwrap();
-
-    // Look up the actual allocated IP for this interface.
-    let interfaces = db::machine_interface::find_by_mac_address(
-        &env.pool,
-        mac_address.parse::<MacAddress>().unwrap(),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(interfaces.len(), 1);
-    let allocated_ip = interfaces[0].addresses[0].to_string();
-
-    let cloud_init = env
-        .api
-        .get_cloud_init_instructions(tonic::Request::new(CloudInitInstructionsRequest {
-            ip: allocated_ip,
-        }))
-        .await
-        .expect("get_cloud_init_instructions returned an error")
-        .into_inner();
-
-    assert!(cloud_init.discovery_instructions.is_some());
-
-    // Internal hosts should NOT get URL overrides.
-    assert_eq!(
-        cloud_init.api_url_override, None,
-        "internal host should not get api_url_override"
-    );
-    assert_eq!(
-        cloud_init.pxe_url_override, None,
-        "internal host should not get pxe_url_override"
-    );
 }
 
 // carbide-pxe identifies the booting machine by the client IP it observed

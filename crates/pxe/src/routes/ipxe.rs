@@ -145,8 +145,8 @@ async fn boot(contents: MachineInterface, state: State<AppState>) -> impl IntoRe
             )
             .await;
 
-            // Use URL overrides from the API if present (for external
-            // clients), falling back to global config.
+            // Use URLs supplied by nico-api when present, with PXE configuration
+            // as the fallback.
             let (api_url, pxe_url, static_pxe_url_override) = match &pxe_response {
                 Ok(resp) => (
                     resp.api_url_override
