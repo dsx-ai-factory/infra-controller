@@ -692,23 +692,16 @@ run_cloud_init_url_tests() (
 )
 run_cloud_init_url_tests || exit $?
 
-# Exercise main's cloud-init failure branch with all disk operations replaced.
-# Keep the real cloud-init downloader and its curl/tee status handling.
-echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
-run_cloud_init_failure_tests() (
-	local cloud_init_function
-	cloud_init_function=$(declare -f add_cloud_init)
-	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+# Replaces the host, disk, and mount operations that main uses so a test
+# subshell can drive main's control flow. Callers define read() to supply the
+# kernel arguments.
+stub_main_host_operations() {
 	function [() {
 		if [[ "$1" == -b ]]; then return 0; fi
 		if [[ "$1" == '!' && "${2-}" == -b ]]; then return 1; fi
 		builtin [ "$@"
 	}
 	get_serial_port() { :; }
-	read() {
-		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
-			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
-	}
 	readlink() { printf '%s\n' /dev/test; }
 	lsblk() { printf '%s\n' disk; }
 	precheck_image_identifiers() { :; }
@@ -724,6 +717,20 @@ run_cloud_init_failure_tests() (
 	mount() { :; }
 	umount() { printf '%s\n' "$*" >>"$temp_dir/unmounts"; }
 	add_testing_user() { touch "$temp_dir/provisioning-continued"; }
+}
+
+# Exercise main's cloud-init failure branch with all disk operations replaced.
+# Keep the real cloud-init downloader and its curl/tee status handling.
+echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
+run_cloud_init_failure_tests() (
+	local cloud_init_function
+	cloud_init_function=$(declare -f add_cloud_init)
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
+	}
 	expand_root_fs() { :; }
 	curl() {
 		local request output_path
@@ -811,6 +818,51 @@ if find_devices_by_identifier DEVNAME boot devices >/dev/null 2>&1; then
 	fail "unsupported identifier type was accepted"
 fi
 assert_log_contains "Unsupported block device identifier type: DEVNAME"
+
+echo "partition table failures stop imaging before partition discovery"
+run_partition_table_tests() (
+	local row scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic result
+	local calls="$temp_dir/partition-table-calls"
+	local gpt="write,sgdisk -epv /dev/test"
+	local refresh="$gpt,partprobe /dev/test"
+	local gpt_error="Failed to update GPT on /dev/test"
+	local refresh_error="Failed to refresh partition table on /dev/test"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
+			update_grub_template=no update_grub_cfg=no)
+	}
+	write_image_to_disk() { echo write >>"$calls"; }
+	sgdisk() { echo "sgdisk $*" >>"$calls"; return "$sgdisk_status"; }
+	partprobe() { echo "partprobe $*" >>"$calls"; return "$partprobe_status"; }
+	pvscan() { echo pvscan >>"$calls"; }
+	get_root_dev() { echo lookup >>"$calls"; root_dev=/dev/test1; }
+	mount() { echo "mount $*" >>"$calls"; }
+	systemctl() { echo "systemctl $*" >>"$calls"; }
+	expand_root_fs() { :; }
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	for row in \
+		"gpt-read-error|2|0|1|$gpt|$gpt_error (sgdisk exited 2)" \
+		"gpt-write-error|4|0|1|$gpt|$gpt_error (sgdisk exited 4)" \
+		"refresh-error|0|1|1|$refresh|$refresh_error (partprobe exited 1)" \
+		"mbr-refresh-error|3|1|1|$refresh|$refresh_error (partprobe exited 1)" \
+		"mbr|3|0|0|$refresh,pvscan,lookup,mount /dev/test1 /mnt|"; do
+		IFS='|' builtin read -r scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic <<<"$row"
+		: >"$log_output"
+		: >"$calls"
+		(main) >/dev/null 2>&1
+		result=$?
+		assert_eq "$scenario main status" "$expected_status" "$result"
+		assert_eq "$scenario provisioning steps" "$expected_calls" "$(paste -sd, "$calls")"
+		if [[ -n "$diagnostic" ]]; then
+			assert_log_contains "$diagnostic"
+		fi
+	done
+)
+run_partition_table_tests || exit $?
 
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"

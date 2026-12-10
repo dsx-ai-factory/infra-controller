@@ -1633,8 +1633,20 @@ function main() {
 
 	write_image_to_disk || return $?
 
-	sgdisk -epv $image_disk 2>&1 | tee $log_output
-	partprobe $image_disk 2>&1 | tee $log_output
+	local status
+	sgdisk -epv "$image_disk" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	# sgdisk returns 3 for a non-GPT image when conversion was not requested.
+	if [[ "$status" -ne 0 && "$status" -ne 3 ]]; then
+		echo "Failed to update GPT on $image_disk (sgdisk exited $status)" | tee "$log_output"
+		return 1
+	fi
+	partprobe "$image_disk" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	if [[ "$status" -ne 0 ]]; then
+		echo "Failed to refresh partition table on $image_disk (partprobe exited $status)" | tee "$log_output"
+		return 1
+	fi
 	for cmd in pvscan vgscan lvscan
 	do
 		$cmd | tee $log_output
