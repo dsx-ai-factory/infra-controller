@@ -222,3 +222,256 @@ fn violation_reason(kind: &ValidationErrorKind) -> String {
         _ => format!("Value does not satisfy the {} constraint", kind.keyword()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[test]
+    fn bundled_schemas_validate_the_root_patch_payload() {
+        for release in [NvueImplementation::Hbn3_2_3, NvueImplementation::Hbn3_6_0] {
+            let validator = ConfigValidator::new(release);
+            validator
+                .validate(&json!({"interface": null}))
+                .unwrap_or_else(|error| panic!("{release:?} rejected a valid PATCH: {error:?}"));
+
+            let error = validator
+                .validate(&json!({"action": {}}))
+                .expect_err("the broader NVUE model has actions but root PATCH does not");
+            assert_eq!(error.violations.len(), 1, "{release:?}");
+            assert_eq!(error.violations[0].instance_path, "/action", "{release:?}");
+            assert_eq!(error.violations[0].keyword, "x-unevaluatedProperties");
+        }
+    }
+
+    #[test]
+    fn validates_draft4_and_nvue_rules_without_reporting_values() {
+        let validator = ConfigValidator::from_schema(json!({
+            "type": "object",
+            "x-unevaluatedProperties": false,
+            "properties": {
+                "mode": {"type": ["string"], "enum": ["on"], "nullable": true},
+                "already-nullable": {"type": ["string", "null"], "nullable": true},
+                "address": {"type": "string", "format": "ipv4"},
+                "threshold": {"type": "number", "minimum": 0, "exclusiveMinimum": true}
+            },
+            "anyOf": [
+                {"required": ["fixed"], "properties": {"fixed": {"type": "boolean"}}},
+                {"required": ["adaptive"], "properties": {"adaptive": {"type": "integer"}}}
+            ]
+        }))
+        .expect("the custom Draft 4 schema should compile");
+
+        validator
+            .validate(&json!({
+                "mode": null,
+                "already-nullable": null,
+                "fixed": true,
+                "adaptive": "not an integer"
+            }))
+            .expect("NVUE allows null and permits properties declared in a non-matching branch");
+
+        let error = validator
+            .validate(
+                &json!({"mode": "secret-value", "address": "not-an-ip", "threshold": 0,
+                             "fixed": true, "extra": {"unknown": "secret-value"}}),
+            )
+            .expect_err("all failing assertions should be reported together");
+        let violations = error
+            .violations
+            .iter()
+            .map(|violation| {
+                (
+                    violation.instance_path.as_str(),
+                    violation.keyword.as_str(),
+                    violation.reason.as_str(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            violations,
+            BTreeSet::from([
+                ("/address", "format", "Expected format \"ipv4\""),
+                ("/extra", "x-unevaluatedProperties", "Unknown property"),
+                ("/mode", "enum", "Expected one of [\"on\",null]"),
+                (
+                    "/threshold",
+                    "exclusiveMinimum",
+                    "Expected a value greater than 0",
+                ),
+            ]),
+        );
+        assert_eq!(error.violations.len(), violations.len());
+        assert!(!format!("{error:?} {error}").contains("secret-value"));
+    }
+
+    #[test]
+    fn validates_openapi_map_keys() {
+        let validator = ConfigValidator::from_openapi(openapi(&json!({
+            "x-unevaluatedProperties": true,
+            "properties": {
+                "endpoints": {
+                    "x-unevaluatedProperties": false,
+                    "allOf": [{
+                        "additionalProperties": true,
+                        "x-propertyNames": {"pattern": "^[a-z]+$"}
+                    }]
+                }
+            }
+        })))
+        .expect("the root PATCH schema should compile");
+
+        let non_object_map = json!({"endpoints": [], "extra": true});
+        assert!(validator.0.is_valid(&non_object_map));
+        validator
+            .0
+            .validate(&non_object_map)
+            .expect("key rules do not constrain non-objects");
+
+        let invalid_keys = json!({"endpoints": {"good": 0, "bad/name": 1, "bad~name": 2}});
+        assert!(!validator.0.is_valid(&invalid_keys));
+        let first = validator
+            .0
+            .validate(&invalid_keys)
+            .expect_err("a map key must satisfy its name schema");
+        assert_eq!(first.kind().keyword(), "x-propertyNames");
+
+        let error = validator
+            .validate(&invalid_keys)
+            .expect_err("both invalid keys should be reported");
+        assert_eq!(error.violations.len(), 2);
+        for path in ["/endpoints/bad~1name", "/endpoints/bad~0name"] {
+            assert!(
+                error.violations.contains(&ConfigViolation {
+                    instance_path: path.to_owned(),
+                    keyword: "x-propertyNames".to_owned(),
+                    reason: "Invalid property name".to_owned(),
+                    alternatives: Vec::new(),
+                }),
+                "missing violation at {path}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_nested_alternatives() {
+        let validator = ConfigValidator::from_schema(json!({
+            "properties": {
+                "choice": {
+                    "anyOf": [
+                        {"properties": {"mode": {"enum": ["enabled"]}}},
+                        {"oneOf": [
+                            {"required": ["path"]},
+                            {"properties": {"mode": {"type": "integer"}}}
+                        ]}
+                    ]
+                }
+            }
+        }))
+        .expect("the alternative schemas should compile");
+        let error = validator
+            .validate(&json!({"choice": {"mode": "secret-value"}}))
+            .expect_err("no alternative accepts the config");
+
+        let [violation] = error.violations.as_slice() else {
+            panic!("expected one composite violation: {error:?}");
+        };
+        assert_eq!(violation.keyword, "anyOf");
+        let rendered = violation.to_string();
+        let branch_indents = rendered
+            .lines()
+            .filter_map(|line| {
+                let heading = line.trim_start();
+                heading
+                    .starts_with("Alternative ")
+                    .then_some(line.len() - heading.len())
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                branch_indents.as_slice(),
+                [outer_first, outer_second, inner_first, inner_second]
+                    if outer_first == outer_second
+                        && inner_first == inner_second
+                        && outer_second < inner_first
+            ),
+            "expected two alternatives with two nested under the second:\n{rendered}"
+        );
+        for detail in ["enabled", "path", "integer"] {
+            assert!(
+                rendered.contains(detail),
+                "missing diagnostic detail {detail:?}:\n{rendered}"
+            );
+        }
+        assert!(!format!("{rendered} {error:?}").contains("secret-value"));
+    }
+
+    #[test]
+    fn distinguishes_multiple_matching_alternatives() {
+        let validator = ConfigValidator::from_schema(json!({
+            "oneOf": [{"type": "string"}, {"minLength": 1}]
+        }))
+        .expect("the alternative schemas should compile");
+        let error = validator
+            .validate(&json!("mode"))
+            .expect_err("oneOf requires exactly one matching alternative");
+
+        let [violation] = error.violations.as_slice() else {
+            panic!("expected one composite violation: {error:?}");
+        };
+        assert_eq!(violation.keyword, "oneOf");
+        assert_eq!(
+            violation.reason,
+            "More than one schema alternative matched; expected exactly one"
+        );
+        assert!(violation.alternatives.is_empty());
+    }
+
+    #[test]
+    fn distinguishes_missing_invalid_and_non_local_schemas() {
+        assert!(matches!(
+            ConfigValidator::from_openapi(json!({})),
+            Err(ConfigSchemaError::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            ConfigValidator::from_schema(json!([])),
+            Err(ConfigSchemaError::InvalidSchema(_))
+        ));
+        for (scenario, schema) in [
+            ("invalid NVUE name schema", json!({"x-propertyNames": []})),
+            (
+                "invalid assertion in a name schema",
+                json!({"x-propertyNames": {"type": "missing-type"}}),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    ConfigValidator::from_schema(schema),
+                    Err(ConfigSchemaError::Compile(_))
+                ),
+                "{scenario}"
+            );
+        }
+        assert!(matches!(
+            ConfigValidator::from_schema(json!({"$ref": "file:///schemas/config.json"})),
+            Err(ConfigSchemaError::Reference(
+                jsonschema::ReferencingError::Unretrievable { .. }
+            ))
+        ));
+        let mut document = openapi(&json!({"$ref": "#/components/schemas/Config"}));
+        document["components"] = json!({"schemas": {"Config": {"type": "object"}}});
+        let error = ConfigValidator::from_openapi(document)
+            .expect_err("references to components outside the extracted schema must be bundled");
+        assert!(error.to_string().contains("bundle"));
+    }
+
+    fn openapi(schema: &Value) -> Value {
+        json!({"paths": {"/": {"patch": {"requestBody": {"content": {
+            "application/json": {"schema": schema}
+        }}}}}})
+    }
+}
