@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,16 @@ type vpcPowerProvisionerStub struct {
 	addedMachineIDs []string
 	createdGroups   []string
 	deletedGroups   []string
+	// existingGroups lists groups DPS already holds for the requested external ID.
+	existingGroups []string
+}
+
+func (s *vpcPowerProvisionerStub) EnsureResourceGroup(_ context.Context, group string, _ int64) (bool, error) {
+	if slices.Contains(s.existingGroups, group) {
+		return false, nil
+	}
+	s.createdGroups = append(s.createdGroups, group)
+	return true, nil
 }
 
 func (s *vpcPowerProvisionerStub) CreateResourceGroup(_ context.Context, group string, _ int64) error {
@@ -1863,6 +1874,7 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			powerGroup         string
 			workflowErr        error
 			coreRoutingProfile string
+			groupExists        bool
 			wantCode           int
 			wantTerminate      bool
 			wantDeleteGroup    bool
@@ -1884,6 +1896,16 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				wantCode:        http.StatusConflict,
 				wantTerminate:   false,
 				wantDeleteGroup: true,
+			},
+			{
+				name:            "Core FailedPrecondition rolls back DB record and keeps a reused DPS group",
+				vpcName:         "vpc-rg-reused",
+				powerGroup:      "rg-reused",
+				workflowErr:     tp.NewNonRetryableApplicationError("VNI unavailable", swe.ErrTypeNICoFailedPrecondition, nil),
+				groupExists:     true,
+				wantCode:        http.StatusPreconditionFailed,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
 			},
 			{
 				name:            "workflow timeout rolls back DB record, terminates workflow and retains DPS group",
@@ -1928,6 +1950,9 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				pool := sc.NewClientPool(tcfg)
 				pool.IDClientMap[st1.ID.String()] = siteClient
 				dps := &vpcPowerProvisionerStub{}
+				if tc.groupExists {
+					dps.existingGroups = []string{tc.powerGroup}
+				}
 				handler := CreateVPCHandler{
 					dbSession: dbSession,
 					tc:        &tmocks.Client{},
@@ -1957,7 +1982,11 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 
 				_, err = cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, vpcID, nil)
 				assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
-				assert.Equal(t, []string{tc.powerGroup}, dps.createdGroups)
+				if tc.groupExists {
+					assert.Empty(t, dps.createdGroups)
+				} else {
+					assert.Equal(t, []string{tc.powerGroup}, dps.createdGroups)
+				}
 				if tc.wantDeleteGroup {
 					assert.Equal(t, []string{tc.powerGroup}, dps.deletedGroups)
 				} else {
@@ -1970,6 +1999,54 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				siteClient.AssertExpectations(t)
 			})
 		}
+
+		t.Run("existing DPS group used by another VPC returns conflict before dispatch", func(t *testing.T) {
+			groupOwner := testVPCBuildVPC(t, dbSession, "vpc-rg-in-use-owner", ip, tn2, st1, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu2)
+			_, err := cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
+				VpcID:              groupOwner.ID,
+				PowerResourceGroup: cutil.GetPtr("rg-in-use"),
+			})
+			require.NoError(t, err)
+
+			vpcID := uuid.New()
+			siteClient := &tmocks.Client{}
+			pool := sc.NewClientPool(tcfg)
+			pool.IDClientMap[st1.ID.String()] = siteClient
+			dps := &vpcPowerProvisionerStub{existingGroups: []string{"rg-in-use"}}
+			handler := CreateVPCHandler{
+				dbSession: dbSession,
+				tc:        &tmocks.Client{},
+				scp:       pool,
+				cfg:       cfg,
+				dps:       dps,
+			}
+
+			body, err := json.Marshal(model.APIVpcCreateRequest{
+				ID:                 &vpcID,
+				Name:               "vpc-rg-in-use",
+				SiteID:             st1.ID.String(),
+				PowerResourceGroup: cutil.GetPtr("rg-in-use"),
+			})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			ec := e.NewContext(req, rec)
+			ec.SetParamNames("orgName")
+			ec.SetParamValues(tnOrg)
+			ec.Set("user", tnu)
+			ec.SetRequest(ec.Request().WithContext(ctx))
+
+			require.NoError(t, handler.Handle(ec))
+			assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "Power resource group already exists")
+
+			_, err = cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, vpcID, nil)
+			assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			assert.Empty(t, dps.createdGroups)
+			assert.Empty(t, dps.deletedGroups)
+			siteClient.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
 	})
 }
 

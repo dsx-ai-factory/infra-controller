@@ -594,8 +594,11 @@ type VpcFilterInput struct {
 	NetworkSecurityGroupIDs   []string
 	Org                       *string
 	NetworkVirtualizationType *string
-	Statuses                  []string
-	SearchQuery               *string
+	// PowerResourceGroup matches the DPS resource group name after trimming
+	// surrounding whitespace, as the DPS client trims names before use.
+	PowerResourceGroup *string
+	Statuses           []string
+	SearchQuery        *string
 	// IncludeDeleted returns soft-deleted rows in addition to active ones.
 	IncludeDeleted bool
 }
@@ -764,6 +767,11 @@ func (vsd VpcSQLDAO) setQueryWithFilter(filter VpcFilterInput, query *bun.Select
 	if filter.NetworkVirtualizationType != nil {
 		query = query.Where("v.network_virtualization_type = ?", filter.NetworkVirtualizationType)
 		cotel.SetAttribute(vpcDAOSpan, attribute.String("network_virtualization_type", *filter.NetworkVirtualizationType))
+	}
+
+	if filter.PowerResourceGroup != nil {
+		query = query.Where("btrim(v.power_resource_group) = btrim(?)", *filter.PowerResourceGroup)
+		cotel.SetAttribute(vpcDAOSpan, attribute.String("power_resource_group", *filter.PowerResourceGroup))
 	}
 
 	if filter.Statuses != nil {
