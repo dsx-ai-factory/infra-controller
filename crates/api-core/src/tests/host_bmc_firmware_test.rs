@@ -680,7 +680,7 @@ known_firmware = [
     // And a directory that has no metadata, just to make sure we don't panic
     let mut dir = tmpdir.path().to_path_buf();
     dir.push("bad");
-    fs::create_dir_all(dir.clone())?;
+    fs::create_dir_all(dir)?;
 
     let mut cfg = api_fixtures::get_config();
     cfg.firmware_global.firmware_directory = tmpdir.path().to_path_buf();
@@ -733,8 +733,8 @@ fn test_merge_firmware_configs_write(
 ) -> Result<(), eyre::Report> {
     let mut dir = tmpdir.path().to_path_buf();
     dir.push(name);
-    fs::create_dir_all(dir.clone())?;
-    let mut file = dir.clone();
+    fs::create_dir_all(&dir)?;
+    let mut file = dir;
     file.push("metadata.toml");
     fs::write(file, contents)?;
 
