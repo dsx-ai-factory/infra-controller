@@ -155,10 +155,11 @@ nico-hardware-health:
     CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED: null
 ```
 
-The chart always sets the shard variables when `config` is set, so `shard` and
+The chart sets the shard variables when `config` is set, so `shard` and
 `shards_count` in the file have no effect. With `shards` at `1`, the pod runs
-as shard `0` of `1` unless `env` sets the shard variables. With `shards` above
-`1`, each pod gets its own shard. An environment variable
+as shard `0` of `1`. The exception is an `env` that sets any shard variable.
+The chart then adds none, and `env` and the file decide the shard. With
+`shards` above `1`, each pod gets its own shard. An environment variable
 for a list setting replaces the whole list in the file. For example, when `env`
 sets `CARBIDE_HEALTH__SINKS__OTLP__TARGETS`, the service ignores every
 `[[sinks.otlp.targets]]` table in the file. Remove that variable from `env`

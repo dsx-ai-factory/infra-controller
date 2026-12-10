@@ -263,15 +263,18 @@ spec:
         - name: CARBIDE_HEALTH__SHARDS_COUNT
           value: {{ $shards | quote }}
         {{- else if $config }}
-        {{- /* One pod must cover every endpoint, whatever the file says. */}}
-        {{- $envKeys := list }}
+        {{- /* One pod must cover every endpoint, whatever the file says. Shard variables in env keep control. */}}
+        {{- $shardDefaults := dict "NICO_HEALTH__SHARD" "0" "NICO_HEALTH__SHARDS_COUNT" "1" "CARBIDE_HEALTH__SHARD" "0" "CARBIDE_HEALTH__SHARDS_COUNT" "1" }}
+        {{- $envOwnsShards := false }}
         {{- if kindIs "map" .Values.env }}
         {{- range $key, $_ := .Values.env }}
-        {{- $envKeys = append $envKeys (upper $key) }}
+        {{- if hasKey $shardDefaults (upper $key) }}
+        {{- $envOwnsShards = true }}
         {{- end }}
         {{- end }}
-        {{- range $key, $value := dict "NICO_HEALTH__SHARD" "0" "NICO_HEALTH__SHARDS_COUNT" "1" "CARBIDE_HEALTH__SHARD" "0" "CARBIDE_HEALTH__SHARDS_COUNT" "1" }}
-        {{- if not (has $key $envKeys) }}
+        {{- end }}
+        {{- if not $envOwnsShards }}
+        {{- range $key, $value := $shardDefaults }}
         - name: {{ $key }}
           value: {{ $value | quote }}
         {{- end }}

@@ -180,12 +180,12 @@ tests:
             value: "1"
         template: templates/deployment.yaml
 
-  - it: keeps shard variables that env sets for a single-shard Deployment
+  - it: adds no shard defaults when env sets shard variables under both prefixes
     set:
       config: "a = 1\n"
       env:
         NICO_HEALTH__SHARD: "2"
-        NICO_HEALTH__SHARDS_COUNT: "3"
+        CARBIDE_HEALTH__SHARDS_COUNT: "3"
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -193,17 +193,49 @@ tests:
             name: NICO_HEALTH__SHARD
             value: "2"
         template: templates/deployment.yaml
-      - notContains:
+      - contains:
           path: spec.template.spec.containers[0].env
           content:
-            name: NICO_HEALTH__SHARD
-            value: "0"
+            name: CARBIDE_HEALTH__SHARDS_COUNT
+            value: "3"
         template: templates/deployment.yaml
       - notContains:
           path: spec.template.spec.containers[0].env
           content:
             name: NICO_HEALTH__SHARDS_COUNT
-            value: "1"
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARD
+          any: true
+        template: templates/deployment.yaml
+
+  - it: adds no shard defaults when env sets only the CARBIDE shard variables
+    set:
+      config: "a = 1\n"
+      env:
+        carbide_health__shard: "2"
+        CARBIDE_HEALTH__SHARDS_COUNT: "3"
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARD
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARD
+          any: true
         template: templates/deployment.yaml
 
   - it: sets no shard variables without a config file
