@@ -7256,15 +7256,10 @@ async fn test_dpf_helm_chart_create_retries_missing_namespace(
 
     // Persist the wait reason after the rejection and before retrying the same registration.
     env.run_extension_service_controller_iteration().await;
-    let record = db::extension_service::find_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[service_id],
-        false,
-        false,
-    )
-    .await?
-    .pop()
-    .expect("the registration stays visible while its namespace is unavailable");
+    let record = db::extension_service::find_by_ids(&env.pool, &[service_id], false)
+        .await?
+        .pop()
+        .expect("the registration stays visible while its namespace is unavailable");
     assert_eq!(
         record.status.controller_state.value,
         ExtensionServiceLifecycleState::Creating
@@ -7277,15 +7272,10 @@ async fn test_dpf_helm_chart_create_retries_missing_namespace(
 
     // Kubernetes acceptance in that namespace lets the retry complete the registration.
     env.run_extension_service_controller_iteration().await;
-    let record = db::extension_service::find_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[service_id],
-        false,
-        false,
-    )
-    .await?
-    .pop()
-    .expect("the retried registration remains visible");
+    let record = db::extension_service::find_by_ids(&env.pool, &[service_id], false)
+        .await?
+        .pop()
+        .expect("the retried registration remains visible");
     assert_eq!(
         record.status.controller_state.value,
         ExtensionServiceLifecycleState::Ready

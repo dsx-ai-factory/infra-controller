@@ -99,4 +99,37 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "nico-api.name" . }}
     namespace: {{ include "nico-api.namespace" . }}
+{{- range $serviceNamespace := (.Values.dpf.extensionServiceNamespaces | default (list) | uniq) }}
+{{- if ne $serviceNamespace $namespace }}
+---
+# Extension services in additional namespaces only use the DPUService lifecycle API.
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: {{ include "nico-api.name" $ }}-dpf-extension-services
+  namespace: {{ $serviceNamespace | quote }}
+  labels:
+    {{- include "nico-api.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["svc.dpu.nvidia.com"]
+    resources: ["dpuservices"]
+    verbs: ["get", "create", "patch", "delete"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: {{ include "nico-api.name" $ }}-dpf-extension-services
+  namespace: {{ $serviceNamespace | quote }}
+  labels:
+    {{- include "nico-api.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nico-api.name" $ }}-dpf-extension-services
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "nico-api.name" $ }}
+    namespace: {{ include "nico-api.namespace" $ }}
+{{- end }}
+{{- end }}
 {{- end }}
