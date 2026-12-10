@@ -590,15 +590,14 @@ func (f *fixtureRun) awaitDetached(after time.Time) ([]probeapi.Unit, error) {
 func (f *fixtureRun) pollMachines(after time.Time, settled func(map[string]probeapi.Unit, probeapi.SweepInfo) (bool, error)) ([]probeapi.Unit, error) {
 	ctx, cancel := context.WithDeadline(f.in.ctx, f.end)
 	defer cancel()
+	var pending error
 	for {
-		rows, meta, err := probe.SnapshotUnits(ctx, f.p, f.end, probeapi.Filter{Type: probeapi.UnitTypeHost, Source: new(probeapi.SourceRest)})
-		if err != nil {
-			return nil, instanceObservationError(err)
-		}
-		if err = sourceMeta(meta, probeapi.FamilyRestMachines, f.epoch, float64(f.in.t.s.Observation.IntervalSeconds)); err != nil {
+		rows, meta, err := snapshotUnits(ctx, f.p, f.end, probeapi.Filter{Type: probeapi.UnitTypeHost, Source: new(probeapi.SourceRest)}, probeapi.FamilyRestMachines, f.epoch, float64(f.in.t.s.Observation.IntervalSeconds))
+		if err != nil && !isPending(err) {
 			return nil, err
 		}
-		if meta.SweepStart.After(after) {
+		pending = err
+		if err == nil && meta.SweepStart.After(after) {
 			byID := map[string]probeapi.Unit{}
 			for _, u := range rows {
 				byID[u.ID] = u
@@ -609,10 +608,10 @@ func (f *fixtureRun) pollMachines(after time.Time, settled func(map[string]probe
 			}
 		}
 		if !time.Now().Before(f.end) {
-			return nil, instanceIssue("host associations did not settle")
+			return nil, errors.Join(instanceIssue("host associations did not settle"), pending)
 		}
 		if err = waitInstance(ctx, max(10, f.in.t.s.Observation.IntervalSeconds)); err != nil {
-			return nil, err
+			return nil, errors.Join(err, pending)
 		}
 	}
 }
