@@ -45,7 +45,10 @@ import (
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
 
-const tenantIPBlockAcceptedMessage = "Core accepted tenant IP Block mutation; waiting for inventory"
+const (
+	tenantIPBlockAcceptedMessage     = "Core accepted tenant IP Block mutation; waiting for inventory"
+	tenantIPBlockLockConflictMessage = "Site or IP Block is being modified; retry the request"
+)
 
 // ~~~~~ Create Handler ~~~~~ //
 
@@ -1467,7 +1470,7 @@ func handleTenantIPBlockTxError(c echo.Context, ctx context.Context, logger zero
 		return cutil.NewAPIErrorResponse(c, http.StatusGatewayTimeout, "Tenant IP Block request timed out", nil)
 	}
 	if errors.Is(err, cdb.ErrXactAdvisoryLockFailed) {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Site or IP Block is being modified; retry the request", nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
 	}
 	return common.HandleTxError(c, logger, err, "Failed to mutate tenant IP Block")
 }

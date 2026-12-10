@@ -579,6 +579,20 @@ nicocli allocation delete <allocation-id>
 
 Deletion is blocked if the tenant has active instances, VPC Prefixes, or Subnets consuming resources from the allocation. Terminate dependent resources first.
 
+If allocation deletion returns HTTP 409 because another operation holds the tenant IP Block lock, retry after that operation finishes.
+
+If the provider has already retired the allocation's tenant IP Block (`derivedResourceId`), inventory can finish deleting its VPC Prefix once the Site stops reporting the prefix. A later allocation may have reused the same range. When IPAM cannot distinguish the owner, inventory retains the reservation and records it in the REST database. Operators with read access to that database can find these records even after workflow logs expire.
+
+```sql
+SELECT created, entity_id AS vpc_prefix_id, message
+FROM status_detail
+WHERE status = 'Deleted'
+  AND message LIKE 'IPAM reservation % was retained after provider IP Block %'
+ORDER BY created DESC;
+```
+
+The message identifies the CIDR, IPAM namespace, and retired tenant IP Block. A retained reservation can prevent reuse of a free range. Check active provider allocations, Subnets, and VPC Prefixes in that namespace. If the reservation appears orphaned, contact support with the VPC Prefix ID and the recorded message.
+
 ### Multiple Allocations per Tenant
 
 A tenant can have multiple allocations at the same site with different resource types or instance types. The aggregate compute quota for a given instance type is the sum of all allocation constraints for that type across the tenant's allocations at that site.

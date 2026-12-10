@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	tmocks "go.temporal.io/sdk/mocks"
 )
@@ -2604,6 +2605,8 @@ func TestAllocationHandler_Delete(t *testing.T) {
 		deleteInstanceIDs  []uuid.UUID
 		deleteSubnetID     *uuid.UUID
 		deleteVpcPrefixID  *uuid.UUID
+		commitChild        bool
+		holdChildLock      bool
 		checkFullGrant     bool
 		verifyChildSpanner bool
 		tenantSiteCount    int
@@ -2738,6 +2741,26 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			tmc:                tmc3,
 		},
 		{
+			name:           "busy provider grant returns a retryable conflict",
+			reqOrgName:     ipOrg1,
+			user:           ipu,
+			aID:            aIPBFG.ID,
+			allocation:     aIPBFG,
+			holdChildLock:  true,
+			expectedErr:    true,
+			expectedStatus: http.StatusConflict,
+		},
+		{
+			name:           "rechecks child prefixes after an in-flight allocation commits",
+			reqOrgName:     ipOrg1,
+			user:           ipu,
+			aID:            aIPBFG.ID,
+			allocation:     aIPBFG,
+			commitChild:    true,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
 			name:            "success case with IPBlock with Full Grant which should be cleared",
 			reqOrgName:      ipOrg1,
 			user:            ipu,
@@ -2798,10 +2821,63 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				tc:        tc.tmc,
 				cfg:       cfg,
 			}
+			if tc.holdChildLock {
+				lock, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, lock.Rollback()) })
+				key := fmt.Sprintf("%s-%s", tenant1.ID, *tc.allocation.AllocationConstraints[0].DerivedResourceID)
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(key), false))
+			}
+			if tc.commitChild {
+				dah.dbSession = testProviderGrantRepeatableReadSession(t)
+				blockID := uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID)
+				key := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant1.ID, blockID))
+				writer, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				committed := false
+				t.Cleanup(func() {
+					if !committed {
+						require.NoError(t, writer.Rollback())
+					}
+				})
+				require.NoError(t, writer.AcquireAdvisoryLock(ctx, key, false))
+				child, err := vpcPrefixDAO.Create(ctx, writer, cdbm.VpcPrefixCreateInput{
+					Name: "in-flight", TenantOrg: tnOrg1, TenantID: tenant1.ID, VpcID: vpc1.ID,
+					SiteID: site.ID, IpBlockID: &blockID, Prefix: "192.170.1.0/24", PrefixLength: 24,
+					Status: cdbm.VpcPrefixStatusReady, CreatedBy: tnu.ID,
+				})
+				require.NoError(t, err)
+				hook := &expectedMachineQueryHook{
+					queryPrefix: fmt.Sprintf("SELECT pg_try_advisory_xact_lock(%d)", key), armed: true,
+					afterQuery: func(event *bun.QueryEvent) {
+						require.NoError(t, event.Err)
+						require.NoError(t, writer.Commit())
+						committed = true
+					},
+				}
+				dah.dbSession.DB.AddQueryHook(hook)
+				t.Cleanup(func() {
+					if committed {
+						require.NoError(t, vpcPrefixDAO.Delete(ctx, nil, child.ID))
+					}
+					assert.True(t, hook.fired)
+				})
+			}
 			err := dah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusAccepted)
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.holdChildLock {
+				assert.Contains(t, rec.Body.String(), tenantIPBlockLockConflictMessage)
+			}
+			if tc.commitChild || tc.holdChildLock {
+				id := uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID)
+				_, err = ipbDAO.GetByID(ctx, nil, id, nil)
+				require.NoError(t, err)
+				root, err := ipbDAO.GetByID(ctx, nil, ipbFG.ID, nil)
+				require.NoError(t, err)
+				assert.True(t, root.FullGrant)
+			}
 			if !tc.expectedErr {
 				// verify allocation deleted
 				aDAO := cdbm.NewAllocationDAO(dbSession)

@@ -675,6 +675,9 @@ func TestIPBlockSQLDAO_GetOne(t *testing.T) {
 	tenantSitePrefix := create("tenant-site-prefix", &tenant.ID, &tenantSitePrefixID, cutil.GetPtr(false), 32)
 	linkedAllocation := create("linked-allocation", &tenant.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr(true), 33)
 	unlinkedTenantBlock := create("unlinked-tenant-block", &tenant.ID, nil, cutil.GetPtr(false), 34)
+	retired := create("retired-tenant-root", &tenant.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr(false), 35)
+	require.NoError(t, dao.Delete(ctx, nil, retired.ID))
+
 	require.True(t, providerRoot.Managed)
 	require.True(t, allocation.Managed)
 	require.False(t, tenantSitePrefix.Managed)
@@ -692,6 +695,23 @@ func TestIPBlockSQLDAO_GetOne(t *testing.T) {
 		filter  IPBlockFilterInput
 		wantErr error
 	}{
+		{
+			name:    "soft-deleted tenant root is hidden by default",
+			id:      retired.ID,
+			filter:  IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}},
+			wantErr: db.ErrDoesNotExist,
+		},
+		{
+			name:   "owner can retrieve a soft-deleted tenant root",
+			id:     retired.ID,
+			filter: IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}, IncludeDeleted: true},
+		},
+		{
+			name:    "including soft-deleted rows preserves the tenant filter",
+			id:      retired.ID,
+			filter:  IPBlockFilterInput{TenantIDs: []uuid.UUID{uuid.New()}, IncludeDeleted: true},
+			wantErr: db.ErrDoesNotExist,
+		},
 		{
 			name:   "provider sees linked Allocation",
 			id:     linkedAllocation.ID,
