@@ -358,6 +358,53 @@ pub async fn find_svpc_by_machine_id_for_update(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Keep the prepared Scout commands on their original card revisions and PCI routes
+/// until handout commits. A DPA controller may already hold a card before it needs
+/// the host, so a busy row defers the batch instead of waiting behind that controller.
+pub async fn try_lock_svpc_handout(
+    txn: &mut PgConnection,
+    host: HostMachineId,
+    prepared: &mut [&DpaInterface],
+) -> Result<bool, DatabaseError> {
+    prepared.sort_unstable_by_key(|card| card.id);
+    let ids: Vec<_> = prepared.iter().map(|card| card.id).collect();
+    let query = "SELECT id, controller_state_version, pci_name, device_info FROM dpa_interfaces
+                 WHERE machine_id=$1 AND id=ANY($2) AND interface_type='Svpc' AND deleted IS NULL
+                 ORDER BY id FOR SHARE SKIP LOCKED";
+    #[derive(sqlx::FromRow)]
+    struct HandoutCard {
+        id: DpaInterfaceId,
+        controller_state_version: ConfigVersion,
+        pci_name: String,
+        device_info: Option<sqlx::types::Json<MlxDeviceInfo>>,
+    }
+    // These are the report fields used to select an S-VPC firmware image.
+    fn firmware_inputs(
+        device: &MlxDeviceInfo,
+    ) -> (&Option<String>, &Option<String>, &Option<String>) {
+        (
+            &device.part_number,
+            &device.psid,
+            &device.fw_version_current,
+        )
+    }
+    let current: Vec<HandoutCard> = sqlx::query_as(query)
+        .bind(host)
+        .bind(ids)
+        .fetch_all(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(current.len() == prepared.len()
+        && current.iter().zip(prepared.iter()).all(|(live, card)| {
+            live.id == card.id
+                && live.controller_state_version == card.controller_state.version
+                && live.pci_name == card.pci_name
+                && (card.controller_state.value != DpaInterfaceControllerState::ApplyFirmware
+                    || live.device_info.as_deref().map(firmware_inputs)
+                        == card.device_info.as_ref().map(firmware_inputs))
+        }))
+}
+
 /// Batch-load DPA interfaces for many machines in a single query.
 ///
 /// This is the set-oriented counterpart to [`find_by_machine_id`]: callers that

@@ -3,7 +3,7 @@
 
 module github.com/NVIDIA/infra-controller/rest-api/sdk/standard
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/stretchr/testify v1.11.1

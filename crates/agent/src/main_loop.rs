@@ -66,10 +66,11 @@ use crate::instrumentation::{
 };
 use crate::machine_inventory_updater::MachineInventoryUpdaterConfig;
 use crate::network_monitor::{self, NetworkPingerType};
+use crate::runtime::{AgentNetworkPlan, AgentPlatform, reconcile_network};
 use crate::util::{get_host_boot_timestamp, jittered_interval};
 use crate::{
-    FMDS_MINIMUM_HBN_VERSION, HBNDeviceNames, NVUE_MINIMUM_HBN_VERSION, RunOptions, astra_weave,
-    command_line, ethernet_virtualization, extension_services, get_non_empty_str, hbn, health,
+    FMDS_MINIMUM_HBN_VERSION, HBNDeviceNames, NVUE_MINIMUM_HBN_VERSION, astra_weave, command_line,
+    ethernet_virtualization, extension_services, get_non_empty_str, hbn, health,
     instance_metadata_endpoint, lldp, machine_inventory_updater, managed_files, mtu, netlink, nvue,
     periodic_config_fetcher, pretty_cmd, sysfs, upgrade,
 };
@@ -492,7 +493,7 @@ pub(super) async fn setup_and_run(
         cancel_token.clone(),
     );
 
-    let mut main_loop = MainLoop {
+    let mut main_loop = LinuxAgentPlatform {
         instrumentation,
         carbide_client_config,
         build_version,
@@ -525,13 +526,16 @@ pub(super) async fn setup_and_run(
         nvue_context,
         dhcp_interface_translation_mode,
         health_controller,
-        current_network_version: CurrentNetworkVersion::default(),
         fmds_instance_config_version: FmdsInstanceConfigVersion::default(),
         last_ovs_restart_version: None,
         ovs_restart_retry_backoff: None,
+        background_tasks: &mut background_tasks,
+        cancel_token: &cancel_token,
+        fmds_ipv6_gateway: None,
+        fmds_supported: false,
     };
 
-    let outcome = main_loop.run(&mut background_tasks, &cancel_token).await;
+    let outcome = main_loop.run().await;
     cancel_token.cancel();
     background_tasks.join_all().await;
     outcome
@@ -576,7 +580,7 @@ async fn apply_fmds_interface(
     Ok(())
 }
 
-struct MainLoop {
+struct LinuxAgentPlatform<'a> {
     instrumentation: carbide_instrument::Instrumentation,
     carbide_client_config: Arc<CarbideClientConfig>,
     machine_id: DpuMachineId,
@@ -612,10 +616,13 @@ struct MainLoop {
     /// (never back to not-ready) once the first HBN+DHCP+FMDS apply succeeds
     /// in containerized (DPF) mode; unused in DpuOs mode.
     health_controller: metrics_endpoint::HealthController,
-    current_network_version: CurrentNetworkVersion,
     fmds_instance_config_version: FmdsInstanceConfigVersion,
     last_ovs_restart_version: Option<String>,
     ovs_restart_retry_backoff: Option<OvsRestartRetryBackoff>,
+    background_tasks: &'a mut JoinSet<()>,
+    cancel_token: &'a CancellationToken,
+    fmds_ipv6_gateway: Option<Ipv6Network>,
+    fmds_supported: bool,
 }
 
 struct OvsRestartRetryBackoff {
@@ -635,7 +642,7 @@ struct IterationResult {
 /// VPCs changes the first policy selected for an NSG ID. Skips retain the
 /// applied winner and its service observation.
 #[derive(Debug, Default)]
-struct CurrentNetworkVersion {
+pub(super) struct CurrentNetworkVersion {
     managed_host_config_version: Option<String>,
     instance_network_config_version: Option<String>,
     rendered_inputs_hash: Option<u64>,
@@ -651,7 +658,7 @@ impl CurrentNetworkVersion {
     /// Returns whether the explicit versions and HBN inputs from the response,
     /// plus the supplemental network config contents, match the last
     /// successful network reconciliation.
-    fn matches_versions_from(
+    pub(super) fn matches_versions_from(
         &self,
         conf: &ManagedHostNetworkConfigResponse,
         supplemental_config: Option<&str>,
@@ -709,7 +716,7 @@ impl CurrentNetworkVersion {
     ///
     /// Callers must supply the update and DHCP results for `applied`, set `hbn_attempted`
     /// when NVUE reconciliation was attempted, and read `latest` from the cache after that work.
-    fn record_reconciled_version(
+    pub(super) fn record_reconciled_version(
         &mut self,
         applied: &ManagedHostNetworkConfigResponse,
         latest: Option<&ManagedHostNetworkConfigResponse>,
@@ -752,6 +759,10 @@ impl CurrentNetworkVersion {
             }
         }
         false
+    }
+
+    pub(super) fn service_observation(&self) -> Option<&rpc::ServiceVpcNetworkStatusObservation> {
+        self.service_vpc_network_observation.as_ref()
     }
 
     /// Compares `managed_host_config_version`, `instance_network_config_version`, the generation
@@ -1079,19 +1090,15 @@ async fn fetch_last_dhcp_requests(dhcp_grpc_server: Option<&str>) -> Vec<rpc::La
         .collect()
 }
 
-impl MainLoop {
-    /// Runs the MainLoop in endless mode
-    async fn run(
-        &mut self,
-        background_tasks: &mut JoinSet<()>,
-        cancel_token: &CancellationToken,
-    ) -> Result<(), eyre::Report> {
+impl LinuxAgentPlatform<'_> {
+    async fn run(&mut self) -> Result<(), eyre::Report> {
         let mut term_signal = signal(SignalKind::terminate())?;
         let mut hup_signal = signal(SignalKind::hangup())?;
 
+        let mut current_network_version = CurrentNetworkVersion::default();
         loop {
             let result = self
-                .run_single_iteration(background_tasks, cancel_token)
+                .run_single_iteration(&mut current_network_version)
                 .await?;
             if result.stop_agent {
                 return Ok(());
@@ -1121,81 +1128,13 @@ impl MainLoop {
             }
         }
     }
+}
 
-    async fn restart_ovs_after_admin_network_change_if_needed(
-        &mut self,
-        conf: &ManagedHostNetworkConfigResponse,
-        status_out: &mut rpc::DpuNetworkStatus,
-    ) -> bool {
-        if !conf.use_admin_network_changed.unwrap_or_default() {
-            return true;
-        }
-
-        let now = Instant::now();
-        let mut can_ack_network_config = true;
-        if !self.options.agent_platform_type.is_dpu_os() {
-            tracing::info!(
-                agent_platform_type = ?self.options.agent_platform_type,
-                managed_host_config_version =
-                    conf.managed_host_config_version.as_str(),
-                "Skip OVS restart because agent is not running on DPU OS"
-            );
-        } else if self.last_ovs_restart_version.as_deref()
-            == Some(conf.managed_host_config_version.as_str())
-        {
-            tracing::info!(
-                managed_host_config_version = conf.managed_host_config_version.as_str(),
-                "Skip OVS restart because this network config version already restarted OVS"
-            );
-        } else if self
-            .ovs_restart_retry_backoff
-            .as_ref()
-            .is_some_and(|backoff| {
-                backoff.managed_host_config_version == conf.managed_host_config_version
-                    && now < backoff.retry_after
-            })
-        {
-            tracing::warn!(
-                managed_host_config_version = conf.managed_host_config_version.as_str(),
-                "Skip OVS restart retry because backoff is still active"
-            );
-            status_out.network_config_error =
-                Some("waiting to retry OVS restart after prior failure".to_string());
-            can_ack_network_config = false;
-        } else {
-            tracing::info!(
-                managed_host_config_version = conf.managed_host_config_version.as_str(),
-                "Restart OVS because use_admin_network_changed is set to true"
-            );
-            if let Err(err) = crate::ovs::restart_ovs(&self.instrumentation)
-                .await
-                .wrap_err("restarting OVS after admin network change")
-            {
-                self.instrumentation.emit(OvsRestart::Retrying {
-                    error: format!("{err:#}"),
-                    managed_host_config_version: conf.managed_host_config_version.clone(),
-                });
-                status_out.network_config_error = Some(err.to_string());
-                self.ovs_restart_retry_backoff = Some(OvsRestartRetryBackoff {
-                    managed_host_config_version: conf.managed_host_config_version.clone(),
-                    retry_after: Instant::now() + OVS_RESTART_RETRY_BACKOFF,
-                });
-                can_ack_network_config = false;
-            } else {
-                self.last_ovs_restart_version = Some(conf.managed_host_config_version.clone());
-                self.ovs_restart_retry_backoff = None;
-            }
-        }
-        tracing::info!(can_ack_network_config, "Finished restarting OVS");
-
-        can_ack_network_config
-    }
-
+impl LinuxAgentPlatform<'_> {
     /// Runs a single iteration of the main loop
     async fn run_single_iteration(
         &mut self,
-        background_tasks: &mut JoinSet<()>,
-        cancel_token: &CancellationToken,
+        current_network_version: &mut CurrentNetworkVersion,
     ) -> Result<IterationResult, eyre::Report> {
         let loop_start = Instant::now();
 
@@ -1262,316 +1201,33 @@ impl MainLoop {
 
                 let instance_data = self.periodic_config_reader.meta_data_conf_reader();
 
-                let fmds_ipv6_gateway = self.agent_config.fmds_armos_networking.ipv6_gateway()?;
+                self.fmds_ipv6_gateway = self.agent_config.fmds_armos_networking.ipv6_gateway()?;
 
                 let tenant_peers = ethernet_virtualization::tenant_peers(&conf);
                 let mut should_check_ipv6_unicast = false;
                 // Stays `None` when HBN is down and the DHCP update is skipped.
                 let mut dhcp_server_update = None;
                 if self.is_hbn_up {
-                    // First thing is to read the existing HBN version and properly set the hbn device names
-                    // associated with that version.
-                    let hbn_version = match self.nvue_context.as_mut() {
-                        None => hbn::read_version().await?,
-                        Some(nvue_context) => {
-                            let nvue_system_build =
-                                nvue_context.nvue_client.system_build_info().await?;
-                            match nvue_system_build.strip_prefix("HBN ") {
-                                Some(hbn_version) => Ok(hbn_version.into()),
-                                None => Err(eyre::format_err!(
-                                    "couldn't parse HBN version from NVUE system build (\"{nvue_system_build}\")"
-                                )),
-                            }?
-                        }
-                    };
-
-                    let hbn_version = Version::from(hbn_version.as_str())
-                        .ok_or(eyre::eyre!("unable to convert string to version"))?;
-                    // HBN changed their naming scheme in HBN 2.3 from _sf to _if so we will pass that little bit around
-                    // after doing an initial version check instead of assuming _sf
-                    self.hbn_device_names = HBNDeviceNames::new(hbn_version.clone());
-
-                    // NVUE is the only supported configuration path. If the DPU's
-                    // HBN/DOCA is too old to support NVUE, we cannot configure it.
-                    if hbn_version < self.nvue_minimum_hbn_version {
-                        return Err(eyre::eyre!(
-                            "HBN version {hbn_version} is older than the minimum required for NVUE ({NVUE_MINIMUM_HBN_VERSION})"
-                        ));
-                    }
-
-                    // Now issue a one time per container runtime hack in the event the hack is needed for new DPU hardware
-                    if self.options.hbn_config_mode.is_container_exec()
-                        && let Err(err) = nvue::hack_platform_config_for_nvue().await
-                    {
-                        tracing::error!(
-                            error = format!("{err:#}"),
-                            "Hacking the container platform config."
-                        );
-                    };
-
-                    if self.options.hbn_config_mode.is_container_exec()
-                        && let Err(e) = self.hbn_file_configs.ensure_configs().await
-                    {
-                        tracing::error!(
-                            machine_id = %self.machine_id,
-                            error = %e,
-                            "Failed to ensure HBN container file configuration"
-                        );
-                    }
-
-                    tracing::trace!(network_config = ?conf, "Desired network config");
-                    // Resolve the virtualization type used to generate HBN
-                    // configuration, including any RunOptions override. The IPv6
-                    // health gate follows that same effective value.
-                    let virtualization_type = effective_virtualization_type(&conf, &self.options)?;
-                    should_check_ipv6_unicast =
-                        ipv6_unicast_health_enabled(&conf, virtualization_type);
-
-                    let dhcp_result = ethernet_virtualization::update_dhcp(
-                        &self.agent_config.hbn.root_dir,
+                    let config_reader = self.periodic_config_reader.clone();
+                    let factory_mac = self.factory_mac_address;
+                    let update = reconcile_network(
+                        self,
+                        current_network_version,
                         &conf,
-                        self.agent_config.hbn.skip_reload,
-                        &self.service_addrs,
-                        self.hbn_device_names.clone(),
-                        self.options.dhcp_grpc_server.clone(),
-                        self.dhcp_interface_translation_mode.as_ref(),
+                        instance_data.as_deref(),
+                        factory_mac,
+                        &mut status_out,
+                        &config_reader,
                     )
-                    .await;
-
-                    // Read the supplemental network config (if configured) on
-                    // every iteration so in-place edits to the mounted file are
-                    // picked up. A configured-but-unreadable file fails the
-                    // update loudly instead of silently applying an unmerged
-                    // config.
-                    let mut supplemental_config_error = None;
-                    let supplemental_config =
-                        match &self.agent_config.network.supplemental_config_path {
-                            None => None,
-                            Some(path) => match std::fs::read_to_string(path) {
-                                Ok(contents) => Some(contents),
-                                Err(err) => {
-                                    supplemental_config_error = Some(eyre::eyre!(
-                                        "couldn't read supplemental network config {}: {err}",
-                                        path.display()
-                                    ));
-                                    None
-                                }
-                            },
-                        };
-
-                    let mut hbn_attempted = false;
-                    let mut nvue_applied_before_fmds = false;
-                    let update_result = if let Err(error) =
-                        require_dhcp_before_ipv6_only_network_update(&conf, &dhcp_result)
-                    {
-                        Err(error)
-                    } else if let Some(err) = supplemental_config_error {
-                        Err(err)
-                    } else if self
-                        .current_network_version
-                        .matches_versions_from(&conf, supplemental_config.as_deref())
-                    {
-                        tracing::debug!(
-                            current_network_version = ?self.current_network_version,
-                            "No configuration change, skipping HBN updates"
-                        );
-                        Ok(false)
-                    } else {
-                        // Address, DAD, listener and route failures belong to this
-                        // update, not agent startup. Keep the version pending and
-                        // report the error so the next tick retries the same config.
-                        async {
-                            let nvue_first = self.options.agent_platform_type.is_dpu_os()
-                                && fmds_ipv6_gateway.is_some();
-                            let apply_fmds = async {
-                                if self.options.agent_platform_type.is_dpu_os()
-                                    && hbn_version >= self.fmds_minimum_hbn_version
-                                {
-                                    let proposed_routes = fmds_tenant_routes(&conf)?;
-                                    let fmds_proposed_interfaces =
-                                        &self.agent_config.fmds_armos_networking;
-                                    let network_plan =
-                                        DpuNetworkInterfaces::new(fmds_proposed_interfaces);
-                                    apply_fmds_interface(
-                                        self.hbn_device_names.sfs[0],
-                                        network_plan,
-                                        fmds_ipv6_gateway.is_some(),
-                                        &mut self.pending_metadata_service,
-                                        background_tasks,
-                                        cancel_token,
-                                    )
-                                    .await?;
-
-                                    // Reply routes select a source assigned above. Do not acknowledge
-                                    // this configuration before both the address and route are installed.
-                                    let route_plan = plan_fmds_armos_routing(
-                                        self.hbn_device_names.sfs[0],
-                                        &proposed_routes,
-                                        fmds_ipv6_gateway,
-                                    )
-                                    .await?;
-                                    tracing::trace!(route_plan = ?route_plan, "Route plan");
-
-                                    Route::apply(route_plan).await?;
-                                }
-                                Ok::<_, eyre::Report>(())
-                            };
-
-                            let update_flavor = match self.nvue_context.as_mut() {
-                                Some(nvue_context) => NvueUpdateFlavor::RestApi { nvue_context },
-                                None => NvueUpdateFlavor::StartupFile {
-                                    hbn_root: &self.agent_config.hbn.root_dir,
-                                    skip_post: self.agent_config.hbn.skip_reload,
-                                },
-                            };
-                            let apply_nvue = ethernet_virtualization::update_nvue(
-                                virtualization_type,
-                                update_flavor,
-                                &conf,
-                                &self.service_addrs,
-                                self.hbn_device_names.clone(),
-                                supplemental_config.as_deref(),
-                                fmds_ipv6_gateway,
-                            );
-                            if nvue_first {
-                                // A duplicate or tentative metadata address must not prevent
-                                // tenant changes, especially quarantine, from reaching NVUE.
-                                hbn_attempted = true;
-                                let hbn_changed = apply_nvue.await?;
-                                nvue_applied_before_fmds = true;
-                                has_changed_hbn_config = hbn_changed;
-                                has_changed_configs = hbn_changed;
-                                apply_fmds.await?;
-                                Ok(hbn_changed)
-                            } else {
-                                // Keep the existing IPv4 address/route-before-NVUE ordering.
-                                apply_fmds.await?;
-                                hbn_attempted = true;
-                                apply_nvue.await
-                            }
-                        }
-                        .await
-                    };
-
-                    // Maintenance-only delivery must not reconcile Weave attachments.
-                    let mut astra_config_status = None;
-                    if let Some(astra_config) = conf.astra_config.as_ref()
-                        && astra_config.is_attachment_config_present.unwrap_or(true)
-                    {
-                        astra_config_status = Some(
-                            astra_weave::build_notify_weave_ew_vpc_astra_config(Some(astra_config))
-                                .await,
-                        );
-                    }
-
-                    let latest_network_config = self.periodic_config_reader.net_conf_read();
-                    let version_recorded = self.current_network_version.record_reconciled_version(
-                        &conf,
-                        latest_network_config.as_deref(),
-                        supplemental_config.as_deref(),
-                        hbn_attempted,
-                        &update_result,
-                        &dhcp_result,
-                    );
-                    match (update_result, &dhcp_result) {
-                        (Ok(hbn_changed), Ok(dhcp_changed)) if !version_recorded => {
-                            // Leave an obsolete successful apply pending so the next iteration
-                            // reconciles the latest cached response. Retain its change flags for the
-                            // post-config health wait and active loop period.
-                            has_changed_hbn_config = hbn_changed;
-                            has_changed_configs = hbn_changed || *dhcp_changed;
-                            tracing::info!(
-                                "Desired network configuration changed during the update"
-                            );
-                        }
-                        (Ok(hbn_changed), Ok(dhcp_changed)) => {
-                            has_changed_hbn_config = hbn_changed;
-                            has_changed_configs = hbn_changed || *dhcp_changed;
-                            hbn_dhcp_applied_ok = true;
-                            if self.options.agent_platform_type.is_dpu_os()
-                                && let Err(err) = mtu::ensure().await
-                            {
-                                tracing::error!(error = %err, "Error reading/setting MTU for p0 or p1");
-                            }
-
-                            let can_ack_network_config = self
-                                .restart_ovs_after_admin_network_change_if_needed(
-                                    &conf,
-                                    &mut status_out,
-                                )
-                                .await;
-
-                            if can_ack_network_config {
-                                (
-                                    current_host_network_config_version,
-                                    current_instance_network_config_version,
-                                ) = ack_network_config_update(
-                                    &conf,
-                                    instance_data.as_deref(),
-                                    self.current_network_version
-                                        .service_vpc_network_observation
-                                        .as_ref(),
-                                    &mut status_out,
-                                );
-                            }
-
-                            match ethernet_virtualization::interfaces(
-                                &conf,
-                                self.factory_mac_address,
-                                self.nvue_context.as_ref().map(|c| &c.nvue_client),
-                            )
-                            .await
-                            {
-                                Ok(interfaces) => status_out.interfaces = interfaces,
-                                Err(err) => status_out.network_config_error = Some(err.to_string()),
-                            }
-                        }
-                        (update_result, dhcp_result) => {
-                            let mut errors = Vec::new();
-                            if nvue_applied_before_fmds {
-                                // NVUE already applied the transition. Its OVS restart must
-                                // not wait for FMDS recovery, but neither may we acknowledge it.
-                                self.restart_ovs_after_admin_network_change_if_needed(
-                                    &conf,
-                                    &mut status_out,
-                                )
-                                .await;
-                                if let Some(error) = status_out.network_config_error.take() {
-                                    errors.push(error);
-                                }
-                            }
-                            if let Err(err) = update_result {
-                                errors.push(format!("update={err:#}"));
-                            }
-                            if let Err(err) = dhcp_result {
-                                errors.push(format!("dhcp={err:#}"));
-                            }
-                            let err = eyre::eyre!("network update failed: {}", errors.join(", "));
-                            tracing::error!(
-                                error = format!("{err:#}"),
-                                "Writing network configuration"
-                            );
-                            status_out.network_config_error = Some(err.to_string());
-                        }
-                    }
-                    dhcp_server_update = Some(dhcp_result.map(|_| ()));
-
-                    if let Some(result) = astra_config_status {
-                        set_astra_config_status(
-                            conf.astra_config.as_ref(),
-                            result,
-                            &mut status_out,
-                        );
-                    }
-
-                    // In case of secondary DPU, the interface must be disabled if on admin network, else enabled.
-                    // Note that the nvue config handles the blocking of traffic on the interface.  This is only so that the host link reflects the correct state.
-                    if self.options.agent_platform_type.is_dpu_os()
-                        && let Err(err) =
-                            ethernet_virtualization::update_interface_state(&conf).await
-                    {
-                        tracing::error!(error = format!("{err:#}"), "Updating interface state.");
-                    }
+                    .await?;
+                    should_check_ipv6_unicast = update.check_ipv6_unicast;
+                    dhcp_server_update = update.dhcp_server_update;
+                    has_changed_hbn_config = update.has_changed_hbn_config;
+                    has_changed_configs = update.has_changed_configs;
+                    hbn_dhcp_applied_ok = update.applied;
+                    current_host_network_config_version = status_out.network_config_version.clone();
+                    current_instance_network_config_version =
+                        status_out.instance_network_config_version.clone();
                 }
 
                 // Xplane maintenance has no dependency on HBN being up. Its
@@ -1882,13 +1538,258 @@ impl MainLoop {
     }
 }
 
+#[async_trait::async_trait]
+impl AgentPlatform for LinuxAgentPlatform<'_> {
+    async fn restart_ovs(
+        &mut self,
+        conf: &ManagedHostNetworkConfigResponse,
+        status_out: &mut rpc::DpuNetworkStatus,
+    ) -> bool {
+        if !conf.use_admin_network_changed.unwrap_or_default() {
+            return true;
+        }
+
+        let now = Instant::now();
+        let mut can_ack_network_config = true;
+        if !self.options.agent_platform_type.is_dpu_os() {
+            tracing::info!(
+                agent_platform_type = ?self.options.agent_platform_type,
+                managed_host_config_version =
+                    conf.managed_host_config_version.as_str(),
+                "Skip OVS restart because agent is not running on DPU OS"
+            );
+        } else if self.last_ovs_restart_version.as_deref()
+            == Some(conf.managed_host_config_version.as_str())
+        {
+            tracing::info!(
+                managed_host_config_version = conf.managed_host_config_version.as_str(),
+                "Skip OVS restart because this network config version already restarted OVS"
+            );
+        } else if self
+            .ovs_restart_retry_backoff
+            .as_ref()
+            .is_some_and(|backoff| {
+                backoff.managed_host_config_version == conf.managed_host_config_version
+                    && now < backoff.retry_after
+            })
+        {
+            tracing::warn!(
+                managed_host_config_version = conf.managed_host_config_version.as_str(),
+                "Skip OVS restart retry because backoff is still active"
+            );
+            status_out.network_config_error =
+                Some("waiting to retry OVS restart after prior failure".to_string());
+            can_ack_network_config = false;
+        } else {
+            tracing::info!(
+                managed_host_config_version = conf.managed_host_config_version.as_str(),
+                "Restart OVS because use_admin_network_changed is set to true"
+            );
+            if let Err(err) = crate::ovs::restart_ovs(&self.instrumentation)
+                .await
+                .wrap_err("restarting OVS after admin network change")
+            {
+                self.instrumentation.emit(OvsRestart::Retrying {
+                    error: format!("{err:#}"),
+                    managed_host_config_version: conf.managed_host_config_version.clone(),
+                });
+                status_out.network_config_error = Some(err.to_string());
+                self.ovs_restart_retry_backoff = Some(OvsRestartRetryBackoff {
+                    managed_host_config_version: conf.managed_host_config_version.clone(),
+                    retry_after: Instant::now() + OVS_RESTART_RETRY_BACKOFF,
+                });
+                can_ack_network_config = false;
+            } else {
+                self.last_ovs_restart_version = Some(conf.managed_host_config_version.clone());
+                self.ovs_restart_retry_backoff = None;
+            }
+        }
+        tracing::info!(can_ack_network_config, "Finished restarting OVS");
+
+        can_ack_network_config
+    }
+
+    async fn prepare_network(&mut self) -> eyre::Result<Option<VpcVirtualizationType>> {
+        // First thing is to read the existing HBN version and properly set the hbn device names
+        // associated with that version.
+        let hbn_version = match self.nvue_context.as_mut() {
+            None => hbn::read_version().await?,
+            Some(nvue_context) => {
+                let nvue_system_build = nvue_context.nvue_client.system_build_info().await?;
+                match nvue_system_build.strip_prefix("HBN ") {
+                    Some(hbn_version) => Ok(hbn_version.into()),
+                    None => Err(eyre::format_err!(
+                        "couldn't parse HBN version from NVUE system build (\"{nvue_system_build}\")"
+                    )),
+                }?
+            }
+        };
+
+        let hbn_version = Version::from(hbn_version.as_str())
+            .ok_or(eyre::eyre!("unable to convert string to version"))?;
+        // HBN changed their naming scheme in HBN 2.3 from _sf to _if so we will pass that little bit around
+        // after doing an initial version check instead of assuming _sf
+        self.hbn_device_names = HBNDeviceNames::new(hbn_version.clone());
+
+        // NVUE is the only supported configuration path. If the DPU's
+        // HBN/DOCA is too old to support NVUE, we cannot configure it.
+        if hbn_version < self.nvue_minimum_hbn_version {
+            return Err(eyre::eyre!(
+                "HBN version {hbn_version} is older than the minimum required for NVUE ({NVUE_MINIMUM_HBN_VERSION})"
+            ));
+        }
+
+        // Now issue a one time per container runtime hack in the event the hack is needed for new DPU hardware
+        if self.options.hbn_config_mode.is_container_exec()
+            && let Err(err) = nvue::hack_platform_config_for_nvue().await
+        {
+            tracing::error!(
+                error = format!("{err:#}"),
+                "Hacking the container platform config."
+            );
+        };
+
+        if self.options.hbn_config_mode.is_container_exec()
+            && let Err(e) = self.hbn_file_configs.ensure_configs().await
+        {
+            tracing::error!(
+                machine_id = %self.machine_id,
+                error = %e,
+                "Failed to ensure HBN container file configuration"
+            );
+        }
+        self.fmds_supported = hbn_version >= self.fmds_minimum_hbn_version;
+        Ok(self.options.override_network_virtualization_type)
+    }
+
+    async fn apply_dhcp(&mut self, plan: &AgentNetworkPlan<'_>) -> eyre::Result<bool> {
+        ethernet_virtualization::update_dhcp(
+            &self.agent_config.hbn.root_dir,
+            plan.desired,
+            self.agent_config.hbn.skip_reload,
+            &self.service_addrs,
+            self.hbn_device_names.clone(),
+            self.options.dhcp_grpc_server.clone(),
+            self.dhcp_interface_translation_mode.as_ref(),
+        )
+        .await
+    }
+
+    fn supplemental_config(&self) -> eyre::Result<Option<String>> {
+        self.agent_config
+            .network
+            .supplemental_config_path
+            .as_ref()
+            .map(|path| {
+                std::fs::read_to_string(path).wrap_err_with(|| {
+                    format!(
+                        "couldn't read supplemental network config {}",
+                        path.display()
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    fn nvue_before_fmds(&self) -> bool {
+        self.options.agent_platform_type.is_dpu_os() && self.fmds_ipv6_gateway.is_some()
+    }
+
+    async fn apply_fmds(&mut self, conf: &ManagedHostNetworkConfigResponse) -> eyre::Result<()> {
+        if self.options.agent_platform_type.is_dpu_os() && self.fmds_supported {
+            let proposed_routes = fmds_tenant_routes(conf)?;
+            let fmds_proposed_interfaces = &self.agent_config.fmds_armos_networking;
+            let network_plan = DpuNetworkInterfaces::new(fmds_proposed_interfaces);
+            apply_fmds_interface(
+                self.hbn_device_names.sfs[0],
+                network_plan,
+                self.fmds_ipv6_gateway.is_some(),
+                &mut self.pending_metadata_service,
+                self.background_tasks,
+                self.cancel_token,
+            )
+            .await?;
+
+            // Reply routes select a source assigned above. Do not acknowledge
+            // this configuration before both the address and route are installed.
+            let route_plan = plan_fmds_armos_routing(
+                self.hbn_device_names.sfs[0],
+                &proposed_routes,
+                self.fmds_ipv6_gateway,
+            )
+            .await?;
+            tracing::trace!(route_plan = ?route_plan, "Route plan");
+
+            Route::apply(route_plan).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_nvue(&mut self, plan: &AgentNetworkPlan<'_>) -> eyre::Result<bool> {
+        let update_flavor = match self.nvue_context.as_mut() {
+            Some(nvue_context) => NvueUpdateFlavor::RestApi { nvue_context },
+            None => NvueUpdateFlavor::StartupFile {
+                hbn_root: &self.agent_config.hbn.root_dir,
+                skip_post: self.agent_config.hbn.skip_reload,
+            },
+        };
+        ethernet_virtualization::update_nvue(
+            plan.virtualization_type,
+            update_flavor,
+            plan.desired,
+            &self.service_addrs,
+            self.hbn_device_names.clone(),
+            plan.supplemental_config.as_deref(),
+            self.fmds_ipv6_gateway,
+        )
+        .await
+    }
+
+    async fn apply_astra_attachments(
+        &mut self,
+        config: &rpc::AstraConfig,
+    ) -> Option<eyre::Result<rpc::AstraConfigStatus>> {
+        Some(astra_weave::build_notify_weave_ew_vpc_astra_config(Some(config)).await)
+    }
+
+    async fn ensure_mtu(&mut self) {
+        if self.options.agent_platform_type.is_dpu_os()
+            && let Err(err) = mtu::ensure().await
+        {
+            tracing::error!(error = %err, "Error reading/setting MTU for p0 or p1");
+        }
+    }
+
+    async fn interfaces(
+        &mut self,
+        plan: &AgentNetworkPlan<'_>,
+    ) -> eyre::Result<Vec<rpc::InstanceInterfaceStatusObservation>> {
+        ethernet_virtualization::interfaces(
+            plan.desired,
+            plan.factory_mac,
+            self.nvue_context.as_ref().map(|c| &c.nvue_client),
+        )
+        .await
+    }
+
+    async fn update_interface_state(&mut self, plan: &AgentNetworkPlan<'_>, _applied: bool) {
+        // In case of secondary DPU, the interface must be disabled if on admin network, else enabled.
+        // Note that the nvue config handles the blocking of traffic on the interface.  This is only so that the host link reflects the correct state.
+        if self.options.agent_platform_type.is_dpu_os()
+            && let Err(err) = ethernet_virtualization::update_interface_state(plan.desired).await
+        {
+            tracing::error!(error = format!("{err:#}"), "Updating interface state.");
+        }
+    }
+}
+
 /// Enables IPv6-unicast health only after the effective FNN configuration has
 /// the dedicated IPv6 loopback used by that underlay.
 ///
 /// FNN templates activate the address family before the loopback pool is
 /// available, so FRR summary-key presence cannot serve as the activation
 /// signal.
-fn ipv6_unicast_health_enabled(
+pub(super) fn ipv6_unicast_health_enabled(
     conf: &ManagedHostNetworkConfigResponse,
     virtualization_type: VpcVirtualizationType,
 ) -> bool {
@@ -1903,9 +1804,9 @@ fn ipv6_unicast_health_enabled(
 /// to use for generating configuration. This defaults to whatever
 /// comes from Carbide API, with the ability to override with runtime
 /// options.
-fn effective_virtualization_type(
+pub(super) fn effective_virtualization_type(
     conf: &ManagedHostNetworkConfigResponse,
-    options: &RunOptions,
+    override_type: Option<VpcVirtualizationType>,
 ) -> eyre::Result<VpcVirtualizationType> {
     // First, grab the VpcVirtualizationType returned to us
     // from the Carbide API (which *should* be what comes from
@@ -1923,8 +1824,7 @@ fn effective_virtualization_type(
     // And now see if the remote virtualization type should be overwritten
     // by runtime options. If it's not, and the remote value was also unset,
     // then just use EthernetVirtualizer.
-    let virtualization_type = options
-        .override_network_virtualization_type // dev
+    let virtualization_type = override_type
         .or(virtualization_type_from_remote)
         .unwrap_or_else(|| {
             tracing::warn!(
@@ -1940,7 +1840,7 @@ fn effective_virtualization_type(
 /// `set_astra_config_status` reports attempted Astra reconciliation independently
 /// of HBN/DHCP acknowledgements. Absent configuration leaves the report unchanged.
 /// Failure records an error unless the caller has already recorded one.
-fn set_astra_config_status(
+pub(super) fn set_astra_config_status(
     config: Option<&rpc::AstraConfig>,
     result: eyre::Result<rpc::AstraConfigStatus>,
     status_out: &mut rpc::DpuNetworkStatus,
@@ -1975,12 +1875,12 @@ fn set_astra_config_status(
 ///
 /// Callers must supply the still-current response after successful network reconciliation and the
 /// service observation retained from the last successful HBN and DHCP reconciliation.
-fn ack_network_config_update(
+pub(super) fn ack_network_config_update(
     conf: &ManagedHostNetworkConfigResponse,
     instance_data: Option<&periodic_config_fetcher::InstanceMetadata>,
     service_vpc_network_observation: Option<&rpc::ServiceVpcNetworkStatusObservation>,
     status_out: &mut rpc::DpuNetworkStatus,
-) -> (Option<String>, Option<String>) {
+) {
     // Updating network config succeeded.
     // Tell the server about the applied version.
     status_out.network_config_version = Some(conf.managed_host_config_version.clone());
@@ -2035,11 +1935,6 @@ fn ack_network_config_update(
             },
         );
     }
-
-    (
-        status_out.network_config_version.clone(),
-        status_out.instance_network_config_version.clone(),
-    )
 }
 
 /// `fmds_tenant_routes` includes IPv6 segment prefixes from the canonical
@@ -2351,7 +2246,7 @@ ATF: v2.2(release):4.9.3-")
 /// network-policy changes that configure DHCP. Secondary admin DPUs without service listeners only
 /// stop DHCP, so a failed stop must not delay their NVUE isolation. Callers must leave the network
 /// version pending after any DHCP error so the next iteration retries.
-fn require_dhcp_before_ipv6_only_network_update(
+pub(super) fn require_dhcp_before_ipv6_only_network_update(
     config: &rpc::ManagedHostNetworkConfigResponse,
     dhcp_result: &eyre::Result<bool>,
 ) -> eyre::Result<()> {
