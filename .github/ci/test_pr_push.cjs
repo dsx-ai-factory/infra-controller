@@ -356,6 +356,7 @@ test("base-container decisions preserve event-specific rebuild requests", async 
           );
         }
         assert.equal(warnings.length, scenario.prLookupFails ? 1 : 0);
+        assert.equal(prOutputs.pr_base_ref, scenario.prLookupFails ? undefined : scenario.baseRef);
       }
 
       const rebuildRequest = runWorkflowScript(t, {

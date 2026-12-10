@@ -74,6 +74,7 @@ jobs:
     outputs:
       run_core_ci: ${{ steps.gate.outputs.run_core_ci }}
       release_pr: ${{ steps.release-pr.outputs.release_pr || steps.validate-pr-publishing.outputs.release_pr }}
+      pr_base_ref: ${{ steps.release-pr.outputs.pr_base_ref || steps.validate-pr-publishing.outputs.pr_base_ref }}
       non_rest_changed: ${{ steps.non-rest-changes.outputs.non_rest }}
     steps:
       - name: Checkout code
@@ -82,7 +83,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # Look up the PR target to select the artifact base-image tag.
+      # Look up the PR target for path filtering and artifact base-image selection.
       - name: check if PR targets release
         id: release-pr
         if: >-
@@ -112,6 +113,7 @@ jobs:
               core.warning(`Could not look up PR #${prNumber}. Using :latest for reused artifact base images: ${error.message}`);
               return;
             }
+            core.setOutput('pr_base_ref', pr.base.ref);
             core.setOutput('release_pr', pr.base.ref.startsWith('release/'));
 
       # Keep publishing checks in changes because skipped prerequisites can suppress ordinary builds.
@@ -138,6 +140,7 @@ jobs:
               github, ...context.repo, prNumber: Number(match[1]),
               commentId: Number(process.env.COMMENT_ID), expectedSha: context.sha,
             });
+            core.setOutput('pr_base_ref', baseRef);
             core.setOutput('release_pr', baseRef.startsWith('release/'));
 
       - name: Set up Node for PR publishing tests
@@ -201,7 +204,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/pull-request/')
         uses: dorny/paths-filter@v3
         with:
-          base: main
+          base: ${{ steps.release-pr.outputs.pr_base_ref || steps.validate-pr-publishing.outputs.pr_base_ref || 'main' }}
           predicate-quantifier: every
           filters: |
             non_rest:
@@ -336,6 +339,7 @@ jobs:
         id: build-container-changes
         uses: dorny/paths-filter@v3
         with:
+          base: ${{ needs.changes.outputs.pr_base_ref }}
           filters: |
             build_artifacts_x86_64:
               - 'dev/docker/Dockerfile.build-artifacts-container-x86_64'
