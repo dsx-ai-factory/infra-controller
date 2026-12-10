@@ -36,7 +36,7 @@ use chrono::Utc;
 use component_manager::MachineInfoProvider;
 use config::SiteExplorerConfig;
 use db::explored_endpoints::EndpointReportNotCurrent;
-use db::{self, ConditionalWrite, DatabaseError, Transaction, TransactionVending as _, machine};
+use db::{self, ConditionalWrite, DatabaseError, TransactionVending as _, machine};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryFutureExt};
 use itertools::Itertools;
@@ -108,6 +108,10 @@ mod expected_inventory;
 use expected_interface_reconciler::ExpectedInterfaceReconciler;
 pub use expected_interface_reconciler::{try_apply_expected_interface, try_preallocate_one};
 pub mod explored_endpoint_index;
+mod managed_host_report;
+pub use managed_host_report::{
+    ManagedHostReportScope, ReportedManagedHost, match_explored_managed_hosts,
+};
 mod managed_host;
 mod rack_order;
 use carbide_uuid::rack::RackId;
@@ -810,7 +814,7 @@ impl SiteExplorer {
     ///
     /// * `metrics`                   - A metrics collector for accumulating and later emitting metrics.
     /// * `expected_endpoint_index`  - Expected entities matched with explored endpoints.
-    /// * `explored_managed_hosts`   - The complete host/DPU associations persisted this iteration.
+    /// * `explored_managed_hosts`   - The host/DPU associations identified this iteration.
     async fn audit_exploration_results<'a>(
         &self,
         metrics: &mut SiteExplorationMetrics,
@@ -1151,10 +1155,7 @@ impl SiteExplorer {
         // physical card. BF4 does not expose that serial on the DPU system
         // object, so this uses `EndpointExplorationReport::dpu_pairing_serial_number`
         // rather than reading `systems[0].serial_number` directly.
-        let dpu_sn_to_endpoint = explored_dpus
-            .values()
-            .filter_map(|ep| ep.report.dpu_pairing_serial_number().map(|sn| (sn, ep)))
-            .collect::<HashMap<_, _>>();
+        let dpu_sn_to_endpoint = HostDpuMatches::index_dpus(explored_dpus.values());
 
         let mut candidates = Vec::with_capacity(explored_hosts.len());
         for (_, ep) in explored_hosts {
@@ -1236,7 +1237,6 @@ impl SiteExplorer {
         unmatched_host_reports.extend(unmatched_reports);
 
         let mut txn = self.txn_begin().await?;
-        Self::persist_identified_managed_hosts(&mut txn, &identified_hosts).await?;
         boot_interfaces.persist(&mut txn).await?;
         nic_boot_interfaces.persist(&mut txn).await?;
         txn.commit().await?;
@@ -1624,23 +1624,6 @@ impl SiteExplorer {
         }
 
         cfg_status
-    }
-
-    async fn persist_identified_managed_hosts(
-        txn: &mut Transaction<'_>,
-        managed_hosts: &[IdentifiedManagedHost],
-    ) -> SiteExplorerResult<()> {
-        db::explored_managed_host::update(
-            txn,
-            managed_hosts
-                .iter()
-                .map(|identified| &identified.explored_host)
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )
-        .await?;
-
-        Ok(())
     }
 
     /// Sends a mode-setting request when the DPU reports a different current mode.

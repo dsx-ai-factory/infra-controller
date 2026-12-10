@@ -1022,14 +1022,29 @@ impl ApiClient {
         &self,
         page_size: usize,
     ) -> CarbideCliResult<Vec<::rpc::site_explorer::ExploredManagedHost>> {
-        let host_ids = match self.0.find_explored_managed_host_ids().await {
+        let host_ids = match self.0.find_explored_managed_host_ids(true).await {
             Ok(host_ids) => host_ids,
             Err(status) if maybe_unimplemented(&status) => {
                 let hosts = self.0.get_site_exploration_report().await?.managed_hosts;
                 return Ok(hosts);
             }
+            // Tonic rejects an oversized response before prost decodes it.
+            Err(status)
+                if status.code() == tonic::Code::OutOfRange
+                    && (status
+                        .message()
+                        .starts_with("Error, decoded message length too large:")
+                        || status
+                            .message()
+                            .starts_with("Error, encoded message length too large:")) =>
+            {
+                self.0.find_explored_managed_host_ids(false).await?
+            }
             Err(e) => return Err(e.into()),
         };
+        if let Some(report) = host_ids.managed_host_list {
+            return Ok(report.managed_hosts);
+        }
         let mut all_hosts = ::rpc::site_explorer::ExploredManagedHostList {
             managed_hosts: Vec::with_capacity(host_ids.host_ids.len()),
         };
