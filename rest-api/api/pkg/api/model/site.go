@@ -237,8 +237,10 @@ type APISiteContact struct {
 	Email string `json:"email"`
 }
 
-// NewAPISite creates and returns a new APISite object. If TenantSite is not nil, we skip settings attributes that Tenant does not have access to
-func NewAPISite(dbs cdbm.Site, dbsds []cdbm.StatusDetail, ts *cdbm.TenantSite) APISite {
+// NewAPISite creates and returns a new APISite object. If includeProviderSiteFields is true,
+// the site includes its registration token and expiration if available.
+// If ts is not nil, the site includes tenant-specific information.
+func NewAPISite(dbs cdbm.Site, dbsds []cdbm.StatusDetail, ts *cdbm.TenantSite, includeProviderSiteFields bool) APISite {
 	apiSite := APISite{
 		ID:                            dbs.ID.String(),
 		Name:                          dbs.Name,
@@ -272,11 +274,12 @@ func NewAPISite(dbs cdbm.Site, dbsds []cdbm.StatusDetail, ts *cdbm.TenantSite) A
 		}
 	}
 
-	if ts == nil {
+	if includeProviderSiteFields {
 		// Return Provider specific information
 		apiSite.RegistrationToken = dbs.RegistrationToken
 		apiSite.RegistrationTokenExpiration = dbs.RegistrationTokenExpiration
-	} else {
+	}
+	if ts != nil {
 		// Return Tenant specific information
 		apiSite.IsSerialConsoleSSHKeysEnabled = cutil.GetPtr(ts.EnableSerialConsole)
 	}

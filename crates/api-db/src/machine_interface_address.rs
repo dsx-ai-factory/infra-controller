@@ -20,6 +20,7 @@ use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_uuid::machine::{MachineId, MachineInterfaceId};
 use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::switch::SwitchId;
+use ipnetwork::IpNetwork;
 use mac_address::MacAddress;
 use model::allocation_type::{AllocationType, AssignStaticResult};
 use model::machine_interface::InterfaceType;
@@ -535,6 +536,21 @@ pub async fn find_reserved(
     sqlx::query_as(query)
         .bind(mac_address)
         .bind(address)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
+/// Find parked physical addresses within the prefix's inclusive address range.
+pub(crate) async fn parked_addresses_in_prefix(
+    conn: impl DbReader<'_>,
+    prefix: IpNetwork,
+) -> Result<Vec<IpAddr>, DatabaseError> {
+    let query = "SELECT address FROM machine_interface_addresses
+        WHERE interface_id IS NULL AND address BETWEEN $1::inet AND $2::inet";
+    sqlx::query_scalar(query)
+        .bind(prefix.network())
+        .bind(prefix.broadcast())
         .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))

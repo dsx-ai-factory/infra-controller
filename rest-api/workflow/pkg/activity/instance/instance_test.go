@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/uuid"
@@ -5894,4 +5895,226 @@ func TestUpdateInstancesInDB_InfiniBandInterfaceReconciliation(t *testing.T) {
 		assert.Nil(t, ibifcs[0].GUID)
 		assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[0].Status)
 	})
+}
+
+func TestManageInstance_UpdateInstanceMetadata(t *testing.T) {
+	fullConfig := &corev1.InstanceConfig{
+		Tenant: &corev1.TenantConfig{
+			TenantOrganizationId: "test-tenant-org-1",
+			TenantKeysetIds:      []string{"keyset-1"},
+			Hostname:             cutil.GetPtr("node-1.example.com"),
+		},
+		Os: &corev1.InstanceOperatingSystemConfig{
+			PhoneHomeEnabled: true,
+			Variant: &corev1.InstanceOperatingSystemConfig_Ipxe{
+				Ipxe: &corev1.InlineIpxe{IpxeScript: "#!ipxe\nboot"},
+			},
+		},
+		Network: &corev1.InstanceNetworkConfig{
+			Interfaces: []*corev1.InstanceInterfaceConfig{{
+				FunctionType:     corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				NetworkSegmentId: &corev1.NetworkSegmentId{Value: uuid.NewString()},
+			}},
+		},
+		Infiniband: &corev1.InstanceInfinibandConfig{
+			IbInterfaces: []*corev1.InstanceIBInterfaceConfig{{
+				Device:         "MT2910 Family [ConnectX-7]",
+				DeviceInstance: 0,
+				FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				IbPartitionId:  &corev1.IBPartitionId{Value: uuid.NewString()},
+			}},
+		},
+		DpuExtensionServices: &corev1.InstanceDpuExtensionServicesConfig{
+			ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{{
+				ServiceId: uuid.NewString(),
+				Version:   "V1-T1761856992374052",
+			}},
+		},
+		Nvlink: &corev1.InstanceNVLinkConfig{
+			GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{{
+				DeviceInstance:     0,
+				LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: uuid.NewString()},
+			}},
+		},
+		NetworkSecurityGroupId: cutil.GetPtr(uuid.NewString()),
+		Spxconfig: &corev1.InstanceSpxConfig{
+			SpxAttachments: []*corev1.InstanceSpxAttachment{{
+				SpxPartitionId: &corev1.SpxPartitionId{Value: uuid.NewString()},
+				Device:         testSpectrumXDevice,
+				DeviceInstance: 0,
+				AttachmentType: corev1.SpxAttachmentType_Physical,
+			}},
+		},
+		PowerProfile: cutil.GetPtr("high-performance"),
+	}
+
+	promotedConfig := proto.Clone(fullConfig).(*corev1.InstanceConfig)
+	promotedConfig.Network = &corev1.InstanceNetworkConfig{
+		Interfaces: []*corev1.InstanceInterfaceConfig{
+			fullConfig.Network.Interfaces[0],
+			{
+				FunctionType:      corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+				VirtualFunctionId: cutil.GetPtr(uint32(1)),
+				NetworkSegmentId:  &corev1.NetworkSegmentId{Value: uuid.NewString()},
+			},
+		},
+	}
+
+	syncedNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_SYNCED,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_SYNCED,
+		},
+	}
+
+	pendingNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_PENDING,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_PENDING,
+		},
+	}
+
+	tests := []struct {
+		name                   string
+		dbDescription          *string
+		dbLabels               map[string]string
+		configVersion          string
+		reportedConfig         *corev1.InstanceConfig
+		reportedStatus         *corev1.InstanceStatus
+		expectDeferred         bool
+		followUpConfig         *corev1.InstanceConfig
+		followUpStatus         *corev1.InstanceStatus
+		expectedConfig         *corev1.InstanceConfig
+		expectedIfVersionMatch *string
+	}{
+		{
+			name:                   "preserves full reported InstanceConfig and sets IfVersionMatch",
+			dbDescription:          cutil.GetPtr("updated-description"),
+			dbLabels:               map[string]string{"env": "prod"},
+			configVersion:          "V5-T1761856992374052",
+			reportedConfig:         fullConfig,
+			reportedStatus:         syncedNetworkStatus,
+			expectedConfig:         fullConfig,
+			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
+		},
+		{
+			name:           "omits IfVersionMatch and defaults nil Config when absent",
+			expectedConfig: &corev1.InstanceConfig{},
+		},
+		{
+			name:                   "defers staged network snapshot until Network reports SYNCED with promoted Interfaces",
+			dbDescription:          cutil.GetPtr("updated-description"),
+			dbLabels:               map[string]string{"env": "prod"},
+			configVersion:          "V5-T1761856992374052",
+			reportedConfig:         fullConfig,
+			reportedStatus:         pendingNetworkStatus,
+			expectDeferred:         true,
+			followUpConfig:         promotedConfig,
+			followUpStatus:         syncedNetworkStatus,
+			expectedConfig:         promotedConfig,
+			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
+		},
+		{
+			name:           "defers metadata sync when Network config is present without Network status",
+			reportedConfig: fullConfig,
+			expectDeferred: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newSpectrumXInventoryFixture(t)
+			ctx := context.Background()
+
+			if tt.dbDescription != nil || tt.dbLabels != nil {
+				err := cdb.WithTx(ctx, fx.dbSession, func(tx *cdb.Tx) error {
+					updated, updateErr := cdbm.NewInstanceDAO(fx.dbSession).Update(ctx, tx, cdbm.InstanceUpdateInput{
+						InstanceID: fx.instance.ID,
+						InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{
+							Description: tt.dbDescription,
+							Labels:      tt.dbLabels,
+						},
+					})
+					if updateErr != nil {
+						return updateErr
+					}
+					fx.instance = updated
+					return nil
+				})
+				require.NoError(t, err)
+			}
+
+			controllerInstance := &corev1.Instance{
+				Id:            &corev1.InstanceId{Value: fx.instance.ControllerInstanceID.String()},
+				ConfigVersion: tt.configVersion,
+				Config:        tt.reportedConfig,
+				Status:        tt.reportedStatus,
+				Metadata: &corev1.Metadata{
+					Name:        "stale-site-name",
+					Description: "stale-site-description",
+					Labels: []*corev1.Label{
+						{Key: "cloud-unsafe-op", Value: cutil.GetPtr("true")},
+					},
+				},
+			}
+
+			temporalClient := &tmocks.Client{}
+			if tt.expectDeferred {
+				err := fx.manager.UpdateInstanceMetadata(ctx, fx.site.ID, temporalClient, fx.instance.ID, controllerInstance)
+				require.NoError(t, err)
+				temporalClient.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				if tt.followUpConfig == nil {
+					return
+				}
+				controllerInstance.Config = tt.followUpConfig
+				controllerInstance.Status = tt.followUpStatus
+			}
+
+			workflowRun := &tmocks.WorkflowRun{}
+			workflowRun.On("GetID").Return("test-workflow-id")
+			var capturedRequest *corev1.InstanceConfigUpdateRequest
+			temporalClient.Mock.On(
+				"ExecuteWorkflow",
+				mock.Anything,
+				client.StartWorkflowOptions{
+					ID:        "site-instance-update-metadata-" + fx.instance.ID.String(),
+					TaskQueue: queue.SiteTaskQueue,
+				},
+				"UpdateInstance",
+				mock.Anything,
+			).Run(func(args mock.Arguments) {
+				var ok bool
+				capturedRequest, ok = args.Get(3).(*corev1.InstanceConfigUpdateRequest)
+				require.True(t, ok)
+			}).Return(workflowRun, nil).Once()
+
+			err := fx.manager.UpdateInstanceMetadata(ctx, fx.site.ID, temporalClient, fx.instance.ID, controllerInstance)
+			require.NoError(t, err)
+			require.NotNil(t, capturedRequest)
+
+			assert.Equal(t, fx.instance.ControllerInstanceID.String(), capturedRequest.GetInstanceId().GetValue())
+			assert.Equal(t, tt.expectedIfVersionMatch, capturedRequest.IfVersionMatch)
+			assert.Equal(t, fx.instance.Name, capturedRequest.GetMetadata().GetName())
+
+			expectedDescription := ""
+			if tt.dbDescription != nil {
+				expectedDescription = *tt.dbDescription
+			}
+			assert.Equal(t, expectedDescription, capturedRequest.GetMetadata().GetDescription())
+
+			gotLabels := make(map[string]string, len(capturedRequest.GetMetadata().GetLabels()))
+			for _, label := range capturedRequest.GetMetadata().GetLabels() {
+				gotLabels[label.GetKey()] = label.GetValue()
+			}
+			expectedLabels := map[string]string{}
+			for k, v := range tt.dbLabels {
+				expectedLabels[k] = v
+			}
+			assert.Equal(t, expectedLabels, gotLabels)
+			assert.True(t, proto.Equal(tt.expectedConfig, capturedRequest.GetConfig()), "expected InstanceConfig to be preserved intact")
+
+			temporalClient.AssertExpectations(t)
+			workflowRun.AssertExpectations(t)
+		})
+	}
 }

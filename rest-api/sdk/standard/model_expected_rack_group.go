@@ -31,8 +31,8 @@ type ExpectedRackGroup struct {
 	RackGroupId string `json:"rackGroupId"`
 	// ID of the Site the Expected Rack Group belongs to
 	SiteId string `json:"siteId"`
-	// Site details when requested through includeRelation; otherwise null.
-	Site NullableSite `json:"site"`
+	// Summary of the Site, present when requested through includeRelation
+	Site *SiteSummary `json:"site,omitempty"`
 	// External group-level NVLink topology identifier.
 	Topology string `json:"topology"`
 	// Rack fabric protocol, or null when unspecified.
@@ -57,12 +57,11 @@ type _ExpectedRackGroup ExpectedRackGroup
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedRackGroup(id string, rackGroupId string, siteId string, site NullableSite, topology string, protocol NullableString, racks []ExpectedRackGroupRack, name string, description string, labels map[string]string, created time.Time, updated time.Time) *ExpectedRackGroup {
+func NewExpectedRackGroup(id string, rackGroupId string, siteId string, topology string, protocol NullableString, racks []ExpectedRackGroupRack, name string, description string, labels map[string]string, created time.Time, updated time.Time) *ExpectedRackGroup {
 	this := ExpectedRackGroup{}
 	this.Id = id
 	this.RackGroupId = rackGroupId
 	this.SiteId = siteId
-	this.Site = site
 	this.Topology = topology
 	this.Protocol = protocol
 	this.Racks = racks
@@ -154,30 +153,36 @@ func (o *ExpectedRackGroup) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetSite returns the Site field value
-// If the value is explicit nil, the zero value for Site will be returned
-func (o *ExpectedRackGroup) GetSite() Site {
-	if o == nil || o.Site.Get() == nil {
-		var ret Site
+// GetSite returns the Site field value if set, zero value otherwise.
+func (o *ExpectedRackGroup) GetSite() SiteSummary {
+	if o == nil || IsNil(o.Site) {
+		var ret SiteSummary
 		return ret
 	}
-
-	return *o.Site.Get()
+	return *o.Site
 }
 
-// GetSiteOk returns a tuple with the Site field value
+// GetSiteOk returns a tuple with the Site field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *ExpectedRackGroup) GetSiteOk() (*Site, bool) {
-	if o == nil {
+func (o *ExpectedRackGroup) GetSiteOk() (*SiteSummary, bool) {
+	if o == nil || IsNil(o.Site) {
 		return nil, false
 	}
-	return o.Site.Get(), o.Site.IsSet()
+	return o.Site, true
 }
 
-// SetSite sets field value
-func (o *ExpectedRackGroup) SetSite(v Site) {
-	o.Site.Set(&v)
+// HasSite returns a boolean if a field has been set.
+func (o *ExpectedRackGroup) HasSite() bool {
+	if o != nil && !IsNil(o.Site) {
+		return true
+	}
+
+	return false
+}
+
+// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+func (o *ExpectedRackGroup) SetSite(v SiteSummary) {
+	o.Site = &v
 }
 
 // GetTopology returns the Topology field value
@@ -387,7 +392,9 @@ func (o ExpectedRackGroup) ToMap() (map[string]interface{}, error) {
 	toSerialize["id"] = o.Id
 	toSerialize["rackGroupId"] = o.RackGroupId
 	toSerialize["siteId"] = o.SiteId
-	toSerialize["site"] = o.Site.Get()
+	if !IsNil(o.Site) {
+		toSerialize["site"] = o.Site
+	}
 	toSerialize["topology"] = o.Topology
 	toSerialize["protocol"] = o.Protocol.Get()
 	toSerialize["racks"] = o.Racks
@@ -428,9 +435,6 @@ func (o *ExpectedRackGroup) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
-	}
-	if _, exists := allProperties["site"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "site")
 	}
 	if _, exists := allProperties["protocol"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "protocol")

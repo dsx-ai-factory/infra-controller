@@ -29,6 +29,8 @@ type ExpectedPowerShelf struct {
 	Id string `json:"id"`
 	// ID of the site the Expected Power Shelf belongs to
 	SiteId string `json:"siteId"`
+	// Summary of the Site, present when requested through includeRelation
+	Site *SiteSummary `json:"site,omitempty"`
 	// MAC address of the Expected Power Shelf's BMC (Baseboard Management Controller)
 	BmcMacAddress string `json:"bmcMacAddress" validate:"regexp=^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$"`
 	// Serial number of the Expected Power Shelf
@@ -140,6 +142,38 @@ func (o *ExpectedPowerShelf) GetSiteIdOk() (*string, bool) {
 // SetSiteId sets field value
 func (o *ExpectedPowerShelf) SetSiteId(v string) {
 	o.SiteId = v
+}
+
+// GetSite returns the Site field value if set, zero value otherwise.
+func (o *ExpectedPowerShelf) GetSite() SiteSummary {
+	if o == nil || IsNil(o.Site) {
+		var ret SiteSummary
+		return ret
+	}
+	return *o.Site
+}
+
+// GetSiteOk returns a tuple with the Site field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedPowerShelf) GetSiteOk() (*SiteSummary, bool) {
+	if o == nil || IsNil(o.Site) {
+		return nil, false
+	}
+	return o.Site, true
+}
+
+// HasSite returns a boolean if a field has been set.
+func (o *ExpectedPowerShelf) HasSite() bool {
+	if o != nil && !IsNil(o.Site) {
+		return true
+	}
+
+	return false
+}
+
+// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+func (o *ExpectedPowerShelf) SetSite(v SiteSummary) {
+	o.Site = &v
 }
 
 // GetBmcMacAddress returns the BmcMacAddress field value
@@ -508,6 +542,9 @@ func (o ExpectedPowerShelf) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["siteId"] = o.SiteId
+	if !IsNil(o.Site) {
+		toSerialize["site"] = o.Site
+	}
 	toSerialize["bmcMacAddress"] = o.BmcMacAddress
 	toSerialize["shelfSerialNumber"] = o.ShelfSerialNumber
 	toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
