@@ -1039,11 +1039,14 @@ The next run then exhausts the pools. Two paths exist.
 
 The product path removes each machine with its DPF objects and per-BMC
 credential, then clears the remaining expected machines. On a simulation-only
-site, complete `force-delete` for each simulated machine before removing its
-remaining explored endpoints. `site-explorer delete` requires that no ingested
-machine, switch, or power shelf owns the endpoint. Run guarded erase after
-those steps. If it reports blocking BMC MACs, check which machines or endpoints
-remain before retrying. Use a [Core build with the removal guard](../provisioning/expected-inventory.md#removing-expected-machines).
+site, complete `force-delete` for each simulated machine. If the site also
+has simulated switches or power shelves, use their
+[force-delete commands](../decommissioning/index.md#force-delete-after-decommissioning)
+before you remove any remaining explored endpoints. `site-explorer delete`
+requires that no ingested machine, switch, or power shelf owns the endpoint.
+Run guarded erase after those steps. If it reports blocking BMC MACs, check
+which machines or endpoints remain before retrying. Use a
+[Core build with the removal guard](../provisioning/expected-inventory.md#removing-expected-machines).
 Deleting interfaces records an invalidation
 that makes the `nico-dhcp` Kea pod restart on its next discovery, so the freed
 leases are served again without a manual restart:

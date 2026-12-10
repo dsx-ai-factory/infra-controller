@@ -254,8 +254,8 @@ If no explored endpoint exists at an address, the command prints
 `No explored endpoint found with IP <bmc-ip>` to stderr, exits successfully,
 and changes nothing.
 
-Core refuses to delete an endpoint while an ingested machine, switch, or
-power shelf owns it.
+Core refuses to delete an endpoint if its address is assigned to a BMC
+interface owned by an ingested machine, switch, or power shelf.
 
 If Site Explorer still explores that BMC and records the endpoint
 at the assigned address before the retry, Core refuses removal again. REST has
