@@ -4176,7 +4176,9 @@ func TestExecutePowerControlWorkflow(t *testing.T) {
 			require.NotEqual(t, previousID, call.options.ID)
 			require.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, call.options.WorkflowIDConflictPolicy)
 			previousID = call.options.ID
-			require.NotContains(t, string(call.request.RequestJSON), "deviceCredentialOverrides")
+			require.Contains(t, string(call.request.RequestJSON), `"deviceCredentialOverrides":"[REDACTED]"`)
+			require.NotContains(t, string(call.request.RequestJSON), password)
+			require.NotContains(t, string(call.request.RequestJSON), "operator")
 			restored, err := grpcproxy.MergeSecrets(call.request.RequestJSON, cutil.DecryptData(call.request.EncryptedSecrets, siteID))
 			require.NoError(t, err)
 			var request flowv1.PowerControlWithCredentialsRequest
