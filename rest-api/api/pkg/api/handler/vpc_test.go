@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,24 +53,39 @@ type vpcPowerProvisionerStub struct {
 	addedMachineIDs []string
 	createdGroups   []string
 	deletedGroups   []string
-	// existingGroups lists groups DPS already holds for the requested external ID.
-	existingGroups []string
+	// groups maps each group DPS holds to its external ID. DPS keeps both the
+	// group name and the external ID unique.
+	groups map[string]int64
 }
 
-func (s *vpcPowerProvisionerStub) EnsureResourceGroup(_ context.Context, group string, _ int64) (bool, error) {
-	if slices.Contains(s.existingGroups, group) {
+func (s *vpcPowerProvisionerStub) EnsureResourceGroup(ctx context.Context, group string, externalID int64) (bool, error) {
+	err := s.CreateResourceGroup(ctx, group, externalID)
+	if err == nil {
+		return true, nil
+	}
+	heldID, exists := s.groups[group]
+	if exists && heldID == externalID {
 		return false, nil
 	}
-	s.createdGroups = append(s.createdGroups, group)
-	return true, nil
+	return false, err
 }
 
-func (s *vpcPowerProvisionerStub) CreateResourceGroup(_ context.Context, group string, _ int64) error {
+func (s *vpcPowerProvisionerStub) CreateResourceGroup(_ context.Context, group string, externalID int64) error {
+	for heldGroup, heldID := range s.groups {
+		if heldGroup == group || heldID == externalID {
+			return dpsclient.ErrResourceGroupAlreadyExists
+		}
+	}
+	if s.groups == nil {
+		s.groups = map[string]int64{}
+	}
+	s.groups[group] = externalID
 	s.createdGroups = append(s.createdGroups, group)
 	return nil
 }
 
 func (s *vpcPowerProvisionerStub) DeleteResourceGroup(_ context.Context, group string) error {
+	delete(s.groups, group)
 	s.deletedGroups = append(s.deletedGroups, group)
 	return nil
 }
@@ -1951,7 +1965,9 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				pool.IDClientMap[st1.ID.String()] = siteClient
 				dps := &vpcPowerProvisionerStub{}
 				if tc.groupExists {
-					dps.existingGroups = []string{tc.powerGroup}
+					externalID, err := dpsclient.ExternalIDForVPCGroup(vpcID.String(), tc.powerGroup)
+					require.NoError(t, err)
+					dps.groups = map[string]int64{tc.powerGroup: externalID}
 				}
 				handler := CreateVPCHandler{
 					dbSession: dbSession,
@@ -2012,7 +2028,9 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			siteClient := &tmocks.Client{}
 			pool := sc.NewClientPool(tcfg)
 			pool.IDClientMap[st1.ID.String()] = siteClient
-			dps := &vpcPowerProvisionerStub{existingGroups: []string{"rg-in-use"}}
+			externalID, err := dpsclient.ExternalIDForVPCGroup(vpcID.String(), "rg-in-use")
+			require.NoError(t, err)
+			dps := &vpcPowerProvisionerStub{groups: map[string]int64{"rg-in-use": externalID}}
 			handler := CreateVPCHandler{
 				dbSession: dbSession,
 				tc:        &tmocks.Client{},
@@ -2839,7 +2857,11 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		pool := sc.NewClientPool(tcfg)
 		pool.IDClientMap[st.ID.String()] = siteClient
 
-		dps := &vpcPowerProvisionerStub{}
+		// DPS already holds the group being replaced, under the external ID the
+		// create handler derived for it.
+		ownerGroupID, err := dpsclient.ExternalIDForVPCGroup(ownerVpc.ID.String(), "owner-group")
+		require.NoError(t, err)
+		dps := &vpcPowerProvisionerStub{groups: map[string]int64{"owner-group": ownerGroupID}}
 		handler := UpdateVPCHandler{
 			dbSession: dbSession,
 			tc:        &tmocks.Client{},
@@ -2860,6 +2882,8 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		require.NoError(t, handler.Handle(echoContext))
 		assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		assert.Equal(t, []string{ownerMachine.ID}, dps.addedMachineIDs)
+		assert.Equal(t, []string{"replacement-group"}, dps.createdGroups)
+		assert.Equal(t, []string{"owner-group"}, dps.deletedGroups)
 		siteClient.AssertExpectations(t)
 	})
 }

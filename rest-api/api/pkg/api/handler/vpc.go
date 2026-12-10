@@ -367,13 +367,14 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		if apiRequest.ID == nil {
 			apiRequest.ID = cutil.GetPtr(uuid.New())
 		}
-		externalID, derr := dpsclient.ExternalIDFromVPCID(apiRequest.ID.String())
+		externalID, derr := dpsclient.ExternalIDForVPCGroup(apiRequest.ID.String(), *apiRequest.PowerResourceGroup)
 		if derr != nil {
 			logger.Error().Err(derr).Str("vpcID", apiRequest.ID.String()).Msg("failed to derive DPS resource group ID")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to derive DPS resource group ID", nil)
 		}
-		// A group left by an earlier attempt for the same VPC ID is reused, so a
-		// retry after an ambiguous create does not conflict with its own group.
+		// A group left by an earlier attempt for the same VPC ID and group name
+		// is reused, so a retry after an ambiguous create does not conflict with
+		// its own group.
 		created, derr := cvh.dps.EnsureResourceGroup(ctx, *apiRequest.PowerResourceGroup, externalID)
 		if derr != nil {
 			logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to create DPS resource group")
@@ -381,8 +382,8 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 		}
 		if !created {
-			// The DPS external ID covers only part of the VPC ID, so reuse the
-			// group only when no VPC references it.
+			// The DPS external ID is a 63-bit digest of the VPC ID and group
+			// name, so reuse the group only when no VPC references it.
 			_, groupUsers, derr := vpcDAO.GetAll(ctx, nil, cdbm.VpcFilterInput{PowerResourceGroup: apiRequest.PowerResourceGroup}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
 			if derr != nil {
 				logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("db error checking for VPCs using DPS resource group")
@@ -932,7 +933,9 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 					}
 					assignments = append(assignments, assignment)
 				}
-				externalID, derr := dpsclient.ExternalIDFromVPCID(vpc.ID.String())
+				// The external ID covers the group name, so the replacement group
+				// does not collide in DPS with the group it replaces.
+				externalID, derr := dpsclient.ExternalIDForVPCGroup(vpc.ID.String(), dpsNewGroup)
 				if derr != nil {
 					logger.Error().Err(derr).Str("vpcID", vpc.ID.String()).Msg("failed to derive DPS resource group ID")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to derive DPS resource group ID", nil)
