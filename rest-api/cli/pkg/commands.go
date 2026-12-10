@@ -726,7 +726,18 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 			continue
 		}
 		if p.In == "query" {
-			flag := paramToFlag(ro.op.OperationID, p)
+			// Resolve the parameter schema and its array items once, so a
+			// shared component enum is found the same way as an inline one.
+			schema := spec.ResolveSchema(p.Schema)
+			valueSchema := schema
+			if schema != nil && schema.Type == "array" {
+				valueSchema = spec.ResolveSchema(schema.Items)
+			}
+			var enum []string
+			if valueSchema != nil {
+				enum = valueSchema.Enum
+			}
+			flag := paramToFlag(ro.op.OperationID, p, enum)
 			flags = append(flags, flag)
 			queryParameter := GeneratedCommandQueryParameter{
 				Name:        p.Name,
@@ -734,13 +745,12 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 				Description: p.Description,
 				Required:    p.Required,
 				Repeatable:  isRepeatableQueryParameter(p),
+				Enum:        append([]string(nil), enum...),
 			}
-			if schema := spec.ResolveSchema(p.Schema); schema != nil {
+			if schema != nil {
 				queryParameter.Type = schema.Type
-				queryParameter.Enum = append([]string(nil), schema.Enum...)
 			} else if p.Schema != nil {
 				queryParameter.Type = p.Schema.Type
-				queryParameter.Enum = append([]string(nil), p.Schema.Enum...)
 			}
 			queryParameters = append(queryParameters, queryParameter)
 		}
@@ -1479,7 +1489,7 @@ func clientFromContext(c *cli.Context) (*Client, error) {
 	return client, nil
 }
 
-func paramToFlag(operationID string, p Parameter) cli.Flag {
+func paramToFlag(operationID string, p Parameter, enum []string) cli.Flag {
 	flagName := toKebab(p.Name)
 	usage := p.Description
 	if p.Deprecated {
@@ -1489,12 +1499,8 @@ func paramToFlag(operationID string, p Parameter) cli.Flag {
 		}
 		usage = deprecatedUsage
 	}
-	valueSchema := p.Schema
-	if valueSchema != nil && valueSchema.Type == "array" {
-		valueSchema = valueSchema.Items
-	}
-	if valueSchema != nil && len(valueSchema.Enum) > 0 {
-		usage += " [" + strings.Join(valueSchema.Enum, ", ") + "]"
+	if len(enum) > 0 {
+		usage += " [" + strings.Join(enum, ", ") + "]"
 	}
 
 	if isRepeatableQueryParameter(p) {

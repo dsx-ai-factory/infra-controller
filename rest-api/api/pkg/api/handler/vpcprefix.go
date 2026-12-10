@@ -421,6 +421,7 @@ func NewGetAllVpcPrefixHandler(dbSession *cdb.Session, tc temporalClient.Client,
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string false "Site ID"
 // @Param vpcId query string true "ID of Vpc"
+// @Param status query []string false "Filter VPC Prefixes by Status e.g. 'Provisioning', 'Ready'. Can be specified multiple times to filter on more than one Status." collectionFormat(multi)
 // @Param query query string false "Query input for full text search"
 // @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Vpc', 'IPBlock'" collectionFormat(multi)
 // @Param includeUsageStats query boolean false "IPv4 usage (interface/instance-derived; same shape as IP Block usage)"
@@ -544,6 +545,21 @@ func (gash GetAllVpcPrefixHandler) Handle(c echo.Context) error {
 		cotel.SetAttribute(handlerSpan, attribute.String("query", *searchQuery))
 	}
 
+	// Get status from query param
+	var statuses []string
+	statusQuery := qParams["status"]
+	if len(statusQuery) > 0 {
+		cotel.SetAttribute(handlerSpan, attribute.StringSlice("status", statusQuery))
+		for _, status := range statusQuery {
+			_, ok := cdbm.VpcPrefixStatusMap[status]
+			if !ok {
+				logger.Warn().Msgf("invalid value in status query: %v", status)
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
+			}
+			statuses = append(statuses, status)
+		}
+	}
+
 	// Create response
 	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(gash.dbSession)
 	vpcPrefixes, total, err := vpcPrefixDAO.GetAll(
@@ -553,6 +569,7 @@ func (gash GetAllVpcPrefixHandler) Handle(c echo.Context) error {
 			SiteIDs:     siteIDs,
 			VpcIDs:      vpcIDs,
 			TenantIDs:   []uuid.UUID{tenant.ID},
+			Statuses:    statuses,
 			SearchQuery: searchQuery,
 		},
 		cdbp.PageInput{
@@ -661,7 +678,7 @@ func NewGetVpcPrefixHandler(dbSession *cdb.Session, tc temporalClient.Client, cf
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of VPC prefix"
-// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Vpc', 'Tenant', 'IPv4Block', 'IPv6Block'" collectionFormat(multi)
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Vpc', 'IPBlock'" collectionFormat(multi)
 // @Param includeUsageStats query boolean false "IPv4 usage (interface/instance-derived; same shape as IP Block usage)"
 // @Success 200 {object} model.APIVpcPrefix
 // @Router /v2/org/{org}/nico/vpcprefix/{id} [get]

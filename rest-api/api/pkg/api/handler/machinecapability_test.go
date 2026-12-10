@@ -284,7 +284,7 @@ func TestGetAllMachineCapabilityHandler_Handle(t *testing.T) {
 				q.Set("count", strconv.Itoa(*tt.args.count))
 			}
 			if tt.args.deviceType != nil {
-				q.Set("devicetype", *tt.args.deviceType)
+				q.Set("deviceType", *tt.args.deviceType)
 			}
 			if tt.args.inactiveDevices != nil {
 				q["inactiveDevices"] = tt.args.inactiveDevices

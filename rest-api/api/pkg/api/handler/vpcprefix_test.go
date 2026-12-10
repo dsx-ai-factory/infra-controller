@@ -1167,6 +1167,7 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 		queryVpcID             *string
 		querySiteID            *string
 		querySearch            *string
+		queryStatus            []string
 		pageNumber             *int
 		pageSize               *int
 		orderBy                *string
@@ -1373,6 +1374,64 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			expectedTotal:  &totalCount,
 		},
 		{
+			name:           "success when status filter matches",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			queryStatus:    []string{cdbm.VpcPrefixStatusProvisioning},
+			expectedErr:    false,
+			expectedStatus: http.StatusOK,
+			expectedCnt:    paginator.DefaultLimit,
+			expectedTotal:  &totalCount,
+		},
+		{
+			name:           "success when status filter matches no VPC Prefixes",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			queryStatus:    []string{cdbm.VpcPrefixStatusReady},
+			expectedErr:    false,
+			expectedStatus: http.StatusOK,
+			expectedCnt:    0,
+			expectedTotal:  cutil.GetPtr(0),
+		},
+		{
+			// Every VPC Prefix is Provisioning, so a handler that kept only the first value returns none.
+			name:           "success when a repeated status filter matches on the last value",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			queryStatus:    []string{cdbm.VpcPrefixStatusReady, cdbm.VpcPrefixStatusProvisioning},
+			expectedErr:    false,
+			expectedStatus: http.StatusOK,
+			expectedCnt:    paginator.DefaultLimit,
+			expectedTotal:  &totalCount,
+		},
+		{
+			// A handler that kept only the last value returns none.
+			name:           "success when a repeated status filter matches on the first value",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			queryStatus:    []string{cdbm.VpcPrefixStatusProvisioning, cdbm.VpcPrefixStatusReady},
+			expectedErr:    false,
+			expectedStatus: http.StatusOK,
+			expectedCnt:    paginator.DefaultLimit,
+			expectedTotal:  &totalCount,
+		},
+		{
+			name:           "error when a repeated status value is invalid",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			queryStatus:    []string{cdbm.VpcPrefixStatusProvisioning, "bad-status"},
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "error when status is invalid",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			queryStatus:    []string{"bad-status"},
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
 			name:           "success when query search status specified",
 			reqOrgName:     tnOrg1,
 			user:           tnu,
@@ -1398,6 +1457,9 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			}
 			if tc.querySearch != nil {
 				q.Add("query", *tc.querySearch)
+			}
+			for _, status := range tc.queryStatus {
+				q.Add("status", status)
 			}
 			if tc.pageNumber != nil {
 				q.Set("pageNumber", strconv.Itoa(*tc.pageNumber))

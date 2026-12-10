@@ -620,7 +620,7 @@ func (r ApiGetAllNvlinkLogicalPartitionRequest) PageSize(pageSize int32) ApiGetA
 	return r
 }
 
-// Ordering for pagination query
+// Ordering for pagination query. Defaults to &#x60;CREATED_ASC&#x60;.
 func (r ApiGetAllNvlinkLogicalPartitionRequest) OrderBy(orderBy string) ApiGetAllNvlinkLogicalPartitionRequest {
 	r.orderBy = &orderBy
 	return r
@@ -783,14 +783,14 @@ type ApiGetNvlinkLogicalPartitionRequest struct {
 	ApiService               *NVLinkLogicalPartitionAPIService
 	org                      string
 	nvLinkLogicalPartitionId string
-	includeInterfaces        *string
+	includeInterfaces        *bool
 	includeStats             *bool
 	includeVpcs              *bool
 	includeRelation          *[]string
 }
 
 // Include all attached NVLink Interfaces in response
-func (r ApiGetNvlinkLogicalPartitionRequest) IncludeInterfaces(includeInterfaces string) ApiGetNvlinkLogicalPartitionRequest {
+func (r ApiGetNvlinkLogicalPartitionRequest) IncludeInterfaces(includeInterfaces bool) ApiGetNvlinkLogicalPartitionRequest {
 	r.includeInterfaces = &includeInterfaces
 	return r
 }

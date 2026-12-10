@@ -323,7 +323,7 @@ type ApiGetAllVpcPrefixRequest struct {
 	org               string
 	siteId            *string
 	vpcId             *string
-	status            *string
+	status            *[]string
 	query             *string
 	includeRelation   *[]string
 	includeUsageStats *bool
@@ -344,8 +344,8 @@ func (r ApiGetAllVpcPrefixRequest) VpcId(vpcId string) ApiGetAllVpcPrefixRequest
 	return r
 }
 
-// Filter VPC Prefixes by Status
-func (r ApiGetAllVpcPrefixRequest) Status(status string) ApiGetAllVpcPrefixRequest {
+// Filter VPC Prefixes by Status. Can be specified multiple times to filter on more than one Status.
+func (r ApiGetAllVpcPrefixRequest) Status(status []string) ApiGetAllVpcPrefixRequest {
 	r.status = &status
 	return r
 }
@@ -439,7 +439,15 @@ func (a *VPCPrefixAPIService) GetAllVpcPrefixExecute(r ApiGetAllVpcPrefixRequest
 		parameterAddToHeaderOrQuery(localVarQueryParams, "vpcId", r.vpcId, "form", "")
 	}
 	if r.status != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "status", r.status, "form", "")
+		t := *r.status
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "status", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "status", t, "form", "multi")
+		}
 	}
 	if r.query != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
@@ -509,6 +517,17 @@ func (a *VPCPrefixAPIService) GetAllVpcPrefixExecute(r ApiGetAllVpcPrefixRequest
 		newErr := &GenericOpenAPIError{
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
+		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError

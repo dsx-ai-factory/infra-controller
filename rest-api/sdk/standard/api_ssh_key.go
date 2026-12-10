@@ -325,7 +325,7 @@ func (r ApiGetAllSshKeyRequest) PageSize(pageSize int32) ApiGetAllSshKeyRequest 
 	return r
 }
 
-// Ordering for pagination query
+// Ordering for pagination query. Defaults to &#x60;CREATED_ASC&#x60;.
 func (r ApiGetAllSshKeyRequest) OrderBy(orderBy string) ApiGetAllSshKeyRequest {
 	r.orderBy = &orderBy
 	return r

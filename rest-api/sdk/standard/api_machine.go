@@ -1180,7 +1180,8 @@ type ApiGetAllMachineCapabilitiesRequest struct {
 	capacity        *string
 	vendor          *string
 	inactiveDevices *[]int32
-	count           *string
+	count           *int32
+	deviceType      *string
 	pageNumber      *int32
 	pageSize        *int32
 	orderBy         *string
@@ -1235,8 +1236,14 @@ func (r ApiGetAllMachineCapabilitiesRequest) InactiveDevices(inactiveDevices []i
 }
 
 // Filter Capabilities by Count
-func (r ApiGetAllMachineCapabilitiesRequest) Count(count string) ApiGetAllMachineCapabilitiesRequest {
+func (r ApiGetAllMachineCapabilitiesRequest) Count(count int32) ApiGetAllMachineCapabilitiesRequest {
 	r.count = &count
+	return r
+}
+
+// Filter Capabilities by Device Type
+func (r ApiGetAllMachineCapabilitiesRequest) DeviceType(deviceType string) ApiGetAllMachineCapabilitiesRequest {
+	r.deviceType = &deviceType
 	return r
 }
 
@@ -1339,6 +1346,9 @@ func (a *MachineAPIService) GetAllMachineCapabilitiesExecute(r ApiGetAllMachineC
 	}
 	if r.count != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "count", r.count, "form", "")
+	}
+	if r.deviceType != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "deviceType", r.deviceType, "form", "")
 	}
 	if r.pageNumber != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "pageNumber", r.pageNumber, "form", "")
@@ -3139,7 +3149,7 @@ func (r ApiGetMachineStatusHistoryRequest) PageSize(pageSize int32) ApiGetMachin
 	return r
 }
 
-// Ordering for pagination query
+// Ordering for pagination query. Defaults to &#x60;CREATED_DESC&#x60;.
 func (r ApiGetMachineStatusHistoryRequest) OrderBy(orderBy string) ApiGetMachineStatusHistoryRequest {
 	r.orderBy = &orderBy
 	return r
