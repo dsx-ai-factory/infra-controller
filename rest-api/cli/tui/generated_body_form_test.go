@@ -255,6 +255,9 @@ func testGeneratedBodyFormRequiredBodyDoesNotOfferNone(t *testing.T) {
 	assert.Equal(t, "guided", prompter.choiceDefaults[0])
 }
 
+// TestGeneratedCommandInfosExposeBodyFormSchema verifies real request schemas
+// retain required fields, array items, and enums so guided forms can construct
+// supported requests.
 func TestGeneratedCommandInfosExposeBodyFormSchema(t *testing.T) {
 	byName := make(map[string]appcli.GeneratedCommandInfo, len(embeddedGeneratedCommandInfos))
 	for _, info := range embeddedGeneratedCommandInfos {
@@ -280,6 +283,28 @@ func TestGeneratedCommandInfosExposeBodyFormSchema(t *testing.T) {
 		"On", "Off", "Cycle", "ForceOff", "ForceCycle", "ACPowerCycle",
 		"on", "off", "cycle", "forceoff", "forcecycle", "acpowercycle",
 	}, state.Enum)
+
+	for _, commandName := range []string{
+		// Creation must guide the requested interface's address family.
+		"dpu-extension-service create",
+		// Updates must guide the complete replacement list using their own schema.
+		"dpu-extension-service update",
+	} {
+		t.Run(commandName, func(t *testing.T) {
+			// Read the interface field from the actual embedded request schema.
+			info := byName[commandName]
+			interfaces := requireGeneratedBodyFormField(t, info, "serviceVpcInterfaces")
+
+			// Preserve object items and their required enum for guided array input.
+			assert.False(t, interfaces.Required)
+			assert.Equal(t, appcli.SchemaType("array"), interfaces.Type)
+			assert.Equal(t, appcli.SchemaType("object"), interfaces.ItemType)
+			family := requireNestedGeneratedBodyFormField(t, interfaces, "addressFamily")
+			assert.True(t, family.Required)
+			assert.Equal(t, appcli.SchemaType("string"), family.Type)
+			assert.Equal(t, []string{"IPv4", "IPv6"}, family.Enum)
+		})
+	}
 }
 
 // TestPromptGeneratedBodyField keeps read-only firmware types out of both write

@@ -10718,6 +10718,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	}
 }
 
+// TestGetInstanceHandler_Handle verifies Instance reads, including requirements loaded through deployment relations so nested service summaries preserve their declared network.
 func TestGetInstanceHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 
@@ -10832,8 +10833,15 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, instsub1)
 
 	// DPU Extension Service Deployment Support
-	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "1.0.0", cdbm.DpuExtensionServiceStatusReady, tnu1)
+	des1 := common.TestBuildDpuExtensionService(t, dbSession, "test-dpu-extension-service-1", model.DpuExtensionServiceTypeDpfHelmChart, tn1, st1, "1.0.0", cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, des1)
+	// Populate the attached Helm service to exercise the Instance's nested service summary constructor.
+	serviceInterfaces := cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}
+	_, err := cdbm.NewDpuExtensionServiceDAO(dbSession).Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+		DpuExtensionServiceID: des1.ID, ServiceVpcInterfaces: &serviceInterfaces,
+		VersionInfo: &cdbm.DpuExtensionServiceVersionInfo{Version: "1.0.0", Data: validDpfHelmChartData, Created: des1.Created},
+	})
+	require.NoError(t, err)
 
 	desd1 := common.TestBuildDpuExtensionServiceDeployment(t, dbSession, des1, inst1.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, tnu1)
 	assert.NotNil(t, desd1)
@@ -11358,7 +11366,9 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 			if tt.expectedDpuExtensionServiceDeploymentID != nil {
 				assert.Greater(t, len(rst.DpuExtensionServiceDeployments), 0)
 				assert.Equal(t, *tt.expectedDpuExtensionServiceDeploymentID, rst.DpuExtensionServiceDeployments[0].ID)
-				assert.NotNil(t, rst.DpuExtensionServiceDeployments[0].DpuExtensionService)
+				require.NotNil(t, rst.DpuExtensionServiceDeployments[0].DpuExtensionService)
+				// The nested summary must include requirements loaded through the deployment relation.
+				assert.Equal(t, model.APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}, rst.DpuExtensionServiceDeployments[0].DpuExtensionService.ServiceVpcInterfaces)
 				assert.NotEqual(t, rst.DpuExtensionServiceDeployments[0].Version, "")
 				assert.NotEqual(t, rst.DpuExtensionServiceDeployments[0].Status, "")
 			}

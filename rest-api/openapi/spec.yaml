@@ -9573,6 +9573,7 @@ paths:
                             name: busybox
                             serviceType: KubernetesPod
                             dpuTarget: null
+                            serviceVpcInterfaces: []
                             latestVersion: V1-T1761856992374052
                             status: Ready
                           version: V1-T1761856992374052
@@ -10038,6 +10039,7 @@ paths:
                           name: busybox
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
@@ -10578,6 +10580,7 @@ paths:
                           name: busybox
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
@@ -10773,6 +10776,7 @@ paths:
                           name: busybox
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
@@ -10786,6 +10790,7 @@ paths:
                           name: openssh-server
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1762294647497908
                           status: Ready
                         version: V1-T1762294647497908
@@ -19579,12 +19584,22 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '412':
+          description: A service update precondition failed, including when active or terminating instance attachments prevent changing service VPC interfaces.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       description: |-
         Update a specific DPU Extension Service.
 
         DPU Extension Service must be owned by current Tenant. A new version will be created if data or credentials are modified.
 
         For a `DpfHelmChart` service, `credentials` and `observability` are unsupported, and `data` is accepted only while the service is `Ready` and only when it differs from the current definition.
+
+        Concurrent PATCH requests can return `409 Conflict`. Retry after the earlier update completes.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
       requestBody:
@@ -28648,6 +28663,7 @@ components:
                 name: busybox
                 serviceType: KubernetesPod
                 dpuTarget: null
+                serviceVpcInterfaces: []
                 latestVersion: V1-T1761856992374052
                 status: Ready
               version: V1-T1761856992374052
@@ -40882,6 +40898,7 @@ components:
           serviceType: KubernetesPod
           deploymentType: DemandDriven
           dpuTarget: null
+          serviceVpcInterfaces: []
           siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
           tenantId: f97df110-f4de-492e-8849-4a6af68026b0
           version: V1-T1761856992374052
@@ -40954,6 +40971,8 @@ components:
             - $ref: '#/components/schemas/DpuExtensionServiceDpuTarget'
             - type: 'null'
           description: Immutable host-scoped placement for `DemandDriven` Helm services; null for `Baseline` Helm and KubernetesPod services
+        serviceVpcInterfaces:
+          $ref: '#/components/schemas/ServiceVpcInterfaceRequirements'
         siteId:
           type: string
           format: uuid
@@ -40997,6 +41016,31 @@ components:
           format: date-time
           description: Date/time when the DPU Extension Service was last updated
           readOnly: true
+    ServiceVpcInterfaceRequirement:
+      title: ServiceVpcInterfaceRequirement
+      type: object
+      description: Address family required by one service-facing interface on a tenant DPU
+      examples:
+        - addressFamily: IPv4
+      properties:
+        addressFamily:
+          type: string
+          description: Required IP family for this service-facing interface
+          enum:
+            - IPv4
+            - IPv6
+      required:
+        - addressFamily
+    ServiceVpcInterfaceRequirements:
+      title: ServiceVpcInterfaceRequirements
+      type: array
+      description: Service-facing interface requirements in attachment ordinal order. Reported values can lag configuration changes. An empty array can mean that no interfaces are required or that requirements have not yet been reported. Servers with service VPC support always return this array. Earlier servers can omit the field.
+      maxItems: 1
+      items:
+        $ref: '#/components/schemas/ServiceVpcInterfaceRequirement'
+      examples:
+        - []
+        - - addressFamily: IPv6
     DpuExtensionServiceStatus:
       title: DpuExtensionServiceStatus
       type: string
@@ -41042,6 +41086,7 @@ components:
           serviceType: KubernetesPod
           deploymentType: DemandDriven
           dpuTarget: null
+          serviceVpcInterfaces: []
           latestVersion: V1-T1761856992374052
           status: Ready
       required:
@@ -41074,6 +41119,8 @@ components:
             - $ref: '#/components/schemas/DpuExtensionServiceDpuTarget'
             - type: 'null'
           description: Immutable host-scoped placement for `DemandDriven` Helm services; null for `Baseline` Helm and KubernetesPod services
+        serviceVpcInterfaces:
+          $ref: '#/components/schemas/ServiceVpcInterfaceRequirements'
         latestVersion:
           type:
             - string
@@ -41269,6 +41316,8 @@ components:
           serviceType: DpfHelmChart
           deploymentType: DemandDriven
           dpuTarget: AllActive
+          serviceVpcInterfaces:
+            - addressFamily: IPv4
           siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
           data: '{"repoURL":"https://helm-registry.example/dpf","chartName":"storage-client","chartVersion":"2.0.0","serviceID":"storage-client-v2","deployInCluster":false,"security":{"privileged":true,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"storage-client"},"annotations":{},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}'
       properties:
@@ -41295,6 +41344,12 @@ components:
             - $ref: '#/components/schemas/DpuExtensionServiceDpuTarget'
             - type: 'null'
           description: Required for `DemandDriven` DpfHelmChart services; omitted or null for `Baseline` Helm and KubernetesPod services
+        serviceVpcInterfaces:
+          type: [array, 'null']
+          maxItems: 1
+          items:
+            $ref: '#/components/schemas/ServiceVpcInterfaceRequirement'
+          description: At most one service-facing interface, supported only for DemandDriven DpfHelmChart services. Omission, null, or an empty array creates no service network. A nonempty array is reconciled; poll the service status for readiness.
         siteId:
           type: string
           format: uuid
@@ -41353,13 +41408,19 @@ components:
             - type: string
               maxLength: 131072
             - type: 'null'
-          description: Replacement deployment spec using the create request's format. Omission or null leaves the existing configuration unchanged.
+          description: Replacement deployment spec using the create request's format. Omission or null is accepted only for a name or description update with unchanged `serviceVpcInterfaces` and no `credentials` or `observability`. All definition changes require a complete valid deployment specification, including changes to `serviceVpcInterfaces` for `DpfHelmChart`.
         credentials:
           $ref: '#/components/schemas/DpuExtensionServiceCredentials'
           description: Credentials to download resources specified in DPU Extension Service data; unsupported for DpfHelmChart
         observability:
           $ref: '#/components/schemas/DpuExtensionServiceObservability'
           description: Observability configuration for the DPU Extension Service version; unsupported for DpfHelmChart
+        serviceVpcInterfaces:
+          type: [array, 'null']
+          maxItems: 1
+          items:
+            $ref: '#/components/schemas/ServiceVpcInterfaceRequirement'
+          description: Complete desired service-facing interface requirements in attachment ordinal order. Send an empty array to remove the service network. Omission or null preserves the list stored by REST, including for metadata-only updates. A nonempty array is supported only for DemandDriven DpfHelmChart services. Changing this list requires a complete valid Helm configuration string in `data`. Core rejects changes while active or terminating instance attachments reference the service and applies its service lifecycle update rules otherwise. Using service VPCs requires versions of both the Site Agent and Core that support service VPCs.
     DpuExtensionServiceCredentials:
       title: DpuExtensionServiceCredentials
       type: object
@@ -41464,6 +41525,7 @@ components:
             name: busybox
             serviceType: KubernetesPod
             dpuTarget: null
+            serviceVpcInterfaces: []
             latestVersion: V1-T1761856992374052
             status: Ready
           version: V1-T1761856992374052
