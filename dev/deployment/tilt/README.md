@@ -33,7 +33,8 @@ export KUBECONFIG="$HOME/.kube/kind-nico-tilt.yaml"
 kubectl --context kind-nico-tilt get nodes
 ```
 
-Select an unused cluster for Tilt.
+Use a dedicated cluster for Tilt. Running Tilt and DevSpace against the same
+cluster makes both manage the same NICo resources.
 
 For an isolated dual-stack cluster, select a different name:
 
