@@ -91,7 +91,7 @@ async fn verify_preserves_device_records_and_returns_a_signed_negative_ear() {
     let keystore = nras::NrasKeyStore::new_with_config(&config, &instrumentation)
         .await
         .unwrap();
-    let parsed = response.validate_and_parse(&keystore, true).unwrap();
+    let parsed = response.validate_and_parse(&keystore, true, None).unwrap();
 
     // A negative appraisal is still a successfully validated EAR. Preserve the
     // structured claims instead of flattening nested values into strings.
@@ -156,9 +156,10 @@ async fn nras_responses_check_status_and_compact_jwt_structure_without_exposing_
     // Error bodies can contain attestation material. Exact errors prove that none is exposed.
     let sensitive_body = r#"{"errorCode":4,"message":"sensitive-evidence"}"#;
     let malformed = || {
-        FailsWith(NrasError::Jwt(
-            "expected a compact JWT with three non-empty Base64url segments".to_string(),
-        ))
+        FailsWith(NrasError::InvalidResult {
+            kind: nras::InvalidResultKind::Malformed,
+            detail: "expected a compact JWT with three non-empty Base64url segments".to_string(),
+        })
     };
     let cases = [
         (
@@ -329,7 +330,7 @@ fn signed_ear_validation_checks_structure_keys_signature_and_times() {
     // Preserve unknown verdicts for policy rejection, while still requiring valid
     // signatures and times before exposing any appraisal to the caller.
     scenarios!(run = |(token, validate_expiry): (String, bool)| {
-        VerifierResponseJwt::from(token).validate_and_parse(&fixture, validate_expiry)
+        VerifierResponseJwt::from(token).validate_and_parse(&fixture, validate_expiry, None)
             .map(|parsed| (parsed.ear_status, parsed.submods["gpu_0"].ear_status.clone()))
             .map_err(drop)
     };
@@ -349,6 +350,53 @@ fn signed_ear_validation_checks_structure_keys_signature_and_times() {
             (fixture.sign(&malformed_submod, Some(KEY_ID)), true) => Fails,
             (fixture.sign(&expired_unknown, Some(KEY_ID)), true) => Fails,
             (fixture.sign(&future, Some(KEY_ID)), false) => Fails,
+        }
+    );
+}
+
+#[test]
+fn signed_ear_validation_failures_name_why_the_result_cannot_be_trusted() {
+    use carbide_test_support::Outcome::*;
+    use nras::InvalidResultKind::*;
+
+    let fixture = SignedEarFixture::new();
+    let claims = ear_claims();
+    let mut expired = claims.clone();
+    expired["exp"] = json!(jsonwebtoken::get_current_timestamp() - 3600);
+    let mut no_expiry = claims.clone();
+    no_expiry.as_object_mut().unwrap().remove("exp");
+    let mut future = claims.clone();
+    future["nbf"] = json!(jsonwebtoken::get_current_timestamp() + 3600);
+    let mut malformed_submod = claims.clone();
+    malformed_submod["submods"]["gpu_0"]["ear_status"] = json!(42);
+    let issuer = claims["iss"].as_str().unwrap();
+
+    scenarios!(run = |(token, issuer): (String, Option<&str>)| {
+        VerifierResponseJwt::from(token)
+            .validate_and_parse(&fixture, true, issuer)
+            .map(drop)
+            .map_err(|error| match error {
+                NrasError::InvalidResult { kind, .. } => Some(kind),
+                _ => None,
+            })
+    };
+        "the configured issuer" {
+            (fixture.sign(&claims, Some(KEY_ID)), Some(issuer)) => Yields(()),
+            (fixture.sign(&claims, Some(KEY_ID)), Some("https://other.example.test")) => FailsWith(Some(IssuerMismatch)),
+        }
+        "times" {
+            (fixture.sign(&expired, Some(KEY_ID)), None) => FailsWith(Some(Expired)),
+            (fixture.sign(&future, Some(KEY_ID)), None) => FailsWith(Some(Expired)),
+        }
+        "signature and key" {
+            (SignedEarFixture::new().sign(&claims, Some(KEY_ID)), None) => FailsWith(Some(SignatureInvalid)),
+            (fixture.sign(&claims, Some("unknown-key")), None) => FailsWith(Some(SignatureInvalid)),
+            (fixture.sign(&claims, None), None) => FailsWith(Some(SignatureInvalid)),
+        }
+        "unreadable results" {
+            ("malformed-token".to_string(), None) => FailsWith(Some(Malformed)),
+            (fixture.sign(&malformed_submod, Some(KEY_ID)), None) => FailsWith(Some(Malformed)),
+            (fixture.sign(&no_expiry, Some(KEY_ID)), None) => FailsWith(Some(Malformed)),
         }
     );
 }

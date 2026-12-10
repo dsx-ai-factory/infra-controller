@@ -24,7 +24,8 @@ recorded failures are preserved during polling and recovery.
 `<service-base>/.well-known/jwks.json`. `validate_jwt_expiry` controls expiry
 validation; `Config::default()` enables it. All three fields are required when
 deserialising configuration. Signature and not-before checks always apply.
-Time validation allows 60 seconds of clock skew. Remove `nras_gpu_url_suffix`
+Time validation allows 60 seconds of clock skew. The optional `nras_issuer` sets
+the issuer the JWT must name; when it is unset, the issuer is not checked. Remove `nras_gpu_url_suffix`
 from existing configuration: the verify path is fixed, and unknown settings are
 rejected.
 
@@ -34,7 +35,10 @@ must contain 32–96 decoded bytes and match the nonce signed into that evidence
 Device labels must be unique and must not be `__cmwc_t`, `nonce` or
 `appraisal-settings`. An empty collection or malformed encoding fails before the
 HTTP request. Non-200 responses return a communication error containing the
-status, without including the response body.
+status, without including the response body. A 200 response that is not a compact
+JWT, and a JWT that fails validation, return `NrasError::InvalidResult`, whose
+`InvalidResultKind` says why the result cannot be trusted. The SPDM controller
+fails the attester at once on these, and retries other errors.
 
 The GPU example requires real evidence, its matching nonce and a PEM certificate
 chain ordered from the leaf certificate through L1. It prints validated claims,
