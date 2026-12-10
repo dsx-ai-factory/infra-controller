@@ -137,11 +137,8 @@ func readInstanceSnapshot(ctx context.Context, p probe.Probe, until time.Time, s
 				continue
 			}
 		}
-		rows, meta, err := probe.SnapshotUnits(ctx, reader, until, spec.filter)
+		rows, meta, err := snapshotUnits(ctx, reader, until, spec.filter, spec.family, epoch, interval)
 		if err != nil {
-			return nil, instanceObservationError(err)
-		}
-		if err = sourceMeta(meta, spec.family, epoch, interval); err != nil {
 			return nil, err
 		}
 		index := map[string]probeapi.Unit{}
@@ -630,6 +627,23 @@ func sourceMeta(meta probeapi.SweepInfo, family probeapi.Family, epoch, interval
 		return instanceObservationError(fmt.Errorf("the newest %s sweep failed (%s), waiting for the next one: %w", family, *meta.LastAttemptError, &probe.Error{Kind: probe.NoCompleteSweep}))
 	}
 	return nil
+}
+
+// snapshotUnits is probe.SnapshotUnits for consumers that wait out a failed
+// latest attempt. Such a rejection is checked by sourceMeta, so identity and
+// age errors stay hard and a failed attempt with an error text is pending.
+func snapshotUnits(ctx context.Context, p probe.Probe, until time.Time, f probeapi.Filter, family probeapi.Family, epoch, interval float64) ([]probeapi.Unit, probeapi.SweepInfo, error) {
+	rows, meta, err := probe.SnapshotUnits(ctx, p, until, f)
+	if err != nil {
+		var pe *probe.Error
+		if errors.As(err, &pe) && pe.Kind == probe.Unavailable && meta.LastAttemptSucceeded != nil && !*meta.LastAttemptSucceeded {
+			if e := sourceMeta(meta, family, epoch, interval); e != nil {
+				return nil, meta, e
+			}
+		}
+		return nil, meta, instanceObservationError(err)
+	}
+	return rows, meta, sourceMeta(meta, family, epoch, interval)
 }
 
 // isPending reports whether every error is a read that a later sweep can fix.

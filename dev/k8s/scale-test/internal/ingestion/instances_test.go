@@ -1531,6 +1531,41 @@ func TestRefreshKeepsHardErrorOverFailedSweep(t *testing.T) {
 	})
 }
 
+func TestFirstSnapshotWaitsOutFailedSweep(t *testing.T) {
+	for _, tc := range []string{"recovers", "deadline", "hard"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := instanceFixture(6)
+				test, _, c := instanceCommand(t, f, "instance-create", "first-read", t.TempDir(), 5)
+				f.mode = "sweep-failed"
+				if tc == "hard" {
+					test.s.Observation.IntervalSeconds = 60
+				}
+				if tc == "recovers" {
+					time.AfterFunc(45*time.Second, func() {
+						f.mu.Lock()
+						f.mode = ""
+						f.mu.Unlock()
+					})
+				}
+				until := time.Now().Add(2*time.Minute + 5*time.Second)
+				test.s.preparing = true
+				in := &instanceRun{t: test, ctx: c.Context(), end: until, store: &instanceMetrics{}}
+				start := time.Now()
+				err := in.calibrate(until)
+				switch {
+				case tc == "recovers" && (err != nil || time.Since(start) < 45*time.Second):
+					t.Fatalf("first read did not wait for recovery: %v after %s", err, time.Since(start))
+				case tc == "deadline" && (err == nil || !strings.Contains(err.Error(), "total changed during paging") || time.Now().After(until.Add(time.Second))):
+					t.Fatalf("deadline lost the probe error or overran: %v", err)
+				case tc == "hard" && (!errors.As(err, new(instanceIssue)) || !strings.Contains(fmt.Sprint(err), "cadence is 30 seconds") || time.Since(start) != 0):
+					t.Fatalf("hard error was retried or hidden: %v", err)
+				}
+			})
+		})
+	}
+}
+
 // Hold one valid REST family while native observations change and recover.
 type calibrationLagProbe struct {
 	*instanceSite

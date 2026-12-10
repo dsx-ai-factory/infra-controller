@@ -112,7 +112,7 @@ func (in *instanceRun) settleLabel(host CohortHost, op uint64, remove bool, afte
 	}
 	for {
 		if !time.Now().Before(until) && in.ctx.Err() == nil && time.Now().Before(in.end) {
-			return unsettled
+			return errors.Join(unsettled, lastPending)
 		}
 		if err := in.refreshOnce(until); err != nil {
 			if !isPending(err) {

@@ -592,11 +592,7 @@ func (f *fixtureRun) pollMachines(after time.Time, settled func(map[string]probe
 	defer cancel()
 	var pending error
 	for {
-		rows, meta, err := probe.SnapshotUnits(ctx, f.p, f.end, probeapi.Filter{Type: probeapi.UnitTypeHost, Source: new(probeapi.SourceRest)})
-		if err != nil {
-			return nil, instanceObservationError(err)
-		}
-		err = sourceMeta(meta, probeapi.FamilyRestMachines, f.epoch, float64(f.in.t.s.Observation.IntervalSeconds))
+		rows, meta, err := snapshotUnits(ctx, f.p, f.end, probeapi.Filter{Type: probeapi.UnitTypeHost, Source: new(probeapi.SourceRest)}, probeapi.FamilyRestMachines, f.epoch, float64(f.in.t.s.Observation.IntervalSeconds))
 		if err != nil && !isPending(err) {
 			return nil, err
 		}
