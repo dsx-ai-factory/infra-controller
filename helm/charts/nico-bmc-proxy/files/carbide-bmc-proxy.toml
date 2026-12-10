@@ -1,9 +1,10 @@
-{{- $apiPrincipal := printf "spiffe-service-id/%s" .Values.auth.apiPrincipal -}}
-{{- $acls := .Values.auth.additionalAcls -}}
 listen = "[::]:1079"
 metrics_endpoint = "[::]:1080"
 database_url = "postgres://replaced-by-env-var"
-allowed_principals = {{ concat (list $apiPrincipal "spiffe-service-id/nv-dps") .Values.bmcProxy.allowedPrincipals | uniq | toJson }}
+allowed_principals = ["spiffe-service-id/{{ .Values.auth.apiPrincipal }}",
+  "spiffe-service-id/nv-dps",
+  "spiffe-service-id/fleet-intelligence-oob-collector",
+]
 
 [redirects]
 mode = "follow_same_origin"
@@ -22,7 +23,11 @@ client_key = "/var/run/secrets/spiffe.io/tls.key"
 
 [auth.trust]
 spiffe_trust_domain = "{{ .Values.global.spiffe.trustDomain }}"
-spiffe_service_base_paths = {{ concat (list (printf "/%s/sa/" (.Values.auth.namespace | default (include "nico-bmc-proxy.namespace" .))) "/default/sa/") .Values.auth.additionalServiceBasePaths | uniq | toJson }}
+spiffe_service_base_paths = [
+  "/{{ .Values.auth.namespace | default (include "nico-bmc-proxy.namespace" .) }}/sa/",
+  "/default/sa/",
+  "/fleet-intelligence/sa/",
+]
 spiffe_machine_base_path = "/{{ .Values.auth.namespace | default (include "nico-bmc-proxy.namespace" .) }}/machine/"
 additional_issuer_cns = []
 
@@ -52,9 +57,6 @@ additional_issuer_cns = []
 "spiffe-service-id/{{ .Values.auth.apiPrincipal }}" = [
   "GET /redfish/v1/Registries/%23*",
   "/**",
-{{- range index $acls $apiPrincipal }}
-  {{ . | toJson }},
-{{- end }}
 ]
 "spiffe-service-id/nv-dps" = [
   "GET /redfish/v1",
@@ -97,12 +99,9 @@ additional_issuer_cns = []
   "GET /redfish/v1/TelemetryService/MetricReports",
   "GET /redfish/v1/TelemetryService/MetricReports/NvidiaNMMetrics_0",
   "GET /redfish/v1/TaskService/Tasks/*",
-{{- range index $acls "spiffe-service-id/nv-dps" }}
-  {{ . | toJson }},
-{{- end }}
 ]
-{{- range $principal, $rules := $acls }}
-{{- if and (ne $principal $apiPrincipal) (ne $principal "spiffe-service-id/nv-dps") }}
-{{ $principal | toJson }} = {{ $rules | toJson }}
-{{- end }}
-{{- end }}
+
+"spiffe-service-id/fleet-intelligence-oob-collector" = [
+  "GET /redfish/v1/**",
+  "POST /redfish/v1/ComponentIntegrity/*/Actions/ComponentIntegrity.SPDMGetSignedMeasurements",
+]

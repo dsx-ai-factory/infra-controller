@@ -91,38 +91,14 @@ with files the deployment must provide. cert-manager renewals reach the mounted 
 proxy checks them on the first request to a switch at least five minutes after its last check, in
 the background, reloading them when they changed, so a renewal needs no restart.
 
-## Additional Client Authorization
-
-The default configuration allows NICo API and DPS. To authorize another service without
-replacing that configuration, add its principal, trusted SPIFFE service path, and ACL rules:
-
-```yaml
-bmcProxy:
-  allowedPrincipals:
-    - spiffe-service-id/inventory-reader
-auth:
-  additionalServiceBasePaths:
-    - /inventory/sa/
-  additionalAcls:
-    spiffe-service-id/inventory-reader:
-      - GET /redfish/v1/**
-```
-
-The client certificate must chain to the proxy's trusted CA and identify this service under
-its configured SPIFFE trust domain, for example
-`spiffe://nico.local/inventory/sa/inventory-reader`.
-
-These lists default to empty. Principals and service paths extend the built-in lists, with
-duplicates removed. ACL rules are strings; rules for an existing API or DPS principal append
-after its built-in rules. Rule order is preserved and the first match wins, so appended rules
-cannot restrict access already granted by an earlier rule. An ACL entry does not add its
-principal to the allowlist automatically.
-
-These settings apply only to the generated default TOML. A nonempty
-`configFiles.nicoBmcProxyConfig` replaces it completely, including these additions. Use that
-setting when replacing or restricting the built-in policy.
-
 ## Configuring ACLs
+
+The default policy includes NICo API, DPS, and the Fleet Intelligence OOB collector.
+The collector's client certificate uses the URI
+`spiffe://<trust-domain>/fleet-intelligence/sa/fleet-intelligence-oob-collector`.
+Its ACL permits Redfish GET requests and the SPDM signed-measurements POST action.
+Other write operations are not granted. A full `configFiles.nicoBmcProxyConfig`
+override must include the collector policy explicitly if it needs this access.
 
 The proxy authorizes requests with the `[auth.acls]` section in `nico-bmc-proxy.toml`.
 That section maps a caller principal such as `spiffe-service-id/nv-dps` to an ordered list
