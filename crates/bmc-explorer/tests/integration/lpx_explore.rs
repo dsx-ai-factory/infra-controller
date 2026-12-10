@@ -27,8 +27,7 @@ use crate::common;
 const SYSTEM: &str = "/redfish/v1/Systems/System_0";
 const HTTP_BOOT: &str = "/redfish/v1/Systems/System_0/BootOptions/0003";
 const BOOT_MAC: &str = "14:78:30:11:64:47";
-const HTTP_PATH: &str =
-    "PciRoot(0x21)/Pci(0x2,0x0)/Pci(0x0,0x0)/MAC(147830116447,0x1)/IPv4(0.0.0.0)/Uri()";
+const HTTP_PATH: &str = "PciRoot(0x21)/Pci(0x2,0x0)/Pci(0x0,0x0)/MAC(147830116447,0x1)/IPv4(0.0.0.0)/Uri(http://boot.example/image)";
 
 fn patch(id: &str, path: &str, value: Value) -> Rule {
     Rule {
@@ -71,6 +70,24 @@ async fn lpx_bmc() -> TestBmcHandle {
             })),
             remaining: None,
         },
+        // Collection order differs from BootOrder; both entries boot the same NIC.
+        patch(
+            "lpx-boot-options",
+            &format!("{SYSTEM}/BootOptions"),
+            json!({"Members": [
+                {"@odata.id": format!("{SYSTEM}/BootOptions/0002")},
+                {"@odata.id": HTTP_BOOT}
+            ]}),
+        ),
+        patch(
+            "lpx-other-http",
+            &format!("{SYSTEM}/BootOptions/0002"),
+            json!({
+                "DisplayName": "Alternate HTTP boot",
+                "BootOptionEnabled": true,
+                "UefiDevicePath": HTTP_PATH.replace("http://boot.example/image", "")
+            }),
+        ),
         patch(
             "lpx-http",
             HTTP_BOOT,

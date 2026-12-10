@@ -1488,21 +1488,20 @@ fn machine_setup_status<B: Bmc>(
             }
             if let Some(mac) = boot_interface_mac {
                 let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.enabled() != Some(false)
-                            && option.uefi_device_path().is_some_and(|path| {
-                                path.inner().contains(&mac_str)
-                                    && path.inner().contains("/IPv4(")
-                                    && path.inner().ends_with("/Uri()")
-                            })
-                    });
-                if let Some(diff) =
-                    compare_boot_options(expected, explored_system.boot_order_first_option())
-                {
+                let actual = explored_system.boot_order_first_option();
+                let expected = actual.filter(|option| {
+                    option.enabled() != Some(false)
+                        && option.uefi_device_path().is_some_and(|path| {
+                            path.inner()
+                                .split_once("/Uri(")
+                                .is_some_and(|(device, uri)| {
+                                    device.contains(&mac_str)
+                                        && device.contains("/IPv4(")
+                                        && uri.ends_with(')')
+                                })
+                        })
+                });
+                if let Some(diff) = compare_boot_options(expected, actual) {
                     diffs.push(diff)
                 }
             }
