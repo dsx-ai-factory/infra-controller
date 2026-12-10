@@ -12331,6 +12331,7 @@ impl HostUpgradeState {
 
                 // An assigned host has no stored retry count, so the limit
                 // cannot apply to it. It always retries.
+                // TODO: implement the retry count of an assigned host.
                 let can_retry = matches!(scenario, HostFirmwareScenario::Instance)
                     || retry_count
                         < ctx
