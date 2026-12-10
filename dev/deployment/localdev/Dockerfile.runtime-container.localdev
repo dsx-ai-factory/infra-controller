@@ -35,6 +35,7 @@ RUN mkdir -p /opt/carbide/migrations && \
 RUN mkdir -p /var/run/kea
 
 RUN --mount=type=cache,target=/var/cache/apt apt-get update && apt-get install -y --no-install-recommends \
+  openssh-client \
   postgresql-client-15 \
   ca-certificates \
   curl \
