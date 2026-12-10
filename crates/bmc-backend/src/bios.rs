@@ -41,6 +41,17 @@ impl BackendBmc {
             Self::Drivers(bmc) => bmc.bios().map(BackendBios::Drivers),
         }
     }
+
+    /// Whether the BIOS retries booting indefinitely, `None` on a platform
+    /// without the setting, including one whose drivers mark BIOS
+    /// unsupported.
+    pub async fn infinite_boot_enabled(&self) -> Result<Option<bool>, PlatformError> {
+        match self.bios() {
+            Ok(bios) => bios.infinite_boot_enabled().await,
+            Err(CatalogError::Unsupported { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 /// The BIOS operations of a [`BackendBmc`].
@@ -141,6 +152,17 @@ impl BackendBios<'_> {
                 Ok(DriverOutcome::complete())
             }
             Self::Drivers(bios) => bios.reset().await,
+        }
+    }
+
+    /// See [`Bios::infinite_boot_enabled`].
+    pub async fn infinite_boot_enabled(&self) -> Result<Option<bool>, PlatformError> {
+        match self {
+            Self::Libredfish(client) => client
+                .is_infinite_boot_enabled()
+                .await
+                .map_err(platform_error),
+            Self::Drivers(bios) => bios.infinite_boot_enabled().await,
         }
     }
 }
