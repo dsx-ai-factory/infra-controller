@@ -33,7 +33,10 @@ use model::attestation::spdm::{
     SpdmMachineDeviceMetadata, SpdmObjectId, Verifier,
 };
 use model::bmc_info::BmcInfo;
-use nras::{DeviceAttestationInfo, EarStatus, VerifierClient, VerifierResponseJwt};
+use nras::{
+    DeviceAttestationInfo, EarStatus, InvalidResultKind, NrasError, VerifierClient,
+    VerifierResponseJwt,
+};
 use nv_redfish::component_integrity::SpdmGetSignedMeasurementsResponse;
 use nv_redfish::schema::certificate::Certificate;
 use nv_redfish::schema::message::Message;
@@ -785,15 +788,34 @@ impl StateHandler for SpdmAttestationStateHandler {
             }
             SpdmAttestationState::NrasVerification => {
                 let client = self.verifier.client(self.nras_config.clone());
-                let raw_attest_outcome =
-                    perform_attestation(client.as_ref(), snapshot, &ctx.services.instrumentation)
-                        .await?;
+                let raw_attest_outcome = match perform_attestation(
+                    client.as_ref(),
+                    snapshot,
+                    &ctx.services.instrumentation,
+                )
+                .await
+                {
+                    Err(SpdmHandlerError::NrasError(NrasError::InvalidResult { kind, detail })) => {
+                        return Ok(StateHandlerOutcome::transition(untrusted_result(
+                            kind, &detail,
+                        )));
+                    }
+                    outcome => outcome?,
+                };
 
-                let processed_response = self
+                let processed_response = match self
                     .verifier
                     .parse_attestation_outcome(&self.nras_config, &raw_attest_outcome)
                     .await
-                    .map_err(SpdmHandlerError::from)?;
+                {
+                    Ok(processed_response) => processed_response,
+                    Err(NrasError::InvalidResult { kind, detail }) => {
+                        return Ok(StateHandlerOutcome::transition(untrusted_result(
+                            kind, &detail,
+                        )));
+                    }
+                    Err(error) => return Err(SpdmHandlerError::from(error).into()),
+                };
 
                 // The service preserves each submitted label. Require this device's
                 // appraisal as well as an affirming overall verdict before proceeding.
@@ -1050,6 +1072,20 @@ enum AttestationPerformed {
         device_id: String,
     },
 }
+/// A result NICo cannot trust fails the attester at once rather than retrying.
+fn untrusted_result(kind: InvalidResultKind, detail: &str) -> SpdmAttestationState {
+    let reason = match kind {
+        InvalidResultKind::SignatureInvalid => SpdmFailureReason::ResultSignatureInvalid,
+        InvalidResultKind::Expired => SpdmFailureReason::ResultExpired,
+        InvalidResultKind::IssuerMismatch => SpdmFailureReason::ResultIssuerMismatch,
+        InvalidResultKind::Malformed => SpdmFailureReason::ResultMalformed,
+    };
+    SpdmAttestationState::Failed(SpdmFailure::new(
+        reason,
+        format!("NRAS result is not trusted: {detail}"),
+    ))
+}
+
 async fn perform_attestation(
     client: &dyn VerifierClient,
     device: &SpdmDeviceAttestation,

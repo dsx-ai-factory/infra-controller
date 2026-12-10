@@ -623,7 +623,11 @@ pub mod spdm {
             // Fetch the signing keys before validating the single EAR token.
             let nras_keystore =
                 nras::NrasKeyStore::new_with_config(nras_config, &self.instrumentation).await?;
-            state.validate_and_parse(&nras_keystore, nras_config.validate_jwt_expiry)
+            state.validate_and_parse(
+                &nras_keystore,
+                nras_config.validate_jwt_expiry,
+                nras_config.nras_issuer.as_deref(),
+            )
         }
     }
 }

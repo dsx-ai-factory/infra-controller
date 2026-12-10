@@ -297,6 +297,122 @@ pub(in crate::tests) mod tests {
         }
     }
 
+    #[crate::sqlx_test]
+    async fn an_untrusted_nras_result_fails_at_once_and_a_communication_error_retries(
+        pool: sqlx::PgPool,
+    ) {
+        use nras::{InvalidResultKind, NrasError};
+
+        let parse_error = Arc::new(std::sync::Mutex::new(None));
+        let env = create_test_env_with_overrides(
+            pool,
+            TestEnvOverrides {
+                config: Some(Box::new(spdm_enabled_config())),
+                nras_parse_error: Some(parse_error.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let machine_id: MachineId = create_managed_host(&env).await.host().id.into();
+        let device_id = "HGX_IRoT_GPU_0".to_string();
+        let untrusted = |kind| NrasError::InvalidResult {
+            kind,
+            detail: "check failed".to_string(),
+        };
+
+        for (scenario, error, expected_state) in [
+            (
+                "a communication error keeps the attester in verification",
+                NrasError::Communication("unreachable".to_string()),
+                SpdmAttestationState::NrasVerification,
+            ),
+            (
+                "bad signature",
+                untrusted(InvalidResultKind::SignatureInvalid),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::ResultSignatureInvalid,
+                    "NRAS result is not trusted: check failed",
+                )),
+            ),
+            (
+                "expired",
+                untrusted(InvalidResultKind::Expired),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::ResultExpired,
+                    "NRAS result is not trusted: check failed",
+                )),
+            ),
+            (
+                "issuer mismatch",
+                untrusted(InvalidResultKind::IssuerMismatch),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::ResultIssuerMismatch,
+                    "NRAS result is not trusted: check failed",
+                )),
+            ),
+            (
+                "unreadable",
+                untrusted(InvalidResultKind::Malformed),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::ResultMalformed,
+                    "NRAS result is not trusted: check failed",
+                )),
+            ),
+        ] {
+            *parse_error.lock().unwrap() = None;
+            let response = env
+                .api
+                .trigger_machine_attestation(Request::new(SpdmMachineAttestationTriggerRequest {
+                    machine_id: Some(machine_id),
+                    redfish_timeout_secs: u32::MAX,
+                    attester_id_regex: None,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let job_id = uuid::Uuid::try_from(response.job_id.unwrap()).unwrap();
+            let load = || async {
+                db::attestation::spdm::load_snapshot_for_machine_and_device_id(
+                    &env.pool,
+                    &machine_id,
+                    &device_id,
+                    &job_id,
+                )
+                .await
+                .unwrap()
+            };
+            for _ in 0..10 {
+                if load().await.state == SpdmAttestationState::NrasVerification {
+                    break;
+                }
+                env.run_spdm_controller_iteration_no_requeue().await;
+            }
+            assert_eq!(
+                load().await.state,
+                SpdmAttestationState::NrasVerification,
+                "{scenario}"
+            );
+
+            *parse_error.lock().unwrap() = Some(error);
+            env.run_spdm_controller_iteration_no_requeue().await;
+            assert_eq!(load().await.state, expected_state, "{scenario}");
+
+            // A later iteration without the error proceeds, so the job is not left running.
+            *parse_error.lock().unwrap() = None;
+            env.run_spdm_controller_iteration_no_requeue().await;
+            if expected_state == SpdmAttestationState::NrasVerification {
+                assert_eq!(
+                    load().await.state,
+                    SpdmAttestationState::ApplyAppraisalPolicy,
+                    "{scenario}: retried"
+                );
+            }
+            for _ in 0..2 {
+                env.run_spdm_controller_iteration_no_requeue().await;
+            }
+        }
+    }
+
     /// The fixture seeds a profile for the mock host's class, and creation
     /// rejects a duplicate class, so seeding unconditionally would panic the
     /// moment a test built a second environment on one pool. Nothing else

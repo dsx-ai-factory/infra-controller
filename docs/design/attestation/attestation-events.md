@@ -85,9 +85,9 @@ A failure carries a category, a reason, and the existing text. `SpdmAttestationS
 | `VerifierRejectedEvidence` | `Evidence` | The verifier said attestation did not pass | Fails: `NRAS verification failed for ...` | Quarantine the host and investigate |
 | `NonceMismatch` | `Evidence` | The device result's nonce is not the one NICo sent (§3.2) | Fails: `NRAS response nonce does not match the attestation request` | Quarantine the host and investigate |
 | `ResultSignatureInvalid` | `AttestationResult` | The signature, signing key, or algorithm check failed (§3.2) | Retries forever | Check the verifier and NICo's verifier settings. Do not blame the machine alone |
-| `ResultExpired` | `AttestationResult` | The result has no expiry or has expired (§3.2) | Retries forever, and only when `validate_jwt_expiry` is on | Same |
+| `ResultExpired` | `AttestationResult` | The result has expired or is not valid yet (§3.2) | Retries forever, and only when `validate_jwt_expiry` is on | Same |
 | `ResultIssuerMismatch` | `AttestationResult` | The result's issuer is not the configured verifier (§3.2) | Not checked | Same |
-| `ResultMalformed` | `AttestationResult` | The result cannot be read, or lacks the requested device's result | Fails when the device's result is missing: `NRAS response is missing the requested device ...`. Otherwise retries forever | Same |
+| `ResultMalformed` | `AttestationResult` | The result cannot be read, has no expiry, or lacks the requested device's result (§3.2) | Fails when the device's result is missing: `NRAS response is missing the requested device ...`. Otherwise retries forever | Same |
 | `FailedByOperator` | `Operator` | `FailAttestation` on an attester that passed or was waived. An attester that already failed keeps its own category and reason | Fails: `Failed by operator` | Follow the admin's reason |
 
 A pass has no reason. It shows as status `Passed` (§5.2).
@@ -98,18 +98,17 @@ The category and reason also appear in `GetAttestation` and in the health alert 
 
 ### 3.2 Checking the verifier result
 
-The verifier (NRAS) returns one signed token (JWT) with the overall result and a result for each device. NICo checks the signature with the ES384 algorithm, whatever the token header names. It checks the expiry only when `validate_jwt_expiry` is on. When the overall and device results pass, it compares the device result's nonce with the nonce NICo sent, and fails with `NonceMismatch` when they differ. NICo adds:
+The verifier (NRAS) returns one signed token (JWT) with the overall result and a result for each device. NICo checks:
 
-| Check | Change | Reason on failure (§3.1) |
-| --- | --- | --- |
-| Expiry | Always require and check the expiry | `ResultExpired` |
-| Issuer | Require the issuer set in the NRAS config | `ResultIssuerMismatch` |
+| Check | Reason on failure (§3.1) |
+| --- | --- |
+| The signature and signing key, with the ES384 algorithm, whatever the token header names | `ResultSignatureInvalid` |
+| The expiry and not-before time. The expiry is checked only when `validate_jwt_expiry` is on, its default | `ResultExpired` |
+| The issuer, when `nras_issuer` is set in `nras::Config` | `ResultIssuerMismatch` |
+| The response is a JWT whose claims can be read, including the expiry, and it has the requested device's result | `ResultMalformed` |
+| When the overall and device results pass, the device result's nonce is the one NICo sent | `NonceMismatch` |
 
-The issuer is a new field in `nras::Config`.
-
-These checks are not in place yet (§9 step 1).
-
-A bad signature also gives `ResultSignatureInvalid`, and a result that cannot be read gives `ResultMalformed`. Each fails the attester at once.
+Each fails the attester at once. An error reaching the verifier or reading its signing keys is retried (§3.3).
 
 ### 3.3 Retry limits
 
@@ -663,6 +662,17 @@ Failure handling comes first. Events build on it.
 - Step 7 covers the points steps 3 and 4 add: setting or clearing a standing waiver, the startup check with SPDM off, which builds the final message before deleting the results, and the `SpdmEnabled` message at startup with SPDM on.
 - Step 10 needs no hooks at the change points: they only store the message. It reuses the event bus MQTT client, the work lock, the managed-host republish settings, and the publish counter with two new `PublishComponent` values. It adds no settings.
 
+### 9.1 Remaining work
+
+Steps 1 to 10 are in [PR #10145](https://github.com/dsx-ai-factory/infra-controller/pull/10145), and step 9 in [DSX Exchange PR #138](https://github.com/dsx-ai-factory/dsx-exchange/pull/138), except:
+
+- **Step 2, retry limits.** Not started. BMC and verifier errors are retried with no limit, except in `TriggerEvidenceCollection`, a `PollEvidenceCollection` task that runs too long, and `WaitForTaskCancellation`. No code sets `VerifierRetriesExhausted` or `VerifierRequestRejected`. A retry count for `NrasVerification` changes its stored form, so stored rows need a compatibility path.
+- **Expiry check always on, from step 1.** `validate_jwt_expiry` stays. Removing it needs the NRAS client owner's agreement. Existing configs must keep loading: accept the field, ignore it, and log a warning when it is `false`.
+- **Step 11, the consumer guide.** Not started.
+- **The default `nras_issuer`** (§11).
+- **A stored failure reason this version does not know.** A reason written by a newer NICo version must read as category `Unknown`. Verify this, and add a test.
+- **`FirmwareVersionUnavailable`.** Confirm with the owners of [#9964](https://github.com/dsx-ai-factory/infra-controller/pull/9964) that failing the attester, rather than recording `Passed`, is intended.
+
 ## 10 Not in this design
 
 - Overriding a verifier verdict through appraisal policy
@@ -672,5 +682,5 @@ Failure handling comes first. Events build on it.
 
 ## 11 Open questions
 
-- **NRAS token settings.** The default issuer in `nras::Config`.
-- **NRAS errors.** Which NRAS errors mean rejected evidence rather than a bad request. The NRAS client work (§9 step 2) maps them to reasons; until then, an HTTP 4xx other than 429 gives `VerifierRequestRejected`.
+- **NRAS issuer.** Which value sites set in `nras_issuer`. Unset, the issuer is not checked.
+- **NRAS errors.** Which NRAS errors mean rejected evidence rather than a bad request. The NRAS client work (§9 step 2) maps them to reasons. Until it lands, every NRAS HTTP error is retried.
