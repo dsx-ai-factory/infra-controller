@@ -4552,9 +4552,10 @@ pub(crate) fn truncate(mut s: String, len: usize) -> String {
     if s.len() < len || len < 3 {
         return s;
     }
-    s.truncate(len);
-    if s.is_char_boundary(len - 2) {
-        s.replace_range(len - 2..len, "..");
+    let end = s.floor_char_boundary(len);
+    s.truncate(end);
+    if end >= 2 && s.is_char_boundary(end - 2) {
+        s.replace_range(end - 2..end, "..");
     }
     s
 }
@@ -4774,5 +4775,10 @@ mod tests {
         let s = "hello world".to_string();
         let len = 10;
         assert_eq!(truncate(s, len), "hello wo..");
+    }
+
+    #[test]
+    fn truncate_cuts_at_a_character_boundary() {
+        assert_eq!(truncate("aaaaaaaaaé".to_string(), 10), "aaaaaaa..");
     }
 }

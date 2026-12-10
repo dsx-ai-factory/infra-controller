@@ -141,7 +141,7 @@ An admin sets a standing waiver on a machine, with a reason, and clears it later
 While it is set:
 
 - attestation keeps running, and failure alerts stay, without `PreventAllocations`. Each failure alert message says who set the waiver, when, and why
-- a failure does not stop the host in `ManagedHostState::Failed`, and a host already stopped there continues
+- a failure does not stop the host in `ManagedHostState::Failed`, and a host already stopped there continues, once NICo can read the BMC inventory the profile needs
 
 Clearing it restores `PreventAllocations` on current failures. It does not evict a tenant.
 
