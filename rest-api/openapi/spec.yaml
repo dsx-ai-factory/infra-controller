@@ -38643,7 +38643,7 @@ components:
           type: object
           additionalProperties:
             type: string
-          description: String key-value pairs describing IP Block labels. Always present; an IP Block without labels returns an empty object. Labels of an IP Block with `managed` false mirror the labels the Site reports for it and may hold up to 16 pairs; other IP Blocks are labeled through IP Block create and update and hold up to 10 pairs
+          description: String key-value pairs describing IP Block labels. Always present; an IP Block without labels returns an empty object. Values can be empty. Labels of an IP Block with `managed` false mirror the labels the Site reports for it and may hold up to 16 pairs; other IP Blocks are labeled through IP Block create and update and hold up to 10 pairs
         routingType:
           type: string
           description: 'RoutingType of the IP Block'

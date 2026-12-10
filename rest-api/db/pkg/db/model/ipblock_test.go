@@ -1595,7 +1595,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedLabels:                   Labels{"owner": "networking", "environment": "production"},
 		},
 		{
-			desc: "can update int fields: blocksize",
+			desc: "can update int fields: blocksize, and replace labels with a key-only label",
 			ipb:  ipb,
 
 			paramName:                     nil,
@@ -1608,7 +1608,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			paramBlockSize:                &newBlockSize,
 			paramProtocolVersion:          nil,
 			paramStatus:                   nil,
-			paramLabels:                   map[string]string{"environment": "staging"},
+			paramLabels:                   map[string]string{"environment": ""},
 
 			expectedName:                     cutil.GetPtr("updatedName"),
 			expectedDescription:              cutil.GetPtr("updatedDescription"),
@@ -1620,7 +1620,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedBlockSize:                &newBlockSize,
 			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
-			expectedLabels:                   Labels{"environment": "staging"},
+			expectedLabels:                   Labels{"environment": ""},
 		},
 		{
 			desc: "can clear labels with an empty map",

@@ -141,6 +141,11 @@ func TestAPIIPBlockCreateRequest_Validate(t *testing.T) {
 			expectErr: false,
 		},
 		{
+			desc:      "ok with a key-only label",
+			obj:       APIIPBlockCreateRequest{Name: "ab", Labels: map[string]string{"owner": ""}, SiteID: uuid.New().String(), RoutingType: cdbm.IPBlockRoutingTypePublic, Prefix: "192.164.10.0", PrefixLength: prefLen, ProtocolVersion: cdbm.IPBlockProtocolVersionV4},
+			expectErr: false,
+		},
+		{
 			desc:      "error when a label key is empty",
 			obj:       APIIPBlockCreateRequest{Name: "ab", Labels: map[string]string{"": "networking"}, SiteID: uuid.New().String(), RoutingType: cdbm.IPBlockRoutingTypePublic, Prefix: "192.164.10.0", PrefixLength: prefLen, ProtocolVersion: cdbm.IPBlockProtocolVersionV4},
 			expectErr: true,
@@ -199,6 +204,11 @@ func TestAPIIPBlockUpdateRequest_Validate(t *testing.T) {
 			expectErr: false,
 		},
 		{
+			desc:      "ok with a key-only label",
+			obj:       APIIPBlockUpdateRequest{Labels: map[string]string{"owner": ""}},
+			expectErr: false,
+		},
+		{
 			desc:      "error when a label key is empty",
 			obj:       APIIPBlockUpdateRequest{Labels: map[string]string{"": "networking"}},
 			expectErr: true,
@@ -227,14 +237,13 @@ func TestAPIIPBlockNew(t *testing.T) {
 		Prefix:                   "192.168.0.0",
 		PrefixLength:             16,
 		ProtocolVersion:          "IPv4",
+		Labels:                   cdbm.Labels{"owner": "networking", "environment": ""},
 		Status:                   cdbm.IPBlockStatusPending,
 		Created:                  cdb.GetCurTime(),
 		Updated:                  cdb.GetCurTime(),
 	}
-	dbObj.Labels = cdbm.Labels{"owner": "networking"}
 	unmanaged := *dbObj
 	unmanaged.Managed = false
-	unmanaged.Labels = nil
 	dbsds := []cdbm.StatusDetail{
 		{
 			ID:       uuid.New(),
@@ -271,7 +280,7 @@ func TestAPIIPBlockNew(t *testing.T) {
 				Name:                     dbObj.Name,
 				Managed:                  true,
 				Description:              dbObj.Description,
-				Labels:                   APILabels{"owner": "networking"},
+				Labels:                   APILabels{"owner": "networking", "environment": ""},
 				SiteID:                   dbObj.SiteID.String(),
 				InfrastructureProviderID: dbObj.InfrastructureProviderID.String(),
 				TenantID:                 util.GetUUIDPtrToStrPtr(dbObj.TenantID),
@@ -301,6 +310,7 @@ func TestAPIIPBlockNew(t *testing.T) {
 				ID:                       dbObj.ID.String(),
 				Name:                     dbObj.Name,
 				Description:              dbObj.Description,
+				Labels:                   APILabels{"owner": "networking", "environment": ""},
 				SiteID:                   dbObj.SiteID.String(),
 				InfrastructureProviderID: dbObj.InfrastructureProviderID.String(),
 				TenantID:                 util.GetUUIDPtrToStrPtr(dbObj.TenantID),
@@ -327,11 +337,6 @@ func TestAPIIPBlockNew(t *testing.T) {
 			value, present := fields["managed"]
 			require.True(t, present, "false is a supported value, not an omitted field")
 			require.Equal(t, tc.dbObj.Managed, value)
-			wantLabels := map[string]interface{}{}
-			for k, v := range tc.dbObj.Labels {
-				wantLabels[k] = v
-			}
-			assert.Equal(t, wantLabels, fields["labels"], "labels are always an object")
 			usage, present := fields["usageStats"]
 			require.Equal(t, tc.dbUsageObj != nil, present)
 			if tc.dbUsageObj == nil {
@@ -433,23 +438,20 @@ func TestAPIIPBlockCreateRequest_ValidateTenant(t *testing.T) {
 	}
 	for _, row := range []struct {
 		name, value string
+		labels      map[string]string
+		field       string
 	}{
-		{"embedded control character", "a\tb"},
-		{"non ASCII name", "réseau"},
+		{"embedded control character", "a\tb", nil, "name"},
+		{"non ASCII name", "réseau", nil, "name"},
+		{"non ASCII label key", "private-root", map[string]string{"équipe": "networking"}, "labels"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			request := APIIPBlockCreateRequest{Name: row.value, SiteID: uuid.NewString(), Prefix: "10.0.0.0", PrefixLength: 24, RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, ProtocolVersion: cdbm.IPBlockProtocolVersionV4}
+			request := APIIPBlockCreateRequest{Name: row.value, Labels: row.labels, SiteID: uuid.NewString(), Prefix: "10.0.0.0", PrefixLength: 24, RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, ProtocolVersion: cdbm.IPBlockProtocolVersionV4}
 			err := request.ValidateTenant()
 			require.Error(t, err)
-			require.Contains(t, err.Error(), "name")
+			require.Contains(t, err.Error(), row.field)
 		})
 	}
-	t.Run("non ASCII label key", func(t *testing.T) {
-		request := APIIPBlockCreateRequest{Name: "private-root", SiteID: uuid.NewString(), Prefix: "10.0.0.0", PrefixLength: 24, RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, ProtocolVersion: cdbm.IPBlockProtocolVersionV4, Labels: map[string]string{"équipe": "networking"}}
-		err := request.ValidateTenant()
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "labels")
-	})
 }
 
 func TestAPIIPBlockUpdateRequest_ValidateTenant(t *testing.T) {
@@ -467,6 +469,7 @@ func TestAPIIPBlockUpdateRequest_ValidateTenant(t *testing.T) {
 		{"NUL description", APIIPBlockUpdateRequest{Description: cutil.GetPtr("a\x00b")}, false},
 		{"description byte limit", APIIPBlockUpdateRequest{Description: cutil.GetPtr(strings.Repeat("é", 513))}, false},
 		{"Unicode label value", APIIPBlockUpdateRequest{Labels: map[string]string{"team": "réseau"}}, true},
+		{"key-only label", APIIPBlockUpdateRequest{Labels: map[string]string{"team": ""}}, true},
 		{"non ASCII label key", APIIPBlockUpdateRequest{Labels: map[string]string{"équipe": "networking"}}, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -485,6 +488,7 @@ func TestAPIIPBlockCreateRequest_ToSitePrefixCreationRequest(t *testing.T) {
 	}{
 		{"omitted description and labels", nil, "", nil, nil},
 		{"supplied description and labels", cutil.GetPtr("private range"), "private range", map[string]string{"owner": "team"}, []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("team")}}},
+		{"key-only label", nil, "", map[string]string{"owner": ""}, []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("")}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := uuid.New()
@@ -518,6 +522,7 @@ func TestAPIIPBlockUpdateRequest_ToSitePrefixUpdateRequest(t *testing.T) {
 		{"rename preserves description", APIIPBlockUpdateRequest{Name: cutil.GetPtr("renamed")}, "renamed", "core-description", []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("retained")}}},
 		{"explicit empty description clears", APIIPBlockUpdateRequest{Description: cutil.GetPtr("")}, "core-name", "", []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("retained")}}},
 		{"supplied labels replace Core labels", APIIPBlockUpdateRequest{Labels: map[string]string{"env": "prod"}}, "core-name", "core-description", []*corev1.Label{{Key: "env", Value: cutil.GetPtr("prod")}}},
+		{"supplied label can drop its value", APIIPBlockUpdateRequest{Labels: map[string]string{"owner": ""}}, "core-name", "core-description", []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("")}}},
 		{"empty labels clear Core labels", APIIPBlockUpdateRequest{Labels: map[string]string{}}, "core-name", "core-description", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

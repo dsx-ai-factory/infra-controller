@@ -39,7 +39,7 @@ type IpBlock struct {
 	TenantId NullableString `json:"tenantId"`
 	// Always present. True for Site fabric/root/overlay blocks and blocks allocated to a Tenant by the Infrastructure Provider; false for blocks created by a Tenant. This classification is independent of the Tenant assignment and cannot be changed by clients.
 	Managed bool `json:"managed"`
-	// String key-value pairs describing IP Block labels. Always present; an IP Block without labels returns an empty object. Labels of an IP Block with `managed` false mirror the labels the Site reports for it and may hold up to 16 pairs; other IP Blocks are labeled through IP Block create and update and hold up to 10 pairs
+	// String key-value pairs describing IP Block labels. Always present; an IP Block without labels returns an empty object. Values can be empty. Labels of an IP Block with `managed` false mirror the labels the Site reports for it and may hold up to 16 pairs; other IP Blocks are labeled through IP Block create and update and hold up to 10 pairs
 	Labels map[string]string `json:"labels,omitempty"`
 	// RoutingType of the IP Block
 	RoutingType string `json:"routingType"`
