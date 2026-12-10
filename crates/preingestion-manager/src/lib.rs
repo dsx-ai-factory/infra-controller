@@ -66,7 +66,7 @@ use model::firmware::{Firmware, FirmwareComponent, FirmwareComponentType, Firmwa
 use model::rack_type::RackProfileConfig;
 use model::site_explorer::{
     BlueFieldOperatingMode, ExploredEndpoint, InitialBmcResetPhase, InitialResetPhase,
-    PowerDrainState, PreingestionState, TimeSyncResetPhase,
+    PowerDrainState, PreingestionState, TimeSyncResetPhase, UpgradeFirmwareWait,
 };
 use opentelemetry::metrics::Meter;
 use sqlx::PgPool;
@@ -526,14 +526,14 @@ async fn one_endpoint(
                 .await?;
             false
         }
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             power_drains_needed,
             firmware_number,
             ..
-        } => {
+        }) => {
             static_info
                 .in_upgrade_firmware_wait(&InUpgradeFirmwareWaitArgs {
                     endpoint,
@@ -3891,16 +3891,20 @@ impl PreingestionManagerStatic {
         self.with_txn(|txn| {
             Box::pin(db::explored_endpoints::set_preingestion_waittask(
                 endpoint_clone.address,
-                task,
-                &to_install.version,
-                firmware_type,
-                to_install.power_drains_needed,
-                firmware_number,
-                // A retry and a later chain step of the same component and
-                // version keep the count. Another component starts at 0.
-                endpoint_clone
-                    .preingestion_state
-                    .failed_firmware_pushes_for(*firmware_type, &to_install.version),
+                UpgradeFirmwareWait {
+                    task_id: task,
+                    final_version: to_install.version.clone(),
+                    upgrade_type: *firmware_type,
+                    power_drains_needed: to_install.power_drains_needed,
+                    firmware_number: Some(firmware_number),
+                    // Copy the count of failed pushes from the old state, but only
+                    // when the old state is for the same component and target
+                    // version (a retry, or the next file of the same update).
+                    // Otherwise start at 0.
+                    retry_count: endpoint_clone
+                        .preingestion_state
+                        .failed_firmware_pushes_for(*firmware_type, &to_install.version),
+                },
                 txn,
             ))
         })

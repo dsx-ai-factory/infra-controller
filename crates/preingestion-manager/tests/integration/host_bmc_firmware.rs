@@ -33,7 +33,9 @@ use model::DpuModel;
 use model::firmware::{
     FirmwareComponentType, FirmwareEntry, FirmwareFileArtifact, HostFirmwareConfig,
 };
-use model::site_explorer::{InitialResetPhase, PowerDrainState, PreingestionState};
+use model::site_explorer::{
+    InitialResetPhase, PowerDrainState, PreingestionState, UpgradeFirmwareWait,
+};
 use rpc::forge::DhcpDiscovery;
 use tokio::io::AsyncWriteExt;
 
@@ -262,7 +264,7 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
             assert!(
                 matches!(
                     after.preingestion_state,
-                    PreingestionState::UpgradeFirmwareWait { .. }
+                    PreingestionState::UpgradeFirmwareWait(_)
                 ),
                 "{}: expected an upgrade, got {:?}",
                 case.scenario,
@@ -434,7 +436,7 @@ async fn lenovo_preingestion_releases_firmware_lockdown(
         let endpoints = db::explored_endpoints::find_all_by_ip(address, &pool).await?;
         if matches!(
             endpoints[0].preingestion_state,
-            PreingestionState::UpgradeFirmwareWait { .. }
+            PreingestionState::UpgradeFirmwareWait(_)
         ) {
             uploaded = true;
             break;
@@ -554,12 +556,12 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     let endpoint = endpoints.first().unwrap();
     match &endpoint.preingestion_state {
         // We expect it to be waiting for task completion
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             ..
-        } => {
+        }) => {
             println!("Waiting on {task_id} {upgrade_type:?} {final_version}");
         }
         _ => {
@@ -575,9 +577,9 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     let endpoints = db::explored_endpoints::find_all(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
-    if let PreingestionState::UpgradeFirmwareWait {
+    if let PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
         firmware_number, ..
-    } = endpoint.preingestion_state
+    }) = endpoint.preingestion_state
     {
         assert_eq!(firmware_number, Some(1));
     } else {
@@ -923,10 +925,10 @@ async fn test_preingestion_failed_push_count_starts_at_zero_for_another_componen
         state = run_pass(&mgr, &pool).await?;
         if matches!(
             state,
-            PreingestionState::UpgradeFirmwareWait {
+            PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
                 upgrade_type: FirmwareComponentType::Bmc,
                 ..
-            }
+            })
         ) {
             break;
         }
@@ -934,11 +936,11 @@ async fn test_preingestion_failed_push_count_starts_at_zero_for_another_componen
     assert!(
         matches!(
             state,
-            PreingestionState::UpgradeFirmwareWait {
+            PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
                 retry_count: 0,
                 upgrade_type: FirmwareComponentType::Bmc,
                 ..
-            }
+            })
         ),
         "state: {state:?}"
     );
@@ -1033,8 +1035,10 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
         for _ in 0..4 {
             mgr.run_single_iteration().await?;
             let endpoints = db::explored_endpoints::find_all_by_ip(ip_addr, &pool).await?;
-            if let PreingestionState::UpgradeFirmwareWait { upgrade_type, .. } =
-                &endpoints[0].preingestion_state
+            if let PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
+                upgrade_type,
+                ..
+            }) = &endpoints[0].preingestion_state
             {
                 assert!(
                     upgrade_type.is_uefi(),
@@ -1378,12 +1382,12 @@ async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
     assert_eq!(endpoints.len(), 1);
     let mut endpoint = endpoints.into_iter().next().unwrap();
     match &endpoint.preingestion_state {
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             ..
-        } => {
+        }) => {
             assert_eq!(task_id, "0");
             assert_eq!(final_version.as_str(), "6.50.00.00");
             assert_eq!(*upgrade_type, FirmwareComponentType::Bmc);
@@ -1679,12 +1683,12 @@ async fn test_preingestion_preupdate_powercycling(
     let mut endpoint = endpoints.into_iter().next().unwrap();
     match &endpoint.preingestion_state {
         // We expect it to be waiting for task completion
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             ..
-        } => {
+        }) => {
             println!("Waiting on {task_id} {upgrade_type:?} {final_version}");
         }
         _ => {
@@ -2108,9 +2112,9 @@ async fn run_until_firmware_number(
         };
         last_state = Some(endpoint.preingestion_state.clone());
 
-        if let PreingestionState::UpgradeFirmwareWait {
+        if let PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             firmware_number, ..
-        } = endpoint.preingestion_state
+        }) = endpoint.preingestion_state
             && firmware_number == Some(expected_firmware_number)
         {
             return Ok(());

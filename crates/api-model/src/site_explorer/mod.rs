@@ -639,6 +639,23 @@ pub struct HostPrimaryInterfaceSelection {
     pub source: BootInterfaceSelectionSource,
 }
 
+/// Data of [`PreingestionState::UpgradeFirmwareWait`]: one firmware push that
+/// the BMC accepted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpgradeFirmwareWait {
+    pub task_id: String,
+    pub final_version: String,
+    pub upgrade_type: FirmwareComponentType,
+    pub power_drains_needed: Option<u32>,
+    pub firmware_number: Option<u32>,
+    /// Number of failed pushes before the push that this state waits for,
+    /// in the current firmware update of a component. It is 0 for the
+    /// first push, and N for retry number N. Defaults to 0 so states
+    /// serialized before this field existed still deserialize.
+    #[serde(default)]
+    pub retry_count: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
@@ -733,19 +750,8 @@ pub enum PreingestionState {
         /// Eligibility check or the captured password operation to resume.
         rotation_state: NvosPasswordRotationState,
     },
-    UpgradeFirmwareWait {
-        task_id: String,
-        final_version: String,
-        upgrade_type: FirmwareComponentType,
-        power_drains_needed: Option<u32>,
-        firmware_number: Option<u32>,
-        /// Number of failed pushes before the push that this state waits for,
-        /// in the current firmware update of a component. It is 0 for the
-        /// first push, and N for retry number N. Defaults to 0 so states
-        /// serialized before this field existed still deserialize.
-        #[serde(default)]
-        retry_count: u32,
-    },
+    /// The fields are stored beside `state`, not in a nested object.
+    UpgradeFirmwareWait(UpgradeFirmwareWait),
     ResetForNewFirmware {
         final_version: String,
         upgrade_type: FirmwareComponentType,
@@ -797,28 +803,28 @@ impl PreingestionState {
     /// of a component.
     pub fn failed_firmware_pushes(&self) -> u32 {
         match self {
-            Self::UpgradeFirmwareWait { retry_count, .. }
+            Self::UpgradeFirmwareWait(UpgradeFirmwareWait { retry_count, .. })
             | Self::RecheckVersionsAfterFailure { retry_count, .. } => *retry_count,
             _ => 0,
         }
     }
 
-    /// Failed firmware pushes that count for an update of `upgrade_type` to
-    /// `final_version`. Returns 0 when the stored count is for another
-    /// component or another target version, so an update of the next
-    /// component starts with all its retries.
+    /// The count of failed firmware pushes stored in this state, but only
+    /// when this state is for the same component (`upgrade_type`) and target
+    /// version (`final_version`). Otherwise 0, so an update of another
+    /// component or to another version starts with all its retries.
     pub fn failed_firmware_pushes_for(
         &self,
         upgrade_type: FirmwareComponentType,
         final_version: &str,
     ) -> u32 {
         match self {
-            Self::UpgradeFirmwareWait {
+            Self::UpgradeFirmwareWait(UpgradeFirmwareWait {
                 retry_count,
                 upgrade_type: counted_type,
                 final_version: counted_version,
                 ..
-            } if *counted_type == upgrade_type && counted_version == final_version => *retry_count,
+            }) if *counted_type == upgrade_type && counted_version == final_version => *retry_count,
             Self::RecheckVersionsAfterFailure {
                 retry_count,
                 upgrade_type: Some(counted_type),
@@ -3187,6 +3193,7 @@ mod tests {
     use carbide_test_support::{
         Case, Check, check_cases, check_values, scenarios, value_scenarios,
     };
+    use serde_json::json;
 
     use super::*;
     use crate::firmware::FirmwareComponent;
@@ -3235,48 +3242,109 @@ mod tests {
         });
     }
 
-    /// States stored before the firmware retry loop kept a count still load,
-    /// and the count survives a round trip through the database encoding.
+    /// The stored JSON of the firmware retry states is a contract with the
+    /// rows in the database. A row stored before the states kept a count
+    /// still loads, with a count of 0. A row with a count loads, and the
+    /// code writes back exactly the same JSON. A change of the Rust shape of
+    /// these variants must keep this test green without an edit to the JSON.
     #[test]
-    fn failed_firmware_pushes_defaults_and_survives_serialization() {
-        let cases = [
-            (
-                "upgradefirmwarewait",
-                serde_json::json!({
-                    "task_id": "0",
-                    "final_version": "1.0",
-                    "upgrade_type": "bmc",
-                    "power_drains_needed": null,
-                    "firmware_number": 0,
-                }),
-            ),
-            (
-                "recheckversionsafterfailure",
-                serde_json::json!({"reason": "test"}),
-            ),
-        ]
-        .into_iter()
-        .map(|(state, extra)| Check {
-            scenario: state,
-            input: (state, extra),
-            expect: (0, 3),
-        });
-        check_values(cases, |(state, extra)| {
-            let mut stored = serde_json::json!({"state": state});
-            stored
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            let legacy: PreingestionState = serde_json::from_value(stored.clone()).unwrap();
-            stored["retry_count"] = serde_json::json!(3);
-            let counted: PreingestionState = serde_json::from_value(stored).unwrap();
-            let restored: PreingestionState =
-                serde_json::from_str(&serde_json::to_string(&counted).unwrap()).unwrap();
-            (
-                legacy.failed_firmware_pushes(),
-                restored.failed_firmware_pushes(),
-            )
-        });
+    fn firmware_retry_states_keep_their_stored_json() {
+        // input: the stored row; expect: (the JSON the code writes, the count)
+        check_values(
+            [
+                Check {
+                    scenario: "upgrade wait stored before the count existed",
+                    input: json!({
+                        "state": "upgradefirmwarewait",
+                        "task_id": "0",
+                        "final_version": "1.0",
+                        "upgrade_type": "bmc",
+                        "power_drains_needed": null,
+                        "firmware_number": 0,
+                    }),
+                    expect: (
+                        json!({
+                            "state": "upgradefirmwarewait",
+                            "task_id": "0",
+                            "final_version": "1.0",
+                            "upgrade_type": "bmc",
+                            "power_drains_needed": null,
+                            "firmware_number": 0,
+                            "retry_count": 0,
+                        }),
+                        0,
+                    ),
+                },
+                Check {
+                    scenario: "upgrade wait with a count",
+                    input: json!({
+                        "state": "upgradefirmwarewait",
+                        "task_id": "JID_1",
+                        "final_version": "1.0",
+                        "upgrade_type": "uefi",
+                        "power_drains_needed": 1,
+                        "firmware_number": null,
+                        "retry_count": 2,
+                    }),
+                    expect: (
+                        json!({
+                            "state": "upgradefirmwarewait",
+                            "task_id": "JID_1",
+                            "final_version": "1.0",
+                            "upgrade_type": "uefi",
+                            "power_drains_needed": 1,
+                            "firmware_number": null,
+                            "retry_count": 2,
+                        }),
+                        2,
+                    ),
+                },
+                Check {
+                    scenario: "recheck stored before the count existed",
+                    input: json!({
+                        "state": "recheckversionsafterfailure",
+                        "reason": "test",
+                    }),
+                    expect: (
+                        json!({
+                            "state": "recheckversionsafterfailure",
+                            "reason": "test",
+                            "retry_count": 0,
+                            "upgrade_type": null,
+                            "final_version": null,
+                        }),
+                        0,
+                    ),
+                },
+                Check {
+                    scenario: "recheck with a count",
+                    input: json!({
+                        "state": "recheckversionsafterfailure",
+                        "reason": "test",
+                        "retry_count": 3,
+                        "upgrade_type": "bmc",
+                        "final_version": "1.0",
+                    }),
+                    expect: (
+                        json!({
+                            "state": "recheckversionsafterfailure",
+                            "reason": "test",
+                            "retry_count": 3,
+                            "upgrade_type": "bmc",
+                            "final_version": "1.0",
+                        }),
+                        3,
+                    ),
+                },
+            ],
+            |stored| {
+                let state: PreingestionState = serde_json::from_value(stored).unwrap();
+                (
+                    serde_json::to_value(&state).unwrap(),
+                    state.failed_firmware_pushes(),
+                )
+            },
+        );
     }
 
     /// Stored reports written before inventory entries carried drive data

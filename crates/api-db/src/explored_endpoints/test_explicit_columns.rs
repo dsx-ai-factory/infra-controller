@@ -108,14 +108,14 @@ async fn exercise_endpoint_queries(
         assert_eq!(found, vec![expected.clone()]);
     }
 
-    expected.preingestion_state = PreingestionState::UpgradeFirmwareWait {
+    expected.preingestion_state = PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
         task_id: "projection-task".to_string(),
         final_version: "1.2.3".to_string(),
         upgrade_type: FirmwareComponentType::default(),
         power_drains_needed: Some(2),
         firmware_number: Some(3),
         retry_count: 1,
-    };
+    });
     set_preingestion(address, expected.preingestion_state.clone(), txn.as_mut()).await?;
     assert_eq!(
         find_preingest_installing(txn.as_mut()).await?,

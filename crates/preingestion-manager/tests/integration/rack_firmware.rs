@@ -714,7 +714,7 @@ async fn expected_switch_skips_compute_firmware(
 
     assert!(matches!(
         endpoint(&pool, bmc_ip).await.preingestion_state,
-        PreingestionState::UpgradeFirmwareWait { .. }
+        PreingestionState::UpgradeFirmwareWait(_)
     ));
 
     Ok(())
