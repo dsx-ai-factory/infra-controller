@@ -68,10 +68,14 @@ pub async fn handle_error(
             .txn_begin()
             .await
             .map_err(StateHandlerError::from_transaction)?;
+        // A stale request must not restart bring-up; retry on fresh state.
         if let db::ConditionalWrite::NotApplied(reason) =
             db_switch::clear_switch_maintenance_requested(&mut txn, *switch_id, req).await?
         {
             tracing::debug!(%switch_id, ?reason, "Maintenance request is no longer pending");
+            return Err(StateHandlerError::IterationInvalidated {
+                source_ref: std::panic::Location::caller(),
+            });
         }
         return Ok(
             StateHandlerOutcome::transition(configure_certificate_start(true)).with_txn(txn),

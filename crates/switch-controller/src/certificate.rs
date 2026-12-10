@@ -116,6 +116,9 @@ pub async fn start_configure_switch_certificate(
         _ => "certificate reconfiguration",
     };
 
+    // Bring-up errors can resume bring-up; maintenance errors cannot.
+    let resume_bring_up = mode != ConfigureSwitchCertificateMode::Reconfigure;
+
     if state.rack_id.is_none() {
         return Ok(match mode {
             ConfigureSwitchCertificateMode::BringUp => {
@@ -138,7 +141,7 @@ pub async fn start_configure_switch_certificate(
                         cause: format!(
                             "Switch {switch_id} {context}: switch has no rack association"
                         ),
-                        resume_bring_up: false,
+                        resume_bring_up,
                     }),
                 )
             }
@@ -159,7 +162,7 @@ pub async fn start_configure_switch_certificate(
                 cause: format!(
                     "Switch {switch_id} {context}: no certificate services to configure"
                 ),
-                resume_bring_up: false,
+                resume_bring_up,
             },
         };
 
@@ -190,7 +193,7 @@ pub async fn start_configure_switch_certificate(
                         cause: format!(
                             "Switch {switch_id} {context}: component manager not configured"
                         ),
-                        resume_bring_up: false,
+                        resume_bring_up,
                     }),
                 )
             }
@@ -201,7 +204,7 @@ pub async fn start_configure_switch_certificate(
         return Ok(StartConfigureSwitchCertificateResult::EarlyTransition(
             StateHandlerOutcome::transition(model::switch::SwitchControllerState::Error {
                 cause: "No BMC MAC address on switch".to_string(),
-                resume_bring_up: false,
+                resume_bring_up,
             }),
         ));
     }
@@ -220,7 +223,7 @@ pub async fn start_configure_switch_certificate(
                     cause: format!(
                         "Switch {switch_id}: cannot resolve switch endpoint for certificate configuration: {error}"
                     ),
-                    resume_bring_up: false,
+                    resume_bring_up,
                 }),
             ));
         }

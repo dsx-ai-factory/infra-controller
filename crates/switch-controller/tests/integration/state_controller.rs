@@ -1111,7 +1111,7 @@ async fn test_configure_certificate_restoration_is_never_skipped_without_compone
         assert!(
             matches!(
                 switch.controller_state.value,
-                SwitchControllerState::Error { ref cause, .. }
+                SwitchControllerState::Error { ref cause, resume_bring_up: true }
                     if cause.contains("component manager not configured")
             ),
             "retry_count {retry_count}, mtls_removed {mtls_removed}: {:?}",
@@ -1128,12 +1128,21 @@ async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
 ) -> Result<(), Box<dyn std::error::Error>> {
     const JOB_ID: &str = "mock-switch-cert-job";
 
+    #[derive(Clone, Copy)]
+    enum JobStatus {
+        /// The component manager reports the job as in progress.
+        Readable,
+        /// No component manager is configured.
+        Missing,
+        /// The lookup fails with a backend error.
+        LookupFails,
+    }
+
     struct Case {
         scenario: &'static str,
         /// How long ago the status first became unreadable.
         unknown_for: Option<chrono::Duration>,
-        /// Whether the component manager can read the job (as in progress).
-        status_readable: bool,
+        status: JobStatus,
         check: fn(&SwitchControllerState) -> bool,
     }
 
@@ -1157,19 +1166,37 @@ async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
         Case {
             scenario: "first unreadable poll keeps the job ID and starts the clock",
             unknown_for: None,
-            status_readable: false,
+            status: JobStatus::Missing,
             check: |state| matches!(waiting_on_job(state), Some(Some(_))),
         },
         Case {
             scenario: "recent unreadable status keeps waiting on the same job",
             unknown_for: Some(chrono::Duration::minutes(1)),
-            status_readable: false,
+            status: JobStatus::Missing,
             check: |state| matches!(waiting_on_job(state), Some(Some(_))),
         },
         Case {
             scenario: "status unreadable past the limit errors with the job ID",
             unknown_for: Some(chrono::Duration::hours(1)),
-            status_readable: false,
+            status: JobStatus::Missing,
+            check: |state| {
+                matches!(
+                    state,
+                    SwitchControllerState::Error { cause, .. }
+                        if cause.contains(JOB_ID) && cause.contains("unavailable")
+                )
+            },
+        },
+        Case {
+            scenario: "failed lookup keeps the job ID and starts the clock",
+            unknown_for: None,
+            status: JobStatus::LookupFails,
+            check: |state| matches!(waiting_on_job(state), Some(Some(_))),
+        },
+        Case {
+            scenario: "failed lookup past the limit errors instead of retrying forever",
+            unknown_for: Some(chrono::Duration::hours(1)),
+            status: JobStatus::LookupFails,
             check: |state| {
                 matches!(
                     state,
@@ -1181,7 +1208,7 @@ async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
         Case {
             scenario: "readable status resets the clock",
             unknown_for: Some(chrono::Duration::minutes(1)),
-            status_readable: true,
+            status: JobStatus::Readable,
             check: |state| matches!(waiting_on_job(state), Some(None)),
         },
     ];
@@ -1208,8 +1235,8 @@ async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
         txn.commit().await?;
 
         let mut services = cert_services(&env, &pool, crate::common::reachable_prober());
-        if case.status_readable {
-            services.component_manager = Some(mock_component_manager(Arc::new(
+        services.component_manager = match case.status {
+            JobStatus::Readable => Some(mock_component_manager(Arc::new(
                 MockNvSwitchManager::default().with_certificate_job_status(
                     ConfigureSwitchCertificateJobStatus {
                         failure: None,
@@ -1217,11 +1244,12 @@ async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
                         error: None,
                     },
                 ),
-            )));
-        } else {
-            // Without a component manager the job's status can't be read.
-            services.component_manager = None;
-        }
+            ))),
+            JobStatus::Missing => None,
+            JobStatus::LookupFails => Some(mock_component_manager(Arc::new(
+                MockNvSwitchManager::default().with_certificate_job_status_unavailable(),
+            ))),
+        };
         run_switch_controller_with_services(
             pool.clone(),
             env.api.work_lock_manager_handle(),

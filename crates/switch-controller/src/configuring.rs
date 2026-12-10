@@ -700,7 +700,16 @@ async fn handle_configure_certificate_wait_for_complete(
     mtls_removed: bool,
     unknown_since: Option<DateTime<Utc>>,
 ) -> Result<StateHandlerOutcome<SwitchControllerState>, StateHandlerError> {
-    match poll_configure_switch_certificate_job(switch_id, ctx, job_id).await? {
+    // A failed lookup is an unreadable status, not a reason to drop the job:
+    // let it reach the timeout instead of retrying the error indefinitely.
+    let outcome = match poll_configure_switch_certificate_job(switch_id, ctx, job_id).await {
+        Ok(outcome) => outcome,
+        Err(StateHandlerError::GenericError(error)) => {
+            crate::certificate::ConfigureSwitchCertificatePollOutcome::Unknown(error.to_string())
+        }
+        Err(error) => return Err(error),
+    };
+    match outcome {
         crate::certificate::ConfigureSwitchCertificatePollOutcome::Completed => {
             tracing::info!(
                 %job_id,
