@@ -254,9 +254,10 @@ async fn selected_attesters(
 }
 
 /// Run at startup with SPDM off. Records each affected machine's final
-/// `SpdmDisabled` message, then deletes every attestation result and its
-/// history, and clears each machine's standing waiver, scheduling decision,
-/// and `attestation` health alerts. Returns the machines it cleared.
+/// `SpdmDisabled` message, then deletes all attestation history and those
+/// machines' attestation results, and clears their standing waivers,
+/// scheduling decisions, and `attestation` health alerts. Returns the machines
+/// it cleared.
 pub async fn clear_when_spdm_disabled(
     txn: &mut PgConnection,
 ) -> Result<Vec<MachineId>, DatabaseError> {
@@ -297,17 +298,21 @@ pub async fn clear_when_spdm_disabled(
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
 
-    let query = "WITH results AS (DELETE FROM spdm_machine_devices_attestation RETURNING machine_id) \
+    // Only the machines that got `SpdmDisabled` above. A job started since by a
+    // replica with SPDM on is left for the next startup with SPDM off.
+    let query = "WITH results AS (DELETE FROM spdm_machine_devices_attestation \
+                 WHERE machine_id = ANY($1) RETURNING machine_id) \
                  UPDATE machines SET attestation_standing_waiver_set_by=NULL, \
                  attestation_standing_waiver_set_at=NULL, attestation_standing_waiver_reason=NULL, \
                  attestation_scheduling=NULL, \
                  health_reports = health_reports #- '{merges,attestation}' \
-                 WHERE id IN (SELECT machine_id FROM results) \
+                 WHERE id = ANY($1) AND (id IN (SELECT machine_id FROM results) \
                  OR attestation_standing_waiver_set_at IS NOT NULL \
                  OR attestation_scheduling IS NOT NULL \
-                 OR health_reports->'merges' ? 'attestation' \
+                 OR health_reports->'merges' ? 'attestation') \
                  RETURNING id";
     sqlx::query_scalar::<_, MachineId>(query)
+        .bind(&affected)
         .fetch_all(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
