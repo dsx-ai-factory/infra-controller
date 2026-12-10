@@ -300,13 +300,14 @@ pub(crate) async fn clear_attestation_standing_waiver(
     log_machine_id(&machine_id);
 
     let mut txn = api.txn_begin().await?;
-    db::machine::clear_attestation_standing_waiver(&mut txn, &machine_id).await?;
-    republish_attestation_alerts(
-        &mut txn,
-        &[machine_id],
-        Some(WhatChanged::StandingWaiverCleared),
-    )
-    .await?;
+    if db::machine::clear_attestation_standing_waiver(&mut txn, &machine_id).await? {
+        republish_attestation_alerts(
+            &mut txn,
+            &[machine_id],
+            Some(WhatChanged::StandingWaiverCleared),
+        )
+        .await?;
+    }
     txn.commit().await?;
 
     Ok(Response::new(()))

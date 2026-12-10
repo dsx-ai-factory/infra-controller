@@ -2400,25 +2400,36 @@ pub async fn set_attestation_standing_waiver(
     })
 }
 
-/// Clears the machine's standing waiver. A machine without one is left unchanged.
+/// Clears the machine's standing waiver, and returns whether it had one. A
+/// machine without one is left unchanged.
 pub async fn clear_attestation_standing_waiver(
     txn: &mut PgConnection,
     machine_id: &MachineId,
-) -> Result<(), DatabaseError> {
-    let query = "UPDATE machines SET attestation_standing_waiver_set_by=NULL, \
-                 attestation_standing_waiver_set_at=NULL, attestation_standing_waiver_reason=NULL \
-                 WHERE id=$1 RETURNING 1";
-
-    sqlx::query_scalar::<_, i32>(query)
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT attestation_standing_waiver_set_at IS NOT NULL FROM machines \
+                 WHERE id=$1 FOR NO KEY UPDATE";
+    let waived: bool = sqlx::query_scalar(query)
         .bind(machine_id)
-        .fetch_optional(txn)
+        .fetch_optional(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?
         .ok_or_else(|| DatabaseError::NotFoundError {
             kind: "machine",
             id: machine_id.to_string(),
         })?;
-    Ok(())
+    if !waived {
+        return Ok(false);
+    }
+
+    let query = "UPDATE machines SET attestation_standing_waiver_set_by=NULL, \
+                 attestation_standing_waiver_set_at=NULL, attestation_standing_waiver_reason=NULL \
+                 WHERE id=$1";
+    sqlx::query(query)
+        .bind(machine_id)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(true)
 }
 
 pub async fn insert_health_report(

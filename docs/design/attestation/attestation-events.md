@@ -300,7 +300,7 @@ Each message is sent because something changed for the machine. `what_changed` (
 | `JobFinished` | Every attester in the job has finished |
 | `JobWaived` | `WaiveAttestation` waives a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
 | `OperatorFailed` | `FailAttestation` fails a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
-| `StandingWaiverSet`, `StandingWaiverCleared` | An admin sets or clears a standing waiver (§4.2) |
+| `StandingWaiverSet`, `StandingWaiverCleared` | An admin sets or clears a standing waiver (§4.2). Clearing a machine without one sends nothing |
 | `SpdmDisabled` | A startup with SPDM off clears the machine's results, standing waiver, scheduling decision, or `attestation` health alerts, or the machine's last message is not `SpdmDisabled` (§4.3). If this clears a standing waiver, no separate `StandingWaiverCleared` is sent |
 | `SpdmEnabled` | A startup with SPDM on, for a machine whose last message is `SpdmDisabled` (§4.3) |
 | `MachineRemoved` | `AdminForceDeleteMachine` removes the machine |
