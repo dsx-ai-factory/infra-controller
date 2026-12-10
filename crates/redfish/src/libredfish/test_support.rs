@@ -38,8 +38,9 @@ use libredfish::model::update_service::{ComponentType, TransferProtocolType, Upd
 use libredfish::model::{ODataId, ODataLinks};
 use libredfish::standard::RedfishStandard;
 use libredfish::{
-    Assembly, Chassis, Collection, EnabledDisabled, JobState, ManagerResetType, NetworkAdapter,
-    PowerState, Redfish, RedfishError, Resource, SpxNicModelAndName, SystemPowerControl,
+    Assembly, BossController, Chassis, Collection, EnabledDisabled, JobState, ManagerResetType,
+    NetworkAdapter, PowerState, Redfish, RedfishError, Resource, SpxNicModelAndName,
+    SystemPowerControl,
 };
 use mac_address::MacAddress;
 
@@ -76,7 +77,8 @@ struct RedfishSimState {
     machine_setup_bios_job_id: Option<String>,
     is_bios_setup: Option<bool>,
     default_lockdown: Option<EnabledDisabled>,
-    boss_controller_id: Option<String>,
+    boss_controller: Option<BossController>,
+    next_boss_controller_error: Option<RedfishError>,
     /// Override whether `lockdown_bmc` changes the observed state. `None`
     /// preserves the normal successful behavior; `Some(false)` models a BMC
     /// accepting the write without applying the requested policy.
@@ -115,8 +117,8 @@ struct RedfishSimState {
     paused_when_off: bool,
     /// When enabled, successful `ForceRestart` requests leave power unchanged.
     force_restart_leaves_power_unchanged: bool,
-    /// Number of `get_tasks` calls to fail after a BMC reset, modelling the
-    /// interval before the reset service is reachable again.
+    /// Number of `get_tasks` or `get_power_state` calls to fail after a BMC
+    /// reset, modelling the interval before the BMC is reachable again.
     bmc_reset_unavailable_polls: usize,
     /// Records every call to `RedfishClientPool::create_client` so tests can
     /// assert what vendor was passed at each call site.
@@ -468,8 +470,14 @@ impl RedfishSim {
         self.state.lock().unwrap().job_state_sequence = VecDeque::from(states);
     }
 
-    pub fn set_boss_controller_id(&self, boss_controller_id: Option<String>) {
-        self.state.lock().unwrap().boss_controller_id = boss_controller_id;
+    /// Sets the BOSS controller and drive data returned to cleanup tests.
+    pub fn set_boss_controller(&self, boss_controller: Option<BossController>) {
+        self.state.lock().unwrap().boss_controller = boss_controller;
+    }
+
+    /// Fails the next BOSS controller read so callers can test rediscovery fallback.
+    pub fn fail_next_boss_controller_read(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_boss_controller_error = Some(error);
     }
 
     pub fn set_is_bios_setup(&self, ready: bool) {
@@ -620,8 +628,9 @@ impl RedfishSim {
         self.state.lock().unwrap().bmc_time_offset_seconds = offset;
     }
 
-    /// Keep the simulated BMC unavailable to task queries for this many polls
-    /// after reset, before allowing the caller to power the host back on.
+    /// Keep the simulated BMC unavailable to task and power-state reads for
+    /// this many polls after reset, before allowing the caller to power the
+    /// host back on.
     pub fn set_bmc_reset_unavailable_polls(&self, polls: usize) {
         self.state.lock().unwrap().bmc_reset_unavailable_polls = polls;
     }
@@ -935,6 +944,10 @@ pub enum RedfishSimAction {
     Power(libredfish::SystemPowerControl),
     /// A power request rejected before its effect was applied.
     PowerFailed(libredfish::SystemPowerControl),
+    /// Records a request to decommission the named storage controller.
+    DecommissionStorageController {
+        controller_id: String,
+    },
     BmcReset(Option<ManagerResetType>),
     /// Records a successfully accepted BMC factory reset.
     BmcResetToDefaults,
@@ -1074,6 +1087,13 @@ impl Redfish for RedfishSimClient {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             self.authorize(&mut state, "Systems/System.Embedded.1")?;
+            let host_state = state.hosts.get_mut(&self._host).unwrap();
+            if host_state.bmc_reset_unavailable_polls > 0 {
+                host_state.bmc_reset_unavailable_polls -= 1;
+                return Err(RedfishError::GenericError {
+                    error: "BMC reset is still in progress".to_string(),
+                });
+            }
             if let Some((remaining, error)) = state.next_power_state_error.as_mut() {
                 if *remaining == 0 {
                     let error = error.clone();
@@ -2706,15 +2726,33 @@ impl Redfish for RedfishSimClient {
 
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(self.state.lock().unwrap().boss_controller_id.clone()) })
+    ) -> libredfish::RedfishFuture<'a, Result<Option<BossController>, RedfishError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.next_boss_controller_error.take() {
+                return Err(error);
+            }
+            Ok(state.boss_controller.clone())
+        })
     }
 
     fn decommission_storage_controller<'a>(
         &'a self,
-        _controller_id: &'a str,
+        controller_id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(None) })
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .hosts
+                .get_mut(&self._host)
+                .unwrap()
+                .actions
+                .push(RedfishSimAction::DecommissionStorageController {
+                    controller_id: controller_id.to_string(),
+                });
+            Ok(None)
+        })
     }
 
     fn create_storage_volume<'a>(

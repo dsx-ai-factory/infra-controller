@@ -35,13 +35,14 @@ mod selection;
 mod transport;
 
 pub use capabilities::{
-    Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl,
+    Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl, BootController,
     BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, BootProgressTypes, Console,
     ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus, Dpu, DpuStatus,
-    EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent, FirmwareUpload, HostPrivilegeLevel,
-    Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
-    ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError, Power,
-    RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus,
+    EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent, FirmwareFile, FirmwareUpload,
+    HostPrivilegeLevel, ImageUpdate, Lockdown, LockdownDesiredState, LockdownScope, LockdownState,
+    LockdownStatus, ManagerSettings, ManagerSettingsDiff, ManagerSettingsStatus, NicMode,
+    NonEmptyBytes, NonEmptyBytesError, Power, RshimState, SecureBoot, SecureBootStatus,
+    SshShellSpec, Storage, SuperNic, TimeStatus,
 };
 pub use error::{AuthError, PlatformError};
 pub use identity::{
@@ -54,8 +55,10 @@ pub use matcher::{
 };
 /// The Redfish power types the [`Power`] capability reads and requests.
 pub use nv_redfish::resource::{PowerState, ResetType};
+/// Standard Redfish Task schema types returned by task inspection operations.
+pub use nv_redfish::schema::task::{Task, TaskState};
 pub use operation::{
-    DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
+    Cancellation, DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
 };
 pub use quirk::Quirk;
 pub use selection::Capability;

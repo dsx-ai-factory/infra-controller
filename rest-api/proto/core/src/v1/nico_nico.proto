@@ -3562,7 +3562,7 @@ message ExpectedRackGroupMember {
   string id = 3;
   reserved 4;
   reserved "cartridge_index";
-  // Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+  // Optional rack-unit (U) position. Zero is valid.
   optional uint32 position = 5;
 }
 
@@ -6556,6 +6556,70 @@ message BMCMetaDataGetRequest {
   optional BmcEndpointRequest bmc_endpoint_request = 4;
 }
 
+// Bytes the console client must filter out before forwarding input to the BMC.
+message ConsoleEscapeSequence {
+  oneof sequence {
+    // Single escape byte (0..=255).
+    uint32 single = 1;
+    // Two-byte escape sequence.
+    ConsoleEscapePair pair = 2;
+  }
+}
+
+message ConsoleEscapePair {
+  // Leading escape byte (0..=255).
+  uint32 lead = 1;
+  // Non-empty set of alternative second bytes (not a multi-byte suffix).
+  bytes trailing = 2;
+}
+
+// Recovery commands run when the shell answers the activation command with trigger.
+message ConsoleFallback {
+  // Non-empty shell output that triggers the fallback.
+  bytes trigger = 1;
+  // Non-empty list of non-empty commands sent in order.
+  repeated bytes commands = 2;
+}
+
+message SshShellConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+  // Non-empty command typed at the shell prompt to attach to the console.
+  bytes activate = 2;
+  optional ConsoleFallback fallback = 3;
+  // Non-empty shell prompt to wait for before sending activate.
+  bytes prompt = 4;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 5;
+}
+
+message SshDirectConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+}
+
+message IpmiSolConsoleSpec {
+  // Nonzero UDP port (1..=65535).
+  uint32 port = 1;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 2;
+}
+
+message NoConsoleSpec {
+  string reason = 1;
+}
+
+message ConsoleSpec {
+  // Required transport definition.
+  oneof transport {
+    SshShellConsoleSpec ssh_shell = 1;
+    SshDirectConsoleSpec ssh_direct = 2;
+    IpmiSolConsoleSpec ipmi_sol = 3;
+    // Explicitly marks the endpoint as having no console transport (no vendor fallback).
+    NoConsoleSpec none = 4;
+  }
+}
+
 message BMCMetaDataGetResponse {
   string ip = 1;
   string user = 2;
@@ -6567,6 +6631,9 @@ message BMCMetaDataGetResponse {
   optional string vendor = 8;
   // SSH port for the managed system's serial console, not the manager CLI.
   optional uint32 serial_console_ssh_port = 9;
+  // Driver-defined console transport when bmc_backend is "drivers".
+  // Omitted under bmc_backend = "libredfish" (client falls back to vendor detection).
+  optional ConsoleSpec console_spec = 10;
 }
 
 message MachineCredentialsUpdateRequest {
