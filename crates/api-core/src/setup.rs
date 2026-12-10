@@ -1943,25 +1943,28 @@ async fn initialize_and_start_controllers<'a>(
         txn.commit().await?;
     }
 
-    if !carbide_config.spdm.enabled {
-        let mut txn = db_pool.txn_begin().await?;
-        let machine_ids = db::attestation::health::clear_when_spdm_disabled(&mut txn).await?;
-        txn.commit().await?;
-        if !machine_ids.is_empty() {
-            tracing::info!(
-                machine_count = machine_ids.len(),
-                "Cleared attestation results, standing waivers, scheduling decisions, and attestation health alerts because SPDM is disabled",
-            );
-        }
-    } else {
-        let mut txn = db_pool.txn_begin().await?;
-        let machine_ids = db::attestation::message::record_when_spdm_enabled(&mut txn).await?;
-        txn.commit().await?;
-        if !machine_ids.is_empty() {
-            tracing::info!(
-                machine_count = machine_ids.len(),
-                "Recorded attestation messages because SPDM is enabled again",
-            );
+    // A replica that writes attestation results, or a force-delete, can
+    // deadlock with this check. Postgres rolls it back, so it is retried with
+    // a 50, 100, 200, then 400 ms backoff.
+    const MAX_SPDM_STARTUP_ATTEMPTS: u32 = 5;
+    for attempt in 0..MAX_SPDM_STARTUP_ATTEMPTS {
+        match spdm_startup_check(db_pool, carbide_config.spdm.enabled).await {
+            Ok(()) => break,
+            Err(error)
+                if error.is_retryable_transaction_error()
+                    && attempt + 1 < MAX_SPDM_STARTUP_ATTEMPTS =>
+            {
+                let delay = Duration::from_millis(50u64 << attempt);
+                tracing::warn!(
+                    attempt_number = attempt + 1,
+                    retry_delay_milliseconds = delay.as_millis(),
+                    pg_sqlstate = error.pg_sqlstate().as_deref().unwrap_or("unknown"),
+                    error = %error,
+                    "SPDM startup check transaction conflict; retrying",
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error.into()),
         }
     }
 
@@ -2957,6 +2960,35 @@ async fn initialize_and_start_controllers<'a>(
 
     tracing::info!("initialize_and_start_controllers: all controllers initialized and started");
 
+    Ok(())
+}
+
+/// With SPDM off, clears the site's attestation state; with SPDM on, records
+/// `SpdmEnabled` for machines whose last message is `SpdmDisabled`.
+async fn spdm_startup_check(
+    db_pool: &sqlx::PgPool,
+    spdm_enabled: bool,
+) -> Result<(), CarbideError> {
+    let mut txn = db_pool.txn_begin().await?;
+    if !spdm_enabled {
+        let machine_ids = db::attestation::health::clear_when_spdm_disabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Cleared attestation results, standing waivers, scheduling decisions, and attestation health alerts because SPDM is disabled",
+            );
+        }
+    } else {
+        let machine_ids = db::attestation::message::record_when_spdm_enabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Recorded attestation messages because SPDM is enabled again",
+            );
+        }
+    }
     Ok(())
 }
 

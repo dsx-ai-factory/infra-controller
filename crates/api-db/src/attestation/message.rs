@@ -241,11 +241,12 @@ pub async fn record_when_spdm_enabled(
 ) -> Result<Vec<MachineId>, DatabaseError> {
     lock_startup_check(txn).await?;
 
+    // The lock skips a machine deleted since the query started.
     let query = "SELECT m.id FROM machines m \
                  JOIN attestation_last_messages l \
                  ON l.machine_id = m.id AND l.machine_created_at = m.created \
                  WHERE l.message->'what_changed'->>'kind' = 'SpdmDisabled' \
-                 ORDER BY m.id";
+                 ORDER BY m.id FOR NO KEY UPDATE OF m";
     let machine_ids: Vec<MachineId> = sqlx::query_scalar(query)
         .fetch_all(&mut *txn)
         .await

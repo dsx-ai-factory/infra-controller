@@ -272,7 +272,8 @@ pub async fn clear_when_spdm_disabled(
         .map_err(|e| DatabaseError::query(query, e))?;
 
     // A machine whose last message is not `SpdmDisabled` gets one, even with
-    // nothing to clear, such as after `SpdmEnabled`.
+    // nothing to clear, such as after `SpdmEnabled`. The lock skips a machine
+    // deleted since the query started.
     let query = "SELECT id FROM machines m \
                  WHERE id IN (SELECT machine_id FROM spdm_machine_devices_attestation) \
                  OR attestation_standing_waiver_set_at IS NOT NULL \
@@ -281,7 +282,7 @@ pub async fn clear_when_spdm_disabled(
                  OR EXISTS (SELECT 1 FROM attestation_last_messages l \
                             WHERE l.machine_id = m.id AND l.machine_created_at = m.created \
                             AND l.message->'what_changed'->>'kind' <> 'SpdmDisabled') \
-                 ORDER BY id";
+                 ORDER BY id FOR NO KEY UPDATE OF m";
     let affected: Vec<MachineId> = sqlx::query_scalar(query)
         .fetch_all(&mut *txn)
         .await

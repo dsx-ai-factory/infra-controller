@@ -3241,11 +3241,9 @@ pub(in crate::tests) mod tests {
             crate::handlers::attestation_profile::updated_by(None)
         );
         assert_eq!(waiver.reason, "known issue");
-        assert!(
-            failures(&env.pool, &machine_id)
-                .await?
-                .iter()
-                .all(|failure| *failure == (true, false)),
+        assert_eq!(
+            failures(&env.pool, &machine_id).await?,
+            vec![(true, false); before.len()],
             "set has to republish the alerts without a transition"
         );
 
@@ -3354,6 +3352,37 @@ pub(in crate::tests) mod tests {
             Some(WhatChanged::MachineRemoved),
             "the host's DPU is removed with it"
         );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn clearing_an_absent_standing_waiver_records_no_message(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        let env = create_test_env_with_overrides(
+            pool,
+            TestEnvOverrides {
+                config: Some(Box::new(spdm_enabled_config())),
+                ..Default::default()
+            },
+        )
+        .await;
+        let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
+
+        let last_message = async || -> Result<Option<serde_json::Value>, eyre::Error> {
+            Ok(sqlx::query_scalar(
+                "SELECT message FROM attestation_last_messages WHERE machine_id = $1",
+            )
+            .bind(machine_id)
+            .fetch_optional(&env.pool)
+            .await?)
+        };
+        let before = last_message().await?;
+
+        env.api
+            .clear_attestation_standing_waiver(Request::new(machine_id.into()))
+            .await?;
+        assert_eq!(last_message().await?, before);
         Ok(())
     }
 
