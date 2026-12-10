@@ -96,6 +96,7 @@ compatibility parsing does not restore their former behavior.
 | `ib_partition_state_controller` | `IbPartitionStateControllerConfig` | *(see below)* | `hardware` | IB partition state controller timing. |
 | `dpa_interface_state_controller` | `DpaInterfaceStateControllerConfig` | *(see below)* | `networking` | DPA interface state controller timing. |
 | `rack_state_controller` | `RackStateControllerConfig` | *(see below)* | `hardware` | Rack state controller timing, optional automatic rack firmware and switch NVOS updates, and primary-switch mTLS service selection. |
+| `managed_domain` | `bool` | `false` | `hardware` | Create a default NVLink Domain for eligible expected rack groups. Changes require a Core restart. See [NVLink Domain controller settings](#nvlinkdomainstatecontrollerconfig). |
 | `nvlink_domain_state_controller` | `NvLinkDomainStateControllerConfig` | *(see below)* | `hardware` | NVLink Domain state controller timing, configured independently of the Rack controller. |
 | `power_shelf_state_controller` | `PowerShelfStateControllerConfig` | *(see below)* | `hardware` | Power shelf state controller timing and optional rack firmware reprovisioning. |
 | `switch_state_controller` | `SwitchStateControllerConfig` | *(see below)* | `hardware` | Switch state controller timing and per-switch mTLS service selection. |
@@ -865,6 +866,18 @@ TOML section: `[nvlink_domain_state_controller]`.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `controller` | `StateControllerConfig` | *(default)* | Common state controller timing (see [StateControllerConfig](#statecontrollerconfig)). Omission uses the shared defaults. |
+
+#### Managed Domain creation
+
+With the top-level `managed_domain` key set to `true`, Core creates a default NVLink Domain for every expected rack group that has no Domain. The Domain covers the whole group.
+
+- **Slot numbering:** In each rack, the lowest Compute `position` becomes slot 1. Compute and Switch members keep their offsets from it. PowerShelf members are ignored. An expected rack group is the declared source of truth, so declare the rack's full layout. Partial declarations can unexpectedly shift slot assignments, and Core does not check them against the hardware.
+- **Interval:** Each pass runs every `controller.iteration_time` (default `30s`).
+- **Skipped groups:** Core skips a group and retries it on later passes while a Compute or Switch member has no `position`, a rack has a Switch but no Compute, a rack also belongs to another group, or the group has no Compute or Switch member.
+- **Existing Domains:** Core never changes them.
+- **After deletion:** After the group's last Domain finishes deletion, the next pass creates a new default Domain. Set `managed_domain` to `false` before replacing a default Domain with custom ones.
+- **Disabling:** Setting `managed_domain` to `false` stops creation and does not delete any Domain.
+- **Startup:** Core reads the setting at startup. Changes require a Core restart.
 
 ### `SpdmStateControllerConfig`
 
