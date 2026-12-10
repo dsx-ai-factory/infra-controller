@@ -24,6 +24,7 @@ mod dgx_gb300_explore;
 mod generic_supermicro_explore;
 mod giga_computing_ami_explore;
 mod lenovo_gb300_explore;
+mod lpx_explore;
 mod network_adapter_port_explore;
 mod powershelf_explore;
 mod secure_boot_explore;
