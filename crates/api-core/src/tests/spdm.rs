@@ -17,7 +17,6 @@
 pub(in crate::tests) mod tests {
 
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
     use carbide_spdm_controller::io::SpdmStateControllerIO;
@@ -155,9 +154,10 @@ pub(in crate::tests) mod tests {
                 None,
                 None,
                 Some(serde_json::json!({"submods": {}})),
-                SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
-                    "NRAS response is missing the requested device {device_id}",
-                ))),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::ResultMalformed,
+                    format!("NRAS response is missing the requested device {device_id}"),
+                )),
             ),
             (
                 "unrecognised overall verdict",
@@ -195,7 +195,10 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::Value::Null),
                 None,
-                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::NonceMismatch,
+                    nonce_error,
+                )),
             ),
             (
                 "affirming with a non-string nonce",
@@ -203,7 +206,10 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::json!(42)),
                 None,
-                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::NonceMismatch,
+                    nonce_error,
+                )),
             ),
             (
                 "affirming with a malformed nonce",
@@ -211,7 +217,10 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::json!("invalid Base64url!")),
                 None,
-                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::NonceMismatch,
+                    nonce_error,
+                )),
             ),
             (
                 "affirming with a different nonce",
@@ -219,7 +228,10 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::json!(URL_SAFE_NO_PAD.encode([0; 32]))),
                 None,
-                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::NonceMismatch,
+                    nonce_error,
+                )),
             ),
         ] {
             let response = env
@@ -3308,7 +3320,9 @@ pub(in crate::tests) mod tests {
         waive_before_failure: bool,
     ) -> Result<(), eyre::Error> {
         let mut overrides = TestEnvOverrides::with_config(spdm_enabled_config());
-        overrides.nras_should_fail_parsing = Some(Arc::new(AtomicBool::new(true)));
+        overrides.nras_appraisal_status = Some(Arc::new(std::sync::Mutex::new(
+            nras::EarStatus::Contraindicated,
+        )));
         let env = create_test_env_with_overrides(pool, overrides).await;
         let host_config = ManagedHostConfig::default();
         let dpu_id = create_dpu_machine(&env, &host_config).await;

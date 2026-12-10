@@ -51,7 +51,7 @@ NICo reports results and blocks allocation of a machine with a failure. The cons
 - **Health alerts.** The `attestation` health source is rebuilt when scheduling records a decision, when an attester finishes, and when `FailAttestation` or `WaiveAttestation` changes a finished result ([attestation health alerts](attestation-health-alerts.md) §5.1).
 - **Managed-host events.** NICo publishes `ManagedHostState` to `{prefix}/{machineId}/state`, at most once, with a periodic republish. Nothing publishes attestation.
 - **Read APIs.** `ListMachineAttestationStatuses` contacts the BMC. `GetAttestation` returns one job. No API returns a machine's stored attestation state.
-- **Failures are text.** A failed attester stores only text, such as `Failed NRAS: ...`. Software cannot tell rejected evidence from a broken BMC.
+- **Failures are text.** A failed attester stores only text, such as `NRAS verification failed for ...`. Software cannot tell rejected evidence from a broken BMC.
 - **Some errors retry forever.** Most Redfish errors, an unreachable verifier, and a verifier result that fails its checks are retried with no limit. The attester stays in progress, and nothing reports a failure.
 - **The verifier result is only partly checked** (§3.2).
 - **An unsupported firmware version passes.** When the Redfish driver answers `NotSupported` for an attester's firmware version, NICo records `Passed` without attesting.
@@ -82,36 +82,34 @@ A failure carries a category, a reason, and the existing text. `SpdmAttestationS
 | `RedfishRetriesExhausted` | `Attester` | Redfish errors passed the retry limit (§3.3) | Fails only when starting evidence collection; other steps retry forever | Reset or repair the BMC, then attest again |
 | `VerifierRetriesExhausted` | `Verifier` | A timeout, connection error, or HTTP 5xx or 429 passed the retry limit (§3.3) | Retries forever | Do not quarantine. Attest again once the verifier is back |
 | `VerifierRequestRejected` | `Verifier` | The verifier rejected the request with an HTTP 4xx other than 429 (§3.3) | Retries forever | Do not quarantine. Fix NICo's verifier settings, then attest again |
-| `VerifierRejectedEvidence` | `Evidence` | The verifier said attestation did not pass | Fails: `Failed NRAS: ...` | Quarantine the host and investigate |
-| `NonceMismatch` | `Evidence` | The result's nonce is not the one NICo sent (§3.2) | Not checked | Quarantine the host and investigate |
-| `ResultSignatureInvalid` | `AttestationResult` | The signature, signing key, or algorithm check failed (§3.2) | Retries forever; the algorithm is not checked | Check the verifier and NICo's verifier settings. Do not blame the machine alone |
+| `VerifierRejectedEvidence` | `Evidence` | The verifier said attestation did not pass | Fails: `NRAS verification failed for ...` | Quarantine the host and investigate |
+| `NonceMismatch` | `Evidence` | The device result's nonce is not the one NICo sent (§3.2) | Fails: `NRAS response nonce does not match the attestation request` | Quarantine the host and investigate |
+| `ResultSignatureInvalid` | `AttestationResult` | The signature, signing key, or algorithm check failed (§3.2) | Retries forever | Check the verifier and NICo's verifier settings. Do not blame the machine alone |
 | `ResultExpired` | `AttestationResult` | The result has no expiry or has expired (§3.2) | Retries forever, and only when `validate_jwt_expiry` is on | Same |
 | `ResultIssuerMismatch` | `AttestationResult` | The result's issuer is not the configured verifier (§3.2) | Not checked | Same |
-| `ResultMalformed` | `AttestationResult` | The result lacks the overall result, the device list, or a device's result | Retries forever | Same |
+| `ResultMalformed` | `AttestationResult` | The result cannot be read, or lacks the requested device's result | Fails when the device's result is missing: `NRAS response is missing the requested device ...`. Otherwise retries forever | Same |
 | `FailedByOperator` | `Operator` | `FailAttestation` on an attester that passed or was waived. An attester that already failed keeps its own category and reason | Fails: `Failed by operator` | Follow the admin's reason |
 
 A pass has no reason. It shows as status `Passed` (§5.2).
 
-For `VerifierRejectedEvidence`, NICo forwards the reasons NRAS reports. NRAS gives no detailed reasons until [the NRAS interface upgrade](https://github.com/dsx-ai-factory/infra-controller/issues/7116).
+For `VerifierRejectedEvidence`, the text has the overall and device results, the details NRAS reports, and the result ID.
 
 The category and reason also appear in `GetAttestation` and in the health alert message.
 
 ### 3.2 Checking the verifier result
 
-The verifier (NRAS) returns signed tokens (JWTs): one for the overall result and one for each device. Today NICo checks the signature, and checks the expiry only when `validate_jwt_expiry` is on. NICo adds:
+The verifier (NRAS) returns one signed token (JWT) with the overall result and a result for each device. NICo checks the signature with the ES384 algorithm, whatever the token header names. It checks the expiry only when `validate_jwt_expiry` is on. When the overall and device results pass, it compares the device result's nonce with the nonce NICo sent, and fails with `NonceMismatch` when they differ. NICo adds:
 
 | Check | Change | Reason on failure (§3.1) |
 | --- | --- | --- |
-| Algorithm | Require the algorithm set in the NRAS config, not the one in the token header | `ResultSignatureInvalid` |
 | Expiry | Always require and check the expiry | `ResultExpired` |
-| Nonce | Compare the result's nonce with the nonce NICo sent | `NonceMismatch` |
 | Issuer | Require the issuer set in the NRAS config | `ResultIssuerMismatch` |
 
-The algorithm and issuer are new fields in `nras::Config`. Every token is checked: the overall token and each device token.
+The issuer is a new field in `nras::Config`.
 
 These checks are not in place yet (§9 step 1).
 
-A bad signature also gives `ResultSignatureInvalid`, and a malformed result gives `ResultMalformed`. Each fails the attester at once. The nonce field depends on [the NRAS interface upgrade](https://github.com/dsx-ai-factory/infra-controller/issues/7116).
+A bad signature also gives `ResultSignatureInvalid`, and a result that cannot be read gives `ResultMalformed`. Each fails the attester at once.
 
 ### 3.3 Retry limits
 
@@ -154,7 +152,7 @@ With SPDM off, the SPDM controller does not run. `TriggerMachineAttestation`, `W
 
 At startup with SPDM off, NICo sends each machine's final event message (`SpdmDisabled`, §5.3), then deletes all attestation results, finished or not, and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
 
-Only a machine with something to clear gets a final message, so a later startup with SPDM off sends nothing.
+A machine gets a final message if it has something to clear, or its last message is not `SpdmDisabled`. A later startup with SPDM off sends nothing.
 
 At startup with SPDM on, each machine whose last message is `SpdmDisabled` gets an `SpdmEnabled` message, with status `NotAttested` and `not_attested_reason` `NoDecision`.
 
@@ -203,7 +201,7 @@ A machine's job finished: `HGX_IRoT_GPU_0` failed and `HGX_IRoT_GPU_1` passed. R
       "id": "SpdmAttestationFailed",
       "target": "HGX_IRoT_GPU_0",
       "in_alert_since": "2026-11-23T18:03:52Z",
-      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence)",
+      "message": "NRAS verification failed for HGX_IRoT_GPU_0: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence)",
       "classifications": ["PreventAllocations"]
     }
   ],
@@ -219,7 +217,7 @@ A machine's job finished: `HGX_IRoT_GPU_0` failed and `HGX_IRoT_GPU_1` passed. R
           "Failed": {
             "category": "Evidence",
             "reason": "VerifierRejectedEvidence",
-            "text": "Failed NRAS: ...",
+            "text": "NRAS verification failed for HGX_IRoT_GPU_0: ...",
             "text_truncated": false
           }
         },
@@ -304,7 +302,7 @@ Each message is sent because something changed for the machine. `what_changed` (
 | `JobWaived` | `WaiveAttestation` waives a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
 | `OperatorFailed` | `FailAttestation` fails a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
 | `StandingWaiverSet`, `StandingWaiverCleared` | An admin sets or clears a standing waiver (§4.2) |
-| `SpdmDisabled` | A startup with SPDM off clears the machine's results, standing waiver, scheduling decision, or `attestation` health alerts (§4.3). If this clears a standing waiver, no separate `StandingWaiverCleared` is sent |
+| `SpdmDisabled` | A startup with SPDM off clears the machine's results, standing waiver, scheduling decision, or `attestation` health alerts, or the machine's last message is not `SpdmDisabled` (§4.3). If this clears a standing waiver, no separate `StandingWaiverCleared` is sent |
 | `SpdmEnabled` | A startup with SPDM on, for a machine whose last message is `SpdmDisabled` (§4.3) |
 | `MachineRemoved` | `AdminForceDeleteMachine` removes the machine |
 
@@ -342,7 +340,7 @@ One example for each status. `Failed` is in §5.1. The short examples show only 
           "Failed": {
             "category": "Evidence",
             "reason": "VerifierRejectedEvidence",
-            "text": "Failed NRAS: ...",
+            "text": "NRAS verification failed for HGX_IRoT_GPU_0: ...",
             "text_truncated": false
           }
         },
@@ -434,7 +432,7 @@ One example for each status. `Failed` is in §5.1. The short examples show only 
       "id": "SpdmAttestationFailed",
       "target": "HGX_IRoT_GPU_0",
       "in_alert_since": "2026-11-23T18:03:52Z",
-      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence). Waived by admin@example.com at 2026-11-23T19:30:00Z: Known GPU firmware issue, update scheduled",
+      "message": "NRAS verification failed for HGX_IRoT_GPU_0: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence). Waived by admin@example.com at 2026-11-23T19:30:00Z: Known GPU firmware issue, update scheduled",
       "classifications": []
     }
   ]
@@ -648,7 +646,7 @@ Failure handling comes first. Events build on it.
 
 | # | Change | Crate | Depends on |
 | --- | --- | --- | --- |
-| 1 | Failure category and reason, and the verifier result checks. The checks land after [the NRAS interface upgrade](https://github.com/dsx-ai-factory/infra-controller/issues/7116) | `api-model`, `nras`, `spdm-controller`, `api-db` migration, `rpc`, `api-core` | |
+| 1 | Failure category and reason, and the verifier result checks (§3.2) | `api-model`, `nras`, `spdm-controller`, `api-db` migration, `rpc`, `api-core` | |
 | 2 | Retry limits, and the HTTP status from the NRAS client. Covered by the planned NRAS client and retry rules work | `nras`, `spdm-controller` | 1 |
 | 3 | Standing waiver: column on `machines`, set and clear RPCs, CLI, the waiver in failure alert messages, state machine effects, and a gauge | `api-db` migration, `api-db`, `api-model`, `rpc`, `api-core`, `admin-cli`, `machine-controller`, REST proto copy | |
 | 4 | SPDM disabled: the startup check, which deletes the results and clears the standing waivers, scheduling decisions, and `attestation` health alerts | `api-db`, `api-core` | 3 |
@@ -674,5 +672,5 @@ Failure handling comes first. Events build on it.
 
 ## 11 Open questions
 
-- **NRAS token settings.** The default algorithm and issuer in `nras::Config`.
+- **NRAS token settings.** The default issuer in `nras::Config`.
 - **NRAS errors.** Which NRAS errors mean rejected evidence rather than a bad request. The NRAS client work (§9 step 2) maps them to reasons; until then, an HTTP 4xx other than 429 gives `VerifierRequestRejected`.

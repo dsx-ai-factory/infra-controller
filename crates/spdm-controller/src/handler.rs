@@ -800,9 +800,10 @@ impl StateHandler for SpdmAttestationStateHandler {
                 let Some(device_result) = processed_response.submods.get(device_id) else {
                     // A validated response without this appraisal cannot satisfy the job.
                     return Ok(StateHandlerOutcome::transition(
-                        SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
-                            "NRAS response is missing the requested device {device_id}"
-                        ))),
+                        SpdmAttestationState::Failed(SpdmFailure::new(
+                            SpdmFailureReason::ResultMalformed,
+                            format!("NRAS response is missing the requested device {device_id}"),
+                        )),
                     ));
                 };
                 if processed_response.ear_status == EarStatus::Affirming
@@ -819,7 +820,8 @@ impl StateHandler for SpdmAttestationStateHandler {
                     {
                         // A result for another request cannot satisfy this job's attestation.
                         return Ok(StateHandlerOutcome::transition(
-                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                            SpdmAttestationState::Failed(SpdmFailure::new(
+                                SpdmFailureReason::NonceMismatch,
                                 "NRAS response nonce does not match the attestation request",
                             )),
                         ));
