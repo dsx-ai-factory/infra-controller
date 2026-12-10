@@ -40,7 +40,6 @@ use carbide_firmware::{
 };
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::conv::IntoPlatform as _;
-use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialReader, Credentials,
@@ -104,6 +103,7 @@ use model::predicted_machine_interface::PredictedMachineInterface;
 use model::resource_pool::common::CommonPools;
 use model::site_explorer::ExploredEndpoint;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
+use nv_redfish::schema::software_inventory::SoftwareInventory;
 use sku::{
     handle_bom_validation_requested, handle_bom_validation_state, is_sku_verification_requested,
 };
@@ -5393,10 +5393,7 @@ async fn check_fw_component_version(
     dpu_snapshot: &DpuMachine,
     hardware_models: &FirmwareConfigSnapshot,
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
-    let redfish_client = ctx
-        .services
-        .create_redfish_client_from_machine(dpu_snapshot)
-        .await?;
+    let bmc = ctx.services.connect_bmc(dpu_snapshot).await?;
 
     let redfish_component_name_map = HashMap::from([
         // Note: DPU uses different name for BMC Firmware as
@@ -5407,10 +5404,10 @@ async fn check_fw_component_version(
         (FirmwareComponentType::Uefi, "DPU_UEFI"),
         (FirmwareComponentType::Cec, "Bluefield_FW_ERoT"),
     ]);
-    let inventories = redfish_client
-        .get_software_inventories()
+    let inventories = async { bmc.firmware()?.inventory().await }
         .await
-        .map_err(|e| redfish_error("get_software_inventories", e))?;
+        .map_err(|e| platform_error("firmware_inventory", e))?;
+    let version = |inventory: &SoftwareInventory| inventory.version.clone().flatten();
 
     for component in [
         FirmwareComponentType::Bmc,
@@ -5418,26 +5415,20 @@ async fn check_fw_component_version(
         FirmwareComponentType::Nic,
     ] {
         let component_name = redfish_component_name_map.get(&component).unwrap();
-        let inventory_id = inventories
+        let inventory = inventories
             .iter()
-            .find(|i| i.contains(component_name))
-            .ok_or_else(|| StateHandlerError::FirmwareUpdateError(eyre!(
-                "no inventory found that matches redfish component name: {component_name}; inventory list: {inventories:#?}",
-            )))?;
+            .find(|inventory| inventory.id.contains(component_name))
+            .ok_or_else(|| {
+                let inventory_ids: Vec<&str> = inventories
+                    .iter()
+                    .map(|inventory| inventory.id.as_str())
+                    .collect();
+                StateHandlerError::FirmwareUpdateError(eyre!(
+                    "no inventory found that matches redfish component name: {component_name}; inventory list: {inventory_ids:#?}",
+                ))
+            })?;
 
-        let inventory = match redfish_client.get_firmware(inventory_id).await {
-            Ok(inventory) => inventory,
-            Err(e) => {
-                tracing::error!(
-                    machine_id = %dpu_snapshot.id,
-                    error = %e,
-                    "redfish command get_firmware error"
-                );
-                return Err(redfish_error("get_firmware", e));
-            }
-        };
-
-        if inventory.version.is_none() {
+        let Some(cur_version) = version(inventory) else {
             let msg = format!("Unknown {component_name:?} version");
             tracing::error!(
                 machine_id = %dpu_snapshot.id,
@@ -5446,10 +5437,6 @@ async fn check_fw_component_version(
             );
             return Err(StateHandlerError::FirmwareUpdateError(eyre!(msg)));
         };
-
-        let cur_version = inventory
-            .version
-            .unwrap_or_else(|| "Unknown current installed BMC FW version".to_string());
 
         let model = identify_dpu(dpu_snapshot);
 
@@ -5515,18 +5502,10 @@ async fn check_fw_component_version(
                 .firmware_version
                 .is_some_and(|v| v != cur_version)
         {
-            let bios_version: String = redfish_client
-                .get_firmware("DPU_UEFI")
-                .await
-                .inspect_err(|e| {
-                    tracing::error!(
-                        machine_id = %dpu_snapshot.id,
-                        error = %e,
-                        "redfish command get_firmware error"
-                    );
-                })
-                .ok()
-                .and_then(|uefi| uefi.version)
+            let bios_version: String = inventories
+                .iter()
+                .find(|inventory| inventory.id == "DPU_UEFI")
+                .and_then(|uefi| version(uefi))
                 .unwrap_or_else(|| {
                     dpu_snapshot
                         .status

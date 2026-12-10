@@ -44,7 +44,7 @@ pub use bmc_control::BackendBmcControl;
 use bmc_runtime::ConnectedBmc;
 use carbide_redfish::nv_redfish::RedfishBmc;
 pub use connector::{BmcConnectError, BmcConnector};
-pub use convert::platform_error;
+pub use convert::{platform_error, redfish_vendor};
 pub use dpu::BackendDpu;
 pub use firmware::BackendFirmware;
 use libredfish::Redfish;

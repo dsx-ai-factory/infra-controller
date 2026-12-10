@@ -23,7 +23,8 @@ use std::time::Duration;
 use bmc_backend::{BackendBmc, BmcConnector};
 use bmc_platform::{
     AuthError, BiosSettings, BootInterfaceSelector, LockdownDesiredState, LockdownScope,
-    LockdownState, NicMode, PlatformError, PowerState, ResetType,
+    LockdownState, NicMode, PlatformError, PowerState, ResetType, ServiceRootIdentity,
+    UnreachableCause,
 };
 use bmc_runtime::DriverConnector;
 use carbide_credential_rotation::bmc_accounts;
@@ -228,23 +229,6 @@ impl RedfishClient {
             .await
     }
 
-    async fn create_anon_redfish_client(
-        &self,
-        bmc_ip_address: SocketAddr,
-    ) -> Result<Box<dyn Redfish>, RedfishClientCreationError> {
-        // This currently uses a "standard" client without any vendor
-        // specific implementations. If we end up ever needing vendor
-        // specific support for a caller using this, we could simply
-        // just drop in vendor: Option<RedfishVendor> to support an
-        // override of using RedfishVendor::Unknown.
-        self.create_redfish_client(
-            bmc_ip_address,
-            RedfishAuth::Anonymous,
-            Some(RedfishVendor::Unknown),
-        )
-        .await
-    }
-
     async fn create_direct_redfish_client(
         &self,
         bmc_ip_address: SocketAddr,
@@ -268,68 +252,16 @@ impl RedfishClient {
             .await
     }
 
-    pub(super) async fn get_redfish_product(
+    /// The identity the BMC's service root reports without credentials: the
+    /// one read exploration makes before it authenticates.
+    pub(super) async fn anonymous_service_root(
         &self,
         bmc_ip_address: SocketAddr,
-    ) -> Result<Option<String>, EndpointExplorationError> {
-        let client = self
-            .create_anon_redfish_client(bmc_ip_address)
+    ) -> Result<ServiceRootIdentity, EndpointExplorationError> {
+        self.bmc_connector()
+            .anonymous_service_root(bmc_ip_address)
             .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        let service_root = client.get_service_root().await.map_err(map_redfish_error)?;
-
-        Ok(service_root.product)
-    }
-
-    pub(super) async fn get_redfish_vendor(
-        &self,
-        bmc_ip_address: SocketAddr,
-    ) -> Result<RedfishVendor, EndpointExplorationError> {
-        let client = self
-            .create_anon_redfish_client(bmc_ip_address)
-            .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        let service_root = client.get_service_root().await.map_err(map_redfish_error)?;
-
-        // Do not gate on the raw `Vendor` field: some BMCs (e.g. Supermicro
-        // SYS-121H-TNR) leave ServiceRoot.Vendor null but still identify
-        // themselves via the `Oem` key. libredfish's `vendor()` already
-        // consults Oem as a fallback, so resolve through it and only reject
-        // when the result is genuinely unrecognized. See NVBug 6338388.
-        match service_root.vendor() {
-            Some(vendor) if vendor != RedfishVendor::Unknown => Ok(vendor),
-            _ => {
-                let observed = service_root.vendor_string();
-                Err(EndpointExplorationError::MissingVendor { observed })
-            }
-        }
-    }
-
-    /// Probe the DPU model from the unauthenticated Redfish service root `Product` field.
-    ///
-    /// BlueField BMCs populate `ServiceRoot.Product` with a human-readable model string
-    /// (e.g. `"BlueField-3 DPU"`). This makes a single anonymous `/redfish/v1` call and
-    /// parses that field. Returns `DpuModel::Unknown` on any error or unrecognized string
-    /// so callers can fall back to the catch-all factory credential.
-    pub(super) async fn get_dpu_model_hint(
-        &self,
-        bmc_ip_address: SocketAddr,
-    ) -> ::bmc_vendor::DpuModel {
-        let client = match self.create_anon_redfish_client(bmc_ip_address).await {
-            Ok(c) => c,
-            Err(_) => return ::bmc_vendor::DpuModel::Unknown,
-        };
-        let service_root = match client.get_service_root().await {
-            Ok(s) => s,
-            Err(_) => return ::bmc_vendor::DpuModel::Unknown,
-        };
-        service_root
-            .product
-            .as_deref()
-            .map(::bmc_vendor::DpuModel::from_service_root_product)
-            .unwrap_or_default()
+            .map_err(map_platform_error)
     }
 
     /// Checks that the root `credentials` of an unexplored BMC authenticate,
@@ -786,16 +718,13 @@ impl RedfishClient {
         &self,
         bmc_ip_address: SocketAddr,
         bmc: EstablishedBmc,
+        report: Option<&EndpointExplorationReport>,
     ) -> Result<Option<bool>, EndpointExplorationError> {
-        let client = self
-            .create_established_redfish_client(bmc_ip_address, bmc, None)
+        self.connect_established(bmc_ip_address, bmc, identifying(report))
+            .await?
+            .infinite_boot_enabled()
             .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        client
-            .is_infinite_boot_enabled()
-            .await
-            .map_err(map_redfish_error)
+            .map_err(map_platform_error)
     }
 
     pub(super) async fn machine_setup(
@@ -1200,9 +1129,21 @@ fn bmc_access(bmc_ip_address: SocketAddr, bmc_mac_address: MacAddress) -> BmcAcc
 
 pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationError {
     match &error {
-        PlatformError::Unreachable => EndpointExplorationError::Unreachable {
-            details: Some(error.to_string()),
-        },
+        PlatformError::Unreachable { cause, .. } => {
+            let details = error.to_string();
+            match cause {
+                UnreachableCause::ConnectFailed => {
+                    EndpointExplorationError::ConnectionRefused { details }
+                }
+                UnreachableCause::TimedOut => EndpointExplorationError::ConnectionTimeout {
+                    details,
+                    consecutive_count: 1,
+                },
+                UnreachableCause::Other => EndpointExplorationError::Unreachable {
+                    details: Some(details),
+                },
+            }
+        }
         PlatformError::Auth(_) => EndpointExplorationError::Unauthorized {
             details: error.to_string(),
             response_body: None,
@@ -1434,7 +1375,8 @@ mod tests {
     use mac_address::MacAddress;
     use model::machine_boot_interface::{MachineBootInterface, MachineBootInterfaceTarget};
     use model::site_explorer::{
-        ComputerSystem as ExploredSystem, Manager as ExploredManager, ServiceRoot,
+        Chassis as ExploredChassis, ComputerSystem as ExploredSystem, Manager as ExploredManager,
+        ServiceRoot,
     };
     use serde_json::{Value, json};
 
@@ -2305,6 +2247,77 @@ mod tests {
         }
     }
 
+    /// Under the drivers backend, the infinite-boot read goes through the BIOS
+    /// driver an identifying report selects, a platform whose drivers mark
+    /// BIOS unsupported has no setting, and a BMC without an identifying
+    /// report cannot be read. The libredfish simulator behind the client
+    /// answers `None`, so `Some` shows the drivers read the BMC.
+    #[tokio::test]
+    async fn drivers_backend_reads_infinite_boot_through_the_bios_driver() {
+        let dell = drivers_bmc(dell_router());
+        let delta = drivers_bmc(delta_powershelf_router());
+        let mac: MacAddress = "02:00:00:00:00:0f".parse().unwrap();
+        let dell_report = EndpointExplorationReport {
+            service_root: Some(ServiceRoot {
+                vendor: Some("Dell".to_string()),
+                ..Default::default()
+            }),
+            systems: vec![ExploredSystem {
+                id: "System.Embedded.1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let delta_report = EndpointExplorationReport {
+            service_root: Some(ServiceRoot::default()),
+            chassis: vec![ExploredChassis {
+                manufacturer: Some("Delta".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let failed =
+            EndpointExplorationReport::new_with_error(EndpointExplorationError::Unreachable {
+                details: None,
+            });
+
+        check_cases_async(
+            [
+                Case {
+                    scenario: "a Dell reads its BootSeqRetry attribute",
+                    input: (&dell, Some(&dell_report)),
+                    expect: Yields(Some(false)),
+                },
+                Case {
+                    scenario: "a power shelf has no BIOS",
+                    input: (&delta, Some(&delta_report)),
+                    expect: Yields(None),
+                },
+                Case {
+                    scenario: "a failed exploration selects no drivers",
+                    input: (&dell, Some(&failed)),
+                    expect: Fails,
+                },
+                Case {
+                    scenario: "a BMC never explored selects no drivers",
+                    input: (&dell, None),
+                    expect: Fails,
+                },
+            ],
+            |(bmc, report)| async move {
+                bmc.client
+                    .is_infinite_boot_enabled(
+                        bmc.address,
+                        established(mac, bmc.credentials.clone()),
+                        report,
+                    )
+                    .await
+                    .map_err(drop)
+            },
+        )
+        .await;
+    }
+
     /// Among several managers, the plain reset targets the one exploration
     /// records for the host system, not the first the BMC lists.
     #[tokio::test]
@@ -2360,5 +2373,30 @@ mod tests {
                 (Method::PATCH, "/redfish/v1/AccountService".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn an_unreachable_bmc_reports_how_it_failed_to_answer() {
+        let unreachable = |cause| {
+            super::map_platform_error(bmc_platform::PlatformError::Unreachable {
+                cause,
+                message: "connection refused".to_string(),
+            })
+        };
+        assert!(matches!(
+            unreachable(bmc_platform::UnreachableCause::ConnectFailed),
+            EndpointExplorationError::ConnectionRefused { .. }
+        ));
+        assert!(matches!(
+            unreachable(bmc_platform::UnreachableCause::TimedOut),
+            EndpointExplorationError::ConnectionTimeout {
+                consecutive_count: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            unreachable(bmc_platform::UnreachableCause::Other),
+            EndpointExplorationError::Unreachable { details: Some(_) }
+        ));
     }
 }
