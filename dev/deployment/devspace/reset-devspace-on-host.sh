@@ -377,9 +377,10 @@ EOF
 }
 
 delete_kind_cluster() {
-  if [[ -x "${USER_HOME}/.local/bin/kind" ]] && \
-    run_as_user kind get clusters >/dev/null 2>&1; then
-    log "Deleting kind cluster ${CLUSTER_NAME}"
+  if [[ ! -x "${USER_HOME}/.local/bin/kind" ]]; then
+    log "Skipping kind cleanup: ${USER_HOME}/.local/bin/kind is missing or not executable; preserving kubeconfig"
+  elif run_as_user kind get clusters >/dev/null 2>&1; then
+    log "Cleaning up kind cluster ${CLUSTER_NAME} and its kubeconfig entries"
     run_as_user kind delete cluster --name "${CLUSTER_NAME}"
     # k3s setup needs the default path to be absent. Remove only an empty
     # regular file or the exact empty config kind writes after its last entry.

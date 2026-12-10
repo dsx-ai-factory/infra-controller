@@ -327,6 +327,12 @@ default; use a separate cluster for Tilt. The `devspace purge` reset path retain
 its separate cluster recreation implementation. See the
 [shared cluster setup contract](../tilt/README.md#create-the-development-cluster).
 
+If your existing cluster has multiple nodes, rerun the host setup with an unused
+name, for example `--cluster-name nico-dev-single`. This creates a separate
+single-node cluster and leaves the existing cluster and its workloads in place.
+A later host reset clears Docker data for all clusters on the host. Pass the
+same `--cluster-name` to reset to select which cluster's kubeconfig entries to remove.
+
 [`setup-devspace-on-host.sh`](setup-devspace-on-host.sh) uses Docker and
 containerd's standard storage paths without requiring `/dockerroot` or overriding
 an existing data-root configuration. Its former `--docker-root` option is removed;
