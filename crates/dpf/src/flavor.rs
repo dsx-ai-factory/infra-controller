@@ -21,8 +21,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use carbide_libmlx_model::nvconfig::{
-    DpuNvConfigProfile, GB200_B3240_V1_PF_TOTAL_SF, ROCE_OPTIMIZED_FIRMWARE_PARAMETERS,
-    append_roce_optimized_firmware_parameters,
+    DpuNvConfigProfile, GB200_B3240_V1_PF_TOTAL_SF, append_roce_optimized_firmware_parameters,
 };
 use kube::core::ObjectMeta;
 use rustls::pki_types::CertificateDer;
@@ -2869,6 +2868,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Output};
 
+    use carbide_libmlx_model::nvconfig::ROCE_OPTIMIZED_FIRMWARE_PARAMETERS;
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{
         Case, Check, check_cases, check_values, scenarios, value_scenarios,
@@ -4541,7 +4541,7 @@ done
                     enable_delay_host_init,
                     enable_pci_switch_emulation,
                 )| Check {
-                    scenario: *scenario,
+                    scenario: scenario,
                     input: Row {
                         profile: *profile,
                         roce_optimized_firmware: *roce_optimized_firmware,
