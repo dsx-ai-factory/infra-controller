@@ -113,6 +113,7 @@ mod tests {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition: false,
+                virtual_media_timeout: None,
             },
             stop.drop_guard(),
         );

@@ -16,7 +16,12 @@ case "$1" in
     [ ! -e "$directory/finished" ] || touch "$directory/observed-after"
     ;;
   # Like virsh, read the XML the backend pipes to /dev/stdin.
-  define|attach-device|update-device|detach-device) cat >/dev/null ;;
+  define|attach-device|detach-device) cat >/dev/null ;;
+  # A media change runs until the test removes hold-media, as an import would.
+  update-device)
+    cat >/dev/null
+    while [ -e "$directory/hold-media" ]; do sleep 0.01; done
+    ;;
   dumpxml) printf '<domain><name>test-domain</name><os><type>hvm</type><boot dev="hd"/></os><devices/></domain>\n' ;;
   reset)
     touch "$directory/started"

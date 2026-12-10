@@ -29,6 +29,7 @@ fn unstarted() -> (TestDomain, LibvirtActor) {
             domain: "test-domain".into(),
             virtual_media_targets: Default::default(),
             restart_loads_persistent_definition: false,
+            virtual_media_timeout: None,
         },
         stop.drop_guard(),
     );
@@ -241,7 +242,8 @@ async fn hpe_integrated_event_log_records_only_successful_backend_commands() {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition: false,
-                },
+                virtual_media_timeout: None,
+            },
             stop.clone().drop_guard(),
         );
         let callbacks = Arc::new(callbacks);
@@ -329,7 +331,8 @@ impl StubDomain {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition,
-                },
+                virtual_media_timeout: None,
+            },
             stop.clone().drop_guard(),
         );
         let callbacks = Arc::new(configure(callbacks, directory.path()));
@@ -750,4 +753,36 @@ fn a_usb_cd_override_boots_the_virtual_media_cd_like_cd() {
         Ok(Some(&["hd"][..]))
     );
     assert!(devices(BootSourceOverrideEnabled::Once, "Floppy").is_err());
+}
+
+#[tokio::test]
+async fn a_media_change_runs_under_the_virtual_media_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("hold-media"), "").unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/libvirt/testdata/fake-virsh");
+    let uri = format!("test://{}", directory.path().display());
+    let virsh = Virsh {
+        path: &path,
+        uri: &uri,
+        domain: "test-domain",
+        media_timeout: Duration::from_millis(300),
+    };
+    let media = || VirshCommand::UpdateDevice {
+        xml: device_xml::DeviceXml::virtual_media("Cd", "sdb", &crate::VirtualMediaContents::Empty)
+            .unwrap(),
+        configuration: commands::DeviceConfiguration::LiveAndPersistent,
+    };
+    assert_eq!(virsh.deadline(&media()), Duration::from_millis(300));
+    assert_eq!(
+        virsh.deadline(&VirshCommand::DomainState),
+        VIRSH_COMMAND_TIMEOUT
+    );
+
+    let error = virsh.execute(media()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("timed out after 300ms"),
+        "{error:#}"
+    );
+    std::fs::remove_file(directory.path().join("hold-media")).unwrap();
+    virsh.execute(media()).await.unwrap();
 }

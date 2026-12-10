@@ -352,6 +352,7 @@ impl LibvirtArgs {
                 ("ConfigCd".to_string(), "sdc".to_string()),
             ]),
             restart_loads_persistent_definition: false,
+            virtual_media_timeout: None,
         }
     }
 }
