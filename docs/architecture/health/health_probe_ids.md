@@ -265,11 +265,20 @@ connection error.
 
 ### `NmxtUnreachable`
 
-The NMX-T management listener on a primary switch did not accept a TCP
-connection on `nvlink_config.switch_reachability.nmx_t_port` (default `9351`).
+The switch reachability monitor could not open a TCP connection to the
+configured NMX-T endpoint on a primary switch.
+`nvlink_config.switch_reachability.nmx_t_port` defaults to `9351`, the NMX-T
+management port.
 Only switches marked `is_primary` host NMX-T, so other switches never receive
 this alert, and a primary that is demoted has the alert removed on the next
-pass while its `SwitchUnreachable` checks continue. The alert's `target` is
+pass while its `SwitchUnreachable` checks continue.
+
+If a probe fails after the target changes, the monitor updates the stored
+alert's target and message and preserves its original `in_alert_since`.
+During an outage at the same target, the message retains the connection error
+recorded when the alert was raised or last refreshed.
+
+The alert's `target` is
 the probed `address:port` and its `message` includes the last connection error.
 
 ## NVLink GPU health probe identifiers

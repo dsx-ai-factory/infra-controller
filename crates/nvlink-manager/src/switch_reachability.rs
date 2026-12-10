@@ -22,8 +22,8 @@
 //! `nico-api`. The hardware health service can scrape NMX-T, but it is an
 //! optional component. This periodic task fills the gap from inside the API:
 //! each pass opens a TCP connection to every ready switch's NVOS management
-//! address and, on primary switches, to the NMX-T management port that only
-//! they host.
+//! address and, on primary switches, to the configured NMX-T port (the
+//! management port by default).
 //!
 //! A single failed check is routine on a loaded site, so each service is
 //! debounced separately: its alert is raised after
@@ -74,7 +74,7 @@ const SWITCH_REACHABILITY_SOURCE: &str = "switch-reachability-monitor";
 enum SwitchService {
     /// The NVOS management address, probed on every switch.
     Nvos,
-    /// The NMX-T management listener, probed on primary switches.
+    /// The configured NMX-T endpoint, probed on primary switches.
     NmxT,
 }
 

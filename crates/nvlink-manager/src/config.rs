@@ -146,8 +146,8 @@ pub struct SwitchReachabilityConfig {
     #[serde(default = "SwitchReachabilityConfig::default_nvos_port")]
     pub nvos_port: u16,
 
-    /// TCP port probed on primary switches for the NMX-T management listener.
-    /// Defaults to 9351.
+    /// TCP port probed for NMX-T reachability on primary switches.
+    /// Defaults to the NMX-T management port, `9351`.
     #[serde(default = "SwitchReachabilityConfig::default_nmx_t_port")]
     pub nmx_t_port: u16,
 
