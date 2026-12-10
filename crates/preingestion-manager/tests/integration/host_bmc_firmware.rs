@@ -35,6 +35,7 @@ use model::firmware::{
 };
 use model::site_explorer::{InitialResetPhase, PowerDrainState, PreingestionState};
 use rpc::forge::DhcpDiscovery;
+use tokio::io::AsyncWriteExt;
 
 use crate::common;
 
@@ -1088,6 +1089,195 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
     Ok(())
 }
 
+/// On Lenovo, a completed power drain replaces the fixed-delay HGX/GPU AC power
+/// cycle, and the host gets exactly one power sequence per GPU push.
+#[sqlx_test]
+async fn test_preingestion_lenovo_gpu_power_cycles_once_after_push(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay_segment = nc.create_underlay_segment(&domain).await;
+    let config = default_config::get();
+    let mut preingestion_config = config.preingestion_manager();
+    preingestion_config.hgx_bmc_gpu_reboot_delay = Duration::ZERO;
+
+    let redfish_sim = Arc::new(RedfishSim::default());
+    redfish_sim.set_ac_powercycle_supported(true);
+    let mgr = PreingestionManager::new(
+        pool.clone(),
+        preingestion_config,
+        redfish_sim.clone(),
+        env.test_meter.meter(),
+        None,
+        None,
+        None,
+        env.api().work_lock_manager_handle(),
+        config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
+    );
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("b8:3f:d2:90:97:a6", underlay_segment.relay_address)
+                .vendor_string("Lenovo")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let addr = response.address.as_str();
+    let ip_addr = IpAddr::from_str(addr).unwrap();
+
+    let mut txn = pool.txn_begin().await?;
+    common::insert_endpoint_version(&mut txn, addr, "6.00.30.00", "1.13.2", false).await?;
+    txn.commit().await?;
+
+    struct Case {
+        scenario: &'static str,
+        /// The catalog entry's `power_drains_needed`.
+        power_drains_needed: u32,
+        /// `(power_drains_needed, last_power_drain_operation)` persisted after
+        /// each pass that stays in ResetForNewFirmware.
+        expect_drain_states: Vec<(Option<u32>, Option<PowerDrainState>)>,
+        expect_power_actions: Vec<SystemPowerControl>,
+    }
+    let cases = [
+        Case {
+            scenario: "no drain runs, so the fixed-delay cycle activates the firmware",
+            power_drains_needed: 0,
+            expect_drain_states: vec![],
+            expect_power_actions: vec![SystemPowerControl::ACPowercycle, SystemPowerControl::On],
+        },
+        Case {
+            scenario: "one drain runs, so the fixed-delay cycle is skipped",
+            power_drains_needed: 1,
+            expect_drain_states: vec![
+                (Some(1), Some(PowerDrainState::Off)),
+                (Some(1), Some(PowerDrainState::Powercycle)),
+                (Some(0), Some(PowerDrainState::On)),
+            ],
+            expect_power_actions: vec![
+                SystemPowerControl::ForceOff,
+                SystemPowerControl::ACPowercycle,
+                SystemPowerControl::On,
+            ],
+        },
+    ];
+
+    for case in cases {
+        let mut txn = pool.txn_begin().await?;
+        // A report write clears `waiting_for_explorer_refresh`, which the
+        // previous case set when it left ResetForNewFirmware.
+        let mut endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, txn.as_mut())
+            .await?
+            .remove(0);
+        endpoint.report.vendor = Some(bmc_vendor::BMCVendor::Lenovo);
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                ip_addr,
+                endpoint.report_version,
+                &endpoint.report,
+                false,
+                &mut txn
+            )
+            .await?,
+            db::ConditionalWrite::Applied(()),
+            "{}",
+            case.scenario
+        );
+        // The GPU bundle task has completed; no drain step has run yet.
+        db::explored_endpoints::set_preingestion_for_addresses(
+            &[ip_addr],
+            PreingestionState::ResetForNewFirmware {
+                final_version: "1.0".to_string(),
+                upgrade_type: FirmwareComponentType::Gpu,
+                power_drains_needed: Some(case.power_drains_needed),
+                delay_until: None,
+                last_power_drain_operation: None,
+            },
+            &mut txn,
+        )
+        .await?;
+        txn.commit().await?;
+
+        let timepoint = redfish_sim.timepoint();
+        let mut drain_states = Vec::new();
+
+        // One drain takes three passes (Off, Powercycle, On) and a fourth pass that
+        // leaves ResetForNewFirmware. The extra passes let a drain that keeps
+        // running show up in `drain_states` instead of being cut off.
+        const MAX_ITERATIONS: usize = 6;
+        for _ in 0..MAX_ITERATIONS {
+            mgr.run_single_iteration().await?;
+
+            let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
+                .await?
+                .remove(0);
+            let PreingestionState::ResetForNewFirmware {
+                final_version,
+                upgrade_type,
+                power_drains_needed,
+                last_power_drain_operation,
+                ..
+            } = endpoint.preingestion_state
+            else {
+                break;
+            };
+            drain_states.push((power_drains_needed, last_power_drain_operation.clone()));
+            // Skip the wait between drain steps.
+            let mut txn = pool.txn_begin().await?;
+            db::explored_endpoints::set_preingestion_for_addresses(
+                &[ip_addr],
+                PreingestionState::ResetForNewFirmware {
+                    final_version,
+                    upgrade_type,
+                    power_drains_needed,
+                    delay_until: None,
+                    last_power_drain_operation,
+                },
+                &mut txn,
+            )
+            .await?;
+            txn.commit().await?;
+        }
+
+        assert_eq!(drain_states, case.expect_drain_states, "{}", case.scenario);
+        let power_actions: Vec<_> = redfish_sim
+            .actions_since(&timepoint)
+            .for_host(addr)
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    RedfishSimAction::Power(_) | RedfishSimAction::PowerFailed(_)
+                )
+            })
+            .collect();
+        let expect_power_actions: Vec<_> = case
+            .expect_power_actions
+            .into_iter()
+            .map(RedfishSimAction::Power)
+            .collect();
+        assert_eq!(power_actions, expect_power_actions, "{}", case.scenario);
+        let endpoint = db::explored_endpoints::find_all_by_ip(ip_addr, &pool)
+            .await?
+            .remove(0);
+        assert!(
+            matches!(
+                endpoint.preingestion_state,
+                PreingestionState::RecheckVersions
+            ),
+            "{}: {:?}",
+            case.scenario,
+            endpoint.preingestion_state
+        );
+    }
+
+    Ok(())
+}
+
 #[sqlx_test]
 async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
     pool: PgPool,
@@ -1943,7 +2133,7 @@ async fn test_preingestion_upgrade_script(
     let underlay_segment = nc.create_underlay_segment(&domain).await;
     let mut config = default_config::get();
 
-    let (_tmpdir, host_models) = script_setup();
+    let (script, host_models) = script_setup();
     config.host_models = host_models;
 
     let mgr = PreingestionManager::new(
@@ -1989,20 +2179,32 @@ async fn test_preingestion_upgrade_script(
         }
     }
 
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-    mgr.run_single_iteration().await?;
-
-    let endpoints = db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
-    assert!(endpoints.len() == 1);
-    let endpoint = endpoints.first().unwrap();
-    match &endpoint.preingestion_state {
-        // We expect it to be have gone back to rechecking versions, we won't bother testing that here
-        PreingestionState::RecheckVersions => {}
-        _ => {
-            panic!("Bad preingestion state: {endpoint:?}");
+    let mut script_connection = script
+        .wait_until_started()
+        .await
+        .expect("wait for firmware script to validate its BMC IP and connect");
+    tokio::time::timeout(Duration::from_secs(30), script_connection.write_all(b"\n"))
+        .await
+        .expect("firmware script release timed out")
+        .expect("release firmware script");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            mgr.run_single_iteration().await?;
+            let endpoints =
+                db::explored_endpoints::find_preingest_not_waiting_not_error(&pool).await?;
+            assert_eq!(endpoints.len(), 1);
+            let endpoint = endpoints.first().unwrap();
+            match &endpoint.preingestion_state {
+                PreingestionState::ScriptRunning => {}
+                PreingestionState::RecheckVersions => {
+                    return Ok::<(), Box<dyn std::error::Error>>(());
+                }
+                _ => panic!("unexpected state while waiting for script completion: {endpoint:?}"),
+            }
         }
-    }
+    })
+    .await
+    .expect("preingestion script did not reach RecheckVersions within 30 seconds")?;
 
     Ok(())
 }

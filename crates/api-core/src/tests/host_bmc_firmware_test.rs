@@ -43,6 +43,7 @@ use regex::Regex;
 use rpc::forge::forge_server::Forge;
 use rpc::model::instance::snapshot::instance_snapshot_derive_status;
 use temp_dir::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use tonic::Request;
 
@@ -1479,7 +1480,7 @@ async fn test_instance_upgrading_actual_part_3(
 
 #[crate::sqlx_test]
 async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
-    let (_tmpdir, host_models) = script_setup();
+    let (script, host_models) = script_setup();
     let mut config = get_config();
     config.host_models = host_models;
 
@@ -1506,7 +1507,6 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Now we want a tick of the state machine
     env.run_machine_state_controller_iteration().await;
 
-    // It should have started the script
     let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
@@ -1519,6 +1519,21 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
+
+    let mut script_connection = script
+        .wait_until_started()
+        .await
+        .expect("wait for firmware script to validate its BMC IP and connect");
+
+    // A fresh DoNothing proves the pending branch ran, rather than a skipped pass.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
 
     // The script shouldn't have completed yet, so the state machine running shouldn't change anything
     env.run_machine_state_controller_iteration().await;
@@ -1534,10 +1549,21 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
 
-    // Wait a few seconds for the sleep, now the script should complete and we go to CheckingFirmwareRetry
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    env.run_machine_state_controller_iteration().await;
+    tokio::time::timeout(Duration::from_secs(30), script_connection.write_all(b"\n"))
+        .await
+        .expect("firmware script release timed out")
+        .expect("release firmware script");
+    run_until_reprovision_state(&env, &mh, "CheckingFirmwareRepeatV2", |state| match state {
+        HostReprovisionState::WaitingForScript { .. } => false,
+        HostReprovisionState::CheckingFirmwareRepeatV2 { .. } => true,
+        _ => panic!("unexpected state while waiting for script completion: {state:?}"),
+    })
+    .await;
     let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());

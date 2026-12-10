@@ -32,8 +32,12 @@ mod fill;
 mod fixture;
 mod gate;
 mod harness;
+// The command runner and the secret reader the checklists and `run` share.
+mod probe;
 mod register;
 mod report;
+mod run_cmd;
+mod secrets;
 mod setup_cmd;
 // The schema is the foundation; the checklists that read every field fill in behind it.
 #[allow(
@@ -98,6 +102,8 @@ enum Command {
     SiteDef(SiteDefArgs),
     /// The check catalogue: every registered check by id, implemented or not
     Checks(ChecksArgs),
+    /// Run one command on another host over ssh, as the checklists do: try a host, a jump, a probe
+    Run(run_cmd::RunArgs),
     /// Print the tool version
     Version,
 }
@@ -147,6 +153,8 @@ struct ChecklistArgs {
     /// A sizing table to judge the control plane by, instead of the built-in `register/sizing.yaml`
     #[arg(long, value_name = "PATH")]
     sizing_table: Option<PathBuf>,
+    #[command(flatten)]
+    ssh: probe::SshOptions,
 }
 
 #[derive(Args, Clone)]
@@ -186,8 +194,9 @@ struct SiteDefArgs {
     #[arg(long = "site-def", value_name = "PATH", requires = "template")]
     site_def: Option<PathBuf>,
     /// Experimental: answer every REQUIRED of this file at the prompt, saved in place as you
-    /// go. Writes the template first when the file does not exist; refreshes a file from an
-    /// older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
+    /// go. When the file does not exist it asks `Create it from the template? [y/N]` and writes
+    /// the template only on yes (anything else writes nothing and exits 3); refreshes a file from
+    /// an older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
     /// the separate `validate` step.
     #[arg(long, value_name = "PATH")]
     fill: Option<PathBuf>,
@@ -271,6 +280,17 @@ fn main() -> std::process::ExitCode {
             );
             ExitCode::Pass
         }
+        Command::Run(a) => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            run_cmd::execute(
+                &a,
+                &a.runner(),
+                &|name| std::env::var(name).ok(),
+                &cwd,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+        }
         Command::Version => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             ExitCode::Pass
@@ -296,6 +316,7 @@ fn expand_alias(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
 
 fn run_checklist(checklist: Checklist, args: &ChecklistArgs) -> ExitCode {
     let started = Utc::now();
+    probe::configure(args.ssh.runner());
     let reg = Register::builtin();
     let (site, rows, gate_blocked, results_dir) = match sitedef::load(&args.site_def) {
         Err(e) => (
@@ -491,8 +512,6 @@ fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// The site-definition gate on its own: exit 0 when the file is usable by
-/// every checklist, 3 when it is not. Writes no result file.
 /// `config --show-derived`: the gate first, as every checklist; then the derived values in
 /// place of the checks. Nothing is written.
 fn show_derived(args: &ChecklistArgs) -> ExitCode {
@@ -532,6 +551,8 @@ fn show_derived(args: &ChecklistArgs) -> ExitCode {
     ExitCode::Pass
 }
 
+/// The site-definition gate on its own: exit 0 when the file is usable by
+/// every checklist, 3 when it is not. Writes no result file.
 fn validate(args: &ValidateArgs) -> ExitCode {
     let started = Utc::now();
     let reg = Register::builtin();
@@ -721,6 +742,7 @@ mod tests {
             evidence: None,
             results: Some(results.path().to_path_buf()),
             sizing_table: Some(results.path().join("missing.yaml")),
+            ssh: probe::SshOptions::default(),
         };
         let exit = run_checklist(Checklist::from_name("config").unwrap(), &args);
         assert_eq!(exit, ExitCode::ToolFailure);

@@ -19801,7 +19801,7 @@ type ExpectedRackGroupMember struct {
 	Manufacturer string `protobuf:"bytes,2,opt,name=manufacturer,proto3" json:"manufacturer,omitempty"`
 	// Non-blank external inventory identifier.
 	Id string `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
-	// Required rack-unit (U) position in declarations; absent in legacy records. Zero is valid.
+	// Optional rack-unit (U) position. Zero is valid.
 	Position      *uint32 `protobuf:"varint,5,opt,name=position,proto3,oneof" json:"position,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -83595,9 +83595,13 @@ func (*ForgeAgentControlResponse_MlxDeviceLockdown_Unlock) isForgeAgentControlRe
 }
 
 // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-// The report has no correlation token. Core keeps it only when the report's
-// own timestamp is at least as new as the stored inventory, and acknowledges
-// an older report without replacing that inventory.
+// The report has no correlation token. A confirmed empty inventory is accepted
+// only if Scout collected it strictly after the current request's cutoff and
+// Core is still requesting inventory. Core can advance the cutoff after
+// activation when it needs another collection.
+// Eligible collection times are compared at the database's
+// microsecond precision. An older report is acknowledged without replacing the
+// stored inventory; equal times may replace it.
 type ForgeAgentControlResponse_MlxDeviceInfoReport struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields

@@ -14,3 +14,7 @@ tags: ["unreleased", "deployment", "provisioning"]
 - Preserve custom lease filenames where configured and the server identity. The stock IPv4 chart has no lease volume; release tooling must provide lease retention and writer coordination before applying the guide's retained-storage backup and rollback procedure. Exercise upgrade, renewal, and rollback. Reconcile allocations made since the backup before restoring older state.
 
 Follow [Upgrade Kea to 3.0 LTS](../../docs/provisioning/kea-lts-upgrade.md) for exact configuration changes, candidate validation, AppArmor requirements, and recovery steps.
+
+### Expected Rack Group member positions
+
+The new `position` field records an Expected Rack Group member's [physical rack unit from inventory](../../docs/provisioning/expected-inventory.md#resources-and-relationships). For a device at U19, set `position` to `19`. If the rack unit is unknown, you can leave the field unset.

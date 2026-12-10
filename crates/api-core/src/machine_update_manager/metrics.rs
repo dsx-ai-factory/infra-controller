@@ -92,8 +92,8 @@ pub(crate) enum FirmwareUpdatePhase {
 /// series that moves while completed stays flat points at updates that never
 /// finish. The `dpu_nic` and `super_nic` targets emit `started` only --
 /// completion shows in their own state flows -- and a SuperNIC re-counts one
-/// `started` per scout pass while a device stays mismatched, since each pass
-/// issues a real apply command. Host starts and completions emit only after
+/// `started` for each committed Scout handout of an apply command while a
+/// device stays mismatched. Host starts and completions emit only after
 /// the transaction that records the request or clears its markers commits.
 /// A crash between commit and emit can lose that count; these events are not
 /// durably queued or replayed.

@@ -290,17 +290,8 @@ async fn finished_task_bmc() -> ConnectedBmc<TestBmc> {
     .await
 }
 
-/// A BMC that serves `routes` beside its service root.
-async fn serving(routes: Router) -> ConnectedBmc<TestBmc> {
-    let router = routes.route(
-        "/redfish/v1",
-        get(|| async {
-            axum::Json(json!({
-                "@odata.id": "/redfish/v1", "Id": "RootService", "Name": "Root Service",
-                "Links": {"Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"}},
-            }))
-        }),
-    );
+/// Connects to an in-process Axum Redfish router.
+async fn connect(router: Router) -> ConnectedBmc<TestBmc> {
     let bmc = Arc::new(HttpBmc::new(
         AxumRouterHttpClient::new(router),
         Url::parse("https://bmc.test").expect("valid URL"),
@@ -317,6 +308,20 @@ async fn serving(routes: Router) -> ConnectedBmc<TestBmc> {
         None,
         carbide_instrument::Instrumentation::noop(),
     )
+}
+
+/// A BMC that serves `routes` beside its service root.
+async fn serving(routes: Router) -> ConnectedBmc<TestBmc> {
+    connect(routes.route(
+        "/redfish/v1",
+        get(|| async {
+            axum::Json(json!({
+                "@odata.id": "/redfish/v1", "Id": "RootService", "Name": "Root Service",
+                "Links": {"Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"}},
+            }))
+        }),
+    ))
+    .await
 }
 
 /// A removed monitor is read through the Task its `202` named; without one,
@@ -491,4 +496,182 @@ async fn cancelling_a_task_reports_whether_it_stopped() {
             "{scenario}"
         );
     }
+}
+
+/// A BMC that serves `routes` beside a service root advertising `TaskService`.
+async fn serving_task_service(routes: Router) -> ConnectedBmc<TestBmc> {
+    connect(
+        routes
+            .route(
+                "/redfish/v1",
+                get(|| async {
+                    axum::Json(json!({
+                        "@odata.id": "/redfish/v1",
+                        "Id": "RootService",
+                        "Name": "Root Service",
+                        "Tasks": {"@odata.id": "/redfish/v1/TaskService"},
+                        "Links": {"Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"}},
+                    }))
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService",
+                get(|| async {
+                    axum::Json(json!({
+                        "@odata.id": "/redfish/v1/TaskService",
+                        "Id": "TaskService",
+                        "Name": "Task Service",
+                        "Tasks": {"@odata.id": "/redfish/v1/TaskService/Tasks"},
+                    }))
+                }),
+            ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn task_reads_the_named_task_resource_with_its_payload() {
+    let bmc = serving_task_service(
+        Router::new()
+            .route(
+                "/redfish/v1/TaskService/Tasks/7",
+                get(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/7",
+                        "7",
+                        json!({
+                            "TaskState": "Running",
+                            "PercentComplete": 45,
+                            "Payload": {
+                                "HttpOperation": "POST",
+                                "TargetUri": "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate",
+                                "JsonBody": "{\"ImageURI\":\"http://images.invalid/preingestion.bfb\"}",
+                            },
+                        }),
+                    ))
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/TaskMonitors/7",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/missing",
+                get(|| async { StatusCode::NOT_FOUND }),
+            ),
+    )
+    .await;
+
+    let monitor_with_task = OperationReference::RedfishTask {
+        uri: ODataId::from("/redfish/v1/TaskService/TaskMonitors/7".to_string()),
+        retry_after_seconds: None,
+        task: Some(ODataId::from("/redfish/v1/TaskService/Tasks/7".to_string())),
+    };
+    let sub_monitor = OperationReference::RedfishTask {
+        uri: ODataId::from("/redfish/v1/TaskService/Tasks/7/Monitor".to_string()),
+        retry_after_seconds: None,
+        task: None,
+    };
+    for reference in [monitor_with_task, sub_monitor] {
+        let read = bmc
+            .task(&reference)
+            .await
+            .expect("reads the canonical Task resource");
+        assert_eq!(read.id, "7");
+        assert_eq!(read.task_state, Some(TaskState::Running));
+        assert_eq!(
+            read.payload
+                .as_ref()
+                .and_then(|payload| payload.http_operation.as_deref()),
+            Some("POST")
+        );
+    }
+
+    let missing = OperationReference::RedfishTask {
+        uri: ODataId::from("/redfish/v1/TaskService/Tasks/missing".to_string()),
+        retry_after_seconds: None,
+        task: None,
+    };
+    assert!(matches!(
+        bmc.task(&missing).await,
+        Err(PlatformError::Bmc { status: 404, .. })
+    ));
+
+    let monitor_only = OperationReference::RedfishTask {
+        uri: ODataId::from("/redfish/v1/TaskService/TaskMonitors/7".to_string()),
+        retry_after_seconds: None,
+        task: None,
+    };
+    assert_eq!(
+        bmc.task(&monitor_only).await.err(),
+        Some(PlatformError::Unsupported)
+    );
+
+    let vendor_job = OperationReference::VendorJob {
+        uri: ODataId::from(
+            "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_42".to_string(),
+        ),
+        job_id: "JID_42".parse().expect("nonempty"),
+        retry_after_seconds: None,
+    };
+    assert_eq!(
+        bmc.task(&vendor_job).await.err(),
+        Some(PlatformError::Unsupported)
+    );
+}
+
+#[tokio::test]
+async fn tasks_expands_the_collection_and_resolves_unexpanded_references() {
+    let bmc = serving_task_service(
+        Router::new()
+            .route(
+                "/redfish/v1/TaskService/Tasks",
+                get(|uri: axum::http::Uri| async move {
+                    assert_eq!(uri.query(), Some("$expand=.($levels=1)"));
+                    axum::Json(json!({
+                        "@odata.id": "/redfish/v1/TaskService/Tasks",
+                        "@odata.type": "#TaskCollection.TaskCollection",
+                        "Name": "Task Collection",
+                        "Members": [
+                            with_envelope(
+                                "/redfish/v1/TaskService/Tasks/1",
+                                "1",
+                                json!({"TaskState": "Running"}),
+                            ),
+                            {"@odata.id": "/redfish/v1/TaskService/Tasks/2"},
+                        ],
+                    }))
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/2",
+                get(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/2",
+                        "2",
+                        json!({"TaskState": "Completed"}),
+                    ))
+                }),
+            ),
+    )
+    .await;
+
+    let tasks = bmc.tasks().await.expect("lists tasks");
+    let summary: Vec<(&str, Option<TaskState>)> = tasks
+        .iter()
+        .map(|task| (task.id.as_str(), task.task_state))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("1", Some(TaskState::Running)),
+            ("2", Some(TaskState::Completed)),
+        ]
+    );
+
+    let without_task_service = serving(Router::new()).await;
+    assert_eq!(
+        without_task_service.tasks().await.err(),
+        Some(PlatformError::Unsupported)
+    );
 }

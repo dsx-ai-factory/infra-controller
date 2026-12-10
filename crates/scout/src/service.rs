@@ -345,6 +345,7 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                         },
                         script_poll,
                         Some(&mut discovery_action),
+                        &mut device_report_pending,
                     )
                     .await;
                     instrumentation.emit(match result {
@@ -361,8 +362,8 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                 }
             }
 
-            // Firmware work can finish while control polling continues. Retry
-            // the deferred inventory on that same cadence until it is published.
+            // Retry a deferred startup scan on the next poll. A confirmed empty
+            // startup scan or an acknowledged complete inventory request also finishes it.
             mlx_device::publish_device_report_if_pending(
                 config,
                 machine_id,
@@ -500,6 +501,7 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
         },
         script_poll,
         None,
+        &mut false,
     )
     .await?;
     Ok(())
@@ -524,6 +526,7 @@ async fn handle_action(
     }: ActionContext<'_>,
     script_poll: Option<FirmwareScriptPoll>,
     service_discovery: Option<&mut discovery::DiscoveryAction>,
+    device_report_pending: &mut bool,
 ) -> Result<(), CarbideClientError> {
     match action {
         fac::Action::Discovery(_) => {
@@ -633,7 +636,8 @@ async fn handle_action(
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
-            mlx_device::publish_requested_device_report(config, *machine_id).await?;
+            mlx_device::publish_requested_device_report(config, *machine_id, device_report_pending)
+                .await?;
         }
         fac::Action::FirmwareUpgrade(firmware_upgrade) => {
             handle_firmware_upgrade_action(

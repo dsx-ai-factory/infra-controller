@@ -31,13 +31,14 @@ crate is the foundation: the site-definition schema, the decision register compi
 ```bash
 (set -o noclobber; cargo run -q -p nico-pre -- site-def --template > site-def.yaml)   # a new site definition to fill in: every key with its meaning, REQUIRED where a value is due; the subshell's noclobber refuses to overwrite one that exists
 (set -o noclobber; cargo run -q -p nico-pre -- site-def --template --site-def site-def.yaml > site-def.refreshed.yaml)   # an existing file's values carried into a fresh template, written beside it to inspect before replacing the original; a failed run leaves an empty file to delete before retrying
-cargo run -q -p nico-pre -- site-def --fill site-def.yaml   # experimental: answer every REQUIRED and every decision at the prompt, saved as you go; Enter takes a decision's recommended option, s leaves a key for later (an unpinned decision is read from the collaterals); validate is the separate step
+cargo run -q -p nico-pre -- site-def --fill site-def.yaml   # experimental: answer every REQUIRED and every decision at the prompt, saved as you go (a file that does not exist is created only after you answer y); Enter takes a decision's recommended option, s leaves a key for later (an unpinned decision is read from the collaterals); validate is the separate step
 cargo run -q -p nico-pre -- decisions   # print the register: every decision, its options and default
 cargo run -q -p nico-pre -- checks                          # every check by id, implemented or not; --format md writes CHECKS.md
 cargo run -q -p nico-pre -- decisions --template   # print a decisions: section for site-def.yaml, to fill in
 cargo run -q -p nico-pre -- validate --site-def crates/nico-pre/examples/site-def.yaml   # the gate alone: site-def.yaml checks, no checklist
 cargo run -q -p nico-pre -- config --site-def crates/nico-pre/examples/site-def.yaml   # a pre-flight run: the gate, then the config checklist
 cargo run -q -p nico-pre -- config --site-def crates/nico-pre/examples/site-def.yaml --show-derived   # instead of the checks: what they compute from the site definition (each controller's ASN, loopback and control-plane /31, the pools, the segments, the service VIPs); -o json for a map
+cargo run -q -p nico-pre -- run root@10.10.248.21 -- hostname   # one command on another host over ssh, as the checklists run theirs; see "How nico-pre uses SSH"
 ```
 
 The site-definition schema is documented key by key in [`SITE-DEF.md`](SITE-DEF.md).
@@ -84,6 +85,128 @@ A statically linked binary per architecture, released at the NICo tag, is the go
 epic (issue #4053) and removes the glibc condition; that is release-pipeline work tracked in
 its CI sub-issue (#9072). Until then the container build is the supported way to produce a
 binary for a provider host.
+
+## How nico-pre uses SSH
+
+A check that has to look at another host (a site controller, a control-plane DPU, a probe host,
+a cluster node) runs a command there through the system `ssh`. The tool does not reach hosts
+itself: how a host is reached is the business of your `ssh` configuration.
+
+This section describes the runner that such checks use. In this revision no checklist runs a command
+on another host, so the checklist subcommands accept `--ssh-config` and `--ssh-timeout` but do not
+use them; `nico-pre run` is the command that does.
+
+**What the tool does.** For each command it adds these options to the `ssh` command line, so a
+check never waits for a person: `-o BatchMode=yes`, `-o ConnectTimeout=10` (by default),
+`-o ServerAliveInterval=15`, `-o ServerAliveCountMax=3` and `-T`; when it sends the command input, also
+`-o StdinNull=no`, so a `StdinNull yes` in your `ssh_config` cannot discard it. The option exists
+from OpenSSH 8.7, so the tool reads the version from `ssh -V` first and adds it only for 8.7 or
+later; an older `ssh` cannot have it in a config file, and nothing is passed to it. The tool passes
+no `IgnoreUnknown`, so the one in your own `ssh_config` applies. It puts `--` before the
+destination.
+It never reads, writes or changes `ssh_config` or `known_hosts`, and it returns the exact command
+line it ran, which holds no secret sent on stdin (the command's own arguments are printed as given, so
+do not pass a secret as an argument), so a check can show it. A command that ran and failed is
+reported with its status. `ssh` ending with status 255 (no route, refused, authentication, an untrusted
+host key) means the command could not run, which is a different result from a failed check.
+`ssh` also ends with 255 when the remote command does, so the remote shell is given the command
+as the arguments of a short `sh -c` script, which runs it as a program (a command named `time` or
+`!` is not read as shell syntax) and writes its status on the last line of stderr, which the tool
+removes from the output. A status with that line is the command's own, 255 included, and is reported
+with its output. A program that is not installed on the remote host ends its shell with 127, which is also what
+a program that exits 127 reports, so the two are not told apart: the result is the command's
+failure (exit 2 of `nico-pre run`), not "could not run" (exit 3). A status without it is never taken as the command's, whatever the number: `ssh`
+failed, or the host ran something else (a forced command in the key, no `sh`, an `ssh` that went to
+the background, a hop without `ssh`), and the result is "could not run" with `ssh`'s message.
+A secret that the site definition names with `{from: env}` or `{from: file}` is read when a
+check needs it, and the runner sends it to a command on its standard input, never in an argument,
+and drops the variable that held it from the environment of `ssh`. What the remote command prints
+is passed on as it is, so use commands that do not print their input.
+`{from: vault}` is not read by the tool.
+
+**What you prepare.** Because nothing may prompt, three things must already work when you run
+a checklist, from the host you run it on:
+
+1. **Authentication without typing.** A key in `ssh-agent`, an unencrypted key file, or a
+   current Teleport login. A password or a key passphrase cannot be entered.
+2. **Known host keys.** An unknown host key fails with "Host key verification failed". Connect
+   to each host once by hand, or set `StrictHostKeyChecking accept-new` for those hosts in your
+   own `ssh_config`. The tool does not weaken host key checking.
+3. **No interactive step on a jump host**, such as a one-time code asked on every connection.
+
+The account you log in as on each host the command runs on (the destination and every `--via`
+host) must also use a POSIX-compatible login shell, such as `sh` or `bash`. `ssh` hands the command
+to that shell, and the tool quotes it for a POSIX shell: with `fish`, for instance, two consecutive
+backslashes inside a single-quoted word become one, and the command runs with a different value
+than the one given.
+
+**Jump hosts and Teleport.** Put them in `ssh_config`, as for any `ssh` use. A jump host that
+all control-plane DPU addresses go through:
+
+```text
+Host 10.10.248.*
+    User root
+    ProxyJump bastion.example.net
+```
+
+For Teleport, run `tsh login`, then add to your `~/.ssh/config` the entries that Teleport's
+`tsh config` command prints. Short-lived Teleport certificates expire, and a failure that
+mentions a permission or a certificate gets a hint to log in again.
+
+`ControlMaster auto` and `ControlPersist 60s` in `ssh_config`, with a `ControlPath` such as
+`~/.ssh/cm-%C` in a directory only you can write to, make a checklist that runs many commands on
+one host faster. Without a `ControlPath` there is no socket to reuse. The tool does not set any of
+them, so your own choice stands.
+
+**Options.** `--ssh-config <FILE>` runs the command with that `ssh` config (`ssh -F`) instead of
+your own, so a site's jump-host entries can live in a file of their own. `--ssh-timeout <SECS>`
+sets `ConnectTimeout` (default 10). The tool only passes them on; it does not read the file.
+
+**Trying it by hand.** `nico-pre run` runs one command on a host through the same runner, so you
+can check that your `ssh` setup works before a checklist depends on it:
+
+```bash
+nico-pre run root@10.10.248.21 -- hostname
+nico-pre run --via cp1 root@10.10.248.21 -- sudo crictl ps --name doca-hbn -q
+nico-pre run --ssh-config site.ssh_config probe-host --stdin-env BMC_CURL_CONFIG -- curl -sk --config - https://10.0.0.5/redfish/v1
+```
+
+The remote command's stdout and stderr come out byte for byte, text or not, so the output can be piped and binary output (`cat file.gz`) survives. What the
+tool says (the `ssh` command line that ran, the exit status, why it could not run) goes to
+stderr, starting `nico-pre:`. Exit 0: the command ran and succeeded. Exit 2: it ran and failed.
+Exit 3: it could not run (`ssh` failed, a timeout, an unreadable secret) or its output could not be written here (a full disk, a closed pipe). `--stdin-env NAME` and
+`--stdin-file PATH` send a secret to the command on standard input (a file must hold UTF-8 text, not empty once one trailing newline is dropped); the tool does not put it in an
+argument or print it, but it passes on whatever the command prints, which includes its input if it
+echoes it. `--timeout SECS` bounds the wait (default 30, at most 86400: a longer time is the same as a day): at that point the local `ssh` is stopped,
+and the remote command may keep running. The version check that precedes a run with input is
+within it.
+
+`curl --config -` reads a curl configuration from standard input, not a bare password, so the
+variable in the last example holds a configuration, for example the one line
+`user = "admin:<password>"`. `-k` turns off certificate checking, which BMC certificates often
+need; combined with a password it sends the credential to whatever answers at that address, so use
+it from a probe host on a trusted management network.
+
+Each of stdout and stderr is kept up to 4 MiB. Past that the output is cut, a note goes to
+stderr, and the exit status is still the command's own: a script that needs the whole output
+should check stderr for the note. Commands run without a terminal (`ssh -T`), whatever
+`RequestTTY` says in your `ssh_config`.
+
+**Hosts behind other hosts.** Prefer `ProxyJump` in `ssh_config` where the tool's own host can
+reach the target through the jump host: one connection, your keys, no extra quoting. When a
+command has to run from the intermediate host itself (a controller that holds the keys to its
+DPUs, a probe host that alone can reach the BMC network), a check names the hops in order and the
+tool nests one `ssh` inside the other, quoting the command once per hop. The intermediate host uses
+its own `ssh` configuration and keys, so `--ssh-config` applies to the first hop only, and the
+three prerequisites above must hold on each host for the next. With `--via`, a secret sent on
+standard input passes through every intermediate host in plaintext, each handing it to the next
+`ssh`; `StdinNull=no` is not added on those hops, since the version of the `ssh` there is not known, so a
+`StdinNull yes` in an intermediate host's config discards the input; with `ProxyJump` the jump host only forwards the encrypted connection. Send a secret through
+`--via` only when each intermediate host is trusted with it. A failure on an inner hop reaches the
+tool as the first `ssh` ending with 255, or without the command's report if the hop has no `ssh`,
+with the failing host named in its message. A BMC is
+not an `ssh` target: a check reaches its Redfish service by running `curl` on the host that can
+reach it, with the credentials on standard input.
 
 ## Writing a check
 

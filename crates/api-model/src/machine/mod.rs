@@ -1115,7 +1115,7 @@ pub struct Machine<ID: MachineIdSubtypeTrait> {
     /// Desired Astra plane maintenance keyed by logical interface name; absent on non-Astra machines.
     pub spx_multiplane: Option<MachineSpxMultiplane>,
 
-    /// When set by the API, the state controller transitions a Ready managed host into the
+    /// When set by the API, the state controller transitions an unassigned managed host into the
     /// decommissioning workflow and clears the marker in the same transaction.
     pub decommission_requested: bool,
 
@@ -2184,6 +2184,17 @@ impl ManagedHostState {
             self,
             ManagedHostState::HostReprovision { retry_count, .. }
                 if *retry_count >= max_retries
+        )
+    }
+
+    /// Returns true if the current state of this managed host is such that it should be serving
+    /// tenant cloud-init instructions
+    pub fn should_serve_tenant_cloud_init(&self) -> bool {
+        matches!(
+            self,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready | InstanceState::WaitingForRebootToReady,
+            }
         )
     }
 }

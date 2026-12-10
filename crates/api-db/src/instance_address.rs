@@ -948,15 +948,30 @@ impl AssignIpsFrom<OverlayAddressAllocation> for InstanceInterfaceConfig {
     }
 }
 
+/// Select an SVI without overlapping the segment's stored instance prefixes.
+/// HostInband uses this allocator but shares the physical address namespace,
+/// so it must also skip parked physical addresses. Tenant VPCs remain independent.
 pub async fn allocate_svi_ip(
     // Note: This is a crate::Transaction, not a PgConnection, because we will be doing table locking,
     // which must happen in a transaction.
     txn: &mut crate::Transaction<'_>,
     segment: &NetworkSegment,
 ) -> DatabaseResult<(NetworkPrefixId, IpAddr)> {
+    let mut busy_ips = Vec::new();
+    if segment.config.segment_type == NetworkSegmentType::HostInband {
+        for prefix in &segment.prefixes {
+            busy_ips.extend(
+                crate::machine_interface_address::parked_addresses_in_prefix(
+                    txn.as_mut(),
+                    prefix.prefix,
+                )
+                .await?,
+            );
+        }
+    }
     let dhcp_handler = UsedOverlayNetworkIpResolver {
         segment_id: segment.id,
-        busy_ips: vec![],
+        busy_ips,
     };
 
     // If either requested addresses are auto-generated, we lock the entire table.
@@ -1199,6 +1214,66 @@ mod tests {
                 "192.0.2.3/32".parse().unwrap(),
                 "2001:db8::3/128".parse().unwrap(),
             ])
+        );
+    }
+
+    /// HostInband must exclude both parked IPs and whole instance prefixes.
+    /// Replacing its resolver with the physical allocator would lose the latter.
+    #[crate::sqlx_test]
+    async fn host_inband_svi_preserves_instance_prefix_exclusions(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let (instance_id, _, vpc_id) = seed_fk_fixtures(txn.as_mut(), "host-inband-svi").await;
+        let mut definition = crate::test_support::network_segment::admin_segment(
+            "host-inband-svi",
+            "192.0.2.0/28",
+            "192.0.2.1",
+            2,
+        );
+        definition.segment_type = NetworkSegmentType::HostInband;
+        definition.vpc_id = Some(vpc_id);
+        let segment = crate::network_segment::persist(
+            definition,
+            &mut txn,
+            model::network_segment::NetworkSegmentControllerState::Ready,
+        )
+        .await
+        .unwrap();
+
+        // The instance owns the whole first /30, not just its visible .3 address.
+        insert_instance_addresses(
+            txn.as_mut(),
+            &[InstanceAddress {
+                instance_id,
+                segment_id: segment.id,
+                vpc_id,
+                address: "192.0.2.3".parse().unwrap(),
+                prefix: "192.0.2.0/30".parse().unwrap(),
+                hostname: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let parked = "192.0.2.4".parse().unwrap();
+        crate::machine_interface_address::insert_reserved(
+            txn.as_mut(),
+            "02:00:00:00:99:71".parse().unwrap(),
+            parked,
+            model::allocation_type::AllocationType::Static,
+        )
+        .await
+        .unwrap();
+        let reservations =
+            crate::machine_interface_address::find_reserved(txn.as_mut(), None, Some(parked))
+                .await
+                .unwrap();
+
+        let (_, address) = allocate_svi_ip(&mut txn, &segment).await.unwrap();
+        assert_eq!(address, "192.0.2.5".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            crate::machine_interface_address::find_reserved(txn.as_mut(), None, Some(parked),)
+                .await
+                .unwrap(),
+            reservations
         );
     }
 
