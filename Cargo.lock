@@ -2881,6 +2881,7 @@ dependencies = [
  "carbide-redfish",
  "carbide-resource-pool",
  "carbide-secrets",
+ "carbide-ssh",
  "carbide-state-controller-common",
  "carbide-test-harness",
  "carbide-test-support",

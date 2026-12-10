@@ -10,7 +10,8 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
 ## Prerequisites
 
 - NICo needs the host and DPU BMC MAC addresses to suppress Site Explorer
-  discovery and DHCP responses. NICo must be able to reach the BMCs for cleanup.
+  discovery and DHCP responses. NICo must be able to reach the BMCs for cleanup
+  and reach each DPU BMC over SSH to verify its installation console log.
 - If you need to verify settings after early takeover, confirm that you will
   have console or BMC access after the BMC factory reset.
 - Make sure to save relevant credentials and know their factory default values before performing decommissioning in case of an error:
@@ -124,7 +125,9 @@ NICo performs these operations in order:
    steps.
 1. Deletes DPF resources when DPF provisioned the host.
 1. Installs the vanilla `preingestion.bfb` on every DPU through Redfish and
-   waits for each DPU to boot.
+   waits for each DPU to boot. NICo requires the console log to show a successful
+   installation followed by `DPU is ready` after the offset captured before that
+   install request; an older OS boot alone does not complete this step.
 1. Suppresses DHCP for host and DPU OOB
    interfaces, then power cycles the machine. DHCP Request packets coming from these interface MACs are dropped.
 1. Suppresses DHCP for the host and DPU BMC interfaces.

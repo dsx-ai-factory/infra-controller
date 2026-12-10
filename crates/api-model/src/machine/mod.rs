@@ -1845,13 +1845,30 @@ pub enum DeconfiguringHostState {
     ResetUefiSettings,
 }
 
+/// Identifies the OBMC console-log generation and end captured before a BFB install.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct BfbConsoleLogCursor {
+    pub offset: u64,
+    pub prefix_sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum DeconfiguringDpuState {
     DeletingFromDpf,
     InstallingBfb,
-    WaitForInstallComplete { task_id: String },
-    WaitingForBootAfterBfbInstall,
+    WaitForInstallComplete {
+        task_id: String,
+        /// OBMC console-log cursor captured before this install attempt.
+        /// Missing in records persisted before install verification was added.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        console_log_cursor: Option<BfbConsoleLogCursor>,
+    },
+    WaitingForBootAfterBfbInstall {
+        /// OBMC console-log cursor captured before this install attempt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        console_log_cursor: Option<BfbConsoleLogCursor>,
+    },
     Complete,
 }
 

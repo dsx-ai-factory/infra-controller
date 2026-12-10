@@ -32,11 +32,12 @@ use itertools::Itertools;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, DpaLockMode};
 use model::machine::{
-    DecommissioningState, DeconfiguringDpuState, DeconfiguringHostState, Machine, ManagedHostState,
-    ManagedHostStateSnapshot,
+    BfbConsoleLogCursor, DecommissioningState, DeconfiguringDpuState, DeconfiguringHostState,
+    Machine, ManagedHostState, ManagedHostStateSnapshot,
 };
 use model::machine_interface::InterfaceType;
 use model::network_segment::NetworkSegmentType;
+use sha2::{Digest, Sha256};
 use state_controller::CheckApplied as _;
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
@@ -545,6 +546,8 @@ pub(super) async fn handle_deconfiguring_dpus(
             ))
         }
         DeconfiguringDpuState::InstallingBfb => {
+            let console_log = read_dpu_console_log(dpu, ctx).await?;
+            let console_log_cursor = new_console_log_cursor(&console_log);
             let bmc = ctx.services.connect_bmc(dpu).await?;
             let outcome = async {
                 bmc.firmware()?
@@ -570,10 +573,17 @@ pub(super) async fn handle_deconfiguring_dpus(
                     ))
                 })?;
             Ok(transition_dpu(
-                DeconfiguringDpuState::WaitForInstallComplete { task_id },
+                DeconfiguringDpuState::WaitForInstallComplete {
+                    task_id,
+                    console_log_cursor: Some(console_log_cursor),
+                },
             ))
         }
-        DeconfiguringDpuState::WaitForInstallComplete { task_id } => {
+        DeconfiguringDpuState::WaitForInstallComplete {
+            task_id,
+            console_log_cursor,
+        } => {
+            let console_log_cursor = console_log_cursor.clone();
             let bmc = ctx.services.connect_bmc(dpu).await?;
             let install = format!("vanilla BFB install task {task_id} on DPU {dpu_id}");
             let reference = OperationReference::decode_task_id(task_id).map_err(|error| {
@@ -601,11 +611,23 @@ pub(super) async fn handle_deconfiguring_dpus(
                     } else {
                         match task.task_state {
                             Some(TaskState::Completed) => {
+                                if console_log_cursor.is_none() {
+                                    // The task may have completed before this upgrade. A fresh
+                                    // install supplies a baseline before its success can be trusted.
+                                    return Ok(transition_dpu(
+                                        DeconfiguringDpuState::InstallingBfb,
+                                    ));
+                                }
                                 return Ok(transition_dpu(
-                                    DeconfiguringDpuState::WaitingForBootAfterBfbInstall,
+                                    DeconfiguringDpuState::WaitingForBootAfterBfbInstall {
+                                        console_log_cursor,
+                                    },
                                 ));
                             }
                             Some(TaskState::New | TaskState::Starting | TaskState::Running) => {
+                                // A legacy active task keeps its missing cursor. Its completion
+                                // starts a controlled fresh install because its success marker may
+                                // already have been emitted before this upgrade.
                                 return Ok(StateHandlerOutcome::wait(format!(
                                     "waiting for {install} to complete: {}%",
                                     task.percent_complete.flatten().unwrap_or_default()
@@ -659,17 +681,9 @@ pub(super) async fn handle_deconfiguring_dpus(
                 .map_err(|error| scan_error(eyre::Report::new(error)))?;
             let replacement = select_vanilla_bfb_install(&tasks).map_err(scan_error)?;
             let Some(replacement) = replacement else {
-                let address = dpu
-                    .bmc_addr()
-                    .ok_or_else(|| StateHandlerError::MissingData {
-                        object_id: dpu_id.to_string(),
-                        missing: "BMC Endpoint Information (bmc_info.ip)",
-                    })?;
+                let command = bfb_retry_command(dpu)?;
                 return Err(StateHandlerError::ManualInterventionRequired(format!(
-                    "{recovery_reason}\nNo eligible replacement vanilla BFB install was found. Retry on the DPU BMC with:\n\
-                     nico-admin-cli redfish --address {address} --username \"$BMC_USERNAME\" \
-                     --password \"$BMC_PASSWORD\" simple-update --image-uri {VANILLA_BFB_IMAGE_URI} \
-                     --target {DPU_OS_TARGET}"
+                    "{recovery_reason}\nNo eligible replacement vanilla BFB install was found. Retry on the DPU BMC with:\n{command}"
                 )));
             };
             if expected_id.as_deref() == Some(replacement.id.as_str())
@@ -689,10 +703,17 @@ pub(super) async fn handle_deconfiguring_dpus(
             Ok(transition_dpu(
                 DeconfiguringDpuState::WaitForInstallComplete {
                     task_id: replacement_id,
+                    console_log_cursor,
                 },
             ))
         }
-        DeconfiguringDpuState::WaitingForBootAfterBfbInstall => {
+        DeconfiguringDpuState::WaitingForBootAfterBfbInstall { console_log_cursor } => {
+            let Some(console_log_cursor) = console_log_cursor.as_ref() else {
+                // The previous install and boot may already have completed before
+                // this upgrade. Verify a controlled fresh install instead of
+                // accepting historical markers or waiting forever for new ones.
+                return Ok(transition_dpu(DeconfiguringDpuState::InstallingBfb));
+            };
             let bmc = ctx.services.connect_bmc(dpu).await?;
             let (finished_booting, boot_progress) = did_dpu_finish_booting(&bmc)
                 .await
@@ -706,10 +727,157 @@ pub(super) async fn handle_deconfiguring_dpus(
                     "waiting for DPU {dpu_id} to finish booting after vanilla BFB installation: {boot_progress:?}"
                 )));
             }
-            Ok(transition_dpu(DeconfiguringDpuState::Complete))
+
+            let console_log = read_dpu_console_log(dpu, ctx).await?;
+            match verify_bfb_install_log(&console_log, console_log_cursor) {
+                Ok(BfbInstallLogStatus::Complete) => {
+                    Ok(transition_dpu(DeconfiguringDpuState::Complete))
+                }
+                Ok(BfbInstallLogStatus::Pending) => Ok(StateHandlerOutcome::wait(format!(
+                    "DPU {dpu_id} is running, but its console has not confirmed a successful vanilla BFB installation and first boot after log offset {}",
+                    console_log_cursor.offset
+                ))),
+                Ok(BfbInstallLogStatus::Failed(reason)) => {
+                    let command = bfb_retry_command(dpu)?;
+                    Err(StateHandlerError::ManualInterventionRequired(format!(
+                        "vanilla BFB installation failed on DPU {dpu_id}: {reason}\nRetry on the DPU BMC with:\n{command}"
+                    )))
+                }
+                Err(error) => {
+                    let command = bfb_retry_command(dpu)?;
+                    Err(StateHandlerError::ManualInterventionRequired(format!(
+                        "failed to verify vanilla BFB installation on DPU {dpu_id}: {error}\nRetry on the DPU BMC with:\n{command}"
+                    )))
+                }
+            }
         }
         DeconfiguringDpuState::Complete => unreachable!("complete DPU states are skipped"),
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum BfbInstallLogStatus {
+    Complete,
+    Pending,
+    Failed(String),
+}
+
+fn new_console_log_cursor(console_log: &str) -> BfbConsoleLogCursor {
+    BfbConsoleLogCursor {
+        offset: console_log.len() as u64,
+        prefix_sha256: hex::encode(Sha256::digest(console_log.as_bytes())),
+    }
+}
+
+/// Verify this attempt's successful installer marker and subsequent first boot.
+/// Historical log entries before `console_log_cursor` must not count.
+fn verify_bfb_install_log(
+    console_log: &str,
+    console_log_cursor: &BfbConsoleLogCursor,
+) -> eyre::Result<BfbInstallLogStatus> {
+    let offset = usize::try_from(console_log_cursor.offset).map_err(|error| {
+        eyre::eyre!(
+            "invalid OBMC console log offset {}: {error}",
+            console_log_cursor.offset
+        )
+    })?;
+    let prefix = console_log.get(..offset).ok_or_else(|| {
+        eyre::eyre!(
+            "OBMC console log was truncated or rotated before offset {} (current length {})",
+            console_log_cursor.offset,
+            console_log.len()
+        )
+    })?;
+    let prefix_sha256 = hex::encode(Sha256::digest(prefix.as_bytes()));
+    if prefix_sha256 != console_log_cursor.prefix_sha256 {
+        return Err(eyre::eyre!(
+            "OBMC console log generation changed after the vanilla BFB install started"
+        ));
+    }
+    let attempt_log = &console_log[offset..];
+
+    let mut install_finished = false;
+    let mut first_boot_ready = false;
+    let mut failure = None;
+    for line in attempt_log.lines() {
+        if line.contains("Ubuntu installation started") || line.contains("Installation started") {
+            // A newer attempt supersedes all earlier outcomes. In particular,
+            // an earlier success must not validate a later failed retry.
+            install_finished = false;
+            first_boot_ready = false;
+            failure = None;
+        }
+        if line.contains("Failed to access target device") {
+            failure = Some("the installer reported \"Failed to access target device\"".to_string());
+        }
+        if line.contains("Ubuntu installation finished") || line.contains("Installation finished") {
+            install_finished = true;
+        }
+        if install_finished && line.contains("DPU is ready") {
+            first_boot_ready = true;
+        }
+    }
+
+    if install_finished && first_boot_ready {
+        return Ok(BfbInstallLogStatus::Complete);
+    }
+    Ok(failure.map_or(BfbInstallLogStatus::Pending, BfbInstallLogStatus::Failed))
+}
+
+async fn read_dpu_console_log(
+    machine: &Machine<impl MachineIdSubtypeTrait>,
+    ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
+) -> Result<String, StateHandlerError> {
+    let bmc_mac_address = bmc_mac_address(machine)?;
+    let key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::BmcRoot { bmc_mac_address },
+    };
+    let credentials = ctx
+        .services
+        .credential_manager
+        .get_credentials(&key)
+        .await
+        .map_err(|error| {
+            StateHandlerError::GenericError(eyre::eyre!(
+                "failed to read BMC credentials for DPU {}: {error}",
+                machine.id
+            ))
+        })?;
+    let Some(Credentials::UsernamePassword { username, password }) = credentials else {
+        return Err(StateHandlerError::GenericError(eyre::eyre!(
+            "no BMC username/password credentials found for DPU {} ({bmc_mac_address})",
+            machine.id
+        )));
+    };
+    let bmc_addr = machine
+        .bmc_addr()
+        .ok_or_else(|| StateHandlerError::MissingData {
+            object_id: machine.id.to_string(),
+            missing: "BMC Endpoint Information (bmc_info.ip)",
+        })?;
+    let ssh_addr = std::net::SocketAddr::new(bmc_addr.ip(), 22);
+    carbide_ssh::ssh::read_obmc_console_log(ssh_addr, username, password)
+        .await
+        .map_err(|error| {
+            StateHandlerError::GenericError(eyre::eyre!(
+                "failed to read OBMC console log for DPU {}: {error}",
+                machine.id
+            ))
+        })
+}
+
+fn bfb_retry_command(
+    machine: &Machine<impl MachineIdSubtypeTrait>,
+) -> Result<String, StateHandlerError> {
+    let address = machine
+        .bmc_addr()
+        .ok_or_else(|| StateHandlerError::MissingData {
+            object_id: machine.id.to_string(),
+            missing: "BMC Endpoint Information (bmc_info.ip)",
+        })?;
+    Ok(format!(
+        "nico-admin-cli redfish --address {address} --username \"$BMC_USERNAME\" --password \"$BMC_PASSWORD\" simple-update --image-uri {VANILLA_BFB_IMAGE_URI} --target {DPU_OS_TARGET}"
+    ))
 }
 
 fn is_vanilla_bfb_install(task: &Task) -> Result<bool, serde_json::Error> {
@@ -1272,6 +1440,121 @@ mod tests {
             }
             "completed fallback" {
                 history.to_vec() => Some("completed-z".to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn bfb_install_log_verification_is_attempt_scoped() {
+        let previous = "INFO[MISC]: Ubuntu installation finished\nINFO[MISC]: DPU is ready\n";
+        let offset = previous.len() as u64;
+        let cases = [
+            (
+                "current install and first boot",
+                format!("{previous}INFO[MISC]: Ubuntu installation finished\nINFO[MISC]: Linux up\nINFO[MISC]: DPU is ready\n"),
+                offset,
+                BfbInstallLogStatus::Complete,
+            ),
+            (
+                "legacy installer marker",
+                "INFO[MISC]: Installation finished\nINFO[MISC]: DPU is ready\n".to_string(),
+                0,
+                BfbInstallLogStatus::Complete,
+            ),
+            (
+                "previous OS reports ready after failed install",
+                format!("{previous}Failed to access target device: /dev/vda\nINFO[MISC]: DPU is ready\n"),
+                offset,
+                BfbInstallLogStatus::Failed(
+                    "the installer reported \"Failed to access target device\"".to_string(),
+                ),
+            ),
+            (
+                "only historical success",
+                previous.to_string(),
+                offset,
+                BfbInstallLogStatus::Pending,
+            ),
+            (
+                "no first boot yet",
+                "INFO[MISC]: Ubuntu installation finished\n".to_string(),
+                0,
+                BfbInstallLogStatus::Pending,
+            ),
+            (
+                "ready must follow install",
+                "INFO[MISC]: DPU is ready\nINFO[MISC]: Ubuntu installation finished\n".to_string(),
+                0,
+                BfbInstallLogStatus::Pending,
+            ),
+            (
+                "successful retry after failure",
+                "Failed to access target device: /dev/vda\nINFO[MISC]: Ubuntu installation finished\nINFO[MISC]: DPU is ready\n".to_string(),
+                0,
+                BfbInstallLogStatus::Complete,
+            ),
+            (
+                "failed retry after earlier success",
+                "INFO[MISC]: Ubuntu installation finished\nINFO[MISC]: Ubuntu installation started\nFailed to access target device: /dev/vda\nINFO[MISC]: DPU is ready\n".to_string(),
+                0,
+                BfbInstallLogStatus::Failed(
+                    "the installer reported \"Failed to access target device\"".to_string(),
+                ),
+            ),
+            (
+                "empty log",
+                String::new(),
+                0,
+                BfbInstallLogStatus::Pending,
+            ),
+        ];
+        for (name, log, offset, expected) in cases {
+            let cursor = new_console_log_cursor(&log[..offset as usize]);
+            assert_eq!(
+                verify_bfb_install_log(&log, &cursor).unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+
+        let mut truncated = new_console_log_cursor("");
+        truncated.offset = 6;
+        assert!(verify_bfb_install_log("short", &truncated).is_err());
+
+        let rotated = new_console_log_cursor(previous);
+        assert!(
+            verify_bfb_install_log(
+                &format!("a different and much longer log generation{previous}"),
+                &rotated
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_bfb_states_have_no_verification_baseline() {
+        let waiting_for_task: DeconfiguringDpuState = serde_json::from_value(json!({
+            "state": "waitforinstallcomplete",
+            "task_id": "0",
+        }))
+        .unwrap();
+        assert_eq!(
+            waiting_for_task,
+            DeconfiguringDpuState::WaitForInstallComplete {
+                task_id: "0".to_string(),
+                console_log_cursor: None,
+            }
+        );
+        assert!(serde_json::to_value(&waiting_for_task).unwrap()["console_log_cursor"].is_null());
+
+        let waiting_for_boot: DeconfiguringDpuState = serde_json::from_value(json!({
+            "state": "waitingforbootafterbfbinstall",
+        }))
+        .unwrap();
+        assert_eq!(
+            waiting_for_boot,
+            DeconfiguringDpuState::WaitingForBootAfterBfbInstall {
+                console_log_cursor: None,
             }
         );
     }

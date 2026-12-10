@@ -34,7 +34,9 @@ use carbide_uuid::machine::DpuMachineId;
 use libredfish::model::service_root::RedfishVendor;
 use libredfish::{Endpoint, Redfish};
 use model::controller_outcome::PersistentStateHandlerOutcome;
-use model::machine::{DecommissioningState, DeconfiguringDpuState, ManagedHostState};
+use model::machine::{
+    BfbConsoleLogCursor, DecommissioningState, DeconfiguringDpuState, ManagedHostState,
+};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -236,6 +238,10 @@ fn waiting_for_task(dpu: DpuMachineId, task_id: &str) -> ManagedHostState {
         dpu,
         DeconfiguringDpuState::WaitForInstallComplete {
             task_id: task_id.into(),
+            console_log_cursor: Some(BfbConsoleLogCursor {
+                offset: 0,
+                prefix_sha256: String::new(),
+            }),
         },
     )
 }
@@ -306,7 +312,15 @@ async fn vanilla_bfb_recovers_after_task_history_is_lost(pool: PgPool) {
         .await;
     assert_eq!(
         fixture.host.host.machine().await.current_state(),
-        &deconfiguring(dpu_id, DeconfiguringDpuState::WaitingForBootAfterBfbInstall)
+        &deconfiguring(
+            dpu_id,
+            DeconfiguringDpuState::WaitingForBootAfterBfbInstall {
+                console_log_cursor: Some(BfbConsoleLogCursor {
+                    offset: 0,
+                    prefix_sha256: String::new(),
+                }),
+            },
+        )
     );
 }
 
@@ -341,6 +355,68 @@ async fn vanilla_bfb_retains_diagnostics_for_a_reused_id_or_failed_install(pool:
             .await;
         fixture.assert_error(&diagnostics, true).await;
     }
+}
+
+#[sqlx_test]
+async fn legacy_completed_bfb_states_start_a_verified_fresh_install(pool: PgPool) {
+    let mut fixture = Fixture::new(pool).await;
+    let dpu_id = fixture.host.dpu(0).id;
+    fixture
+        .host
+        .advance_state(deconfiguring(
+            dpu_id,
+            DeconfiguringDpuState::WaitForInstallComplete {
+                task_id: SAVED_ID.into(),
+                console_log_cursor: None,
+            },
+        ))
+        .await;
+    fixture
+        .tick([(
+            SAVED_TASK,
+            StatusCode::OK,
+            task(SAVED_ID, "Running", IMAGE_URI),
+        )])
+        .await;
+    assert_eq!(
+        fixture.host.host.machine().await.current_state(),
+        &deconfiguring(
+            dpu_id,
+            DeconfiguringDpuState::WaitForInstallComplete {
+                task_id: SAVED_ID.into(),
+                console_log_cursor: None,
+            },
+        )
+    );
+
+    fixture
+        .tick([(
+            SAVED_TASK,
+            StatusCode::OK,
+            task(SAVED_ID, "Completed", IMAGE_URI),
+        )])
+        .await;
+    assert_eq!(
+        fixture.host.host.machine().await.current_state(),
+        &deconfiguring(dpu_id, DeconfiguringDpuState::InstallingBfb)
+    );
+
+    fixture
+        .host
+        .advance_state(deconfiguring(
+            dpu_id,
+            DeconfiguringDpuState::WaitingForBootAfterBfbInstall {
+                console_log_cursor: None,
+            },
+        ))
+        .await;
+    fixture
+        .tick(std::iter::empty::<(&'static str, StatusCode, Value)>())
+        .await;
+    assert_eq!(
+        fixture.host.host.machine().await.current_state(),
+        &deconfiguring(dpu_id, DeconfiguringDpuState::InstallingBfb)
+    );
 }
 
 #[sqlx_test]

@@ -549,6 +549,7 @@ async fn repeated_decommission_preserves_dpu_install_progress(pool: sqlx::PgPool
                 managed_host.dpu().id,
                 DeconfiguringDpuState::WaitForInstallComplete {
                     task_id: "JID_893866234996".into(),
+                    console_log_cursor: None,
                 },
             )]),
         },

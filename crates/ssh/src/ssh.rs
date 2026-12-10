@@ -204,7 +204,16 @@ pub async fn read_obmc_console_log(
     password: String,
 ) -> Result<String, SshError> {
     let command = "cat /var/log/obmc-console.log";
-    let (stdout, _exit_code) = execute_command(command, ip_address, username, password).await?;
+    let (stdout, exit_code) = execute_command(command, ip_address, username, password).await?;
+    obmc_console_log_output(stdout, exit_code)
+}
+
+fn obmc_console_log_output(stdout: String, exit_code: u32) -> Result<String, SshError> {
+    if exit_code != 0 {
+        return Err(SshError::Command(format!(
+            "failed to read /var/log/obmc-console.log: exit status {exit_code}"
+        )));
+    }
     Ok(stdout)
 }
 
@@ -230,7 +239,16 @@ pub async fn check_console_for_markers(
 mod tests {
     use std::ffi::OsStr;
 
-    use super::scp_command;
+    use super::{obmc_console_log_output, scp_command};
+
+    #[test]
+    fn console_log_read_rejects_command_failure_even_with_empty_stdout() {
+        assert!(obmc_console_log_output(String::new(), 1).is_err());
+        assert_eq!(
+            obmc_console_log_output("log".to_string(), 0).unwrap(),
+            "log"
+        );
+    }
 
     #[test]
     fn scp_arguments_preserve_paths_and_port_for_both_address_families() {
