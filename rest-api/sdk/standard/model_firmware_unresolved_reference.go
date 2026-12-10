@@ -218,7 +218,7 @@ func (o *FirmwareUnresolvedReference) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareUnresolvedReference) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareUnresolvedReference) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"kind",
 		"jobId",
@@ -247,7 +247,7 @@ func (o *FirmwareUnresolvedReference) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareUnresolvedReference := _FirmwareUnresolvedReference{}
-	err = newStrictDecoder(data).Decode(&varFirmwareUnresolvedReference)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareUnresolvedReference)
 	if err != nil {
 		return err
 	}

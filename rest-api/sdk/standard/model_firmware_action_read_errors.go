@@ -193,7 +193,7 @@ func (o *FirmwareActionReadErrors) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareActionReadErrors) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareActionReadErrors) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -224,7 +224,7 @@ func (o *FirmwareActionReadErrors) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareActionReadErrors := _FirmwareActionReadErrors{}
-	err = newStrictDecoder(data).Decode(&varFirmwareActionReadErrors)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareActionReadErrors)
 	if err != nil {
 		return err
 	}

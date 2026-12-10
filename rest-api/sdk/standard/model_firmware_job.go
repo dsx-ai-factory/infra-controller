@@ -218,7 +218,7 @@ func (o *FirmwareJob) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareJob) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareJob) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"kind",
 		"jobId",
@@ -247,7 +247,7 @@ func (o *FirmwareJob) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareJob := _FirmwareJob{}
-	err = newStrictDecoder(data).Decode(&varFirmwareJob)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareJob)
 	if err != nil {
 		return err
 	}

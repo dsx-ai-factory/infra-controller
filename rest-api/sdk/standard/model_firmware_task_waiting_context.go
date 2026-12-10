@@ -159,7 +159,7 @@ func (o *FirmwareTaskWaitingContext) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareTaskWaitingContext) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareTaskWaitingContext) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"activeConflicts",
 		"earlierWaiting",
@@ -184,7 +184,7 @@ func (o *FirmwareTaskWaitingContext) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareTaskWaitingContext := _FirmwareTaskWaitingContext{}
-	err = newStrictDecoder(data).Decode(&varFirmwareTaskWaitingContext)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareTaskWaitingContext)
 	if err != nil {
 		return err
 	}

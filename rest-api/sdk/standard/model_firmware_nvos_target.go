@@ -133,7 +133,7 @@ func (o *FirmwareNVOSTarget) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareNVOSTarget) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareNVOSTarget) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
@@ -158,7 +158,7 @@ func (o *FirmwareNVOSTarget) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareNVOSTarget := _FirmwareNVOSTarget{}
-	err = newStrictDecoder(data).Decode(&varFirmwareNVOSTarget)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareNVOSTarget)
 	if err != nil {
 		return err
 	}

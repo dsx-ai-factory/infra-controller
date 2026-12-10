@@ -190,7 +190,7 @@ func (o *FirmwareLocalStage) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareLocalStage) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareLocalStage) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"state",
 		"systemImageJobId",
@@ -218,7 +218,7 @@ func (o *FirmwareLocalStage) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareLocalStage := _FirmwareLocalStage{}
-	err = newStrictDecoder(data).Decode(&varFirmwareLocalStage)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareLocalStage)
 	if err != nil {
 		return err
 	}

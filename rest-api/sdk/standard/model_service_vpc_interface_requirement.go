@@ -101,7 +101,7 @@ func (o *ServiceVpcInterfaceRequirement) UnmarshalJSON(data []byte) (err error) 
 	return err
 }
 
-func (o *ServiceVpcInterfaceRequirement) decodeOneOfVariant(data []byte) error {
+func (o *ServiceVpcInterfaceRequirement) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"addressFamily",
 	}
@@ -122,7 +122,7 @@ func (o *ServiceVpcInterfaceRequirement) decodeOneOfVariant(data []byte) error {
 	}
 
 	varServiceVpcInterfaceRequirement := _ServiceVpcInterfaceRequirement{}
-	err = newStrictDecoder(data).Decode(&varServiceVpcInterfaceRequirement)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varServiceVpcInterfaceRequirement)
 	if err != nil {
 		return err
 	}

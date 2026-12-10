@@ -192,7 +192,7 @@ func (o *FirmwareRequest) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareRequest) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"source",
 	}
@@ -222,7 +222,7 @@ func (o *FirmwareRequest) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareRequest := _FirmwareRequest{}
-	err = newStrictDecoder(data).Decode(&varFirmwareRequest)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareRequest)
 	if err != nil {
 		return err
 	}

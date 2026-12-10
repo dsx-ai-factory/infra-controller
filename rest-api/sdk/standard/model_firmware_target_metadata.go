@@ -131,7 +131,7 @@ func (o *FirmwareTargetMetadata) UnmarshalJSON(data []byte) (err error) {
 	return err
 }
 
-func (o *FirmwareTargetMetadata) decodeOneOfVariant(data []byte) error {
+func (o *FirmwareTargetMetadata) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"kind",
 	}
@@ -155,7 +155,7 @@ func (o *FirmwareTargetMetadata) decodeOneOfVariant(data []byte) error {
 	}
 
 	varFirmwareTargetMetadata := _FirmwareTargetMetadata{}
-	err = newStrictDecoder(data).Decode(&varFirmwareTargetMetadata)
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareTargetMetadata)
 	if err != nil {
 		return err
 	}
