@@ -1203,8 +1203,26 @@ async fn test_nvme_clean_failed_state_host(pool: sqlx::PgPool) {
         .await
         .unwrap();
 
-    // let state machine check the failure condition.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // Expire only the reboot request. Its one-minute deadline must follow the
+    // real `Failed` entry so the retry does not use the state-entry fallback.
+    let retry_at = Utc::now();
+    assert!(host.current_version().timestamp() < retry_at);
+    let reboot_request = MachineLastRebootRequested {
+        time: retry_at - Duration::minutes(1),
+        ..host.status.last_reboot_requested.unwrap()
+    };
+    let mut txn = env.db_txn().await;
+    db::machine::record_reboot_request(&host.id, txn.as_mut(), &reboot_request)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let retry_host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(retry_host.current_version(), host.current_version());
+    assert_eq!(
+        retry_host.status.last_reboot_requested,
+        Some(reboot_request)
+    );
     env.run_machine_state_controller_iteration().await;
 
     let host = mh.host().db_machine(&env.pool).await;
