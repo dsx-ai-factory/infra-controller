@@ -4,6 +4,32 @@ Use this guide to enable NICo's opt-in Dynamic Host Configuration Protocol for I
 
 The Core chart runs Kea DHCPv4 in `nico-dhcp` and, when enabled, Kea DHCPv6 in `nico-dhcp6`. The Deployments have separate pods, selectors, configuration, Services, probes, and rollouts. Both use the same image, hook library, ServiceAccount, client certificate, and application programming interface (API) identity. Both hooks call the same API through gRPC with mutual Transport Layer Security (mTLS). API role-based access control (RBAC) continues to apply.
 
+## Kea Runtime Compatibility
+
+Use the NICo hook and patched Kea runtime built from the same repository
+revision. The build and runtime images use the ISC Kea 3.0 LTS packages pinned in
+[`kea.version`](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/kea.version).
+[`build-kea.sh`](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/build-kea.sh)
+verifies the release source checksum and rebuilds the allocation and CSV utility libraries with
+[`kea-lease6-replacement.patch`](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/kea-lease6-replacement.patch).
+It preserves the other ISC package libraries and files. The patch provides safe
+lease replacement, existing-lease validation, reclamation refusal, and correct
+memfile pool accounting after restart.
+
+The DHCPv6 hook checks `nico_kea_lease6_handoff_contract` at startup. Stock Kea
+and an older NICo patch lack that contract and fail with
+`NICo DHCPv6 requires patched Kea`. The package version alone does not establish
+compatibility. Reinstalling the stock libraries prevents DHCPv6 startup;
+rebuild and redeploy the matching NICo image. DHCPv4 does not require this DHCPv6
+contract. No chart value or lease-file schema change is required by the handoff.
+
+The repository build images, DevSpace, Tilt, and native Ubuntu preparation all
+install the patched package. Native preparation builds against its host
+distribution; do not copy a Debian library into Ubuntu. Manual package-manager
+installation alone does not apply the patch. For DHCP tests, use the repository
+build image or rerun
+[`prepare-ubuntu-host-for-dev.sh`](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/deployment/devspace/prepare-ubuntu-host-for-dev.sh).
+
 ## Network and Identity Requirements
 
 Before enabling the DHCPv6 workload, review the following requirements:
@@ -156,6 +182,101 @@ Verify the following before expanding the rollout:
 - Check the [machine health report](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine/machine-health-report-show.md) across successive Site Explorer audits. A never-classified endpoint can remain `Unknown` without a machine alert. Once classified as a BMC, persistent probe errors can raise `BmcExplorationFailure` and prevent allocations even if IPv4 still works. Stable machine health does not replace endpoint checks. Pause if either endpoint is absent, fails exploration, has unexpected ownership or preingestion, or if machine health changes between audits.
 - For a BMC in a managed DNS domain, query the site resolver for the interface's current `<hostname>.<domain>`. The A answer must include the original IPv4 address and the AAAA answer must include the recorded IPv6 address. The IPv6 PTR must return that same interface name. Machine-ID aliases support forward lookups only. If a lookup misses after assignment, check forwarding and allow any [cached negative answer](../configuration/dns.md#server-behavior-worth-knowing) to expire before retrying. If the PTR is still missing, check the [address ownership and domain requirements](../configuration/dns.md#reverse-dns).
 - Verify IPv4 Redfish access using the original IPv4 literal. Verify the IPv6 path separately; DNS or stored state does not establish switch, routing, or firmware support.
+
+## Lease Handoff and Refusal
+
+Firmware and the installed OS can use different DUIDs or IAIDs for the same NIC.
+The hook redirects allocation to Core's IA_NA address. An assigned or released
+lease can move to a new DUID or IAID only on the same MAC and Kea subnet.
+For a dynamic Kea lease, once Kea marks the row `expired-reclaimed`, the hook
+can offer the address to a different NIC selected by Core in the same subnet
+before Kea flushes the row.
+Both MACs must be identifiable. The hook refuses declined leases and leases
+from another subnet. A replacement NIC must start a new allocation even if
+the OS retained its DUID and IAID. RENEW and REBIND cannot transfer the reclaimed row.
+Ordinary SOLICIT preserves the old row. REQUEST or jointly enabled Rapid
+Commit persists the replacement in one native update. If a lease append fails
+and Kea successfully rolls it back, the old target remains available for retry.
+This handoff does not expire Core's assignment for the target address.
+Reclamation of another expired allocation
+candidate is a separate operation and can succeed before the target write fails.
+Firmware RELEASE ends the local Kea lease without expiring Core's assignment.
+Once Kea considers the released lease expired, the OS can reuse it without
+waiting for a background reclamation pass. Hinted reuse validates the stored subnet
+and MAC before changing the selected expired or released target. It defers retirement
+until the replacement write succeeds. Successful rollback of a failed append
+preserves the old row and its DNS metadata. If the OS never retries, the
+retained row remains eligible for background reclamation and its scoped Core
+expiry notification.
+Background reclamation retains the normal scoped expiry notification, including
+released firmware leases that the OS has not yet reclaimed. If Core's
+`dhcp_lease_expiry_handling` is enabled, Core removes a dynamic DHCP allocation
+only when its IPv6 address and MAC both match the notification. After removal,
+the next discovery must allocate again. Static assignments survive expiry.
+Expiry handling is disabled by default.
+
+Kea 3 enables multithreading by default; the repository chart explicitly disables
+it. For configurations that enable multithreading, the hook holds MAC and address guards
+through native packet processing. Clients can retry after contention. Packet
+receive and existing-lease validation report `lease_transaction_busy` when a
+guard is busy. Existing-DUID paths
+also validate their persisted lease snapshots and acquire each address guard
+before native reservation cleanup or updates, including queued continuations.
+A different relay MAC cannot use an unhinted firmware DUID/IAID request to
+restore a stale owner after handoff. Unrelated clients can continue while Core
+discovery is pending. Background reclamation retains acquired guards until the
+pass finishes, so a competing client may need to retry. These guards coordinate
+one Kea process, not external lease writers or multiple active servers.
+
+A failed retirement write vetoes native reclamation before counters change and
+before allocation or renewal continues. Kea 3's default memfile failure policy
+stops the server on fatal storage I/O errors. The DHCPv6 chart mounts an
+`emptyDir` at `/var/lib/kea`. Lease files survive a container restart in the
+same Pod. To retain leases across Pod replacement, provide durable storage
+and keep a single writer.
+A custom `serve-retry-continue` policy permits in-process retries, but still
+cannot bypass a refused retirement. Delayed RENEW or REBIND with the previous DUID or IAID is dropped with
+`stale_lease_identity` and does not extend or replace the new owner's lease.
+The identity check also applies to expired, released, and reclaimed rows.
+A new boot stage must use SOLICIT/REQUEST or Rapid Commit to acquire ownership.
+The receive-side drop sends no reply; a client that only retries RENEW/REBIND
+recovers when it restarts discovery, according to its fallback policy and
+remaining valid lifetime (the chart default is 7200 seconds). Refusal in the
+native existing-lease path can return an IA-scoped failure. Inspect the `reason` label on
+`carbide_dhcp_v6_requests_dropped_total` when diagnosing retries across boot stages.
+
+After a failed append, the IPv6 memfile writer closes the file and attempts to
+truncate it to the previous offset. Successful truncation removes any refused
+bytes before Kea reopens the existing file without a create/truncate fallback.
+A reopen failure follows the configured fatal-error policy. These guarantees
+apply to failed appends in a single process and exclude power loss.
+
+If truncation fails, the on-disk state is uncertain. Kea exits even with
+`serve-retry-continue`. The stock Deployment automatically restarts the
+container with the same lease file. Keep the Pod if you need to recover that
+file. Deleting the Pod or scaling the Deployment to zero discards its
+`emptyDir`. Recovery requires inspecting the retained file with the writer
+stopped, repairing it if needed, and resuming service with the verified file.
+For operator-controlled recovery across Pod replacement, use durable storage.
+
+The chart leaves Kea's DHCP-DDNS service (D2) disabled. If a custom configuration enables
+D2, successful replacement uses Kea 3's native chained request to remove the
+old target's DUID/FQDN ownership before adding the new identity. This applies
+when the hostname stays the same, changes, or is generated by Kea after allocation. If the new lease
+does not request DNS updates or its hostname is scrubbed to empty, replacement
+queues only the old owner's removal.
+Failed persistence queues no replacement cleanup. D2 delivery and DNS-server
+acceptance remain subject to Kea's configured queue, transport, and DNS policy.
+The same ordering applies to hinted reuse of the selected expired or released target.
+Reclamation of a different expired allocation candidate remains a separate operation
+and may send that candidate's removal before the selected target is written.
+With D2 enabled, the hook rejects differing shared-network, subnet, or pool
+overrides of `ddns-send-updates`, `ddns-override-no-update`,
+`ddns-override-client-update`, `ddns-replace-client-name`, `ddns-generated-prefix`,
+`ddns-qualifying-suffix`, `hostname-char-set`, and `hostname-char-replacement`.
+Configure these policies globally so post-allocation FQDN processing cannot
+invalidate the handoff's cleanup decision. Identical scoped values are accepted;
+TTL and conflict-resolution settings retain native Kea behavior.
 
 ## Deployment Verification and Metrics
 

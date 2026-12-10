@@ -327,7 +327,10 @@ cluster's IP family when recreating it.
 
 [`prepare-ubuntu-host-for-dev.sh`](prepare-ubuntu-host-for-dev.sh) installs native
 dependencies for `cargo test` and `cargo test --profile ci-tests`, including Kea,
-test certificates, and PostgreSQL. Test PostgreSQL permits at least 1,000
+test certificates, and PostgreSQL. It rebuilds Kea's allocation library
+(`libkea-dhcpsrv`) and CSV utility library (`libkea-util`) from the pinned
+source on the host distribution with the DHCPv6 handoff patch. See
+[Kea Runtime Compatibility](../../../docs/provisioning/dhcpv6-deployment.md#kea-runtime-compatibility). Test PostgreSQL permits at least 1,000
 connections, matching CI's parallel-test budget. Increasing an older container's
 limit restarts that container without deleting its data; do not prepare the host
 during tests. Both Kea AppArmor profiles retain permissions for other checkouts
