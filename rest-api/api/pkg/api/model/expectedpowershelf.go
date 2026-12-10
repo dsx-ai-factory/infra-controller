@@ -220,7 +220,7 @@ type APIExpectedPowerShelf struct {
 	// SiteID is the ID of the site this power shelf belongs to
 	SiteID uuid.UUID `json:"siteId"`
 	// Site is the site information
-	Site *APISite `json:"site,omitempty"`
+	Site *APISiteSummary `json:"site,omitempty"`
 	// ShelfSerialNumber is the serial number of the expected power shelf
 	ShelfSerialNumber string `json:"shelfSerialNumber"`
 	// BmcIpAddress is the BMC IP address of the expected power shelf
@@ -272,8 +272,7 @@ func NewAPIExpectedPowerShelf(dbModel *cdbm.ExpectedPowerShelf) *APIExpectedPowe
 
 	// Expand Site details if available
 	if dbModel.Site != nil {
-		site := NewAPISite(*dbModel.Site, []cdbm.StatusDetail{}, nil)
-		apieps.Site = &site
+		apieps.Site = NewAPISiteSummary(dbModel.Site)
 	}
 
 	return apieps

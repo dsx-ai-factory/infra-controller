@@ -3,7 +3,7 @@
 
 module github.com/NVIDIA/infra-controller/dev/k8s/machine-a-tron-controller
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/rs/zerolog v1.34.0

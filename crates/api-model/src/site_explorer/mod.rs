@@ -16,7 +16,7 @@
  */
 mod host_serial;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -132,9 +132,6 @@ pub struct ExploredEndpointSearchFilter {
     /// Match this machine ID; `None` includes reports with any or no machine ID.
     pub machine_id: Option<MachineId>,
 }
-
-#[derive(Clone, Debug, Default)]
-pub struct ExploredManagedHostSearchFilter {}
 
 /// One member of a BMC's `ComponentIntegrity` collection: what the BMC says it
 /// can attest, before any eligibility filter. `ComponentIntegrityEnabled` is
@@ -2668,6 +2665,25 @@ impl EndpointExplorationReport {
     }
 }
 
+/// DPU BMCs keyed by pairing serial. A present key with no endpoint is ambiguous.
+pub type DpuEndpointsBySerial<'a> = HashMap<&'a str, Option<&'a ExploredEndpoint>>;
+
+/// Retains ambiguous serials without associating them with a specific BMC.
+pub fn index_dpu_endpoints_by_serial<'a>(
+    endpoints: impl IntoIterator<Item = &'a ExploredEndpoint>,
+) -> DpuEndpointsBySerial<'a> {
+    let mut index = DpuEndpointsBySerial::new();
+    for ep in endpoints {
+        if let Some(serial) = ep.report.dpu_pairing_serial_number() {
+            index
+                .entry(serial)
+                .and_modify(|endpoint| *endpoint = None)
+                .or_insert(Some(ep));
+        }
+    }
+    index
+}
+
 /// Builds the [`ExploredMlxDevice`] view across a set of explored endpoints.
 ///
 /// Host endpoints contribute their BlueField PCIe devices; DPU endpoints are
@@ -2677,23 +2693,7 @@ impl EndpointExplorationReport {
 /// without those two fields. This is the same serial correlation site
 /// exploration already uses to attach DPUs to their hosts.
 pub fn collect_explored_mlx_devices(endpoints: &[ExploredEndpoint]) -> Vec<ExploredMlxDevice> {
-    // Index explored DPU endpoints by the serial that host BMCs report for the
-    // same device. Empty serials are skipped, and a serial reported by more than
-    // one DPU endpoint is dropped as ambiguous: better to attach nothing than to
-    // join to the wrong DPU.
-    let mut dpu_by_serial: HashMap<&str, &ExploredEndpoint> = HashMap::new();
-    let mut ambiguous: HashSet<&str> = HashSet::new();
-    for ep in endpoints.iter().filter(|ep| ep.report.is_dpu()) {
-        let Some(serial) = ep.report.dpu_pairing_serial_number() else {
-            continue;
-        };
-        if dpu_by_serial.insert(serial, ep).is_some() {
-            ambiguous.insert(serial);
-        }
-    }
-    for serial in ambiguous {
-        dpu_by_serial.remove(serial);
-    }
+    let dpu_by_serial = index_dpu_endpoints_by_serial(endpoints);
 
     endpoints
         .iter()
@@ -2707,7 +2707,7 @@ pub fn collect_explored_mlx_devices(endpoints: &[ExploredEndpoint]) -> Vec<Explo
                 .as_deref()
                 .map(str::trim)
                 .none_if_empty()
-                .and_then(|serial| dpu_by_serial.get(serial))
+                .and_then(|serial| dpu_by_serial.get(serial).copied().flatten())
             {
                 device.dpu_bmc_ip = Some(dpu_ep.address);
                 device.nic_mode = dpu_ep.report.bluefield_operating_mode();

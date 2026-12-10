@@ -87,8 +87,8 @@ const MAX_SITE_PREFIX_ISOLATION_RULES: u32 = 64;
 
 // Deployment selectors must never reuse labels whose values NICo supplies independently.
 // The shared marker would make every deployment select every DPUNode, while the contextual
-// host-BMC label is overwritten with an address during registration and would match none.
-const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 2] = [
+// host-BMC and host-machine-ID labels are overwritten during registration and would match none.
+const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 3] = [
     (
         carbide_dpf::DPU_ENABLED_NODE_LABEL,
         "the shared DPF-enabled node marker",
@@ -96,6 +96,10 @@ const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 2] = [
     (
         carbide_machine_controller::dpf::HOST_BMC_IP_LABEL,
         "the per-node host BMC address",
+    ),
+    (
+        carbide_machine_controller::dpf::HOST_MACHINE_ID_LABEL,
+        "the per-node host machine ID",
     ),
 ];
 
@@ -2973,9 +2977,9 @@ impl DpfDeploymentsConfig {
     }
 
     /// Validates the final Kubernetes identifiers, their uniqueness, and reserved labels.
-    /// `DPU_ENABLED_NODE_LABEL` and `HOST_BMC_IP_LABEL` are reserved for the
-    /// shared DPF node marker and host BMC IP. Neither can be used as the
-    /// `node_label_key` for an individual deployment.
+    /// `DPU_ENABLED_NODE_LABEL`, `HOST_BMC_IP_LABEL` and `HOST_MACHINE_ID_LABEL` are
+    /// reserved for the shared DPF node marker, host BMC IP and host machine ID. None can
+    /// be used as the `node_label_key` for an individual deployment.
     /// Returns every error so the operator can fix them all in one pass.
     pub fn validate_unique_identifiers(&self) -> eyre::Result<()> {
         let bf3_gb200 = self.bf3.bf3_gb200();
@@ -10596,6 +10600,13 @@ helm_repo_url = "oci://registry.example.test/doca"
                 (
                     "carbide.nvidia.com/bf4",
                     carbide_machine_controller::dpf::HOST_BMC_IP_LABEL,
+                ) => false,
+            }
+
+            "contextual host machine ID label" {
+                (
+                    "carbide.nvidia.com/bf4",
+                    carbide_machine_controller::dpf::HOST_MACHINE_ID_LABEL,
                 ) => false,
             }
         );

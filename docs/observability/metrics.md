@@ -36,10 +36,21 @@ Health-probe routes vary by component. The nico-api main metrics listener expose
 for liveness and `/ready` for readiness. The nico-hardware-health metrics listener (default
 port 9009) exposes `/livez` for liveness and has no readiness endpoint.
 
-Metrics in the [generated Core catalogue](core_metrics.md) use the `carbide_` prefix. A small
-number of legacy Core metrics (such as `site_explorer_create_switches_latency_seconds` and
-`site_explorer_create_power_shelves_latency_seconds`) predate this convention. Metric types
-are indicated by the `# TYPE` comment in Prometheus exposition format. Some Core gauges, such
+Most metrics in the [generated Core catalogue](core_metrics.md) use the `carbide_` prefix.
+Use these replacements for the deprecated Site Explorer histograms.
+
+- For switches, replace `site_explorer_create_switches_latency_seconds` with
+  `carbide_site_explorer_create_switches_latency_seconds`.
+- For power shelves, replace `site_explorer_create_power_shelves_latency_seconds` with
+  `carbide_site_explorer_create_power_shelves_latency_seconds`.
+
+Both names for each phase use the same values and buckets, and the legacy names remain
+available. Each sample sums the time in creation calls the iteration reaches across
+all passes. The duration includes failed calls and calls that create zero devices.
+Site Explorer times device identification separately. If an iteration never reaches
+a creation call for a device type, it records no sample for that type.
+
+Metric types are indicated by the `# TYPE` comment in Prometheus exposition format. Some Core gauges, such
 as `carbide_hosts_usable_count` and
 `carbide_dpus_healthy_count`, use `_count` as a suffix; check the `# TYPE` metadata to
 determine the actual metric type.

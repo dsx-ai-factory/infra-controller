@@ -18,9 +18,9 @@ import (
 	"fmt"
 )
 
-// HostFirmwareComponentType Host firmware component type used in configurations and expected
-// firmware entries. `Drive` names one drive model through `driveModel`. `Cx8` is read-only;
-// configuration requests reject it with HTTP 400.
+// HostFirmwareComponentType Host firmware component type used in configurations, expected firmware,
+// and recorded action targets. `Drive` names one drive model through `driveModel`. `Cx8` is
+// read-only; configuration requests reject it with HTTP 400.
 type HostFirmwareComponentType string
 
 // List of HostFirmwareComponentType

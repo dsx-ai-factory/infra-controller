@@ -287,8 +287,9 @@ func (t *InstanceTest) run(rc run.RunCtx, w *writer.Writer) (out result.Outcome,
 	if t.s.tenantCensus && (len(in.latest.rows[probeapi.FamilyInstance]) != 0 || len(in.latest.rows[probeapi.FamilyRestInstances]) != 0) {
 		return out, instanceIssue("cleanup requires a current empty native and REST tenant")
 	}
-	if !in.deleting && in.latest.config.Rest.TenantAllocation.UnusedUsable < int64(t.s.Instance.N) {
-		return out, instanceIssue("tenant usable allocation is below requested N")
+	if rest := in.latest.config.Rest; !in.deleting && rest.TenantAllocation.UnusedUsable < int64(t.s.Instance.N) {
+		a := rest.TenantAllocation
+		return out, instanceIssue(fmt.Sprintf("tenant usable allocation is below requested N: unusedUsable=%d total=%d used=%d n=%d readStart=%s", a.UnusedUsable, a.Total, a.Used, t.s.Instance.N, rest.ReadStart.UTC().Format(time.RFC3339)))
 	}
 	if in.deleting {
 		in.plan, err = readOwned(t.cfg.Journal.Dir, t.s.Instance.OwnedManifest)
@@ -640,11 +641,12 @@ func (in *instanceRun) calibrate(until time.Time) (err error) {
 	for {
 		next, err := readInstanceSnapshot(ctx, in.t.p, until, in.t.s, last)
 		if err != nil {
-			var pending *probe.Error
-			if in.fixture != nil && last == nil && errors.As(err, &pending) && pending.Kind == probe.NoCompleteSweep {
-				if err = waitInstance(ctx, in.t.cfg.Probe.PollSeconds); err == nil {
+			if isPending(err) {
+				waited := waitInstance(ctx, in.t.cfg.Probe.PollSeconds)
+				if waited == nil {
 					continue
 				}
+				return errors.Join(waited, err)
 			}
 			return err
 		}
@@ -894,11 +896,28 @@ func (in *instanceRun) write(call writer.Call, attempt func(context.Context) wri
 	return out, err
 }
 
+// refresh waits out a failed sweep until the run or caller deadline.
 func (in *instanceRun) refresh(until ...time.Time) error {
 	end := in.end
 	if len(until) > 0 {
 		end = minTime(end, until[0])
 	}
+	ctx, cancel := context.WithDeadline(in.ctx, end)
+	defer cancel()
+	for {
+		err := in.refreshOnce(end)
+		if !isPending(err) {
+			return err
+		}
+		if waited := waitInstance(ctx, in.t.cfg.Probe.PollSeconds, in.healthStop); waited != nil {
+			return errors.Join(waited, err)
+		}
+	}
+}
+
+// refreshOnce is one read. Error paths use it so a failed sweep cannot delay
+// the error they already hold.
+func (in *instanceRun) refreshOnce(end time.Time) error {
 	ctx, cancel := context.WithDeadline(in.ctx, end)
 	defer cancel()
 	next, err := readInstanceSnapshot(ctx, in.t.p, end, in.t.s, in.latest)
@@ -1012,7 +1031,7 @@ func (in *instanceRun) burst(burst int) error {
 			out, err := in.send("delete", http.MethodDelete, "instance/"+h.InstanceID, nil, 0, h.ID)
 			record(out)
 			if err != nil {
-				err = errors.Join(err, in.refresh())
+				err = errors.Join(err, in.refreshOnce(in.end))
 				return err
 			}
 		}
@@ -1031,7 +1050,7 @@ func (in *instanceRun) burst(burst int) error {
 				in.created[id] = burst
 			}
 			if err != nil {
-				err = errors.Join(err, in.refresh())
+				err = errors.Join(err, in.refreshOnce(in.end))
 				return err
 			}
 		}

@@ -54,6 +54,12 @@ func resolvedVpcPrefixIDs(prefixes *corev1.InstanceInterfaceResolvedVpcPrefixes)
 	return prefixes.Ipv6VpcPrefixId, nil
 }
 
+// getInfiniBandInterfaceKey identifies an InfiniBand Interface by its Partition's Core ID, device,
+// device instance and function type. Core does not report a virtual function ID, so it is left out.
+func getInfiniBandInterfaceKey(controllerPartitionID string, device string, deviceInstance int, isPhysical bool) string {
+	return fmt.Sprintf("%s-%s-%d-%t", controllerPartitionID, device, deviceInstance, isPhysical)
+}
+
 func getDevicelessInterfaceKey(networkResourceID string, isPhysical bool, virtualFunctionID *int) string {
 	if isPhysical {
 		return networkResourceID + "-physical"
@@ -62,6 +68,65 @@ func getDevicelessInterfaceKey(networkResourceID string, isPhysical bool, virtua
 		return networkResourceID + "-virtual"
 	}
 	return fmt.Sprintf("%s-virtual-%d", networkResourceID, *virtualFunctionID)
+}
+
+// siteInterfaceKey returns the key that matches a Site Interface config to its REST
+// Interface during inventory reconciliation, or "" if the config selects no network.
+func siteInterfaceKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
+	var virtualFunctionID *int
+	if interfaceConfig != nil && interfaceConfig.VirtualFunctionId != nil {
+		virtualFunctionID = cwutil.GetPtr(int(*interfaceConfig.VirtualFunctionId))
+	}
+	return siteInterfaceKeyWithFunction(interfaceConfig, virtualFunctionID)
+}
+
+// siteInterfaceKeyWithFunction returns siteInterfaceKey with the given virtual function ID in
+// place of the one the config reports.
+func siteInterfaceKeyWithFunction(interfaceConfig *corev1.InstanceInterfaceConfig, virtualFunctionID *int) string {
+	if interfaceConfig == nil {
+		return ""
+	}
+	var vpcPrefixID, vpcID string
+	switch networkDetails := interfaceConfig.NetworkDetails.(type) {
+	case nil:
+		return interfaceConfig.GetNetworkSegmentId().GetValue()
+	case *corev1.InstanceInterfaceConfig_SegmentId:
+		return networkDetails.SegmentId.GetValue()
+	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
+		vpcPrefixID = networkDetails.VpcPrefixId.GetValue()
+	case *corev1.InstanceInterfaceConfig_Vpc:
+		vpcID = networkDetails.Vpc.GetVpcId().GetValue()
+	default:
+		return ""
+	}
+
+	isPhysical := interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
+	switch {
+	case interfaceConfig.Device != nil:
+		// Multi DPU interface. Core allocates a virtual function ID the config omits.
+		return getDevicelessInterfaceKey(fmt.Sprintf("%s-%d", *interfaceConfig.Device, interfaceConfig.DeviceInstance), isPhysical, virtualFunctionID)
+	case vpcPrefixID != "":
+		// Device-less FNN interface
+		return getDevicelessInterfaceKey(vpcPrefixID, isPhysical, virtualFunctionID)
+	case vpcID != "":
+		return "vpc-" + vpcID
+	}
+	return ""
+}
+
+// siteUnassignedFunctionKey returns the key a virtual function config would have without its
+// virtual function ID, or "" if the config is not a virtual function with an ID on a device
+// or VPC Prefix. REST stores a device-less virtual function without the ID Core allocates.
+func siteUnassignedFunctionKey(interfaceConfig *corev1.InstanceInterfaceConfig) string {
+	if interfaceConfig == nil || interfaceConfig.VirtualFunctionId == nil || interfaceConfig.FunctionType != corev1.InterfaceFunctionType_VIRTUAL_FUNCTION {
+		return ""
+	}
+	key := siteInterfaceKeyWithFunction(interfaceConfig, nil)
+	// A device-less VPC selection key does not include the virtual function.
+	if key == siteInterfaceKey(interfaceConfig) {
+		return ""
+	}
+	return key
 }
 
 func dpuExtensionServiceDeploymentStatusFromSite(status corev1.DpuExtensionServiceDeploymentStatus) (string, bool) {
@@ -446,8 +511,33 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				continue
 			}
 
+			siteInterfaceKeyCounts := map[string]int{}
+			for _, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
+				siteInterfaceKeyCounts[siteInterfaceKey(interfaceConfig)]++
+			}
+
 			// Build a lookup map from persisted interface intent.
 			interfaceMap := map[string]*cdbm.Interface{}
+			// unassignedKeyCounts counts the virtual functions stored without an ID on each key.
+			unassignedKeyCounts := map[string]int{}
+			// registerFunctionKeys maps an Interface by its function on a device or VPC Prefix.
+			// Core allocates a virtual function ID the config omits, so a stored ID also maps
+			// the key without it, unless more than one Site config uses that key.
+			registerFunctionKeys := func(networkResourceID string, ifc *cdbm.Interface) {
+				interfaceMap[getDevicelessInterfaceKey(networkResourceID, ifc.IsPhysical, ifc.VirtualFunctionID)] = ifc
+				if ifc.IsPhysical {
+					return
+				}
+				if ifc.VirtualFunctionID == nil {
+					unassignedKeyCounts[getDevicelessInterfaceKey(networkResourceID, false, nil)]++
+					return
+				}
+				key := getDevicelessInterfaceKey(networkResourceID, false, nil)
+				_, taken := interfaceMap[key]
+				if !taken && siteInterfaceKeyCounts[key] == 1 {
+					interfaceMap[key] = ifc
+				}
+			}
 			for _, ifc := range interfaces {
 				curIfc := ifc
 
@@ -467,21 +557,17 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					// Build multi DPU interface map where the same network selector can have multiple interfaces
 					if (ifc.VpcID != nil || ifc.VpcPrefixID != nil) && ifc.Device != nil {
 						// Multi DPU interface
-						deviceInstanceId := fmt.Sprintf("%s-%d", *ifc.Device, 0)
+						deviceInstance := 0
 						if ifc.DeviceInstance != nil {
-							deviceInstanceId = fmt.Sprintf("%s-%d", *ifc.Device, *ifc.DeviceInstance)
+							deviceInstance = *ifc.DeviceInstance
 						}
-						if ifc.IsPhysical {
-							deviceInstanceId = fmt.Sprintf("%s-physical", deviceInstanceId)
-						} else {
-							deviceInstanceId = fmt.Sprintf("%s-virtual-%d", deviceInstanceId, *ifc.VirtualFunctionID)
-						}
-						interfaceMap[deviceInstanceId] = &curIfc
-					} else if ifc.VpcID == nil && ifc.VpcPrefixID != nil {
-						// Device-less FNN interfaces may share a VPC Prefix, so include
-						// the function identity in the reconciliation key.
-						key := getDevicelessInterfaceKey(ifc.VpcPrefixID.String(), ifc.IsPhysical, ifc.VirtualFunctionID)
-						interfaceMap[key] = &curIfc
+						registerFunctionKeys(fmt.Sprintf("%s-%d", *ifc.Device, deviceInstance), &curIfc)
+					}
+					// Status reports a device for a device-less FNN Interface too, so it stays
+					// registered by its VPC Prefix. Such Interfaces may share a VPC Prefix, so
+					// include the function identity in the reconciliation key.
+					if ifc.VpcID == nil && ifc.VpcPrefixID != nil {
+						registerFunctionKeys(ifc.VpcPrefixID.String(), &curIfc)
 					}
 
 					if ifc.SubnetID != nil && ifc.Status != cdbm.InterfaceStatusDeleting {
@@ -498,58 +584,52 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 			}
 
+			// REST stores a device-less virtual function without the ID Core allocates. Count the
+			// virtual function configs no Interface matches by ID on each device or VPC Prefix.
+			siteUnmatchedFunctionCounts := map[string]int{}
+			for _, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
+				unassignedKey := siteUnassignedFunctionKey(interfaceConfig)
+				if _, ok := interfaceMap[siteInterfaceKey(interfaceConfig)]; !ok && unassignedKey != "" {
+					siteUnmatchedFunctionCounts[unassignedKey]++
+				}
+			}
+
 			// Update DB cache for each Interface based on the Interface Config and Status
 			for idx, interfaceConfig := range controllerInstance.Config.Network.Interfaces {
-				var ok bool
-				var ifc *cdbm.Interface
-				usesVpcSelection := false
-
-				deviceInstanceId := ""
-				if interfaceConfig.Device != nil {
-					deviceInstanceId = fmt.Sprintf("%s-%d", *interfaceConfig.Device, interfaceConfig.DeviceInstance)
-					if interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION {
-						deviceInstanceId = fmt.Sprintf("%s-physical", deviceInstanceId)
-					} else {
-						deviceInstanceId = fmt.Sprintf("%s-virtual-%d", deviceInstanceId, *interfaceConfig.VirtualFunctionId)
-					}
+				if interfaceConfig == nil {
+					continue
 				}
+				_, usesVpcSelection := interfaceConfig.NetworkDetails.(*corev1.InstanceInterfaceConfig_Vpc)
 
 				// Match the controller config to its persisted REST interface intent.
-				if interfaceConfig.NetworkDetails != nil {
-					switch networkDetails := interfaceConfig.NetworkDetails.(type) {
-					case *corev1.InstanceInterfaceConfig_VpcPrefixId:
-						if interfaceConfig.Device != nil {
-							// Multi DPU interface
-							ifc, ok = interfaceMap[deviceInstanceId]
-						} else {
-							// Device-less FNN interface
-							var virtualFunctionID *int
-							if interfaceConfig.VirtualFunctionId != nil {
-								value := int(*interfaceConfig.VirtualFunctionId)
-								virtualFunctionID = &value
-							}
-							isPhysical := interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
-							key := getDevicelessInterfaceKey(networkDetails.VpcPrefixId.Value, isPhysical, virtualFunctionID)
-							ifc, ok = interfaceMap[key]
-						}
-					case *corev1.InstanceInterfaceConfig_SegmentId:
-						ifc, ok = interfaceMap[networkDetails.SegmentId.Value]
-					case *corev1.InstanceInterfaceConfig_Vpc:
-						usesVpcSelection = true
-						if interfaceConfig.Device != nil {
-							ifc, ok = interfaceMap[deviceInstanceId]
-						} else if networkDetails.Vpc != nil && networkDetails.Vpc.VpcId != nil {
-							ifc, ok = interfaceMap["vpc-"+networkDetails.Vpc.VpcId.Value]
-						}
+				key := siteInterfaceKey(interfaceConfig)
+				ifc, ok := interfaceMap[key]
+				// Match an Interface stored without a virtual function ID only when it and this
+				// config are the only unmatched virtual functions on their device or VPC Prefix,
+				// and leave an ambiguous pair for a later inventory.
+				unassignedKey := siteUnassignedFunctionKey(interfaceConfig)
+				if !ok && unassignedKeyCounts[unassignedKey] > 0 {
+					if unassignedKeyCounts[unassignedKey] > 1 || siteUnmatchedFunctionCounts[unassignedKey] > 1 {
+						continue
 					}
-				} else {
-					if interfaceConfig.NetworkSegmentId != nil {
-						ifc, ok = interfaceMap[interfaceConfig.NetworkSegmentId.Value]
-					}
+					ifc, ok = interfaceMap[unassignedKey]
 				}
-
 				if !ok {
-					continue
+					// Recovery needs a key that identifies this Interface alone. Device-less
+					// Interfaces selecting the same VPC share one.
+					if key == "" || siteInterfaceKeyCounts[key] > 1 {
+						continue
+					}
+					recovered, rerr := mi.createOrUpdateInterfaceFromSite(ctx, site, instance, interfaceConfig)
+					if rerr != nil {
+						slogger.Error().Err(rerr).Int("Interface Index", idx).Msg("failed to recover Interface from Site inventory")
+						continue
+					}
+					if recovered == nil {
+						continue
+					}
+					ifc = recovered
+					interfaceMap[key] = ifc
 				}
 
 				// Config and status interface indices are aligned by Core. A partial
@@ -708,16 +788,24 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				}
 			} else {
 				// Construct a map of InfiniBand Interface ID to InfiniBand Interface
-				// using the InfiniBand Partition ID, device and device Instance
-				// as the key
-				ibifcKey := fmt.Sprintf("%s-%s-%d", *ibifc.InfiniBandPartition.ControllerIBPartitionID, ibifc.Device, ibifc.DeviceInstance)
+				// using the InfiniBand Partition ID, device, device Instance and
+				// function type as the key
+				ibifcKey := getInfiniBandInterfaceKey(ibifc.InfiniBandPartition.ControllerIBPartitionID.String(), ibifc.Device, ibifc.DeviceInstance, ibifc.IsPhysical)
 				infiniBandInterfaceMap[ibifcKey] = &curIbIfc
 			}
 		}
 
 		isInfiniBandConfigStatusEmpty := true
 		isInfiniBandConfigSynced := false
-		if controllerInstance.Config.Infiniband != nil && controllerInstance.Status.Infiniband != nil {
+		// Keys the Site reports that no live row represents. A Deleting row with one of these keys
+		// is kept, since the Site has not dropped that InfiniBand Interface yet.
+		ibReportedWithoutLiveRow := map[string]bool{}
+		// Status can be absent when the Instance reports only InfiniBand config.
+		if controllerInstance.Config.Infiniband != nil && controllerInstance.GetStatus().GetInfiniband() != nil {
+			// Set once for the whole config. Deriving it per Interface would leave it false when every
+			// reported Interface is skipped, so a Deleting row would never retire.
+			isInfiniBandConfigSynced = controllerInstance.Status.Infiniband.ConfigsSynced == corev1.SyncState_SYNCED
+
 			for idx, interfaceConfig := range controllerInstance.Config.Infiniband.IbInterfaces {
 
 				// If the InfiniBand Config as well as Status is not empty, set the flag to false
@@ -730,10 +818,21 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				}
 
 				// Get the InfiniBand Interface from the map
-				ibifcKey := fmt.Sprintf("%s-%s-%d", interfaceConfig.IbPartitionId.Value, interfaceConfig.Device, interfaceConfig.DeviceInstance)
+				// A missing Partition ID reaches the recovery validation below instead of panicking.
+				ibifcKey := getInfiniBandInterfaceKey(interfaceConfig.GetIbPartitionId().GetValue(), interfaceConfig.GetDevice(), int(interfaceConfig.GetDeviceInstance()),
+					interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION)
 				ibifc, ok := infiniBandInterfaceMap[ibifcKey]
 				if !ok {
-					continue
+					recovered, rerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, site, instance, interfaceConfig)
+					if rerr != nil {
+						slogger.Error().Err(rerr).Int("InfiniBand Interface Index", idx).Msg("failed to recover InfiniBand Interface from Site inventory")
+					}
+					if recovered == nil {
+						ibReportedWithoutLiveRow[ibifcKey] = true
+						continue
+					}
+					ibifc = recovered
+					infiniBandInterfaceMap[ibifcKey] = ibifc
 				}
 
 				if idx >= len(controllerInstance.Status.Infiniband.IbInterfaces) {
@@ -754,16 +853,12 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					}
 
 					var status *string
-					if controllerInstance.Status.Infiniband.ConfigsSynced == corev1.SyncState_SYNCED {
-						// If the InfiniBand Config is synced
-						isInfiniBandConfigSynced = true
-						if ibifc.Status != cdbm.InfiniBandInterfaceStatusReady {
-							// If the InfiniBand Interface is not in Ready state, set the status to Ready
-							status = cwutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady)
-						}
+					if isInfiniBandConfigSynced && ibifc.Status != cdbm.InfiniBandInterfaceStatusReady {
+						// If the InfiniBand Interface is not in Ready state, set the status to Ready
+						status = cwutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady)
 					}
 
-					if guid == nil && status == nil {
+					if physicalGUID == nil && guid == nil && status == nil {
 						continue
 					}
 
@@ -789,6 +884,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			for _, ibifc := range deletingInfiniBandInterfaces {
 				if site.IsTimeWithinStaleInventoryThreshold(ibifc.Updated) {
 					// If the InfiniBand Interface was modified within stale inventory threshold, defer to next inventory update
+					continue
+				}
+				if ibifc.InfiniBandPartition != nil && ibifc.InfiniBandPartition.ControllerIBPartitionID != nil &&
+					ibReportedWithoutLiveRow[getInfiniBandInterfaceKey(ibifc.InfiniBandPartition.ControllerIBPartitionID.String(), ibifc.Device, ibifc.DeviceInstance, ibifc.IsPhysical)] {
 					continue
 				}
 				// Continue with deletion
@@ -831,6 +930,9 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 		isSpectrumXConfigSynced := false
 		reportedSxaKeys := map[string]bool{}
 		if controllerInstance.Config.Spxconfig != nil && controllerInstance.Status.SpxStatus != nil {
+			// Set once for the whole config. Deriving it per attachment would leave it false when
+			// every reported attachment is skipped, so a Deleting row would never retire.
+			isSpectrumXConfigSynced = controllerInstance.Status.SpxStatus.ConfigsSynced == corev1.SyncState_SYNCED
 			for idx, attachmentConfig := range controllerInstance.Config.Spxconfig.SpxAttachments {
 				// If the SpectrumX Config as well as Status is not empty, set the flag to false
 				isSpectrumXConfigStatusEmpty = false
@@ -852,7 +954,15 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 				sxa, ok := spectrumXAttachmentMap[sxaKey]
 				if !ok {
-					continue
+					recovered, rerr := mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, site, instance, attachmentConfig)
+					if rerr != nil {
+						slogger.Error().Err(rerr).Int("SpectrumX Attachment Index", idx).Msg("failed to recover SpectrumX Attachment from Site inventory")
+					}
+					if recovered == nil {
+						continue
+					}
+					sxa = recovered
+					spectrumXAttachmentMap[sxaKey] = sxa
 				}
 
 				// Config and status attachment indices are aligned by Core. A partial
@@ -917,11 +1027,8 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				}
 
 				var status *string
-				if controllerInstance.Status.SpxStatus.ConfigsSynced == corev1.SyncState_SYNCED {
-					isSpectrumXConfigSynced = true
-					if sxa.Status != cdbm.SpectrumXAttachmentStatusReady {
-						status = cwutil.GetPtr(cdbm.SpectrumXAttachmentStatusReady)
-					}
+				if isSpectrumXConfigSynced && sxa.Status != cdbm.SpectrumXAttachmentStatusReady {
+					status = cwutil.GetPtr(cdbm.SpectrumXAttachmentStatusReady)
 				}
 
 				if macAddress == nil && ipAddress == nil && virtualFunctionID == nil && bridgeName == nil && ovnNetworkName == nil && status == nil && !clearOvnNetworkName {
@@ -1121,6 +1228,13 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 		isNVLinkConfigSynced := false
 		reportedWithoutLiveRow := map[nvLinkBinding]bool{}
 		if controllerInstance.Config.Nvlink != nil {
+			// Status can be absent when the Instance reports only NVLink config.
+			nvLinkStatus := controllerInstance.GetStatus().GetNvlink()
+			// Set once for the whole config. Deriving it per GPU would leave it false when every
+			// reported GPU is skipped, so a Deleting row would never retire. SYNCED is the enum's
+			// zero value, so a missing status must not count as the Site confirming the config.
+			isNVLinkConfigSynced = nvLinkStatus != nil && nvLinkStatus.GetConfigsSynced() == corev1.SyncState_SYNCED
+
 			// Check an update DB cache for each NVLink Interface based on the GPU Config and Status
 			configStatusMismatch := false
 			for idx, nvLinkGpuConfig := range controllerInstance.Config.Nvlink.GpuConfigs {
@@ -1135,8 +1249,16 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				nvlifcKey := nvLinkBinding{nvLinkGpuConfig.LogicalPartitionId.GetValue(), int(nvLinkGpuConfig.DeviceInstance)}
 				nvlifc, ok := nvLinkInterfaceMap[nvlifcKey]
 				if !ok {
-					reportedWithoutLiveRow[nvlifcKey] = true
-					continue
+					recovered, rerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, site, instance, nvLinkGpuConfig)
+					if rerr != nil {
+						slogger.Error().Err(rerr).Int("Index", idx).Msg("failed to recover NVLink Interface from Site inventory")
+					}
+					if recovered == nil {
+						reportedWithoutLiveRow[nvlifcKey] = true
+						continue
+					}
+					nvlifc = recovered
+					nvLinkInterfaceMap[nvlifcKey] = nvlifc
 				}
 
 				if configStatusMismatch {
@@ -1144,14 +1266,14 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 
-				if controllerInstance.Status.Nvlink == nil || len(controllerInstance.Status.Nvlink.GpuStatuses) == 0 || (len(controllerInstance.Config.Nvlink.GpuConfigs) != len(controllerInstance.Status.Nvlink.GpuStatuses)) {
+				if len(nvLinkStatus.GetGpuStatuses()) == 0 || len(controllerInstance.Config.Nvlink.GpuConfigs) != len(nvLinkStatus.GetGpuStatuses()) {
 					configStatusMismatch = true
 					// We cannot reliably determine which NVLink Interface to update based on the index, so we skip updating
-					logger.Warn().Msgf("NVLink GPU Status entry count: %d, does not match GPU Config entry count: %d", len(controllerInstance.Status.Nvlink.GpuStatuses), len(controllerInstance.Config.Nvlink.GpuConfigs))
+					logger.Warn().Msgf("NVLink GPU Status entry count: %d, does not match GPU Config entry count: %d", len(nvLinkStatus.GetGpuStatuses()), len(controllerInstance.Config.Nvlink.GpuConfigs))
 					continue
 				}
 
-				nvLinkGpuStatus := controllerInstance.Status.Nvlink.GpuStatuses[idx]
+				nvLinkGpuStatus := nvLinkStatus.GpuStatuses[idx]
 
 				if nvLinkGpuStatus == nil {
 					logger.Warn().Int("Index", idx).Msg("NVLink GPU Status is nil, skipping update")
@@ -1183,15 +1305,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				}
 
 				var status *string
-				if controllerInstance.Status.Nvlink.ConfigsSynced == corev1.SyncState_SYNCED {
-					isNVLinkConfigSynced = true
-
-					// If the NVLink Interface is not in Ready state, set the status to Ready
-					if nvlifc.Status != cdbm.NVLinkInterfaceStatusReady {
-						status = cwutil.GetPtr(cdbm.NVLinkInterfaceStatusReady)
-						needsUpdate = true
-					}
-
+				// If the NVLink Interface is not in Ready state, set the status to Ready
+				if isNVLinkConfigSynced && nvlifc.Status != cdbm.NVLinkInterfaceStatusReady {
+					status = cwutil.GetPtr(cdbm.NVLinkInterfaceStatusReady)
+					needsUpdate = true
 				}
 
 				if !needsUpdate {
@@ -1565,6 +1682,751 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 	})
 }
 
+// createOrUpdateInfiniBandInterfaceFromSite recovers an InfiniBand Interface the Site reports
+// for an existing Instance. Its InfiniBand Partition must exist on the Instance's Site and belong
+// to its Tenant, in any status, since the Site can report an Interface before Partition inventory
+// promotes a Pending Partition. Returns nil when skipped.
+func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
+	ctx context.Context,
+	site *cdbm.Site,
+	instance *cdbm.Instance,
+	interfaceConfig *corev1.InstanceIBInterfaceConfig,
+) (*cdbm.InfiniBandInterface, error) {
+	logger := log.With().
+		Str("Activity", "UpdateInstancesInDB").
+		Str("Site ID", site.ID.String()).
+		Str("Instance ID", instance.ID.String()).
+		Logger()
+
+	// The Site names Partitions by Controller IB Partition ID, which is resolved below.
+	controllerPartitionID, err := uuid.Parse(interfaceConfig.GetIbPartitionId().GetValue())
+	if err != nil {
+		logger.Warn().Msgf("unable to recover InfiniBand Interface: failed to parse InfiniBand Partition ID, not a valid UUID %s", interfaceConfig.GetIbPartitionId().GetValue())
+		return nil, nil
+	}
+
+	input := cdbm.InfiniBandInterfaceCreateInput{
+		InstanceID:     instance.ID,
+		SiteID:         site.ID,
+		Device:         interfaceConfig.GetDevice(),
+		Vendor:         interfaceConfig.Vendor,
+		DeviceInstance: int(interfaceConfig.GetDeviceInstance()),
+		IsPhysical:     interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+		Status:         cdbm.InfiniBandInterfaceStatusPending,
+	}
+	if !input.IsPhysical && interfaceConfig.VirtualFunctionId != nil {
+		input.VirtualFunctionID = cwutil.GetPtr(int(interfaceConfig.GetVirtualFunctionId()))
+	}
+
+	logger = logger.With().
+		Str("Controller IB Partition ID", controllerPartitionID.String()).
+		Str("Device", input.Device).
+		Int("Device Instance", input.DeviceInstance).
+		Logger()
+
+	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.InfiniBandInterface, error) {
+		// Instance updates write the Instance before changing its InfiniBand Interfaces. Taking
+		// the same row lock keeps recovery from racing an update and serializes recoveries.
+		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
+		if lockErr != nil {
+			if lockErr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover InfiniBand Interface: Instance was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to lock Instance, DB error: %w", lockErr)
+		}
+		if lockedInstance.SiteID != site.ID {
+			logger.Warn().Msg("unable to recover InfiniBand Interface: Instance belongs to a different Site")
+			return nil, nil
+		}
+
+		partitions, _, perr := cdbm.NewInfiniBandPartitionDAO(mi.dbSession).GetAll(ctx, tx, cdbm.InfiniBandPartitionFilterInput{
+			ControllerIBPartitionIDs: []uuid.UUID{controllerPartitionID},
+			SiteIDs:                  []uuid.UUID{site.ID},
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+		if perr != nil {
+			return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to retrieve InfiniBand Partition, DB error: %w", perr)
+		}
+		if len(partitions) == 0 {
+			// The InfiniBand Partition inventory activity creates a missing Partition, so retry next inventory.
+			logger.Warn().Msg("unable to recover InfiniBand Interface: no InfiniBand Partition was found for Controller IB Partition ID")
+			return nil, nil
+		}
+		partition := &partitions[0]
+		if partition.TenantID != lockedInstance.TenantID {
+			logger.Warn().Msg("unable to recover InfiniBand Interface: InfiniBand Partition belongs to a different Tenant")
+			return nil, nil
+		}
+		input.InfiniBandPartitionID = partition.ID
+
+		ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(mi.dbSession)
+		ibifcs, _, serr := ibifcDAO.GetAll(ctx, tx, cdbm.InfiniBandInterfaceFilterInput{
+			InstanceIDs:            []uuid.UUID{instance.ID},
+			InfiniBandPartitionIDs: []uuid.UUID{input.InfiniBandPartitionID},
+			Devices:                []string{input.Device},
+			IsPhysical:             &input.IsPhysical,
+			IncludeDeleted:         true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to retrieve InfiniBand Interfaces, DB error: %w", serr)
+		}
+
+		// A non-Deleting active row takes precedence over a Deleting duplicate of the same identity.
+		var active, deleted *cdbm.InfiniBandInterface
+		for i := range ibifcs {
+			ibifc := &ibifcs[i]
+			// The filter has no device instance, so compare it here.
+			if ibifc.DeviceInstance != input.DeviceInstance {
+				continue
+			}
+			// Core reports no virtual function ID, while REST-created virtual Interfaces store one,
+			// so compare it only when the Site reports it.
+			if input.VirtualFunctionID != nil && !util.PtrsEqual(ibifc.VirtualFunctionID, input.VirtualFunctionID) {
+				continue
+			}
+			if ibifc.Deleted == nil {
+				if active == nil || active.Status == cdbm.InfiniBandInterfaceStatusDeleting {
+					active = ibifc
+				}
+				continue
+			}
+			if deleted == nil || ibifc.Deleted.After(*deleted.Deleted) {
+				deleted = ibifc
+			}
+		}
+		// Until the Site applies an update, its config still lists the InfiniBand Interface the
+		// update is removing. Returning that row would let the caller flip it back to Ready.
+		// Interfaces with another identity on the same Instance do not block recovery.
+		if active != nil && active.Status == cdbm.InfiniBandInterfaceStatusDeleting {
+			logger.Info().Msg("not recovering InfiniBand Interface because an Instance update is removing it")
+			return nil, nil
+		}
+		if active != nil {
+			return active, nil
+		}
+		if deleted != nil {
+			if site.IsTimeWithinStaleInventoryThreshold(*deleted.Deleted) {
+				logger.Info().Msg("not undeleting InfiniBand Interface yet because it was deleted within the inventory staleness window")
+				return nil, nil
+			}
+			// Inventory refills the GUIDs from the Site's current status. Vendor is not part of the
+			// identity, so it takes the reported value or is cleared when the Site omits it.
+			_, clearErr := ibifcDAO.Clear(ctx, tx, cdbm.InfiniBandInterfaceClearInput{
+				InfiniBandInterfaceID: deleted.ID,
+				Vendor:                input.Vendor == nil,
+				PhysicalGUID:          true,
+				GUID:                  true,
+				Deleted:               true,
+			})
+			if clearErr != nil {
+				return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to undelete InfiniBand Interface, DB error: %w", clearErr)
+			}
+			// Inventory deletes InfiniBand Interfaces from Deleting, which would queue the row for deletion again.
+			restored, updateErr := ibifcDAO.Update(ctx, tx, cdbm.InfiniBandInterfaceUpdateInput{
+				InfiniBandInterfaceID: deleted.ID,
+				Vendor:                input.Vendor,
+				Status:                cwutil.GetPtr(cdbm.InfiniBandInterfaceStatusPending),
+			})
+			if updateErr != nil {
+				return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to reset InfiniBand Interface status, DB error: %w", updateErr)
+			}
+			logger.Info().Str("InfiniBand Interface ID", restored.ID.String()).Msg("undeleted InfiniBand Interface from Site inventory")
+			return restored, nil
+		}
+
+		input.CreatedBy = lockedInstance.CreatedBy
+		created, createErr := ibifcDAO.Create(ctx, tx, input)
+		if createErr != nil {
+			return nil, fmt.Errorf("unable to recover InfiniBand Interface: failed to create InfiniBand Interface, DB error: %w", createErr)
+		}
+		logger.Info().Str("InfiniBand Interface ID", created.ID.String()).Msg("created InfiniBand Interface from Site inventory")
+		return created, nil
+	})
+}
+
+// createOrUpdateInterfaceFromSite recovers an Interface the Site reports for an existing
+// Instance. The Interface's Subnet, VPC Prefix, or VPC must belong to the Instance's Site.
+// A Subnet must also belong to the Instance's Tenant and VPC, while a VPC Prefix or VPC may
+// belong to another Tenant, as REST allows for cross-Tenant Interfaces. Returns nil when skipped.
+func (mi ManageInstance) createOrUpdateInterfaceFromSite(
+	ctx context.Context,
+	site *cdbm.Site,
+	instance *cdbm.Instance,
+	interfaceConfig *corev1.InstanceInterfaceConfig,
+) (*cdbm.Interface, error) {
+	logger := log.With().
+		Str("Activity", "UpdateInstancesInDB").
+		Str("Site ID", site.ID.String()).
+		Str("Instance ID", instance.ID.String()).
+		Logger()
+
+	// REST never sends an IPv6 interface configuration, so it cannot persist one.
+	if interfaceConfig.GetIpv6InterfaceConfig() != nil {
+		logger.Warn().Msg("unable to recover Interface: IPv6 interface configuration is not supported")
+		return nil, nil
+	}
+
+	input := cdbm.InterfaceCreateInput{
+		InstanceID:         instance.ID,
+		IsPhysical:         interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+		RequestedIpAddress: interfaceConfig.IpAddress,
+		Status:             cdbm.InterfaceStatusPending,
+	}
+	if interfaceConfig.Device != nil {
+		input.Device = interfaceConfig.Device
+		input.DeviceInstance = cwutil.GetPtr(int(interfaceConfig.GetDeviceInstance()))
+	}
+	if !input.IsPhysical && interfaceConfig.VirtualFunctionId != nil {
+		input.VirtualFunctionID = cwutil.GetPtr(int(interfaceConfig.GetVirtualFunctionId()))
+	}
+	if interfaceConfig.GetRoutingProfile() != nil {
+		input.InlineRoutingProfile = &cdbm.InterfaceInlineRoutingProfile{}
+		input.InlineRoutingProfile.FromProto(interfaceConfig.GetRoutingProfile())
+	}
+
+	// The Site names Subnets by Network Segment ID and VPCs by Controller VPC ID, which are
+	// resolved below. VPC Prefix IDs are shared with the Site.
+	var segmentID, controllerVpcID *uuid.UUID
+	parseID := func(name, value string) (*uuid.UUID, bool) {
+		id, err := uuid.Parse(value)
+		if err != nil {
+			logger.Warn().Msgf("unable to recover Interface: failed to parse %s, not a valid UUID %s", name, value)
+			return nil, false
+		}
+		return &id, true
+	}
+	var parsed bool
+	switch networkDetails := interfaceConfig.GetNetworkDetails().(type) {
+	case *corev1.InstanceInterfaceConfig_SegmentId:
+		segmentID, parsed = parseID("Segment ID", networkDetails.SegmentId.GetValue())
+	case *corev1.InstanceInterfaceConfig_VpcPrefixId:
+		input.VpcPrefixID, parsed = parseID("VPC Prefix ID", networkDetails.VpcPrefixId.GetValue())
+	case *corev1.InstanceInterfaceConfig_Vpc:
+		controllerVpcID, parsed = parseID("VPC ID", networkDetails.Vpc.GetVpcId().GetValue())
+		var familyMode cdbm.InterfaceVpcIPFamilyMode
+		switch networkDetails.Vpc.GetFamilyMode() {
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv4Only
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV6_ONLY:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeIPv6Only
+		case corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK:
+			familyMode = cdbm.InterfaceVpcIPFamilyModeDualStack
+		default:
+			logger.Warn().Msgf("unable to recover Interface: unsupported VPC IP family mode %s", networkDetails.Vpc.GetFamilyMode())
+			return nil, nil
+		}
+		input.VpcIPFamilyMode = &familyMode
+	case nil:
+		// Older Site Controllers report Subnet Interfaces only through the legacy field.
+		segmentID, parsed = parseID("Network Segment ID", interfaceConfig.GetNetworkSegmentId().GetValue())
+	}
+	if !parsed {
+		return nil, nil
+	}
+
+	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.Interface, error) {
+		// Instance updates write the Instance before changing its Interfaces. Taking the same
+		// row lock keeps recovery from racing an update and serializes recoveries.
+		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
+		if lockErr != nil {
+			if lockErr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover Interface: Instance was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover Interface: failed to lock Instance, DB error: %w", lockErr)
+		}
+		if lockedInstance.SiteID != site.ID {
+			logger.Warn().Msg("unable to recover Interface: Instance belongs to a different Site")
+			return nil, nil
+		}
+		if lockedInstance.AutoNetwork {
+			logger.Warn().Msg("unable to recover Interface: Instance uses an automatic network, which REST stores without Interfaces")
+			return nil, nil
+		}
+
+		switch {
+		case segmentID != nil:
+			subnets, _, rerr := cdbm.NewSubnetDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SubnetFilterInput{
+				ControllerNetworkSegmentIDs: []uuid.UUID{*segmentID}, SiteIDs: []uuid.UUID{site.ID},
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+			if rerr != nil {
+				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve Subnet, DB error: %w", rerr)
+			}
+			if len(subnets) == 0 {
+				// The Subnet inventory activity creates a missing Subnet, so retry next inventory.
+				logger.Warn().Msgf("unable to recover Interface: no Subnet was found for Segment ID: %s", segmentID)
+				return nil, nil
+			}
+			if subnets[0].TenantID != lockedInstance.TenantID || subnets[0].VpcID != lockedInstance.VpcID {
+				logger.Warn().Msgf("unable to recover Interface: Subnet for Segment %s differs in Tenant or VPC from Instance", segmentID)
+				return nil, nil
+			}
+			input.SubnetID = &subnets[0].ID
+		case input.VpcPrefixID != nil:
+			vpcPrefix, rerr := cdbm.NewVpcPrefixDAO(mi.dbSession).GetByID(ctx, tx, *input.VpcPrefixID, nil)
+			if rerr != nil {
+				if rerr == cdb.ErrDoesNotExist {
+					logger.Warn().Msgf("unable to recover Interface: no VPC Prefix was found for ID: %s", input.VpcPrefixID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve VPC Prefix, DB error: %w", rerr)
+			}
+			if vpcPrefix.SiteID != site.ID {
+				logger.Warn().Msgf("unable to recover Interface: VPC Prefix %s belongs to a different Site", input.VpcPrefixID)
+				return nil, nil
+			}
+		default:
+			vpcs, _, rerr := cdbm.NewVpcDAO(mi.dbSession).GetAll(ctx, tx, cdbm.VpcFilterInput{
+				ControllerVpcIDs: []uuid.UUID{*controllerVpcID}, SiteIDs: []uuid.UUID{site.ID},
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+			if rerr != nil {
+				return nil, fmt.Errorf("unable to recover Interface: failed to retrieve VPC, DB error: %w", rerr)
+			}
+			if len(vpcs) == 0 {
+				// The VPC inventory activity creates a missing VPC, so retry next inventory.
+				logger.Warn().Msgf("unable to recover Interface: no VPC was found for Controller ID: %s", controllerVpcID)
+				return nil, nil
+			}
+			if vpcs[0].IsCreationPendingOrRejected() {
+				logger.Warn().Msgf("unable to recover Interface: VPC creation for Controller ID %s does not establish ownership of the Site VPC", controllerVpcID)
+				return nil, nil
+			}
+			input.VpcID = &vpcs[0].ID
+		}
+
+		// Subnet Interfaces match by Subnet alone, so only those rows are loaded for them.
+		interfaceDAO := cdbm.NewInterfaceDAO(mi.dbSession)
+		interfaces, _, serr := interfaceDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{
+			InstanceIDs:    []uuid.UUID{instance.ID},
+			SubnetID:       input.SubnetID,
+			IncludeDeleted: true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover Interface: failed to retrieve Interfaces, DB error: %w", serr)
+		}
+
+		// Like siteInterfaceKey, identify Subnet and device-less VPC selection Interfaces by their
+		// network alone. Inventory also stores the device and virtual function ID the Site reports,
+		// so compare those only when the Site config sets them.
+		var active, deleted *cdbm.Interface
+		// REST stores a device-less virtual function without the ID Core allocates.
+		var unassigned []*cdbm.Interface
+		for i := range interfaces {
+			ifc := &interfaces[i]
+			if !util.PtrsEqual(ifc.SubnetID, input.SubnetID) || !util.PtrsEqual(ifc.VpcID, input.VpcID) {
+				continue
+			}
+			// A VPC selection also stores its resolved VPC Prefix, so only a VPC Prefix Interface
+			// is identified by it.
+			if input.VpcPrefixID != nil && !util.PtrsEqual(ifc.VpcPrefixID, input.VpcPrefixID) {
+				continue
+			}
+			if input.SubnetID == nil && (input.VpcID == nil || input.Device != nil) {
+				if input.Device != nil && (!util.PtrsEqual(ifc.Device, input.Device) || !util.PtrsEqual(ifc.DeviceInstance, input.DeviceInstance)) {
+					continue
+				}
+				if ifc.IsPhysical != input.IsPhysical {
+					continue
+				}
+				if input.VirtualFunctionID != nil && !util.PtrsEqual(ifc.VirtualFunctionID, input.VirtualFunctionID) {
+					if ifc.VirtualFunctionID == nil && ifc.Deleted == nil {
+						unassigned = append(unassigned, ifc)
+					}
+					continue
+				}
+			}
+			if ifc.Deleted == nil {
+				// Prefer an active entry an Instance update is not removing.
+				if active == nil || active.Status == cdbm.InterfaceStatusDeleting {
+					active = ifc
+				}
+				continue
+			}
+			if deleted == nil || ifc.Deleted.After(*deleted.Deleted) {
+				deleted = ifc
+			}
+		}
+		if active != nil {
+			// Until the Site applies an update, its config still lists the Interface the update
+			// is removing. Reconciling it would move the entry back to Ready.
+			if active.Status == cdbm.InterfaceStatusDeleting {
+				logger.Info().Str("Interface ID", active.ID.String()).Msg("not recovering Interface because an Instance update is removing it")
+				return nil, nil
+			}
+			return active, nil
+		}
+		reusable := slices.DeleteFunc(slices.Clone(unassigned), func(ifc *cdbm.Interface) bool {
+			return ifc.Status == cdbm.InterfaceStatusDeleting
+		})
+		switch {
+		case len(reusable) > 1:
+			logger.Warn().Msg("unable to recover Interface: more than one Interface without a virtual function ID could be this one")
+			return nil, nil
+		case len(reusable) == 1:
+			updated, updateErr := interfaceDAO.Update(ctx, tx, cdbm.InterfaceUpdateInput{
+				InterfaceID:       reusable[0].ID,
+				VirtualFunctionID: input.VirtualFunctionID,
+			})
+			if updateErr != nil {
+				return nil, fmt.Errorf("unable to recover Interface: failed to set virtual function ID, DB error: %w", updateErr)
+			}
+			return updated, nil
+		case len(unassigned) > 0:
+			logger.Info().Str("Interface ID", unassigned[0].ID.String()).Msg("not recovering Interface because an Instance update is removing it")
+			return nil, nil
+		}
+		if deleted != nil {
+			if site.IsTimeWithinStaleInventoryThreshold(*deleted.Deleted) {
+				logger.Info().Msg("not undeleting Interface yet because it was deleted within the inventory staleness window")
+				return nil, nil
+			}
+			// Reset what the deleted entry last observed or was configured with, so it does not
+			// outlive the undelete when this pass does not reconcile the Interface's status. A VPC
+			// selection resolves its VPC Prefix again, while a VPC Prefix Interface is matched by it.
+			_, clearErr := interfaceDAO.Clear(ctx, tx, cdbm.InterfaceClearInput{
+				InterfaceID:          deleted.ID,
+				Deleted:              true,
+				VpcPrefixID:          input.VpcID != nil,
+				SecondaryVpcPrefixID: true,
+				MacAddress:           true,
+				Device:               input.Device == nil,
+				DeviceInstance:       input.DeviceInstance == nil,
+				VirtualFunctionID:    input.VirtualFunctionID == nil,
+				RequestedIpAddress:   input.RequestedIpAddress == nil,
+				InlineRoutingProfile: input.InlineRoutingProfile == nil,
+			})
+			if clearErr != nil {
+				return nil, fmt.Errorf("unable to recover Interface: failed to undelete Interface, DB error: %w", clearErr)
+			}
+			// Inventory deletes Interfaces from Deleting, which would queue the row for deletion again.
+			// Subnet and device-less VPC selection matches ignore the function type, so write the
+			// reported one.
+			restored, updateErr := interfaceDAO.Update(ctx, tx, cdbm.InterfaceUpdateInput{
+				InterfaceID:          deleted.ID,
+				Status:               cwutil.GetPtr(cdbm.InterfaceStatusPending),
+				VpcIPFamilyMode:      input.VpcIPFamilyMode,
+				Device:               input.Device,
+				DeviceInstance:       input.DeviceInstance,
+				IsPhysical:           &input.IsPhysical,
+				VirtualFunctionID:    input.VirtualFunctionID,
+				RequestedIpAddress:   input.RequestedIpAddress,
+				InlineRoutingProfile: input.InlineRoutingProfile,
+				IpAddresses:          []string{},
+				IPPrefixes:           []string{},
+			})
+			if updateErr != nil {
+				return nil, fmt.Errorf("unable to recover Interface: failed to reset Interface status, DB error: %w", updateErr)
+			}
+			logger.Info().Str("Interface ID", restored.ID.String()).Msg("undeleted Interface from Site inventory")
+			return restored, nil
+		}
+
+		input.CreatedBy = lockedInstance.CreatedBy
+		created, createErr := interfaceDAO.Create(ctx, tx, input)
+		if createErr != nil {
+			return nil, fmt.Errorf("unable to recover Interface: failed to create Interface, DB error: %w", createErr)
+		}
+		logger.Info().Str("Interface ID", created.ID.String()).Msg("created Interface from Site inventory")
+		return created, nil
+	})
+}
+
+// createOrUpdateSpectrumXAttachmentFromSite recovers a SpectrumX Attachment the Site reports
+// for an existing Instance. Its SpectrumX Partition must exist on the Instance's Site and belong
+// to its Tenant, in any status, since the Site can report an attachment before Partition
+// inventory promotes a Pending Partition. Returns nil when skipped.
+func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
+	ctx context.Context,
+	site *cdbm.Site,
+	instance *cdbm.Instance,
+	attachmentConfig *corev1.InstanceSpxAttachment,
+) (*cdbm.SpectrumXAttachment, error) {
+	logger := log.With().
+		Str("Activity", "UpdateInstancesInDB").
+		Str("Site ID", site.ID.String()).
+		Str("Instance ID", instance.ID.String()).
+		Logger()
+
+	// SpectrumX Partition IDs are shared with the Site.
+	_, err := uuid.Parse(attachmentConfig.GetSpxPartitionId().GetValue())
+	if err != nil {
+		logger.Warn().Msgf("unable to recover SpectrumX Attachment: failed to parse SpectrumX Partition ID, not a valid UUID %s", attachmentConfig.GetSpxPartitionId().GetValue())
+		return nil, nil
+	}
+	reported := cdbm.SpectrumXAttachment{}
+	reported.FromProto(attachmentConfig)
+	if reported.AttachmentType == "" {
+		logger.Warn().Msgf("unable to recover SpectrumX Attachment: unsupported attachment type %s", attachmentConfig.GetAttachmentType())
+		return nil, nil
+	}
+
+	logger = logger.With().
+		Str("SpectrumX Partition ID", reported.SpectrumXPartitionID.String()).
+		Str("Device", reported.Device).
+		Int("Device Instance", reported.DeviceInstance).
+		Str("Attachment Type", string(reported.AttachmentType)).
+		Logger()
+
+	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.SpectrumXAttachment, error) {
+		// Instance updates write the Instance before changing its SpectrumX Attachments. Taking
+		// the same row lock keeps recovery from racing an update and serializes recoveries.
+		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
+		if lockErr != nil {
+			if lockErr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover SpectrumX Attachment: Instance was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to lock Instance, DB error: %w", lockErr)
+		}
+		if lockedInstance.SiteID != site.ID {
+			logger.Warn().Msg("unable to recover SpectrumX Attachment: Instance belongs to a different Site")
+			return nil, nil
+		}
+
+		partition, perr := cdbm.NewSpectrumXPartitionDAO(mi.dbSession).Get(ctx, tx, reported.SpectrumXPartitionID, nil)
+		if perr != nil {
+			if perr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover SpectrumX Attachment: SpectrumX Partition was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to retrieve SpectrumX Partition, DB error: %w", perr)
+		}
+		if partition.SiteID != site.ID || partition.TenantID != lockedInstance.TenantID {
+			logger.Warn().Msg("unable to recover SpectrumX Attachment: SpectrumX Partition ownership or Site differs from Instance")
+			return nil, nil
+		}
+
+		sxaDAO := cdbm.NewSpectrumXAttachmentDAO(mi.dbSession)
+		sxas, _, serr := sxaDAO.GetAll(ctx, tx, cdbm.SpectrumXAttachmentFilterInput{
+			InstanceIDs:           []uuid.UUID{instance.ID},
+			SpectrumXPartitionIDs: []uuid.UUID{partition.ID},
+			Devices:               []string{reported.Device},
+			AttachmentTypes:       []string{string(reported.AttachmentType)},
+			IncludeDeleted:        true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to retrieve SpectrumX Attachments, DB error: %w", serr)
+		}
+		// A non-Deleting active row takes precedence over a Deleting duplicate of the same identity.
+		var active, deleted *cdbm.SpectrumXAttachment
+		for i := range sxas {
+			sxa := &sxas[i]
+			// The filter has no device instance, so compare it here.
+			if sxa.DeviceInstance != reported.DeviceInstance {
+				continue
+			}
+			if sxa.Deleted == nil {
+				if active == nil || active.Status == cdbm.SpectrumXAttachmentStatusDeleting {
+					active = sxa
+				}
+				continue
+			}
+			if deleted == nil || sxa.Deleted.After(*deleted.Deleted) {
+				deleted = sxa
+			}
+		}
+		// Until the Site applies an update, its config still lists the SpectrumX Attachment the
+		// update is removing. Returning that row would let the caller flip it back to Ready.
+		// Attachments with another identity on the same Instance do not block recovery.
+		if active != nil && active.Status == cdbm.SpectrumXAttachmentStatusDeleting {
+			logger.Info().Msg("not recovering SpectrumX Attachment because an Instance update is removing it")
+			return nil, nil
+		}
+		if active != nil {
+			return active, nil
+		}
+		if deleted != nil {
+			if site.IsTimeWithinStaleInventoryThreshold(*deleted.Deleted) {
+				logger.Info().Msg("not undeleting SpectrumX Attachment yet because it was deleted within the inventory staleness window")
+				return nil, nil
+			}
+			// Inventory refills the Site-allocated MAC and IP addresses from the Site's status.
+			// The VF and OVS metadata are not part of the identity, so the old row can hold values
+			// the current config no longer has. They are taken from the reported config here,
+			// since the caller only reconciles them when a matching status entry exists, and a
+			// later Instance PATCH would otherwise send the stale values back to the Site.
+			_, clearErr := sxaDAO.Clear(ctx, tx, cdbm.SpectrumXAttachmentClearInput{
+				SpectrumXAttachmentID: deleted.ID,
+				VirtualFunctionID:     reported.VirtualFunctionID == nil,
+				MacAddress:            true,
+				IPAddress:             true,
+				OvnNetworkName:        reported.OvnNetworkName == nil,
+				Deleted:               true,
+			})
+			if clearErr != nil {
+				return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to undelete SpectrumX Attachment, DB error: %w", clearErr)
+			}
+			// Inventory deletes SpectrumX Attachments from Deleting, which would queue the row for deletion again.
+			restored, updateErr := sxaDAO.Update(ctx, tx, cdbm.SpectrumXAttachmentUpdateInput{
+				SpectrumXAttachmentID: deleted.ID,
+				VirtualFunctionID:     reported.VirtualFunctionID,
+				BridgeName:            reported.BridgeName,
+				OvnNetworkName:        reported.OvnNetworkName,
+				Status:                cwutil.GetPtr(cdbm.SpectrumXAttachmentStatusPending),
+			})
+			if updateErr != nil {
+				return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to reset SpectrumX Attachment status, DB error: %w", updateErr)
+			}
+			logger.Info().Str("SpectrumX Attachment ID", restored.ID.String()).Msg("undeleted SpectrumX Attachment from Site inventory")
+			return restored, nil
+		}
+
+		created, createErr := sxaDAO.Create(ctx, tx, cdbm.SpectrumXAttachmentCreateInput{
+			InstanceID:           instance.ID,
+			SiteID:               site.ID,
+			SpectrumXPartitionID: reported.SpectrumXPartitionID,
+			Device:               reported.Device,
+			DeviceInstance:       reported.DeviceInstance,
+			AttachmentType:       reported.AttachmentType,
+			VirtualFunctionID:    reported.VirtualFunctionID,
+			BridgeName:           reported.BridgeName,
+			OvnNetworkName:       reported.OvnNetworkName,
+			Status:               cdbm.SpectrumXAttachmentStatusPending,
+			CreatedBy:            lockedInstance.CreatedBy,
+		})
+		if createErr != nil {
+			return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to create SpectrumX Attachment, DB error: %w", createErr)
+		}
+		logger.Info().Str("SpectrumX Attachment ID", created.ID.String()).Msg("created SpectrumX Attachment from Site inventory")
+		return created, nil
+	})
+}
+
+// createOrUpdateNVLinkInterfaceFromSite recovers an NVLink Interface the Site reports for an
+// existing Instance. Its NVLink Logical Partition must exist on the Instance's Site and belong
+// to its Tenant, in any status, since the Site can report a GPU before Partition inventory
+// promotes a Pending Partition. Returns nil when skipped.
+func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
+	ctx context.Context,
+	site *cdbm.Site,
+	instance *cdbm.Instance,
+	gpuConfig *corev1.InstanceNVLinkGpuConfig,
+) (*cdbm.NVLinkInterface, error) {
+	logger := log.With().
+		Str("Activity", "UpdateInstancesInDB").
+		Str("Site ID", site.ID.String()).
+		Str("Instance ID", instance.ID.String()).
+		Logger()
+
+	// NVLink Logical Partition IDs are shared with the Site.
+	partitionID, err := uuid.Parse(gpuConfig.GetLogicalPartitionId().GetValue())
+	if err != nil {
+		logger.Warn().Msgf("unable to recover NVLink Interface: failed to parse NVLink Logical Partition ID, not a valid UUID %s", gpuConfig.GetLogicalPartitionId().GetValue())
+		return nil, nil
+	}
+	deviceInstance := int(gpuConfig.GetDeviceInstance())
+
+	logger = logger.With().
+		Str("NVLink Logical Partition ID", partitionID.String()).
+		Int("Device Instance", deviceInstance).
+		Logger()
+
+	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
+		// Instance updates write the Instance before changing its NVLink Interfaces. Taking the
+		// same row lock keeps recovery from racing an update and serializes recoveries.
+		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
+		if lockErr != nil {
+			if lockErr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover NVLink Interface: Instance was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to lock Instance, DB error: %w", lockErr)
+		}
+		if lockedInstance.SiteID != site.ID {
+			logger.Warn().Msg("unable to recover NVLink Interface: Instance belongs to a different Site")
+			return nil, nil
+		}
+
+		partition, perr := cdbm.NewNVLinkLogicalPartitionDAO(mi.dbSession).GetByID(ctx, tx, partitionID, nil)
+		if perr != nil {
+			if perr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover NVLink Interface: NVLink Logical Partition was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to retrieve NVLink Logical Partition, DB error: %w", perr)
+		}
+		if partition.SiteID != site.ID || partition.TenantID != lockedInstance.TenantID {
+			logger.Warn().Msg("unable to recover NVLink Interface: NVLink Logical Partition ownership or Site differs from Instance")
+			return nil, nil
+		}
+
+		nvlifcDAO := cdbm.NewNVLinkInterfaceDAO(mi.dbSession)
+		nvlifcs, _, serr := nvlifcDAO.GetAll(ctx, tx, cdbm.NVLinkInterfaceFilterInput{
+			InstanceIDs:               []uuid.UUID{instance.ID},
+			NVLinkLogicalPartitionIDs: []uuid.UUID{partitionID},
+			DeviceInstances:           []int{deviceInstance},
+			IncludeDeleted:            true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to retrieve NVLink Interfaces, DB error: %w", serr)
+		}
+		// A non-Deleting active row takes precedence over a Deleting duplicate of the same binding.
+		var active, deleted *cdbm.NVLinkInterface
+		for i := range nvlifcs {
+			nvlifc := &nvlifcs[i]
+			if nvlifc.Deleted == nil {
+				if active == nil || active.Status == cdbm.NVLinkInterfaceStatusDeleting {
+					active = nvlifc
+				}
+				continue
+			}
+			if deleted == nil || nvlifc.Deleted.After(*deleted.Deleted) {
+				deleted = nvlifc
+			}
+		}
+		// Until the Site applies an update, its config still lists the NVLink Interface the update
+		// is removing. Returning that row would let the caller flip it back to Ready. Interfaces
+		// with another binding on the same Instance do not block recovery.
+		if active != nil && active.Status == cdbm.NVLinkInterfaceStatusDeleting {
+			logger.Info().Msg("not recovering NVLink Interface because an Instance update is removing it")
+			return nil, nil
+		}
+		if active != nil {
+			return active, nil
+		}
+		if deleted != nil {
+			if site.IsTimeWithinStaleInventoryThreshold(*deleted.Deleted) {
+				logger.Info().Msg("not undeleting NVLink Interface yet because it was deleted within the inventory staleness window")
+				return nil, nil
+			}
+			// Inventory refills the GPU GUID and NVLink Domain from the Site's current status.
+			_, clearErr := nvlifcDAO.Clear(ctx, tx, cdbm.NVLinkInterfaceClearInput{
+				NVLinkInterfaceID: deleted.ID,
+				NVLinkDomainID:    true,
+				GpuGUID:           true,
+				Deleted:           true,
+			})
+			if clearErr != nil {
+				return nil, fmt.Errorf("unable to recover NVLink Interface: failed to undelete NVLink Interface, DB error: %w", clearErr)
+			}
+			// Inventory deletes NVLink Interfaces from Deleting, which would queue the row for deletion again.
+			restored, updateErr := nvlifcDAO.Update(ctx, tx, cdbm.NVLinkInterfaceUpdateInput{
+				NVLinkInterfaceID: deleted.ID,
+				Status:            cwutil.GetPtr(cdbm.NVLinkInterfaceStatusPending),
+			})
+			if updateErr != nil {
+				return nil, fmt.Errorf("unable to recover NVLink Interface: failed to reset NVLink Interface status, DB error: %w", updateErr)
+			}
+			logger.Info().Str("NVLink Interface ID", restored.ID.String()).Msg("undeleted NVLink Interface from Site inventory")
+			return restored, nil
+		}
+
+		created, createErr := nvlifcDAO.Create(ctx, tx, cdbm.NVLinkInterfaceCreateInput{
+			InstanceID:               instance.ID,
+			SiteID:                   site.ID,
+			NVLinkLogicalPartitionID: partitionID,
+			DeviceInstance:           deviceInstance,
+			Status:                   cdbm.NVLinkInterfaceStatusPending,
+			CreatedBy:                lockedInstance.CreatedBy,
+		})
+		if createErr != nil {
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to create NVLink Interface, DB error: %w", createErr)
+		}
+		logger.Info().Str("NVLink Interface ID", created.ID.String()).Msg("created NVLink Interface from Site inventory")
+		return created, nil
+	})
+}
+
 // deleteInstanceFromDB deletes an instance from the DB
 func (mi ManageInstance) deleteInstanceFromDB(ctx context.Context, tx *cdb.Tx, instance *cdbm.Instance, logger zerolog.Logger) error {
 	instanceDAO := cdbm.NewInstanceDAO(mi.dbSession)
@@ -1835,6 +2697,18 @@ func (mi ManageInstance) UpdateInstanceMetadata(ctx context.Context, siteID uuid
 
 	logger.Info().Msg("starting activity")
 
+	// Core stages Ethernet Interface updates in update_network_config_request while
+	// advancing ConfigVersion, so Config.Network still reports the old Interfaces until
+	// the state machine promotes them and advances NetworkConfigVersion without changing
+	// ConfigVersion. Defer metadata sync until Status.Network reports SYNCED so a delayed
+	// snapshot cannot pass IfVersionMatch and roll back the promoted Interfaces.
+	networkStatus := controllerInstance.GetStatus().GetNetwork()
+	if (networkStatus != nil && networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED) ||
+		(controllerInstance.GetConfig().GetNetwork() != nil && networkStatus == nil) {
+		logger.Info().Msg("deferring Instance metadata update while network configuration is unsynced")
+		return nil
+	}
+
 	instanceDAO := cdbm.NewInstanceDAO(mi.dbSession)
 	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, nil, false)
 	if err != nil {
@@ -1864,25 +2738,28 @@ func (mi ManageInstance) UpdateInstanceMetadata(ctx context.Context, siteID uuid
 		TaskQueue: queue.SiteTaskQueue,
 	}
 
-	// Prepare the config update request workflow object
+	config := controllerInstance.GetConfig()
+	if config == nil {
+		config = &corev1.InstanceConfig{}
+	}
+
+	var ifVersionMatch *string
+	if controllerInstance.GetConfigVersion() != "" {
+		ifVersionMatch = cwutil.GetPtr(controllerInstance.GetConfigVersion())
+	}
+
+	// Core replaces the entire InstanceConfig on UpdateInstanceConfig, so carry
+	// the reported config forward intact. IfVersionMatch prevents a delayed
+	// inventory snapshot from overwriting a newer config update.
 	updateInstanceRequest := &corev1.InstanceConfigUpdateRequest{
-		InstanceId: controllerInstance.GetId(),
+		InstanceId:     controllerInstance.GetId(),
+		IfVersionMatch: ifVersionMatch,
 		Metadata: &corev1.Metadata{
 			Name:        instance.Name,
 			Description: description,
 			Labels:      labels,
 		},
-		Config: &corev1.InstanceConfig{
-			Tenant: &corev1.TenantConfig{
-				TenantOrganizationId: controllerInstance.Config.GetTenant().GetTenantOrganizationId(),
-				TenantKeysetIds:      controllerInstance.Config.GetTenant().GetTenantKeysetIds(),
-			},
-			Os:                   controllerInstance.GetConfig().GetOs(),
-			Network:              controllerInstance.GetConfig().GetNetwork(),
-			Infiniband:           controllerInstance.GetConfig().GetInfiniband(),
-			Nvlink:               controllerInstance.GetConfig().GetNvlink(),
-			DpuExtensionServices: controllerInstance.GetConfig().GetDpuExtensionServices(),
-		},
+		Config: config,
 	}
 
 	// The error is only logged because it'll be retried on next inventory update

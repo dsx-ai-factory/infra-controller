@@ -123,6 +123,37 @@ impl OperationReference {
         }
     }
 
+    /// The canonical Redfish Task resource URI of this reference, from the Task
+    /// the BMC named or else the URI it polls when it lies under
+    /// `TaskService/Tasks` (stripping any trailing monitor segment such as
+    /// `/Monitor`).
+    pub fn redfish_task_uri(&self) -> Option<ODataId> {
+        let Self::RedfishTask { uri, task, .. } = self else {
+            return None;
+        };
+        task.iter().chain([uri]).find_map(|id| {
+            let raw = id.to_string();
+            let (prefix, rest) = raw.split_once("/Tasks/")?;
+            let task_id = rest
+                .split('/')
+                .next()
+                .filter(|segment| !segment.is_empty())?;
+            Some(ODataId::from(format!("{prefix}/Tasks/{task_id}")))
+        })
+    }
+
+    /// The Redfish Task id of this reference, from the Task the BMC named or
+    /// else the URI it polls, when either lies under `TaskService/Tasks`.
+    pub fn redfish_task_id(&self) -> Option<String> {
+        self.redfish_task_uri().and_then(|uri| {
+            uri.to_string()
+                .rsplit('/')
+                .next()
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_string)
+        })
+    }
+
     /// Encodes this reference into a persisted `task_id` string without losing
     /// Task Monitor URIs, secondary `task` URIs, or `retry_after_seconds`.
     ///

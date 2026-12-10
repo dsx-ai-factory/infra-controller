@@ -1372,6 +1372,22 @@ pub async fn lookup_managed_host_state(
     Ok(Some(json.0))
 }
 
+/// Read the current state, or `None` for a missing host. The row's
+/// `FOR NO KEY UPDATE` lock protects the inventory decision until the
+/// transaction ends. Callers that also change state must lock history first.
+pub async fn lock_managed_host_state(
+    txn: &mut Transaction<'_>,
+    machine_id: &HostMachineId,
+) -> DatabaseResult<Option<ManagedHostState>> {
+    let query = "SELECT controller_state FROM machines WHERE id = $1 FOR NO KEY UPDATE";
+    sqlx::query_scalar::<_, sqlx::types::Json<ManagedHostState>>(query)
+        .bind(machine_id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map(|state| state.map(|json| json.0))
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// `find_host_nic_firmware_operations` reads only frozen operations from current
 /// stable or predicted host controller states, paired with each owning host ID.
 /// DPU copies and historical states are excluded. Callers validate operations
@@ -1875,6 +1891,34 @@ pub async fn update_spx_multiplane_status(
 /// ownership and completeness. Accepted reports get `received_at` from the
 /// database clock; any value supplied by the caller is replaced.
 pub async fn update_mlx_device_observation(
+    txn: &mut PgConnection,
+    machine_id: &HostMachineId,
+    observation: &MlxDeviceObservation,
+) -> Result<ConditionalWrite<(), MachineObservationNotCurrent>, DatabaseError> {
+    let mut seen = std::collections::HashSet::new();
+    if observation
+        .devices
+        .iter()
+        .filter_map(|row| row.base_mac)
+        .any(|mac| !seen.insert(mac))
+    {
+        // Even when the next scan omits a peer, this scan cannot let the active
+        // firmware update claim the old image at a MAC shared by both NICs.
+        let mut txn = Transaction::begin_inner(txn).await?;
+        let updated = store_mlx_observation(&mut txn, machine_id, observation).await?;
+        if matches!(updated, ConditionalWrite::Applied(())) {
+            crate::nic_firmware::baseline::update(&mut txn, *machine_id, |baseline| {
+                baseline.note_ambiguous_macs(&observation.devices);
+            })
+            .await?;
+        }
+        txn.commit().await?;
+        return Ok(updated);
+    }
+    store_mlx_observation(txn, machine_id, observation).await
+}
+
+async fn store_mlx_observation(
     txn: &mut PgConnection,
     machine_id: &HostMachineId,
     observation: &MlxDeviceObservation,
@@ -3494,8 +3538,8 @@ pub async fn try_update_controller_state(
 /// `lock_controller_state` locks history retention before the host row and
 /// checks the snapshot used by controller reconciliation. A missing host or stale
 /// version returns `NotApplied(ControllerStateNotCurrent)` without any writes.
-/// Locks remain in the caller's transaction, which must perform its state CAS
-/// before committing related writes. Any instance lock must be acquired first.
+/// Locks remain in the caller's transaction while it records a command handout
+/// or commits a state change. Take any instance lock first.
 pub async fn lock_controller_state(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
@@ -3558,9 +3602,10 @@ pub async fn has_recorded_managed_host_failure(
 /// defer completion. Rejection rolls back the helper's savepoint and releases
 /// locks acquired inside it.
 /// Success retains the owner, host, every host-interface row, and each attached
-/// non-BMC DPU's history and row locks in the caller's transaction. The caller
-/// must perform its guarded state transition before committing. This helper checks
-/// neither firmware evidence nor other readiness and changes no state or history.
+/// non-BMC DPU's history and row locks in the caller's transaction. Record
+/// firmware delivery or commit the completion transition in that transaction.
+/// This helper checks neither firmware evidence nor pending hardware commands
+/// and changes no state or history.
 pub async fn prepare_nic_firmware_completion(
     txn: &mut PgConnection,
     host_id: &HostMachineId,

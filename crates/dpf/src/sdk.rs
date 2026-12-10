@@ -127,7 +127,7 @@ use crate::types::{
     HostDpfSnapshot, InitDpfResourcesConfig, MAX_BLUEFIELD_VFS_PER_PF, OTEL_COLLECTOR_SERVICE_NAME,
     PF_TOTAL_SF_BF4_ASTRA_FUDGE, SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL,
     SERVICE_VPC_CHAIN_SELECTOR_VERSION_ANNOTATION, ServiceConfigPortProtocol, ServiceDefinition,
-    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion,
+    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion, latest_condition,
 };
 #[cfg(test)]
 use crate::types::{DEFAULT_PF_TOTAL_SF_RESERVED, InitDpfResourcesConfigBuilder};
@@ -3883,6 +3883,17 @@ impl<R: DpuNodeRepository, L: ResourceLabeler> DpfSdk<R, L> {
         DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
     }
 
+    /// Adds or replaces labels on an existing DPUNode; other labels are preserved.
+    /// A missing DPUNode returns a not-found error.
+    pub async fn merge_dpu_node_labels(
+        &self,
+        node_name: &str,
+        labels: BTreeMap<String, String>,
+    ) -> Result<(), DpfError> {
+        let patch = json!({ "metadata": { "labels": labels } });
+        DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
+    }
+
     /// Check if reboot is required for a DPU node.
     pub async fn is_reboot_required(&self, node_name: &str) -> Result<bool, DpfError> {
         let node = DpuNodeRepository::get(&*self.repo, node_name, &self.namespace).await?;
@@ -3932,6 +3943,7 @@ impl DpuPhaseObservation {
         if dpu.metadata.deletion_timestamp.is_some() {
             return Ok(Self {
                 phase: DpuPhase::Deleting,
+                latest_condition: None,
                 failure: None,
             });
         }
@@ -3945,6 +3957,7 @@ impl DpuPhaseObservation {
             .clone()
             .ok_or_else(|| DpfError::InvalidState(format!("DPU {cr_name} has no status phase")))?;
         let phase = DpuPhase::from(phase);
+        let latest_condition = latest_condition(&status);
         let failure = (phase == DpuPhase::Error).then(|| DpuFailureObservation {
             name: dpu.metadata.name,
             namespace: dpu.metadata.namespace,
@@ -3962,7 +3975,11 @@ impl DpuPhaseObservation {
             blue_field_software: dpu.spec.blue_field_software,
             status,
         });
-        Ok(Self { phase, failure })
+        Ok(Self {
+            phase,
+            latest_condition,
+            failure,
+        })
     }
 }
 
@@ -8154,6 +8171,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string(), "dpu-002".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8211,6 +8229,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8280,6 +8299,30 @@ mod tests {
                 (deployment_label.to_string(), "true".to_string()),
             ]))
         }
+    }
+
+    /// Merging DPUNode labels sends a merge patch naming only the given labels,
+    /// so Kubernetes keeps every other label on the node.
+    #[tokio::test]
+    async fn merge_dpu_node_labels_patches_only_given_labels() {
+        let mock = SdkMock::new();
+        let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
+            .with_labeler(TestLabeler)
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        sdk.merge_dpu_node_labels(
+            "node-host-001",
+            BTreeMap::from([("test/host".to_string(), "stable".to_string())]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *mock.node_patches.read().unwrap(),
+            vec![json!({ "metadata": { "labels": { "test/host": "stable" } } })]
+        );
     }
 
     /// Builds the existing DPUNode used to exercise a deployment label
@@ -8538,6 +8581,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8564,6 +8608,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9798,6 +9843,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9838,6 +9884,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -10263,6 +10310,7 @@ mod tests {
                 sdk.register_dpu_node(DpuNodeInfo {
                     node_id: "host-001".to_string(),
                     host_bmc_ip: "10.0.0.1".parse().unwrap(),
+                    host_machine_id: "host-machine-001".to_string(),
                     device_ids: vec!["dpu-001".to_string()],
                     deployment_type: DpuDeploymentType::Bf3,
                 })

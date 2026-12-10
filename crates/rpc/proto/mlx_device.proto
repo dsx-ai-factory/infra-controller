@@ -212,7 +212,9 @@ message SyncResult {
 message MlxDeviceReport {
   // hostname is the system hostname where the report was generated.
   string hostname = 1;
-  // timestamp is when the report was generated.
+  // timestamp identifies this inventory snapshot. For PublishMlxDeviceReport,
+  // set it before collection starts and preserve it when retrying publication
+  // of the same report.
   google.protobuf.Timestamp timestamp = 2;
   // devices contains the discovered devices matching any applied filters.
   repeated MlxDeviceInfo devices = 3;
@@ -323,20 +325,31 @@ message ProfileTargetConstraints {
 }
 
 
-// PublishMlxDeviceReportRequest is sent by scout or the agent
-// into carbide-api so that we can both observe the current
-// state of the Mellanox devices (DPAs and DPUs), and potentially
-// decide to take action on them (instruct scout to update
-// firmware, configuration, etc).
+// Publish NIC information. An authenticated host can replace its inventory with
+// a complete, timestamped report under the rules below. Partial reports only
+// update individual S-VPC devices when that feature is enabled.
+// If report.machine_id is set it must match that host. An authenticated host can
+// omit it for host-inventory storage, but S-VPC interface updates require it.
+// report.filters must be
+// absent or contain no filters. Every nonempty set is rejected, including
+// match-all filters. Core accepts an empty inventory while firmware
+// is requesting a new collection, provided collection is strictly after the
+// current request's cutoff. Core can advance that cutoff after activation when
+// it needs another collection. The report has no request ID.
 message PublishMlxDeviceReportRequest {
+  // Omitting report is acknowledged without changing inventory. Legacy callers
+  // without an authenticated host retain their existing S-VPC processing only.
   MlxDeviceReport report = 1;
+  // True when the query returned usable rows but could not confirm completeness.
+  // Core validates the report's source but does not replace host inventory.
+  // False (the default) follows the whole-host inventory rules above.
+  bool is_partial = 2;
 }
 
-// PublishMlxDeviceReportResponse is returned by carbide-api
-// in response to a PublishMlxDeviceReportRequest. It currently
-// is actually just a placeholder response, but there's a good
-// chance it will soon contain actions to take based on the
-// observations made in the parent request.
+// Acknowledges the report. Collection times are compared at the database's
+// microsecond precision. An older eligible report leaves newer inventory in
+// place; equal times may replace it. An acknowledgement need not mean that host
+// inventory changed, including for partial, legacy, and omitted reports.
 message PublishMlxDeviceReportResponse {
 }
 
