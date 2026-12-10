@@ -1992,12 +1992,11 @@ message OpenIdConfigRequest {
   string organization_id = 1;
 }
 
-// Determines machine ingestion state in relation to the power on gate
+// Reports machine ingestion state relative to ingestion and power-on permission.
 // NotDiscovered - the machine has not been discovered.
-// WaitingForIngestion - the machine is stuck at the gate, will not be powered on yet.
+// WaitingForIngestion - the BMC was discovered and pause_ingestion_and_poweron is true.
+// IngestionMachineNotCreated - the BMC was discovered and pause_ingestion_and_poweron is false, but the host has not been created.
 // IngestionMachineCreated - the machine is past the gate and has been ingested.
-// IngestionMachineNotCreated - the machine is past the gate, but the entry
-// in the DB hasn't been created yet.
 enum MachineIngestionState {
   NotDiscovered = 0;
   WaitingForIngestion = 1;
