@@ -11,7 +11,7 @@ nico-admin-cli-bmc-machine-lockdown - Enable or disable lockdown
 ```text
 nico-admin-cli bmc-machine lockdown <--machine>
 [-r|--reboot] [--enable] [--disable]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -35,24 +35,6 @@ Enable lockdown
 `--disable`
 
 Disable lockdown
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

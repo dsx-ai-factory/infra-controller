@@ -10,11 +10,11 @@ nico-admin-cli-extension-service-update - Update an extension service
 
 ```text
 nico-admin-cli extension-service update <-i|--id>
+[--service-vpc-family] [--clear-service-vpc]
 [-n|--name] [--description] <-d|--data>
 [--registry-url] [-u|--username]
 [-p|--password] [--if-version-ctr-match]
-[--observability] [--extended] [--sort-by]
-[-h|--help]
+[--observability] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -27,6 +27,29 @@ Update an extension service
 
 The extension service ID to update
 
+`--service-vpc-family <SERVICE_VPC_FAMILY>`
+
+Submit the complete service interface requirement for a demand-driven
+DPF Helm chart. Pass the stored family to keep it. Changing the family
+requires that no active or terminating attachment references the
+registration. Use either this option or --clear-service-vpc. Omit both
+to read and resubmit the stored requirement. An accepted Helm definition
+update with an IPv4 or IPv6 requirement reconciles asynchronously
+through DPF. Changing to a family disabled on every supported deployment
+retires the prior DPUService and waits in Updating until the family is
+enabled. Use extension-service show to check the Lifecycle Reason.
+
+*Possible values:*
+
+> - ipv4: IPv4 service interface
+>
+> - ipv6: IPv6 service interface
+
+`--clear-service-vpc`
+
+Remove the service interface requirement from a Ready Helm registration
+with no active or terminating attachments
+
 `-n, --name <SERVICE_NAME>`
 
 New extension service name (optional)
@@ -37,7 +60,12 @@ New extension service description (optional)
 
 `-d, --data <DATA>`
 
-New extension service data
+Complete desired service definition. For a metadata-only update, pass
+--data '' with --name or --description, keep the existing family, and
+omit credential and observability flags. Helm definition updates require
+Ready, keep the chart's serviceID, and revise stable V1. Core rejects a
+Helm definition update when the parsed chart data and family requirement
+are both unchanged.
 
 `--registry-url <REGISTRY_URL>`
 
@@ -53,30 +81,14 @@ New password for the service credential (optional)
 
 `--if-version-ctr-match <IF_VERSION_CTR_MATCH>`
 
-Update only if current number of versions matches this number (optional)
+Update only if the registration's version counter matches this revision.
+When resubmitting the stored family, the CLI defaults to the revision it
+read
 
 `--observability <OBSERVABILITY>`
 
 JSON array containing a defined set of extension observability configs
 (optional)
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 
@@ -85,10 +97,11 @@ Print help (see a summary with '-h')
 ## Examples
 
 ```sh
-nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --data '{"image":"my-registry/my-service:2.0"}'
-nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --name my-renamed-service --description "Updated telemetry agent" --data '{"image":"my-registry/my-service:2.0"}'
-nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --data '{"image":"my-registry/my-service:2.0"}' --registry-url my-registry.example.com --username admin --password mynewpassword
-nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --data '{"image":"my-registry/my-service:2.0"}' --if-version-ctr-match 3
+nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --description "Updated telemetry agent" --data ''
+nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --data '{"repoURL":"oci://registry.example.com/charts","chartName":"my-service","chartVersion":"2.0.0","serviceID":"my-service","deployInCluster":false,"security":{"privileged":false}}'
+nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --service-vpc-family ipv4 --if-version-ctr-match 3 --data '{"repoURL":"oci://registry.example.com/charts","chartName":"my-service","chartVersion":"2.0.0","serviceID":"my-service","deployInCluster":false,"security":{"privileged":false}}'
+nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --clear-service-vpc --data '{"repoURL":"oci://registry.example.com/charts","chartName":"my-service","chartVersion":"2.0.0","serviceID":"my-service","deployInCluster":false,"security":{"privileged":false}}'
+nico-admin-cli extension-service update --id 12345678-1234-5678-90ab-cdef01234567 --name my-renamed-service --description "Updated telemetry agent" --registry-url my-registry.example.com --username admin --password mynewpassword --data '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"my-service"},"spec":{"containers":[{"name":"service","image":"my-registry.example.com/my-service:2.0"}]}}'
 ```
 
 ---

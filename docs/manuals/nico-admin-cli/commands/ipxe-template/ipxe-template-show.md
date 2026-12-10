@@ -10,8 +10,7 @@ ID).
 ## SYNOPSIS
 
 ```text
-nico-admin-cli ipxe-template show [--extended]
-[--sort-by] [-h|--help] [ID]
+nico-admin-cli ipxe-template show [-h|--help] [ID]
 ```
 
 ## DESCRIPTION
@@ -23,24 +22,6 @@ Sites, and Instances, see
 [Templated iPXE Operating Systems](../../../../configuration/templated-ipxe-operating-systems.md).
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

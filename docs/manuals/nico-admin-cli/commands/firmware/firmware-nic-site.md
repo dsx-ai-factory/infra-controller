@@ -10,7 +10,7 @@ selections
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic site [OPTIONS] <COMMAND>
+nico-admin-cli firmware nic site <COMMAND>
 ```
 
 ## DESCRIPTION
@@ -28,28 +28,9 @@ before the firmware subcommand. List and set return arrays of hardware,
 profile_id, and version objects in JSON/YAML, or one row per selection
 in table/CSV. Clear writes no bytes. Output defaults to stdout. --output
 requires a path that does not exist and creates the file before the
-operation, even if the operation later fails. --sort-by and --extended
-have no effect.
+operation, even if the operation later fails.
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

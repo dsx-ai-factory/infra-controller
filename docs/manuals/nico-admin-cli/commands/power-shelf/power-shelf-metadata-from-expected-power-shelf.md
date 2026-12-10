@@ -11,8 +11,7 @@ Power Shelf Metadata from Expected-Power-Shelf to Power Shelf
 
 ```text
 nico-admin-cli power-shelf metadata from-expected-power-shelf
-[--replace-all] [--extended] [--sort-by]
-[-h|--help] <POWER_SHELF>
+[--replace-all] [-h|--help] <POWER_SHELF>
 ```
 
 ## DESCRIPTION
@@ -33,24 +32,6 @@ do not exist on the Power Shelf will be added. - If set, the Power
 Shelves Metadata will be set to the same values as they would if the
 Power Shelf would get freshly ingested. Metadata that is currently set
 on the Power Shelf will be overridden.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 
