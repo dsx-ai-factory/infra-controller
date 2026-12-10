@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/extra/bundebug"
 	"go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
@@ -1887,8 +1888,10 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			vpcName            string
 			powerGroup         string
 			workflowErr        error
+			startErr           error
 			coreRoutingProfile string
 			groupExists        bool
+			groupUsedByVPC     bool
 			wantCode           int
 			wantTerminate      bool
 			wantDeleteGroup    bool
@@ -1922,12 +1925,60 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				wantDeleteGroup: false,
 			},
 			{
+				// Another request for the same VPC ID reused this group and
+				// saved its VPC first.
+				name:            "Core FailedPrecondition rolls back DB record and keeps a created DPS group that a VPC references",
+				vpcName:         "vpc-rg-referenced",
+				powerGroup:      "rg-referenced",
+				workflowErr:     tp.NewNonRetryableApplicationError("VNI unavailable", swe.ErrTypeNICoFailedPrecondition, nil),
+				groupUsedByVPC:  true,
+				wantCode:        http.StatusPreconditionFailed,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
+				name:            "active create workflow for the same ID returns conflict and deletes DPS group",
+				vpcName:         "vpc-rg-active-run",
+				powerGroup:      "rg-active-run",
+				startErr:        serviceerror.NewWorkflowExecutionAlreadyStarted("workflow execution already started", "", ""),
+				wantCode:        http.StatusConflict,
+				wantTerminate:   false,
+				wantDeleteGroup: true,
+			},
+			{
+				name:            "workflow start error rolls back DB record and retains DPS group",
+				vpcName:         "vpc-rg-start-error-retained",
+				powerGroup:      "rg-start-error-retained",
+				startErr:        errors.New("start acknowledgement lost"),
+				wantCode:        http.StatusInternalServerError,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
+				name:            "Site Unavailable rolls back DB record and retains DPS group",
+				vpcName:         "vpc-rg-unavailable-retained",
+				powerGroup:      "rg-unavailable-retained",
+				workflowErr:     tp.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil),
+				wantCode:        http.StatusServiceUnavailable,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
 				name:            "workflow timeout rolls back DB record, terminates workflow and retains DPS group",
 				vpcName:         "vpc-rg-timeout-retained",
 				powerGroup:      "rg-timeout-retained",
 				workflowErr:     tp.NewTimeoutError(enums.TIMEOUT_TYPE_START_TO_CLOSE, nil, nil),
 				wantCode:        http.StatusInternalServerError,
 				wantTerminate:   true,
+				wantDeleteGroup: false,
+			},
+			{
+				name:            "Site DeadlineExceeded rolls back DB record and retains DPS group",
+				vpcName:         "vpc-rg-deadline-retained",
+				powerGroup:      "rg-deadline-retained",
+				workflowErr:     tp.NewNonRetryableApplicationError("context deadline exceeded", swe.ErrTypeNICoDeadlineExceeded, nil),
+				wantCode:        http.StatusGatewayTimeout,
+				wantTerminate:   false,
 				wantDeleteGroup: false,
 			},
 			{
@@ -1947,16 +1998,23 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				vpcID := uuid.New()
 				siteClient := &tmocks.Client{}
 				run := &tmocks.WorkflowRun{}
-				run.On("GetID").Return("vpc-create-" + vpcID.String())
-				run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-					controllerVpc, ok := args.Get(1).(*corev1.Vpc)
-					if ok && tc.coreRoutingProfile != "" {
-						controllerVpc.Config = &corev1.VpcConfig{
-							RoutingProfileType: cutil.GetPtr(tc.coreRoutingProfile),
+				startsOwnRun := mock.MatchedBy(func(options temporalClient.StartWorkflowOptions) bool {
+					return options.ID == "vpc-create-"+vpcID.String() && options.WorkflowExecutionErrorWhenAlreadyStarted
+				})
+				if tc.startErr != nil {
+					siteClient.On("ExecuteWorkflow", mock.Anything, startsOwnRun, "CreateVPCV2", mock.Anything).Return(nil, tc.startErr).Once()
+				} else {
+					run.On("GetID").Return("vpc-create-" + vpcID.String())
+					run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+						controllerVpc, ok := args.Get(1).(*corev1.Vpc)
+						if ok && tc.coreRoutingProfile != "" {
+							controllerVpc.Config = &corev1.VpcConfig{
+								RoutingProfileType: cutil.GetPtr(tc.coreRoutingProfile),
+							}
 						}
-					}
-				}).Return(tc.workflowErr).Once()
-				siteClient.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "CreateVPCV2", mock.Anything).Return(run, nil).Once()
+					}).Return(tc.workflowErr).Once()
+					siteClient.On("ExecuteWorkflow", mock.Anything, startsOwnRun, "CreateVPCV2", mock.Anything).Return(run, nil).Once()
+				}
 				if tc.wantTerminate {
 					siteClient.On("TerminateWorkflow", mock.Anything, "vpc-create-"+vpcID.String(), "", mock.Anything).Return(nil).Once()
 				}
@@ -1968,6 +2026,14 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 					externalID, err := dpsclient.ExternalIDForVPCGroup(vpcID.String(), tc.powerGroup)
 					require.NoError(t, err)
 					dps.groups = map[string]int64{tc.powerGroup: externalID}
+				}
+				if tc.groupUsedByVPC {
+					groupUser := testVPCBuildVPC(t, dbSession, tc.vpcName+"-group-user", ip, tn2, st1, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu2)
+					_, err := cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
+						VpcID:              groupUser.ID,
+						PowerResourceGroup: cutil.GetPtr(tc.powerGroup),
+					})
+					require.NoError(t, err)
 				}
 				handler := CreateVPCHandler{
 					dbSession: dbSession,
@@ -2822,7 +2888,7 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		})
 	}
 
-	t.Run("power assignments exclude another Tenant's secondary attachment", func(t *testing.T) {
+	t.Run("power group change moves only Machines of Instances whose primary VPC is the VPC", func(t *testing.T) {
 		_, err := cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{
 			SiteID: st.ID,
 			Config: &cdbm.SiteConfigUpdateInput{DPSPowerManagement: cutil.GetPtr(true)},
@@ -2843,6 +2909,19 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 			VpcID:      &ownerVpc.ID,
 			Status:     cdbm.InterfaceStatusReady,
 			CreatedBy:  tnu2.ID,
+		})
+		require.NoError(t, err)
+
+		// A same-Tenant Instance of another VPC attaches a secondary Interface
+		// here, while its Machine stays in its own VPC's power resource group.
+		secondaryVpc := testVPCBuildVPC(t, dbSession, "test-power-secondary-vpc", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), nil, nil, cdbm.VpcStatusReady, tnu)
+		secondaryMachine := testInstanceBuildMachine(t, dbSession, ip.ID, st.ID, cutil.GetPtr(true), nil)
+		secondaryInstance := testInstanceBuildInstance(t, dbSession, "test-power-secondary-instance", tn.ID, ip.ID, st.ID, nil, secondaryVpc.ID, &secondaryMachine.ID, nil, nil, cdbm.InstanceStatusReady)
+		_, err = cdbm.NewInterfaceDAO(dbSession).Create(ctx, nil, cdbm.InterfaceCreateInput{
+			InstanceID: secondaryInstance.ID,
+			VpcID:      &ownerVpc.ID,
+			Status:     cdbm.InterfaceStatusReady,
+			CreatedBy:  tnu.ID,
 		})
 		require.NoError(t, err)
 
@@ -2884,6 +2963,50 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		assert.Equal(t, []string{ownerMachine.ID}, dps.addedMachineIDs)
 		assert.Equal(t, []string{"replacement-group"}, dps.createdGroups)
 		assert.Equal(t, []string{"owner-group"}, dps.deletedGroups)
+		storedVpc, err := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, ownerVpc.ID, nil)
+		require.NoError(t, err)
+		require.NotNil(t, storedVpc.PowerResourceGroup)
+		assert.Equal(t, "replacement-group", *storedVpc.PowerResourceGroup)
+		siteClient.AssertExpectations(t)
+	})
+
+	t.Run("default NVLink Logical Partition can be set on a VPC without one while an Instance has NVLink Interfaces", func(t *testing.T) {
+		nvlinkVpc := testVPCBuildVPC(t, dbSession, "test-nvlink-no-default-vpc", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), nil, nil, cdbm.VpcStatusReady, tnu)
+		require.Nil(t, nvlinkVpc.NVLinkLogicalPartitionID)
+		machine := testInstanceBuildMachine(t, dbSession, ip.ID, st.ID, cutil.GetPtr(true), nil)
+		instance := testInstanceBuildInstance(t, dbSession, "test-nvlink-no-default-instance", tn.ID, ip.ID, st.ID, nil, nvlinkVpc.ID, &machine.ID, nil, nil, cdbm.InstanceStatusReady)
+		testInstanceBuildInstanceNVLinkInterface(t, dbSession, st.ID, instance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+
+		run := &tmocks.WorkflowRun{}
+		run.On("GetID").Return("test-vpc-nvlink-default-update")
+		run.On("Get", mock.Anything, mock.Anything).Return(nil)
+		siteClient := &tmocks.Client{}
+		siteClient.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "UpdateVPC", mock.Anything).Return(run, nil).Once()
+		pool := sc.NewClientPool(tcfg)
+		pool.IDClientMap[st.ID.String()] = siteClient
+
+		handler := UpdateVPCHandler{
+			dbSession: dbSession,
+			tc:        &tmocks.Client{},
+			scp:       pool,
+			cfg:       cfg,
+		}
+		requestBody, err := json.Marshal(model.APIVpcUpdateRequest{NVLinkLogicalPartitionID: cutil.GetPtr(nvllp2.ID.String())})
+		require.NoError(t, err)
+		request := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(requestBody))
+		request.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		response := httptest.NewRecorder()
+		echoContext := echo.New().NewContext(request, response)
+		echoContext.SetParamNames("orgName", "id")
+		echoContext.SetParamValues(tnOrg, nvlinkVpc.ID.String())
+		echoContext.Set("user", tnu)
+
+		require.NoError(t, handler.Handle(echoContext))
+		assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		storedVpc, err := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, nvlinkVpc.ID, nil)
+		require.NoError(t, err)
+		require.NotNil(t, storedVpc.NVLinkLogicalPartitionID)
+		assert.Equal(t, nvllp2.ID, *storedVpc.NVLinkLogicalPartitionID)
 		siteClient.AssertExpectations(t)
 	})
 }

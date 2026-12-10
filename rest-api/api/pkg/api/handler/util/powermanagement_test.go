@@ -36,7 +36,8 @@ func (s *powerProvisionerStub) CreateResourceGroup(_ context.Context, resourceGr
 }
 
 func (s *powerProvisionerStub) EnsureResourceGroup(_ context.Context, resourceGroup string, _ int64) (bool, error) {
-	return true, s.call("ensure:" + resourceGroup)
+	err := s.call("ensure:" + resourceGroup)
+	return err == nil, err
 }
 
 func (s *powerProvisionerStub) DeleteResourceGroup(_ context.Context, resourceGroup string) error {

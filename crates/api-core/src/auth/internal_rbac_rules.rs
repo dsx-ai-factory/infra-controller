@@ -73,7 +73,9 @@ impl InternalRBACRules {
         x.perm("DeleteDomain", vec![SiteAgent]);
         x.perm("FindDomain", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("CreateVpc", vec![SiteAgent, Machineatron]);
-        x.perm("CancelVpcCreation", vec![]);
+        // Deprecated: the handler returns Unimplemented. Site Agents from earlier
+        // builds keep access so they receive that status, not PermissionDenied.
+        x.perm("CancelVpcCreation", vec![SiteAgent]);
         x.perm("UpdateVpc", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ReleaseVpcInactiveVni", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ChangeVpcRoutingProfile", vec![ForgeAdminCLI, SiteAgent]);
@@ -1685,6 +1687,7 @@ mod rbac_rule_tests {
 
         // REST authorizes the caller before proxying these methods to Core as the site agent.
         for method in [
+            "CancelVpcCreation",
             "CreateAttestationProfile",
             "CreateCredential",
             "CreateDomain",
