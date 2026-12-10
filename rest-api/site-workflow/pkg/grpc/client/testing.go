@@ -1588,6 +1588,11 @@ func (mcgsc *MockCoreGrpcServiceClient) DeleteAllExpectedRacks(ctx context.Conte
 	return out, nil
 }
 
+/* Expected Rack Group mock methods */
+func (mcgsc *MockCoreGrpcServiceClient) GetAllExpectedRackGroups(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*corev1.ExpectedRackGroupList, error) {
+	return &corev1.ExpectedRackGroupList{}, nil
+}
+
 /* SKU mock methods */
 func (mcgsc *MockCoreGrpcServiceClient) FindSkusByIds(ctx context.Context, in *corev1.SkusByIdsRequest, opts ...grpc.CallOption) (*corev1.SkuList, error) {
 	err, ok := ctx.Value(MockWantError).(error)

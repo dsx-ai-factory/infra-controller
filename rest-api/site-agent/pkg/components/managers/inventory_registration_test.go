@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/expectedmachine"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/expectedpowershelf"
@@ -19,11 +20,13 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/expectedswitch"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/datatypes/elektratypes"
 	workflowtypes "github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/datatypes/managertypes/workflow"
+	cClient "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/mocks"
+	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
 )
 
@@ -113,31 +116,43 @@ func TestExpectedInventorySubscribersRegisterLegacyFlowActivities(t *testing.T) 
 func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 	e := elektratypes.NewElektraTypes()
 	e.Conf.Temporal.ClusterID = uuid.NewString()
+	// Not 25, so a row that wants 25 proves its publisher does not read the setting.
+	e.Conf.Temporal.InventoryCloudPageSize = 40
 	manager, err := managers.NewInstance(e)
 	require.NoError(t, err)
-	e.Managers.Workflow.Temporal.Worker = &inventoryWorker{}
+	recorder := &inventoryWorker{}
+	e.Managers.Workflow.Temporal.Worker = recorder
+	e.Managers.CoreGrpc.Client = cClient.NewCoreGrpcAtomicClient(&cClient.CoreGrpcClientConfig{})
+	e.Managers.CoreGrpc.Client.SwapClient(cClient.NewMockCoreGrpcClient())
 	startErr := errors.New("Temporal unavailable")
 
 	tests := []struct {
 		name     string
 		register func() error
+		// cloudWorkflow is set on rows that also run the registered activity on an empty Site.
+		// It names the Cloud workflow that must receive a page reporting wantPageSize.
+		cloudWorkflow string
+		wantPageSize  int32
 	}{
-		{"VPC", manager.API.VPC.RegisterPublisher},
-		{"VpcPrefix", manager.API.VpcPrefix.RegisterPublisher},
-		{"VpcPeering", manager.API.VpcPeering.RegisterPublisher},
-		{"Subnet", manager.API.Subnet.RegisterPublisher},
-		{"InfiniBandPartition", manager.API.InfiniBandPartition.RegisterPublisher},
-		{"SSHKeyGroup", manager.API.SSHKeyGroup.RegisterPublisher},
-		{"Instance", manager.API.Instance.RegisterPublisher},
-		{"Tenant", manager.API.Tenant.RegisterPublisher},
-		{"InstanceType", manager.API.InstanceType.RegisterPublisher},
-		{"NetworkSecurityGroup", manager.API.NetworkSecurityGroup.RegisterPublisher},
-		{"ExpectedMachine", manager.API.ExpectedMachine.RegisterPublisher},
-		{"ExpectedPowerShelf", manager.API.ExpectedPowerShelf.RegisterPublisher},
-		{"ExpectedSwitch", manager.API.ExpectedSwitch.RegisterPublisher},
-		{"SKU", manager.API.SKU.RegisterPublisher},
-		{"DpuExtensionService", manager.API.DpuExtensionService.RegisterPublisher},
-		{"NVLinkLogicalPartition", manager.API.NVLinkLogicalPartition.RegisterPublisher},
+		{name: "VPC", register: manager.API.VPC.RegisterPublisher},
+		{name: "VpcPrefix", register: manager.API.VpcPrefix.RegisterPublisher},
+		{name: "VpcPeering", register: manager.API.VpcPeering.RegisterPublisher},
+		{name: "Subnet", register: manager.API.Subnet.RegisterPublisher},
+		{name: "InfiniBandPartition", register: manager.API.InfiniBandPartition.RegisterPublisher},
+		{name: "SSHKeyGroup", register: manager.API.SSHKeyGroup.RegisterPublisher},
+		{name: "Instance", register: manager.API.Instance.RegisterPublisher},
+		{name: "Tenant", register: manager.API.Tenant.RegisterPublisher},
+		{name: "InstanceType", register: manager.API.InstanceType.RegisterPublisher},
+		{name: "NetworkSecurityGroup", register: manager.API.NetworkSecurityGroup.RegisterPublisher},
+		{name: "ExpectedMachine", register: manager.API.ExpectedMachine.RegisterPublisher},
+		{name: "ExpectedPowerShelf", register: manager.API.ExpectedPowerShelf.RegisterPublisher},
+		// Expected Rack and Expected Rack Group stay at 25 and do not read the configured page size.
+		{name: "ExpectedRack", register: manager.API.ExpectedRack.RegisterPublisher, cloudWorkflow: "UpdateExpectedRackInventory", wantPageSize: 25},
+		{name: "ExpectedRackGroup", register: manager.API.ExpectedRackGroup.RegisterPublisher, cloudWorkflow: "UpdateExpectedRackGroupInventory", wantPageSize: 25},
+		{name: "ExpectedSwitch", register: manager.API.ExpectedSwitch.RegisterPublisher},
+		{name: "SKU", register: manager.API.SKU.RegisterPublisher},
+		{name: "DpuExtensionService", register: manager.API.DpuExtensionService.RegisterPublisher},
+		{name: "NVLinkLogicalPartition", register: manager.API.NVLinkLogicalPartition.RegisterPublisher},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -146,6 +161,9 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 			subscriber := mocks.NewClient(t)
 			e.Managers.Workflow.Temporal.Subscriber = subscriber
 			subscriber.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything).Return(nil, startErr).Once()
+			// One publisher per row, so a failed row leaves no expectation behind for the next one.
+			publisher := &mocks.Client{}
+			e.Managers.Workflow.Temporal.Publisher = publisher
 
 			require.ErrorIs(t, tt.register(), startErr)
 			var event struct {
@@ -153,6 +171,20 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(logs.Bytes(), &event), "expected a single error log")
 			require.Equal(t, startErr.Error(), event.Error)
+			if tt.cloudWorkflow == "" {
+				return
+			}
+
+			publisher.On("ExecuteWorkflow", mock.Anything, mock.Anything, tt.cloudWorkflow, uuid.MustParse(e.Conf.Temporal.ClusterID),
+				mock.MatchedBy(func(inventory interface{ GetInventoryPage() *corev1.InventoryPage }) bool {
+					return inventory.GetInventoryPage().GetPageSize() == tt.wantPageSize
+				})).Return(nil, nil).Once()
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.RegisterActivity(recorder.activity)
+			_, err := env.ExecuteActivity(recorder.activity)
+			require.NoError(t, err)
+			publisher.AssertExpectations(t)
 		})
 	}
 }

@@ -32,12 +32,13 @@ func (w *inventoryWorker) RegisterActivity(fn any) { w.activity = fn }
 
 func TestSitePrefix_RegisterPublisher(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		schedule string
-		wantCron string
-		startErr error
+		name          string
+		schedule      string
+		cloudPageSize int
+		wantCron      string
+		startErr      error
 	}{
-		{name: "default schedule publishes empty inventory", wantCron: "@every 3m"},
+		{name: "default schedule publishes empty inventory", cloudPageSize: 40, wantCron: "@every 3m"},
 		{name: "configured schedule", schedule: "@every 5m", wantCron: "@every 5m"},
 		{name: "cron failure surfaces", wantCron: "@every 3m", startErr: errors.New("Temporal unavailable")},
 	} {
@@ -48,6 +49,7 @@ func TestSitePrefix_RegisterPublisher(t *testing.T) {
 			e.Conf.Temporal.TemporalSubscribeQueue = "inventory"
 			e.Conf.Temporal.TemporalPublishQueue = "cloud"
 			e.Conf.Temporal.TemporalInventorySchedule = tc.schedule
+			e.Conf.Temporal.InventoryCloudPageSize = tc.cloudPageSize
 			manager, err := managers.NewInstance(e)
 			require.NoError(t, err)
 			require.NotNil(t, manager.API.SitePrefix)
@@ -81,7 +83,8 @@ func TestSitePrefix_RegisterPublisher(t *testing.T) {
 				return options.TaskQueue == "cloud"
 			}), "UpdateSitePrefixInventory", uuid.MustParse(e.Conf.Temporal.ClusterID),
 				mock.MatchedBy(func(inventory *corev1.SitePrefixInventory) bool {
-					return inventory.InventoryStatus == corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS && inventory.InventoryPage.TotalItems == 0
+					return inventory.InventoryStatus == corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS && inventory.InventoryPage.TotalItems == 0 &&
+						inventory.InventoryPage.PageSize == int32(tc.cloudPageSize)
 				})).Return(cloudRun, nil).Once()
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()

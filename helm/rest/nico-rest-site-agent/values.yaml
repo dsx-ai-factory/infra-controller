@@ -128,6 +128,13 @@ envConfig:
   TEMPORAL_SUBSCRIBE_NAMESPACE: ""
   TEMPORAL_SUBSCRIBE_QUEUE: ""
   TEMPORAL_INVENTORY_SCHEDULE: "@every 3m"
+  # Items per inventory page published to Cloud, 1 to 100. Unset by default,
+  # so the Site Agent default of 25 applies. It does not apply to Expected
+  # Machine, Expected Switch, and Expected Power Shelf pages, which hold up to
+  # 100 items, or to Expected Rack and Expected Rack Group pages, which stay
+  # at 25 until their publishers can split a page that exceeds the Temporal
+  # payload budget.
+  # INVENTORY_CLOUD_PAGE_SIZE: "25"
   TEMPORAL_CERT_PATH: "/etc/temporal-certs"
   TEMPORAL_CERT: "temporal-client-site-agent-certs"
   # Temporal worker tuning, per pod. The chart sets none of these, so the Site Agent

@@ -224,6 +224,8 @@ Refer to [`Fmds`](../../docs/architecture/health/health_probe_ids.md#fmds) for e
 
 A namespace quota on limits must allow `1000m` CPU and `1Gi` memory for each Site Agent pod. The new limits change the pod template, so the Site Agent pods restart once during the upgrade. A release that sets both `resources.limits` values itself keeps its pod template and does not restart. The `GOMEMLIMIT` derived from its memory limit then applies at each pod's next restart.
 
+A Site that sets `INVENTORY_CLOUD_PAGE_SIZE` now applies that value to 18 more inventory types. Refer to [Inventory page size applies to more inventory types](#inventory-page-size-applies-to-more-inventory-types).
+
 #### Resource limits and GOMEMLIMIT
 
 The `nico-rest-site-agent` Helm chart now defaults each Site Agent pod to limits of `1000m` CPU and `1Gi` memory, where it set `500m` and `512Mi`. Requests stay at `100m` CPU and `128Mi` memory. The chart also sets `GOMEMLIMIT` in the Site Agent ConfigMap to 85 percent of `resources.limits.memory`, `870MiB` at the default, when that limit is a whole number of `Mi` or `Gi`. To replace the derived value, set `envConfig.GOMEMLIMIT` to a quoted string, such as `"1500MiB"`, or `"off"` for no limit. A value that is neither a string nor `null` fails the chart render. Refer to [Site Agent resources and sizing](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#site-agent-resources-and-sizing) for the full rule.
@@ -239,3 +241,9 @@ Three environment variables change these values. The Site Agent reads them once 
 | `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS` | `10` | `1` to `20` |
 | `TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS` | `10` | `2` to `20` |
 | `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE` | `128` | `1` to `1000` |
+
+#### Inventory page size applies to more inventory types
+
+The Site Agent setting `INVENTORY_CLOUD_PAGE_SIZE` now sets the Cloud page size of every paged inventory except five. Expected Machine, Expected Switch, and Expected Power Shelf keep up to 100 items per page. Expected Rack and Expected Rack Group keep up to 25 items per page, and stay at 25 until their publishers can split a page that exceeds the Temporal payload budget. Before, only Machine and Instance inventory read it, and the other types that read it now published up to 25 items per page. The default stays `25` and the range stays `1` to `100`, so a Site that does not set the variable publishes the same pages as before.
+
+A Site that changed the value for Machines and Instances changes the page size of the other types too on upgrade. A lower value means more page workflows per cycle. A higher value also applies to Instance Type and SSH Key Group, whose Cloud activity timeouts were sized for 25 objects per page in [`inventory/options.go`](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/workflow/internal/inventory/options.go) and [`sshkeygroup/update.go`](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/workflow/pkg/workflow/sshkeygroup/update.go). Cloud retries a page that runs past its timeout once. If the retry also times out, Cloud does not finish applying that page in that cycle. Refer to [Optional environment variables](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#optional-environment-variables) for the full contract.

@@ -394,10 +394,10 @@ func validateInventorySchedule(schedule string) error {
 }
 
 // validateInventoryCloudPageSize rejects a page size Temporal cannot carry. Must be >=1 and
-// <=MaxInventoryCloudPageSize (2MB Temporal blob ceiling, see conftypes.go). The page size no
-// longer has to divide the Core fetch page evenly: every inventory now publishes through the
-// shared collector, which buffers items across Core pages instead of chunking each one on its
-// own, so a page size like 30 no longer desyncs the paging totals.
+// <=MaxInventoryCloudPageSize (2MB Temporal blob ceiling, see conftypes.go). The page size does
+// not have to divide the Core fetch page evenly: every inventory that reads it publishes through
+// the shared collector, which buffers items across Core pages, so a page size like 30 keeps the
+// paging totals consistent.
 func validateInventoryCloudPageSize(pageSize int) error {
 	if pageSize < 1 {
 		return fmt.Errorf("INVENTORY_CLOUD_PAGE_SIZE %d must be at least 1", pageSize)

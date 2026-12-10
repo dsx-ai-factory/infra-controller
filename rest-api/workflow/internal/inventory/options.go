@@ -12,14 +12,15 @@ import (
 )
 
 const (
-	// ActivityStartToCloseTimeout bounds one page of inventory, which the Site
-	// Agent caps at 25 objects.
+	// ActivityStartToCloseTimeout bounds one page of inventory. It was sized for
+	// a page of 25 objects, the Site Agent default. INVENTORY_CLOUD_PAGE_SIZE on
+	// the Site Agent can raise a page to 100 objects.
 	//
 	// The floor is the work itself. The heaviest pages are Instance Type,
 	// Machine, and Instance, which reach roughly 3,100 sequential database round
-	// trips for a full page because they loop over each object's capabilities or
-	// interfaces. At 5ms per round trip that is about 15s, so this leaves roughly
-	// four times the measured worst case.
+	// trips for a page of 25 because they loop over each object's capabilities
+	// or interfaces. At 5ms per round trip that is about 15s, so this leaves
+	// roughly four times the measured worst case.
 	//
 	// The ceiling is the retry budget. A page that exhausts ActivityMaximumAttempts
 	// costs 2 x this + ActivityInitialInterval, and that total has to stay inside
