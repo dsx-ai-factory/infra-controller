@@ -47,8 +47,15 @@ Waive a machine's attestation failures:
 pub(crate) struct SetArgs {
     #[clap(help = "Machine ID")]
     pub(super) machine_id: MachineId,
-    #[clap(long, help = "Why the failures are waived. Must not be empty")]
+    #[clap(long, value_parser = parse_reason, help = "Why the failures are waived. Must not be empty")]
     pub(super) reason: String,
+}
+
+fn parse_reason(reason: &str) -> Result<String, String> {
+    if reason.trim().is_empty() {
+        return Err("reason must not be empty".to_string());
+    }
+    Ok(reason.to_string())
 }
 
 #[derive(Parser, Debug)]
@@ -139,6 +146,8 @@ mod tests {
                     => Yields((expected, Some("known issue".to_string()))),
                 &["attestation", "spdm", "waiver", "set", machine_id][..]
                     => FailsWith(ErrorKind::MissingRequiredArgument),
+                &["attestation", "spdm", "waiver", "set", machine_id, "--reason", " "][..]
+                    => FailsWith(ErrorKind::ValueValidation),
             }
             "clear" {
                 &["attestation", "spdm", "waiver", "clear", machine_id][..] => Yields((expected, None)),

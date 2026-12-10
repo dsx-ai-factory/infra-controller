@@ -205,8 +205,9 @@ impl StatusInputs<'_> {
         } else {
             match self.decision {
                 None => Some(NotAttestedReason::NoDecision),
-                Some(outcome) => NotAttestedReason::from_outcome(outcome)
-                    .or(self.empty_selection)
+                Some(outcome) => self
+                    .empty_selection
+                    .or(NotAttestedReason::from_outcome(outcome))
                     .or_else(|| {
                         self.attesters
                             .iter()
@@ -337,6 +338,12 @@ mod tests {
             "a Scheduled decision whose profile now selects nothing is not attested" {
                 Case { empty_selection: Some(R::NoProfile), ..Case::new(SCHEDULED, vec![]) }
                     => (NotAttested, Some(R::NoProfile)),
+            }
+            "the current profile's reason wins over the saved decision's reason" {
+                Case {
+                    empty_selection: Some(R::AttestationDisabled),
+                    ..Case::new(Some(SchedulingOutcome::PartiallySatisfied), vec![])
+                } => (NotAttested, Some(R::AttestationDisabled)),
             }
             "an attester without a result" {
                 Case::new(SCHEDULED, vec![attester(PASSED, false), attester(None, false)])

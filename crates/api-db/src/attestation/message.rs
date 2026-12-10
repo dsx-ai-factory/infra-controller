@@ -438,9 +438,9 @@ async fn attester_entries(
         .map(|attester_id| {
             let result = results.remove(&attester_id);
             let unfinished_job = unfinished.remove(&attester_id).filter(|job| {
-                result
-                    .as_ref()
-                    .is_none_or(|result| job.started_at > result.started_at)
+                result.as_ref().is_none_or(|result| {
+                    (job.started_at, job.job_id) > (result.started_at, result.job_id)
+                })
             });
             AttesterEntry {
                 firmware_version: firmware_versions.remove(&attester_id),
@@ -890,6 +890,80 @@ mod tests {
             )
         );
         assert!(record_when_spdm_enabled(txn.as_mut()).await?.is_empty());
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn disabling_spdm_with_nothing_to_clear_records_spdm_disabled_once(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        record(
+            txn.as_mut(),
+            &machine_id,
+            WhatChanged::SpdmEnabled,
+            Vec::new(),
+        )
+        .await?;
+
+        for startup in ["first", "second"] {
+            health::clear_when_spdm_disabled(txn.as_mut()).await?;
+            let (_, message) = find_last(txn.as_mut(), &machine_id).await?.unwrap();
+            let message = message.unwrap();
+            assert_eq!(
+                (message.revision, message.what_changed),
+                (2, WhatChanged::SpdmDisabled),
+                "{startup} startup with SPDM off"
+            );
+        }
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn an_unfinished_job_started_with_a_result_wins_by_job_id(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        for (state, job_id) in [
+            (SpdmAttestationState::Passed, Uuid::nil()),
+            (SpdmAttestationState::FetchMetadata, Uuid::max()),
+        ] {
+            let inserted =
+                insert_job(txn.as_mut(), &machine_id, "GPU_0", state, at(0), "1.0").await?;
+            sqlx::query(
+                "UPDATE spdm_machine_devices_attestation SET job_id = $1 WHERE job_id = $2",
+            )
+            .bind(job_id)
+            .bind(inserted)
+            .execute(txn.as_mut())
+            .await?;
+        }
+        schedule_override(txn.as_mut(), &machine_id, &["GPU_0"]).await?;
+
+        let message = record(
+            txn.as_mut(),
+            &machine_id,
+            WhatChanged::NotScheduled,
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(
+            (
+                message.state.status,
+                message.state.attesters[0]
+                    .unfinished_job
+                    .as_ref()
+                    .map(|job| job.job_id)
+            ),
+            (SpdmAttestationStatus::InProgress, Some(Uuid::max())),
+            "the higher job ID is newer when both started at once"
+        );
 
         txn.rollback().await?;
         Ok(())
