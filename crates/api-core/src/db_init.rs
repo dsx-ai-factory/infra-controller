@@ -719,6 +719,12 @@ async fn initial_network_transaction(
     admin_networks: Option<&HashMap<String, NetworkDefinition>>,
 ) -> Result<(db::Transaction<'static>, Option<ConfiguredAdminVpc>), CarbideError> {
     let mut txn = database_transaction(&api.database_connection).await?;
+    // The external Admin FNN seeder waits for DHCP on visible Admin segments
+    // before taking routing/VPC locks. A segment created after this read still
+    // uses the SVI try-lock; contention returns an error to the caller.
+    if admin_networks.is_some() {
+        db::machine_interface::lock_all_admin_segments(&mut txn).await?;
+    }
     db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     name_lock.fence_transaction(&mut txn).await?;
     let target = match admin_networks {
@@ -1375,7 +1381,17 @@ pub(crate) async fn update_network_segments_svi_ip(
 
         let mut txn = db_pool.txn_begin().await?;
 
-        match db::network_segment::allocate_svi_ip(&segment, &mut txn).await {
+        // This transaction has no other locks yet. Wait for current allocations
+        // instead of leaving a missing SVI until the next server restart.
+        let allocation = async {
+            if segment.config.segment_type != NetworkSegmentType::Tenant {
+                db::machine_interface::lock_network_segments_exclusive(&mut txn, &[segment.id])
+                    .await?;
+            }
+            db::network_segment::allocate_svi_ip(&segment, &mut txn).await
+        }
+        .await;
+        match allocation {
             Ok(_) => {
                 txn.commit().await?;
             }

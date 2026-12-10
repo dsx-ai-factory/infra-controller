@@ -1289,9 +1289,9 @@ pub struct HostProfile {
     /// after BIOS/UEFI configuration.
     pub disable_lockdown: bool,
     /// When `true` this machine is designated to retain-hbn-config-on-boot.
-    /// This allows the machine to boot while NICO's DHCP and gRPC services
-    /// are unavailable. No
-    /// state machine reads this field yet. Defaulted on deserialization
+    /// This records the offline-boot designation; HBN persistence must be
+    /// configured separately. No state machine consumes this designation.
+    /// Defaulted on deserialization
     /// because snapshots written before this field exists omit it.
     #[serde(default)]
     pub retain_hbn_config_on_boot: bool,

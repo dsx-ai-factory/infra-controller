@@ -82,6 +82,55 @@ pub async fn find_by_bmc_mac_address(
         .map_err(|err| DatabaseError::query(sql, err))
 }
 
+/// Reject Fixed supersession of a parked address when DHCP selects another
+/// machine's declaration. A top-level BMC takes precedence, followed by the
+/// lowest-ID nested declaration, just as in [`find_for_dhcp`].
+///
+/// This checks existing ownership, not concurrent registration of a new owner.
+/// Callers must repeat the check under the parked row's lock before release:
+/// interface deletion can park an active address after an earlier check.
+///
+/// # Arguments
+///
+/// * `db` - Connection supplying the inventory snapshot.
+/// * `owner_bmc_mac` - BMC MAC of the machine declaring the Fixed address.
+/// * `mac` - Interface MAC whose previous reservation would be released.
+/// * `address` - An address selecting the reservation's address family.
+pub async fn validate_fixed_address_owner(
+    db: impl DbReader<'_>,
+    owner_bmc_mac: MacAddress,
+    mac: MacAddress,
+    address: IpAddr,
+) -> DatabaseResult<()> {
+    if mac == owner_bmc_mac {
+        return Ok(());
+    }
+    let query = "SELECT e.id, a.address FROM (
+            SELECT id, bmc_mac_address FROM expected_machines
+            WHERE bmc_mac_address = $1 OR host_nics @> $3::jsonb
+            ORDER BY (bmc_mac_address = $1) DESC, id LIMIT 1
+        ) e
+        JOIN machine_interface_addresses a ON a.reserved_by_mac = $1
+        WHERE e.bmc_mac_address <> $4 AND a.interface_id IS NULL
+            AND family(a.address) = family($2::inet)";
+    let owner: Option<(Uuid, IpAddr)> = sqlx::query_as(query)
+        .bind(mac)
+        .bind(address)
+        .bind(sqlx::types::Json(
+            serde_json::json!([{ "mac_address": mac.to_string() }]),
+        ))
+        .bind(owner_bmc_mac)
+        .fetch_optional(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if let Some((owner, reserved)) = owner {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "reserved address {reserved} for MAC {mac} belongs to ExpectedMachine {owner}'s DHCP declaration; change that declaration instead",
+        )));
+    }
+    Ok(())
+}
+
 pub async fn find_by_id(
     txn: impl DbReader<'_>,
     id: Uuid,
@@ -182,6 +231,72 @@ pub async fn find_by_interface_mac_address(
         .fetch_optional(conn)
         .await
         .map_err(|err| DatabaseError::query(query, err))
+}
+
+/// Read every inventory row declaring `mac_address` as a BMC or nested interface
+/// through `conn`. Nested MACs are not unique across expected machines, so a
+/// topology policy check must not select only one matching row.
+pub(crate) async fn find_all_by_mac_address(
+    conn: impl DbReader<'_>,
+    mac_address: MacAddress,
+) -> DatabaseResult<Vec<ExpectedMachine>> {
+    let query = select_expected_machine!("WHERE bmc_mac_address = $1 OR host_nics @> $2::jsonb");
+    sqlx::query_as(query)
+        .bind(mac_address)
+        .bind(sqlx::types::Json(
+            serde_json::json!([{ "mac_address": mac_address.to_string() }]),
+        ))
+        .fetch_all(conn)
+        .await
+        .map_err(|err| DatabaseError::query(query, err))
+}
+
+/// Lock the current inventory owner of a DHCP request's `mac_address` in `txn`.
+/// BMC ownership takes precedence over a nested physical declaration. Unknown
+/// MACs do not take the writer lock; known MACs are resolved again after it,
+/// because ReplaceAll can change both the inventory UUID and owning BMC MAC.
+/// Call before allocator or interface locks. If an owner disappears while its
+/// row lock is pending, return a retry error instead of assuming Dynamic policy.
+pub async fn find_for_dhcp(
+    txn: &mut PgConnection,
+    mac_address: MacAddress,
+) -> DatabaseResult<Option<ExpectedMachine>> {
+    // Check both owner forms in one snapshot: ReplaceAll can move a declared
+    // MAC from a nested interface to a BMC between separate reads. A BMC hit
+    // avoids scanning nested declarations, and neither probe hydrates inventory.
+    let nested_mac =
+        sqlx::types::Json(serde_json::json!([{ "mac_address": mac_address.to_string() }]));
+    let query = "SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM expected_machines WHERE bmc_mac_address = $1) THEN true
+        ELSE EXISTS (SELECT 1 FROM expected_machines WHERE host_nics @> $2::jsonb)
+        END";
+    let declared: bool = sqlx::query_scalar(query)
+        .bind(mac_address)
+        .bind(&nested_mac)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if !declared {
+        return Ok(None);
+    }
+    lock_table_for_update(txn).await?;
+    // Select BMC and nested owners in one snapshot so a concurrent inventory
+    // insert cannot change BMC precedence between separate candidate lookups.
+    let query = "SELECT id FROM expected_machines
+        WHERE bmc_mac_address = $1 OR host_nics @> $2::jsonb
+        ORDER BY (bmc_mac_address = $1) DESC, id LIMIT 1 FOR UPDATE";
+    let id: Option<Uuid> = sqlx::query_scalar(query)
+        .bind(mac_address)
+        .bind(nested_mac)
+        .fetch_optional(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let Some(id) = id else {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "inventory owner for MAC {mac_address} changed during DHCP allocation; retry the request",
+        )));
+    };
+    find_by_id(txn, id).await
 }
 
 pub async fn find_one_linked(
@@ -460,6 +575,39 @@ pub async fn find(
     }
 }
 
+/// Lock `ids` in a stable order before an atomic inventory batch starts its
+/// physical address work in `txn`. A per-item lock can otherwise wait for a
+/// later machine while holding the allocator lock that its DHCP request needs.
+/// Reject missing IDs here: a concurrent Add could otherwise create an unlocked
+/// target before the batch reaches that item. Repeated IDs share one row lock.
+pub async fn lock_batch_for_update(txn: &mut PgConnection, ids: &[Uuid]) -> DatabaseResult<()> {
+    lock_table_for_update(txn).await?;
+    let query = "SELECT id FROM expected_machines WHERE id = ANY($1) ORDER BY id FOR UPDATE";
+    let locked: Vec<Uuid> = sqlx::query_scalar(query)
+        .bind(ids)
+        .fetch_all(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if let Some(missing) = ids.iter().find(|id| locked.binary_search(id).is_err()) {
+        return Err(DatabaseError::NotFoundError {
+            kind: "expected_machine",
+            id: missing.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Take the writer lock before row locks in `txn` so ReplaceAll cannot create
+/// a table/row lock-upgrade cycle with inventory writers or initial DHCP.
+async fn lock_table_for_update(txn: &mut PgConnection) -> DatabaseResult<()> {
+    let lock = "LOCK TABLE expected_machines IN ROW EXCLUSIVE MODE";
+    sqlx::query(lock)
+        .execute(txn)
+        .await
+        .map_err(|error| DatabaseError::query(lock, error))?;
+    Ok(())
+}
+
 /// Returns the selected expected machine while locking it for the current
 /// transaction.
 ///
@@ -486,11 +634,7 @@ pub async fn find_for_update(
         ));
     };
 
-    let lock = "LOCK TABLE expected_machines IN ROW EXCLUSIVE MODE";
-    sqlx::query(lock)
-        .execute(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(lock, error))?;
+    lock_table_for_update(txn).await?;
 
     // Lock the parent row with a plain `FOR UPDATE`, then hydrate reservations
     // in a second query. A row-locking clause and the reservation subquery do

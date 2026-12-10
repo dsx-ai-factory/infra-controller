@@ -942,6 +942,34 @@ async fn configured_admin_retries_after_parked_svi_is_released(
     seed_configured_networks(&fixture, &networks).await?;
     let segment = db::network_segment::find_by_name(&fixture.env.pool, name).await?;
     assert_eq!(segment.prefixes[0].svi_ip, Some(address));
+    // Restart repair may overlap ordinary DHCP. It must wait and complete in
+    // this invocation, without another provider allocation or a manual restart.
+    sqlx::query("UPDATE network_prefixes SET svi_ip = NULL WHERE segment_id = $1")
+        .bind(segment.id)
+        .execute(&fixture.env.pool)
+        .await?;
+    let mut allocator = fixture.env.pool.txn_begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *allocator)
+        .await?;
+    db::machine_interface::lock_network_segments_shared(&mut allocator, &[segment.id]).await?;
+    {
+        let seeding = seed_configured_networks(&fixture, &networks);
+        tokio::pin!(seeding);
+        tokio::select! {
+            result = &mut seeding => panic!("startup did not wait for DHCP: {result:?}"),
+            _ = crate::tests::common::postgres::wait_for_blocked_query(&fixture.env.pool, blocker_pid, "pg_advisory_xact_lock") => {}
+        }
+        allocator.commit().await?;
+        tokio::time::timeout(Duration::from_secs(5), &mut seeding).await??;
+    }
+    assert_eq!(
+        db::network_segment::find_by_name(&fixture.env.pool, name)
+            .await?
+            .prefixes[0]
+            .svi_ip,
+        Some(address)
+    );
     assert_eq!(
         receipt(&fixture, segment.id, "vlan_id").await?.state,
         AllocationState::Attached
