@@ -1046,24 +1046,6 @@ impl ExploredManagedHost {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ExploredManagedSwitch {
-    /// The Switch's BMC IP
-    pub bmc_ip: IpAddr,
-    /// Exploration report for this switch endpoint
-    pub report: EndpointExplorationReport,
-}
-
-impl ExploredManagedSwitch {
-    pub fn bmc_info(&self) -> BmcInfo {
-        BmcInfo {
-            ip: Some(self.bmc_ip),
-            ..Default::default()
-        }
-    }
-}
-
 /// Serialization methods for types which support FromStr/Display
 mod serialize_option_display {
     use std::fmt::Display;

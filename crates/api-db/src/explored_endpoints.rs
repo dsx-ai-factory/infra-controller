@@ -179,6 +179,33 @@ pub async fn find_by_ips(
         .map_err(|e| DatabaseError::new("explored_endpoints::find_by_ips", e))
 }
 
+/// Completed endpoint rows at `ips`, excluding missing and unfinished endpoints.
+/// Completion is checked before report decoding. Empty input performs no read;
+/// results have no defined order.
+pub async fn find_preingestion_complete_by_ips(
+    db: impl DbReader<'_>,
+    ips: &[IpAddr],
+) -> Result<Vec<ExploredEndpoint>, DatabaseError> {
+    if ips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let query = "SELECT
+            address, exploration_report, version, preingestion_state,
+            waiting_for_explorer_refresh, exploration_requested, last_redfish_bmc_reset,
+            last_ipmitool_bmc_reset, last_redfish_reboot, last_redfish_powercycle,
+            pause_ingestion_and_poweron, pause_remediation, boot_interface_mac, boot_interface_id
+        FROM explored_endpoints
+        WHERE address = ANY($1) AND preingestion_state->'state' = '\"complete\"'";
+
+    sqlx::query_as::<_, DbExploredEndpoint>(query)
+        .bind(ips)
+        .fetch_all(db)
+        .await
+        .map(|endpoints| endpoints.into_iter().map(Into::into).collect())
+        .map_err(|e| DatabaseError::new("explored_endpoints::find_preingestion_complete_by_ips", e))
+}
+
 /// The exploration report recorded for the BMC at `ip`, or `None` before
 /// site explorer has explored it.
 pub async fn find_report_by_ip(
@@ -1342,6 +1369,48 @@ mod tests {
 
     use super::*;
     use crate::TransactionVending as _;
+
+    #[crate::sqlx_test]
+    async fn completed_endpoint_reads_filter_addresses_and_state_before_decoding(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let [ipv4, ipv6, unfinished, unrelated, missing] = [
+            "192.0.2.1",
+            "2001:db8::1",
+            "192.0.2.2",
+            "192.0.2.3",
+            "192.0.2.4",
+        ]
+        .map(|address| address.parse::<IpAddr>().unwrap());
+        let mut txn = pool.txn_begin().await?;
+        for address in [ipv4, ipv6, unfinished, unrelated] {
+            insert(address, &Default::default(), false, &mut txn).await?;
+        }
+        for address in [ipv4, ipv6, unrelated] {
+            set_preingestion_complete(address, &mut txn).await?;
+        }
+        // Neither a requested unfinished report nor an unrelated completed
+        // report may enter the decoder, even with an unreadable stored format.
+        sqlx::query(
+            "UPDATE explored_endpoints SET exploration_report = '[]' WHERE address = ANY($1)",
+        )
+        .bind([unfinished, unrelated].as_slice())
+        .execute(txn.as_mut())
+        .await?;
+        txn.commit().await?;
+
+        let found =
+            find_preingestion_complete_by_ips(&pool, &[ipv4, ipv6, unfinished, missing]).await?;
+        assert_eq!(
+            found
+                .iter()
+                .map(|endpoint| endpoint.address)
+                .collect::<HashSet<_>>(),
+            HashSet::from([ipv4, ipv6]),
+        );
+        assert_eq!(found.len(), 2);
+        Ok(())
+    }
 
     #[crate::sqlx_test]
     async fn delete_many_follows_explorer_lock_order(

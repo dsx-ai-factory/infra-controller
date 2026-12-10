@@ -124,12 +124,20 @@ pub struct SiteExplorerConfig {
     /// The minimum time between the extra identify-and-create passes for the
     /// switches and power shelves whose endpoints have completed preingestion
     /// while `create_machines` still has hosts to create in a run. A pass
-    /// starts once this interval has elapsed since the run started or since
+    /// starts once this interval has elapsed since host creation started or since
     /// the previous pass and the host creations already in flight have
     /// finished. The pass also runs once at the end of every run, and
     /// `switches_created_per_run` and `power_shelves_created_per_run` count
     /// across all passes of a run. `0s` disables the extra passes. Read at
     /// startup. A change needs a restart.
+    ///
+    /// Without an extra pass, the final pass selects candidates from the
+    /// completed reports read after probing. Devices absent from that candidate
+    /// list wait for the next run. Creation still rechecks every allocated alias,
+    /// so a selected device can be created if its remaining aliases complete
+    /// before that check. After an extra pass, all remaining passes read fresh
+    /// reports. This interval is not a maximum readiness delay: the final host
+    /// batch can outlast it.
     #[serde(
         default = "SiteExplorerConfig::default_switch_and_power_shelf_pass_interval",
         deserialize_with = "deserialize_duration",

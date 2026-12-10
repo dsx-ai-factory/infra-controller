@@ -22,6 +22,8 @@ use std::sync::Arc;
 use carbide_site_explorer::SwitchCreator;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_test_harness::prelude::*;
+use carbide_test_support::Outcome::Yields;
+use carbide_test_support::{Case, check_cases_async};
 use db::{self, TransactionVending as _, explored_endpoints as db_explored_endpoints};
 use mac_address::MacAddress;
 use model::allocation_type::AllocationType;
@@ -34,6 +36,7 @@ use model::switch::SwitchSearchFilter;
 use rpc::forge::DhcpDiscovery;
 
 use crate::env::{Env, expected_switch_fixture, explored_managed_switch_fixture};
+use crate::machine_fixtures::discover_bmc;
 
 #[sqlx_test]
 async fn test_site_explorer_switch_discovery(
@@ -163,11 +166,32 @@ async fn test_site_explorer_switch_discovery(
         assert_eq!(res.clone().unwrap().systems, report.report.systems);
     }
 
+    let address = switch_ip.parse()?;
     let mut txn = env.pool.txn_begin().await?;
-    db_explored_endpoints::set_preingestion_complete(switch_ip.parse().unwrap(), &mut txn).await?;
+    db_explored_endpoints::request_exploration_for_addresses(&[address], txn.as_mut()).await?;
     txn.commit().await?;
 
-    explorer.run_single_iteration().await.unwrap();
+    // Complete preingestion after this run has loaded its index. Identification
+    // must read the new state instead of postponing creation until the next run.
+    let blocker = explorer.endpoint_explorer().block_next_exploration();
+    let complete_during_probe = async {
+        blocker.wait_until_started().await;
+        let mut txn = env.pool.txn_begin().await?;
+        db_explored_endpoints::set_preingestion_complete(address, &mut txn).await?;
+        txn.commit().await?;
+        blocker.release();
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let iteration = async {
+        explorer.run_single_iteration().await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    tokio::try_join!(iteration, complete_during_probe)?;
+
+    let completed = db_explored_endpoints::find_by_ips(&env.pool, vec![address]).await?;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].preingestion_state, PreingestionState::Complete);
+    assert_eq!(completed[0].report_version.version_nr(), 2);
 
     assert_eq!(
         test_meter
@@ -261,7 +285,8 @@ async fn switch_creation_waits_for_all_known_bmc_preingestion_endpoints(
         .parse()?;
     let ipv6: IpAddr = "2001:db8::97f0".parse()?;
     let expected_switch = expected_switch_fixture(bmc_mac, nvos_mac, "SW-DUAL-STACK");
-    let explored_switch = explored_managed_switch_fixture(ipv4, nvos_mac, Some("SW-DUAL-STACK"));
+    let ipv4_report = explored_managed_switch_fixture(nvos_mac, Some("SW-DUAL-STACK"));
+    let ipv6_report = explored_managed_switch_fixture(nvos_mac, Some("SW-OTHER-ALIAS"));
 
     let mut txn = env.pool.txn_begin().await?;
     db::expected_switch::create(&mut txn, expected_switch.clone()).await?;
@@ -272,7 +297,7 @@ async fn switch_creation_waits_for_all_known_bmc_preingestion_endpoints(
         .id;
     db::machine_interface_address::insert(&mut txn, interface_id, ipv6, AllocationType::Dhcp)
         .await?;
-    db_explored_endpoints::insert(ipv4, &explored_switch.report, false, &mut txn).await?;
+    db_explored_endpoints::insert(ipv4, &ipv4_report, false, &mut txn).await?;
     db_explored_endpoints::set_preingestion_complete(ipv4, &mut txn).await?;
     txn.commit().await?;
 
@@ -307,7 +332,7 @@ async fn switch_creation_waits_for_all_known_bmc_preingestion_endpoints(
         let mut txn = env.pool.txn_begin().await?;
         db_explored_endpoints::delete(&mut txn, ipv6).await?;
         if let Some(state) = &state {
-            db_explored_endpoints::insert(ipv6, &explored_switch.report, false, &mut txn).await?;
+            db_explored_endpoints::insert(ipv6, &ipv6_report, false, &mut txn).await?;
             db_explored_endpoints::set_preingestion_for_addresses(&[ipv6], state.clone(), &mut txn)
                 .await?;
         }
@@ -320,7 +345,7 @@ async fn switch_creation_waits_for_all_known_bmc_preingestion_endpoints(
         // must not bypass an unexplored or unfinished IPv6 alias, even when it is not runnable.
         assert!(
             !switch_creator
-                .create_managed_switch(&explored_switch, &expected_switch, &env.pool)
+                .create_managed_switch(ipv4, &expected_switch, &env.pool)
                 .await?,
             "{scenario}"
         );
@@ -353,23 +378,51 @@ async fn switch_creation_waits_for_all_known_bmc_preingestion_endpoints(
     let mut txn = env.pool.txn_begin().await?;
     db_explored_endpoints::set_preingestion_complete(ipv6, &mut txn).await?;
     txn.commit().await?;
-    assert!(
-        switch_creator
-            .create_managed_switch(&explored_switch, &expected_switch, &env.pool)
-            .await?
-    );
-    assert_eq!(
-        db::switch::find_ids(&env.pool, SwitchSearchFilter::default())
-            .await?
-            .len(),
-        1
-    );
+    let pool = &env.pool;
+    let creator = &switch_creator;
+    let expected = &expected_switch;
+    check_cases_async(
+        [
+            Case {
+                scenario: "IPv4 candidate uses its own report",
+                input: ipv4,
+                expect: Yields(vec![ipv4_report.clone().generate_switch_id()?.unwrap()]),
+            },
+            Case {
+                scenario: "IPv6 candidate uses its own report",
+                input: ipv6,
+                expect: Yields(vec![ipv6_report.clone().generate_switch_id()?.unwrap()]),
+            },
+        ],
+        |address| async move {
+            assert!(
+                creator
+                    .create_managed_switch(address, expected, pool)
+                    .await
+                    .expect("create the switch from the selected address")
+            );
+            let ids = db::switch::find_ids(pool, SwitchSearchFilter::default())
+                .await
+                .expect("reload the committed switch");
+
+            // Keep both reports unchanged while selecting the other alias next.
+            let mut txn = pool.txn_begin().await.expect("begin switch removal");
+            for id in &ids {
+                db::switch::final_delete(*id, &mut txn)
+                    .await
+                    .expect("remove the switch before the next candidate");
+            }
+            txn.commit().await.expect("commit switch removal");
+            Ok::<_, ()>(ids)
+        },
+    )
+    .await;
 
     Ok(())
 }
 
 #[sqlx_test]
-async fn switch_creation_preserves_operator_declared_nvos_interfaces(
+async fn switch_creation_rechecks_report_and_preserves_declared_nvos_interfaces(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
@@ -377,31 +430,79 @@ async fn switch_creation_preserves_operator_declared_nvos_interfaces(
     let declared_nvos_mac: MacAddress = "B8:3F:D2:90:97:E1".parse()?;
     let observed_nvos_mac: MacAddress = "B8:3F:D2:90:97:E2".parse()?;
     let expected_switch = expected_switch_fixture(bmc_mac, declared_nvos_mac, "SW-AUTHORITATIVE");
-    let explored_switch = explored_managed_switch_fixture(
-        "10.0.0.3".parse()?,
-        observed_nvos_mac,
-        Some("SW-AUTHORITATIVE"),
-    );
+    let bmc_ip = discover_bmc(env.api(), env.underlay_segment, bmc_mac, "NVIDIA/OOB").await;
+    let switch_report =
+        explored_managed_switch_fixture(observed_nvos_mac, Some("SW-AUTHORITATIVE"));
 
     let mut txn = env.pool.txn_begin().await?;
     db::expected_switch::create(&mut txn, expected_switch.clone()).await?;
-    db_explored_endpoints::insert(
-        explored_switch.bmc_ip,
-        &explored_switch.report,
-        false,
-        &mut txn,
-    )
-    .await?;
-    db_explored_endpoints::set_preingestion_complete(explored_switch.bmc_ip, &mut txn).await?;
+    db_explored_endpoints::insert(bmc_ip, &switch_report, false, &mut txn).await?;
+    db_explored_endpoints::set_preingestion_complete(bmc_ip, &mut txn).await?;
     txn.commit().await?;
 
     let switch_creator =
         SwitchCreator::new(env.pool.clone(), (&SiteExplorerConfig::default()).into());
-    assert!(
-        switch_creator
-            .create_managed_switch(&explored_switch, &expected_switch, &env.pool)
+    // Both rejected reports still have usable identity material. Only the
+    // creation-time type/class check keeps them out of switch inventory.
+    let switch_id = switch_report.clone().generate_switch_id()?.unwrap();
+    let cases = [
+        (
+            "unknown endpoint with switch chassis",
+            EndpointExplorationReport {
+                endpoint_type: EndpointType::Unknown,
+                ..switch_report.clone()
+            },
+            false,
+        ),
+        (
+            "BMC with identity but no switch classification",
+            EndpointExplorationReport {
+                chassis: vec![Chassis {
+                    id: "Chassis_0".to_string(),
+                    ..switch_report.chassis[0].clone()
+                }],
+                ..switch_report.clone()
+            },
+            false,
+        ),
+        ("eligible switch BMC", switch_report, true),
+    ];
+    for (scenario, report, expected_created) in cases {
+        assert_eq!(report.clone().generate_switch_id()?, Some(switch_id));
+        let endpoint = db_explored_endpoints::find_all_by_ip(bmc_ip, &env.pool)
             .await?
-    );
+            .pop()
+            .unwrap();
+        let mut txn = env.pool.txn_begin().await?;
+        assert_eq!(
+            db_explored_endpoints::try_update(
+                bmc_ip,
+                endpoint.report_version,
+                &report,
+                false,
+                txn.as_mut(),
+            )
+            .await?,
+            db::ConditionalWrite::Applied(())
+        );
+        txn.commit().await?;
+        assert_eq!(
+            switch_creator
+                .create_managed_switch(bmc_ip, &expected_switch, &env.pool)
+                .await?,
+            expected_created,
+            "{scenario}"
+        );
+        assert_eq!(
+            db::switch::find_ids(&env.pool, SwitchSearchFilter::default()).await?,
+            if expected_created {
+                vec![switch_id]
+            } else {
+                vec![]
+            },
+            "{scenario}"
+        );
+    }
 
     let reloaded = db::expected_switch::find_by_bmc_mac_address(&env.pool, bmc_mac)
         .await?
@@ -422,18 +523,12 @@ async fn switch_skips_creation_when_bmc_mac_already_used(
     let nvos_mac: MacAddress = "B8:3F:D2:90:97:D1".parse().unwrap();
 
     let expected_switch = expected_switch_fixture(bmc_mac, nvos_mac, "SW-DRIFT");
-    let explored_switch =
-        explored_managed_switch_fixture("10.0.0.1".parse()?, nvos_mac, Some("SW-DRIFT-v1"));
+    let bmc_ip = discover_bmc(env.api(), env.underlay_segment, bmc_mac, "NVIDIA/OOB").await;
+    let switch_report = explored_managed_switch_fixture(nvos_mac, Some("SW-DRIFT-v1"));
     let mut txn = env.pool.txn_begin().await?;
     db::expected_switch::create(&mut txn, expected_switch.clone()).await?;
-    db_explored_endpoints::insert(
-        explored_switch.bmc_ip,
-        &explored_switch.report,
-        false,
-        &mut txn,
-    )
-    .await?;
-    db_explored_endpoints::set_preingestion_complete(explored_switch.bmc_ip, &mut txn).await?;
+    db_explored_endpoints::insert(bmc_ip, &switch_report, false, &mut txn).await?;
+    db_explored_endpoints::set_preingestion_complete(bmc_ip, &mut txn).await?;
     txn.commit().await?;
 
     let switch_creator =
@@ -443,7 +538,7 @@ async fn switch_skips_creation_when_bmc_mac_already_used(
     // and inserts a switches row.
     assert!(
         switch_creator
-            .create_managed_switch(&explored_switch, &expected_switch, &env.pool)
+            .create_managed_switch(bmc_ip, &expected_switch, &env.pool)
             .await?,
         "first discovery must create a switch row"
     );
@@ -455,17 +550,27 @@ async fn switch_skips_creation_when_bmc_mac_already_used(
     // Second discovery, we hit the same BMC MAC, but get a different chassis serial.
     // Without the BMC MAC check, this would give us a different SwitchId and insert
     // a second record.
+    let endpoint = db_explored_endpoints::find_all_by_ip(bmc_ip, &env.pool)
+        .await?
+        .pop()
+        .expect("the first report exists");
+    let refreshed_report = explored_managed_switch_fixture(nvos_mac, Some("SW-DRIFT-v2"));
+    let mut txn = env.pool.txn_begin().await?;
+    assert_eq!(
+        db_explored_endpoints::try_update(
+            endpoint.address,
+            endpoint.report_version,
+            &refreshed_report,
+            false,
+            txn.as_mut(),
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await?;
     assert!(
         !switch_creator
-            .create_managed_switch(
-                &explored_managed_switch_fixture(
-                    "10.0.0.1".parse().unwrap(),
-                    nvos_mac,
-                    Some("SW-DRIFT-v2"),
-                ),
-                &expected_switch,
-                &env.pool,
-            )
+            .create_managed_switch(bmc_ip, &expected_switch, &env.pool)
             .await?,
         "second discovery with drifted fingerprint must not create a duplicate row"
     );
@@ -477,6 +582,113 @@ async fn switch_skips_creation_when_bmc_mac_already_used(
         "exactly one switch row, original ID preserved"
     );
 
+    Ok(())
+}
+
+/// A selected address can move to another BMC and receive a new report before
+/// creation. The old expected switch must not consume the replacement identity.
+#[sqlx_test]
+async fn switch_creation_rejects_a_reassigned_candidate_address(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let old_mac: MacAddress = "B8:3F:D2:90:97:D4".parse()?;
+    let new_mac: MacAddress = "B8:3F:D2:90:97:D6".parse()?;
+    let candidate_ip = discover_bmc(env.api(), env.underlay_segment, old_mac, "NVIDIA/OOB").await;
+    discover_bmc(env.api(), env.underlay_segment, new_mac, "NVIDIA/OOB").await;
+    let expected_old = expected_switch_fixture(old_mac, old_mac, "SW-OLD-OWNER");
+    let expected_new = expected_switch_fixture(new_mac, new_mac, "SW-NEW-OWNER");
+    let old_report = explored_managed_switch_fixture(old_mac, Some("SW-OLD-OWNER"));
+    let new_report = explored_managed_switch_fixture(new_mac, Some("SW-NEW-OWNER"));
+    let new_id = new_report.clone().generate_switch_id()?.unwrap();
+    assert_ne!(old_report.clone().generate_switch_id()?, Some(new_id));
+
+    let mut txn = env.pool.txn_begin().await?;
+    db::expected_switch::create(&mut txn, expected_old.clone()).await?;
+    db::expected_switch::create(&mut txn, expected_new.clone()).await?;
+    let old_interface = db::machine_interface::find_by_mac_address(&mut *txn, old_mac)
+        .await?
+        .remove(0);
+    let new_interface = db::machine_interface::find_by_mac_address(&mut *txn, new_mac)
+        .await?
+        .remove(0);
+    db::machine_interface_address::assign_static(&mut txn, old_interface.id, candidate_ip).await?;
+    db_explored_endpoints::insert(candidate_ip, &old_report, false, &mut txn).await?;
+    db_explored_endpoints::set_preingestion_complete(candidate_ip, &mut txn).await?;
+    txn.commit().await?;
+    let selected = db_explored_endpoints::find_all_by_ip(candidate_ip, &env.pool)
+        .await?
+        .pop()
+        .unwrap();
+
+    // These are the same locked address writes used by static remove/assign.
+    // Neither removes the completed exploration row at the reassigned IP.
+    let mut txn = env.pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::delete_by_address_and_mac(
+            &mut txn,
+            candidate_ip,
+            old_mac,
+            AllocationType::Static,
+        )
+        .await?,
+        vec![old_interface.id]
+    );
+    db::machine_interface_address::assign_static(&mut txn, new_interface.id, candidate_ip).await?;
+    assert_eq!(
+        db_explored_endpoints::try_update(
+            candidate_ip,
+            selected.report_version,
+            &new_report,
+            false,
+            txn.as_mut(),
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await?;
+
+    let switch_creator =
+        SwitchCreator::new(env.pool.clone(), (&SiteExplorerConfig::default()).into());
+    assert!(
+        !switch_creator
+            .create_managed_switch(candidate_ip, &expected_old, &env.pool)
+            .await?,
+        "the retained candidate no longer belongs to the old expected switch"
+    );
+    assert!(
+        db::switch::find_ids(&env.pool, Default::default())
+            .await?
+            .is_empty()
+    );
+    for id in [old_interface.id, new_interface.id] {
+        assert!(
+            db::machine_interface::find_one(&env.pool, id)
+                .await?
+                .switch_id
+                .is_none()
+        );
+    }
+
+    assert!(
+        switch_creator
+            .create_managed_switch(candidate_ip, &expected_new, &env.pool)
+            .await?,
+        "the current owner can still be ingested"
+    );
+    assert_eq!(
+        db::switch::find_ids(&env.pool, Default::default()).await?,
+        vec![new_id]
+    );
+    assert_eq!(
+        db::machine_interface::find_one(&env.pool, new_interface.id)
+            .await?
+            .switch_id,
+        Some(new_id)
+    );
+    let old_interface = db::machine_interface::find_one(&env.pool, old_interface.id).await?;
+    assert!(old_interface.switch_id.is_none());
+    assert!(old_interface.addresses.is_empty());
     Ok(())
 }
 
@@ -494,25 +706,19 @@ async fn switch_treats_na_chassis_serial_as_missing(
     let nvos_mac: MacAddress = "B8:3F:D2:90:97:D3".parse().unwrap();
 
     let expected_switch = expected_switch_fixture(bmc_mac, nvos_mac, "SW-NA");
-    let explored_switch =
-        explored_managed_switch_fixture("10.0.0.2".parse()?, nvos_mac, Some("NA"));
+    let bmc_ip = discover_bmc(env.api(), env.underlay_segment, bmc_mac, "NVIDIA/OOB").await;
+    let switch_report = explored_managed_switch_fixture(nvos_mac, Some("NA"));
     let mut txn = env.pool.txn_begin().await?;
     db::expected_switch::create(&mut txn, expected_switch.clone()).await?;
-    db_explored_endpoints::insert(
-        explored_switch.bmc_ip,
-        &explored_switch.report,
-        false,
-        &mut txn,
-    )
-    .await?;
-    db_explored_endpoints::set_preingestion_complete(explored_switch.bmc_ip, &mut txn).await?;
+    db_explored_endpoints::insert(bmc_ip, &switch_report, false, &mut txn).await?;
+    db_explored_endpoints::set_preingestion_complete(bmc_ip, &mut txn).await?;
     txn.commit().await?;
 
     let switch_creator =
         SwitchCreator::new(env.pool.clone(), (&SiteExplorerConfig::default()).into());
 
     let result = switch_creator
-        .create_managed_switch(&explored_switch, &expected_switch, &env.pool)
+        .create_managed_switch(bmc_ip, &expected_switch, &env.pool)
         .await;
     assert!(
         result.is_err(),
