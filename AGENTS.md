@@ -238,8 +238,15 @@ candidate for a draft.
 ## Documentation review
 
 These are documentation checks. Apply every relevant check before requesting
-review. Document the complete contract, including conditions and failure paths.
+review and when reviewing documentation. Document the complete contract,
+including conditions and failure paths.
 
+- Before marking a documentation finding as blocking, check the surrounding
+  instructions at the reviewed revision. State the conditions that trigger the
+  issue and its concrete consequence, such as a failed step, an incorrect
+  operator decision, or a violated requirement. Cite the implementation,
+  observed output, or documented requirement that supports the finding.
+  Treat readability improvements without such a consequence as optional.
 - Verify interface spelling/case, requiredness, defaults, formats/units/bounds,
   accepted values, mutual exclusions/interactions, global/subcommand position,
   required order, omission/fallback behavior, output, side effects, errors, and
@@ -250,6 +257,18 @@ review. Document the complete contract, including conditions and failure paths.
   or test target and compare actual `--help`. Verify API, configuration,
   environment-variable, and state contracts through schemas, handlers, or
   exercised output. If any answer is unknown, stop and ask the owner.
+- Before posting an inline documentation suggestion, apply its exact replacement
+  to a scratch copy at the reviewed revision and run the applicable checks in
+  this section. Lint the entire destination file for Markdown changes. For
+  commands and procedures, verify the output or downstream behavior the
+  documentation promises.
+- In a follow-up documentation review, use the original required findings as
+  the checklist. Verify each at the new revision and report which findings are
+  resolved, still open, or withdrawn. For each newly discovered blocker, cite
+  evidence and explain its consequence. Preserve the priority of optional
+  findings unless new evidence changes their consequence. If the author applied
+  a faulty suggestion you posted, acknowledge the error in the original thread
+  and provide one verified replacement.
 - Never edit a generated reference. Change interface sources, regenerate every
   affected output, and prove they stay in sync. For admin CLI help, follow
   [CLI generation](crates/admin-cli/AGENTS.md#documentation).
