@@ -22917,7 +22917,6 @@ components:
       description: One component entry in a stored host firmware config response.
       required:
         - type
-        - driveModel
         - firmware
       properties:
         type:
@@ -23669,7 +23668,6 @@ components:
         - inUse
         - ready
         - error
-        - decommissioning
         - decommissioned
         - maintenance
         - unknown
@@ -24107,7 +24105,6 @@ components:
         - statusHistory
         - created
         - updated
-        - siteCapabilities
       properties:
         id:
           type: string
@@ -24177,7 +24174,6 @@ components:
       required:
         - siteIds
         - targetedInstanceCreation
-        - crossTenantInterfaceCreation
       properties:
         siteIds:
           type: array
@@ -24409,7 +24405,6 @@ components:
         - contact
         - capabilities
         - machineStats
-        - gpuStats
       properties:
         id:
           type: string
@@ -24595,8 +24590,6 @@ components:
         - nvLinkPartition
         - flow
         - imageBasedOperatingSystem
-        - vpcSlaac
-        - dpsPowerManagement
       properties:
         tenantSitePrefix:
           type: boolean
@@ -25275,10 +25268,7 @@ components:
         - siteId
         - controllerVpcId
         - networkVirtualizationType
-        - slaacEnabled
         - routingProfile
-        - powerResourceGroup
-        - routingProfileOverrides
         - requestedVni
         - vni
         - networkSecurityGroupId
@@ -25397,7 +25387,9 @@ components:
           format: uuid
           description: ID of the default NVLink Logical Partition that GPUs for all Instances in the VPC will attach to
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: String key-value pairs describing VPC labels
         status:
           $ref: '#/components/schemas/VpcStatus'
@@ -26121,7 +26113,6 @@ components:
       required:
         - id
         - name
-        - labels
         - siteId
         - vpcId
         - ipBlockId
@@ -26719,7 +26710,9 @@ components:
           description: 'Whether SHARP is enabled for the InfiniBand Partition'
           readOnly: true
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: String key-value pairs describing InfiniBand Partition labels. Up to 10 key-value pairs can be specified
         status:
           $ref: '#/components/schemas/InfiniBandPartitionStatus'
@@ -27429,9 +27422,6 @@ components:
         - rootFsId
         - rootFsLabel
         - ipxeScript
-        - ipxeTemplateId
-        - ipxeTemplateParameters
-        - ipxeTemplateArtifacts
         - userData
         - isCloudInit
         - phoneHomeEnabled
@@ -28194,7 +28184,9 @@ components:
           description: 'ID of the Site that owns the Instance Type'
           format: uuid
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'User-defined key-value labels for the Instance Type'
         machineCapabilities:
           type: array
@@ -28807,7 +28799,9 @@ components:
             - 'null'
           description: 'UserData is inherited from Operating System or specified by user if allowed'
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'User-specified Instance labels'
         isUpdatePending:
           type: boolean
@@ -28848,7 +28842,9 @@ components:
           items:
             $ref: '#/components/schemas/DpuExtensionServiceDeployment'
         sshKeyGroupIds:
-          type: array
+          type:
+            - array
+            - 'null'
           description: IDs of SSH Key Groups associated with this Instance
           items:
             type: string
@@ -28900,7 +28896,6 @@ components:
         - machineId
         - operatingSystemId
         - networkSecurityGroupId
-        - powerProfile
         - networkSecurityGroupPropagationDetails
         - networkSecurityGroupInherited
         - controllerInstanceId
@@ -28914,7 +28909,6 @@ components:
         - autoNetwork
         - interfaces
         - infinibandInterfaces
-        - spectrumXAttachments
         - nvLinkInterfaces
         - dpuExtensionServiceDeployments
         - sshKeyGroupIds
@@ -29662,8 +29656,6 @@ components:
       required:
         - id
         - instanceId
-        - instanceTenantId
-        - vpcTenantId
         - subnetId
         - vpcPrefixId
         - isPhysical
@@ -29672,7 +29664,6 @@ components:
         - virtualFunctionId
         - macAddress
         - ipAddresses
-        - ipPrefixes
         - requestedIpAddress
         - inlineRoutingProfile
         - status
@@ -29850,7 +29841,9 @@ components:
             - 'null'
           description: 'MAC address of the Interface'
         ipAddresses:
-          type: array
+          type:
+            - array
+            - 'null'
           description: A list of IPv4 or IPv6 addresses
           items:
             type: string
@@ -30429,11 +30422,6 @@ components:
         - model
         - serialNumber
         - description
-        - operationStatus
-        - operationStatusDetails
-        - nvLinkDomainIds
-        - taskStats
-        - health
       examples:
         - id: rack-01
           name: Rack-01
@@ -30690,8 +30678,6 @@ components:
       description: A single component difference found during rack validation
       required:
         - type
-        - id
-        - macAddress
       properties:
         type:
           type: string
@@ -30761,8 +30747,6 @@ components:
         - powerState
         - operationStatus
         - leakStatus
-        - leakHandlingStatus
-        - health
       properties:
         id:
           type: string
@@ -30871,14 +30855,9 @@ components:
         - powerState
         - operationStatus
         - leakStatus
-        - leakHandlingStatus
         - position
         - bmcs
-        - nvosPorts
         - rackId
-        - nvLinkDomainId
-        - taskStats
-        - health
       examples:
         - id: fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g
           operationStatus: Ready
@@ -34749,7 +34728,6 @@ components:
 
         Clients pick the decoder by the `version` field; future report schemas will be exposed as `TaskReportV2` etc. and conveyed via a parallel response field, leaving v1 consumers untouched.
       required:
-        - targetResolution
         - version
         - stages
       properties:
@@ -34845,10 +34823,6 @@ components:
       required:
         - componentType
         - status
-        - totalComponents
-        - succeededComponents
-        - failedComponents
-        - targets
       properties:
         targets:
           type: array
@@ -35559,7 +35533,6 @@ components:
         - associatedDpuMachineIds
         - placementInRack
         - maintenanceMessage
-        - scoutVersion
         - health
         - labels
         - status
@@ -35674,7 +35647,9 @@ components:
           $ref: '#/components/schemas/MachineMetadata'
           description: Only available to Providers. Returned if the `includeMetadata` query parameter is specified. Otherwise attribute is omitted from response.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'User-specified Machine labels'
         status:
           $ref: '#/components/schemas/MachineStatus'
@@ -36018,15 +35993,6 @@ components:
       title: MachineMetadata
       type: object
       description: Describes metadata for various Machine components. Every field is present; unavailable DMI, BMC, and lifecycle data is null, while unavailable inventory and LLDP collections are empty arrays.
-      required:
-        - dmiData
-        - bmcInfo
-        - gpus
-        - disks
-        - networkInterfaces
-        - infinibandInterfaces
-        - lifecycleState
-        - lldpNeighbors
       examples:
         - dmiData:
             boardName: 7Z23CTOLWB
@@ -36443,7 +36409,6 @@ components:
         - totalMemory
         - frequency
         - pciBusId
-        - deviceId
       properties:
         name:
           type:
@@ -36768,7 +36733,6 @@ components:
         - numaNode
         - description
         - slot
-        - deviceId
       properties:
         macAddress:
           type:
@@ -36832,7 +36796,6 @@ components:
         - numaNode
         - description
         - slot
-        - deviceId
       properties:
         guid:
           type:
@@ -37110,7 +37073,6 @@ components:
         - bmcMacAddress
         - chassisSerialNumber
         - fallbackDPUSerialNumbers
-        - interfaces
         - skuId
         - machineId
         - rackId
@@ -37119,13 +37081,10 @@ components:
         - manufacturer
         - model
         - description
-        - serverName
         - slotId
         - trayIdx
         - hostId
         - isDpfEnabled
-        - dpuPolicy
-        - retainBmcCredentials
         - labels
         - created
         - updated
@@ -37152,7 +37111,9 @@ components:
           type: string
           description: Serial number of the Expected Machine's chassis
         fallbackDPUSerialNumbers:
-          type: array
+          type:
+            - array
+            - 'null'
           description: Serial numbers of the Expected Machine's fallback DPUs (Data Processing Units)
           items:
             type: string
@@ -37233,7 +37194,9 @@ components:
           format: int32
           description: Host ID within the tray
         isDpfEnabled:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: |-
             When true, this host is eligible for DPF-based provisioning.
             Returns the effective setting: true when no value is configured.
@@ -37255,7 +37218,9 @@ components:
             This is the stored setting, not the current credential state: if it changed to true after rotation, NICo still holds the rotated password.
             Returns false when no value is stored, as for Expected Machines created before this field existed.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: User-defined key-value pairs for organizing and categorizing Expected Machines
         hostLifecycleProfile:
           $ref: '#/components/schemas/HostLifecycleProfile'
@@ -37780,7 +37745,9 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves
         created:
           type: string
@@ -38063,7 +38030,6 @@ components:
         - rackId
         - siteId
         - rackProfileId
-        - rackGroupId
         - name
         - description
         - labels
@@ -38102,7 +38068,9 @@ components:
           type: string
           description: Human-readable description of the Expected Rack
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: |-
             User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
         created:
@@ -38339,7 +38307,9 @@ components:
           description: ID of the Site the Expected Rack Group belongs to
           readOnly: true
         site:
-          $ref: '#/components/schemas/SiteSummary'
+          oneOf:
+            - $ref: '#/components/schemas/SiteSummary'
+            - type: 'null'
           description: Summary of the Site, present when requested through includeRelation
           readOnly: true
         topology:
@@ -38768,8 +38738,6 @@ components:
         - siteId
         - bmcMacAddress
         - switchSerialNumber
-        - nvosInterfaces
-        - nvosMacAddresses
         - rackId
         - bmcIpAddress
         - name
@@ -38866,7 +38834,9 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: User-defined key-value pairs for organizing and categorizing Expected Switches
         created:
           type: string
@@ -39226,8 +39196,6 @@ components:
       required:
         - id
         - siteId
-        - description
-        - schemaVersion
         - deviceType
         - associatedMachineIds
         - components
@@ -39644,7 +39612,6 @@ components:
         - siteId
         - infrastructureProviderId
         - tenantId
-        - managed
         - routingType
         - prefix
         - prefixLength
@@ -39742,7 +39709,6 @@ components:
       required:
         - id
         - name
-        - managed
         - routingType
         - prefix
         - prefixLength
@@ -40009,7 +39975,9 @@ components:
             - type: 'null'
           description: Attachment statistics for the Network Security Group. Returned when the `includeAttachmentStats` query parameter is set to true in retrieval endpoints.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'Set of labels/tags for the Network Security Group'
         created:
           type: string
@@ -40952,8 +40920,6 @@ components:
         - name
         - description
         - serviceType
-        - deploymentType
-        - dpuTarget
         - siteId
         - tenantId
         - version
@@ -41112,8 +41078,6 @@ components:
         - id
         - name
         - serviceType
-        - deploymentType
-        - dpuTarget
         - latestVersion
         - status
       properties:
@@ -42867,7 +42831,9 @@ components:
             - type: 'null'
           description: Health information for the DPU
         labels:
-          type: object
+          type:
+            - object
+            - 'null'
           additionalProperties:
             type: string
           description: Labels associated with the DPU
@@ -42909,7 +42875,6 @@ components:
         - dpuNetworkConfig
         - lastRebooted
         - placementInRack
-        - lldpNeighbors
     DpuMachineSummary:
       title: DpuMachineSummary
       type: object
@@ -42962,7 +42927,9 @@ components:
             - type: 'null'
           description: Health information for the DPU
         labels:
-          type: object
+          type:
+            - object
+            - 'null'
           additionalProperties:
             type: string
           description: Labels associated with the DPU
@@ -43006,7 +42973,6 @@ components:
         - dpuNetworkConfig
         - lastRebooted
         - placementInRack
-        - lldpNeighbors
     DpuMachineInterface:
       title: DpuMachineInterface
       type: object

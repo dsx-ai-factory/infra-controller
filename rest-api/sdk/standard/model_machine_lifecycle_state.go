@@ -174,32 +174,6 @@ func (o MachineLifecycleState) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineLifecycleState) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"value",
-		"isAboveSLA",
-		"slaSeconds",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["updated"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "updated")
-	}
-
 	varMachineLifecycleState := _MachineLifecycleState{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -212,6 +186,41 @@ func (o *MachineLifecycleState) UnmarshalJSON(data []byte) (err error) {
 	*o = MachineLifecycleState(varMachineLifecycleState)
 
 	return err
+}
+
+func (o *MachineLifecycleState) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"value",
+		"isAboveSLA",
+		"slaSeconds",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineLifecycleState")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["updated"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "updated")
+	}
+
+	varMachineLifecycleState := _MachineLifecycleState{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineLifecycleState)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineLifecycleState(varMachineLifecycleState)
+	return nil
 }
 
 type NullableMachineLifecycleState struct {

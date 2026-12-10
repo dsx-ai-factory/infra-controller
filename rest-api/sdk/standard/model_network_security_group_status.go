@@ -45,15 +45,8 @@ func (v *NetworkSecurityGroupStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := NetworkSecurityGroupStatus(value)
-	for _, existing := range AllowedNetworkSecurityGroupStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid NetworkSecurityGroupStatus", value)
+	*v = NetworkSecurityGroupStatus(value)
+	return nil
 }
 
 // NewNetworkSecurityGroupStatusFromValue returns a pointer to a valid NetworkSecurityGroupStatus

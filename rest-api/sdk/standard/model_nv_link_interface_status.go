@@ -45,15 +45,8 @@ func (v *NVLinkInterfaceStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := NVLinkInterfaceStatus(value)
-	for _, existing := range AllowedNVLinkInterfaceStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid NVLinkInterfaceStatus", value)
+	*v = NVLinkInterfaceStatus(value)
+	return nil
 }
 
 // NewNVLinkInterfaceStatusFromValue returns a pointer to a valid NVLinkInterfaceStatus
