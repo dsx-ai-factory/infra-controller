@@ -4541,7 +4541,7 @@ done
                     enable_delay_host_init,
                     enable_pci_switch_emulation,
                 )| Check {
-                    scenario: scenario,
+                    scenario,
                     input: Row {
                         profile: *profile,
                         roce_optimized_firmware: *roce_optimized_firmware,
