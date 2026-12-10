@@ -148,3 +148,69 @@ tests:
       - equal:
           path: data["config.toml"]
           value: "  [collectors.telemetry]\nfetch_interval = \"5m\"\n"
+
+  - it: pins a single-shard Deployment to shard 0 of 1 over conflicting TOML
+    set:
+      config: |
+        shard = 0
+        shards_count = 3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARD
+            value: "0"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+            value: "1"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARD
+            value: "0"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARDS_COUNT
+            value: "1"
+        template: templates/deployment.yaml
+
+  - it: keeps shard variables that env sets for a single-shard Deployment
+    set:
+      config: "a = 1\n"
+      env:
+        NICO_HEALTH__SHARD: "2"
+        NICO_HEALTH__SHARDS_COUNT: "3"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARD
+            value: "2"
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARD
+            value: "0"
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+            value: "1"
+        template: templates/deployment.yaml
+
+  - it: sets no shard variables without a config file
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+          any: true
+        template: templates/deployment.yaml

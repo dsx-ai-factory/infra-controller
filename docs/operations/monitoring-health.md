@@ -136,12 +136,29 @@ the error. A misspelled key can be ignored without an error, so confirm the
 effective settings in the `config` field of the `Started carbide-hw-health` log
 line.
 
+When you set `shutdown_timeout` in the file, set the chart's
+`terminationGracePeriodSeconds` to a larger value. For example, for
+`shutdown_timeout = "45s"`, set `terminationGracePeriodSeconds: 60`. Helm's
+render-time validation does not check the timeout in the TOML file.
+
 Environment variables override the file. The chart sets
 `NICO_HEALTH__COLLECTORS__LOGS__ENABLED` and
 `CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED` in `env` by default, so those two
-settings in the file have no effect until `env` stops setting them. With
-`shards` above `1`, the chart also sets the shard variables, which take
-precedence over `shard` and `shards_count` in the file. An environment variable
+settings in the file have no effect until you remove the corresponding
+`env` keys. Set each key you want to remove to `null` in the site's Helm
+values.
+
+```yaml
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__LOGS__ENABLED: null
+    CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED: null
+```
+
+The chart always sets the shard variables when `config` is set, so `shard` and
+`shards_count` in the file have no effect. With `shards` at `1`, the pod runs
+as shard `0` of `1` unless `env` sets the shard variables. With `shards` above
+`1`, each pod gets its own shard. An environment variable
 for a list setting replaces the whole list in the file. For example, when `env`
 sets `CARBIDE_HEALTH__SINKS__OTLP__TARGETS`, the service ignores every
 `[[sinks.otlp.targets]]` table in the file. Remove that variable from `env`

@@ -45,7 +45,10 @@ shards: 1
 ## and passes that path to the service. Pods restart when the text changes.
 ## Environment variables in `env`, including the chart defaults below, override
 ## the same keys in this file, and a variable for a list setting replaces the
-## whole list. Empty renders no ConfigMap and passes no path. With config set,
+## whole list. The chart sets the shard variables whenever config is set, so
+## shard and shards_count in the file have no effect. Set shutdown_timeout in
+## the file below terminationGracePeriodSeconds, rendering does not check it.
+## Empty renders no ConfigMap and passes no path. With config set,
 ## the volume name hardware-health-config is reserved and extraVolumes must not use it.
 config: ""
 # config: |
