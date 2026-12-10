@@ -1021,6 +1021,7 @@ func BuildInterfacesForCrossTenantAuthorization(interfaces []APIInterfaceCreateO
 			IsPhysical:           ifc.IsPhysical,
 			RequestedIpAddress:   ifc.IPAddress,
 			InlineRoutingProfile: ifc.InlineRoutingProfile.ToDB(),
+			RoceConfig:           ifc.RoceConfig.ToDB(),
 		}
 
 		switch {

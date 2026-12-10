@@ -1,0 +1,14 @@
+---
+tags: ["unreleased", "rest-api", "networking"]
+---
+
+## Upcoming: Interface `roceConfig` for RoCE runtime QoS
+
+Instance Interfaces now accept an optional `roceConfig` object
+(`trustMode`, `pfcPriorities`, `tos`) on
+[Instance create](api:POST/v2/org/:org/nico/instance) and
+[Instance update](api:PATCH/v2/org/:org/nico/instance/:instanceId).
+
+Values are validated, stored, and returned on read. They are not applied to
+the NIC in this release. `roceConfig` is allowed on Subnet, VPC Prefix, and
+VPC selection Interfaces.

@@ -580,6 +580,12 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 	deviceInstance := 1
 	virtualFunctionID := 2
 	requestedIPAddress := "192.0.2.10"
+	dscp := APIInterfaceRoceTrustModeDscp
+	roceConfig := &APIInterfaceRoceConfig{
+		TrustMode:     &dscp,
+		PfcPriorities: []int{3},
+		Tos:           cutil.GetPtr(0),
+	}
 	vpc := &cdbm.Vpc{ID: vpcID}
 	vpcPrefix := &cdbm.VpcPrefix{ID: vpcPrefixID, VpcID: vpcID}
 
@@ -593,6 +599,7 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 				DeviceInstance:    &deviceInstance,
 				VirtualFunctionID: &virtualFunctionID,
 				IsPhysical:        true,
+				RoceConfig:        roceConfig,
 			},
 			{VpcPrefixID: cutil.GetPtr(vpcPrefixID.String())},
 			{VpcID: cutil.GetPtr(uuid.NewString())},
@@ -611,8 +618,13 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 	assert.Equal(t, &deviceInstance, requested[0].DeviceInstance)
 	assert.Equal(t, &virtualFunctionID, requested[0].VirtualFunctionID)
 	assert.True(t, requested[0].IsPhysical)
+	require.NotNil(t, requested[0].RoceConfig)
+	assert.Equal(t, "Dscp", *requested[0].RoceConfig.TrustMode)
+	assert.Equal(t, []int{3}, requested[0].RoceConfig.PfcPriorities)
+	assert.Equal(t, 0, *requested[0].RoceConfig.Tos)
 	assert.Equal(t, &vpcPrefixID, requested[1].VpcPrefixID)
 	assert.Same(t, vpcPrefix, requested[1].VpcPrefix)
+	assert.Nil(t, requested[1].RoceConfig)
 }
 
 func TestHasNewCrossTenantInterface(t *testing.T) {
