@@ -553,8 +553,8 @@ func (mv ManageVpc) createOrUpdateVpcFromSite(
 			if nsgErr != nil {
 				return nil, fmt.Errorf("unable to create VPC found on Site: failed to retrieve Network Security Group by ID: %s, DB error: %w", *nsgID, nsgErr)
 			}
-			if nsg.TenantID != tenant.ID {
-				logger.Warn().Msgf("unable to create VPC found on Site: Network Security Group differs in REST cache and Site record for Tenant %s", *nsgID)
+			if nsg.TenantID != tenant.ID || nsg.SiteID != site.ID {
+				logger.Warn().Msgf("unable to create VPC found on Site: Network Security Group differs in REST cache and Site record for Tenant/Site %s", *nsgID)
 				return nil, nil
 			}
 		}
@@ -568,8 +568,8 @@ func (mv ManageVpc) createOrUpdateVpcFromSite(
 			if nvLinkErr != nil {
 				return nil, fmt.Errorf("unable to create VPC found on Site: failed to retrieve NVLink Logical Partition by ID: %s, DB error: %w", *nvllpID, nvLinkErr)
 			}
-			if nvllp.TenantID != tenant.ID {
-				logger.Warn().Msgf("unable to create VPC found on Site: NVLink Logical Partition differs in REST cache and Site record for Tenant %s", *nvllpID)
+			if nvllp.TenantID != tenant.ID || nvllp.SiteID != site.ID {
+				logger.Warn().Msgf("unable to create VPC found on Site: NVLink Logical Partition differs in REST cache and Site record for Tenant/Site %s", *nvllpID)
 				return nil, nil
 			}
 		}

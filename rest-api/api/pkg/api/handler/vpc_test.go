@@ -1346,7 +1346,7 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			verifyChildSpanner: true,
 		},
 		// An older REST row can have a different ID from its Site's Core VPC.
-		// Reject that alias before inserting Pending or dispatching another create.
+		// Reject that alias before dispatching another create.
 		{
 			name:   "test VPC create rejects an existing controller ID on the same Site",
 			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},

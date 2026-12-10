@@ -81777,8 +81777,8 @@ func (x *ComponentFirmwareLocalStage) GetSystemImageJobId() string {
 	return ""
 }
 
-// Resolves a saved creation without starting or deleting a committed VPC.
-// Both fields are required. A tenant mismatch returns FAILED_PRECONDITION.
+// Deprecated request message for the retired CancelVpcCreation RPC.
+// Core no longer persists VPC creation cancellation state and returns UNIMPLEMENTED.
 type CancelVpcCreationRequest struct {
 	state                protoimpl.MessageState `protogen:"open.v1"`
 	Id                   *VpcId                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -81831,11 +81831,9 @@ func (x *CancelVpcCreationRequest) GetTenantOrganizationId() string {
 	return ""
 }
 
+// Deprecated response message for the retired CancelVpcCreation RPC.
 type CancelVpcCreationResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Exactly one result is required. A missing result, timeout or error is
-	// inconclusive; retry cancellation with the same ID and tenant.
-	//
 	// Types that are valid to be assigned to Result:
 	//
 	//	*CancelVpcCreationResponse_CreatedVpc
@@ -81910,7 +81908,7 @@ type CancelVpcCreationResponse_CreatedVpc struct {
 }
 
 type CancelVpcCreationResponse_Cancelled struct {
-	// This ID cannot be created later and unfinished allocation cleanup is complete.
+	// Unfinished allocation cleanup completed in earlier builds.
 	Cancelled *emptypb.Empty `protobuf:"bytes,2,opt,name=cancelled,proto3,oneof"`
 }
 

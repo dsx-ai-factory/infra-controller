@@ -14577,20 +14577,19 @@ message ComponentFirmwareLocalStage {
   string system_image_job_id = 2;
 }
 
-// Resolves a saved creation without starting or deleting a committed VPC.
-// Both fields are required. A tenant mismatch returns FAILED_PRECONDITION.
+// Deprecated request message for the retired CancelVpcCreation RPC.
+// Core no longer persists VPC creation cancellation state and returns UNIMPLEMENTED.
 message CancelVpcCreationRequest {
   common.VpcId id = 1;
   string tenant_organization_id = 2;
 }
 
+// Deprecated response message for the retired CancelVpcCreation RPC.
 message CancelVpcCreationResponse {
-  // Exactly one result is required. A missing result, timeout or error is
-  // inconclusive; retry cancellation with the same ID and tenant.
   oneof result {
     // Creation committed first; this operation did not delete the VPC.
     Vpc created_vpc = 1;
-    // This ID cannot be created later and unfinished allocation cleanup is complete.
+    // Unfinished allocation cleanup completed in earlier builds.
     google.protobuf.Empty cancelled = 2;
   }
 }
