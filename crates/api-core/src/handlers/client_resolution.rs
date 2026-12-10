@@ -31,7 +31,7 @@ use model::instance::config::network::{
 use model::instance::config::tenant_config::HOSTNAME_RE;
 use model::instance::snapshot::InstanceSnapshot;
 use model::machine::machine_search_config::MachineSearchConfig;
-use model::machine::{InstanceState, Machine, MachineInterfaceSnapshot, ManagedHostState};
+use model::machine::{HardwareInfoScope, Machine, MachineInterfaceSnapshot};
 use model::machine_interface::InterfaceType;
 use model::network_segment::NetworkSegmentType;
 use model::rack_type::{RackProductFamily, select_dpu_nvconfig_profile};
@@ -51,6 +51,22 @@ enum ResolvedClient {
 impl From<MachineInterfaceSnapshot> for ResolvedClient {
     fn from(snapshot: MachineInterfaceSnapshot) -> Self {
         ResolvedClient::MachineInterface(Box::new(snapshot))
+    }
+}
+
+/// A subset of what's in `ResolvedClient`: only contains the InstanceSnapshot for the Instance
+/// variant instead of the whole OverlayAddressOwner.
+enum InstanceOrMachineInterface {
+    MachineInterface(Box<MachineInterfaceSnapshot>),
+    Instance(Box<InstanceSnapshot>),
+}
+
+impl From<ResolvedClient> for InstanceOrMachineInterface {
+    fn from(value: ResolvedClient) -> Self {
+        match value {
+            ResolvedClient::MachineInterface(mi) => Self::MachineInterface(mi),
+            ResolvedClient::Instance(owner) => Self::Instance(Box::new(owner.instance)),
+        }
     }
 }
 
@@ -337,14 +353,22 @@ where
     for<'db> &'db mut DB: DbReader<'db>,
 {
     let interfaces = &instance.config.network.interfaces;
-    let host_interfaces =
+    let needs_host_lookup = |interface: &InstanceInterfaceConfig| {
+        interface.host_inband_mac_address.is_none()
+            && matches!(interface.function_id, InterfaceFunctionId::Physical {})
+    };
+    let host_interfaces = if interfaces.iter().any(needs_host_lookup) {
         db::machine_interface::find_by_machine_ids(&mut *conn, &[instance.machine_id])
             .await?
             .remove(&instance.machine_id)
-            .unwrap_or_default();
-    let dpu_ids_by_device = if interfaces.iter().any(|interface| {
-        interface.host_inband_mac_address.is_none() && interface.device_locator.is_some()
-    }) {
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let dpu_ids_by_device = if interfaces
+        .iter()
+        .any(|interface| needs_host_lookup(interface) && interface.device_locator.is_some())
+    {
         let host = db::machine::find_one(
             &mut *conn,
             &instance.machine_id,
@@ -580,39 +604,37 @@ pub(super) async fn resolve_cloud_init_instructions(
     let platform = "forge".to_string();
 
     let resolved_ip = {
-        let mut resolved = resolve_client_ip(conn, client_ip, PreferredLookup::Instance).await?;
+        let resolved = resolve_client_ip(conn, client_ip, PreferredLookup::Instance).await?;
 
         // Is this an instance IP? If so, we use its cloud-init config *only* if it's Assigned/Ready.
         if let ResolvedClient::Instance(owner) = &resolved
             && let Some(managed_host_state) =
                 db::machine::lookup_managed_host_state(&mut *conn, owner.instance.machine_id.into())
                     .await?
+            && !managed_host_state.should_serve_tenant_cloud_init()
         {
-            let is_assigned_and_ready = matches!(
-                managed_host_state,
-                ManagedHostState::Assigned {
-                    instance_state: InstanceState::Ready | InstanceState::WaitingForRebootToReady,
-                }
+            tracing::info!(
+                instance_id=%owner.instance.id,
+                machine_id=%owner.instance.machine_id,
+                managed_host_state = %managed_host_state,
+                "cloud-init instructions: machine is not Assigned/Ready, using discovery cloud-init"
             );
-
-            if !is_assigned_and_ready {
-                tracing::info!(
-                    instance_id=%owner.instance.id,
-                    machine_id=%owner.instance.machine_id,
-                    managed_host_state = %managed_host_state,
-                    "cloud-init instructions: machine is not Assigned/Ready, using discovery cloud-init"
-                );
-                let machine_interface = resolve_machine_interface(&mut *conn, client_ip).await?;
-                resolved = ResolvedClient::MachineInterface(Box::new(machine_interface));
-            }
+            let machine_interface = resolve_machine_interface(&mut *conn, client_ip).await?;
+            InstanceOrMachineInterface::MachineInterface(Box::new(machine_interface))
         }
-
-        resolved
+        // If it's a zero-DPU machine, it might still be running an
+        // tenant instance if the client IP belongs to a non-primary NIC on that host.
+        else if let ResolvedClient::MachineInterface(interface) = &resolved
+            && let Some(instance) = tenant_instance_for_host_interface(conn, interface).await?
+        {
+            InstanceOrMachineInterface::Instance(Box::new(instance))
+        } else {
+            resolved.into()
+        }
     };
 
     match resolved_ip {
-        ResolvedClient::Instance(owner) => {
-            let instance = owner.instance;
+        InstanceOrMachineInterface::Instance(instance) => {
             crate::api::log_machine_id(&instance.machine_id.into());
             let local_hostname = if HOSTNAME_RE.is_match(&instance.metadata.name) {
                 Some(instance.metadata.name.clone())
@@ -641,7 +663,7 @@ pub(super) async fn resolve_cloud_init_instructions(
                 physical_interface_mac_addresses,
             })
         }
-        ResolvedClient::MachineInterface(machine_interface) => {
+        InstanceOrMachineInterface::MachineInterface(machine_interface) => {
             if let Some(machine_id) = machine_interface.machine_id {
                 crate::api::log_machine_id(&machine_id);
             }
@@ -747,6 +769,43 @@ pub(super) async fn resolve_cloud_init_instructions(
                 physical_interface_mac_addresses: Vec::new(),
             })
         }
+    }
+}
+
+/// A zero-DPU host can fetch its tenant datasource through a host NIC that
+/// has a NICo lease but does not hold an instance address.
+async fn tenant_instance_for_host_interface<DB>(
+    conn: &mut DB,
+    interface: &MachineInterfaceSnapshot,
+) -> Result<Option<InstanceSnapshot>, CarbideError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    if interface.interface_type != InterfaceType::Data {
+        return Ok(None);
+    }
+
+    let Some(Ok(host_id)) = interface.machine_id.map(HostMachineId::try_from) else {
+        return Ok(None);
+    };
+
+    let Some(host) = db::managed_host::load_snapshot_with_hardware_info_scope(
+        conn,
+        &host_id,
+        Default::default(),
+        HardwareInfoScope::WithoutComponents,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if !host.has_managed_dpus()
+        && host.host_snapshot.associated_dpu_machine_ids().is_empty()
+        && host.managed_state.should_serve_tenant_cloud_init()
+    {
+        Ok(host.instance.filter(|instance| instance.deleted.is_none()))
+    } else {
+        Ok(None)
     }
 }
 

@@ -1090,16 +1090,17 @@ func TestNewAPIExpectedSwitchWithSite(t *testing.T) {
 	siteID := uuid.New()
 	esID := uuid.New()
 
-	t.Run("maps Site when provided", func(t *testing.T) {
+	t.Run("maps Site summary without registration credentials", func(t *testing.T) {
 		site := &cdbm.Site{
-			ID:                       siteID,
-			Name:                     "Test Site",
-			Org:                      "test-org",
-			InfrastructureProviderID: uuid.New(),
-			IsSerialConsoleEnabled:   false,
-			Status:                   "active",
-			Created:                  time.Now(),
-			Updated:                  time.Now(),
+			ID:                          siteID,
+			Name:                        "Test Site",
+			InfrastructureProviderID:    uuid.New(),
+			IsSerialConsoleEnabled:      false,
+			Status:                      cdbm.SiteStatusRegistered,
+			RegistrationToken:           cutil.GetPtr("test-registration-token"),
+			RegistrationTokenExpiration: cutil.GetPtr(time.Now()),
+			Created:                     time.Now(),
+			Updated:                     time.Now(),
 		}
 
 		dbES := &cdbm.ExpectedSwitch{
@@ -1115,10 +1116,20 @@ func TestNewAPIExpectedSwitchWithSite(t *testing.T) {
 
 		apiES := NewAPIExpectedSwitch(dbES)
 		assert.NotNil(t, apiES)
-		assert.NotNil(t, apiES.Site)
+		require.NotNil(t, apiES.Site)
 		assert.Equal(t, siteID.String(), apiES.Site.ID)
 		assert.Equal(t, "Test Site", apiES.Site.Name)
-		assert.Equal(t, "test-org", apiES.Site.Org)
+		assert.Equal(t, site.InfrastructureProviderID.String(), apiES.Site.InfrastructureProviderID)
+
+		raw, err := json.Marshal(apiES)
+		require.NoError(t, err)
+		var response struct {
+			Site map[string]json.RawMessage `json:"site"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &response))
+		require.Contains(t, response.Site, "id")
+		assert.NotContains(t, response.Site, "registrationToken")
+		assert.NotContains(t, response.Site, "registrationTokenExpiration")
 	})
 
 	t.Run("handles nil Site gracefully", func(t *testing.T) {

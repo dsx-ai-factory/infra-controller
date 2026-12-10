@@ -1419,7 +1419,6 @@ async fn instance_reprov_start(
     assert_reprov_tenant_state(env, mh, tinstance, TenantState::Updating).await;
 
     _ = forge_agent_control(env, rpc_instance.machine_id()).await;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 }
 
 async fn instance_reprov_install_dpu_os(
@@ -1651,7 +1650,6 @@ async fn instance_reprov_without_firmware_upgrade(pool: sqlx::PgPool) {
     assert!(pxe.pxe_script.contains("scout.efi"));
 
     _ = forge_agent_control(&env, current_instance.inner().machine_id.unwrap()).await;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     // Since DPU reprovisioning is started, we can't allow user to reboot host in between. It
     // should be prevented from cloud itself.
     assert!(
@@ -2976,7 +2974,6 @@ async fn test_instance_reprov_restart_failed_impl(pool: sqlx::PgPool) {
     assert!(pxe.pxe_script.contains("scout.efi"));
 
     forge_agent_control(&env, current_instance.inner().machine_id.unwrap()).await;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
     // Since DPU reprovisioning is started, we can't allow user to reboot host in between. It
     // should be prevented from cloud itself.

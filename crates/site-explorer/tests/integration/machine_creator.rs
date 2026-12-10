@@ -1558,12 +1558,20 @@ async fn test_predicted_zero_dpu_refresh_rechecks_ownership_after_admission(
         let permits = hold_every_admin_lock_admission_permit().await;
         let iteration = explorer.run_single_iteration();
         tokio::pin!(iteration);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(250), &mut iteration)
-                .await
-                .is_err(),
-            "{scenario}: predicted interface updates must wait for admission"
-        );
+        // Keep polling the iteration until it reaches the held admission gate.
+        tokio::select! {
+            biased;
+            result = &mut iteration => {
+                result?;
+                panic!("{scenario}: iteration completed before admission");
+            }
+            result = tokio::time::timeout(
+                Duration::from_secs(30),
+                explorer.wait_for_predicted_host_admission_request(),
+            ) => {
+                result.unwrap_or_else(|_| panic!("{scenario}: iteration did not reach admission"));
+            }
+        }
         let idle_transactions: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND state = 'idle in transaction'",

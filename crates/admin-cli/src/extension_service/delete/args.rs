@@ -18,15 +18,18 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
+#[command(
+    long_about = "Delete an extension service or selected KubernetesPod versions. For DPF Helm chart services, the initial request fails while an instance retains an active or terminating attachment. \"Delete successful\" confirms request acceptance. Cleanup continues asynchronously, and the service remains visible until cleanup completes. Use extension-service show to monitor deletion."
+)]
 #[command(after_long_help = "\
 EXAMPLES:
 
 Delete an entire extension service (all versions):
     $ nico-admin-cli extension-service delete --id 12345678-1234-5678-90ab-cdef01234567
 
-Delete only specific versions, keeping the rest:
+Delete selected KubernetesPod versions (substitute returned version strings):
     $ nico-admin-cli extension-service delete --id 12345678-1234-5678-90ab-cdef01234567 \
-    --versions 1.0,1.1
+    --versions V1-T1761856992374052,V2-T1761856992374053
 
 ")]
 pub(crate) struct Args {
@@ -36,7 +39,7 @@ pub(crate) struct Args {
     #[clap(
         short = 'v',
         long,
-        help = "Version strings to delete (optional, leave empty to keep all versions)",
+        help = "Version strings to delete (omit to delete all versions). For DPF Helm chart services, supply at most one full V1-T<timestamp> string. Its timestamp is ignored",
         value_delimiter = ','
     )]
     versions: Vec<String>,

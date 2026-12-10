@@ -172,6 +172,7 @@ func (o *HostFirmwareComponent) SetPreingestUpgradeWhenBelow(v string) {
 }
 
 // GetFirmware returns the Firmware field value
+// If the value is explicit nil, the zero value for []HostFirmwareVersionConfig will be returned
 func (o *HostFirmwareComponent) GetFirmware() []HostFirmwareVersionConfig {
 	if o == nil {
 		var ret []HostFirmwareVersionConfig
@@ -182,9 +183,9 @@ func (o *HostFirmwareComponent) GetFirmware() []HostFirmwareVersionConfig {
 }
 
 // GetFirmwareOk returns a tuple with the Firmware field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *HostFirmwareComponent) GetFirmwareOk() ([]HostFirmwareVersionConfig, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Firmware) {
 		return nil, false
 	}
 	return o.Firmware, true
@@ -223,8 +224,6 @@ func (o *HostFirmwareComponent) UnmarshalJSON(data []byte) (err error) {
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
 		"type",
-		"driveModel",
-		"firmware",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -235,14 +234,16 @@ func (o *HostFirmwareComponent) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"driveModel": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["driveModel"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "driveModel")
+	}
+	if _, exists := allProperties["firmware"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "firmware")
 	}
 
 	varHostFirmwareComponent := _HostFirmwareComponent{}

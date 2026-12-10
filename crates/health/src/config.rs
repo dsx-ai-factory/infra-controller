@@ -20,14 +20,17 @@ use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use figment::providers::{Env, Format, Serialized, Toml};
 use figment::value::{Dict, Map, Value};
 use figment::{Error as FigmentError, Figment, Metadata, Profile, Provider};
+use glob::Pattern;
 use mac_address::MacAddress;
 use rustls_pki_types::DnsName;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_with::{DisplayFromStr, serde_as};
 use tokio::sync::Semaphore;
 use url::Url;
 
@@ -741,11 +744,27 @@ pub struct OtlpTargetConfig {
     /// Maximum number of entries waiting in each signal queue for this target.
     ///
     /// Logs and metrics have independent queues of this size. When a queue is
-    /// full, inserting a new identity drops its oldest entry. The active export
-    /// batch is bounded separately by `batch_size`. Defaults to 32,768 and must
-    /// be greater than zero.
+    /// full, inserting a new identity drops its oldest entry; the metric queue
+    /// drops the oldest entry of one shard, see `metric_queue_shards`. The
+    /// active export batch is bounded separately by `batch_size`. Defaults to
+    /// 32,768 and must be greater than zero.
     #[serde(default = "OtlpTargetConfig::default_queue_capacity")]
     pub queue_capacity: usize,
+
+    /// Number of independently locked shards that hold this target's metric
+    /// queue.
+    ///
+    /// Entries are assigned to shards by identity, so collectors on different
+    /// threads seldom wait for each other when they enqueue. Entries leave a
+    /// shard in arrival order, and the shards are exported from in turn. A
+    /// full queue drops the oldest entry of the new identity's shard, or of
+    /// another shard when that one is empty. With one shard the whole metric
+    /// queue is exported in arrival order and drops its oldest entry. Omit to
+    /// use one shard for every 1,024 entries of `queue_capacity`, at least one
+    /// and at most 64. Must be greater than zero and no greater than
+    /// `queue_capacity` or 1,024. The log queue is not sharded.
+    #[serde(default)]
+    pub metric_queue_shards: Option<NonZeroUsize>,
 
     /// Maximum encoded size, in bytes, of one export request.
     ///
@@ -796,6 +815,11 @@ impl OtlpTargetConfig {
     pub(crate) const DEFAULT_QUEUE_CAPACITY: usize = 32_768;
     pub(crate) const DEFAULT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
     pub(crate) const DEFAULT_MAX_CONCURRENT_EXPORTS: usize = 4;
+    const DEFAULT_ENTRIES_PER_METRIC_QUEUE_SHARD: usize = 1024;
+    const DEFAULT_MAX_METRIC_QUEUE_SHARDS: usize = 64;
+    /// Every shard is allocated when the queue is created and looked at when
+    /// the queue is drained, whether or not it holds entries.
+    const MAX_METRIC_QUEUE_SHARDS: usize = 1024;
 
     fn default_batch_size() -> usize {
         512
@@ -803,6 +827,21 @@ impl OtlpTargetConfig {
 
     fn default_queue_capacity() -> usize {
         Self::DEFAULT_QUEUE_CAPACITY
+    }
+
+    /// The shard count of a metric queue whose `metric_queue_shards` is
+    /// omitted.
+    pub(crate) fn default_metric_queue_shards(queue_capacity: usize) -> NonZeroUsize {
+        let shards = (queue_capacity / Self::DEFAULT_ENTRIES_PER_METRIC_QUEUE_SHARD)
+            .min(Self::DEFAULT_MAX_METRIC_QUEUE_SHARDS);
+
+        NonZeroUsize::new(shards).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// The number of shards that hold this target's metric queue.
+    pub(crate) fn metric_queue_shard_count(&self) -> NonZeroUsize {
+        self.metric_queue_shards
+            .unwrap_or_else(|| Self::default_metric_queue_shards(self.queue_capacity))
     }
 
     fn default_max_request_bytes() -> usize {
@@ -826,6 +865,21 @@ impl OtlpTargetConfig {
 
         if self.queue_capacity == 0 {
             return Err(format!("{path}.queue_capacity must be greater than 0"));
+        }
+
+        if let Some(shards) = self.metric_queue_shards {
+            if shards.get() > Self::MAX_METRIC_QUEUE_SHARDS {
+                return Err(format!(
+                    "{path}.metric_queue_shards must not be greater than {}",
+                    Self::MAX_METRIC_QUEUE_SHARDS
+                ));
+            }
+
+            if shards.get() > self.queue_capacity {
+                return Err(format!(
+                    "{path}.metric_queue_shards must not be greater than queue_capacity"
+                ));
+            }
         }
 
         if self.max_request_bytes == 0 {
@@ -1451,6 +1505,7 @@ impl Default for RackLeakProcessorConfig {
     }
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SensorCollectorConfig {
@@ -1460,6 +1515,11 @@ pub struct SensorCollectorConfig {
 
     /// Include sensor thresholds in the metrics attributes.
     pub include_sensor_thresholds: bool,
+
+    /// Case-sensitive globs for full Redfish sensor resource IDs. An empty list
+    /// selects all discovered sensors. A nonempty list selects only matches.
+    #[serde_as(as = "Arc<Vec<DisplayFromStr>>")]
+    pub(crate) include_sensor_paths: Arc<Vec<Pattern>>,
 }
 
 impl Default for SensorCollectorConfig {
@@ -1467,6 +1527,7 @@ impl Default for SensorCollectorConfig {
         Self {
             sensor_fetch_interval: Duration::from_secs(60),
             include_sensor_thresholds: true,
+            include_sensor_paths: Arc::default(),
         }
     }
 }
@@ -2661,7 +2722,9 @@ impl Default for NvueRestConfig {
 
 /// Supported NVUE REST API paths.
 /// - system_health_enabled: Poll `/nvue_v1/system/health`.
-/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`.
+/// - system_reboot_reason_enabled: Poll `/nvue_v1/system/reboot/reason`. When a
+///   log sink is enabled, also read `/nvue_v1/system` once per reported `gentime`
+///   for the switch time zone, which converts `gentime` to RFC 3339.
 /// - cluster_apps_enabled: Poll `/nvue_v1/cluster/apps`.
 /// - sdn_partitions_enabled: Poll `/nvue_v1/sdn/partition` (including per-partition details)
 /// - interfaces_enabled: Poll `/nvue_v1/interface`.
@@ -3323,6 +3386,7 @@ mod tests {
             queue_capacity: OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY,
             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
             max_concurrent_exports: OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+            metric_queue_shards: None,
             flush_interval: Duration::from_secs(2),
             include_diagnostics: false,
             include_alert_details: false,
@@ -4223,6 +4287,37 @@ include_diagnostics = true
     }
 
     #[test]
+    fn metric_queue_shard_count_follows_the_setting_or_the_queue_capacity() {
+        value_scenarios!(run = |(queue_capacity, metric_queue_shards): (usize, usize)| {
+            OtlpTargetConfig {
+                queue_capacity,
+                metric_queue_shards: NonZeroUsize::new(metric_queue_shards),
+                ..otlp_target("http://site.example:4317")
+            }
+            .metric_queue_shard_count()
+            .get()
+        };
+            "omitted: one shard for every 1,024 entries" {
+                (1, 0) => 1,
+                (2047, 0) => 1,
+                (2048, 0) => 2,
+                (OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY, 0) => 32,
+            }
+
+            "omitted: at most 64 shards" {
+                (65 * 1024, 0) => 64,
+                (1_048_576, 0) => 64,
+            }
+
+            "configured" {
+                (OtlpTargetConfig::DEFAULT_QUEUE_CAPACITY, 1) => 1,
+                (1_048_576, 256) => 256,
+                (16, 16) => 16,
+            }
+        );
+    }
+
+    #[test]
     fn otlp_target_list_parses_independent_settings() {
         let otlp: OtlpSinkConfig = Figment::new()
             .merge(Toml::string(
@@ -4234,6 +4329,7 @@ endpoint = "https://site.example:4317"
 endpoint = "https://central.example:4317"
 batch_size = 1024
 queue_capacity = 2048
+metric_queue_shards = 4
 flush_interval = "5s"
 include_diagnostics = true
 include_alert_details = true
@@ -4263,6 +4359,8 @@ reload_interval = "30s"
         assert_eq!(targets[0].flush_interval, Duration::from_secs(2));
         assert_eq!(targets[1].batch_size, 1024);
         assert_eq!(targets[1].queue_capacity, 2048);
+        assert_eq!(targets[0].metric_queue_shards, None);
+        assert_eq!(targets[1].metric_queue_shards, NonZeroUsize::new(4));
         assert_eq!(targets[1].flush_interval, Duration::from_secs(5));
         assert!(targets[1].include_diagnostics);
         assert!(!targets[0].include_alert_details);
@@ -4341,6 +4439,48 @@ reload_interval = "30s"
                 IndexedOtlpTarget {
                     index: 2,
                     target: OtlpTargetConfig {
+                        queue_capacity: 8,
+                        metric_queue_shards: NonZeroUsize::new(8),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => Yields(()),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 8,
+                        metric_queue_shards: NonZeroUsize::new(9),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => FailsWith(
+                    "sinks.otlp.targets[2].metric_queue_shards must not be greater than queue_capacity"
+                        .to_string()
+                ),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 1_048_576,
+                        metric_queue_shards: NonZeroUsize::new(1024),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => Yields(()),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
+                        queue_capacity: 1_048_576,
+                        metric_queue_shards: NonZeroUsize::new(1025),
+                        ..otlp_target("http://site.example:4317")
+                    },
+                } => FailsWith(
+                    "sinks.otlp.targets[2].metric_queue_shards must not be greater than 1024"
+                        .to_string()
+                ),
+
+                IndexedOtlpTarget {
+                    index: 2,
+                    target: OtlpTargetConfig {
                         max_request_bytes: 0,
                         ..otlp_target("http://site.example:4317")
                     },
@@ -4352,6 +4492,7 @@ reload_interval = "30s"
                     index: 2,
                     target: OtlpTargetConfig {
                         max_concurrent_exports: 0,
+                        metric_queue_shards: None,
                         ..otlp_target("http://site.example:4317")
                     },
                 } => FailsWith(
@@ -4534,6 +4675,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: false,
                             include_alert_details: false,
@@ -4576,6 +4718,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: true,
                             include_alert_details: false,
@@ -4598,6 +4741,7 @@ reload_interval = "30s"
                                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                                 max_concurrent_exports:
                                     OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                                metric_queue_shards: None,
                                 flush_interval: Duration::from_secs(2),
                                 include_diagnostics: false,
                                 include_alert_details: false,
@@ -4610,6 +4754,7 @@ reload_interval = "30s"
                                 max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                                 max_concurrent_exports:
                                     OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                                metric_queue_shards: None,
                                 flush_interval: Duration::from_secs(2),
                                 include_diagnostics: true,
                                 include_alert_details: false,
@@ -4660,6 +4805,7 @@ reload_interval = "30s"
                             max_request_bytes: OtlpTargetConfig::DEFAULT_MAX_REQUEST_BYTES,
                             max_concurrent_exports:
                                 OtlpTargetConfig::DEFAULT_MAX_CONCURRENT_EXPORTS,
+                            metric_queue_shards: None,
                             flush_interval: Duration::from_secs(2),
                             include_diagnostics: false,
                             include_alert_details: false,
@@ -5582,6 +5728,76 @@ interface_paths = [["state", "oper-status"], ["phy-diag", "state", "raw-ber"]]
 
             assert!(error.contains(expected), "{description}: {error}");
         }
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn sensor_path_filter_config() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+
+            for (contents, expected) in [
+                ("[collectors.sensors]", &[][..]),
+                ("[collectors.sensors]\ninclude_sensor_paths = []", &[]),
+                (
+                    r#"[collectors.sensors]
+include_sensor_paths = ["/redfish/v1/Chassis/*/Sensors/*Power*"]"#,
+                    &["/redfish/v1/Chassis/*/Sensors/*Power*"],
+                ),
+            ] {
+                jail.create_file("health.toml", contents)?;
+
+                let config = Config::load(Some(Path::new("health.toml"))).expect("valid config");
+
+                let sensors = config
+                    .collectors
+                    .sensors
+                    .as_option()
+                    .expect("enabled sensors");
+
+                let paths: Vec<_> = sensors
+                    .include_sensor_paths
+                    .iter()
+                    .map(Pattern::as_str)
+                    .collect();
+
+                assert_eq!(paths, expected);
+            }
+
+            jail.create_file(
+                "health.toml",
+                r#"[collectors.sensors]
+include_sensor_paths = ["/redfish/v1/Chassis/1/Sensors/Power", "/redfish/v1/["]"#,
+            )?;
+
+            let error = Config::load(Some(Path::new("health.toml")))
+                .expect_err("invalid glob should fail startup");
+
+            assert!(error.contains("collectors.sensors"), "{error}");
+            assert!(error.contains("include_sensor_paths.1"), "{error}");
+
+            jail.set_env(
+                "NICO_HEALTH__COLLECTORS__SENSORS__INCLUDE_SENSOR_PATHS",
+                r#"["/redfish/v1/Chassis/*/Sensors/*Power*"]"#,
+            );
+
+            let config = Config::load(Some(Path::new("health.toml"))).expect("valid env override");
+
+            let sensors = config
+                .collectors
+                .sensors
+                .as_option()
+                .expect("enabled sensors");
+
+            assert_eq!(
+                sensors.include_sensor_paths.as_slice(),
+                ["/redfish/v1/Chassis/*/Sensors/*Power*"
+                    .parse::<Pattern>()
+                    .expect("valid glob")]
+            );
+
+            Ok(())
+        });
     }
 
     #[test]

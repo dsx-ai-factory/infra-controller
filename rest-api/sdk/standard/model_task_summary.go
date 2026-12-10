@@ -22,7 +22,7 @@ import (
 // checks if the TaskSummary type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &TaskSummary{}
 
-// TaskSummary Brief metadata for an active conflicting task or an earlier waiting task, including non-power tasks; no reports or targets are exposed here.
+// TaskSummary Brief metadata for an active conflicting task or an earlier waiting task, regardless of task type; no reports or targets are exposed here.
 type TaskSummary struct {
 	// Flow-generated task UUID.
 	Id string `json:"id"`

@@ -431,5 +431,5 @@ openapi-breaking:
 	oasdiff breaking <(git show origin/main:rest-api/openapi/spec.yaml) rest-api/openapi/spec.yaml --err-ignore=rest-api/openapi/oasdiff-breaking-changes-ignore.txt --fail-on ERR
 
 .PHONY: ansible
-ansible: ## Regenerate the Ansible collection (modules and module docs are uncommitted build artifacts; docs/index.yml navigation, galaxy.yml, runtime.yml, and sanity ignores are committed and drift-checked in CI)
+ansible: ## Regenerate the Ansible collection (modules, module docs, galaxy.yml, runtime.yml, and sanity ignores are uncommitted build artifacts; only the docs/index.yml Module Reference navigation is committed and drift-checked in CI)
 	python3 contrib/tools/generate/generate.py --backend ansible --spec rest-api/openapi/spec.yaml --output contrib/ansible/plugins/modules --docs-output docs/automation/ansible/modules --root .

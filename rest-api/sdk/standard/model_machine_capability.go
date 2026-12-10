@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineCapability type satisfies the MappedNullable interface at compile time
@@ -23,9 +25,9 @@ var _ MappedNullable = &MachineCapability{}
 // MachineCapability Describes capabilities of a Machine
 type MachineCapability struct {
 	// Type of the Capability
-	Type *string `json:"type,omitempty"`
+	Type string `json:"type"`
 	// Name of the Capability component
-	Name *string `json:"name,omitempty"`
+	Name string `json:"name"`
 	// Frequency of the Capability component, if available
 	Frequency NullableString `json:"frequency,omitempty"`
 	// Number of Cores in the Capability component, if applicable
@@ -46,12 +48,16 @@ type MachineCapability struct {
 	DeviceType NullableString `json:"deviceType,omitempty"`
 }
 
+type _MachineCapability MachineCapability
+
 // NewMachineCapability instantiates a new MachineCapability object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineCapability() *MachineCapability {
+func NewMachineCapability(type_ string, name string) *MachineCapability {
 	this := MachineCapability{}
+	this.Type = type_
+	this.Name = name
 	return &this
 }
 
@@ -63,68 +69,52 @@ func NewMachineCapabilityWithDefaults() *MachineCapability {
 	return &this
 }
 
-// GetType returns the Type field value if set, zero value otherwise.
+// GetType returns the Type field value
 func (o *MachineCapability) GetType() string {
-	if o == nil || IsNil(o.Type) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Type
+
+	return o.Type
 }
 
-// GetTypeOk returns a tuple with the Type field value if set, nil otherwise
+// GetTypeOk returns a tuple with the Type field value
 // and a boolean to check if the value has been set.
 func (o *MachineCapability) GetTypeOk() (*string, bool) {
-	if o == nil || IsNil(o.Type) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Type, true
+	return &o.Type, true
 }
 
-// HasType returns a boolean if a field has been set.
-func (o *MachineCapability) HasType() bool {
-	if o != nil && !IsNil(o.Type) {
-		return true
-	}
-
-	return false
-}
-
-// SetType gets a reference to the given string and assigns it to the Type field.
+// SetType sets field value
 func (o *MachineCapability) SetType(v string) {
-	o.Type = &v
+	o.Type = v
 }
 
-// GetName returns the Name field value if set, zero value otherwise.
+// GetName returns the Name field value
 func (o *MachineCapability) GetName() string {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Name
+
+	return o.Name
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 func (o *MachineCapability) GetNameOk() (*string, bool) {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Name, true
+	return &o.Name, true
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *MachineCapability) HasName() bool {
-	if o != nil && !IsNil(o.Name) {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given string and assigns it to the Name field.
+// SetName sets field value
 func (o *MachineCapability) SetName(v string) {
-	o.Name = &v
+	o.Name = v
 }
 
 // GetFrequency returns the Frequency field value if set, zero value otherwise (both if not set or set to explicit null).
@@ -513,12 +503,8 @@ func (o MachineCapability) MarshalJSON() ([]byte, error) {
 
 func (o MachineCapability) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Type) {
-		toSerialize["type"] = o.Type
-	}
-	if !IsNil(o.Name) {
-		toSerialize["name"] = o.Name
-	}
+	toSerialize["type"] = o.Type
+	toSerialize["name"] = o.Name
 	if o.Frequency.IsSet() {
 		toSerialize["frequency"] = o.Frequency.Get()
 	}
@@ -547,6 +533,43 @@ func (o MachineCapability) ToMap() (map[string]interface{}, error) {
 		toSerialize["deviceType"] = o.DeviceType.Get()
 	}
 	return toSerialize, nil
+}
+
+func (o *MachineCapability) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{
+		"type",
+		"name",
+	}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMachineCapability := _MachineCapability{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineCapability)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineCapability(varMachineCapability)
+
+	return err
 }
 
 type NullableMachineCapability struct {

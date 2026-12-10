@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::collections::BTreeSet;
+use std::io;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
@@ -29,13 +31,14 @@ use tracing::{debug, warn};
 
 use crate::device::filters::DeviceFilter;
 use crate::runner::FirmwareToolExecutor;
-use crate::runner::attempt::AttemptError;
+use crate::runner::attempt::{AttemptError, SETTLEMENT_TIMEOUT};
 use crate::runner::command_builder::CommandSpec;
 use crate::runner::error::MlxRunnerError;
 
 // Match the command runner's default for one query, including output collection.
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUERY_DIAGNOSTIC_BYTES: usize = 4096;
+static PCI_METADATA: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// Failures from inventory queries, before validating hardware facts.
 #[derive(Debug, Error)]
@@ -48,13 +51,24 @@ pub enum DeviceDiscoveryError {
     QueryAttempt(#[from] AttemptError),
     /// The MST inventory query did not finish successfully within its limits.
     #[error("mst status failed: {0}")]
-    MstQueryAttempt(#[source] MstQueryAttemptError),
+    MstQueryAttempt(#[source] DeviceQueryAttemptError),
+    /// The driver version reader may still be accessing the device.
+    #[error("reading the running NIC firmware version failed: {0}")]
+    RunningVersionAttempt(#[source] DeviceQueryAttemptError),
     /// MST did not provide one unambiguous PCI address for a reported alias.
     #[error("invalid mst status result: {0}")]
     InvalidMstReport(String),
     /// An unsupported exit status, unusable XML, or unexpected query cardinality.
     #[error("invalid mlxfwmanager query result: {0}")]
     InvalidReport(String),
+    /// Usable per-card facts from a query that cannot replace whole-host inventory.
+    #[error("partial mlxfwmanager inventory: {reason}")]
+    IncompleteInventory {
+        /// Normalized rows retained for legacy per-card consumers such as S-VPC.
+        devices: Vec<MlxDeviceInfo>,
+        /// PCI corroboration failure and the original MFT diagnostic.
+        reason: String,
+    },
     /// The tool's XML output is not valid UTF-8.
     #[error("mlxfwmanager query output is not UTF-8: {source}; stderr: {stderr}")]
     ReportEncoding {
@@ -65,24 +79,27 @@ pub enum DeviceDiscoveryError {
     },
 }
 
-/// An MST attempt failure stored without enlarging every discovery error.
+/// A supervised inventory read failure stored without enlarging every discovery error.
 /// Its source exposes the concrete attempt, including process settlement evidence.
 #[derive(Debug)]
-pub struct MstQueryAttemptError(Box<AttemptError>);
+pub struct DeviceQueryAttemptError(Box<AttemptError>);
 
-impl From<AttemptError> for MstQueryAttemptError {
+/// Error from a supervised MST query.
+pub use DeviceQueryAttemptError as MstQueryAttemptError;
+
+impl From<AttemptError> for DeviceQueryAttemptError {
     fn from(error: AttemptError) -> Self {
         Self(Box::new(error))
     }
 }
 
-impl std::fmt::Display for MstQueryAttemptError {
+impl std::fmt::Display for DeviceQueryAttemptError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self.0.as_ref(), formatter)
     }
 }
 
-impl std::error::Error for MstQueryAttemptError {
+impl std::error::Error for DeviceQueryAttemptError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         // A boxed source's own source() skips AttemptError and loses its status
         // and cleanup evidence. Expose the inner error itself to chain walkers.
@@ -307,23 +324,47 @@ pub async fn discover_devices_bounded() -> Result<Vec<MlxDeviceInfo>, DeviceDisc
     .await
 }
 
-/// Query inventory for Scout using full, lowercase PCI addresses.
-///
-/// Uses [`discover_devices_bounded`]'s process and output limits. If inventory
-/// contains an MST path, runs `mst status` once with those same limits and
-/// requires exactly one full PCI address in that path's device entry. Missing,
-/// repeated, or invalid mappings reject the inventory; other device facts and
-/// report order are preserved. Inventory containing only PCI addresses does not
-/// run MST. Reads the Linux RDMA driver's `infiniband/<device>/fw_ver` for each
-/// PCI function into `MlxDeviceInfo::fw_version_running`; missing, unreadable,
-/// empty, or ambiguous driver evidence leaves it `None`. Callers must defer
-/// both queries while firmware owns the host.
+/// Time available to collect optional running versions across the whole host.
+#[derive(Debug, Clone, Copy)]
+pub enum RunningVersionBudget {
+    /// Share 30 seconds across PCI functions for startup inventory, including retries.
+    Startup,
+    /// Allow each PCI function 30 seconds when Core requests inventory.
+    Requested,
+}
+
+/// Query PCI inventory using the startup driver-read budget.
+/// See [`discover_pci_devices_with_budget`] for the complete query contract.
 pub async fn discover_pci_devices_bounded() -> Result<Vec<MlxDeviceInfo>, DeviceDiscoveryError> {
+    discover_pci_devices_with_budget(RunningVersionBudget::Startup).await
+}
+
+/// Query Scout's whole-host inventory with full, lowercase PCI addresses.
+///
+/// Uses [`discover_devices_bounded`]'s process and output limits. A report with
+/// MST aliases also requires one successful `mst status` query that maps each
+/// alias to a single PCI function. An exit-1 MFT report must account for the
+/// host's Mellanox NICs. Otherwise, [`DeviceDiscoveryError::IncompleteInventory`]
+/// retains its per-card facts without asserting complete inventory. Exit 20
+/// only confirms an empty host if Linux lists
+/// PCI devices and none of them are Mellanox functions.
+///
+/// Reads each PCI function's `infiniband/<device>/fw_ver` with a supervised
+/// `/bin/cat`. Startup shares a single 30-second budget. A requested scan
+/// allows 30 seconds per PCI function. Missing or ambiguous RDMA devices and
+/// settled read failures leave the running version absent. A reader can
+/// take up to 10 more seconds to stop and deliver its result. If its cleanup
+/// is uncertain, the whole query fails so Scout can retain hardware exclusion.
+/// Callers must defer inventory while firmware owns the host.
+pub async fn discover_pci_devices_with_budget(
+    budget: RunningVersionBudget,
+) -> Result<Vec<MlxDeviceInfo>, DeviceDiscoveryError> {
     discover_pci_devices_with_programs(
         Path::new("mlxfwmanager"),
         Path::new("mst"),
         Path::new("/sys"),
         QUERY_TIMEOUT,
+        budget,
         &FirmwareToolExecutor::default(),
     )
     .await
@@ -335,9 +376,28 @@ async fn discover_pci_devices_with_programs(
     mst_program: &Path,
     sysfs: &Path,
     timeout: Duration,
+    budget: RunningVersionBudget,
     executor: &FirmwareToolExecutor,
 ) -> Result<Vec<MlxDeviceInfo>, DeviceDiscoveryError> {
-    let mut devices = discover_devices_with_program(query_program, timeout, executor).await?;
+    let output = query_devices(query_program, timeout, executor).await?;
+    let exit = output.status.code();
+    // MFT also returns exit 20 when it cannot open any of the installed NICs.
+    // If sysfs cannot confirm absence, keep MFT's original failure and stderr.
+    if exit == Some(20) {
+        let reason = match verify_empty_query_output(&output.stdout) {
+            Ok(()) => match confirm_pci_inventory(sysfs, &[], timeout).await {
+                Ok(()) => return Ok(Vec::new()),
+                Err(reason) => reason,
+            },
+            Err(reason) => reason,
+        };
+        return Err(DeviceDiscoveryError::InvalidReport(format!(
+            "query exited with {}: {reason}; stderr: {}",
+            output.status,
+            query_diagnostics(&output.stderr)
+        )));
+    }
+    let (mut devices, diagnostics) = parse_devices_output(output, parse_pci_inventory_xml)?;
     let mst_status = if devices
         .iter()
         .any(|device| device.pci_name.starts_with("/dev/mst/"))
@@ -377,15 +437,37 @@ async fn discover_pci_devices_with_programs(
                 ))
             })?
         };
-        device.fw_version_running = running_firmware_version(sysfs, &device.pci_name);
     }
+    if exit == Some(1)
+        && let Err(reason) = confirm_pci_inventory(sysfs, &devices, timeout).await
+    {
+        return Err(DeviceDiscoveryError::IncompleteInventory {
+            devices,
+            reason: format!("{reason}; stderr: {diagnostics}"),
+        });
+    }
+    read_running_versions(
+        sysfs,
+        &mut devices,
+        timeout,
+        budget,
+        executor,
+        &PCI_METADATA,
+    )
+    .await?;
     Ok(devices)
 }
 
 /// Read the driver firmware version for exactly one PCI function. An absent,
 /// unreadable or ambiguous RDMA device leaves this optional fact unavailable.
-/// Keep this after PCI normalization so an MST path cannot choose a sysfs path.
 fn running_firmware_version(sysfs: &Path, pci_name: &str) -> Option<String> {
+    let path = running_version_path(sysfs, pci_name)?;
+    let version = std::fs::read_to_string(path).ok()?;
+    parse_optional_xml_field(version.trim())
+}
+
+/// Require a normalized PCI function before using it in a sysfs path.
+fn running_version_path(sysfs: &Path, pci_name: &str) -> Option<std::path::PathBuf> {
     if normalize_pci_address(pci_name).as_deref() != Some(pci_name) {
         return None;
     }
@@ -398,8 +480,257 @@ fn running_firmware_version(sysfs: &Path, pci_name: &str) -> Option<String> {
     if devices.next().is_some() {
         return None;
     }
-    let version = std::fs::read_to_string(device.path().join("fw_ver")).ok()?;
-    parse_optional_xml_field(version.trim())
+    Some(device.path().join("fw_ver"))
+}
+
+/// Metadata lookups can stall in sysfs. Only one may outlive its caller, and
+/// a stuck directory read must not keep the Tokio runtime alive on shutdown.
+/// Access to the driver's live fw_ver attribute uses the supervised tool below.
+async fn read_pci_metadata<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    workers: &'static tokio::sync::Semaphore,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let permit = tokio::time::timeout_at(deadline, workers.acquire())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a previous PCI metadata lookup is still running",
+            )
+        })?
+        .map_err(io::Error::other)?;
+    // A ready permit can win over an already-expired timeout on the same poll.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "PCI metadata lookup deadline expired before it could start",
+        ));
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let worker_deadline =
+        std::time::Instant::now() + deadline.saturating_duration_since(tokio::time::Instant::now());
+    std::thread::Builder::new()
+        .name("mlx-pci-inventory".into())
+        .spawn(move || {
+            let _permit = permit;
+            // Thread scheduling can outlast the caller's budget. Do not start
+            // another sysfs read after cancellation or an expired deadline.
+            if send.is_closed() {
+                return;
+            }
+            let result = if std::time::Instant::now() >= worker_deadline {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "PCI metadata lookup deadline expired before the worker started",
+                ))
+            } else {
+                Ok(read())
+            };
+            // A timed-out caller has dropped the receiver; finishing still releases the permit.
+            let _ = send.send(result);
+        })?;
+    tokio::time::timeout_at(deadline, receive)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PCI metadata lookup timed out"))?
+        .map_err(io::Error::other)?
+}
+
+/// Compare partial MFT reports with the host's PCI functions before publishing.
+async fn confirm_pci_inventory(
+    sysfs: &Path,
+    devices: &[MlxDeviceInfo],
+    timeout: Duration,
+) -> Result<(), String> {
+    let root = sysfs.to_owned();
+    let mut reported = BTreeSet::new();
+    for device in devices {
+        if !reported.insert(device.pci_name.clone()) {
+            return Err(format!(
+                "whole-host PCI inventory repeated function {}",
+                device.pci_name
+            ));
+        }
+    }
+    read_pci_metadata(
+        tokio::time::Instant::now() + timeout,
+        &PCI_METADATA,
+        move || check_pci_inventory(&root, &reported),
+    )
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// A nonzero query is authoritative only if every Mellanox PCI function is
+/// accounted for and each reported function is present as Mellanox hardware.
+/// An unreadable vendor or an empty PCI mount proves nothing.
+fn check_pci_inventory(sysfs: &Path, reported: &BTreeSet<String>) -> Result<(), String> {
+    let pci = sysfs.join("bus/pci/devices");
+    let mut functions = std::fs::read_dir(&pci)
+        .map_err(|e| format!("cannot enumerate PCI devices: {e}"))?
+        .peekable();
+    if functions.peek().is_none() {
+        return Err("the PCI device directory is empty".into());
+    }
+    let mut unconfirmed = reported.clone();
+    for entry in functions {
+        let entry = entry.map_err(|e| format!("cannot enumerate PCI device: {e}"))?;
+        let slot = entry.file_name();
+        let address = slot.to_str().ok_or("invalid PCI device name")?;
+        let path = entry.path();
+        let vendor = std::fs::read_to_string(path.join("vendor"))
+            .map_err(|e| format!("cannot read PCI vendor for {address}: {e}"))?;
+        let vendor = vendor
+            .trim()
+            .strip_prefix("0x")
+            .filter(|id| id.len() == 4 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("invalid PCI vendor for {address}"))?;
+        if !vendor.eq_ignore_ascii_case("15b3") {
+            continue;
+        }
+        if unconfirmed.remove(address) {
+            continue;
+        }
+        // Even a Mellanox bridge can be all that remains visible from an
+        // inaccessible adapter. An empty MFT report cannot account for it.
+        if !reported.is_empty()
+            && std::fs::read_to_string(path.join("class"))
+                .is_ok_and(|class| matches!(class.trim(), "0x060400" | "0x060401"))
+            && let Ok(bridge) = path.canonicalize()
+            && reported.iter().any(|bdf| {
+                pci.join(bdf).canonicalize().is_ok_and(|pf| {
+                    pf.parent()
+                        .is_some_and(|parent| parent.starts_with(&bridge))
+                })
+            })
+        {
+            continue;
+        }
+        // MFT can report a physical function once for all of its VFs.
+        let parent = path.join("physfn").canonicalize().ok();
+        if parent
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|pf| reported.contains(pf))
+        {
+            continue;
+        }
+        // BlueField-2 and BlueField-3 expose RShim separately from their NIC PF. Other physical
+        // functions at the same slot still need their own entry in the report.
+        if let Some((card, _)) = address.rsplit_once('.')
+            && reported.contains(&format!("{card}.0"))
+            && std::fs::read_to_string(path.join("device"))
+                .is_ok_and(|id| matches!(id.trim(), "0xc2d3" | "0xc2d4" | "0xc2d5"))
+        {
+            continue;
+        }
+        return Err(format!(
+            "whole-host PCI inventory omitted Mellanox function {address}"
+        ));
+    }
+    if let Some(address) = unconfirmed.first() {
+        return Err(format!(
+            "reported PCI function {address} is absent or is not Mellanox hardware"
+        ));
+    }
+    Ok(())
+}
+
+/// Divide the remaining startup budget among at least one PCI function,
+/// leaving time to stop a slow reader before trying the next function.
+fn startup_running_version_timeout(remaining: Duration, functions_left: usize) -> Duration {
+    let share = remaining / u32::try_from(functions_left).unwrap_or(u32::MAX);
+    if functions_left == 1 {
+        return share;
+    }
+    // On a wide host a card's entire share can be shorter than the cleanup
+    // allowance. Still give that card half its share to return a version.
+    let cleanup = SETTLEMENT_TIMEOUT.min(share / 2);
+    share - cleanup
+}
+
+/// Discover RDMA paths as each card is visited. Its driver can finish binding
+/// while we're waiting for another card earlier in the report.
+async fn read_running_versions(
+    sysfs: &Path,
+    devices: &mut [MlxDeviceInfo],
+    timeout: Duration,
+    budget: RunningVersionBudget,
+    executor: &FirmwareToolExecutor,
+    workers: &'static tokio::sync::Semaphore,
+) -> Result<(), DeviceDiscoveryError> {
+    let startup_deadline = tokio::time::Instant::now() + timeout;
+    let count = devices.len();
+    for (i, device) in devices.iter_mut().enumerate() {
+        let now = tokio::time::Instant::now();
+        let functions_left = count - i;
+        let read_timeout = match budget {
+            RunningVersionBudget::Startup => startup_running_version_timeout(
+                startup_deadline.saturating_duration_since(now),
+                functions_left,
+            ),
+            RunningVersionBudget::Requested => timeout,
+        };
+        if read_timeout.is_zero() {
+            warn!(
+                functions_left,
+                "running firmware version scan reached its deadline"
+            );
+            break;
+        }
+        let card_deadline = now + read_timeout;
+        let root = sysfs.to_owned();
+        let pci = device.pci_name.clone();
+        let path = match read_pci_metadata(card_deadline, workers, move || {
+            running_version_path(&root, &pci)
+        })
+        .await
+        {
+            Ok(Some(path)) => path,
+            Ok(None) => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && matches!(budget, RunningVersionBudget::Startup) =>
+            {
+                warn!(%error, functions_left, "skipping remaining running versions while a PCI metadata lookup is blocked");
+                break;
+            }
+            Err(error) => {
+                warn!(%error, pci_name = %device.pci_name, "cannot locate running firmware version");
+                continue;
+            }
+        };
+        let remaining = card_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        // fw_ver can read the NIC's registers. Let the supervisor reap the
+        // reader even after the deadline before Scout releases its host claim.
+        let Some(path) = path.to_str() else {
+            debug!(pci_name = %device.pci_name, "RDMA firmware version path is not UTF-8");
+            continue;
+        };
+        let read = CommandSpec::new("/bin/cat").arg(path);
+        match executor.execute(&read, remaining).await {
+            Ok(output) if output.status.success() => {
+                device.fw_version_running = std::str::from_utf8(&output.stdout)
+                    .ok()
+                    .and_then(|version| parse_optional_xml_field(version.trim()));
+            }
+            Err(error) => {
+                if matches!(&error, AttemptError::Started { status, cleanup_errors, .. } if status.is_none() || !cleanup_errors.is_empty())
+                {
+                    return Err(DeviceDiscoveryError::RunningVersionAttempt(error.into()));
+                }
+                warn!(%error, pci_name = %device.pci_name, "running firmware version reader failed");
+            }
+            Ok(output) => {
+                debug!(status = %output.status, pci_name = %device.pci_name, "RDMA firmware version unavailable")
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read the selected MST entry only; a following device's metadata cannot fill
@@ -494,9 +825,18 @@ async fn discover_devices_with_program(
     timeout: Duration,
     executor: &FirmwareToolExecutor,
 ) -> Result<Vec<MlxDeviceInfo>, DeviceDiscoveryError> {
+    let output = query_devices(program, timeout, executor).await?;
+    parse_devices_output(output, parse_mlxfwmanager_xml).map(|(devices, _)| devices)
+}
+
+/// Run one supervised whole-host MFT query without interpreting its exit status.
+async fn query_devices(
+    program: &Path,
+    timeout: Duration,
+    executor: &FirmwareToolExecutor,
+) -> Result<Output, DeviceDiscoveryError> {
     let command = CommandSpec::new(program.to_string_lossy()).args(["--query-format", "xml"]);
-    let output = executor.execute(&command, timeout).await?;
-    parse_devices_output(output).map(|(devices, _)| devices)
+    Ok(executor.execute(&command, timeout).await?)
 }
 
 /// `discover_device_bounded` queries one PCI address, MST path, or other MFT-supported locator.
@@ -543,7 +883,7 @@ pub(crate) async fn discover_device_with_program(
 }
 
 fn parse_query_output(output: Output) -> Result<MlxDeviceInfo, DeviceDiscoveryError> {
-    let (devices, diagnostics) = parse_devices_output(output)?;
+    let (devices, diagnostics) = parse_devices_output(output, parse_mlxfwmanager_xml)?;
     let [device]: [MlxDeviceInfo; 1] =
         devices.try_into().map_err(|devices: Vec<MlxDeviceInfo>| {
             DeviceDiscoveryError::InvalidReport(format!(
@@ -554,19 +894,174 @@ fn parse_query_output(output: Output) -> Result<MlxDeviceInfo, DeviceDiscoveryEr
     Ok(device)
 }
 
-/// Apply the common exit, encoding, and diagnostic policy before cardinality checks.
-fn parse_devices_output(
-    output: Output,
-) -> Result<(Vec<MlxDeviceInfo>, String), DeviceDiscoveryError> {
-    let (status, xml, diagnostics) = (output.status, output.stdout, output.stderr);
-    let diagnostics = if diagnostics.len() > MAX_QUERY_DIAGNOSTIC_BYTES {
+/// Only the PCI inventory used for firmware decisions requires a complete document.
+fn parse_pci_inventory_xml(xml: &str) -> Result<Vec<MlxDeviceInfo>, String> {
+    #[derive(Deserialize)]
+    enum Inventory {
+        Devices(DevicesXml),
+    }
+    let Inventory::Devices(devices) = parse_complete_inventory_xml(xml)?;
+    devices_from_xml(devices)
+}
+
+/// MFT can leave stdout empty or emit XML on exit 20. Reject rows and other
+/// vendor errors before treating the PCI scan as confirmation of absence.
+fn verify_empty_query_output(stdout: &[u8]) -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    enum EmptyInventory {
+        Devices {},
+        SVMInventory {
+            #[serde(rename = "@lang")]
+            _language: Option<String>,
+            #[serde(rename = "SPStatus")]
+            status: Status,
+        },
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Status {
+        #[serde(rename = "@result")]
+        result: bool,
+        #[serde(rename = "Message")]
+        message: Message,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Message {
+        #[serde(rename = "@id")]
+        id: u32,
+        #[serde(rename = "$text")]
+        _description: String,
+    }
+
+    let xml =
+        std::str::from_utf8(stdout).map_err(|error| format!("invalid MFT output: {error}"))?;
+    if xml
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Ok(());
+    }
+    match parse_complete_inventory_xml(xml)? {
+        EmptyInventory::Devices {} => Ok(()),
+        EmptyInventory::SVMInventory { status, .. }
+            if !status.result && status.message.id == 20 =>
+        {
+            Ok(())
+        }
+        _ => Err("MFT reported a different status in its exit-20 inventory".into()),
+    }
+}
+
+/// Deserializing a single struct normally accepts any root name and stops at
+/// its closing tag. The inventory enums check the root and this check rejects
+/// any second document or malformed data after the first one.
+fn parse_complete_inventory_xml<T: serde::de::DeserializeOwned>(xml: &str) -> Result<T, String> {
+    use quick_xml::events::Event;
+    use quick_xml::events::attributes::Attributes;
+
+    // The parser preserves literal controls in text that Serde may discard.
+    if xml.chars().any(|ch| {
+        matches!(ch,
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
+        )
+    }) {
+        return Err("invalid literal XML character in the MFT inventory".into());
+    }
+    // Serde skips XML declarations, even when one appears after the report.
+    let mut events = quick_xml::Reader::from_str(xml);
+    events.config_mut().check_comments = true;
+    let mut has_doctype = false;
+    let mut has_root = false;
+    loop {
+        let at_start = events.buffer_position() == 0;
+        match events.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Decl(_)) if !at_start => {
+                return Err("unexpected XML declaration in the MFT inventory".into());
+            }
+            Ok(Event::Decl(decl)) => {
+                if !matches!(decl.version().as_deref(), Ok(b"1.0" | b"1.1")) {
+                    return Err("invalid XML version in the MFT inventory".into());
+                }
+                // version() checks the first attribute. Only encoding followed by
+                // standalone may follow it; the deserializer skips this declaration.
+                let declaration = std::str::from_utf8(&decl)
+                    .map_err(|error| format!("invalid MFT inventory XML: {error}"))?;
+                let mut has_standalone = false;
+                for attribute in Attributes::new(declaration, b"xml".len()) {
+                    let attribute =
+                        attribute.map_err(|error| format!("invalid MFT inventory XML: {error}"))?;
+                    match attribute.key.as_ref() {
+                        b"version" => {}
+                        b"encoding"
+                            if !has_standalone
+                                && attribute.value.first().is_some_and(u8::is_ascii_alphabetic)
+                                && attribute.value.iter().all(|byte| {
+                                    byte.is_ascii_alphanumeric()
+                                        || matches!(byte, b'.' | b'_' | b'-')
+                                }) => {}
+                        b"standalone" if matches!(attribute.value.as_ref(), b"yes" | b"no") => {
+                            has_standalone = true;
+                        }
+                        _ => return Err("invalid XML declaration in the MFT inventory".into()),
+                    }
+                }
+            }
+            Ok(Event::DocType(_)) if has_doctype || has_root => {
+                return Err("unexpected XML DOCTYPE in the MFT inventory".into());
+            }
+            Ok(Event::DocType(doctype)) => {
+                // Inventory supports a bare root declaration, not DTD subsets
+                // or external declarations that the deserializer would ignore.
+                if !matches!(doctype.trim_ascii(), b"Devices" | b"SVMInventory") {
+                    return Err("unsupported XML DOCTYPE in the MFT inventory".into());
+                }
+                has_doctype = true;
+            }
+            Ok(Event::PI(instruction)) if instruction.target().is_empty() => {
+                return Err(
+                    "missing XML processing instruction target in the MFT inventory".into(),
+                );
+            }
+            Ok(Event::Start(_) | Event::Empty(_)) => has_root = true,
+            Ok(_) => {}
+            Err(error) => return Err(format!("invalid MFT inventory XML: {error}")),
+        }
+    }
+
+    let mut reader = quick_xml::de::Deserializer::from_str(xml.trim_ascii());
+    let document = T::deserialize(&mut reader)
+        .map_err(|error| format!("invalid MFT inventory XML: {error}"))?;
+    if !reader.is_empty() {
+        return Err("unexpected data after the MFT inventory XML".into());
+    }
+    Ok(document)
+}
+
+/// Keep the bounded vendor diagnostic and mark omitted bytes explicitly.
+fn query_diagnostics(diagnostics: &[u8]) -> String {
+    if diagnostics.len() > MAX_QUERY_DIAGNOSTIC_BYTES {
         format!(
             "{} [truncated]",
             String::from_utf8_lossy(&diagnostics[..MAX_QUERY_DIAGNOSTIC_BYTES])
         )
     } else {
-        String::from_utf8_lossy(&diagnostics).into_owned()
-    };
+        String::from_utf8_lossy(diagnostics).into_owned()
+    }
+}
+
+/// Apply the common exit, encoding, and diagnostic policy before cardinality checks.
+fn parse_devices_output(
+    output: Output,
+    parse_xml: impl FnOnce(&str) -> Result<Vec<MlxDeviceInfo>, String>,
+) -> Result<(Vec<MlxDeviceInfo>, String), DeviceDiscoveryError> {
+    let (status, xml, diagnostics) = (
+        output.status,
+        output.stdout,
+        query_diagnostics(&output.stderr),
+    );
     // Locked devices can return usable XML with code 1. Keep stderr when that
     // report cannot be used, since it may explain missing access or device facts.
     if !matches!(status.code(), Some(0) | Some(1)) {
@@ -578,7 +1073,7 @@ fn parse_devices_output(
         source,
         stderr: diagnostics.clone(),
     })?;
-    let devices = parse_mlxfwmanager_xml(&xml).map_err(|error| {
+    let devices = parse_xml(&xml).map_err(|error| {
         DeviceDiscoveryError::InvalidReport(format!("{error}; stderr: {diagnostics}"))
     })?;
     Ok((devices, diagnostics))
@@ -620,7 +1115,11 @@ pub fn discover_devices_with_filters(filter: DeviceFilter) -> Result<Vec<MlxDevi
 pub fn parse_mlxfwmanager_xml(xml_content: &str) -> Result<Vec<MlxDeviceInfo>, String> {
     let devices_xml: DevicesXml =
         from_str(xml_content).map_err(|e| format!("Failed to parse mlxfwmanager XML: {e}"))?;
+    devices_from_xml(devices_xml)
+}
 
+/// Preserve reported device facts; missing optional fields remain unknown.
+fn devices_from_xml(devices_xml: DevicesXml) -> Result<Vec<MlxDeviceInfo>, String> {
     let mut devices = Vec::new();
 
     for device_xml in devices_xml.devices {
@@ -882,6 +1381,24 @@ mod tests {
                 "bus/pci/devices/{}/infiniband/mlx5_0",
                 case.addresses[0],
             ));
+            for address in case.addresses {
+                write_pci_vendor(directory.path(), address, "0x15b3");
+            }
+            if !case.queries_mst {
+                // Linux also lists the BF3's RShim function and VFs that share
+                // the reported PF's image. Neither is a missing firmware target.
+                let vf = write_pci_vendor(directory.path(), "0000:ab:01.1", "0x15b3");
+                std::os::unix::fs::symlink("../0000:ab:01.0", vf.join("physfn")).unwrap();
+                let rshim = write_pci_vendor(directory.path(), "0000:ab:01.2", "0x15b3");
+                std::fs::write(rshim.join("device"), "0xc2d5").unwrap();
+                // MFT lists network endpoints behind a PCI bridge, not the bridge itself.
+                let bridge = write_pci_vendor(directory.path(), "0000:aa:00.0", "0x15b3");
+                std::fs::write(bridge.join("class"), "0x060400").unwrap();
+                place_pci_function_under(
+                    &directory.path().join("bus/pci/devices/0000:ab:01.0"),
+                    &bridge,
+                );
+            }
             std::fs::create_dir_all(&rdma_device).unwrap();
             std::fs::write(rdma_device.join("fw_ver"), "32.42.1000\n").unwrap();
 
@@ -890,7 +1407,7 @@ mod tests {
                 &[
                     (
                         "mlxfwmanager",
-                        "#!/bin/sh\ncd -- \"${0%/*}\"\nprintf '%s\\n' \"$@\" > query-arguments\ncat inventory.xml\nexit 1\n",
+                        "#!/bin/sh\ncd -- \"${0%/*}\"\nprintf '%s\\n' \"$@\" > query-arguments\necho 'MFT query fixture diagnostic' >&2\ncat inventory.xml\nexit 1\n",
                     ),
                     (
                         "mst",
@@ -907,6 +1424,7 @@ mod tests {
                     &directory.path().join("mst"),
                     directory.path(),
                     QUERY_TIMEOUT,
+                    RunningVersionBudget::Startup,
                     &crate::runner::test_firmware_executor(),
                 ),
             )
@@ -925,6 +1443,35 @@ mod tests {
                 "{}",
                 case.scenario,
             );
+            if !case.queries_mst {
+                // An independent function can occupy this same slot. Accepting
+                // the PF on its behalf would silently skip its firmware.
+                let omitted = write_pci_vendor(directory.path(), "0000:ab:01.3", "0x15b3");
+                std::fs::write(omitted.join("class"), "0x020000").unwrap();
+                std::fs::write(omitted.join("device"), "0xa2dc").unwrap();
+                let error = discover_pci_devices_with_programs(
+                    &directory.path().join("mlxfwmanager"),
+                    &directory.path().join("mst"),
+                    directory.path(),
+                    QUERY_TIMEOUT,
+                    RunningVersionBudget::Startup,
+                    &crate::runner::test_firmware_executor(),
+                )
+                .await
+                .unwrap_err();
+                let DeviceDiscoveryError::IncompleteInventory { devices, reason } = error else {
+                    panic!("expected partial inventory, got {error}");
+                };
+                assert!(
+                    reason.contains("omitted Mellanox function 0000:ab:01.3"),
+                    "{reason}"
+                );
+                assert!(reason.contains("MFT query fixture diagnostic"), "{reason}");
+                // Legacy callers retain normalized rows, without driver reads
+                // on an incomplete scan.
+                expected[0].fw_version_running = None;
+                assert_eq!(devices, expected);
+            }
             if case.queries_mst {
                 assert_eq!(
                     std::fs::read_to_string(directory.path().join("mst-arguments")).unwrap(),
@@ -940,6 +1487,581 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Build just the PCI function Linux exposes to the inventory scan.
+    #[cfg(target_os = "linux")]
+    fn write_pci_vendor(sysfs: &Path, address: &str, vendor: &str) -> std::path::PathBuf {
+        let path = sysfs.join("bus/pci/devices").join(address);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("vendor"), vendor).unwrap();
+        path
+    }
+
+    /// Linux's flat bus directory links to the endpoint under its upstream bridge.
+    #[cfg(target_os = "linux")]
+    fn place_pci_function_under(endpoint: &Path, bridge: &Path) {
+        let downstream = bridge.join(endpoint.file_name().unwrap());
+        std::fs::rename(endpoint, &downstream).unwrap();
+        std::os::unix::fs::symlink(downstream, endpoint).unwrap();
+    }
+
+    /// Set membership must not turn duplicate normalized report rows into a
+    /// complete inventory.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pci_inventory_rejects_duplicate_reported_functions() {
+        let sysfs = tempfile::tempdir().unwrap();
+        write_pci_vendor(sysfs.path(), "0000:ab:01.0", "0x15b3");
+        let mut device = parse_mlxfwmanager_xml(DEVICE_XML).unwrap().remove(0);
+        device.pci_name = "0000:ab:01.0".to_owned();
+        let error = confirm_pci_inventory(sysfs.path(), &[device.clone(), device], QUERY_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(error.contains("repeated function 0000:ab:01.0"), "{error}");
+    }
+
+    /// BF2 and BF3 management functions can be omitted only when the NIC on
+    /// that card is represented. A bridge alone cannot confirm an empty host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bluefield_management_requires_its_own_nic_in_the_report() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let root = sysfs.path();
+        let bridge = write_pci_vendor(root, "0000:03:00.0", "0x15b3");
+        std::fs::write(bridge.join("class"), "0x060400").unwrap();
+        assert!(check_pci_inventory(root, &BTreeSet::new()).is_err());
+        let other = write_pci_vendor(root, "0000:05:00.0", "0x15b3");
+        let other_pf = BTreeSet::from(["0000:05:00.0".to_owned()]);
+        // An unrelated NIC must not hide a bridge whose own NIC has disappeared.
+        assert!(
+            check_pci_inventory(root, &other_pf)
+                .unwrap_err()
+                .contains("0000:03:00.0")
+        );
+        place_pci_function_under(&other, &bridge);
+        let management = write_pci_vendor(root, "0000:04:00.2", "0x15b3");
+        std::fs::write(management.join("class"), "0x080100").unwrap();
+        let both = BTreeSet::from(["0000:04:00.0".to_owned(), "0000:05:00.0".to_owned()]);
+        for id in ["0xc2d3", "0xc2d4", "0xc2d5"] {
+            std::fs::write(management.join("device"), id).unwrap();
+
+            assert!(
+                check_pci_inventory(root, &other_pf)
+                    .unwrap_err()
+                    .contains("0000:04:00.2"),
+                "{id}"
+            );
+            let own_pf = write_pci_vendor(root, "0000:04:00.0", "0x15b3");
+            assert!(check_pci_inventory(root, &both).is_ok(), "{id}");
+            std::fs::remove_dir_all(own_pf).unwrap();
+        }
+        // A stale report cannot use an absent or unrelated PF to excuse RShim.
+        for (scenario, vendor) in [
+            ("reported PF is absent", None),
+            ("reported PF belongs to another vendor", Some("0x1022")),
+        ] {
+            if let Some(vendor) = vendor {
+                write_pci_vendor(root, "0000:04:00.0", vendor);
+            }
+            let error = check_pci_inventory(root, &both).unwrap_err();
+            assert!(
+                error.contains("reported PCI function 0000:04:00.0"),
+                "{scenario}: {error}"
+            );
+        }
+    }
+
+    /// Exit 20 can mean an empty host or an inaccessible NIC. Other command
+    /// failures must preserve the vendor diagnostic even on a host without NICs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn empty_inventory_requires_agreement_from_mft_and_pci() {
+        let tools = tempfile::tempdir().unwrap();
+        write_fixture_executables(
+            tools.path(),
+            &[(
+                "mlxfwmanager",
+                concat!(
+                    "#!/bin/sh\n",
+                    "echo 'no devices to query' >&2\n",
+                    "cat \"${0%/*}/mft-output\"\n",
+                    "read -r code < \"${0%/*}/exit-code\"\n",
+                    "exit \"$code\"\n",
+                ),
+            )],
+        )
+        .await;
+        // MFT 4.33 emits the same coded status on a host without a NIC and on
+        // one whose NIC it could not open. Some queries also return empty stdout.
+        const EMPTY_MFT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SVMInventory lang="en"><SPStatus result="false"><Message id="20">No devices found or specified</Message></SPStatus></SVMInventory>"#;
+        for (scenario, exit, stdout, vendors, empty) in [
+            ("no Mellanox hardware", 20, EMPTY_MFT, &["0x1022"][..], true),
+            ("empty stdout", 20, "", &["0x1022"], true),
+            ("empty device list", 20, "<Devices/>", &["0x1022"], true),
+            // A declaration can open the report, but cannot follow its root.
+            (
+                "trailing XML declaration",
+                20,
+                r#"<Devices/><?xml version="1.0"?>"#,
+                &["0x1022"],
+                false,
+            ),
+            // Serde skips declarations and comments. Invalid ones cannot confirm absence.
+            (
+                "missing XML version",
+                20,
+                "<?xml?><Devices/>",
+                &["0x1022"],
+                false,
+            ),
+            (
+                "malformed XML comment",
+                20,
+                "<Devices/><!--a--b-->",
+                &["0x1022"],
+                false,
+            ),
+            // Conflicting MFT evidence defeats an otherwise credible empty PCI view.
+            (
+                "device returned on exit 20",
+                20,
+                DEVICE_XML,
+                &["0x1022"],
+                false,
+            ),
+            ("unknown MFT failure", 4, EMPTY_MFT, &["0x1022"], false),
+            // Inaccessible NICs and incomplete PCI views leave the report pending.
+            (
+                "unreported NIC",
+                20,
+                EMPTY_MFT,
+                &["0x1022", "0x15b3"],
+                false,
+            ),
+            ("invalid PCI vendor", 20, EMPTY_MFT, &["unknown"], false),
+            ("empty PCI view", 20, EMPTY_MFT, &[], false),
+        ] {
+            std::fs::write(tools.path().join("mft-output"), stdout).unwrap();
+            let sysfs = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(sysfs.path().join("bus/pci/devices")).unwrap();
+            for (i, vendor) in vendors.iter().enumerate() {
+                write_pci_vendor(sysfs.path(), &format!("0000:{i:02x}:00.0"), vendor);
+            }
+            std::fs::write(tools.path().join("exit-code"), format!("{exit}\n")).unwrap();
+            let result = discover_pci_devices_with_programs(
+                &tools.path().join("mlxfwmanager"),
+                &tools.path().join("mst"),
+                sysfs.path(),
+                QUERY_TIMEOUT,
+                RunningVersionBudget::Startup,
+                &crate::runner::test_firmware_executor(),
+            )
+            .await;
+            if empty {
+                assert!(result.unwrap().is_empty(), "{scenario}");
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains(&exit.to_string()) && message.contains("no devices to query"),
+                    "{scenario}: {message}"
+                );
+            }
+        }
+    }
+
+    /// A complete first element cannot hide a second report or malformed tail.
+    #[test]
+    fn authoritative_inventory_requires_one_complete_document() {
+        for xml in [
+            DEVICE_XML.replace("Devices", "UnknownRoot"),
+            format!("{DEVICE_XML}{DEVICE_XML}"),
+            format!("{DEVICE_XML}<"),
+        ] {
+            assert!(parse_pci_inventory_xml(&xml).is_err(), "{xml}");
+        }
+        for (xml, valid) in [
+            ("<Devices/><Devices/>", false),
+            // Exit 20 cannot override a contradictory success result in its XML.
+            (
+                r#"<SVMInventory><SPStatus result="true"><Message id="20">No devices found</Message></SPStatus></SVMInventory>"#,
+                false,
+            ),
+            // A different vendor status must not be treated as device absence.
+            (
+                r#"<SVMInventory><SPStatus result="false"><Message id="21">Query failed</Message></SPStatus></SVMInventory>"#,
+                false,
+            ),
+            // Leading whitespace is valid before a root, not a declaration.
+            ("\n<?xml version=\"1.0\"?><Devices/>", false),
+            ("\n <Devices/>", true),
+            // Serde skips the prolog, so validate duplicate declarations separately.
+            (r#"<?xml version="1.0" version="2.0"?><Devices/>"#, false),
+            ("<!DOCTYPE Devices><!DOCTYPE Devices><Devices/>", false),
+            // Declaration attributes have defined names, values and ordering.
+            (
+                r#"<?xml version="1.0" standalone="maybe"?><Devices/>"#,
+                false,
+            ),
+            (r#"<?xml version="1.0" foo="bar"?><Devices/>"#, false),
+            (r#"<?xml version="1.0" encoding="8-UTF"?><Devices/>"#, false),
+            (
+                r#"<?xml version="1.0" standalone="yes" encoding="UTF-8"?><Devices/>"#,
+                false,
+            ),
+            // A DOCTYPE belongs to the prolog, never inside the inventory.
+            ("<Devices><!DOCTYPE Devices></Devices>", false),
+            // One DOCTYPE remains a supported prolog for an empty inventory.
+            ("<!DOCTYPE Devices><Devices/>", true),
+            // Skipped prolog events cannot hide malformed inventory output.
+            ("<!DOCTYPE Devices garbage><Devices/>", false),
+            ("<? ?><Devices/>", false),
+            ("<?inventory status?><Devices/>", true),
+            // Only XML whitespace can stand in for an empty stdout response.
+            ("\u{c}", false),
+            // The status description is not used, but still has to be XML text.
+            (
+                "<SVMInventory><SPStatus result=\"false\"><Message id=\"20\">No\u{1} devices</Message></SPStatus></SVMInventory>",
+                false,
+            ),
+            (
+                "<SVMInventory><SPStatus result=\"false\"><Message id=\"20\">No\tdevices\nfound</Message></SPStatus></SVMInventory>",
+                true,
+            ),
+            // Optional declaration fields remain accepted in their XML order.
+            (
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Devices/>"#,
+                true,
+            ),
+            (r#"<?xml version="1.0" standalone="no"?><Devices/>"#, true),
+        ] {
+            assert_eq!(
+                verify_empty_query_output(xml.as_bytes()).is_ok(),
+                valid,
+                "{xml}"
+            );
+        }
+    }
+
+    /// A stuck sysfs lookup can outlive its caller, but retries cannot pile up
+    /// new workers. Metadata collection resumes once the original lookup exits.
+    #[tokio::test]
+    async fn metadata_timeout_leaves_room_for_only_the_existing_reader() {
+        // Blocking this fixture must not consume another test's PCI reader budget.
+        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let deadline = || tokio::time::Instant::now() + QUERY_TIMEOUT;
+        let first = tokio::spawn(read_pci_metadata(deadline(), &WORKERS, move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+        }));
+        tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .expect("metadata worker should start")
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(QUERY_TIMEOUT).await;
+        tokio::time::resume();
+        let result = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("a blocked metadata read should return after its deadline");
+        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let second = read_pci_metadata(tokio::time::Instant::now(), &WORKERS, || {
+            panic!("prior lookup still running")
+        });
+        assert_eq!(second.await.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(release);
+        assert_eq!(
+            read_pci_metadata(deadline(), &WORKERS, || 42)
+                .await
+                .unwrap(),
+            42
+        );
+    }
+
+    /// An available permit must not start a reader after its deadline expired
+    /// while the caller was waiting for that permit.
+    #[tokio::test(start_paused = true)]
+    async fn metadata_reader_does_not_start_after_its_deadline() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = WORKERS.acquire().await.unwrap();
+        let (started, observed) = tokio::sync::oneshot::channel();
+        let read = read_pci_metadata(
+            tokio::time::Instant::now() + QUERY_TIMEOUT,
+            &WORKERS,
+            move || {
+                let _ = started.send(());
+            },
+        );
+        tokio::pin!(read);
+        std::future::poll_fn(|cx| {
+            assert!(read.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // Make both the permit and its rounded timer ready before the next poll.
+        tokio::time::advance(QUERY_TIMEOUT + Duration::from_millis(1)).await;
+        drop(permit);
+        assert_eq!(read.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(observed.await.is_err(), "the lookup must never start");
+        assert_eq!(WORKERS.available_permits(), 1);
+    }
+
+    /// A requested scan keeps visiting cards after a metadata permit timeout.
+    /// The third card must still be read once metadata capacity becomes available.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requested_inventory_continues_after_metadata_waits_expire() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        let sysfs = tempfile::tempdir().unwrap();
+        let template = parse_mlxfwmanager_xml(DEVICE_XML).unwrap().remove(0);
+        let mut devices =
+            ["0000:ab:01.0", "0000:ab:02.0", "0000:ab:03.0"].map(|pci| MlxDeviceInfo {
+                pci_name: pci.to_owned(),
+                ..template.clone()
+            });
+        // Earlier cards have readable versions too, so accidentally giving one
+        // a permit cannot look like the intended timeout.
+        for (device, version) in devices.iter().zip(["32.1.0", "32.2.0", "32.42.1000"]) {
+            let rdma = sysfs.path().join(format!(
+                "bus/pci/devices/{}/infiniband/mlx5_0",
+                device.pci_name
+            ));
+            std::fs::create_dir_all(&rdma).unwrap();
+            std::fs::write(rdma.join("fw_ver"), version).unwrap();
+        }
+        let executor = crate::runner::test_firmware_executor();
+        {
+            let scan = read_running_versions(
+                sysfs.path(),
+                &mut devices,
+                QUERY_TIMEOUT,
+                RunningVersionBudget::Requested,
+                &executor,
+                &WORKERS,
+            );
+            tokio::pin!(scan);
+
+            // No permit is available for the first two cards. Poll each wait into
+            // place before advancing its clock; native I/O below uses real time.
+            tokio::time::pause();
+            for _ in 0..2 {
+                std::future::poll_fn(|cx| {
+                    assert!(scan.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                tokio::time::advance(QUERY_TIMEOUT + Duration::from_millis(1)).await;
+            }
+            std::future::poll_fn(|cx| {
+                assert!(scan.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            tokio::time::resume();
+            WORKERS.add_permits(1);
+
+            tokio::time::timeout(Duration::from_secs(10), scan)
+                .await
+                .expect("the final card should be read after the permit is released")
+                .unwrap();
+        }
+        assert!(devices[0].fw_version_running.is_none());
+        assert!(devices[1].fw_version_running.is_none());
+        assert_eq!(devices[2].fw_version_running.as_deref(), Some("32.42.1000"));
+    }
+
+    /// Inspect the dispatched time budgets without waiting for a real deadline.
+    /// A missing helper reply or failed cleanup must preserve the uncertain error.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn driver_reads_use_the_scan_budget_and_propagate_uncertain_cleanup() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let helper = sysfs.path().join("reader");
+        let executor = FirmwareToolExecutor::with_supervisor_path(&helper);
+        write_fixture_executables(
+            sysfs.path(),
+            &[(
+                "reader",
+                r#"#!/usr/bin/python3
+import pathlib, struct, sys
+sys.stdout.buffer.write(b"MLX-SUPERVISOR-1\n")
+sys.stdout.buffer.flush()
+length = struct.unpack(">I", sys.stdin.buffer.read(4))[0]
+pathlib.Path(__file__).with_suffix(".request").write_bytes(sys.stdin.buffer.read(length))
+# Without a reply file, exit after accepting the request.
+reply = pathlib.Path(__file__).with_suffix(".reply")
+if reply.exists():
+    payload = reply.read_bytes()
+    sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)
+"#,
+            )],
+        )
+        .await;
+        let template = parse_mlxfwmanager_xml(DEVICE_XML).unwrap().remove(0);
+        let mut devices = [
+            "0000:ab:01.0",
+            "0000:ab:02.0",
+            "0000:ab:03.0",
+            "0000:ab:04.0",
+        ]
+        .map(|pci| MlxDeviceInfo {
+            pci_name: pci.to_owned(),
+            ..template.clone()
+        });
+        let rdma = sysfs
+            .path()
+            .join("bus/pci/devices/0000:ab:01.0/infiniband/mlx5_0");
+        std::fs::create_dir_all(&rdma).unwrap();
+        let timeout = Duration::from_secs(120);
+        for (budget, count, expected_seconds, reader_status) in [
+            // Startup shares its deadline. During firmware re-observation, even the
+            // first of four cards must have its usual time to produce a version.
+            (RunningVersionBudget::Startup, 4, 20, None),
+            (RunningVersionBudget::Requested, 4, 120, None),
+            // Even a known leader status cannot clear a descendant cleanup failure.
+            // A single requested card still gets at most one hardware query timeout.
+            (RunningVersionBudget::Requested, 1, 120, Some(0)),
+        ] {
+            if let Some(status) = reader_status {
+                let response = serde_json::json!({"Failed": {
+                    "status": status, "stdout": [], "stderr": [], "reason": "Deadline",
+                    "cleanup_errors": [{"errno": null, "kind": "Other", "message": "child still running"}]
+                }});
+                std::fs::write(helper.with_extension("reply"), response.to_string()).unwrap();
+            }
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_running_versions(
+                    sysfs.path(),
+                    &mut devices[..count],
+                    timeout,
+                    budget,
+                    &executor,
+                    &PCI_METADATA,
+                ),
+            )
+            .await
+            .expect("the helper exits immediately after dispatch")
+            .unwrap_err();
+            assert!(
+                matches!(error, DeviceDiscoveryError::RunningVersionAttempt(attempt)
+                if matches!(attempt.0.as_ref(), AttemptError::Started { status, cleanup_errors, .. }
+                    if status.is_some() == reader_status.is_some() && !cleanup_errors.is_empty()))
+            );
+            let request: crate::runner::Request =
+                serde_json::from_slice(&std::fs::read(helper.with_extension("request")).unwrap())
+                    .unwrap();
+            assert_eq!(request.program, "/bin/cat");
+            assert_eq!(request.args, vec![rdma.join("fw_ver").to_str().unwrap()]);
+            let expected = Duration::from_secs(expected_seconds);
+            assert!(
+                request.timeout <= expected && expected - request.timeout < Duration::from_secs(10),
+                "{budget:?}, {count} cards: {:?}",
+                request.timeout
+            );
+        }
+    }
+
+    /// Even if earlier readers need their supervisor's cleanup interval, a
+    /// later NIC can still be queried within the startup scan budget.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slow_reader_cleanup_leaves_time_for_a_later_card() {
+        let first = startup_running_version_timeout(QUERY_TIMEOUT, 2);
+        let remaining = QUERY_TIMEOUT - first - SETTLEMENT_TIMEOUT;
+        assert!(startup_running_version_timeout(remaining, 1) >= Duration::from_secs(10));
+    }
+
+    /// A timed-out reader must close its FIFO before the sibling read starts.
+    /// The sibling's version must arrive within its requested-scan allowance.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stalled_driver_cannot_hide_its_sibling_or_keep_reading_hardware() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let sysfs = tempfile::tempdir().unwrap();
+        let template = parse_mlxfwmanager_xml(DEVICE_XML).unwrap().remove(0);
+        let mut devices = [
+            "0000:ab:01.0",
+            "0000:ab:02.0",
+            "0000:ab:03.0",
+            "0000:ab:04.0",
+        ]
+        .map(|pci| MlxDeviceInfo {
+            pci_name: pci.to_owned(),
+            ..template.clone()
+        });
+        let [first, second, _, _] = devices.each_ref().map(|device| {
+            sysfs
+                .path()
+                .join("bus/pci/devices")
+                .join(&device.pci_name)
+                .join("infiniband/mlx5_0")
+        });
+        std::fs::create_dir_all(&first).unwrap();
+        let version = first.join("fw_ver");
+        nix::unistd::mkfifo(&version, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let writer = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(path)
+        };
+
+        let wait_for_reader = async |path: &Path| {
+            loop {
+                match writer(path) {
+                    Ok(file) => return file,
+                    Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!("opening fw_ver fixture: {e}"),
+                }
+            }
+        };
+        let bind = async {
+            // Keep the first reader blocked while the next card's driver binds.
+            let _held_writer = wait_for_reader(&version).await;
+            std::fs::create_dir_all(&second).unwrap();
+            let slow = second.join("fw_ver");
+            nix::unistd::mkfifo(&slow, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let mut slow_writer = wait_for_reader(&slow).await;
+            // Once the next reader is present the timed-out one must already be gone.
+            assert_eq!(
+                writer(&version).unwrap_err().raw_os_error(),
+                Some(nix::libc::ENXIO)
+            );
+            // A one-second read fits this card's three-second allowance even
+            // with three functions still to visit.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            writeln!(slow_writer, "32.42.1000").unwrap();
+        };
+        let executor = crate::runner::test_firmware_executor();
+        let read = read_running_versions(
+            sysfs.path(),
+            &mut devices,
+            Duration::from_secs(3),
+            RunningVersionBudget::Requested,
+            &executor,
+            &PCI_METADATA,
+        );
+        let ((), result) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(bind, read) })
+                .await
+                .expect("a stalled driver must release the inventory caller");
+        result.unwrap();
+        assert_eq!(devices[0].fw_version_running, None);
+        assert_eq!(devices[1].fw_version_running.as_deref(), Some("32.42.1000"));
     }
 
     /// Exit status, cardinality and stderr truncation apply to the collected `Output`.

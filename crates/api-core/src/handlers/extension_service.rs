@@ -907,7 +907,7 @@ async fn delete_dpf_helm_chart(
             .any(|version| version.version_nr() != 1)
     {
         return Err(CarbideError::InvalidArgument(
-            "DPF helm chart extension service deletion accepts only an omitted version or V1"
+            "DPF helm chart extension service deletion accepts only an omitted version or one full V1-T<timestamp> string"
                 .to_string(),
         )
         .into());

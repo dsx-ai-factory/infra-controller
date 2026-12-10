@@ -22,6 +22,8 @@ use common::network_segment::{
     create_network_segment_with_api, get_segment_state, tenant_state_from_segment, text_history,
 };
 use db::TransactionVending as _;
+use model::controller_outcome::PersistentStateHandlerOutcome;
+use model::network_segment::{NetworkSegmentControllerState, NetworkSegmentDeletionState};
 use rpc::forge::forge_server::Forge;
 use tonic::Request;
 
@@ -190,6 +192,121 @@ async fn test_network_segment_lifecycle(
         false,
     )
     .await
+}
+
+#[crate::sqlx_test]
+async fn test_network_segment_deletion_waits_for_persisted_drain_deadline(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep the deadline well in the future so controller scheduling cannot
+    // satisfy it before we inspect the persisted wait.
+    let drain_period = chrono::Duration::hours(1);
+    let mut overrides = TestEnvOverrides::no_network_segments();
+    overrides.network_segments_drain_period = Some(drain_period);
+    let env = create_test_env_with_overrides(pool, overrides).await;
+    let segment = create_network_segment_with_api(
+        &env,
+        false,
+        false,
+        None,
+        rpc::forge::NetworkSegmentType::Admin as i32,
+        1,
+    )
+    .await;
+    let segment_id = segment.id.expect("created segment ID");
+
+    env.run_network_segment_controller_iteration().await;
+    env.run_network_segment_controller_iteration().await;
+    assert_eq!(
+        get_segment_state(&env.api, segment_id).await,
+        rpc::forge::TenantState::Ready
+    );
+
+    env.api
+        .delete_network_segment(Request::new(rpc::forge::NetworkSegmentDeletionRequest {
+            id: Some(segment_id),
+        }))
+        .await?;
+    let before_drain = chrono::Utc::now();
+    env.run_network_segment_controller_iteration().await;
+    let after_drain = chrono::Utc::now();
+    env.run_network_segment_controller_iteration().await;
+
+    let draining = db::network_segment::find_by_name(&env.pool, "TEST_SEGMENT").await?;
+    let NetworkSegmentControllerState::Deleting {
+        deletion_state: NetworkSegmentDeletionState::DrainAllocatedIps { delete_at },
+    } = &draining.status.controller_state.value
+    else {
+        panic!("expected persisted drain state: {draining:?}");
+    };
+    assert!(*delete_at >= before_drain + drain_period);
+    assert!(*delete_at <= after_drain + drain_period);
+    assert!(*delete_at > chrono::Utc::now());
+    let Some(PersistentStateHandlerOutcome::Wait { reason, .. }) =
+        &draining.status.controller_state_outcome
+    else {
+        panic!("expected the controller to wait for the drain deadline: {draining:?}");
+    };
+    assert_eq!(
+        reason,
+        &format!(
+            "Cannot delete from database until draining completes at {}",
+            delete_at.to_rfc3339()
+        )
+    );
+
+    // The controller reads a persisted UTC deadline. Move this segment's
+    // deadline into the past without waiting for wall-clock time to pass.
+    let expired = NetworkSegmentControllerState::Deleting {
+        deletion_state: NetworkSegmentDeletionState::DrainAllocatedIps {
+            delete_at: chrono::Utc::now() - chrono::Duration::hours(1),
+        },
+    };
+    let expected_version = draining.status.controller_state.version;
+    let mut txn = env.pool.txn_begin().await?;
+    assert_eq!(
+        db::network_segment::try_update_controller_state(
+            &mut txn,
+            segment_id,
+            expected_version,
+            expected_version.increment(),
+            &expired,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await?;
+
+    env.run_network_segment_controller_iteration().await;
+    env.run_network_segment_controller_iteration().await;
+    let remaining = env
+        .api
+        .find_network_segments_by_ids(Request::new(rpc::forge::NetworkSegmentsByIdsRequest {
+            network_segments_ids: vec![segment_id],
+            ..Default::default()
+        }))
+        .await?
+        .into_inner()
+        .network_segments;
+    assert!(
+        remaining.is_empty(),
+        "segment survived expiry: {remaining:?}"
+    );
+    let history = db::state_history::for_object(
+        &env.pool,
+        db::state_history::StateHistoryTableId::NetworkSegment,
+        &segment_id,
+    )
+    .await?;
+    assert_eq!(
+        serde_json::from_str::<NetworkSegmentControllerState>(
+            &history.last().expect("segment deletion history").state,
+        )?,
+        NetworkSegmentControllerState::Deleting {
+            deletion_state: NetworkSegmentDeletionState::DBDelete,
+        }
+    );
+    Ok(())
 }
 
 #[crate::sqlx_test]

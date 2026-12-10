@@ -61,10 +61,10 @@ clear http-source6
 ifclose ||
 # Try DHCPv4 first to preserve the boot path on dual-stack networks.
 ifconf -c dhcp || goto configure_ipv6
-# Use the DHCP next-server on port 80 unless the active interface advertises a URL.
+# Use global DHCP settings because netX can name a VLAN child of the DHCP interface.
 set nico-pxe-base http://${next-server}
-isset -- ${netX.dhcp/43.72:string} || goto ${nico-after-network}
-set nico-discovered-pxe-url ${netX.dhcp/43.72:string}
+isset -- ${43.72:string} || goto ${nico-after-network}
+set nico-discovered-pxe-url ${43.72:string}
 set nico-pxe-base ${nico-discovered-pxe-url}
 goto ${nico-after-network}
 

@@ -41,6 +41,8 @@ use crate::nic_firmware::{
 };
 use crate::pci::PciBdfOrderingKey;
 
+pub mod baseline;
+
 #[cfg(test)]
 mod tests;
 
@@ -307,10 +309,8 @@ pub enum NicFirmwarePhase {
     /// Wait for fresh ordinary inventory that reports each card's exact
     /// requested version.
     Reobserving {
-        /// Database time of the activation boundary, comparable with
-        /// `MlxDeviceObservation::received_at`. Inventory received at or before
-        /// it cannot establish success. Receipt time alone does not prove when
-        /// Scout collected a report.
+        /// Database time after activation or after an intervening write or
+        /// conflicting observation. Both collection and receipt must follow it.
         not_before: DateTime<Utc>,
     },
     /// Restore and independently read back each card's original lockdown policy.

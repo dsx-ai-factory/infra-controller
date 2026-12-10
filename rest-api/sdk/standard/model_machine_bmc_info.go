@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineBMCInfo type satisfies the MappedNullable interface at compile time
@@ -23,21 +25,27 @@ var _ MappedNullable = &MachineBMCInfo{}
 // MachineBMCInfo Describes BMC information of a Machine
 type MachineBMCInfo struct {
 	// IPv4 or IPv6 address of the Machine BMC
-	Ip NullableString `json:"ip,omitempty"`
+	Ip NullableString `json:"ip"`
 	// MAC address of the Machine BMC
-	Mac NullableString `json:"mac,omitempty"`
+	Mac NullableString `json:"mac"`
 	// Version reported by the Machine BMC
-	Version NullableString `json:"version,omitempty"`
+	Version NullableString `json:"version"`
 	// Firmware revision reported by the Machine BMC
-	FirmwareRevision NullableString `json:"firmwareRevision,omitempty"`
+	FirmwareRevision NullableString `json:"firmwareRevision"`
 }
+
+type _MachineBMCInfo MachineBMCInfo
 
 // NewMachineBMCInfo instantiates a new MachineBMCInfo object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineBMCInfo() *MachineBMCInfo {
+func NewMachineBMCInfo(ip NullableString, mac NullableString, version NullableString, firmwareRevision NullableString) *MachineBMCInfo {
 	this := MachineBMCInfo{}
+	this.Ip = ip
+	this.Mac = mac
+	this.Version = version
+	this.FirmwareRevision = firmwareRevision
 	return &this
 }
 
@@ -49,16 +57,18 @@ func NewMachineBMCInfoWithDefaults() *MachineBMCInfo {
 	return &this
 }
 
-// GetIp returns the Ip field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetIp returns the Ip field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineBMCInfo) GetIp() string {
-	if o == nil || IsNil(o.Ip.Get()) {
+	if o == nil || o.Ip.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Ip.Get()
 }
 
-// GetIpOk returns a tuple with the Ip field value if set, nil otherwise
+// GetIpOk returns a tuple with the Ip field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineBMCInfo) GetIpOk() (*string, bool) {
@@ -68,40 +78,23 @@ func (o *MachineBMCInfo) GetIpOk() (*string, bool) {
 	return o.Ip.Get(), o.Ip.IsSet()
 }
 
-// HasIp returns a boolean if a field has been set.
-func (o *MachineBMCInfo) HasIp() bool {
-	if o != nil && o.Ip.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetIp gets a reference to the given NullableString and assigns it to the Ip field.
+// SetIp sets field value
 func (o *MachineBMCInfo) SetIp(v string) {
 	o.Ip.Set(&v)
 }
 
-// SetIpNil sets the value for Ip to be an explicit nil
-func (o *MachineBMCInfo) SetIpNil() {
-	o.Ip.Set(nil)
-}
-
-// UnsetIp ensures that no value is present for Ip, not even an explicit nil
-func (o *MachineBMCInfo) UnsetIp() {
-	o.Ip.Unset()
-}
-
-// GetMac returns the Mac field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMac returns the Mac field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineBMCInfo) GetMac() string {
-	if o == nil || IsNil(o.Mac.Get()) {
+	if o == nil || o.Mac.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Mac.Get()
 }
 
-// GetMacOk returns a tuple with the Mac field value if set, nil otherwise
+// GetMacOk returns a tuple with the Mac field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineBMCInfo) GetMacOk() (*string, bool) {
@@ -111,40 +104,23 @@ func (o *MachineBMCInfo) GetMacOk() (*string, bool) {
 	return o.Mac.Get(), o.Mac.IsSet()
 }
 
-// HasMac returns a boolean if a field has been set.
-func (o *MachineBMCInfo) HasMac() bool {
-	if o != nil && o.Mac.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMac gets a reference to the given NullableString and assigns it to the Mac field.
+// SetMac sets field value
 func (o *MachineBMCInfo) SetMac(v string) {
 	o.Mac.Set(&v)
 }
 
-// SetMacNil sets the value for Mac to be an explicit nil
-func (o *MachineBMCInfo) SetMacNil() {
-	o.Mac.Set(nil)
-}
-
-// UnsetMac ensures that no value is present for Mac, not even an explicit nil
-func (o *MachineBMCInfo) UnsetMac() {
-	o.Mac.Unset()
-}
-
-// GetVersion returns the Version field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVersion returns the Version field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineBMCInfo) GetVersion() string {
-	if o == nil || IsNil(o.Version.Get()) {
+	if o == nil || o.Version.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Version.Get()
 }
 
-// GetVersionOk returns a tuple with the Version field value if set, nil otherwise
+// GetVersionOk returns a tuple with the Version field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineBMCInfo) GetVersionOk() (*string, bool) {
@@ -154,40 +130,23 @@ func (o *MachineBMCInfo) GetVersionOk() (*string, bool) {
 	return o.Version.Get(), o.Version.IsSet()
 }
 
-// HasVersion returns a boolean if a field has been set.
-func (o *MachineBMCInfo) HasVersion() bool {
-	if o != nil && o.Version.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVersion gets a reference to the given NullableString and assigns it to the Version field.
+// SetVersion sets field value
 func (o *MachineBMCInfo) SetVersion(v string) {
 	o.Version.Set(&v)
 }
 
-// SetVersionNil sets the value for Version to be an explicit nil
-func (o *MachineBMCInfo) SetVersionNil() {
-	o.Version.Set(nil)
-}
-
-// UnsetVersion ensures that no value is present for Version, not even an explicit nil
-func (o *MachineBMCInfo) UnsetVersion() {
-	o.Version.Unset()
-}
-
-// GetFirmwareRevision returns the FirmwareRevision field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetFirmwareRevision returns the FirmwareRevision field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineBMCInfo) GetFirmwareRevision() string {
-	if o == nil || IsNil(o.FirmwareRevision.Get()) {
+	if o == nil || o.FirmwareRevision.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.FirmwareRevision.Get()
 }
 
-// GetFirmwareRevisionOk returns a tuple with the FirmwareRevision field value if set, nil otherwise
+// GetFirmwareRevisionOk returns a tuple with the FirmwareRevision field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineBMCInfo) GetFirmwareRevisionOk() (*string, bool) {
@@ -197,28 +156,9 @@ func (o *MachineBMCInfo) GetFirmwareRevisionOk() (*string, bool) {
 	return o.FirmwareRevision.Get(), o.FirmwareRevision.IsSet()
 }
 
-// HasFirmwareRevision returns a boolean if a field has been set.
-func (o *MachineBMCInfo) HasFirmwareRevision() bool {
-	if o != nil && o.FirmwareRevision.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetFirmwareRevision gets a reference to the given NullableString and assigns it to the FirmwareRevision field.
+// SetFirmwareRevision sets field value
 func (o *MachineBMCInfo) SetFirmwareRevision(v string) {
 	o.FirmwareRevision.Set(&v)
-}
-
-// SetFirmwareRevisionNil sets the value for FirmwareRevision to be an explicit nil
-func (o *MachineBMCInfo) SetFirmwareRevisionNil() {
-	o.FirmwareRevision.Set(nil)
-}
-
-// UnsetFirmwareRevision ensures that no value is present for FirmwareRevision, not even an explicit nil
-func (o *MachineBMCInfo) UnsetFirmwareRevision() {
-	o.FirmwareRevision.Unset()
 }
 
 func (o MachineBMCInfo) MarshalJSON() ([]byte, error) {
@@ -231,19 +171,57 @@ func (o MachineBMCInfo) MarshalJSON() ([]byte, error) {
 
 func (o MachineBMCInfo) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.Ip.IsSet() {
-		toSerialize["ip"] = o.Ip.Get()
-	}
-	if o.Mac.IsSet() {
-		toSerialize["mac"] = o.Mac.Get()
-	}
-	if o.Version.IsSet() {
-		toSerialize["version"] = o.Version.Get()
-	}
-	if o.FirmwareRevision.IsSet() {
-		toSerialize["firmwareRevision"] = o.FirmwareRevision.Get()
-	}
+	toSerialize["ip"] = o.Ip.Get()
+	toSerialize["mac"] = o.Mac.Get()
+	toSerialize["version"] = o.Version.Get()
+	toSerialize["firmwareRevision"] = o.FirmwareRevision.Get()
 	return toSerialize, nil
+}
+
+func (o *MachineBMCInfo) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["ip"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ip")
+	}
+	if _, exists := allProperties["mac"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "mac")
+	}
+	if _, exists := allProperties["version"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "version")
+	}
+	if _, exists := allProperties["firmwareRevision"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "firmwareRevision")
+	}
+
+	varMachineBMCInfo := _MachineBMCInfo{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineBMCInfo)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineBMCInfo(varMachineBMCInfo)
+
+	return err
 }
 
 type NullableMachineBMCInfo struct {

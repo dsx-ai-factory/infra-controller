@@ -292,7 +292,6 @@ func (o *MachineValidationRun) UnmarshalJSON(data []byte) (err error) {
 		"validationID",
 		"machineID",
 		"startTime",
-		"endTime",
 		"name",
 		"context",
 		"status",
@@ -311,6 +310,9 @@ func (o *MachineValidationRun) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["endTime"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "endTime")
 	}
 
 	varMachineValidationRun := _MachineValidationRun{}

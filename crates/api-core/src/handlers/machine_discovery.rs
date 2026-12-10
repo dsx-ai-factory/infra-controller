@@ -267,6 +267,7 @@ pub(crate) async fn discover_machine(
                 api.instrumentation.clone(),
             ),
             PreparedDpuAsn::prepare(
+                &api.instrumentation,
                 api.pg_pool(),
                 &api.resource_pool_registry,
                 &api.common_pools,
@@ -629,7 +630,7 @@ pub(crate) async fn discover_machine(
                 let mi_id = machine_interface.id;
                 let proactive_machine = db::machine::get_or_create(
                     &mut txn,
-                    Some(&api.common_pools),
+                    Some((&api.common_pools, &api.instrumentation)),
                     &predicted_machine_id,
                     &machine_interface,
                 )

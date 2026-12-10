@@ -6088,12 +6088,43 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		beforeHandle func(t *testing.T)
 		// Optional hook after checking the response status (e.g. assert persisted DB state).
 		afterHandle func(t *testing.T)
+		// Optional check of the parsed 200 OK APIInstance response.
+		checkResponse func(t *testing.T, rst *model.APIInstance)
 		// Optional check of the OS config sent to the Site; requires verifySiteControllerRequest.
 		checkSiteOs            func(t *testing.T, os *corev1.InstanceOperatingSystemConfig)
 		ethernetReconciliation *ethernetReconciliationExpectation
 		// respSecondaryVpcIDs overrides the expected response when a dropped Interface is still Deleting.
 		respSecondaryVpcIDs []string
 	}
+
+	mcEthPageBoundary := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	require.NotNil(t, mcEthPageBoundary)
+	instEthPageBoundary := testInstanceBuildInstance(t, dbSession, "test-instance-eth-page-boundary", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcEthPageBoundary.ID), &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
+	for range cdbp.DefaultLimit {
+		testInstanceBuildInstanceInterface(t, dbSession, instEthPageBoundary.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusDeleting)
+	}
+	readyEthIfcAfterPage := testInstanceBuildInstanceInterface(t, dbSession, instEthPageBoundary.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusReady)
+
+	mcRebootAllChildren := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	require.NotNil(t, mcRebootAllChildren)
+	instRebootAllChildren := testInstanceBuildInstance(t, dbSession, "test-instance-reboot-all-children", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcRebootAllChildren.ID), &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
+	rebootEthIfc := testInstanceBuildInstanceInterface(t, dbSession, instRebootAllChildren.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusReady)
+	rebootIBIfc := testInstanceBuildIBInterface(t, dbSession, instRebootAllChildren, st1, ibp1, 0, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
+	nvllpSt1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-reboot-st1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	rebootNvlIfc := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st1.ID, instRebootAllChildren.ID, nvllpSt1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+	rebootDesd := common.TestBuildDpuExtensionServiceDeployment(t, dbSession, des1, instRebootAllChildren.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, tnu1)
+	_ = testInstanceBuildSSHKeyGroupInstanceAssociation(t, dbSession, skg1.ID, st1.ID, instRebootAllChildren.ID)
+	rebootSxA, rebootSxAErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           instRebootAllChildren.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxp1.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		Status:               cdbm.SpectrumXAttachmentStatusReady,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, rebootSxAErr)
 
 	// A P1 → P2 → P1 round trip before inventory must leave the original P1 row Deleting and send only the replacement P1 on a later rename.
 	roundTripInstance := testInstanceBuildInstance(t, dbSession, "nvlink-round-trip", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, &mc5.ID, &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
@@ -9814,6 +9845,67 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			followUp:                    []args{returnToP1, rename},
 			verifySiteControllerRequest: true,
 		},
+		{
+			name:   "reboot response includes all child collections and nested summaries",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					TriggerReboot:        cutil.GetPtr(true),
+					RebootWithCustomIpxe: cutil.GetPtr(true),
+				},
+				reqInstance:           instRebootAllChildren.ID.String(),
+				cleanInstanceToStatus: instRebootAllChildren.Status,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkResponse: func(t *testing.T, rst *model.APIInstance) {
+					require.Len(t, rst.Interfaces, 1)
+					assert.Equal(t, rebootEthIfc.ID.String(), rst.Interfaces[0].ID)
+					require.NotNil(t, rst.Interfaces[0].Subnet)
+					assert.Equal(t, subnet1.ID.String(), rst.Interfaces[0].Subnet.ID)
+
+					require.Len(t, rst.InfiniBandInterfaces, 1)
+					assert.Equal(t, rebootIBIfc.ID.String(), rst.InfiniBandInterfaces[0].ID)
+					require.NotNil(t, rst.InfiniBandInterfaces[0].InfiniBandPartition)
+					assert.Equal(t, ibp1.ID.String(), rst.InfiniBandInterfaces[0].InfiniBandPartition.ID)
+
+					require.Len(t, rst.SpectrumXAttachments, 1)
+					assert.Equal(t, rebootSxA.ID.String(), rst.SpectrumXAttachments[0].ID)
+					require.NotNil(t, rst.SpectrumXAttachments[0].SpectrumXPartition)
+					assert.Equal(t, sxp1.ID.String(), rst.SpectrumXAttachments[0].SpectrumXPartition.ID)
+
+					require.Len(t, rst.NVLinkInterfaces, 1)
+					assert.Equal(t, rebootNvlIfc.ID.String(), rst.NVLinkInterfaces[0].ID)
+
+					require.Len(t, rst.DpuExtensionServiceDeployments, 1)
+					assert.Equal(t, rebootDesd.ID.String(), rst.DpuExtensionServiceDeployments[0].ID)
+					require.NotNil(t, rst.DpuExtensionServiceDeployments[0].DpuExtensionService)
+					assert.Equal(t, des1.ID.String(), rst.DpuExtensionServiceDeployments[0].DpuExtensionService.ID)
+
+					require.Len(t, rst.SSHKeyGroups, 1)
+					assert.Equal(t, skg1.ID.String(), rst.SSHKeyGroups[0].ID)
+				},
+			},
+		},
+		{
+			name:   "omitted interfaces preserves Ready Ethernet Interface after a full page of Deleting entries",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name: cutil.GetPtr("test-instance-eth-page-boundary-renamed"),
+				},
+				reqInstance: instEthPageBoundary.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusOK,
+				checkResponse: func(t *testing.T, rst *model.APIInstance) {
+					require.Len(t, rst.Interfaces, cdbp.DefaultLimit+1)
+					assert.Equal(t, readyEthIfcAfterPage.ID.String(), rst.Interfaces[cdbp.DefaultLimit].ID)
+					assert.Equal(t, cdbm.InterfaceStatusReady, rst.Interfaces[cdbp.DefaultLimit].Status)
+				},
+			},
+			verifySiteControllerRequest: true,
+		},
 	}
 	for _, tt := range tests {
 		runPatch := func(t *testing.T) {
@@ -9942,6 +10034,27 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				t.Fatal(serr)
 			}
 
+			seenIfcIDs := make(map[string]struct{}, len(rst.Interfaces))
+			for _, apiIfc := range rst.Interfaces {
+				_, dup := seenIfcIDs[apiIfc.ID]
+				assert.False(t, dup, "duplicate Interface %s in PATCH response", apiIfc.ID)
+				seenIfcIDs[apiIfc.ID] = struct{}{}
+			}
+			for _, apiIb := range rst.InfiniBandInterfaces {
+				require.NotNil(t, apiIb.InfiniBandPartition, "missing InfiniBandPartition summary on %s in PATCH response", apiIb.ID)
+				assert.Equal(t, apiIb.InfiniBandPartitonID, apiIb.InfiniBandPartition.ID)
+			}
+			for _, apiSxA := range rst.SpectrumXAttachments {
+				require.NotNil(t, apiSxA.SpectrumXPartition, "missing SpectrumXPartition summary on %s in PATCH response", apiSxA.ID)
+				assert.Equal(t, apiSxA.SpectrumXPartitionID, apiSxA.SpectrumXPartition.ID)
+			}
+			for _, apiDesd := range rst.DpuExtensionServiceDeployments {
+				require.NotNil(t, apiDesd.DpuExtensionService, "missing DpuExtensionService summary on %s in PATCH response", apiDesd.ID)
+			}
+			if tt.args.checkResponse != nil {
+				tt.args.checkResponse(t, rst)
+			}
+
 			if tt.args.expectedRespNVLinkInterfaceCount != nil {
 				require.Len(t, rst.NVLinkInterfaces, *tt.args.expectedRespNVLinkInterfaceCount)
 			}
@@ -10049,7 +10162,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			}
 
 			if tt.expectedInterfaceVpcID != nil {
-				require.NotEmpty(t, rst.Interfaces)
+				require.Len(t, rst.Interfaces, 1)
 				responseIfc := rst.Interfaces[0]
 				require.NotNil(t, responseIfc.VpcID)
 				assert.Equal(t, tt.expectedInterfaceVpcID.String(), *responseIfc.VpcID)
@@ -12064,6 +12177,23 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 				OperatingSystemIDs: []uuid.UUID{uuid.New()},
 			},
 			wantErr: false,
+		},
+		{
+			name: "test Instance getall API endpoint failure with existing and non-existent operating system IDs",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqSiteIDs: []string{st1.ID.String()},
+				reqOrg:     tnOrg1,
+				reqUser:    tnu1,
+				respCode:   http.StatusNotFound,
+			},
+			filter: cdbm.InstanceFilterInput{
+				OperatingSystemIDs: []uuid.UUID{os1.ID, uuid.New()},
+			},
 		},
 		{
 			name: "test Instance getall API endpoint success with machine ID",

@@ -38,6 +38,8 @@ type InstanceSettings struct {
 	journalRunID  string            `yaml:"-"`
 	tenantCensus  bool              `yaml:"-"`
 	preparing     bool              `yaml:"-"`
+	// setupAt is when fixture setup finished.
+	setupAt time.Time `yaml:"-"`
 
 	fleetup.Settings `yaml:",inline"`
 	Rest             struct {

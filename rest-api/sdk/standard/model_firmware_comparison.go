@@ -181,9 +181,6 @@ func (o *FirmwareComparison) UnmarshalJSON(data []byte) (err error) {
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
-		"componentName",
-		"proposedVersion",
-		"sku",
 		"status",
 	}
 
@@ -195,16 +192,19 @@ func (o *FirmwareComparison) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"componentName":   {},
-		"proposedVersion": {},
-		"sku":             {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["componentName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "componentName")
+	}
+	if _, exists := allProperties["proposedVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "proposedVersion")
+	}
+	if _, exists := allProperties["sku"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "sku")
 	}
 
 	varFirmwareComparison := _FirmwareComparison{}

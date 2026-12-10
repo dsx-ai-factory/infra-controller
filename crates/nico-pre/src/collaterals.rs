@@ -190,6 +190,14 @@ const CONDITIONAL_CHARTS: &[(&str, bool)] = &[
     ("nico-postgres-exporter", false),
 ];
 
+/// Whether a Service mapping has a `type` MetalLB never allocates a VIP to. The charts
+/// default an omitted or empty `type` to `LoadBalancer`, which MetalLB serves.
+pub(crate) fn serves_no_vip(m: &serde_yaml::Mapping) -> bool {
+    m.get("type")
+        .and_then(serde_yaml::Value::as_str)
+        .is_some_and(|t| !t.is_empty() && t != "LoadBalancer")
+}
+
 /// Whether a mapping is a block the deployment leaves unrendered: a conditional subchart
 /// whose `enabled` (or the umbrella chart's default for it) is false, or an
 /// `externalService` / `v6ExternalService` block without `enabled: true`, since every chart
@@ -297,11 +305,7 @@ fn collect_vips(
                 .or(families);
             // A Service switched off is not rendered, so MetalLB never reads its annotation;
             // one of another type than LoadBalancer is rendered but never allocated a VIP.
-            if service_off(m, &at)
-                || m.get("type")
-                    .and_then(serde_yaml::Value::as_str)
-                    .is_some_and(|t| t != "LoadBalancer")
-            {
+            if service_off(m, &at) || serves_no_vip(m) {
                 return;
             }
             for (k, v) in m {
@@ -489,11 +493,7 @@ fn collect_vips(
 fn collect_pool_requests(v: &serde_yaml::Value, at: String, out: &mut Vec<(String, String)>) {
     match v {
         serde_yaml::Value::Mapping(m) => {
-            if service_off(m, &at)
-                || m.get("type")
-                    .and_then(serde_yaml::Value::as_str)
-                    .is_some_and(|t| t != "LoadBalancer")
-            {
+            if service_off(m, &at) || serves_no_vip(m) {
                 return;
             }
             for (k, v) in m {
@@ -2400,12 +2400,16 @@ mod vip_tests {
             ),
             (0, vec![], vec![])
         );
-        assert_eq!(
-            read(
-                "svc:\n  type: LoadBalancer\n  annotations:\n    metallb.universe.tf/loadBalancerIPs: 10.0.0.1\n    metallb.universe.tf/address-pool: p\n"
-            ),
-            (1, vec![], vec![("svc".to_string(), "p".to_string())])
-        );
+        // An empty or omitted type is the charts' default, LoadBalancer.
+        for ty in ["type: LoadBalancer\n  ", "type: \"\"\n  ", ""] {
+            assert_eq!(
+                read(&format!(
+                    "svc:\n  {ty}annotations:\n    metallb.universe.tf/loadBalancerIPs: 10.0.0.1\n    metallb.universe.tf/address-pool: p\n"
+                )),
+                (1, vec![], vec![("svc".to_string(), "p".to_string())]),
+                "{ty:?}"
+            );
+        }
         // An empty pool annotation is no request: MetalLB applies the constraint only when
         // the annotation is non-empty.
         assert_eq!(

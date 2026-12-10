@@ -35,6 +35,8 @@ use sqlx::PgConnection;
 use crate::db_read::DbReader;
 use crate::{BIND_LIMIT, DatabaseError, DatabaseResult};
 
+pub mod baseline;
+
 const KIND: &str = "NIC firmware profile";
 
 /// `create` stores a profile at its initial version; duplicate IDs return

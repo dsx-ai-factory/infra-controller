@@ -212,13 +212,7 @@ func (o *ExpectedFirmware) UnmarshalJSON(data []byte) (err error) {
 	// This validates that all required properties are included in the JSON object
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"source",
-		"observed",
-		"host",
-		"comparisons",
-		"error",
-	}
+	requiredProperties := []string{}
 
 	allProperties := make(map[string]interface{})
 
@@ -228,18 +222,25 @@ func (o *ExpectedFirmware) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"source":      {},
-		"observed":    {},
-		"host":        {},
-		"comparisons": {},
-		"error":       {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["source"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "source")
+	}
+	if _, exists := allProperties["observed"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observed")
+	}
+	if _, exists := allProperties["host"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "host")
+	}
+	if _, exists := allProperties["comparisons"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "comparisons")
+	}
+	if _, exists := allProperties["error"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "error")
 	}
 
 	varExpectedFirmware := _ExpectedFirmware{}

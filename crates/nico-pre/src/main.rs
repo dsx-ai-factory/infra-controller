@@ -26,13 +26,18 @@ mod check;
 mod checklists;
 mod collaterals;
 mod derived;
+mod derived_values;
 mod fill;
 #[cfg(test)]
 mod fixture;
 mod gate;
 mod harness;
+// The command runner and the secret reader the checklists and `run` share.
+mod probe;
 mod register;
 mod report;
+mod run_cmd;
+mod secrets;
 mod setup_cmd;
 // The schema is the foundation; the checklists that read every field fill in behind it.
 #[allow(
@@ -73,7 +78,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Step 1: the collaterals against each other and the site definition
-    Config(ChecklistArgs),
+    Config(ConfigArgs),
     /// Step 2a: the build host can produce the ISO and the images
     Build(ChecklistArgs),
     /// Step 2b: the staging host can run setup.sh and reach every site controller and BMC
@@ -97,8 +102,23 @@ enum Command {
     SiteDef(SiteDefArgs),
     /// The check catalogue: every registered check by id, implemented or not
     Checks(ChecksArgs),
+    /// Run one command on another host over ssh, as the checklists do: try a host, a jump, a probe
+    Run(run_cmd::RunArgs),
     /// Print the tool version
     Version,
+}
+
+/// The config checklist's arguments: the common ones, and the flag only it has.
+#[derive(Args, Clone)]
+struct ConfigArgs {
+    #[command(flatten)]
+    common: ChecklistArgs,
+    /// Print what the config checks compute from the site definition alone (each site
+    /// controller's ASN, loopback and control-plane /31, the ASN and loopback pools, every
+    /// segment, every service VIP) instead of running the checks. Needs a site definition
+    /// the gate accepts; `-o json` prints the same values as a map; writes no result file
+    #[arg(long)]
+    show_derived: bool,
 }
 
 #[derive(Args, Clone)]
@@ -133,6 +153,8 @@ struct ChecklistArgs {
     /// A sizing table to judge the control plane by, instead of the built-in `register/sizing.yaml`
     #[arg(long, value_name = "PATH")]
     sizing_table: Option<PathBuf>,
+    #[command(flatten)]
+    ssh: probe::SshOptions,
 }
 
 #[derive(Args, Clone)]
@@ -172,8 +194,9 @@ struct SiteDefArgs {
     #[arg(long = "site-def", value_name = "PATH", requires = "template")]
     site_def: Option<PathBuf>,
     /// Experimental: answer every REQUIRED of this file at the prompt, saved in place as you
-    /// go. Writes the template first when the file does not exist; refreshes a file from an
-    /// older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
+    /// go. When the file does not exist it asks `Create it from the template? [y/N]` and writes
+    /// the template only on yes (anything else writes nothing and exits 3); refreshes a file from
+    /// an older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
     /// the separate `validate` step.
     #[arg(long, value_name = "PATH")]
     fill: Option<PathBuf>,
@@ -235,7 +258,8 @@ fn main() -> std::process::ExitCode {
         }
     };
     let code = match cli.command {
-        Command::Config(a) => run_checklist(Checklist::Config, &a),
+        Command::Config(a) if a.show_derived => show_derived(&a.common),
+        Command::Config(a) => run_checklist(Checklist::Config, &a.common),
         Command::Build(a) => run_checklist(Checklist::Build, &a),
         Command::Stage(a) => run_checklist(Checklist::Stage, &a),
         Command::Host(a) => run_checklist(Checklist::Host, &a),
@@ -255,6 +279,17 @@ fn main() -> std::process::ExitCode {
                 }
             );
             ExitCode::Pass
+        }
+        Command::Run(a) => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            run_cmd::execute(
+                &a,
+                &a.runner(),
+                &|name| std::env::var(name).ok(),
+                &cwd,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
         }
         Command::Version => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
@@ -281,6 +316,7 @@ fn expand_alias(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
 
 fn run_checklist(checklist: Checklist, args: &ChecklistArgs) -> ExitCode {
     let started = Utc::now();
+    probe::configure(args.ssh.runner());
     let reg = Register::builtin();
     let (site, rows, gate_blocked, results_dir) = match sitedef::load(&args.site_def) {
         Err(e) => (
@@ -476,6 +512,45 @@ fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// `config --show-derived`: the gate first, as every checklist; then the derived values in
+/// place of the checks. Nothing is written.
+fn show_derived(args: &ChecklistArgs) -> ExitCode {
+    let reg = Register::builtin();
+    let sd = match sitedef::load(&args.site_def) {
+        Ok(sd) => sd,
+        Err(e) => {
+            eprintln!("nico-pre: {e:#}");
+            return ExitCode::ToolFailure;
+        }
+    };
+    let rows = gate::run(&sd, reg);
+    if check::blocks(&rows) {
+        let result = RunResult::new("config", &sd.site.name, rows).with_exit(ExitCode::ToolFailure);
+        print!(
+            "{}",
+            report::text(&result, &layout(args.width, args.verbose))
+        );
+        return ExitCode::ToolFailure;
+    }
+    let decisions = gate::effective_decisions(&sd, reg);
+    let control_plane_dpu = !decisions
+        .values
+        .get("dpu-in-the-site-controllers")
+        .is_some_and(|v| v.iter().any(|o| o.eq_ignore_ascii_case("no DPU")));
+    let derived = derived_values::derive(&sd, control_plane_dpu);
+    match args.output {
+        Output::Json => match derived_values::json(&derived) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("nico-pre: {e:#}");
+                return ExitCode::ToolFailure;
+            }
+        },
+        Output::Text | Output::Table => print!("{}", derived_values::text(&derived)),
+    }
+    ExitCode::Pass
+}
+
 /// The site-definition gate on its own: exit 0 when the file is usable by
 /// every checklist, 3 when it is not. Writes no result file.
 fn validate(args: &ValidateArgs) -> ExitCode {
@@ -667,6 +742,7 @@ mod tests {
             evidence: None,
             results: Some(results.path().to_path_buf()),
             sizing_table: Some(results.path().join("missing.yaml")),
+            ssh: probe::SshOptions::default(),
         };
         let exit = run_checklist(Checklist::from_name("config").unwrap(), &args);
         assert_eq!(exit, ExitCode::ToolFailure);

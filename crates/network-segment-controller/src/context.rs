@@ -27,6 +27,7 @@ pub struct NetworkSegmentStateHandlerContextObjects {}
 
 #[derive(Clone)]
 pub struct NetworkSegmentStateHandlerServices {
+    pub instrumentation: carbide_instrument::Instrumentation,
     pub db_pool: PgPool,
     /// Pool bindings used to release original segment assignments after drain.
     pub resource_pool_registry: Arc<ResourcePoolRegistry>,

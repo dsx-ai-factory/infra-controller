@@ -1,4 +1,4 @@
-# Upgrading NICo <Badge intent="info">v2.1</Badge>
+# Upgrading NICo
 
 `setup.sh` is designed to be **idempotent** for supported deployment topologies: running it against an existing NICo installation upgrades each component in place. The same script and values files used for initial installation are the mechanism for upgrades — there is no separate upgrade script. For a predecessor Flow Deployment that bundles PSM or NSM, first choose whether to preserve it or follow the [manual Flow-only overwrite guidance](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#upgrading-deployments-that-bundled-psm-and-nsm).
 
@@ -142,13 +142,16 @@ kubectl get svc -A -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.
     > pre-upgrade-vips.txt
 ```
 
-On a site with Vault, verify that it is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Skip this check only when no `vault` release is installed:
+On a site with Vault, verify that every Vault pod is fully unsealed — a sealed Vault blocks the upgrade at phase 4. Check each pod, not only `vault-0`: after a failover, the active node can be any pod in the cluster, and `vault-0` may be a standby. Skip this check only when no `vault` release is installed:
 
 ```bash
-kubectl exec -n vault vault-0 -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized"
+for pod in vault-0 vault-1 vault-2; do
+    echo "${pod}:"
+    kubectl exec -n vault "${pod}" -c vault -- vault status -tls-skip-verify | grep -E "Sealed|Initialized|HA Mode"
+done
 ```
 
-Both should show `Initialized true` and `Sealed false`.
+Every pod should show `Initialized true` and `Sealed false`. Exactly one pod shows `HA Mode active`, and the others show `HA Mode standby`. Note which pod is active, because it is not necessarily `vault-0`.
 
 ### Pull the new release
 

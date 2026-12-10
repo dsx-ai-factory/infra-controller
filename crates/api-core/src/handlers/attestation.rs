@@ -793,12 +793,7 @@ pub(crate) async fn attest_quote(
 
     let report = db::measured_boot::report::new(&mut txn, machine_id, &pcr_values.0)
         .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!(
-                "Failed storing measurement report: (machine_id: {}, err: {})",
-                machine_id, e
-            ),
-        })?;
+        .map_err(|error| attest_report_status(machine_id, error))?;
 
     // if the attestation was successful and enabled, we can now vend the certs
     // - get attestation result
@@ -845,6 +840,22 @@ pub(crate) async fn attest_quote(
     }))
 }
 
+#[cfg(feature = "linux-build")]
+fn attest_report_status(machine_id: MachineId, error: db::DatabaseError) -> Status {
+    match error {
+        db::DatabaseError::UnconfirmedMeasurementProfile { .. } => {
+            CarbideError::AttestQuoteAborted(error.to_string()).into()
+        }
+        db::DatabaseError::Sqlx(error) => CarbideError::DBError(*error).into(),
+        error => CarbideError::Internal {
+            message: format!(
+                "failed storing measurement report: (machine_id: {machine_id}, err: {error})"
+            ),
+        }
+        .into(),
+    }
+}
+
 #[cfg(not(feature = "linux-build"))]
 #[allow(clippy::unused_async)]
 pub(crate) async fn attest_quote(
@@ -857,6 +868,37 @@ pub(crate) async fn attest_quote(
 #[cfg(test)]
 mod tests {
     use super::{SchedulingOutcome, reported_outcome, rpc};
+
+    #[cfg(feature = "linux-build")]
+    #[test]
+    fn attest_report_status_aborts_only_a_changed_profile() {
+        use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
+        use carbide_uuid::measured_boot::MeasurementSystemProfileId;
+
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x79; 32],
+            MachineType::Host,
+        );
+        let drift = db::DatabaseError::UnconfirmedMeasurementProfile {
+            machine_id,
+            expected: MeasurementSystemProfileId::new(),
+            current: None,
+        };
+        let other = db::DatabaseError::FailedPrecondition("unrelated precondition".into());
+        assert_eq!(
+            super::attest_report_status(machine_id, drift).code(),
+            tonic::Code::Aborted
+        );
+        assert_eq!(
+            super::attest_report_status(machine_id, other).code(),
+            tonic::Code::Internal
+        );
+        let database_error = db::DatabaseError::new("test query context", sqlx::Error::RowNotFound);
+        let status = super::attest_report_status(machine_id, database_error);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "internal database error");
+    }
 
     /// One outcome is spelled twice: `LabelValue` snake-cases the variant for
     /// the metric, and protobuf screaming-cases it for the wire. Two derives,

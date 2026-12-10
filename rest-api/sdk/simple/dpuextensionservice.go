@@ -76,22 +76,17 @@ func NewDpuExtensionServiceManager(client *Client) DpuExtensionServiceManager {
 // representation so reads cannot hide whether a service deploys independently of instances.
 func dpuExtensionServiceFromStandard(api standard.DpuExtensionService) DpuExtensionService {
 	des := DpuExtensionService{
+		ID:             api.Id,
+		Name:           api.Name,
+		ServiceType:    api.ServiceType,
+		DeploymentType: string(api.DeploymentType),
 		ActiveVersions: api.ActiveVersions,
-	}
-	if api.Id != nil {
-		des.ID = *api.Id
-	}
-	if api.Name != nil {
-		des.Name = *api.Name
+		Status:         string(api.Status),
+		Created:        api.Created,
+		Updated:        api.Updated,
 	}
 	if api.Description.IsSet() {
 		des.Description = api.Description.Get()
-	}
-	if api.ServiceType != nil {
-		des.ServiceType = *api.ServiceType
-	}
-	if api.DeploymentType != nil {
-		des.DeploymentType = string(*api.DeploymentType)
 	}
 	if api.DpuTarget.IsSet() {
 		if target := api.DpuTarget.Get(); target != nil {
@@ -101,15 +96,6 @@ func dpuExtensionServiceFromStandard(api standard.DpuExtensionService) DpuExtens
 	}
 	if api.Version.IsSet() {
 		des.Version = api.Version.Get()
-	}
-	if api.Status != nil {
-		des.Status = string(*api.Status)
-	}
-	if api.Created != nil {
-		des.Created = *api.Created
-	}
-	if api.Updated != nil {
-		des.Updated = *api.Updated
 	}
 	return des
 }

@@ -72,6 +72,18 @@ fn reset_defaults_target(manager_id: &str) -> String {
     )
 }
 
+/// HPE iLO's factory reset; iLO does not serve the standard `Manager.ResetToDefaults`
+/// path to its own clients, which post this OEM action.
+fn hpe_reset_to_factory_defaults_target(manager_id: &str) -> String {
+    format!(
+        "{}/Actions/Oem/Hpe/HpeiLO.ResetToFactoryDefaults",
+        resource(manager_id).odata_id
+    )
+}
+
+/// The only `ResetType` iLO's factory reset accepts.
+const HPE_FACTORY_RESET_TYPE: &str = "Default";
+
 fn oem_patch(oem: &Oem, manager_id: &str) -> serde_json::Value {
     match oem {
         Oem::Dell => json!({
@@ -100,7 +112,14 @@ fn oem_patch(oem: &Oem, manager_id: &str) -> serde_json::Value {
                 "Hpe": redfish::oem::object(
                     "#HpeiLO.v2_11_0.HpeiLO",
                     super::schema::hpei_lo::HpeiLo::new().virtual_nic_enabled(false)
-                ).patch(json!({"@odata.context": "/redfish/v1/$metadata#HpeiLO.HpeiLO"}))
+                ).patch(json!({
+                    "@odata.context": "/redfish/v1/$metadata#HpeiLO.HpeiLO",
+                    // Bound actions are not emitted by the server schema generator yet.
+                    "Actions": {"#HpeiLO.ResetToFactoryDefaults": {
+                        "target": hpe_reset_to_factory_defaults_target(manager_id),
+                        "ResetType@Redfish.AllowableValues": [HPE_FACTORY_RESET_TYPE],
+                    }},
+                }))
             }
         }),
         Oem::Supermicro => redfish::oem::supermicro::manager::manager_oem_patch(manager_id),
@@ -145,6 +164,10 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
         .route(
             &reset_defaults_target(MGR_ID),
             post(post_reset_defaults::<C>),
+        )
+        .route(
+            &hpe_reset_to_factory_defaults_target(MGR_ID),
+            post(post_hpe_reset_to_factory_defaults::<C>),
         )
         .route(
             &redfish::manager_network_protocol::manager_resource(MGR_ID).odata_id,
@@ -702,6 +725,47 @@ async fn post_reset_defaults<C: Callbacks>(
             value
         }
     };
+    factory_reset(&state, &manager_id, "Manager.ResetToDefaults").await
+}
+
+/// `HpeiLO.ResetToFactoryDefaults`: the same factory reset as the standard action,
+/// behind the OEM path and `ResetType` that iLO's clients use. Only an HPE manager
+/// serves it.
+async fn post_hpe_reset_to_factory_defaults<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path(manager_id): Path<String>,
+    request: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let is_hpe = state
+        .manager
+        .find(&manager_id)
+        .is_some_and(|manager| matches!(manager.config.oem, Some(Oem::Hpe { .. })));
+    if !is_hpe {
+        return http::not_found();
+    }
+    let Ok(Json(request)) = request else {
+        return http::redfish_error(
+            StatusCode::BAD_REQUEST,
+            "ResetToFactoryDefaults requires a JSON body",
+        );
+    };
+    // libredfish also names the action in the body; iLO reads `ResetType` alone.
+    if request.get("ResetType").and_then(serde_json::Value::as_str) != Some(HPE_FACTORY_RESET_TYPE)
+    {
+        return http::redfish_error(
+            StatusCode::BAD_REQUEST,
+            "ResetToFactoryDefaults requires a `ResetType` of `Default`",
+        );
+    }
+    factory_reset(&state, &manager_id, "HpeiLO.ResetToFactoryDefaults").await
+}
+
+/// Restores the BMC's factory state through the backend and logs `action`.
+async fn factory_reset<C: Callbacks>(
+    state: &BmcState<C>,
+    manager_id: &str,
+    action: &'static str,
+) -> Response {
     let Some(callbacks) = &state.callbacks else {
         return http::redfish_error(StatusCode::BAD_REQUEST, "BMC reset backend is unavailable");
     };
@@ -712,8 +776,8 @@ async fn post_reset_defaults<C: Callbacks>(
     {
         Ok(()) => {
             state.record_log(redfish::log_service::LogEntryDraft::manager_resetting(
-                &resource(&manager_id).odata_id,
-                "Manager.ResetToDefaults",
+                &resource(manager_id).odata_id,
+                action,
             ));
             json!({}).into_ok_response()
         }

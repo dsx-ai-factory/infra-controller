@@ -252,25 +252,134 @@ and link the original fix PR in a comment so the decision is auditable.
 
 ### Upgrade and Downgrade Support
 
+NICo keeps three minor releases visible: Current, Maintenance, and EOL. Upgrades
+are supported from EOL to Maintenance or Current, from Maintenance to Current,
+and to newer patches within the same minor version. Any backward direction is not
+supported.
+
 | From → To | Supported? |
 | --------- | ---------- |
 | EOL → Maintenance | Yes |
 | EOL → Current | Yes |
 | Maintenance → Current | Yes |
-| Any → same minor, newer patch | Yes |
+| Current, Maintenance, or EOL → newer patch in the same minor | Yes |
 | Any backward direction (downgrade) | **No** |
 
-In other words, you can skip the Maintenance tier when upgrading from EOL
-straight to Current, but you may not move backward to an older minor (or to an
-older patch within the same minor). If a Current release introduces a problem
-that blocks you, the supported recovery is a forward-fix in the next patch
-release, not a downgrade.
+You can skip the Maintenance tier when upgrading from EOL straight to Current.
+You cannot move a deployment backward, either to an older minor, or even to an
+older patch within the same minor. If a Current release introduces a problem
+that blocks a deployment, the supported recovery is a forward-fix in the next
+patch release, not a downgrade.
 
 <Info title="Downgrade support">
 Downgrade support is being tracked as a potential future capability in
 [issue 2019, *Graceful Rollbacks of NICo to the previous minor version*][downgrade-support-issue];
 track that issue for the latest state.
 </Info>
+
+#### Upgrade Examples
+
+The version numbers in these examples are illustrative. Assume v2.3 is Current,
+v2.2 is Maintenance, and v2.1 is EOL. To determine the tiers for your upgrade,
+find the newest generally available minor release in [GitHub Releases][github-releases]
+and apply the [support policy](#support-policy). Use final release tags to identify
+the newest minor.
+
+These examples describe which NICo version moves the policy supports. Before
+upgrading, check the target release notes and the
+[upgrade guide](docs/manuals/upgrade.md#version-specific-upgrade-notes) for
+version-specific prerequisites.
+
+##### Supported Upgrades
+
+| From | To | Supported? | Reason |
+| ---- | -- | ---------- | ------ |
+| v2.1.4 (EOL) | v2.2.3 (Maintenance) | Yes | EOL → Maintenance |
+| v2.1.4 (EOL) | v2.3.1 (Current) | Yes | EOL → Current. The Maintenance tier can be skipped. |
+| v2.2.3 (Maintenance) | v2.3.1 (Current) | Yes | Maintenance → Current |
+| v2.3.0 (Current) | v2.3.2 (Current) | Yes | Newer patch in the same minor |
+| v2.2.1 (Maintenance) | v2.2.3 (Maintenance) | Yes | Newer patch in the same minor |
+| v2.1.2 (EOL) | v2.1.4 (EOL) | Yes | Newer patch in the same minor |
+
+##### Unsupported Moves
+
+| From | To | Supported? | Reason |
+| ---- | -- | ---------- | ------ |
+| v2.3.1 | v2.2.3 | No | Downgrade to an older minor |
+| v2.3.2 | v2.3.0 | No | Downgrade to an older patch in the same minor |
+| v2.2.3 | v2.1.4 | No | Downgrade, and the target is EOL |
+| v2.0.x (older than EOL) | Any | No | Older than EOL, so no supported upgrade path |
+
+#### Releases Older Than EOL
+
+Anything older than EOL has no supported upgrade path. The supported upgrade
+moves are defined by tier: EOL to Maintenance or Current, Maintenance to Current,
+and newer patches within the same minor. A release that has aged out of the three
+visible minors is not a starting point in any of these moves. This applies
+regardless of the patch level or the target:
+
+- **Latest patch of the old minor:** Starting from the latest v2.0.x does not
+  change the tier. v2.0.x is still older than EOL, so no upgrade path applies.
+- **Hop to the oldest patch of the next minor:** Upgrading from v2.0.x to v2.1.0
+  is not a listed move. It also lands on an EOL release at its oldest patch,
+  without the fixes from later v2.1 patches. EOL releases receive no fixes.
+- **Database schema:** The PostgreSQL schema used by NICo services is not
+  guaranteed across releases (refer to
+  [What Is Explicitly Not Guaranteed][not-guaranteed]). Crossing minors outside
+  the support window carries the highest risk of an incompatible schema.
+
+Support depends on the release tiers in effect when you upgrade.
+
+In this example, if v2.4 becomes Current, each existing minor moves down one tier
+and v2.1 falls out of the support window:
+
+| Release | Before v2.4 ships | After v2.4 becomes Current |
+| ------- | ----------------- | -------------------------- |
+| v2.4 | Not released | Current |
+| v2.3 | Current | Maintenance |
+| v2.2 | Maintenance | EOL |
+| v2.1 | EOL | Older than EOL |
+
+| Upgrade | Before v2.4 ships | After v2.4 becomes Current |
+| ------- | ----------------- | -------------------------- |
+| v2.1.4 → v2.3.1 | Yes (EOL → Current) | No (v2.1 is older than EOL) |
+| v2.1.4 → v2.4.0 | Not applicable | **No** (v2.1 is older than EOL) |
+| v2.2.3 → v2.4.0 | Not applicable | Yes (EOL → Current) |
+| v2.3.1 → v2.4.0 | Not applicable | Yes (Maintenance → Current) |
+
+A site on v2.1.x that intends to upgrade needs to do so before v2.4 becomes
+Current. Once v2.4 is Current, the supported route for that site is the one
+described in the Caution below.
+
+**Caution:** An upgrade from a release older than EOL might work technically, but
+it is untested and not covered by this policy. For deployments on such a release,
+contact the maintainers for a sanctioned migration path, or plan a fresh
+deployment of a Current release and re-ingest hosts.
+
+#### Scenarios
+
+1. **Planning from EOL:** A site runs v2.1.4, which no longer receives fixes. The
+   shortest supported path is one upgrade directly to a Current patch, such as
+   v2.3.1. You can use this path while
+   v2.1 is EOL. After v2.4 becomes Current, v2.1 is older than EOL and neither
+   v2.3.1 nor v2.4.0 is a supported target.
+2. **A Current release introduces a problem:** A site upgrades from v2.2.3 to
+   v2.3.0 and encounters a bug. Rolling back to v2.2.3 is not supported. The
+   supported recovery is a forward-fix: wait for the next patch release (v2.3.1)
+   and upgrade to it.
+3. **Staying on Maintenance:** A site on v2.2.1 needs only Critical and High
+   fixes. The site upgrades to v2.2.3 to receive the backported fixes and moves
+   to Current later.
+4. **Site on a release older than EOL:** A site runs v2.0.9 after v2.1 has become
+   EOL. No supported upgrade path exists. Upgrading to v2.1.0 first does not
+   create one. The site contacts the maintainers or redeploys on Current.
+
+#### Practical Notes
+
+- **Backups.** Complete the
+  [pre-upgrade checklist](docs/manuals/upgrade.md#pre-upgrade-checklist), including
+  the database backups. The [disaster recovery procedure](docs/manuals/upgrade.md#rollback)
+  relies on those backups.
 
 ## Backward Compatibility
 

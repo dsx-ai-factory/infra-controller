@@ -140,7 +140,7 @@ async fn component_bmc_reset_routes_all_selectors_to_core(pool: sqlx::PgPool) {
         Some(pool.clone()),
         Some(env.redfish_sim.clone()),
         None,
-        carbide_instrument::Instrumentation::global(),
+        env.api.instrumentation.clone(),
     )
     .await
     .unwrap();

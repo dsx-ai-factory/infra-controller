@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use bmc_drivers::CatalogError;
-use bmc_platform::{Accounts, AuthError, DriverOutcome, PlatformError};
+use bmc_platform::{Accounts, AuthError, DriverOutcome, PlatformError, ServiceRootIdentity};
 use bmc_runtime::{BoundDriver, ConnectedBmc};
 use carbide_redfish::libredfish::{
     RedfishAuth, RedfishClientCreationError, RedfishClientPool, probe_bmc_vendor, redact_password,
@@ -32,7 +32,7 @@ use model::site_explorer::EndpointExplorationReport;
 use nv_redfish::account::ManagerAccountCreate;
 use nv_redfish::schema::manager_account::ManagerAccount;
 
-use crate::convert::platform_error;
+use crate::convert::{platform_error, redfish_vendor};
 
 /// A BMC connection authenticated with explicit caller-supplied credentials,
 /// for account operations (`list`, `create`, `delete`, `change_password`,
@@ -348,24 +348,14 @@ pub(crate) fn client_creation_error(error: RedfishClientCreationError) -> Platfo
 /// Projects a [`RedfishVendor`] from a stored exploration report when its
 /// service root or power-shelf chassis identifies one.
 fn vendor_from_report(report: &EndpointExplorationReport) -> Option<RedfishVendor> {
-    if let Some(root) = &report.service_root {
-        let oem = (!root.oem_keys.is_empty()).then(|| {
-            root.oem_keys
-                .iter()
-                .map(|key| (key.clone(), serde_json::json!({})))
-                .collect()
-        });
-        let sr = libredfish::model::service_root::ServiceRoot {
+    if let Some(root) = &report.service_root
+        && let Ok(vendor) = redfish_vendor(&ServiceRootIdentity {
             vendor: root.vendor.clone(),
             product: root.product.clone(),
-            oem,
-            ..Default::default()
-        };
-        if let Some(vendor) = sr.vendor()
-            && vendor != RedfishVendor::Unknown
-        {
-            return Some(vendor);
-        }
+            oem_keys: root.oem_keys.clone(),
+        })
+    {
+        return Some(vendor);
     }
     for chassis in &report.chassis {
         if let Some(manufacturer) = &chassis.manufacturer {

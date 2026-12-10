@@ -241,9 +241,6 @@ func (o *DNSDomain) UnmarshalJSON(data []byte) (err error) {
 		"id",
 		"siteId",
 		"name",
-		"defaultTtl",
-		"created",
-		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
@@ -254,16 +251,19 @@ func (o *DNSDomain) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"defaultTtl": {},
-		"created":    {},
-		"updated":    {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["defaultTtl"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "defaultTtl")
+	}
+	if _, exists := allProperties["created"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "created")
+	}
+	if _, exists := allProperties["updated"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "updated")
 	}
 
 	varDNSDomain := _DNSDomain{}

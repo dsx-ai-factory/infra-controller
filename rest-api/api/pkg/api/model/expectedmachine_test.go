@@ -1667,16 +1667,17 @@ func TestNewAPIExpectedMachineWithSkuAndSite(t *testing.T) {
 		assert.Nil(t, apiEM.SkuID)
 	})
 
-	t.Run("maps Site when provided", func(t *testing.T) {
+	t.Run("maps Site summary without registration credentials", func(t *testing.T) {
 		site := &cdbm.Site{
-			ID:                       siteID,
-			Name:                     "Test Site",
-			Org:                      "test-org",
-			InfrastructureProviderID: uuid.New(),
-			IsSerialConsoleEnabled:   false,
-			Status:                   "active",
-			Created:                  time.Now(),
-			Updated:                  time.Now(),
+			ID:                          siteID,
+			Name:                        "Test Site",
+			InfrastructureProviderID:    uuid.New(),
+			IsSerialConsoleEnabled:      false,
+			Status:                      cdbm.SiteStatusRegistered,
+			RegistrationToken:           cutil.GetPtr("test-registration-token"),
+			RegistrationTokenExpiration: cutil.GetPtr(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
+			Created:                     time.Now(),
+			Updated:                     time.Now(),
 		}
 
 		dbEM := &cdbm.ExpectedMachine{
@@ -1692,11 +1693,20 @@ func TestNewAPIExpectedMachineWithSkuAndSite(t *testing.T) {
 		}
 
 		apiEM := NewAPIExpectedMachine(dbEM)
-		assert.NotNil(t, apiEM)
-		assert.NotNil(t, apiEM.Site)
+		require.NotNil(t, apiEM.Site)
 		assert.Equal(t, siteID.String(), apiEM.Site.ID)
 		assert.Equal(t, "Test Site", apiEM.Site.Name)
-		assert.Equal(t, "test-org", apiEM.Site.Org)
+		assert.Equal(t, site.InfrastructureProviderID.String(), apiEM.Site.InfrastructureProviderID)
+
+		raw, err := json.Marshal(apiEM)
+		require.NoError(t, err)
+		var response struct {
+			Site map[string]json.RawMessage `json:"site"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &response))
+		require.Contains(t, response.Site, "id")
+		assert.NotContains(t, response.Site, "registrationToken")
+		assert.NotContains(t, response.Site, "registrationTokenExpiration")
 	})
 
 	t.Run("handles nil Site gracefully", func(t *testing.T) {

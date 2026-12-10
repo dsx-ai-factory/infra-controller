@@ -110,11 +110,10 @@ pub(crate) async fn get_cloud_init_instructions(
     // dual stacking interfaces, none of that means much until DHCPv6 is working
     // to actually hand those addresses out.
 
-    // Keep address ownership, readiness, and response material in one
-    // transaction. Instance allocation takes ACCESS EXCLUSIVE on
-    // instance_addresses, so a second owner cannot appear while Core selects
-    // tenant data.
+    // Read address ownership, host state, and instance data from the same
+    // snapshot so the host-interface fallback cannot cross a reassignment.
     let mut txn = api.txn_begin().await?;
+    db::set_read_only_snapshot(&mut txn).await?;
     let instructions = resolve_cloud_init_instructions(api, txn.as_pgconn(), ip).await?;
     txn.commit().await?;
 

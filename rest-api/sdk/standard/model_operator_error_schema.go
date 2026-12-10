@@ -27,7 +27,7 @@ type OperatorErrorSchema struct {
 	// Stable identifier for alerting and log filtering.
 	ErrorCode string `json:"errorCode"`
 	// Suggested operator action when known.
-	Mitigation NullableString `json:"mitigation,omitempty"`
+	Mitigation NullableString `json:"mitigation"`
 	// Human-readable problem description.
 	Text string `json:"text"`
 }
@@ -38,9 +38,10 @@ type _OperatorErrorSchema OperatorErrorSchema
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewOperatorErrorSchema(errorCode string, text string) *OperatorErrorSchema {
+func NewOperatorErrorSchema(errorCode string, mitigation NullableString, text string) *OperatorErrorSchema {
 	this := OperatorErrorSchema{}
 	this.ErrorCode = errorCode
+	this.Mitigation = mitigation
 	this.Text = text
 	return &this
 }
@@ -77,16 +78,18 @@ func (o *OperatorErrorSchema) SetErrorCode(v string) {
 	o.ErrorCode = v
 }
 
-// GetMitigation returns the Mitigation field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMitigation returns the Mitigation field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *OperatorErrorSchema) GetMitigation() string {
-	if o == nil || IsNil(o.Mitigation.Get()) {
+	if o == nil || o.Mitigation.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Mitigation.Get()
 }
 
-// GetMitigationOk returns a tuple with the Mitigation field value if set, nil otherwise
+// GetMitigationOk returns a tuple with the Mitigation field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *OperatorErrorSchema) GetMitigationOk() (*string, bool) {
@@ -96,28 +99,9 @@ func (o *OperatorErrorSchema) GetMitigationOk() (*string, bool) {
 	return o.Mitigation.Get(), o.Mitigation.IsSet()
 }
 
-// HasMitigation returns a boolean if a field has been set.
-func (o *OperatorErrorSchema) HasMitigation() bool {
-	if o != nil && o.Mitigation.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMitigation gets a reference to the given NullableString and assigns it to the Mitigation field.
+// SetMitigation sets field value
 func (o *OperatorErrorSchema) SetMitigation(v string) {
 	o.Mitigation.Set(&v)
-}
-
-// SetMitigationNil sets the value for Mitigation to be an explicit nil
-func (o *OperatorErrorSchema) SetMitigationNil() {
-	o.Mitigation.Set(nil)
-}
-
-// UnsetMitigation ensures that no value is present for Mitigation, not even an explicit nil
-func (o *OperatorErrorSchema) UnsetMitigation() {
-	o.Mitigation.Unset()
 }
 
 // GetText returns the Text field value
@@ -155,9 +139,7 @@ func (o OperatorErrorSchema) MarshalJSON() ([]byte, error) {
 func (o OperatorErrorSchema) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["errorCode"] = o.ErrorCode
-	if o.Mitigation.IsSet() {
-		toSerialize["mitigation"] = o.Mitigation.Get()
-	}
+	toSerialize["mitigation"] = o.Mitigation.Get()
 	toSerialize["text"] = o.Text
 	return toSerialize, nil
 }
@@ -183,6 +165,9 @@ func (o *OperatorErrorSchema) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["mitigation"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "mitigation")
 	}
 
 	varOperatorErrorSchema := _OperatorErrorSchema{}

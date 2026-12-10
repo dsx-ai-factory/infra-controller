@@ -1,4 +1,4 @@
-# RMS Configuration (Day 1) <Badge intent="info">v2.0</Badge>
+# RMS Configuration (Day 1)
 
 Reference for the `nico-api` site-configuration settings that connect NICo to the
 **[Rack Management Service (RMS)](https://docs.nvidia.com/rms/documentation/home/)** and

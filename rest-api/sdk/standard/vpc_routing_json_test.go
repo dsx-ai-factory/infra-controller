@@ -44,7 +44,7 @@ func TestVpcRoutingResponses_UnmarshalJSON(t *testing.T) {
 					require.Nil(t, fields[field])
 				}
 			})
-			for _, field := range append([]string{"vpcId"}, tt.nullableFields...) {
+			for _, field := range append([]string{"vpcId", "version", "activeVni"}, tt.nullableFields...) {
 				t.Run("rejects missing "+field, func(t *testing.T) {
 					var fields map[string]any
 					require.NoError(t, json.Unmarshal([]byte(tt.payload), &fields))

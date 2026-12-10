@@ -289,7 +289,11 @@ func (f *fixtureRun) finishSetup(err error) error {
 		f.report["measurement"] = map[string]string{"verdict": "skipped"}
 		verdict = "unresolved"
 	}
-	f.report["setup"] = map[string]any{"verdict": verdict, "finishedAt": time.Now()}
+	finished := time.Now()
+	if err == nil && !f.in.deleting && !f.in.rc.DryRun {
+		f.in.t.s.setupAt = finished
+	}
+	f.report["setup"] = map[string]any{"verdict": verdict, "finishedAt": finished}
 	return errors.Join(err, f.checkpoint())
 }
 func (f *fixtureRun) checkpoint() error {

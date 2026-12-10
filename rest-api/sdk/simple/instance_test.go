@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -164,17 +165,20 @@ func TestInstance_UnmarshalJSON(t *testing.T) {
 		},
 		{
 			name:        "populated propagation details",
-			detailsJSON: `{"objectId":"497f6eca-6276-4993-bfeb-53cbbbba6f08","detailedStatus":"Partial","status":"Synchronizing"}`,
+			detailsJSON: `{"objectId":"497f6eca-6276-4993-bfeb-53cbbbba6f08","detailedStatus":"Partial","status":"Synchronizing","details":null,"relatedInstanceIds":[],"unpropagatedInstanceIds":[]}`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			payload := `{}`
+			response := instanceResponse(nil)
+			delete(response, "networkSecurityGroupPropagationDetails")
 			if tt.detailsJSON != "" {
-				payload = `{"networkSecurityGroupPropagationDetails":` + tt.detailsJSON + `}`
+				response["networkSecurityGroupPropagationDetails"] = json.RawMessage(tt.detailsJSON)
 			}
+			payload, err := json.Marshal(response)
+			require.NoError(t, err)
 			var instance standard.Instance
-			err := json.Unmarshal([]byte(payload), &instance)
+			err = json.Unmarshal(payload, &instance)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
@@ -192,7 +196,7 @@ func TestInstance_UnmarshalJSON(t *testing.T) {
 
 func TestCollectAutoCreatedSSHKeyGroupIDs(t *testing.T) {
 	t.Run("returns only groups matching instance naming convention", func(t *testing.T) {
-		instance := standard.NewInstance(*standard.NewNullableNetworkSecurityGroupPropagationDetails(nil))
+		instance := standard.NewInstanceWithDefaults()
 		instance.SetName("web")
 		auto := standard.NewSshKeyGroupSummaryWithDefaults()
 		auto.SetId("skg-auto")
@@ -206,7 +210,7 @@ func TestCollectAutoCreatedSSHKeyGroupIDs(t *testing.T) {
 	})
 
 	t.Run("returns nil when instance has no matching groups", func(t *testing.T) {
-		instance := standard.NewInstance(*standard.NewNullableNetworkSecurityGroupPropagationDetails(nil))
+		instance := standard.NewInstanceWithDefaults()
 		instance.SetName("web")
 		manual := standard.NewSshKeyGroupSummaryWithDefaults()
 		manual.SetId("skg-manual")
@@ -312,7 +316,9 @@ func TestInstanceManager_GetInstances(t *testing.T) {
 
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("x-pagination", `{"pageNumber":1,"pageSize":20,"total":1}`)
-				_, _ = io.WriteString(w, `[{"id":"instance-1","name":"host-1","networkSecurityGroupPropagationDetails":null}]`)
+				assert.NoError(t, json.NewEncoder(w).Encode([]map[string]any{
+					instanceResponse(map[string]any{"id": "instance-1", "name": "host-1"}),
+				}))
 			}))
 			defer server.Close()
 
@@ -330,6 +336,13 @@ func TestInstanceManager_GetInstances(t *testing.T) {
 }
 
 func TestInstanceManagerDeleteCleansUpAutoCreatedSSHKeyGroup(t *testing.T) {
+	instance := instanceResponse(map[string]any{
+		"sshKeyGroupIds": []string{"skg-auto", "skg-manual"},
+		"sshKeyGroups": []map[string]any{
+			sshKeyGroupSummaryResponse("skg-auto", "web-ssh-key-group"),
+			sshKeyGroupSummaryResponse("skg-manual", "shared-ops-keys"),
+		},
+	})
 	deletedSSHKeyGroups := []string{}
 	listedInstances := false
 	requestOrder := []string{}
@@ -338,29 +351,11 @@ func TestInstanceManagerDeleteCleansUpAutoCreatedSSHKeyGroup(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/org/test-org/nico/instance/inst-1":
-			_, _ = io.WriteString(w, `{
-				"id":"inst-1",
-				"name":"web",
-				"networkSecurityGroupPropagationDetails":null,
-				"sshKeyGroupIds":["skg-auto","skg-manual"],
-				"sshKeyGroups":[
-					{"id":"skg-auto","name":"web-ssh-key-group","description":null,"version":"fbc692b61ffef6fbfc38a3833f6b7e7ae508da75","status":"Synced","created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"},
-					{"id":"skg-manual","name":"shared-ops-keys","description":"Shared operator keys","version":"a3f9c2d1e5b7480f9c6d2e1b0a7f4c3d9e8b5a61","status":"Synced","created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"}
-				]
-			}`)
+			assert.NoError(t, json.NewEncoder(w).Encode(instance))
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/org/test-org/nico/instance":
 			listedInstances = true
 			w.Header().Set("x-pagination", `{"pageNumber":1,"pageSize":100,"total":1}`)
-			_, _ = io.WriteString(w, `[{
-				"id":"inst-1",
-				"name":"web",
-				"networkSecurityGroupPropagationDetails":null,
-				"sshKeyGroupIds":["skg-auto","skg-manual"],
-				"sshKeyGroups":[
-					{"id":"skg-auto","name":"web-ssh-key-group","description":null,"version":"fbc692b61ffef6fbfc38a3833f6b7e7ae508da75","status":"Synced","created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"},
-					{"id":"skg-manual","name":"shared-ops-keys","description":"Shared operator keys","version":"a3f9c2d1e5b7480f9c6d2e1b0a7f4c3d9e8b5a61","status":"Synced","created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"}
-				]
-			}]`)
+			assert.NoError(t, json.NewEncoder(w).Encode([]map[string]any{instance}))
 		case r.Method == http.MethodDelete && r.URL.Path == "/v2/org/test-org/nico/instance/inst-1":
 			requestOrder = append(requestOrder, "instance")
 			w.WriteHeader(http.StatusAccepted)
@@ -394,37 +389,21 @@ func TestInstanceManagerDeleteCleansUpAutoCreatedSSHKeyGroup(t *testing.T) {
 }
 
 func TestInstanceManagerDeleteSkipsSharedAutoCreatedSSHKeyGroup(t *testing.T) {
+	autoGroup := []map[string]any{sshKeyGroupSummaryResponse("skg-auto", "web-ssh-key-group")}
+	instance := instanceResponse(map[string]any{"sshKeyGroupIds": []string{"skg-auto"}, "sshKeyGroups": autoGroup})
 	deletedSSHKeyGroups := []string{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/org/test-org/nico/instance/inst-1":
-			_, _ = io.WriteString(w, `{
-				"id":"inst-1",
-				"name":"web",
-				"networkSecurityGroupPropagationDetails":null,
-				"sshKeyGroupIds":["skg-auto"],
-				"sshKeyGroups":[{"id":"skg-auto","name":"web-ssh-key-group"}]
-			}`)
+			assert.NoError(t, json.NewEncoder(w).Encode(instance))
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/org/test-org/nico/instance":
 			w.Header().Set("x-pagination", `{"pageNumber":1,"pageSize":100,"total":2}`)
-			_, _ = io.WriteString(w, `[
-				{
-					"id":"inst-1",
-					"name":"web",
-					"networkSecurityGroupPropagationDetails":null,
-					"sshKeyGroupIds":["skg-auto"],
-					"sshKeyGroups":[{"id":"skg-auto","name":"web-ssh-key-group"}]
-				},
-				{
-					"id":"inst-2",
-					"name":"db",
-					"networkSecurityGroupPropagationDetails":null,
-					"sshKeyGroupIds":["skg-auto"],
-					"sshKeyGroups":[{"id":"skg-auto","name":"web-ssh-key-group"}]
-				}
-			]`)
+			assert.NoError(t, json.NewEncoder(w).Encode([]map[string]any{
+				instance,
+				instanceResponse(map[string]any{"id": "inst-2", "name": "db", "sshKeyGroupIds": []string{"skg-auto"}, "sshKeyGroups": autoGroup}),
+			}))
 		case r.Method == http.MethodDelete && r.URL.Path == "/v2/org/test-org/nico/instance/inst-1":
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(w, `{"message":"accepted"}`)
@@ -476,6 +455,63 @@ func TestInstanceManagerDeleteWarnsWhenInstanceLookupFails(t *testing.T) {
 	assert.Contains(t, logEntry["error"], "Code: 500")
 	assert.Contains(t, logEntry["error"], "lookup failed")
 	assert.Equal(t, "failed to get Instance; skipping SSH Key Group cleanup", logEntry["message"])
+}
+
+// instanceResponse returns an Instance response carrying every key the REST
+// server always sends, with fields replacing the defaults.
+func instanceResponse(fields map[string]any) map[string]any {
+	instance := map[string]any{
+		"id":                                     "inst-1",
+		"name":                                   "web",
+		"description":                            nil,
+		"tenantId":                               "tenant-1",
+		"infrastructureProviderId":               "provider-1",
+		"siteId":                                 "site-1",
+		"instanceTypeId":                         nil,
+		"vpcId":                                  "vpc-1",
+		"secondaryVpcIds":                        []string{},
+		"machineId":                              nil,
+		"operatingSystemId":                      nil,
+		"networkSecurityGroupId":                 nil,
+		"powerProfile":                           nil,
+		"networkSecurityGroupPropagationDetails": nil,
+		"networkSecurityGroupInherited":          false,
+		"controllerInstanceId":                   "",
+		"ipxeScript":                             nil,
+		"alwaysBootWithCustomIpxe":               false,
+		"phoneHomeEnabled":                       false,
+		"userData":                               nil,
+		"labels":                                 map[string]string{},
+		"isUpdatePending":                        false,
+		"serialConsoleUrl":                       nil,
+		"autoNetwork":                            false,
+		"interfaces":                             []any{},
+		"infinibandInterfaces":                   []any{},
+		"spectrumXAttachments":                   []any{},
+		"nvLinkInterfaces":                       []any{},
+		"dpuExtensionServiceDeployments":         []any{},
+		"sshKeyGroupIds":                         []string{},
+		"sshKeyGroups":                           []any{},
+		"tpmEkCertificate":                       nil,
+		"status":                                 "Ready",
+		"statusHistory":                          []any{},
+		"created":                                "2026-01-15T12:00:00Z",
+		"updated":                                "2026-01-15T12:00:00Z",
+	}
+	maps.Copy(instance, fields)
+	return instance
+}
+
+func sshKeyGroupSummaryResponse(id, name string) map[string]any {
+	return map[string]any{
+		"id":          id,
+		"name":        name,
+		"description": nil,
+		"version":     nil,
+		"status":      "Synced",
+		"created":     "2026-01-15T12:00:00Z",
+		"updated":     "2026-01-15T12:00:00Z",
+	}
 }
 
 func newJSONResponseClient(t *testing.T, response string) *Client {

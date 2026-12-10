@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,59 +26,86 @@ var _ MappedNullable = &VPC{}
 // VPC VPCs are grouping constructs that bind resources together
 type VPC struct {
 	// ID of the VPC
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// Name of the VPC
-	Name *string `json:"name,omitempty"`
+	Name string `json:"name"`
 	// Description of the VPC, can be empty
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// Organization the VPC belongs to
-	Org *string `json:"org,omitempty"`
+	Org string `json:"org"`
+	// ID of the Provider that owns the Site
+	InfrastructureProviderId string `json:"infrastructureProviderId"`
 	// ID of the Tenant the VPC belongs to
-	TenantId *string `json:"tenantId,omitempty"`
+	TenantId string `json:"tenantId"`
 	// ID of the Site the VPC belongs to
-	SiteId *string `json:"siteId,omitempty"`
+	SiteId string `json:"siteId"`
 	// Legacy attribute, contains the same value as ID
-	ControllerVpcId NullableString `json:"controllerVpcId,omitempty"`
+	ControllerVpcId NullableString `json:"controllerVpcId"`
 	// Network virtualization type of the VPC. Flat VPCs hold instances on zero-DPU hosts (or hosts with their DPU in NIC mode); their interfaces are bound to underlay (HostInband) network segments and NICo does not drive their data plane.
-	NetworkVirtualizationType NullableString `json:"networkVirtualizationType,omitempty"`
+	NetworkVirtualizationType NullableString `json:"networkVirtualizationType"`
 	// Whether this VPC uses SLAAC allocation mode for instance IPv6 interfaces. When true, Core allocates a `/64` to each interface that includes IPv6 and retains the prefix without assigning a concrete IPv6 host address. This value is fixed when the VPC is created. The DPU sends router advertisements (RAs) on routed FNN interfaces. With SLAAC enabled, it sends them only when the interface prefix is exactly a `/64`.
-	SlaacEnabled *bool `json:"slaacEnabled,omitempty"`
+	SlaacEnabled bool `json:"slaacEnabled"`
 	// Routing profile type for the VPC. Populated when Site has Native Networking enabled and network virtualization type is `FNN`.
-	RoutingProfile NullableString `json:"routingProfile,omitempty"`
+	RoutingProfile NullableString `json:"routingProfile"`
 	// External power provisioning resource group associated with the VPC.
-	PowerResourceGroup NullableString `json:"powerResourceGroup,omitempty"`
+	PowerResourceGroup NullableString `json:"powerResourceGroup"`
 	// Routing-profile properties set directly on the VPC. Unset properties inherit from the named routing profile.
-	RoutingProfileOverrides NullableVpcRoutingProfileOverrides `json:"routingProfileOverrides,omitempty"`
+	RoutingProfileOverrides NullableVpcRoutingProfileOverrides `json:"routingProfileOverrides"`
 	// Fully resolved routing profile last reported by Core for the VPC. This property is included only when the requesting Tenant has effective TargetedInstanceCreation permission for the VPC's Site.
 	EffectiveRoutingProfile *VpcEffectiveRoutingProfile `json:"effectiveRoutingProfile,omitempty"`
 	// Explicitly requested VNI for the VPC if one was requested at creation time
-	RequestedVni NullableInt32 `json:"requestedVni,omitempty"`
+	RequestedVni NullableInt32 `json:"requestedVni"`
 	// Active VNI assigned to the VPC
-	Vni NullableInt32 `json:"vni,omitempty"`
+	Vni NullableInt32 `json:"vni"`
 	// ID of the Network Security Group attached to the VPC
-	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId,omitempty"`
+	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId"`
 	// Propagation details for the attached Network Security Group. Null when no propagation details are available, including when no Network Security Group is attached
-	NetworkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails `json:"networkSecurityGroupPropagationDetails,omitempty"`
+	NetworkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails `json:"networkSecurityGroupPropagationDetails"`
 	// ID of the default NVLink Logical Partition that GPUs for all Instances in the VPC will attach to
-	NvLinkLogicalPartitionId NullableString `json:"nvLinkLogicalPartitionId,omitempty"`
+	NvLinkLogicalPartitionId NullableString `json:"nvLinkLogicalPartitionId"`
 	// String key-value pairs describing VPC labels
-	Labels map[string]string `json:"labels,omitempty"`
+	Labels map[string]string `json:"labels"`
 	// Status of the VPC
-	Status *VpcStatus `json:"status,omitempty"`
+	Status VpcStatus `json:"status"`
 	// History of status changes for the VPC
-	StatusHistory []StatusDetail `json:"statusHistory,omitempty"`
+	StatusHistory []StatusDetail `json:"statusHistory"`
 	// Date/time when VPC was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when VPC was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
+
+type _VPC VPC
 
 // NewVPC instantiates a new VPC object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewVPC() *VPC {
+func NewVPC(id string, name string, description NullableString, org string, infrastructureProviderId string, tenantId string, siteId string, controllerVpcId NullableString, networkVirtualizationType NullableString, slaacEnabled bool, routingProfile NullableString, powerResourceGroup NullableString, routingProfileOverrides NullableVpcRoutingProfileOverrides, requestedVni NullableInt32, vni NullableInt32, networkSecurityGroupId NullableString, networkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails, nvLinkLogicalPartitionId NullableString, labels map[string]string, status VpcStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *VPC {
 	this := VPC{}
+	this.Id = id
+	this.Name = name
+	this.Description = description
+	this.Org = org
+	this.InfrastructureProviderId = infrastructureProviderId
+	this.TenantId = tenantId
+	this.SiteId = siteId
+	this.ControllerVpcId = controllerVpcId
+	this.NetworkVirtualizationType = networkVirtualizationType
+	this.SlaacEnabled = slaacEnabled
+	this.RoutingProfile = routingProfile
+	this.PowerResourceGroup = powerResourceGroup
+	this.RoutingProfileOverrides = routingProfileOverrides
+	this.RequestedVni = requestedVni
+	this.Vni = vni
+	this.NetworkSecurityGroupId = networkSecurityGroupId
+	this.NetworkSecurityGroupPropagationDetails = networkSecurityGroupPropagationDetails
+	this.NvLinkLogicalPartitionId = nvLinkLogicalPartitionId
+	this.Labels = labels
+	this.Status = status
+	this.StatusHistory = statusHistory
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -88,80 +117,66 @@ func NewVPCWithDefaults() *VPC {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *VPC) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *VPC) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *VPC) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetName returns the Name field value if set, zero value otherwise.
+// GetName returns the Name field value
 func (o *VPC) GetName() string {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Name
+
+	return o.Name
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetNameOk() (*string, bool) {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Name, true
+	return &o.Name, true
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *VPC) HasName() bool {
-	if o != nil && !IsNil(o.Name) {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given string and assigns it to the Name field.
+// SetName sets field value
 func (o *VPC) SetName(v string) {
-	o.Name = &v
+	o.Name = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *VPC) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetDescriptionOk() (*string, bool) {
@@ -171,136 +186,119 @@ func (o *VPC) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *VPC) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *VPC) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *VPC) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *VPC) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetOrg returns the Org field value if set, zero value otherwise.
+// GetOrg returns the Org field value
 func (o *VPC) GetOrg() string {
-	if o == nil || IsNil(o.Org) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Org
+
+	return o.Org
 }
 
-// GetOrgOk returns a tuple with the Org field value if set, nil otherwise
+// GetOrgOk returns a tuple with the Org field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetOrgOk() (*string, bool) {
-	if o == nil || IsNil(o.Org) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Org, true
+	return &o.Org, true
 }
 
-// HasOrg returns a boolean if a field has been set.
-func (o *VPC) HasOrg() bool {
-	if o != nil && !IsNil(o.Org) {
-		return true
-	}
-
-	return false
-}
-
-// SetOrg gets a reference to the given string and assigns it to the Org field.
+// SetOrg sets field value
 func (o *VPC) SetOrg(v string) {
-	o.Org = &v
+	o.Org = v
 }
 
-// GetTenantId returns the TenantId field value if set, zero value otherwise.
-func (o *VPC) GetTenantId() string {
-	if o == nil || IsNil(o.TenantId) {
+// GetInfrastructureProviderId returns the InfrastructureProviderId field value
+func (o *VPC) GetInfrastructureProviderId() string {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.TenantId
+
+	return o.InfrastructureProviderId
 }
 
-// GetTenantIdOk returns a tuple with the TenantId field value if set, nil otherwise
+// GetInfrastructureProviderIdOk returns a tuple with the InfrastructureProviderId field value
+// and a boolean to check if the value has been set.
+func (o *VPC) GetInfrastructureProviderIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return &o.InfrastructureProviderId, true
+}
+
+// SetInfrastructureProviderId sets field value
+func (o *VPC) SetInfrastructureProviderId(v string) {
+	o.InfrastructureProviderId = v
+}
+
+// GetTenantId returns the TenantId field value
+func (o *VPC) GetTenantId() string {
+	if o == nil {
+		var ret string
+		return ret
+	}
+
+	return o.TenantId
+}
+
+// GetTenantIdOk returns a tuple with the TenantId field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetTenantIdOk() (*string, bool) {
-	if o == nil || IsNil(o.TenantId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.TenantId, true
+	return &o.TenantId, true
 }
 
-// HasTenantId returns a boolean if a field has been set.
-func (o *VPC) HasTenantId() bool {
-	if o != nil && !IsNil(o.TenantId) {
-		return true
-	}
-
-	return false
-}
-
-// SetTenantId gets a reference to the given string and assigns it to the TenantId field.
+// SetTenantId sets field value
 func (o *VPC) SetTenantId(v string) {
-	o.TenantId = &v
+	o.TenantId = v
 }
 
-// GetSiteId returns the SiteId field value if set, zero value otherwise.
+// GetSiteId returns the SiteId field value
 func (o *VPC) GetSiteId() string {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.SiteId
+
+	return o.SiteId
 }
 
-// GetSiteIdOk returns a tuple with the SiteId field value if set, nil otherwise
+// GetSiteIdOk returns a tuple with the SiteId field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetSiteIdOk() (*string, bool) {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SiteId, true
+	return &o.SiteId, true
 }
 
-// HasSiteId returns a boolean if a field has been set.
-func (o *VPC) HasSiteId() bool {
-	if o != nil && !IsNil(o.SiteId) {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteId gets a reference to the given string and assigns it to the SiteId field.
+// SetSiteId sets field value
 func (o *VPC) SetSiteId(v string) {
-	o.SiteId = &v
+	o.SiteId = v
 }
 
-// GetControllerVpcId returns the ControllerVpcId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetControllerVpcId returns the ControllerVpcId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *VPC) GetControllerVpcId() string {
-	if o == nil || IsNil(o.ControllerVpcId.Get()) {
+	if o == nil || o.ControllerVpcId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ControllerVpcId.Get()
 }
 
-// GetControllerVpcIdOk returns a tuple with the ControllerVpcId field value if set, nil otherwise
+// GetControllerVpcIdOk returns a tuple with the ControllerVpcId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetControllerVpcIdOk() (*string, bool) {
@@ -310,40 +308,23 @@ func (o *VPC) GetControllerVpcIdOk() (*string, bool) {
 	return o.ControllerVpcId.Get(), o.ControllerVpcId.IsSet()
 }
 
-// HasControllerVpcId returns a boolean if a field has been set.
-func (o *VPC) HasControllerVpcId() bool {
-	if o != nil && o.ControllerVpcId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetControllerVpcId gets a reference to the given NullableString and assigns it to the ControllerVpcId field.
+// SetControllerVpcId sets field value
 func (o *VPC) SetControllerVpcId(v string) {
 	o.ControllerVpcId.Set(&v)
 }
 
-// SetControllerVpcIdNil sets the value for ControllerVpcId to be an explicit nil
-func (o *VPC) SetControllerVpcIdNil() {
-	o.ControllerVpcId.Set(nil)
-}
-
-// UnsetControllerVpcId ensures that no value is present for ControllerVpcId, not even an explicit nil
-func (o *VPC) UnsetControllerVpcId() {
-	o.ControllerVpcId.Unset()
-}
-
-// GetNetworkVirtualizationType returns the NetworkVirtualizationType field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetNetworkVirtualizationType returns the NetworkVirtualizationType field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *VPC) GetNetworkVirtualizationType() string {
-	if o == nil || IsNil(o.NetworkVirtualizationType.Get()) {
+	if o == nil || o.NetworkVirtualizationType.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.NetworkVirtualizationType.Get()
 }
 
-// GetNetworkVirtualizationTypeOk returns a tuple with the NetworkVirtualizationType field value if set, nil otherwise
+// GetNetworkVirtualizationTypeOk returns a tuple with the NetworkVirtualizationType field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetNetworkVirtualizationTypeOk() (*string, bool) {
@@ -353,72 +334,47 @@ func (o *VPC) GetNetworkVirtualizationTypeOk() (*string, bool) {
 	return o.NetworkVirtualizationType.Get(), o.NetworkVirtualizationType.IsSet()
 }
 
-// HasNetworkVirtualizationType returns a boolean if a field has been set.
-func (o *VPC) HasNetworkVirtualizationType() bool {
-	if o != nil && o.NetworkVirtualizationType.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkVirtualizationType gets a reference to the given NullableString and assigns it to the NetworkVirtualizationType field.
+// SetNetworkVirtualizationType sets field value
 func (o *VPC) SetNetworkVirtualizationType(v string) {
 	o.NetworkVirtualizationType.Set(&v)
 }
 
-// SetNetworkVirtualizationTypeNil sets the value for NetworkVirtualizationType to be an explicit nil
-func (o *VPC) SetNetworkVirtualizationTypeNil() {
-	o.NetworkVirtualizationType.Set(nil)
-}
-
-// UnsetNetworkVirtualizationType ensures that no value is present for NetworkVirtualizationType, not even an explicit nil
-func (o *VPC) UnsetNetworkVirtualizationType() {
-	o.NetworkVirtualizationType.Unset()
-}
-
-// GetSlaacEnabled returns the SlaacEnabled field value if set, zero value otherwise.
+// GetSlaacEnabled returns the SlaacEnabled field value
 func (o *VPC) GetSlaacEnabled() bool {
-	if o == nil || IsNil(o.SlaacEnabled) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.SlaacEnabled
+
+	return o.SlaacEnabled
 }
 
-// GetSlaacEnabledOk returns a tuple with the SlaacEnabled field value if set, nil otherwise
+// GetSlaacEnabledOk returns a tuple with the SlaacEnabled field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetSlaacEnabledOk() (*bool, bool) {
-	if o == nil || IsNil(o.SlaacEnabled) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SlaacEnabled, true
+	return &o.SlaacEnabled, true
 }
 
-// HasSlaacEnabled returns a boolean if a field has been set.
-func (o *VPC) HasSlaacEnabled() bool {
-	if o != nil && !IsNil(o.SlaacEnabled) {
-		return true
-	}
-
-	return false
-}
-
-// SetSlaacEnabled gets a reference to the given bool and assigns it to the SlaacEnabled field.
+// SetSlaacEnabled sets field value
 func (o *VPC) SetSlaacEnabled(v bool) {
-	o.SlaacEnabled = &v
+	o.SlaacEnabled = v
 }
 
-// GetRoutingProfile returns the RoutingProfile field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRoutingProfile returns the RoutingProfile field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *VPC) GetRoutingProfile() string {
-	if o == nil || IsNil(o.RoutingProfile.Get()) {
+	if o == nil || o.RoutingProfile.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.RoutingProfile.Get()
 }
 
-// GetRoutingProfileOk returns a tuple with the RoutingProfile field value if set, nil otherwise
+// GetRoutingProfileOk returns a tuple with the RoutingProfile field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetRoutingProfileOk() (*string, bool) {
@@ -428,40 +384,23 @@ func (o *VPC) GetRoutingProfileOk() (*string, bool) {
 	return o.RoutingProfile.Get(), o.RoutingProfile.IsSet()
 }
 
-// HasRoutingProfile returns a boolean if a field has been set.
-func (o *VPC) HasRoutingProfile() bool {
-	if o != nil && o.RoutingProfile.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRoutingProfile gets a reference to the given NullableString and assigns it to the RoutingProfile field.
+// SetRoutingProfile sets field value
 func (o *VPC) SetRoutingProfile(v string) {
 	o.RoutingProfile.Set(&v)
 }
 
-// SetRoutingProfileNil sets the value for RoutingProfile to be an explicit nil
-func (o *VPC) SetRoutingProfileNil() {
-	o.RoutingProfile.Set(nil)
-}
-
-// UnsetRoutingProfile ensures that no value is present for RoutingProfile, not even an explicit nil
-func (o *VPC) UnsetRoutingProfile() {
-	o.RoutingProfile.Unset()
-}
-
-// GetPowerResourceGroup returns the PowerResourceGroup field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPowerResourceGroup returns the PowerResourceGroup field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *VPC) GetPowerResourceGroup() string {
-	if o == nil || IsNil(o.PowerResourceGroup.Get()) {
+	if o == nil || o.PowerResourceGroup.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.PowerResourceGroup.Get()
 }
 
-// GetPowerResourceGroupOk returns a tuple with the PowerResourceGroup field value if set, nil otherwise
+// GetPowerResourceGroupOk returns a tuple with the PowerResourceGroup field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetPowerResourceGroupOk() (*string, bool) {
@@ -471,40 +410,23 @@ func (o *VPC) GetPowerResourceGroupOk() (*string, bool) {
 	return o.PowerResourceGroup.Get(), o.PowerResourceGroup.IsSet()
 }
 
-// HasPowerResourceGroup returns a boolean if a field has been set.
-func (o *VPC) HasPowerResourceGroup() bool {
-	if o != nil && o.PowerResourceGroup.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPowerResourceGroup gets a reference to the given NullableString and assigns it to the PowerResourceGroup field.
+// SetPowerResourceGroup sets field value
 func (o *VPC) SetPowerResourceGroup(v string) {
 	o.PowerResourceGroup.Set(&v)
 }
 
-// SetPowerResourceGroupNil sets the value for PowerResourceGroup to be an explicit nil
-func (o *VPC) SetPowerResourceGroupNil() {
-	o.PowerResourceGroup.Set(nil)
-}
-
-// UnsetPowerResourceGroup ensures that no value is present for PowerResourceGroup, not even an explicit nil
-func (o *VPC) UnsetPowerResourceGroup() {
-	o.PowerResourceGroup.Unset()
-}
-
-// GetRoutingProfileOverrides returns the RoutingProfileOverrides field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRoutingProfileOverrides returns the RoutingProfileOverrides field value
+// If the value is explicit nil, the zero value for VpcRoutingProfileOverrides will be returned
 func (o *VPC) GetRoutingProfileOverrides() VpcRoutingProfileOverrides {
-	if o == nil || IsNil(o.RoutingProfileOverrides.Get()) {
+	if o == nil || o.RoutingProfileOverrides.Get() == nil {
 		var ret VpcRoutingProfileOverrides
 		return ret
 	}
+
 	return *o.RoutingProfileOverrides.Get()
 }
 
-// GetRoutingProfileOverridesOk returns a tuple with the RoutingProfileOverrides field value if set, nil otherwise
+// GetRoutingProfileOverridesOk returns a tuple with the RoutingProfileOverrides field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetRoutingProfileOverridesOk() (*VpcRoutingProfileOverrides, bool) {
@@ -514,28 +436,9 @@ func (o *VPC) GetRoutingProfileOverridesOk() (*VpcRoutingProfileOverrides, bool)
 	return o.RoutingProfileOverrides.Get(), o.RoutingProfileOverrides.IsSet()
 }
 
-// HasRoutingProfileOverrides returns a boolean if a field has been set.
-func (o *VPC) HasRoutingProfileOverrides() bool {
-	if o != nil && o.RoutingProfileOverrides.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRoutingProfileOverrides gets a reference to the given NullableVpcRoutingProfileOverrides and assigns it to the RoutingProfileOverrides field.
+// SetRoutingProfileOverrides sets field value
 func (o *VPC) SetRoutingProfileOverrides(v VpcRoutingProfileOverrides) {
 	o.RoutingProfileOverrides.Set(&v)
-}
-
-// SetRoutingProfileOverridesNil sets the value for RoutingProfileOverrides to be an explicit nil
-func (o *VPC) SetRoutingProfileOverridesNil() {
-	o.RoutingProfileOverrides.Set(nil)
-}
-
-// UnsetRoutingProfileOverrides ensures that no value is present for RoutingProfileOverrides, not even an explicit nil
-func (o *VPC) UnsetRoutingProfileOverrides() {
-	o.RoutingProfileOverrides.Unset()
 }
 
 // GetEffectiveRoutingProfile returns the EffectiveRoutingProfile field value if set, zero value otherwise.
@@ -570,16 +473,18 @@ func (o *VPC) SetEffectiveRoutingProfile(v VpcEffectiveRoutingProfile) {
 	o.EffectiveRoutingProfile = &v
 }
 
-// GetRequestedVni returns the RequestedVni field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRequestedVni returns the RequestedVni field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *VPC) GetRequestedVni() int32 {
-	if o == nil || IsNil(o.RequestedVni.Get()) {
+	if o == nil || o.RequestedVni.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.RequestedVni.Get()
 }
 
-// GetRequestedVniOk returns a tuple with the RequestedVni field value if set, nil otherwise
+// GetRequestedVniOk returns a tuple with the RequestedVni field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetRequestedVniOk() (*int32, bool) {
@@ -589,40 +494,23 @@ func (o *VPC) GetRequestedVniOk() (*int32, bool) {
 	return o.RequestedVni.Get(), o.RequestedVni.IsSet()
 }
 
-// HasRequestedVni returns a boolean if a field has been set.
-func (o *VPC) HasRequestedVni() bool {
-	if o != nil && o.RequestedVni.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRequestedVni gets a reference to the given NullableInt32 and assigns it to the RequestedVni field.
+// SetRequestedVni sets field value
 func (o *VPC) SetRequestedVni(v int32) {
 	o.RequestedVni.Set(&v)
 }
 
-// SetRequestedVniNil sets the value for RequestedVni to be an explicit nil
-func (o *VPC) SetRequestedVniNil() {
-	o.RequestedVni.Set(nil)
-}
-
-// UnsetRequestedVni ensures that no value is present for RequestedVni, not even an explicit nil
-func (o *VPC) UnsetRequestedVni() {
-	o.RequestedVni.Unset()
-}
-
-// GetVni returns the Vni field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVni returns the Vni field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *VPC) GetVni() int32 {
-	if o == nil || IsNil(o.Vni.Get()) {
+	if o == nil || o.Vni.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.Vni.Get()
 }
 
-// GetVniOk returns a tuple with the Vni field value if set, nil otherwise
+// GetVniOk returns a tuple with the Vni field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetVniOk() (*int32, bool) {
@@ -632,40 +520,23 @@ func (o *VPC) GetVniOk() (*int32, bool) {
 	return o.Vni.Get(), o.Vni.IsSet()
 }
 
-// HasVni returns a boolean if a field has been set.
-func (o *VPC) HasVni() bool {
-	if o != nil && o.Vni.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVni gets a reference to the given NullableInt32 and assigns it to the Vni field.
+// SetVni sets field value
 func (o *VPC) SetVni(v int32) {
 	o.Vni.Set(&v)
 }
 
-// SetVniNil sets the value for Vni to be an explicit nil
-func (o *VPC) SetVniNil() {
-	o.Vni.Set(nil)
-}
-
-// UnsetVni ensures that no value is present for Vni, not even an explicit nil
-func (o *VPC) UnsetVni() {
-	o.Vni.Unset()
-}
-
-// GetNetworkSecurityGroupId returns the NetworkSecurityGroupId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetNetworkSecurityGroupId returns the NetworkSecurityGroupId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *VPC) GetNetworkSecurityGroupId() string {
-	if o == nil || IsNil(o.NetworkSecurityGroupId.Get()) {
+	if o == nil || o.NetworkSecurityGroupId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.NetworkSecurityGroupId.Get()
 }
 
-// GetNetworkSecurityGroupIdOk returns a tuple with the NetworkSecurityGroupId field value if set, nil otherwise
+// GetNetworkSecurityGroupIdOk returns a tuple with the NetworkSecurityGroupId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetNetworkSecurityGroupIdOk() (*string, bool) {
@@ -675,40 +546,23 @@ func (o *VPC) GetNetworkSecurityGroupIdOk() (*string, bool) {
 	return o.NetworkSecurityGroupId.Get(), o.NetworkSecurityGroupId.IsSet()
 }
 
-// HasNetworkSecurityGroupId returns a boolean if a field has been set.
-func (o *VPC) HasNetworkSecurityGroupId() bool {
-	if o != nil && o.NetworkSecurityGroupId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkSecurityGroupId gets a reference to the given NullableString and assigns it to the NetworkSecurityGroupId field.
+// SetNetworkSecurityGroupId sets field value
 func (o *VPC) SetNetworkSecurityGroupId(v string) {
 	o.NetworkSecurityGroupId.Set(&v)
 }
 
-// SetNetworkSecurityGroupIdNil sets the value for NetworkSecurityGroupId to be an explicit nil
-func (o *VPC) SetNetworkSecurityGroupIdNil() {
-	o.NetworkSecurityGroupId.Set(nil)
-}
-
-// UnsetNetworkSecurityGroupId ensures that no value is present for NetworkSecurityGroupId, not even an explicit nil
-func (o *VPC) UnsetNetworkSecurityGroupId() {
-	o.NetworkSecurityGroupId.Unset()
-}
-
-// GetNetworkSecurityGroupPropagationDetails returns the NetworkSecurityGroupPropagationDetails field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetNetworkSecurityGroupPropagationDetails returns the NetworkSecurityGroupPropagationDetails field value
+// If the value is explicit nil, the zero value for NetworkSecurityGroupPropagationDetails will be returned
 func (o *VPC) GetNetworkSecurityGroupPropagationDetails() NetworkSecurityGroupPropagationDetails {
-	if o == nil || IsNil(o.NetworkSecurityGroupPropagationDetails.Get()) {
+	if o == nil || o.NetworkSecurityGroupPropagationDetails.Get() == nil {
 		var ret NetworkSecurityGroupPropagationDetails
 		return ret
 	}
+
 	return *o.NetworkSecurityGroupPropagationDetails.Get()
 }
 
-// GetNetworkSecurityGroupPropagationDetailsOk returns a tuple with the NetworkSecurityGroupPropagationDetails field value if set, nil otherwise
+// GetNetworkSecurityGroupPropagationDetailsOk returns a tuple with the NetworkSecurityGroupPropagationDetails field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetNetworkSecurityGroupPropagationDetailsOk() (*NetworkSecurityGroupPropagationDetails, bool) {
@@ -718,40 +572,23 @@ func (o *VPC) GetNetworkSecurityGroupPropagationDetailsOk() (*NetworkSecurityGro
 	return o.NetworkSecurityGroupPropagationDetails.Get(), o.NetworkSecurityGroupPropagationDetails.IsSet()
 }
 
-// HasNetworkSecurityGroupPropagationDetails returns a boolean if a field has been set.
-func (o *VPC) HasNetworkSecurityGroupPropagationDetails() bool {
-	if o != nil && o.NetworkSecurityGroupPropagationDetails.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkSecurityGroupPropagationDetails gets a reference to the given NullableNetworkSecurityGroupPropagationDetails and assigns it to the NetworkSecurityGroupPropagationDetails field.
+// SetNetworkSecurityGroupPropagationDetails sets field value
 func (o *VPC) SetNetworkSecurityGroupPropagationDetails(v NetworkSecurityGroupPropagationDetails) {
 	o.NetworkSecurityGroupPropagationDetails.Set(&v)
 }
 
-// SetNetworkSecurityGroupPropagationDetailsNil sets the value for NetworkSecurityGroupPropagationDetails to be an explicit nil
-func (o *VPC) SetNetworkSecurityGroupPropagationDetailsNil() {
-	o.NetworkSecurityGroupPropagationDetails.Set(nil)
-}
-
-// UnsetNetworkSecurityGroupPropagationDetails ensures that no value is present for NetworkSecurityGroupPropagationDetails, not even an explicit nil
-func (o *VPC) UnsetNetworkSecurityGroupPropagationDetails() {
-	o.NetworkSecurityGroupPropagationDetails.Unset()
-}
-
-// GetNvLinkLogicalPartitionId returns the NvLinkLogicalPartitionId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetNvLinkLogicalPartitionId returns the NvLinkLogicalPartitionId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *VPC) GetNvLinkLogicalPartitionId() string {
-	if o == nil || IsNil(o.NvLinkLogicalPartitionId.Get()) {
+	if o == nil || o.NvLinkLogicalPartitionId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.NvLinkLogicalPartitionId.Get()
 }
 
-// GetNvLinkLogicalPartitionIdOk returns a tuple with the NvLinkLogicalPartitionId field value if set, nil otherwise
+// GetNvLinkLogicalPartitionIdOk returns a tuple with the NvLinkLogicalPartitionId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetNvLinkLogicalPartitionIdOk() (*string, bool) {
@@ -761,188 +598,129 @@ func (o *VPC) GetNvLinkLogicalPartitionIdOk() (*string, bool) {
 	return o.NvLinkLogicalPartitionId.Get(), o.NvLinkLogicalPartitionId.IsSet()
 }
 
-// HasNvLinkLogicalPartitionId returns a boolean if a field has been set.
-func (o *VPC) HasNvLinkLogicalPartitionId() bool {
-	if o != nil && o.NvLinkLogicalPartitionId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetNvLinkLogicalPartitionId gets a reference to the given NullableString and assigns it to the NvLinkLogicalPartitionId field.
+// SetNvLinkLogicalPartitionId sets field value
 func (o *VPC) SetNvLinkLogicalPartitionId(v string) {
 	o.NvLinkLogicalPartitionId.Set(&v)
 }
 
-// SetNvLinkLogicalPartitionIdNil sets the value for NvLinkLogicalPartitionId to be an explicit nil
-func (o *VPC) SetNvLinkLogicalPartitionIdNil() {
-	o.NvLinkLogicalPartitionId.Set(nil)
-}
-
-// UnsetNvLinkLogicalPartitionId ensures that no value is present for NvLinkLogicalPartitionId, not even an explicit nil
-func (o *VPC) UnsetNvLinkLogicalPartitionId() {
-	o.NvLinkLogicalPartitionId.Unset()
-}
-
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value
 func (o *VPC) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
+
 	return o.Labels
 }
 
-// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// GetLabelsOk returns a tuple with the Labels field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetLabelsOk() (map[string]string, bool) {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
 }
 
-// HasLabels returns a boolean if a field has been set.
-func (o *VPC) HasLabels() bool {
-	if o != nil && !IsNil(o.Labels) {
-		return true
-	}
-
-	return false
-}
-
-// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+// SetLabels sets field value
 func (o *VPC) SetLabels(v map[string]string) {
 	o.Labels = v
 }
 
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
 func (o *VPC) GetStatus() VpcStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		var ret VpcStatus
 		return ret
 	}
-	return *o.Status
+
+	return o.Status
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetStatusOk() (*VpcStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return &o.Status, true
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *VPC) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given VpcStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *VPC) SetStatus(v VpcStatus) {
-	o.Status = &v
+	o.Status = v
 }
 
-// GetStatusHistory returns the StatusHistory field value if set, zero value otherwise.
+// GetStatusHistory returns the StatusHistory field value
 func (o *VPC) GetStatusHistory() []StatusDetail {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		var ret []StatusDetail
 		return ret
 	}
+
 	return o.StatusHistory
 }
 
-// GetStatusHistoryOk returns a tuple with the StatusHistory field value if set, nil otherwise
+// GetStatusHistoryOk returns a tuple with the StatusHistory field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetStatusHistoryOk() ([]StatusDetail, bool) {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		return nil, false
 	}
 	return o.StatusHistory, true
 }
 
-// HasStatusHistory returns a boolean if a field has been set.
-func (o *VPC) HasStatusHistory() bool {
-	if o != nil && !IsNil(o.StatusHistory) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatusHistory gets a reference to the given []StatusDetail and assigns it to the StatusHistory field.
+// SetStatusHistory sets field value
 func (o *VPC) SetStatusHistory(v []StatusDetail) {
 	o.StatusHistory = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *VPC) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *VPC) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *VPC) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *VPC) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *VPC) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *VPC) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *VPC) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o VPC) MarshalJSON() ([]byte, error) {
@@ -955,76 +733,113 @@ func (o VPC) MarshalJSON() ([]byte, error) {
 
 func (o VPC) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.Name) {
-		toSerialize["name"] = o.Name
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if !IsNil(o.Org) {
-		toSerialize["org"] = o.Org
-	}
-	if !IsNil(o.TenantId) {
-		toSerialize["tenantId"] = o.TenantId
-	}
-	if !IsNil(o.SiteId) {
-		toSerialize["siteId"] = o.SiteId
-	}
-	if o.ControllerVpcId.IsSet() {
-		toSerialize["controllerVpcId"] = o.ControllerVpcId.Get()
-	}
-	if o.NetworkVirtualizationType.IsSet() {
-		toSerialize["networkVirtualizationType"] = o.NetworkVirtualizationType.Get()
-	}
-	if !IsNil(o.SlaacEnabled) {
-		toSerialize["slaacEnabled"] = o.SlaacEnabled
-	}
-	if o.RoutingProfile.IsSet() {
-		toSerialize["routingProfile"] = o.RoutingProfile.Get()
-	}
-	if o.PowerResourceGroup.IsSet() {
-		toSerialize["powerResourceGroup"] = o.PowerResourceGroup.Get()
-	}
-	if o.RoutingProfileOverrides.IsSet() {
-		toSerialize["routingProfileOverrides"] = o.RoutingProfileOverrides.Get()
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["name"] = o.Name
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["org"] = o.Org
+	toSerialize["infrastructureProviderId"] = o.InfrastructureProviderId
+	toSerialize["tenantId"] = o.TenantId
+	toSerialize["siteId"] = o.SiteId
+	toSerialize["controllerVpcId"] = o.ControllerVpcId.Get()
+	toSerialize["networkVirtualizationType"] = o.NetworkVirtualizationType.Get()
+	toSerialize["slaacEnabled"] = o.SlaacEnabled
+	toSerialize["routingProfile"] = o.RoutingProfile.Get()
+	toSerialize["powerResourceGroup"] = o.PowerResourceGroup.Get()
+	toSerialize["routingProfileOverrides"] = o.RoutingProfileOverrides.Get()
 	if !IsNil(o.EffectiveRoutingProfile) {
 		toSerialize["effectiveRoutingProfile"] = o.EffectiveRoutingProfile
 	}
-	if o.RequestedVni.IsSet() {
-		toSerialize["requestedVni"] = o.RequestedVni.Get()
-	}
-	if o.Vni.IsSet() {
-		toSerialize["vni"] = o.Vni.Get()
-	}
-	if o.NetworkSecurityGroupId.IsSet() {
-		toSerialize["networkSecurityGroupId"] = o.NetworkSecurityGroupId.Get()
-	}
-	if o.NetworkSecurityGroupPropagationDetails.IsSet() {
-		toSerialize["networkSecurityGroupPropagationDetails"] = o.NetworkSecurityGroupPropagationDetails.Get()
-	}
-	if o.NvLinkLogicalPartitionId.IsSet() {
-		toSerialize["nvLinkLogicalPartitionId"] = o.NvLinkLogicalPartitionId.Get()
-	}
-	if !IsNil(o.Labels) {
-		toSerialize["labels"] = o.Labels
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
-	if !IsNil(o.StatusHistory) {
-		toSerialize["statusHistory"] = o.StatusHistory
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["requestedVni"] = o.RequestedVni.Get()
+	toSerialize["vni"] = o.Vni.Get()
+	toSerialize["networkSecurityGroupId"] = o.NetworkSecurityGroupId.Get()
+	toSerialize["networkSecurityGroupPropagationDetails"] = o.NetworkSecurityGroupPropagationDetails.Get()
+	toSerialize["nvLinkLogicalPartitionId"] = o.NvLinkLogicalPartitionId.Get()
+	toSerialize["labels"] = o.Labels
+	toSerialize["status"] = o.Status
+	toSerialize["statusHistory"] = o.StatusHistory
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
+}
+
+func (o *VPC) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{
+		"id",
+		"name",
+		"org",
+		"infrastructureProviderId",
+		"tenantId",
+		"siteId",
+		"slaacEnabled",
+		"labels",
+		"status",
+		"statusHistory",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["controllerVpcId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "controllerVpcId")
+	}
+	if _, exists := allProperties["networkVirtualizationType"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkVirtualizationType")
+	}
+	if _, exists := allProperties["routingProfile"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "routingProfile")
+	}
+	if _, exists := allProperties["powerResourceGroup"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "powerResourceGroup")
+	}
+	if _, exists := allProperties["routingProfileOverrides"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "routingProfileOverrides")
+	}
+	if _, exists := allProperties["requestedVni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "requestedVni")
+	}
+	if _, exists := allProperties["vni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vni")
+	}
+	if _, exists := allProperties["networkSecurityGroupId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkSecurityGroupId")
+	}
+	if _, exists := allProperties["networkSecurityGroupPropagationDetails"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkSecurityGroupPropagationDetails")
+	}
+	if _, exists := allProperties["nvLinkLogicalPartitionId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "nvLinkLogicalPartitionId")
+	}
+
+	varVPC := _VPC{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varVPC)
+
+	if err != nil {
+		return err
+	}
+
+	*o = VPC(varVPC)
+
+	return err
 }
 
 type NullableVPC struct {

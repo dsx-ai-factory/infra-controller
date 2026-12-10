@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,44 +26,59 @@ var _ MappedNullable = &DpuExtensionService{}
 // DpuExtensionService DPU Extension Service runs user-defined services on DPUs through instance attachment or baseline deployment
 type DpuExtensionService struct {
 	// Unique identifier for the DPU Extension Service
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// Name for the DPU Extension Service. Must be unique for a given Tenant
-	Name *string `json:"name,omitempty"`
+	Name string `json:"name"`
 	// Optional description for the DPU Extension Service
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// Type of the DPU Extension Service
-	ServiceType    *string                            `json:"serviceType,omitempty"`
-	DeploymentType *DpuExtensionServiceDeploymentType `json:"deploymentType,omitempty"`
+	ServiceType    string                            `json:"serviceType"`
+	DeploymentType DpuExtensionServiceDeploymentType `json:"deploymentType"`
 	// Immutable host-scoped placement for `DemandDriven` Helm services; null for `Baseline` Helm and KubernetesPod services
-	DpuTarget NullableDpuExtensionServiceDpuTarget `json:"dpuTarget,omitempty"`
+	DpuTarget NullableDpuExtensionServiceDpuTarget `json:"dpuTarget"`
 	// ID for the Site the DPU Extension Service belongs to
-	SiteId *string `json:"siteId,omitempty"`
+	SiteId string `json:"siteId"`
 	// ID for the Tenant the DPU Extension Service belongs to
-	TenantId *string `json:"tenantId,omitempty"`
+	TenantId string `json:"tenantId"`
 	// Latest version of the DPU Extension Service
-	Version NullableString `json:"version,omitempty"`
+	Version NullableString `json:"version"`
 	// Details for the latest version of the DPU Extension Service
-	VersionInfo *DpuExtensionServiceVersionInfo `json:"versionInfo,omitempty"`
+	VersionInfo NullableDpuExtensionServiceVersionInfo `json:"versionInfo"`
 	// Latest and past versions of this DPU Extension Service that have not been deleted and are available for deployment
-	ActiveVersions []string `json:"activeVersions,omitempty"`
+	ActiveVersions []string `json:"activeVersions"`
 	// Status of the DPU Extension Service
-	Status *DpuExtensionServiceStatus `json:"status,omitempty"`
+	Status DpuExtensionServiceStatus `json:"status"`
 	// History of the DPU Extension Service statuses
-	StatusHistory []StatusDetail `json:"statusHistory,omitempty"`
+	StatusHistory []StatusDetail `json:"statusHistory"`
 	// Date/time when the DPU Extension Service was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when the DPU Extension Service was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
+
+type _DpuExtensionService DpuExtensionService
 
 // NewDpuExtensionService instantiates a new DpuExtensionService object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewDpuExtensionService() *DpuExtensionService {
+func NewDpuExtensionService(id string, name string, description NullableString, serviceType string, deploymentType DpuExtensionServiceDeploymentType, dpuTarget NullableDpuExtensionServiceDpuTarget, siteId string, tenantId string, version NullableString, versionInfo NullableDpuExtensionServiceVersionInfo, activeVersions []string, status DpuExtensionServiceStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *DpuExtensionService {
 	this := DpuExtensionService{}
-	var deploymentType DpuExtensionServiceDeploymentType = DPUEXTENSIONSERVICEDEPLOYMENTTYPE_DEMAND_DRIVEN
-	this.DeploymentType = &deploymentType
+	this.Id = id
+	this.Name = name
+	this.Description = description
+	this.ServiceType = serviceType
+	this.DeploymentType = deploymentType
+	this.DpuTarget = dpuTarget
+	this.SiteId = siteId
+	this.TenantId = tenantId
+	this.Version = version
+	this.VersionInfo = versionInfo
+	this.ActiveVersions = activeVersions
+	this.Status = status
+	this.StatusHistory = statusHistory
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -71,84 +88,70 @@ func NewDpuExtensionService() *DpuExtensionService {
 func NewDpuExtensionServiceWithDefaults() *DpuExtensionService {
 	this := DpuExtensionService{}
 	var deploymentType DpuExtensionServiceDeploymentType = DPUEXTENSIONSERVICEDEPLOYMENTTYPE_DEMAND_DRIVEN
-	this.DeploymentType = &deploymentType
+	this.DeploymentType = deploymentType
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *DpuExtensionService) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *DpuExtensionService) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetName returns the Name field value if set, zero value otherwise.
+// GetName returns the Name field value
 func (o *DpuExtensionService) GetName() string {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Name
+
+	return o.Name
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetNameOk() (*string, bool) {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Name, true
+	return &o.Name, true
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasName() bool {
-	if o != nil && !IsNil(o.Name) {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given string and assigns it to the Name field.
+// SetName sets field value
 func (o *DpuExtensionService) SetName(v string) {
-	o.Name = &v
+	o.Name = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuExtensionService) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuExtensionService) GetDescriptionOk() (*string, bool) {
@@ -158,104 +161,71 @@ func (o *DpuExtensionService) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *DpuExtensionService) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *DpuExtensionService) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *DpuExtensionService) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetServiceType returns the ServiceType field value if set, zero value otherwise.
+// GetServiceType returns the ServiceType field value
 func (o *DpuExtensionService) GetServiceType() string {
-	if o == nil || IsNil(o.ServiceType) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.ServiceType
+
+	return o.ServiceType
 }
 
-// GetServiceTypeOk returns a tuple with the ServiceType field value if set, nil otherwise
+// GetServiceTypeOk returns a tuple with the ServiceType field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetServiceTypeOk() (*string, bool) {
-	if o == nil || IsNil(o.ServiceType) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ServiceType, true
+	return &o.ServiceType, true
 }
 
-// HasServiceType returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasServiceType() bool {
-	if o != nil && !IsNil(o.ServiceType) {
-		return true
-	}
-
-	return false
-}
-
-// SetServiceType gets a reference to the given string and assigns it to the ServiceType field.
+// SetServiceType sets field value
 func (o *DpuExtensionService) SetServiceType(v string) {
-	o.ServiceType = &v
+	o.ServiceType = v
 }
 
-// GetDeploymentType returns the DeploymentType field value if set, zero value otherwise.
+// GetDeploymentType returns the DeploymentType field value
 func (o *DpuExtensionService) GetDeploymentType() DpuExtensionServiceDeploymentType {
-	if o == nil || IsNil(o.DeploymentType) {
+	if o == nil {
 		var ret DpuExtensionServiceDeploymentType
 		return ret
 	}
-	return *o.DeploymentType
+
+	return o.DeploymentType
 }
 
-// GetDeploymentTypeOk returns a tuple with the DeploymentType field value if set, nil otherwise
+// GetDeploymentTypeOk returns a tuple with the DeploymentType field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetDeploymentTypeOk() (*DpuExtensionServiceDeploymentType, bool) {
-	if o == nil || IsNil(o.DeploymentType) {
+	if o == nil {
 		return nil, false
 	}
-	return o.DeploymentType, true
+	return &o.DeploymentType, true
 }
 
-// HasDeploymentType returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasDeploymentType() bool {
-	if o != nil && !IsNil(o.DeploymentType) {
-		return true
-	}
-
-	return false
-}
-
-// SetDeploymentType gets a reference to the given DpuExtensionServiceDeploymentType and assigns it to the DeploymentType field.
+// SetDeploymentType sets field value
 func (o *DpuExtensionService) SetDeploymentType(v DpuExtensionServiceDeploymentType) {
-	o.DeploymentType = &v
+	o.DeploymentType = v
 }
 
-// GetDpuTarget returns the DpuTarget field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDpuTarget returns the DpuTarget field value
+// If the value is explicit nil, the zero value for DpuExtensionServiceDpuTarget will be returned
 func (o *DpuExtensionService) GetDpuTarget() DpuExtensionServiceDpuTarget {
-	if o == nil || IsNil(o.DpuTarget.Get()) {
+	if o == nil || o.DpuTarget.Get() == nil {
 		var ret DpuExtensionServiceDpuTarget
 		return ret
 	}
+
 	return *o.DpuTarget.Get()
 }
 
-// GetDpuTargetOk returns a tuple with the DpuTarget field value if set, nil otherwise
+// GetDpuTargetOk returns a tuple with the DpuTarget field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuExtensionService) GetDpuTargetOk() (*DpuExtensionServiceDpuTarget, bool) {
@@ -265,104 +235,71 @@ func (o *DpuExtensionService) GetDpuTargetOk() (*DpuExtensionServiceDpuTarget, b
 	return o.DpuTarget.Get(), o.DpuTarget.IsSet()
 }
 
-// HasDpuTarget returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasDpuTarget() bool {
-	if o != nil && o.DpuTarget.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDpuTarget gets a reference to the given NullableDpuExtensionServiceDpuTarget and assigns it to the DpuTarget field.
+// SetDpuTarget sets field value
 func (o *DpuExtensionService) SetDpuTarget(v DpuExtensionServiceDpuTarget) {
 	o.DpuTarget.Set(&v)
 }
 
-// SetDpuTargetNil sets the value for DpuTarget to be an explicit nil
-func (o *DpuExtensionService) SetDpuTargetNil() {
-	o.DpuTarget.Set(nil)
-}
-
-// UnsetDpuTarget ensures that no value is present for DpuTarget, not even an explicit nil
-func (o *DpuExtensionService) UnsetDpuTarget() {
-	o.DpuTarget.Unset()
-}
-
-// GetSiteId returns the SiteId field value if set, zero value otherwise.
+// GetSiteId returns the SiteId field value
 func (o *DpuExtensionService) GetSiteId() string {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.SiteId
+
+	return o.SiteId
 }
 
-// GetSiteIdOk returns a tuple with the SiteId field value if set, nil otherwise
+// GetSiteIdOk returns a tuple with the SiteId field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetSiteIdOk() (*string, bool) {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SiteId, true
+	return &o.SiteId, true
 }
 
-// HasSiteId returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasSiteId() bool {
-	if o != nil && !IsNil(o.SiteId) {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteId gets a reference to the given string and assigns it to the SiteId field.
+// SetSiteId sets field value
 func (o *DpuExtensionService) SetSiteId(v string) {
-	o.SiteId = &v
+	o.SiteId = v
 }
 
-// GetTenantId returns the TenantId field value if set, zero value otherwise.
+// GetTenantId returns the TenantId field value
 func (o *DpuExtensionService) GetTenantId() string {
-	if o == nil || IsNil(o.TenantId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.TenantId
+
+	return o.TenantId
 }
 
-// GetTenantIdOk returns a tuple with the TenantId field value if set, nil otherwise
+// GetTenantIdOk returns a tuple with the TenantId field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetTenantIdOk() (*string, bool) {
-	if o == nil || IsNil(o.TenantId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.TenantId, true
+	return &o.TenantId, true
 }
 
-// HasTenantId returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasTenantId() bool {
-	if o != nil && !IsNil(o.TenantId) {
-		return true
-	}
-
-	return false
-}
-
-// SetTenantId gets a reference to the given string and assigns it to the TenantId field.
+// SetTenantId sets field value
 func (o *DpuExtensionService) SetTenantId(v string) {
-	o.TenantId = &v
+	o.TenantId = v
 }
 
-// GetVersion returns the Version field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVersion returns the Version field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DpuExtensionService) GetVersion() string {
-	if o == nil || IsNil(o.Version.Get()) {
+	if o == nil || o.Version.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Version.Get()
 }
 
-// GetVersionOk returns a tuple with the Version field value if set, nil otherwise
+// GetVersionOk returns a tuple with the Version field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuExtensionService) GetVersionOk() (*string, bool) {
@@ -372,73 +309,50 @@ func (o *DpuExtensionService) GetVersionOk() (*string, bool) {
 	return o.Version.Get(), o.Version.IsSet()
 }
 
-// HasVersion returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasVersion() bool {
-	if o != nil && o.Version.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVersion gets a reference to the given NullableString and assigns it to the Version field.
+// SetVersion sets field value
 func (o *DpuExtensionService) SetVersion(v string) {
 	o.Version.Set(&v)
 }
 
-// SetVersionNil sets the value for Version to be an explicit nil
-func (o *DpuExtensionService) SetVersionNil() {
-	o.Version.Set(nil)
-}
-
-// UnsetVersion ensures that no value is present for Version, not even an explicit nil
-func (o *DpuExtensionService) UnsetVersion() {
-	o.Version.Unset()
-}
-
-// GetVersionInfo returns the VersionInfo field value if set, zero value otherwise.
+// GetVersionInfo returns the VersionInfo field value
+// If the value is explicit nil, the zero value for DpuExtensionServiceVersionInfo will be returned
 func (o *DpuExtensionService) GetVersionInfo() DpuExtensionServiceVersionInfo {
-	if o == nil || IsNil(o.VersionInfo) {
+	if o == nil || o.VersionInfo.Get() == nil {
 		var ret DpuExtensionServiceVersionInfo
 		return ret
 	}
-	return *o.VersionInfo
+
+	return *o.VersionInfo.Get()
 }
 
-// GetVersionInfoOk returns a tuple with the VersionInfo field value if set, nil otherwise
+// GetVersionInfoOk returns a tuple with the VersionInfo field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuExtensionService) GetVersionInfoOk() (*DpuExtensionServiceVersionInfo, bool) {
-	if o == nil || IsNil(o.VersionInfo) {
+	if o == nil {
 		return nil, false
 	}
-	return o.VersionInfo, true
+	return o.VersionInfo.Get(), o.VersionInfo.IsSet()
 }
 
-// HasVersionInfo returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasVersionInfo() bool {
-	if o != nil && !IsNil(o.VersionInfo) {
-		return true
-	}
-
-	return false
-}
-
-// SetVersionInfo gets a reference to the given DpuExtensionServiceVersionInfo and assigns it to the VersionInfo field.
+// SetVersionInfo sets field value
 func (o *DpuExtensionService) SetVersionInfo(v DpuExtensionServiceVersionInfo) {
-	o.VersionInfo = &v
+	o.VersionInfo.Set(&v)
 }
 
-// GetActiveVersions returns the ActiveVersions field value if set, zero value otherwise.
+// GetActiveVersions returns the ActiveVersions field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *DpuExtensionService) GetActiveVersions() []string {
-	if o == nil || IsNil(o.ActiveVersions) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.ActiveVersions
 }
 
-// GetActiveVersionsOk returns a tuple with the ActiveVersions field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetActiveVersionsOk returns a tuple with the ActiveVersions field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *DpuExtensionService) GetActiveVersionsOk() ([]string, bool) {
 	if o == nil || IsNil(o.ActiveVersions) {
 		return nil, false
@@ -446,146 +360,105 @@ func (o *DpuExtensionService) GetActiveVersionsOk() ([]string, bool) {
 	return o.ActiveVersions, true
 }
 
-// HasActiveVersions returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasActiveVersions() bool {
-	if o != nil && !IsNil(o.ActiveVersions) {
-		return true
-	}
-
-	return false
-}
-
-// SetActiveVersions gets a reference to the given []string and assigns it to the ActiveVersions field.
+// SetActiveVersions sets field value
 func (o *DpuExtensionService) SetActiveVersions(v []string) {
 	o.ActiveVersions = v
 }
 
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
 func (o *DpuExtensionService) GetStatus() DpuExtensionServiceStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		var ret DpuExtensionServiceStatus
 		return ret
 	}
-	return *o.Status
+
+	return o.Status
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetStatusOk() (*DpuExtensionServiceStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return &o.Status, true
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given DpuExtensionServiceStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *DpuExtensionService) SetStatus(v DpuExtensionServiceStatus) {
-	o.Status = &v
+	o.Status = v
 }
 
-// GetStatusHistory returns the StatusHistory field value if set, zero value otherwise.
+// GetStatusHistory returns the StatusHistory field value
 func (o *DpuExtensionService) GetStatusHistory() []StatusDetail {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		var ret []StatusDetail
 		return ret
 	}
+
 	return o.StatusHistory
 }
 
-// GetStatusHistoryOk returns a tuple with the StatusHistory field value if set, nil otherwise
+// GetStatusHistoryOk returns a tuple with the StatusHistory field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetStatusHistoryOk() ([]StatusDetail, bool) {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		return nil, false
 	}
 	return o.StatusHistory, true
 }
 
-// HasStatusHistory returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasStatusHistory() bool {
-	if o != nil && !IsNil(o.StatusHistory) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatusHistory gets a reference to the given []StatusDetail and assigns it to the StatusHistory field.
+// SetStatusHistory sets field value
 func (o *DpuExtensionService) SetStatusHistory(v []StatusDetail) {
 	o.StatusHistory = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *DpuExtensionService) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *DpuExtensionService) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *DpuExtensionService) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionService) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *DpuExtensionService) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *DpuExtensionService) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o DpuExtensionService) MarshalJSON() ([]byte, error) {
@@ -598,52 +471,82 @@ func (o DpuExtensionService) MarshalJSON() ([]byte, error) {
 
 func (o DpuExtensionService) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.Name) {
-		toSerialize["name"] = o.Name
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if !IsNil(o.ServiceType) {
-		toSerialize["serviceType"] = o.ServiceType
-	}
-	if !IsNil(o.DeploymentType) {
-		toSerialize["deploymentType"] = o.DeploymentType
-	}
-	if o.DpuTarget.IsSet() {
-		toSerialize["dpuTarget"] = o.DpuTarget.Get()
-	}
-	if !IsNil(o.SiteId) {
-		toSerialize["siteId"] = o.SiteId
-	}
-	if !IsNil(o.TenantId) {
-		toSerialize["tenantId"] = o.TenantId
-	}
-	if o.Version.IsSet() {
-		toSerialize["version"] = o.Version.Get()
-	}
-	if !IsNil(o.VersionInfo) {
-		toSerialize["versionInfo"] = o.VersionInfo
-	}
-	if !IsNil(o.ActiveVersions) {
-		toSerialize["activeVersions"] = o.ActiveVersions
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
-	if !IsNil(o.StatusHistory) {
-		toSerialize["statusHistory"] = o.StatusHistory
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["name"] = o.Name
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["serviceType"] = o.ServiceType
+	toSerialize["deploymentType"] = o.DeploymentType
+	toSerialize["dpuTarget"] = o.DpuTarget.Get()
+	toSerialize["siteId"] = o.SiteId
+	toSerialize["tenantId"] = o.TenantId
+	toSerialize["version"] = o.Version.Get()
+	toSerialize["versionInfo"] = o.VersionInfo.Get()
+	toSerialize["activeVersions"] = o.ActiveVersions
+	toSerialize["status"] = o.Status
+	toSerialize["statusHistory"] = o.StatusHistory
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
+}
+
+func (o *DpuExtensionService) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{
+		"id",
+		"name",
+		"serviceType",
+		"deploymentType",
+		"siteId",
+		"tenantId",
+		"status",
+		"statusHistory",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["dpuTarget"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "dpuTarget")
+	}
+	if _, exists := allProperties["version"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "version")
+	}
+	if _, exists := allProperties["versionInfo"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "versionInfo")
+	}
+	if _, exists := allProperties["activeVersions"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "activeVersions")
+	}
+
+	varDpuExtensionService := _DpuExtensionService{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varDpuExtensionService)
+
+	if err != nil {
+		return err
+	}
+
+	*o = DpuExtensionService(varDpuExtensionService)
+
+	return err
 }
 
 type NullableDpuExtensionService struct {

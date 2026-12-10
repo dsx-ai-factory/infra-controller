@@ -22,24 +22,87 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use carbide_uuid::rack::RackId;
+use chrono::DateTime;
+
 use crate::HealthError;
 use crate::collectors::{catalogue_samples, emit_catalogue_samples};
 use crate::config::MetricsConfig;
-use crate::endpoint::BmcAddr;
+use crate::endpoint::{BmcAddr, EndpointMetadata, PowerShelfData};
 use crate::metrics::MetricsManager;
 use crate::otlp::convert::build_metrics_export_request;
 use crate::otlp::metrics::{AggregationTemporality, metric, number_data_point};
 use crate::sink::{
-    CollectorEvent, DataSink, EventContext, MetricSample, MetricSemantics, PrometheusSink,
+    CollectorEvent, DataSink, EventContext, HealthReport, HealthReportSuccess, HealthReportTarget,
+    MetricSample, MetricSemantics, Probe, PrometheusSink, ReportSource,
 };
 
-/// `hardware_metric_exposition` exports source fixtures through `PrometheusSink`
-/// and checks metadata and readings in both Prometheus and OTLP exports.
-/// The returned text feeds the generated catalogue in `test_integration`.
-/// Metrics setup, Redfish decoding and forwarding, and text export failures
-/// return `HealthError`. Inventory or exported metric mismatches panic,
-/// including missing gNMI samples after logged sink failures.
+/// Returns Prometheus text for the Hardware Health catalogue in `test_integration`.
+///
+/// The fixture checks telemetry in Prometheus and OTLP and requires both component
+/// health gauge families in the Prometheus export.
+///
+/// Setup, Redfish decoding and forwarding, and text export failures return
+/// `HealthError`. Inventory and metric mismatches fail assertions,
+/// including missing gNMI samples after logged sink errors.
 pub fn hardware_metric_exposition() -> Result<String, HealthError> {
+    let mut exposition = hardware_telemetry_exposition()?;
+    let prefix = MetricsConfig::default().prefix;
+    let manager = Arc::new(MetricsManager::new(&prefix)?);
+    let sink = PrometheusSink::new_with_component_health_state(manager.clone(), &prefix, true)?;
+
+    let context = EventContext {
+        endpoint_key: "catalogue-shelf".to_string(),
+        addr: BmcAddr {
+            ip: Ipv4Addr::LOCALHOST.into(),
+            port: None,
+            mac: None,
+        },
+        collector_type: "sensors",
+        metadata: Some(EndpointMetadata::PowerShelf(PowerShelfData {
+            id: None,
+            serial: Some("catalogue-shelf".to_string()),
+            nvlink_domain_uuid: None,
+        })),
+        rack_id: Some(RackId::new("catalogue-rack")),
+        labels: Default::default(),
+    };
+
+    let report = HealthReport {
+        source: ReportSource::BmcSensors,
+        target: Some(HealthReportTarget::PowerShelf),
+        observed_at: DateTime::from_timestamp_secs(200),
+        successes: vec![HealthReportSuccess {
+            probe_id: Probe::Sensor,
+            target: None,
+            attribution: None,
+        }],
+        alerts: Vec::new(),
+    };
+
+    sink.try_handle_event(&context, &CollectorEvent::HealthReport(Arc::new(report)))?;
+
+    let metrics = manager.export_metrics()?;
+
+    // The generator retains existing rows, so require both families in the fresh scrape.
+    for suffix in [
+        "component_health_state",
+        "component_health_observed_time_seconds",
+    ] {
+        let metric_type = format!("# TYPE {prefix}_{suffix} gauge");
+
+        assert!(
+            metrics.lines().any(|line| line == metric_type),
+            "missing {metric_type}"
+        );
+    }
+
+    exposition.push_str(&metrics);
+
+    Ok(exposition)
+}
+
+fn hardware_telemetry_exposition() -> Result<String, HealthError> {
     let prefix = MetricsConfig::default().prefix;
     let manager = Arc::new(MetricsManager::new(&prefix)?);
     let sink = Arc::new(CatalogueSink {

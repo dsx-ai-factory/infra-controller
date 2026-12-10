@@ -253,6 +253,116 @@ async fn reset_request_contract_and_rejection_leave_state_unchanged() {
     );
 }
 
+/// iLO's clients reset it through `HpeiLO.ResetToFactoryDefaults`. An HPE manager
+/// advertises that action where nv-redfish looks for it and serves it at the path
+/// libredfish posts to, with the effect of the standard action. Other vendors do
+/// neither.
+#[tokio::test]
+async fn hpe_factory_reset_action_has_the_standard_effect_and_is_hpe_only() {
+    let hpe_target = |state: &BmcState<TestCallbacks>| {
+        format!(
+            "{}/Actions/Oem/Hpe/HpeiLO.ResetToFactoryDefaults",
+            state.manager.primary_odata_id().unwrap()
+        )
+    };
+    let cases = [
+        (
+            "libredfish client",
+            r#"{"Action":"HpeiLO.ResetToFactoryDefaults","ResetType":"Default"}"#,
+            StatusCode::OK,
+        ),
+        (
+            "nv-redfish client",
+            r#"{"ResetType":"Default"}"#,
+            StatusCode::OK,
+        ),
+        (
+            "the standard action's reset type",
+            r#"{"ResetType":"ResetAll"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("absent property", "{}", StatusCode::BAD_REQUEST),
+        (
+            "wrong JSON type",
+            r#"{"ResetType":17}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("malformed JSON", "{", StatusCode::BAD_REQUEST),
+    ];
+    for (scenario, payload, expected) in cases {
+        let (router, state) = create_test_bmc(
+            &host_info(HardwareType::HpeProliantDl380aGen11),
+            TestBmcConfig::default(),
+            "hpe-factory-reset".into(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        let manager_path = state.manager.primary_odata_id().unwrap();
+        let advertised = body(request(&router, "GET", &manager_path, "", None).await).await;
+        let action = &advertised["Oem"]["Hpe"]["Actions"]["#HpeiLO.ResetToFactoryDefaults"];
+        assert_eq!(action["target"], hpe_target(&state), "{scenario}");
+        assert_eq!(
+            action["ResetType@Redfish.AllowableValues"],
+            json!(["Default"]),
+            "{scenario}"
+        );
+
+        state
+            .account_service_state
+            .change_factory_default_password("rotated");
+        let session = state.session_service_state.create("root");
+        let lockdown = json!({"Oem":{"Hpe":{"VirtualNICEnabled":true}}});
+        let response = request(&router, "PATCH", &manager_path, &lockdown.to_string(), None).await;
+        assert!(response.status().is_success(), "{scenario}");
+        let before = state.persisted();
+
+        let response = request(&router, "POST", &hpe_target(&state), payload, None).await;
+        assert_eq!(response.status(), expected, "{scenario}");
+        assert_eq!(
+            state.factory_reset_generation(),
+            u64::from(expected.is_success()),
+            "{scenario}"
+        );
+        let manager = body(request(&router, "GET", &manager_path, "", None).await).await;
+        if expected.is_success() {
+            // The reset restored the manager's settings and dropped the session.
+            assert_eq!(
+                manager["Oem"]["Hpe"]["VirtualNICEnabled"], false,
+                "{scenario}"
+            );
+            assert!(
+                !state.session_service_state.is_token_valid(&session.token),
+                "{scenario}"
+            );
+        } else {
+            assert_eq!(
+                manager["Oem"]["Hpe"]["VirtualNICEnabled"], true,
+                "{scenario}"
+            );
+            assert!(state.persisted() == before, "{scenario}");
+            assert!(
+                state.session_service_state.is_token_valid(&session.token),
+                "{scenario}"
+            );
+        }
+    }
+
+    let (router, state) = bmc(false);
+    let manager_path = state.manager.primary_odata_id().unwrap();
+    let manager = body(request(&router, "GET", &manager_path, "", None).await).await;
+    assert!(manager["Oem"]["Hpe"].is_null());
+    let response = request(
+        &router,
+        "POST",
+        &hpe_target(&state),
+        r#"{"ResetType":"Default"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(state.factory_reset_generation(), 0);
+}
+
 struct NoEffects;
 impl Callbacks for NoEffects {
     async fn computer_system_reset(&self, _: ResourceResetType) -> Result<(), ActionError> {

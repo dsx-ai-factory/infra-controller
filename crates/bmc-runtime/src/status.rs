@@ -23,11 +23,13 @@ use bmc_platform::{
     Cancellation, ClassifyBmcError, OperationReference, OperationStatus, PlatformError,
 };
 use nv_redfish::Bmc;
-use nv_redfish::core::{EntityTypeRef, ModificationResponse, ODataId};
+use nv_redfish::core::query::ExpandQuery;
+use nv_redfish::core::{AsyncTask, EntityTypeRef, ModificationResponse, ODataId};
 use nv_redfish::oem::dell::schema::dell_job::{DellJob, JobState as DellJobState};
 use nv_redfish::schema::job::{Job, JobState};
 use nv_redfish::schema::message::Message;
 use nv_redfish::schema::task::{Task, TaskState};
+use nv_redfish::schema::task_collection::TaskCollection;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -36,9 +38,6 @@ use crate::observe::observe;
 
 /// The message of a `Scheduled` iDRAC job that will never start.
 const JOB_INITIALIZATION_FAILURE: &str = "Job processing initialization failure.";
-
-/// The message by which a task hands its work to the job named in its first argument.
-const TRANSITIONED_TO_JOB: &str = "Update.1.0.OperationTransitionedToJob";
 
 impl<B: Bmc + 'static> ConnectedBmc<B>
 where
@@ -57,6 +56,81 @@ where
             None,
             "operation_status",
             async { self.read_operation_status(reference).await },
+        )
+        .await
+    }
+
+    /// Reads the Redfish Task resource behind `reference` through the BMC's
+    /// `TaskService`, including its captured request `Payload` when the BMC
+    /// records one.
+    ///
+    /// Resolves to the canonical `Tasks/<id>` URI (preferring the secondary
+    /// `task` URI and stripping any trailing `/Monitor` segment). Monitor-only
+    /// references without a Task URI, vendor jobs, and BMCs without a
+    /// `TaskService` return `Unsupported`.
+    pub async fn task(&self, reference: &OperationReference) -> Result<Arc<Task>, PlatformError> {
+        observe(
+            &self.instrumentation,
+            self.endpoint(),
+            None,
+            "task",
+            async {
+                let task_uri = reference
+                    .redfish_task_uri()
+                    .ok_or(PlatformError::Unsupported)?;
+                let task_service = self
+                    .service_root()
+                    .task_service()
+                    .await
+                    .map_err(PlatformError::from_redfish)?
+                    .ok_or(PlatformError::Unsupported)?;
+                task_service
+                    .task_link(AsyncTask {
+                        location: task_uri.into(),
+                        retry_after: None,
+                        task: None,
+                    })
+                    .map_err(PlatformError::from_redfish)?
+                    .fetch()
+                    .await
+                    .map_err(PlatformError::from_redfish)
+            },
+        )
+        .await
+    }
+
+    /// Lists every Task in the BMC's `TaskService`, expanding members in one
+    /// request.
+    pub async fn tasks(&self) -> Result<Vec<Arc<Task>>, PlatformError> {
+        observe(
+            &self.instrumentation,
+            self.endpoint(),
+            None,
+            "tasks",
+            async {
+                let task_service = self
+                    .service_root()
+                    .task_service()
+                    .await
+                    .map_err(PlatformError::from_redfish)?
+                    .ok_or(PlatformError::Unsupported)?;
+                let tasks_collection = task_service.tasks().ok_or(PlatformError::Unsupported)?;
+                let collection = self
+                    .bmc()
+                    .expand::<TaskCollection>(tasks_collection.odata_id(), ExpandQuery::current())
+                    .await
+                    .map_err(ClassifyBmcError::classify)?;
+                let mut tasks = Vec::with_capacity(collection.members.len());
+                for member in &collection.members {
+                    tasks.push(
+                        member
+                            .get(self.bmc())
+                            .await
+                            .map_err(ClassifyBmcError::classify)?,
+                    );
+                }
+                Ok(tasks)
+            },
         )
         .await
     }
@@ -207,29 +281,38 @@ enum TaskPoll {
 /// while the work runs and, once it finishes, with the operation's own
 /// response, such as Supermicro's `{"Success": …}`; a 4xx then means the
 /// operation was rejected, except a 404 or 410, which means the monitor is
-/// gone rather than that the work failed.
+/// gone rather than that the work failed, and a 408 or 429, which asks for the
+/// poll to be retried. A Task that cannot be read is an invalid response, not
+/// finished work.
 fn task_poll(
     polled: Result<ModificationResponse<Value>, PlatformError>,
 ) -> Result<TaskPoll, PlatformError> {
     match polled {
-        Ok(ModificationResponse::Task(_)) => Ok(TaskPoll::Status(OperationStatus::Running)),
+        Ok(ModificationResponse::Task(_)) => Ok(TaskPoll::Status(OperationStatus::Running {
+            percent_complete: None,
+        })),
         Ok(ModificationResponse::Empty | ModificationResponse::Message(_)) => {
             Ok(TaskPoll::Status(OperationStatus::Completed))
         }
-        Ok(ModificationResponse::Entity(body)) => Ok(
+        Ok(ModificationResponse::Entity(body)) => {
             match is_task(&body).then(|| serde_json::from_value::<Task>(body)) {
-                Some(Ok(task)) => TaskPoll::Task(Box::new(task)),
-                _ => TaskPoll::Status(OperationStatus::Completed),
-            },
-        ),
+                Some(Ok(task)) => Ok(TaskPoll::Task(Box::new(task))),
+                Some(Err(error)) => Err(PlatformError::InvalidResponse {
+                    message: format!("unreadable task: {error}"),
+                }),
+                None => Ok(TaskPoll::Status(OperationStatus::Completed)),
+            }
+        }
         Err(PlatformError::Bmc {
             status: status @ 400..=499,
             message,
             ..
-        }) if !matches!(status, 404 | 410) => Ok(TaskPoll::Status(OperationStatus::Failed {
-            state: format!("HTTP {status}"),
-            message: Some(message),
-        })),
+        }) if !matches!(status, 404 | 408 | 410 | 429) => {
+            Ok(TaskPoll::Status(OperationStatus::Failed {
+                state: format!("HTTP {status}"),
+                message: Some(message),
+            }))
+        }
         Err(error) => Err(error),
     }
 }
@@ -244,12 +327,17 @@ fn is_task(body: &Value) -> bool {
         || body.get("TaskState").is_some()
 }
 
-/// The job a task handed its work to, if it did.
+/// The job a task handed its work to, if it did, named in the first argument
+/// of its `OperationTransitionedToJob` message. The Update registry version in
+/// the message id varies: Lenovo XCC2 sends `Update.1.0`, XCC3 `Update.1.0.1`.
 fn transitioned_job(task: &Task) -> Option<ODataId> {
     task.messages
         .iter()
         .flatten()
-        .find(|message| message.message_id == TRANSITIONED_TO_JOB)?
+        .find(|message| {
+            message.message_id.starts_with("Update.")
+                && message.message_id.ends_with(".OperationTransitionedToJob")
+        })?
         .message_args
         .as_ref()?
         .first()
@@ -290,7 +378,12 @@ fn task_status(task: &Task) -> Result<OperationStatus, PlatformError> {
             | TaskState::Stopping
             | TaskState::Service
             | TaskState::Cancelling,
-        ) => OperationStatus::Running,
+        ) => OperationStatus::Running {
+            percent_complete: task
+                .percent_complete
+                .flatten()
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         Some(TaskState::Completed) => OperationStatus::Completed,
         Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => failed(
             format!("{state:?}"),
@@ -315,7 +408,12 @@ fn job_status(job: &Job) -> Result<OperationStatus, PlatformError> {
             | JobState::Service
             | JobState::Continue
             | JobState::Validating,
-        ) => OperationStatus::Running,
+        ) => OperationStatus::Running {
+            percent_complete: job
+                .percent_complete
+                .flatten()
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         Some(JobState::Completed) => OperationStatus::Completed,
         Some(state @ (JobState::Exception | JobState::Cancelled | JobState::Invalid)) => {
             failed(format!("{state:?}"), joined_messages(job.messages.as_ref()))
@@ -351,7 +449,11 @@ fn dell_job_status(job: &DellJob) -> Result<OperationStatus, PlatformError> {
         | DellJobState::ReadyForExecution
         | DellJobState::Waiting
         | DellJobState::Running
-        | DellJobState::RebootPending => OperationStatus::Running,
+        | DellJobState::RebootPending => OperationStatus::Running {
+            percent_complete: job
+                .percent_complete
+                .and_then(|percent| u32::try_from(percent).ok()),
+        },
         DellJobState::Completed | DellJobState::RebootCompleted => OperationStatus::Completed,
         DellJobState::Failed | DellJobState::CompletedWithErrors | DellJobState::RebootFailed => {
             failed(format!("{state:?}"), message)

@@ -207,7 +207,6 @@ func (o *VpcInactiveVniReleaseResult) UnmarshalJSON(data []byte) (err error) {
 	requiredProperties := []string{
 		"vpcId",
 		"version",
-		"routingProfile",
 		"activeVni",
 		"releasedInactiveVni",
 	}
@@ -220,14 +219,13 @@ func (o *VpcInactiveVniReleaseResult) UnmarshalJSON(data []byte) (err error) {
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"routingProfile": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["routingProfile"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "routingProfile")
 	}
 
 	varVpcInactiveVniReleaseResult := _VpcInactiveVniReleaseResult{}

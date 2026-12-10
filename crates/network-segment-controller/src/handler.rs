@@ -232,6 +232,7 @@ impl StateHandler for NetworkSegmentStateHandler {
                         if state.config.segment_type != NetworkSegmentType::Underlay {
                             let entity_id = segment_id.to_string();
                             let owner = AllocationOwnerIds {
+                                owner_type: OwnerType::NetworkSegment,
                                 entity_id: &entity_id,
                                 integrated_owner: IntegratedAllocationOwner::Known(
                                     &state.config.name,
@@ -241,10 +242,10 @@ impl StateHandler for NetworkSegmentStateHandler {
                                 ctx.services
                                     .resource_pool_registry
                                     .release_value(
+                                        &ctx.services.instrumentation,
                                         &self.pool_vni,
                                         &mut txn,
                                         vni,
-                                        OwnerType::NetworkSegment,
                                         owner,
                                         VNI_ALLOCATION_SLOT,
                                     )
@@ -255,10 +256,10 @@ impl StateHandler for NetworkSegmentStateHandler {
                                 ctx.services
                                     .resource_pool_registry
                                     .release_value(
+                                        &ctx.services.instrumentation,
                                         &self.pool_vlan_id,
                                         &mut txn,
                                         vlan_id,
-                                        OwnerType::NetworkSegment,
                                         owner,
                                         VLAN_ALLOCATION_SLOT,
                                     )

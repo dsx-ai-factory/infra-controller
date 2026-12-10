@@ -803,14 +803,15 @@ async fn sf_overflow_fails_before_initialization_writes() {
     assert_no_initialization_crs(&mock);
 }
 
-/// Verifies one-shot Astra initialization rejects invalid scoping, SF consumers, and capacity before its first write.
-/// Qualified local SF references must also fail before writes so SDK namespace forwarding
-/// cannot bypass the direct SF-consumer boundary.
+/// Verifies one-shot Astra initialization rejects invalid scoping and capacity before its first write.
+/// Qualified local SF references must count toward the ceiling before writes so SDK namespace
+/// forwarding cannot hide SF demand.
 #[tokio::test]
 async fn invalid_astra_builder_initialization_writes_nothing() {
-    // Target namespace qualification is the variable; the existing fixture supplies Astra defaults.
+    // Use a base-sized ceiling to expose whether initialization resolves the qualified local SF.
     let mut qualified = unscoped_astra_config();
     qualified.deployment_scoped_service_interfaces = true; // Pass the earlier scoping check.
+    qualified.max_sf_per_pf = 40; // Leaves no capacity for the additional qualified SF.
     qualified.services.push(ServiceDefinition {
         interfaces: vec![ServiceInterface {
             name: "direct_dhcp_if".to_string(), // Absent from effective service chains.
@@ -819,7 +820,7 @@ async fn invalid_astra_builder_initialization_writes_nothing() {
         service_nads: vec![ServiceNAD {
             name: "mybrsfc-dhcp".to_string(), // Emitted with the Astra deployment suffix.
             bridge: Some("br-sfc".to_string()),
-            resource_type: ServiceNADResourceType::Sf, // Makes the unchained consumer unsupported.
+            resource_type: ServiceNADResourceType::Sf, // Identifies an additional local SF consumer.
             ipam: Some(false),
             mtu: Some(1500),
         }],
@@ -852,10 +853,7 @@ async fn invalid_astra_builder_initialization_writes_nothing() {
             "BF4 Astra requires deployment_scoped_service_interfaces=true",
         ),
         // The SDK must supply its namespace before committing even the shared Secret.
-        (
-            qualified,
-            "BF4 Astra does not support direct SF-NAD consumers outside service chains or fixed service-VPC slots",
-        ),
+        (qualified, "requires PF_TOTAL_SF=41"),
         // A declared SF/BAR ceiling cannot be exceeded even without service slots.
         (insufficient_capacity, "requires PF_TOTAL_SF=41"),
         // Checked arithmetic must reject instead of emitting a wrapped firmware value.

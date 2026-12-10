@@ -25,7 +25,6 @@ use carbide_instrument::{
     DynamicLog, DynamicMessage, Event, Instrumentation, LabelValue, LogAt, MetricFamily, Outcome,
 };
 use libredfish::SystemPowerControl;
-use libredfish::model::task::TaskState;
 use model::firmware::FirmwareComponentType;
 use opentelemetry::StringValue;
 use opentelemetry::metrics::Meter;
@@ -183,14 +182,13 @@ pub(crate) enum BfbCopyFinished {
     },
 }
 /// The Redfish route a preingestion firmware upload went through, as a
-/// bounded metric label: `SimpleUpdate` is the BFB image-URI path,
-/// `Multipart` the standard file push, and `HttpPush` the fallback when a
-/// BMC does not support multipart.
+/// bounded metric label: `SimpleUpdate` is the BFB image-URI path and
+/// `Multipart` the standard file push, through whichever upload route the BMC
+/// driver chooses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 pub(crate) enum FirmwareUploadMethod {
     SimpleUpdate,
     Multipart,
-    HttpPush,
 }
 
 /// One firmware upload attempt. A success is counted and stays quiet for
@@ -235,39 +233,6 @@ pub(crate) enum FirmwareUploadFinished {
         #[context]
         error: String,
     },
-
-    #[event(
-        labels(outcome = Outcome::Error, method = FirmwareUploadMethod::HttpPush),
-        log = error,
-        message = "Failed to upload firmware via HttpPushUri"
-    )]
-    HttpPushFailed {
-        #[context]
-        bmc_ip_address: IpAddr,
-        #[context]
-        error: String,
-    },
-}
-/// A BMC declined the multipart route, so the upload falls back to
-/// `HttpPushUri`. Declining a route is not an upload result: the upload has not
-/// failed and its real result arrives on the following `http_push`
-/// [`FirmwareUploadFinished`]. This Event is therefore the WARN alone, so a
-/// fallback never counts against the multipart failure series.
-#[derive(Event)]
-#[event(
-    event_name = "preingestion_firmware_upload_multipart_unsupported",
-    component = "preingestion-manager",
-    log = warn,
-    metric = none,
-    message = "Multipart firmware update is not supported; trying HttpPushUri"
-)]
-pub(crate) struct MultipartFirmwareUploadUnsupported {
-    /// The BMC whose multipart route rejected the upload.
-    #[context]
-    pub(crate) bmc_ip_address: IpAddr,
-    /// The Redfish unsupported-route error that triggered fallback.
-    #[context]
-    pub(crate) error: String,
 }
 
 /// `FirmwareComponentType` as a bounded metric label. The manual impl is the
@@ -310,15 +275,15 @@ pub(crate) enum UpgradeTaskFinalState {
 }
 
 impl UpgradeTaskFinalState {
-    /// Maps a failed Redfish task state onto the label. `Killed` doubles as
-    /// the fallback for anything outside the failure states the caller
-    /// matches -- the same fallback the site's failure text has always used
-    /// for an absent state.
-    pub(crate) fn from_failed_task_state(state: TaskState) -> Self {
+    /// Maps the name a failed task's state reports onto the label. `Killed`
+    /// doubles as the fallback for any other way the work ended, such as a
+    /// rejected Task Monitor's `HTTP 400` -- the same fallback the site's
+    /// failure text has always used for an absent state.
+    pub(crate) fn from_failed_task_state(state: &str) -> Self {
         match state {
-            TaskState::Exception => Self::Exception,
-            TaskState::Interrupted => Self::Interrupted,
-            TaskState::Cancelled => Self::Cancelled,
+            "Exception" => Self::Exception,
+            "Interrupted" => Self::Interrupted,
+            "Cancelled" => Self::Cancelled,
             _ => Self::Killed,
         }
     }
@@ -865,27 +830,27 @@ mod tests {
             [
                 Check {
                     scenario: "exception",
-                    input: TaskState::Exception,
+                    input: "Exception",
                     expect: "exception".to_string(),
                 },
                 Check {
                     scenario: "interrupted",
-                    input: TaskState::Interrupted,
+                    input: "Interrupted",
                     expect: "interrupted".to_string(),
                 },
                 Check {
                     scenario: "cancelled",
-                    input: TaskState::Cancelled,
+                    input: "Cancelled",
                     expect: "cancelled".to_string(),
                 },
                 Check {
                     scenario: "killed",
-                    input: TaskState::Killed,
+                    input: "Killed",
                     expect: "killed".to_string(),
                 },
                 Check {
                     scenario: "fallback outside the failure set",
-                    input: TaskState::Running,
+                    input: "HTTP 400",
                     expect: "killed".to_string(),
                 },
             ],
@@ -995,12 +960,6 @@ mod tests {
                             error,
                         }
                     }
-                    (Outcome::Error, FirmwareUploadMethod::HttpPush) => {
-                        FirmwareUploadFinished::HttpPushFailed {
-                            bmc_ip_address,
-                            error,
-                        }
-                    }
                 });
         })
         .into_iter()
@@ -1105,95 +1064,11 @@ mod tests {
                         )),
                     ),
                 },
-                Check {
-                    scenario: "HttpPush success",
-                    input: FirmwareUploadInput {
-                        method: FirmwareUploadMethod::HttpPush,
-                        outcome: Outcome::Ok,
-                        error: "",
-                    },
-                    expect: expected_firmware_upload(
-                        FirmwareUploadMethod::HttpPush,
-                        Outcome::Ok,
-                        "",
-                        None,
-                    ),
-                },
-                Check {
-                    scenario: "HttpPush failure",
-                    input: FirmwareUploadInput {
-                        method: FirmwareUploadMethod::HttpPush,
-                        outcome: Outcome::Error,
-                        error: "HTTP push failed",
-                    },
-                    expect: expected_firmware_upload(
-                        FirmwareUploadMethod::HttpPush,
-                        Outcome::Error,
-                        "HTTP push failed",
-                        Some((
-                            tracing::Level::ERROR,
-                            "preingestion_firmware_upload_finished",
-                            "Failed to upload firmware via HttpPushUri",
-                        )),
-                    ),
-                },
             ],
             observe_firmware_upload,
         );
     }
 
-    /// A declined multipart route writes its WARN and leaves the upload counter
-    /// alone: the fallback that follows records the upload's only result, so the
-    /// multipart failure series stays a count of real multipart failures.
-    #[test]
-    fn a_declined_multipart_route_does_not_count_as_an_upload_failure() {
-        let metrics = MetricsCapture::owned();
-        let logs = capture_logs(|| {
-            metrics
-                .instrumentation()
-                .emit(MultipartFirmwareUploadUnsupported {
-                    bmc_ip_address: IpAddr::from([10, 0, 0, 6]),
-                    error: "multipart is unsupported".to_string(),
-                });
-            metrics
-                .instrumentation()
-                .emit(FirmwareUploadFinished::Succeeded {
-                    method: FirmwareUploadMethod::HttpPush,
-                });
-        });
-
-        assert_eq!(logs.len(), 1, "only the declined route logs: {logs:?}");
-        assert_eq!(logs[0].level, tracing::Level::WARN);
-        assert_eq!(
-            logs[0].field("event_name"),
-            Some("preingestion_firmware_upload_multipart_unsupported"),
-        );
-        assert_eq!(
-            logs[0].field("metric_name"),
-            None,
-            "a declined route records no metric",
-        );
-        assert_eq!(
-            metrics.counter_delta(
-                "carbide_preingestion_firmware_upload_total",
-                &[("method", "multipart"), ("outcome", "error")],
-            ),
-            0.0,
-            "the fallback must not count against multipart failures",
-        );
-        assert_eq!(
-            metrics.counter_delta(
-                "carbide_preingestion_firmware_upload_total",
-                &[("method", "http_push"), ("outcome", "ok")],
-            ),
-            1.0,
-            "the upload's real result is the one the counter records",
-        );
-    }
-
-    /// `FirmwareUpgradeTaskFinished` counts every terminal task state.
-    /// Successes stay silent; failures also write the WARN record with
-    /// `address` and `error` as diagnostic context.
     #[test]
     fn firmware_upgrade_task_failures_own_the_warn_line() {
         let metrics = MetricsCapture::owned();

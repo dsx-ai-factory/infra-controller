@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,67 +26,95 @@ var _ MappedNullable = &ExpectedMachine{}
 // ExpectedMachine An Expected Machine represents a physical machine that is expected to be discovered at a site, with hardware identifiers and metadata.  Note: BMC credentials (username/password) are only accepted during creation and updates but are not returned in responses.
 type ExpectedMachine struct {
 	// Unique identifier for the Expected Machine
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// ID of the site the Expected Machine belongs to
-	SiteId *string `json:"siteId,omitempty"`
+	SiteId string `json:"siteId"`
+	// Summary of the Site, present when requested through includeRelation
+	Site *SiteSummary `json:"site,omitempty"`
 	// MAC address of the Expected Machine's BMC (Baseboard Management Controller)
-	BmcMacAddress *string `json:"bmcMacAddress,omitempty" validate:"regexp=^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$"`
+	BmcMacAddress string `json:"bmcMacAddress" validate:"regexp=^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$"`
 	// Serial number of the Expected Machine's chassis
-	ChassisSerialNumber *string `json:"chassisSerialNumber,omitempty"`
+	ChassisSerialNumber string `json:"chassisSerialNumber"`
 	// Serial numbers of the Expected Machine's fallback DPUs (Data Processing Units)
-	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers,omitempty"`
+	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers"`
 	// Expected host NIC declarations in their configured order
-	Interfaces []ExpectedMachineInterface `json:"interfaces,omitempty"`
+	Interfaces []ExpectedMachineInterface `json:"interfaces"`
 	// Stored SKU ID for this Expected Machine, or null when no association is stored. The ID can belong to another Site, including when inventory synchronization imports an entry configured directly in Core.
-	SkuId NullableString `json:"skuId,omitempty"`
+	SkuId NullableString `json:"skuId"`
 	// SKU information included when `includeRelation=Sku` is specified and the associated SKU belongs to this Expected Machine's Site. For an association to another Site's SKU, REST omits `sku` and returns the stored `skuId`.
 	Sku *Sku `json:"sku,omitempty"`
 	// Stored Machine ID for this Expected Machine, or null when no association is stored. The ID can belong to another Site.
-	MachineId NullableString `json:"machineId,omitempty"`
+	MachineId NullableString `json:"machineId"`
 	// Machine information included when `includeRelation=Machine` is specified and the associated Machine is found at this Expected Machine's Site. For an association to another Site's Machine, REST omits `machine` and returns the stored `machineId`.
 	Machine *MachineSummary `json:"machine,omitempty"`
 	// Optional rack identifier for this component
-	RackId NullableString `json:"rackId,omitempty"`
+	RackId NullableString `json:"rackId"`
 	// Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC.
-	BmcIpAddress NullableString `json:"bmcIpAddress,omitempty"`
+	BmcIpAddress NullableString `json:"bmcIpAddress"`
 	// Display name for this component
-	Name NullableString `json:"name,omitempty"`
+	Name NullableString `json:"name"`
 	// Manufacturer of this component
-	Manufacturer NullableString `json:"manufacturer,omitempty"`
+	Manufacturer NullableString `json:"manufacturer"`
 	// Model of this component
-	Model NullableString `json:"model,omitempty"`
+	Model NullableString `json:"model"`
 	// Description of this component
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// Optional server name advertised to connected switches in LLDP responses and used for cable validation.
-	ServerName NullableString `json:"serverName,omitempty"`
+	ServerName NullableString `json:"serverName"`
 	// Slot ID within the rack
-	SlotId NullableInt32 `json:"slotId,omitempty"`
+	SlotId NullableInt32 `json:"slotId"`
 	// Tray index within the rack
-	TrayIdx NullableInt32 `json:"trayIdx,omitempty"`
+	TrayIdx NullableInt32 `json:"trayIdx"`
 	// Host ID within the tray
-	HostId NullableInt32 `json:"hostId,omitempty"`
+	HostId NullableInt32 `json:"hostId"`
 	// When true, this host is eligible for DPF-based provisioning. Returns the effective setting: true when no value is configured. An explicitly configured false value is returned as false.
-	IsDpfEnabled *bool `json:"isDpfEnabled,omitempty"`
+	IsDpfEnabled bool `json:"isDpfEnabled"`
 	// Effective per-host DPU policy. `Inherit` uses the site-wide DPU policy and is shown when no policy is set. `Nic` operates installed DPUs as plain NICs. `Ignore` does not configure or attach DPU hardware. Separate from `isDpfEnabled`, which controls DPF provisioning eligibility.
-	DpuPolicy *string `json:"dpuPolicy,omitempty"`
+	DpuPolicy string `json:"dpuPolicy"`
 	// Whether Site Explorer keeps this BMC's factory-default credentials instead of rotating them when it first stores credentials for the BMC. This is the stored setting, not the current credential state: if it changed to true after rotation, NICo still holds the rotated password. Returns false when no value is stored, as for Expected Machines created before this field existed.
-	RetainBmcCredentials *bool `json:"retainBmcCredentials,omitempty"`
+	RetainBmcCredentials bool `json:"retainBmcCredentials"`
 	// User-defined key-value pairs for organizing and categorizing Expected Machines
-	Labels map[string]string `json:"labels,omitempty"`
+	Labels map[string]string `json:"labels"`
 	// Optional per-host lifecycle profile
 	HostLifecycleProfile *HostLifecycleProfile `json:"hostLifecycleProfile,omitempty"`
 	// ISO 8601 datetime when the Expected Machine was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// ISO 8601 datetime when the Expected Machine was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
+
+type _ExpectedMachine ExpectedMachine
 
 // NewExpectedMachine instantiates a new ExpectedMachine object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedMachine() *ExpectedMachine {
+func NewExpectedMachine(id string, siteId string, bmcMacAddress string, chassisSerialNumber string, fallbackDPUSerialNumbers []string, interfaces []ExpectedMachineInterface, skuId NullableString, machineId NullableString, rackId NullableString, bmcIpAddress NullableString, name NullableString, manufacturer NullableString, model NullableString, description NullableString, serverName NullableString, slotId NullableInt32, trayIdx NullableInt32, hostId NullableInt32, isDpfEnabled bool, dpuPolicy string, retainBmcCredentials bool, labels map[string]string, created time.Time, updated time.Time) *ExpectedMachine {
 	this := ExpectedMachine{}
+	this.Id = id
+	this.SiteId = siteId
+	this.BmcMacAddress = bmcMacAddress
+	this.ChassisSerialNumber = chassisSerialNumber
+	this.FallbackDPUSerialNumbers = fallbackDPUSerialNumbers
+	this.Interfaces = interfaces
+	this.SkuId = skuId
+	this.MachineId = machineId
+	this.RackId = rackId
+	this.BmcIpAddress = bmcIpAddress
+	this.Name = name
+	this.Manufacturer = manufacturer
+	this.Model = model
+	this.Description = description
+	this.ServerName = serverName
+	this.SlotId = slotId
+	this.TrayIdx = trayIdx
+	this.HostId = hostId
+	this.IsDpfEnabled = isDpfEnabled
+	this.DpuPolicy = dpuPolicy
+	this.RetainBmcCredentials = retainBmcCredentials
+	this.Labels = labels
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -96,208 +126,194 @@ func NewExpectedMachineWithDefaults() *ExpectedMachine {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *ExpectedMachine) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *ExpectedMachine) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetSiteId returns the SiteId field value if set, zero value otherwise.
+// GetSiteId returns the SiteId field value
 func (o *ExpectedMachine) GetSiteId() string {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.SiteId
+
+	return o.SiteId
 }
 
-// GetSiteIdOk returns a tuple with the SiteId field value if set, nil otherwise
+// GetSiteIdOk returns a tuple with the SiteId field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetSiteIdOk() (*string, bool) {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SiteId, true
+	return &o.SiteId, true
 }
 
-// HasSiteId returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasSiteId() bool {
-	if o != nil && !IsNil(o.SiteId) {
+// SetSiteId sets field value
+func (o *ExpectedMachine) SetSiteId(v string) {
+	o.SiteId = v
+}
+
+// GetSite returns the Site field value if set, zero value otherwise.
+func (o *ExpectedMachine) GetSite() SiteSummary {
+	if o == nil || IsNil(o.Site) {
+		var ret SiteSummary
+		return ret
+	}
+	return *o.Site
+}
+
+// GetSiteOk returns a tuple with the Site field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedMachine) GetSiteOk() (*SiteSummary, bool) {
+	if o == nil || IsNil(o.Site) {
+		return nil, false
+	}
+	return o.Site, true
+}
+
+// HasSite returns a boolean if a field has been set.
+func (o *ExpectedMachine) HasSite() bool {
+	if o != nil && !IsNil(o.Site) {
 		return true
 	}
 
 	return false
 }
 
-// SetSiteId gets a reference to the given string and assigns it to the SiteId field.
-func (o *ExpectedMachine) SetSiteId(v string) {
-	o.SiteId = &v
+// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+func (o *ExpectedMachine) SetSite(v SiteSummary) {
+	o.Site = &v
 }
 
-// GetBmcMacAddress returns the BmcMacAddress field value if set, zero value otherwise.
+// GetBmcMacAddress returns the BmcMacAddress field value
 func (o *ExpectedMachine) GetBmcMacAddress() string {
-	if o == nil || IsNil(o.BmcMacAddress) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.BmcMacAddress
+
+	return o.BmcMacAddress
 }
 
-// GetBmcMacAddressOk returns a tuple with the BmcMacAddress field value if set, nil otherwise
+// GetBmcMacAddressOk returns a tuple with the BmcMacAddress field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetBmcMacAddressOk() (*string, bool) {
-	if o == nil || IsNil(o.BmcMacAddress) {
+	if o == nil {
 		return nil, false
 	}
-	return o.BmcMacAddress, true
+	return &o.BmcMacAddress, true
 }
 
-// HasBmcMacAddress returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasBmcMacAddress() bool {
-	if o != nil && !IsNil(o.BmcMacAddress) {
-		return true
-	}
-
-	return false
-}
-
-// SetBmcMacAddress gets a reference to the given string and assigns it to the BmcMacAddress field.
+// SetBmcMacAddress sets field value
 func (o *ExpectedMachine) SetBmcMacAddress(v string) {
-	o.BmcMacAddress = &v
+	o.BmcMacAddress = v
 }
 
-// GetChassisSerialNumber returns the ChassisSerialNumber field value if set, zero value otherwise.
+// GetChassisSerialNumber returns the ChassisSerialNumber field value
 func (o *ExpectedMachine) GetChassisSerialNumber() string {
-	if o == nil || IsNil(o.ChassisSerialNumber) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.ChassisSerialNumber
+
+	return o.ChassisSerialNumber
 }
 
-// GetChassisSerialNumberOk returns a tuple with the ChassisSerialNumber field value if set, nil otherwise
+// GetChassisSerialNumberOk returns a tuple with the ChassisSerialNumber field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetChassisSerialNumberOk() (*string, bool) {
-	if o == nil || IsNil(o.ChassisSerialNumber) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ChassisSerialNumber, true
+	return &o.ChassisSerialNumber, true
 }
 
-// HasChassisSerialNumber returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasChassisSerialNumber() bool {
-	if o != nil && !IsNil(o.ChassisSerialNumber) {
-		return true
-	}
-
-	return false
-}
-
-// SetChassisSerialNumber gets a reference to the given string and assigns it to the ChassisSerialNumber field.
+// SetChassisSerialNumber sets field value
 func (o *ExpectedMachine) SetChassisSerialNumber(v string) {
-	o.ChassisSerialNumber = &v
+	o.ChassisSerialNumber = v
 }
 
-// GetFallbackDPUSerialNumbers returns the FallbackDPUSerialNumbers field value if set, zero value otherwise.
+// GetFallbackDPUSerialNumbers returns the FallbackDPUSerialNumbers field value
 func (o *ExpectedMachine) GetFallbackDPUSerialNumbers() []string {
-	if o == nil || IsNil(o.FallbackDPUSerialNumbers) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.FallbackDPUSerialNumbers
 }
 
-// GetFallbackDPUSerialNumbersOk returns a tuple with the FallbackDPUSerialNumbers field value if set, nil otherwise
+// GetFallbackDPUSerialNumbersOk returns a tuple with the FallbackDPUSerialNumbers field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetFallbackDPUSerialNumbersOk() ([]string, bool) {
-	if o == nil || IsNil(o.FallbackDPUSerialNumbers) {
+	if o == nil {
 		return nil, false
 	}
 	return o.FallbackDPUSerialNumbers, true
 }
 
-// HasFallbackDPUSerialNumbers returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasFallbackDPUSerialNumbers() bool {
-	if o != nil && !IsNil(o.FallbackDPUSerialNumbers) {
-		return true
-	}
-
-	return false
-}
-
-// SetFallbackDPUSerialNumbers gets a reference to the given []string and assigns it to the FallbackDPUSerialNumbers field.
+// SetFallbackDPUSerialNumbers sets field value
 func (o *ExpectedMachine) SetFallbackDPUSerialNumbers(v []string) {
 	o.FallbackDPUSerialNumbers = v
 }
 
-// GetInterfaces returns the Interfaces field value if set, zero value otherwise.
+// GetInterfaces returns the Interfaces field value
 func (o *ExpectedMachine) GetInterfaces() []ExpectedMachineInterface {
-	if o == nil || IsNil(o.Interfaces) {
+	if o == nil {
 		var ret []ExpectedMachineInterface
 		return ret
 	}
+
 	return o.Interfaces
 }
 
-// GetInterfacesOk returns a tuple with the Interfaces field value if set, nil otherwise
+// GetInterfacesOk returns a tuple with the Interfaces field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetInterfacesOk() ([]ExpectedMachineInterface, bool) {
-	if o == nil || IsNil(o.Interfaces) {
+	if o == nil {
 		return nil, false
 	}
 	return o.Interfaces, true
 }
 
-// HasInterfaces returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasInterfaces() bool {
-	if o != nil && !IsNil(o.Interfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetInterfaces gets a reference to the given []ExpectedMachineInterface and assigns it to the Interfaces field.
+// SetInterfaces sets field value
 func (o *ExpectedMachine) SetInterfaces(v []ExpectedMachineInterface) {
 	o.Interfaces = v
 }
 
-// GetSkuId returns the SkuId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSkuId returns the SkuId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetSkuId() string {
-	if o == nil || IsNil(o.SkuId.Get()) {
+	if o == nil || o.SkuId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SkuId.Get()
 }
 
-// GetSkuIdOk returns a tuple with the SkuId field value if set, nil otherwise
+// GetSkuIdOk returns a tuple with the SkuId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetSkuIdOk() (*string, bool) {
@@ -307,28 +323,9 @@ func (o *ExpectedMachine) GetSkuIdOk() (*string, bool) {
 	return o.SkuId.Get(), o.SkuId.IsSet()
 }
 
-// HasSkuId returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasSkuId() bool {
-	if o != nil && o.SkuId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSkuId gets a reference to the given NullableString and assigns it to the SkuId field.
+// SetSkuId sets field value
 func (o *ExpectedMachine) SetSkuId(v string) {
 	o.SkuId.Set(&v)
-}
-
-// SetSkuIdNil sets the value for SkuId to be an explicit nil
-func (o *ExpectedMachine) SetSkuIdNil() {
-	o.SkuId.Set(nil)
-}
-
-// UnsetSkuId ensures that no value is present for SkuId, not even an explicit nil
-func (o *ExpectedMachine) UnsetSkuId() {
-	o.SkuId.Unset()
 }
 
 // GetSku returns the Sku field value if set, zero value otherwise.
@@ -363,16 +360,18 @@ func (o *ExpectedMachine) SetSku(v Sku) {
 	o.Sku = &v
 }
 
-// GetMachineId returns the MachineId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMachineId returns the MachineId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetMachineId() string {
-	if o == nil || IsNil(o.MachineId.Get()) {
+	if o == nil || o.MachineId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MachineId.Get()
 }
 
-// GetMachineIdOk returns a tuple with the MachineId field value if set, nil otherwise
+// GetMachineIdOk returns a tuple with the MachineId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetMachineIdOk() (*string, bool) {
@@ -382,28 +381,9 @@ func (o *ExpectedMachine) GetMachineIdOk() (*string, bool) {
 	return o.MachineId.Get(), o.MachineId.IsSet()
 }
 
-// HasMachineId returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasMachineId() bool {
-	if o != nil && o.MachineId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMachineId gets a reference to the given NullableString and assigns it to the MachineId field.
+// SetMachineId sets field value
 func (o *ExpectedMachine) SetMachineId(v string) {
 	o.MachineId.Set(&v)
-}
-
-// SetMachineIdNil sets the value for MachineId to be an explicit nil
-func (o *ExpectedMachine) SetMachineIdNil() {
-	o.MachineId.Set(nil)
-}
-
-// UnsetMachineId ensures that no value is present for MachineId, not even an explicit nil
-func (o *ExpectedMachine) UnsetMachineId() {
-	o.MachineId.Unset()
 }
 
 // GetMachine returns the Machine field value if set, zero value otherwise.
@@ -438,16 +418,18 @@ func (o *ExpectedMachine) SetMachine(v MachineSummary) {
 	o.Machine = &v
 }
 
-// GetRackId returns the RackId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRackId returns the RackId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetRackId() string {
-	if o == nil || IsNil(o.RackId.Get()) {
+	if o == nil || o.RackId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.RackId.Get()
 }
 
-// GetRackIdOk returns a tuple with the RackId field value if set, nil otherwise
+// GetRackIdOk returns a tuple with the RackId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetRackIdOk() (*string, bool) {
@@ -457,40 +439,23 @@ func (o *ExpectedMachine) GetRackIdOk() (*string, bool) {
 	return o.RackId.Get(), o.RackId.IsSet()
 }
 
-// HasRackId returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasRackId() bool {
-	if o != nil && o.RackId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRackId gets a reference to the given NullableString and assigns it to the RackId field.
+// SetRackId sets field value
 func (o *ExpectedMachine) SetRackId(v string) {
 	o.RackId.Set(&v)
 }
 
-// SetRackIdNil sets the value for RackId to be an explicit nil
-func (o *ExpectedMachine) SetRackIdNil() {
-	o.RackId.Set(nil)
-}
-
-// UnsetRackId ensures that no value is present for RackId, not even an explicit nil
-func (o *ExpectedMachine) UnsetRackId() {
-	o.RackId.Unset()
-}
-
-// GetBmcIpAddress returns the BmcIpAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBmcIpAddress returns the BmcIpAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetBmcIpAddress() string {
-	if o == nil || IsNil(o.BmcIpAddress.Get()) {
+	if o == nil || o.BmcIpAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BmcIpAddress.Get()
 }
 
-// GetBmcIpAddressOk returns a tuple with the BmcIpAddress field value if set, nil otherwise
+// GetBmcIpAddressOk returns a tuple with the BmcIpAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetBmcIpAddressOk() (*string, bool) {
@@ -500,40 +465,23 @@ func (o *ExpectedMachine) GetBmcIpAddressOk() (*string, bool) {
 	return o.BmcIpAddress.Get(), o.BmcIpAddress.IsSet()
 }
 
-// HasBmcIpAddress returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasBmcIpAddress() bool {
-	if o != nil && o.BmcIpAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBmcIpAddress gets a reference to the given NullableString and assigns it to the BmcIpAddress field.
+// SetBmcIpAddress sets field value
 func (o *ExpectedMachine) SetBmcIpAddress(v string) {
 	o.BmcIpAddress.Set(&v)
 }
 
-// SetBmcIpAddressNil sets the value for BmcIpAddress to be an explicit nil
-func (o *ExpectedMachine) SetBmcIpAddressNil() {
-	o.BmcIpAddress.Set(nil)
-}
-
-// UnsetBmcIpAddress ensures that no value is present for BmcIpAddress, not even an explicit nil
-func (o *ExpectedMachine) UnsetBmcIpAddress() {
-	o.BmcIpAddress.Unset()
-}
-
-// GetName returns the Name field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetName returns the Name field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetName() string {
-	if o == nil || IsNil(o.Name.Get()) {
+	if o == nil || o.Name.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Name.Get()
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetNameOk() (*string, bool) {
@@ -543,40 +491,23 @@ func (o *ExpectedMachine) GetNameOk() (*string, bool) {
 	return o.Name.Get(), o.Name.IsSet()
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasName() bool {
-	if o != nil && o.Name.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given NullableString and assigns it to the Name field.
+// SetName sets field value
 func (o *ExpectedMachine) SetName(v string) {
 	o.Name.Set(&v)
 }
 
-// SetNameNil sets the value for Name to be an explicit nil
-func (o *ExpectedMachine) SetNameNil() {
-	o.Name.Set(nil)
-}
-
-// UnsetName ensures that no value is present for Name, not even an explicit nil
-func (o *ExpectedMachine) UnsetName() {
-	o.Name.Unset()
-}
-
-// GetManufacturer returns the Manufacturer field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetManufacturer returns the Manufacturer field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetManufacturer() string {
-	if o == nil || IsNil(o.Manufacturer.Get()) {
+	if o == nil || o.Manufacturer.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Manufacturer.Get()
 }
 
-// GetManufacturerOk returns a tuple with the Manufacturer field value if set, nil otherwise
+// GetManufacturerOk returns a tuple with the Manufacturer field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetManufacturerOk() (*string, bool) {
@@ -586,40 +517,23 @@ func (o *ExpectedMachine) GetManufacturerOk() (*string, bool) {
 	return o.Manufacturer.Get(), o.Manufacturer.IsSet()
 }
 
-// HasManufacturer returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasManufacturer() bool {
-	if o != nil && o.Manufacturer.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetManufacturer gets a reference to the given NullableString and assigns it to the Manufacturer field.
+// SetManufacturer sets field value
 func (o *ExpectedMachine) SetManufacturer(v string) {
 	o.Manufacturer.Set(&v)
 }
 
-// SetManufacturerNil sets the value for Manufacturer to be an explicit nil
-func (o *ExpectedMachine) SetManufacturerNil() {
-	o.Manufacturer.Set(nil)
-}
-
-// UnsetManufacturer ensures that no value is present for Manufacturer, not even an explicit nil
-func (o *ExpectedMachine) UnsetManufacturer() {
-	o.Manufacturer.Unset()
-}
-
-// GetModel returns the Model field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetModel returns the Model field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetModel() string {
-	if o == nil || IsNil(o.Model.Get()) {
+	if o == nil || o.Model.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Model.Get()
 }
 
-// GetModelOk returns a tuple with the Model field value if set, nil otherwise
+// GetModelOk returns a tuple with the Model field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetModelOk() (*string, bool) {
@@ -629,40 +543,23 @@ func (o *ExpectedMachine) GetModelOk() (*string, bool) {
 	return o.Model.Get(), o.Model.IsSet()
 }
 
-// HasModel returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasModel() bool {
-	if o != nil && o.Model.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetModel gets a reference to the given NullableString and assigns it to the Model field.
+// SetModel sets field value
 func (o *ExpectedMachine) SetModel(v string) {
 	o.Model.Set(&v)
 }
 
-// SetModelNil sets the value for Model to be an explicit nil
-func (o *ExpectedMachine) SetModelNil() {
-	o.Model.Set(nil)
-}
-
-// UnsetModel ensures that no value is present for Model, not even an explicit nil
-func (o *ExpectedMachine) UnsetModel() {
-	o.Model.Unset()
-}
-
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetDescriptionOk() (*string, bool) {
@@ -672,40 +569,23 @@ func (o *ExpectedMachine) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *ExpectedMachine) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *ExpectedMachine) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *ExpectedMachine) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetServerName returns the ServerName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetServerName returns the ServerName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedMachine) GetServerName() string {
-	if o == nil || IsNil(o.ServerName.Get()) {
+	if o == nil || o.ServerName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ServerName.Get()
 }
 
-// GetServerNameOk returns a tuple with the ServerName field value if set, nil otherwise
+// GetServerNameOk returns a tuple with the ServerName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetServerNameOk() (*string, bool) {
@@ -715,40 +595,23 @@ func (o *ExpectedMachine) GetServerNameOk() (*string, bool) {
 	return o.ServerName.Get(), o.ServerName.IsSet()
 }
 
-// HasServerName returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasServerName() bool {
-	if o != nil && o.ServerName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetServerName gets a reference to the given NullableString and assigns it to the ServerName field.
+// SetServerName sets field value
 func (o *ExpectedMachine) SetServerName(v string) {
 	o.ServerName.Set(&v)
 }
 
-// SetServerNameNil sets the value for ServerName to be an explicit nil
-func (o *ExpectedMachine) SetServerNameNil() {
-	o.ServerName.Set(nil)
-}
-
-// UnsetServerName ensures that no value is present for ServerName, not even an explicit nil
-func (o *ExpectedMachine) UnsetServerName() {
-	o.ServerName.Unset()
-}
-
-// GetSlotId returns the SlotId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSlotId returns the SlotId field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *ExpectedMachine) GetSlotId() int32 {
-	if o == nil || IsNil(o.SlotId.Get()) {
+	if o == nil || o.SlotId.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.SlotId.Get()
 }
 
-// GetSlotIdOk returns a tuple with the SlotId field value if set, nil otherwise
+// GetSlotIdOk returns a tuple with the SlotId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetSlotIdOk() (*int32, bool) {
@@ -758,40 +621,23 @@ func (o *ExpectedMachine) GetSlotIdOk() (*int32, bool) {
 	return o.SlotId.Get(), o.SlotId.IsSet()
 }
 
-// HasSlotId returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasSlotId() bool {
-	if o != nil && o.SlotId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSlotId gets a reference to the given NullableInt32 and assigns it to the SlotId field.
+// SetSlotId sets field value
 func (o *ExpectedMachine) SetSlotId(v int32) {
 	o.SlotId.Set(&v)
 }
 
-// SetSlotIdNil sets the value for SlotId to be an explicit nil
-func (o *ExpectedMachine) SetSlotIdNil() {
-	o.SlotId.Set(nil)
-}
-
-// UnsetSlotId ensures that no value is present for SlotId, not even an explicit nil
-func (o *ExpectedMachine) UnsetSlotId() {
-	o.SlotId.Unset()
-}
-
-// GetTrayIdx returns the TrayIdx field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTrayIdx returns the TrayIdx field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *ExpectedMachine) GetTrayIdx() int32 {
-	if o == nil || IsNil(o.TrayIdx.Get()) {
+	if o == nil || o.TrayIdx.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.TrayIdx.Get()
 }
 
-// GetTrayIdxOk returns a tuple with the TrayIdx field value if set, nil otherwise
+// GetTrayIdxOk returns a tuple with the TrayIdx field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetTrayIdxOk() (*int32, bool) {
@@ -801,40 +647,23 @@ func (o *ExpectedMachine) GetTrayIdxOk() (*int32, bool) {
 	return o.TrayIdx.Get(), o.TrayIdx.IsSet()
 }
 
-// HasTrayIdx returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasTrayIdx() bool {
-	if o != nil && o.TrayIdx.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTrayIdx gets a reference to the given NullableInt32 and assigns it to the TrayIdx field.
+// SetTrayIdx sets field value
 func (o *ExpectedMachine) SetTrayIdx(v int32) {
 	o.TrayIdx.Set(&v)
 }
 
-// SetTrayIdxNil sets the value for TrayIdx to be an explicit nil
-func (o *ExpectedMachine) SetTrayIdxNil() {
-	o.TrayIdx.Set(nil)
-}
-
-// UnsetTrayIdx ensures that no value is present for TrayIdx, not even an explicit nil
-func (o *ExpectedMachine) UnsetTrayIdx() {
-	o.TrayIdx.Unset()
-}
-
-// GetHostId returns the HostId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetHostId returns the HostId field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *ExpectedMachine) GetHostId() int32 {
-	if o == nil || IsNil(o.HostId.Get()) {
+	if o == nil || o.HostId.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.HostId.Get()
 }
 
-// GetHostIdOk returns a tuple with the HostId field value if set, nil otherwise
+// GetHostIdOk returns a tuple with the HostId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedMachine) GetHostIdOk() (*int32, bool) {
@@ -844,154 +673,103 @@ func (o *ExpectedMachine) GetHostIdOk() (*int32, bool) {
 	return o.HostId.Get(), o.HostId.IsSet()
 }
 
-// HasHostId returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasHostId() bool {
-	if o != nil && o.HostId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetHostId gets a reference to the given NullableInt32 and assigns it to the HostId field.
+// SetHostId sets field value
 func (o *ExpectedMachine) SetHostId(v int32) {
 	o.HostId.Set(&v)
 }
 
-// SetHostIdNil sets the value for HostId to be an explicit nil
-func (o *ExpectedMachine) SetHostIdNil() {
-	o.HostId.Set(nil)
-}
-
-// UnsetHostId ensures that no value is present for HostId, not even an explicit nil
-func (o *ExpectedMachine) UnsetHostId() {
-	o.HostId.Unset()
-}
-
-// GetIsDpfEnabled returns the IsDpfEnabled field value if set, zero value otherwise.
+// GetIsDpfEnabled returns the IsDpfEnabled field value
 func (o *ExpectedMachine) GetIsDpfEnabled() bool {
-	if o == nil || IsNil(o.IsDpfEnabled) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.IsDpfEnabled
+
+	return o.IsDpfEnabled
 }
 
-// GetIsDpfEnabledOk returns a tuple with the IsDpfEnabled field value if set, nil otherwise
+// GetIsDpfEnabledOk returns a tuple with the IsDpfEnabled field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetIsDpfEnabledOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsDpfEnabled) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsDpfEnabled, true
+	return &o.IsDpfEnabled, true
 }
 
-// HasIsDpfEnabled returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasIsDpfEnabled() bool {
-	if o != nil && !IsNil(o.IsDpfEnabled) {
-		return true
-	}
-
-	return false
-}
-
-// SetIsDpfEnabled gets a reference to the given bool and assigns it to the IsDpfEnabled field.
+// SetIsDpfEnabled sets field value
 func (o *ExpectedMachine) SetIsDpfEnabled(v bool) {
-	o.IsDpfEnabled = &v
+	o.IsDpfEnabled = v
 }
 
-// GetDpuPolicy returns the DpuPolicy field value if set, zero value otherwise.
+// GetDpuPolicy returns the DpuPolicy field value
 func (o *ExpectedMachine) GetDpuPolicy() string {
-	if o == nil || IsNil(o.DpuPolicy) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.DpuPolicy
+
+	return o.DpuPolicy
 }
 
-// GetDpuPolicyOk returns a tuple with the DpuPolicy field value if set, nil otherwise
+// GetDpuPolicyOk returns a tuple with the DpuPolicy field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetDpuPolicyOk() (*string, bool) {
-	if o == nil || IsNil(o.DpuPolicy) {
+	if o == nil {
 		return nil, false
 	}
-	return o.DpuPolicy, true
+	return &o.DpuPolicy, true
 }
 
-// HasDpuPolicy returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasDpuPolicy() bool {
-	if o != nil && !IsNil(o.DpuPolicy) {
-		return true
-	}
-
-	return false
-}
-
-// SetDpuPolicy gets a reference to the given string and assigns it to the DpuPolicy field.
+// SetDpuPolicy sets field value
 func (o *ExpectedMachine) SetDpuPolicy(v string) {
-	o.DpuPolicy = &v
+	o.DpuPolicy = v
 }
 
-// GetRetainBmcCredentials returns the RetainBmcCredentials field value if set, zero value otherwise.
+// GetRetainBmcCredentials returns the RetainBmcCredentials field value
 func (o *ExpectedMachine) GetRetainBmcCredentials() bool {
-	if o == nil || IsNil(o.RetainBmcCredentials) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.RetainBmcCredentials
+
+	return o.RetainBmcCredentials
 }
 
-// GetRetainBmcCredentialsOk returns a tuple with the RetainBmcCredentials field value if set, nil otherwise
+// GetRetainBmcCredentialsOk returns a tuple with the RetainBmcCredentials field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetRetainBmcCredentialsOk() (*bool, bool) {
-	if o == nil || IsNil(o.RetainBmcCredentials) {
+	if o == nil {
 		return nil, false
 	}
-	return o.RetainBmcCredentials, true
+	return &o.RetainBmcCredentials, true
 }
 
-// HasRetainBmcCredentials returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasRetainBmcCredentials() bool {
-	if o != nil && !IsNil(o.RetainBmcCredentials) {
-		return true
-	}
-
-	return false
-}
-
-// SetRetainBmcCredentials gets a reference to the given bool and assigns it to the RetainBmcCredentials field.
+// SetRetainBmcCredentials sets field value
 func (o *ExpectedMachine) SetRetainBmcCredentials(v bool) {
-	o.RetainBmcCredentials = &v
+	o.RetainBmcCredentials = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value
 func (o *ExpectedMachine) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
+
 	return o.Labels
 }
 
-// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// GetLabelsOk returns a tuple with the Labels field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetLabelsOk() (map[string]string, bool) {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
 }
 
-// HasLabels returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasLabels() bool {
-	if o != nil && !IsNil(o.Labels) {
-		return true
-	}
-
-	return false
-}
-
-// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+// SetLabels sets field value
 func (o *ExpectedMachine) SetLabels(v map[string]string) {
 	o.Labels = v
 }
@@ -1028,68 +806,52 @@ func (o *ExpectedMachine) SetHostLifecycleProfile(v HostLifecycleProfile) {
 	o.HostLifecycleProfile = &v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *ExpectedMachine) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *ExpectedMachine) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *ExpectedMachine) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedMachine) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *ExpectedMachine) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *ExpectedMachine) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o ExpectedMachine) MarshalJSON() ([]byte, error) {
@@ -1102,88 +864,126 @@ func (o ExpectedMachine) MarshalJSON() ([]byte, error) {
 
 func (o ExpectedMachine) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
+	toSerialize["id"] = o.Id
+	toSerialize["siteId"] = o.SiteId
+	if !IsNil(o.Site) {
+		toSerialize["site"] = o.Site
 	}
-	if !IsNil(o.SiteId) {
-		toSerialize["siteId"] = o.SiteId
-	}
-	if !IsNil(o.BmcMacAddress) {
-		toSerialize["bmcMacAddress"] = o.BmcMacAddress
-	}
-	if !IsNil(o.ChassisSerialNumber) {
-		toSerialize["chassisSerialNumber"] = o.ChassisSerialNumber
-	}
-	if !IsNil(o.FallbackDPUSerialNumbers) {
-		toSerialize["fallbackDPUSerialNumbers"] = o.FallbackDPUSerialNumbers
-	}
-	if !IsNil(o.Interfaces) {
-		toSerialize["interfaces"] = o.Interfaces
-	}
-	if o.SkuId.IsSet() {
-		toSerialize["skuId"] = o.SkuId.Get()
-	}
+	toSerialize["bmcMacAddress"] = o.BmcMacAddress
+	toSerialize["chassisSerialNumber"] = o.ChassisSerialNumber
+	toSerialize["fallbackDPUSerialNumbers"] = o.FallbackDPUSerialNumbers
+	toSerialize["interfaces"] = o.Interfaces
+	toSerialize["skuId"] = o.SkuId.Get()
 	if !IsNil(o.Sku) {
 		toSerialize["sku"] = o.Sku
 	}
-	if o.MachineId.IsSet() {
-		toSerialize["machineId"] = o.MachineId.Get()
-	}
+	toSerialize["machineId"] = o.MachineId.Get()
 	if !IsNil(o.Machine) {
 		toSerialize["machine"] = o.Machine
 	}
-	if o.RackId.IsSet() {
-		toSerialize["rackId"] = o.RackId.Get()
-	}
-	if o.BmcIpAddress.IsSet() {
-		toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
-	}
-	if o.Name.IsSet() {
-		toSerialize["name"] = o.Name.Get()
-	}
-	if o.Manufacturer.IsSet() {
-		toSerialize["manufacturer"] = o.Manufacturer.Get()
-	}
-	if o.Model.IsSet() {
-		toSerialize["model"] = o.Model.Get()
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.ServerName.IsSet() {
-		toSerialize["serverName"] = o.ServerName.Get()
-	}
-	if o.SlotId.IsSet() {
-		toSerialize["slotId"] = o.SlotId.Get()
-	}
-	if o.TrayIdx.IsSet() {
-		toSerialize["trayIdx"] = o.TrayIdx.Get()
-	}
-	if o.HostId.IsSet() {
-		toSerialize["hostId"] = o.HostId.Get()
-	}
-	if !IsNil(o.IsDpfEnabled) {
-		toSerialize["isDpfEnabled"] = o.IsDpfEnabled
-	}
-	if !IsNil(o.DpuPolicy) {
-		toSerialize["dpuPolicy"] = o.DpuPolicy
-	}
-	if !IsNil(o.RetainBmcCredentials) {
-		toSerialize["retainBmcCredentials"] = o.RetainBmcCredentials
-	}
-	if !IsNil(o.Labels) {
-		toSerialize["labels"] = o.Labels
-	}
+	toSerialize["rackId"] = o.RackId.Get()
+	toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
+	toSerialize["name"] = o.Name.Get()
+	toSerialize["manufacturer"] = o.Manufacturer.Get()
+	toSerialize["model"] = o.Model.Get()
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["serverName"] = o.ServerName.Get()
+	toSerialize["slotId"] = o.SlotId.Get()
+	toSerialize["trayIdx"] = o.TrayIdx.Get()
+	toSerialize["hostId"] = o.HostId.Get()
+	toSerialize["isDpfEnabled"] = o.IsDpfEnabled
+	toSerialize["dpuPolicy"] = o.DpuPolicy
+	toSerialize["retainBmcCredentials"] = o.RetainBmcCredentials
+	toSerialize["labels"] = o.Labels
 	if !IsNil(o.HostLifecycleProfile) {
 		toSerialize["hostLifecycleProfile"] = o.HostLifecycleProfile
 	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
+}
+
+func (o *ExpectedMachine) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{
+		"id",
+		"siteId",
+		"bmcMacAddress",
+		"chassisSerialNumber",
+		"fallbackDPUSerialNumbers",
+		"interfaces",
+		"isDpfEnabled",
+		"dpuPolicy",
+		"retainBmcCredentials",
+		"labels",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["skuId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "skuId")
+	}
+	if _, exists := allProperties["machineId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "machineId")
+	}
+	if _, exists := allProperties["rackId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "rackId")
+	}
+	if _, exists := allProperties["bmcIpAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bmcIpAddress")
+	}
+	if _, exists := allProperties["name"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "name")
+	}
+	if _, exists := allProperties["manufacturer"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "manufacturer")
+	}
+	if _, exists := allProperties["model"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "model")
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["serverName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serverName")
+	}
+	if _, exists := allProperties["slotId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "slotId")
+	}
+	if _, exists := allProperties["trayIdx"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "trayIdx")
+	}
+	if _, exists := allProperties["hostId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "hostId")
+	}
+
+	varExpectedMachine := _ExpectedMachine{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExpectedMachine)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedMachine(varExpectedMachine)
+
+	return err
 }
 
 type NullableExpectedMachine struct {

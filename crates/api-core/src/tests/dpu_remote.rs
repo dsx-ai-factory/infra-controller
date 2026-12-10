@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
-use carbide_instrument::testing::{CapturedLog, MetricsCapture, capture_logs_async};
+use carbide_instrument::testing::{CapturedLog, MetricsCapture, capture_logs_on_current_thread};
 use carbide_resource_pool::{
     PoolDefinitionSource, ResourcePoolBackendError, ResourcePoolRegistry, ResourcePoolRegistryError,
 };
@@ -245,8 +245,14 @@ async fn remote_dpu_asn_preparation_propagates_owning_cancellation(
         let machine_id = "fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80".parse()?;
         let cancel = CancellationToken::new();
         fixture.provider.allocate_pause.pause_next.store(true, Ordering::SeqCst);
-        let mut preparation = Box::pin(PreparedDpuAsn::prepare(&fixture.env.pool,
-            &fixture.env.api.resource_pool_registry, &fixture.env.common_pools, machine_id, &cancel));
+        let mut preparation = Box::pin(PreparedDpuAsn::prepare(
+            &fixture.env.api.instrumentation,
+            &fixture.env.pool,
+            &fixture.env.api.resource_pool_registry,
+            &fixture.env.common_pools,
+            machine_id,
+            &cancel,
+        ));
         tokio::select! {
             result = &mut preparation => panic!("ASN preparation passed the provider gate: {}", result.is_ok()),
             result = wait_for_preparation(&fixture.provider.allocate_pause) => result?,
@@ -281,6 +287,7 @@ async fn remote_dpu_asn_failed_preparation_remains_cancellable(
         .reject_allocate_call
         .store(1, Ordering::SeqCst);
     let prepared = PreparedDpuAsn::prepare(
+        &fixture.env.api.instrumentation,
         &fixture.env.pool,
         &fixture.env.api.resource_pool_registry,
         &fixture.env.common_pools,
@@ -402,6 +409,7 @@ async fn remote_dpu_asn_workers_reuse_the_assignment_after_a_lost_reply(
             .execute(&fixture.env.pool)
             .await?;
         let owned = PreparedDpuAsn::prepare(
+            &fixture.env.api.instrumentation,
             &fixture.env.pool,
             &fixture.env.api.resource_pool_registry,
             &fixture.env.common_pools,
@@ -491,7 +499,7 @@ async fn remote_dpu_asn_failure_is_nonfatal_until_backfill_after_cleanup(
             .reject_allocate_call
             .store(1, Ordering::SeqCst);
         let creator = creator(&fixture);
-        let (result, logs) = capture_logs_async(creator.create_managed_host(
+        let (result, logs) = capture_discovery_logs(creator.create_managed_host(
             &inputs.explored,
             &mut inputs.host_report,
             Some(&inputs.expected),
@@ -595,6 +603,7 @@ async fn remote_dpu_asn_attachment_avoids_blocking_cancels_its_provider_reservat
         .await?;
     let machine_id = "fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80".parse()?;
     let prepared = PreparedDpuAsn::prepare(
+        &fixture.env.api.instrumentation,
         &fixture.env.pool,
         &fixture.env.api.resource_pool_registry,
         &fixture.env.common_pools,
@@ -647,6 +656,7 @@ async fn remote_dpu_asn_attachment_avoids_blocking_cancels_its_provider_reservat
     db::machine::force_cleanup(&mut txn, &machine_id).await?;
     txn.commit().await?;
     let prepared = PreparedDpuAsn::prepare(
+        &fixture.env.api.instrumentation,
         &fixture.env.pool,
         &fixture.env.api.resource_pool_registry,
         &fixture.env.common_pools,
@@ -746,6 +756,7 @@ async fn integrated_dpu_asn_creation_retries_a_busy_group(database: PgPool) -> e
     // Hold the host while creating its DPU, so attachment must retry before
     // allocating anything or allowing the new machine to commit.
     let prepared = PreparedDpuAsn::prepare(
+        &env.api.instrumentation,
         &env.pool,
         &env.api.resource_pool_registry,
         &env.common_pools,
@@ -797,6 +808,7 @@ async fn integrated_dpu_asn_creation_retries_a_busy_group(database: PgPool) -> e
     // A fresh attempt after contention clears must commit the ASN and its
     // matching native pool reservation together.
     let retry = PreparedDpuAsn::prepare(
+        &env.api.instrumentation,
         &env.pool,
         &env.api.resource_pool_registry,
         &env.common_pools,
@@ -856,9 +868,9 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
         let (fixture, mut inputs) = fixture(database).await?;
         sqlx::query("ALTER TABLE resource_pool_allocations ADD CONSTRAINT reject_fnn_asn CHECK (pool_name != 'fnn-asn')")
             .execute(&fixture.env.pool).await?;
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::for_registry(fixture.env.test_meter.registry());
         let creator = creator(&fixture);
-        let (result, logs) = capture_logs_async(creator.create_managed_host(
+        let (result, logs) = capture_discovery_logs(creator.create_managed_host(
             &inputs.explored,
             &mut inputs.host_report,
             Some(&inputs.expected),
@@ -882,9 +894,8 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
             0
         );
         assert_native_asn_failure(&logs, &metrics, inputs.machine_id, "database");
-        drop(metrics);
 
-        let (result, logs) = capture_logs_async(
+        let (result, logs) = capture_discovery_logs(
             fixture
                 .env
                 .api
@@ -924,8 +935,8 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
         .bind(FNN_ASN)
         .execute(&fixture.env.pool)
         .await?;
-        let metrics = MetricsCapture::start();
-        let (result, logs) = capture_logs_async(
+        let metrics = MetricsCapture::for_registry(fixture.env.test_meter.registry());
+        let (result, logs) = capture_discovery_logs(
             fixture
                 .env
                 .api
@@ -944,7 +955,6 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
             0
         );
         assert_native_asn_failure(&logs, &metrics, inputs.machine_id, "parse");
-        drop(metrics);
 
         // The moved production path must retain the two ordinary inventory labels.
         for (expected_failure, exhausted) in [("exhausted", true), ("configuration", false)] {
@@ -989,8 +999,8 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
                 (stats.auto_assign_free, stats.auto_assign_used),
                 (0, usize::from(exhausted))
             );
-            let metrics = MetricsCapture::start();
-            let (result, logs) = capture_logs_async(
+            let metrics = MetricsCapture::for_registry(fixture.env.test_meter.registry());
+            let (result, logs) = capture_discovery_logs(
                 fixture
                     .env
                     .api
@@ -1003,7 +1013,6 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
                 None
             );
             assert_native_asn_failure(&logs, &metrics, inputs.machine_id, expected_failure);
-            drop(metrics);
             assert_eq!(
                 db::resource_pool::stats(&fixture.env.pool, FNN_ASN)
                     .await?
@@ -1016,9 +1025,18 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
     .await
 }
 
+// Discovery spawns lock keepers that can outlive the capture. Collect events
+// without registering spans that those tasks might later close.
+async fn capture_discovery_logs<F: Future>(future: F) -> (F::Output, Vec<CapturedLog>) {
+    let (guard, read_logs) = capture_logs_on_current_thread();
+    let result = future.await;
+    drop(guard);
+    (result, read_logs())
+}
+
 fn assert_native_asn_failure(
     logs: &[CapturedLog],
-    metrics: &MetricsCapture,
+    metrics: &carbide_instrument::testing::RegistryMetricsCapture,
     machine_id: MachineId,
     expected_failure: &str,
 ) {
@@ -1146,6 +1164,7 @@ async fn remote_dpu_asn_pending_deletion_and_stale_absence_keep_exact_cleanup(
         // Without its provider runtime, preparation must reject that authority.
         let unresolved = ResourcePoolRegistry::default();
         let error = PreparedDpuAsn::prepare(
+            &fixture.env.api.instrumentation,
             &fixture.env.pool,
             &unresolved,
             &fixture.env.common_pools,
@@ -1223,6 +1242,7 @@ async fn remote_dpu_asn_pending_deletion_and_stale_absence_keep_exact_cleanup(
         // Capture absence before a complete create/delete lifetime. A newer
         // loopback plan for that absent ID must not validate the older ASN plan.
         let asn = PreparedDpuAsn::prepare(
+            &fixture.env.api.instrumentation,
             &fixture.env.pool,
             &fixture.env.api.resource_pool_registry,
             &fixture.env.common_pools,
@@ -1441,6 +1461,7 @@ async fn remote_dpu_asn_backfill_continues_and_skips_absent_rows(
         });
         ids.sort();
         let first = PreparedDpuAsn::prepare(
+            &fixture.env.api.instrumentation,
             &fixture.env.pool,
             &fixture.env.api.resource_pool_registry,
             &fixture.env.common_pools,
@@ -1673,6 +1694,7 @@ async fn remote_dpu_asn_cleans_sibling_after_fatal_preparation(
     for value in loopbacks {
         assert_eq!(
             db::resource_pool::release(
+                &fixture.env.api.instrumentation,
                 loopback_pool,
                 &mut txn,
                 value,
@@ -1943,6 +1965,7 @@ async fn integrated_dpu_preparation_has_no_provider_reservation(
     .await?;
     assert!(!prepared.has_provider_reservation());
     let asn = PreparedDpuAsn::prepare(
+        &env.api.instrumentation,
         &env.pool,
         &env.api.resource_pool_registry,
         &env.common_pools,
@@ -2110,7 +2133,7 @@ async fn remote_dpu_discovery_and_site_repair_reuse_a_lost_reply(
         // Keep a machine present without its loopback, so the finder negative
         // below depends on Pending ownership being excluded, not row absence.
         let mut txn = fixture.env.pool.txn_begin().await?;
-        db::machine::create(&mut txn, Some(&fixture.env.common_pools), &inputs.machine_id,
+        db::machine::create(&mut txn, Some((&fixture.env.common_pools, &fixture.env.api.instrumentation)), &inputs.machine_id,
             ManagedHostState::Created, None, CURRENT_STATE_MODEL_VERSION).await?;
         txn.commit().await?;
         fixture.provider.allocate_pause.pause_next.store(true, Ordering::SeqCst);
@@ -2335,7 +2358,7 @@ async fn remote_dpu_deletion_during_preparation_preserves_replacement(
         // Start with an existing row but no IPv4 loopback, so preparation
         // captures this lifetime before leaving the database for provider I/O.
         let mut txn = fixture.env.pool.txn_begin().await?;
-        db::machine::create(&mut txn, Some(&fixture.env.common_pools), &inputs.machine_id,
+        db::machine::create(&mut txn, Some((&fixture.env.common_pools, &fixture.env.api.instrumentation)), &inputs.machine_id,
             ManagedHostState::Created, None, CURRENT_STATE_MODEL_VERSION).await?;
         let original_identity = db::machine::MachineCreationIdentity::capture(txn.as_mut(), &inputs.machine_id).await?;
         txn.commit().await?;
@@ -2397,7 +2420,7 @@ async fn remote_dpu_discovery_rechecks_host_link_after_preparation(
         let mut txn = fixture.env.pool.txn_begin().await?;
         let host_interface = db::machine_interface::find_one(&mut *txn, host_interface_id).await?;
         db::machine::get_or_create(
-            &mut txn, Some(&fixture.env.common_pools), &host_id, &host_interface,
+            &mut txn, Some((&fixture.env.common_pools, &fixture.env.api.instrumentation)), &host_id, &host_interface,
         ).await?;
         txn.commit().await?;
         assert!(db::machine_interface::mac_address_has_machine(&fixture.env.pool, host_mac).await?);
@@ -2738,6 +2761,7 @@ async fn remote_dpu_asn_lookup_stops_pool_wait(database: PgPool) -> eyre::Result
         let cancel = CancellationToken::new();
         let mut preparation = Box::pin(async {
             PreparedDpuAsn::prepare(
+                &fixture.env.api.instrumentation,
                 &single,
                 &fixture.env.api.resource_pool_registry,
                 &fixture.env.common_pools,

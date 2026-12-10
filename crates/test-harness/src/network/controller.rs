@@ -52,6 +52,7 @@ impl TestNetworkController {
             .processor_id(processor_id)
             .services(
                 NetworkSegmentStateHandlerServices {
+                    instrumentation: api.instrumentation().clone(),
                     db_pool: api.database_connection.clone(),
                     resource_pool_registry: Arc::new(api.resource_pool_registry().clone()),
                 }

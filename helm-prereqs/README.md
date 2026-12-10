@@ -66,7 +66,7 @@ helm-prereqs/
 │   ├── nico-core-20k-hosts.yaml   # NICo Core values for the 1,112-rack (20,016-host) machine-a-tron fleet
 │   ├── machine-a-tron*.yaml     # machine-a-tron chart values: Override Mode and the scale profiles
 │   ├── nico-rest.yaml           # NICo REST deployment values (Keycloak config)
-│   ├── nico-site-agent.yaml     # Site-agent deployment values (DB config, gRPC settings)
+│   ├── nico-site-agent.yaml     # Site Agent deployment values (gRPC, Temporal, and bootstrap)
 │   └── metallb-config.yaml     # MetalLB IP pools, BGP peers, and advertisements
 ├── templates/                  # nico-prereqs Helm chart templates (PKI, ESO, PostgreSQL)
 ├── operators/                  # Raw manifests and operator values (local-path, MetalLB, Contour/Envoy, cert-manager, Vault, ESO)
@@ -82,9 +82,10 @@ config it edits.
 
 1. **Pick your IP plan.** Carve out two CIDR blocks reachable from the
    provisioning network: an *external* pool for `nico-api` and an *internal*
-   pool for `nico-dhcp`, `nico-dns`, `nico-pxe`, `nico-ntp`, `nico-ssh-console-rs`.
-   Reserve specific VIPs from those blocks for each service plus one per
-   `nico-ntp` / `nico-dns` replica.
+   pool for `nico-dhcp`, `nico-dns`, `nico-pxe`, and `nico-ssh-console-rs`.
+   Reserve VIPs for enabled external Services, including each `nico-dns` replica.
+   Reserve NTP VIPs only when using the bundled external NTP Services, with
+   addresses for each configured replica and address family.
    → `values/metallb-config.yaml` IPAddressPool blocks.
 2. **Wire MetalLB to your network.** Set per-node `BGPPeer` ASNs / addresses
    (BGP mode), or switch to `L2Advertisement` for non-BGP environments.
@@ -93,18 +94,29 @@ config it edits.
    `nico-api.siteConfig.nicoApiSiteConfig`: sitename, initial_domain_name,
    site_fabric_prefixes, deny_prefixes, pools, networks.
    → `values.yaml` and `values/nico-core.yaml`.
-4. **Pin per-service VIPs into nico-core.** Each chart's
-   `externalService.annotations.metallb.universe.tf/loadBalancerIPs` (or
-   `perPodAnnotations` for `nico-ntp` / `nico-dns`) must match a VIP from the
-   pools you carved out in step 1.
+4. **Pin per-service VIPs into nico-core.** For enabled external Services,
+   each chart's `externalService.annotations.metallb.universe.tf/loadBalancerIPs`
+   (or `perPodAnnotations` for `nico-ntp` / `nico-dns`) must use VIPs from the
+   pools in step 1. Assign NTP VIPs only when using the bundled external NTP
+   Services. Site NTP server addresses do not need MetalLB reservations.
    → `values/nico-core.yaml`.
 5. **Set the DHCP hook parameters.** Under `nico-dhcp.config.kea.hookParameters`,
    set `nameservers` to the VIP of Unbound or another recursive resolver that
    resolves site, infrastructure, and external names. Do not use a `nico-dns`
-   VIP; it serves authoritative zones only. Set `ntpServer` and
-   `provisioningServer` to their corresponding NTP and PXE Service VIPs from
-   step 4. Replace the chart placeholders with addresses reachable from the
-   DPU network.
+   VIP; it serves authoritative zones only. For the Kea DHCPv4 NTP fallback,
+   set `ntpServer` to comma-separated reachable IPv4 site NTP addresses or
+   the bundled NTP Service's IPv4 VIPs from step 4. Kea uses this list for
+   option 42 when `siteConfig.ntp_servers` is empty. If you use only site NTP
+   servers, set `nico-ntp.externalService.enabled: false` to skip the bundled
+   LoadBalancer Services, or set `nico-ntp.enabled: false` to skip the chart.
+   Reserve and assign NTP VIPs only when using the bundled external Services.
+   In step 6, point `carbide-ntp.forge` at reachable site NTP addresses or the
+   assigned bundled VIPs for each DPU-local DHCP fallback family you use:
+   A records for IPv4 and AAAA records for IPv6.
+   Set `provisioningServer` to the PXE Service VIP from step 4. Replace the
+   chart placeholders with addresses reachable from the DPU network.
+   Refer to [Configure NTP for DHCP Clients](../docs/provisioning/ip-and-network-configuration.md#configure-ntp-for-dhcp-clients)
+   for the separate Kea DHCPv6 and DPU-local DHCP settings.
    → `values/nico-core.yaml`.
 6. **Decide how the `.forge` compatibility zone is served.** Built-in unbound
    (enable in `values/nico-core.yaml`) or your external DNS. Required for
@@ -351,9 +363,9 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 | `siteConfig.[networks.<underlay>]` | `[networks.RNO1-M04-D04-IPMITOR-01]` | **Yes** | One block per underlay data-plane L3 segment to create at startup, with `type = "underlay"` and the same field requirements. Rename the block to match your site segment name. Add additional blocks for each underlay segment. |
 | `nico-api / nico-dhcp / nico-pxe / nico-ssh-console-rs .externalService.annotations.metallb.universe.tf/loadBalancerIPs` | example IPs | **Yes** | Single MetalLB VIP per service. Must be inside the matching IPAddressPool from `metallb-config.yaml` (external pool for `nico-api`, internal pool for the rest). |
 | `nico-dns.externalService.perPodAnnotations` | 2-element example list | **Yes** | Each list entry supplies annotations for one replica's UDP and TCP Services. Use VIPs from matching MetalLB pools. Refer to [`nico-dns` External Services](../docs/configuration/dns.md#nico-dns-external-services) for IPv6-only and dual-stack values, defaults, and primary-family restrictions. |
-| `nico-ntp.externalService.perPodAnnotations` | 3-element example list | **Yes** | `nico-ntp` is a StatefulSet — one MetalLB VIP per replica (3 by default). List entry `[0]` goes on the LB Service for pod `nico-ntp-0`, `[1]` on `nico-ntp-1`, etc. These VIPs are what DPUs sync clocks against. |
+| `nico-ntp.externalService.perPodAnnotations` | 3-element example list | When using bundled external NTP Services | Assign MetalLB VIPs to each configured replica (three by default). List entry `[0]` applies to the LoadBalancer Service for pod `nico-ntp-0`. For IPv6-only or dual-stack Services, refer to `ipFamilyPolicy` and `ipFamilies` in the [NTP chart values](../helm/charts/nico-ntp/values.yaml). On an IPv4-default cluster, the default Service has an IPv4 VIP; dual-stack Services can have one VIP in each family. |
 | `nico-dhcp.config.kea.hookParameters.nameservers` | `"REPLACE_WITH_NICO_DNS_VIP"` (chart default) | **Yes** | Comma-separated IPv4 addresses advertised to DHCP clients as DNS resolvers in option 6. The placeholder name and chart comment refer to `nico-dns`, but this setting requires a recursive resolver. Set it to the VIP of Unbound or another recursive resolver that can resolve site, infrastructure, and external names. Do not use a `nico-dns` VIP, which serves authoritative zones only. |
-| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | **Yes** | Comma-separated IPs advertised to DHCP clients as their NTP servers. Must include one `nico-ntp.externalService.perPodAnnotations` VIP per configured replica. |
+| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | When Kea serves DHCPv4 and `siteConfig.ntp_servers` is empty | Comma-separated reachable IPv4 NTP addresses for option 42. Use site NTP servers or one assigned IPv4 VIP per bundled external replica. Clients must be able to reach the addresses on UDP port 123. When `siteConfig.ntp_servers` supplies IPv4 NTP addresses, you can set `ntpServer: ""`. |
 | `nico-dhcp.config.kea.hookParameters.provisioningServer` | `"REPLACE_WITH_NICO_PXE_VIP"` (chart default) | **Yes** | IP advertised as the PXE / provisioning server. Must be the `nico-pxe` VIP. |
 | `nico-api.extraVolumes` / `nico-api.extraVolumeMounts` | omitted | No | Extra Pod volumes and `nico-api` container mounts, such as the Secret holding the KMIP client TLS material. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
 
@@ -367,14 +379,14 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 
 ### `values/nico-site-agent.yaml`
 
+The Site Agent requires no direct PostgreSQL connection or database credentials.
+
 | Key | Default | Must change? | Description |
 |-----|---------|-------------|-------------|
-| `envConfig.DB_ADDR` | `"nico-pg-cluster.postgres.svc.cluster.local"` | For prod | PostgreSQL host address |
-| `envConfig.DB_DATABASE` | `"nico_rest"` | For prod | Database name |
 | `envConfig.DEV_MODE` | `"true"` | For prod | Set to `"false"` in production |
-| `envConfig.NICO_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
-| `CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
-| `TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
+| `envConfig.CORE_GRPC_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
+| `envConfig.CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
+| `envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
 
 ### `values/metallb-config.yaml`
 
@@ -1259,7 +1271,7 @@ NICo Core                  (../helm - nico-core.yaml values)
   ├── nico-bmc-proxy        (Deployment - authenticating Redfish proxy)
   ├── nico-dhcp             (Deployment - Kea DHCP, advertises hook params to DPUs)
   ├── nico-dns              (StatefulSet - authoritative DNS, per-pod LB VIPs)
-  ├── nico-hardware-health  (Deployment - hardware health collector)
+  ├── nico-hardware-health  (Deployment, or StatefulSet with shards - hardware health collector)
   ├── nico-ntp              (StatefulSet - chrony, per-pod LB VIPs, on by default)
   ├── nico-pxe              (Deployment - HTTP PXE boot)
   ├── nico-ssh-console-rs   (Deployment - SSH console proxy)
@@ -1865,8 +1877,8 @@ handful of legacy hostnames in the `.forge` zone:
 |---|---|---|---|
 | `carbide-api.forge` | 443 | DPU agents, CLI, PXE, DHCP — gRPC/TLS to NICo API | `nico-api` external VIP |
 | `carbide-pxe.forge` | 80 | DPU agents (hardcoded in agent binary) — HTTP boot artifacts | `nico-pxe` VIP |
-| `carbide-static-pxe.forge` | 80 | Host PXE loader (hardcoded in boot images) | `nico-pxe` VIP |
-| `carbide-ntp.forge` | 123 | DPU agents (hardcoded in agent binary) — NTP/UDP | `nico-ntp` VIPs (one per replica) |
+| `carbide-static-pxe.forge` | 80 | Scout loader and update checker fallback; refer to [Static Boot Asset Server](../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) | `nico-pxe` VIP |
+| `carbide-ntp.forge` | 123 | DPU-local DHCP NTP fallback | Reachable site NTP addresses or assigned bundled NTP VIPs: A records for IPv4 and AAAA records for IPv6, for each fallback family in use |
 | `unbound.forge` | 53 | DPUs (distributed via DHCP option 6) — DNS | unbound VIP |
 | `otel-receiver.forge` | 443 | otel-collector sidecars — gRPC/TLS | otel receiver VIP |
 | `socks.forge` | 1888 | DPU extension services (hardcoded in agent binary) | socks VIP |
@@ -1880,9 +1892,12 @@ responsible for resolving them. Two ways to do that:
 
 1. In `values/nico-core.yaml`, enable the `unbound` block and uncomment the
    `localData:` example. Each entry takes a `name` and an `addresses` list —
-   fill the addresses with the VIPs you've already assigned to the
-   corresponding service above (those live in the same file under each
-   chart's `externalService.annotations.metallb.universe.tf/loadBalancerIPs`).
+   use the assigned bundled service VIPs for those services. For
+   `carbide-ntp.forge`, use reachable site NTP addresses or assigned bundled
+   NTP VIPs for each DPU-local fallback family in use. IPv4 addresses render
+   as A records and IPv6 addresses as AAAA records. Bundled service VIPs
+   must match their `loadBalancerIPs` annotations; site NTP addresses need
+   not match an annotation.
 2. Assign an IPv4 MetalLB VIP to unbound itself and advertise it through
    DHCP option 6. Add it as another `externalService` entry the same way.
    IPv6 resolver addresses use DHCPv6 option 23 instead. For IPv6-only or
@@ -1897,12 +1912,17 @@ responsible for resolving them. Two ways to do that:
 ### Option B — external DNS
 
 If your site already has DNS infrastructure for the OOB management network,
-serve the `.forge` zone there. Point each hostname at the corresponding
-MetalLB VIP in `values/nico-core.yaml`. The cluster has no opinion on which
-DNS server provides the records; only that the DPUs can resolve them.
+serve the `.forge` zone there. Point service hostnames at their assigned
+bundled VIPs in `values/nico-core.yaml`. For `carbide-ntp.forge`, use reachable
+site NTP addresses or assigned bundled NTP VIPs: A records for the DPU-local
+IPv4 fallback and AAAA records for the DPU-local IPv6 fallback, for each
+family in use. The cluster has no opinion on which DNS server provides the
+records; only that the DPUs can resolve them.
 
-Without one of these in place, DPU bring-up will hang on PXE / NTP / API
-lookups even though every cluster-side helm chart shows healthy.
+The stock DPU agent resolves `carbide-pxe.forge` at startup. Its default API
+hostname is `carbide-api.forge`. If the `carbide-ntp.forge` lookup fails,
+the agent logs the error and continues startup. Its local DHCP server then has no NTP
+addresses from DNS. It can still advertise IPv4 addresses from `siteConfig.ntp_servers`.
 
 ### TLS cert SAN coverage (paired with the DNS records above)
 

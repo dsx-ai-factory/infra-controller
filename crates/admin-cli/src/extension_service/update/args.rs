@@ -63,7 +63,7 @@ pub(crate) struct Args {
         long,
         value_enum,
         help = "Submit one service interface requirement for a demand-driven DPF Helm chart",
-        long_help = "Submit the complete service interface requirement for a demand-driven DPF Helm chart. Pass the stored family to keep it. Changing the family requires that no active or terminating attachment references the registration. Use either this option or --clear-service-vpc. Omit both to read and resubmit the stored requirement. An accepted Helm definition update with an IPv6 requirement waits in Updating while IPv6 registration reconciliation is unavailable. Use extension-service show to check the Lifecycle Reason."
+        long_help = "Submit the complete service interface requirement for a demand-driven DPF Helm chart. Pass the stored family to keep it. Changing the family requires that no active or terminating attachment references the registration. Use either this option or --clear-service-vpc. Omit both to read and resubmit the stored requirement. An accepted Helm definition update with an IPv4 or IPv6 requirement reconciles asynchronously through DPF. Changing to a family disabled on every supported deployment retires the prior DPUService and waits in Updating until the family is enabled. Use extension-service show to check the Lifecycle Reason."
     )]
     pub(super) service_vpc_family: Option<ServiceVpcAddressFamily>,
 

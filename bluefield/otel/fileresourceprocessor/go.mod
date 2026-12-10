@@ -1,6 +1,6 @@
 module fileresourceprocessor
 
-go 1.27.3
+go 1.27.4
 
 require (
 	go.opentelemetry.io/collector/component v1.61.0

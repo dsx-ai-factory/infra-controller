@@ -224,6 +224,49 @@ pub async fn mark_device_rotating_to_version(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// Stage the prepared key in the handout transaction. A competing rotation may
+/// already hold the credential. Keep its stage and let Scout retry a stale batch.
+pub async fn try_stage_lockdown_ikm(
+    conn: &mut PgConnection,
+    mac: MacAddress,
+    version: i32,
+    allow_new_stage: impl FnOnce(Option<i32>) -> bool,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT current_version, rotating_to_version FROM device_credential_rotation
+                 WHERE device_mac=$1 AND credential_type='lockdown_ikm' FOR UPDATE NOWAIT";
+    let current: Option<(Option<i32>, Option<i32>)> = sqlx::query_as(query)
+        .bind(mac)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    match current {
+        Some((_, Some(staged))) => Ok(staged == version),
+        _ if !allow_new_stage(current.and_then(|(confirmed, _)| confirmed)) => Ok(false),
+        Some((_, None)) => {
+            mark_device_rotating_to_version(
+                conn,
+                mac,
+                CredentialRotationType::LockdownIkm,
+                version,
+            )
+            .await?;
+            Ok(true)
+        }
+        None => {
+            // First lock. If another writer just inserted a row, retry from its state.
+            let query = "INSERT INTO device_credential_rotation (device_mac, credential_type, rotating_to_version)
+                         VALUES ($1, 'lockdown_ikm', $2) ON CONFLICT (device_mac, credential_type) DO NOTHING";
+            let result = sqlx::query(query)
+                .bind(mac)
+                .bind(version)
+                .execute(conn)
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+            Ok(result.rows_affected() == 1)
+        }
+    }
+}
+
 /// `NoStagedCredentialRotation` means the device row is missing or has no
 /// `rotating_to_version` to promote. Both cases share the caller's fallback
 /// policy; this does not describe the hardware's credential state.

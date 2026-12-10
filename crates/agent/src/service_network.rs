@@ -406,8 +406,11 @@ fn validate_service_interface_fields(
 }
 
 /// Parses a canonical point-to-point prefix into the HBN address and the existing exact DHCP
-/// reservation model so both consumers agree on base+0 and base+1.
-fn parse_service_link(link_prefix: &str) -> eyre::Result<(IpNetwork, ServiceLink)> {
+/// reservation model so DHCP, HBN, and static IPAM agree on base+0 and base+1.
+///
+/// # Arguments
+/// * `link_prefix` - Canonical /31 or /127 allocated by Core for one service endpoint.
+pub(super) fn parse_service_link(link_prefix: &str) -> eyre::Result<(IpNetwork, ServiceLink)> {
     let prefix = link_prefix
         .parse::<IpNetwork>()
         .wrap_err_with(|| format!("invalid service link prefix {link_prefix}"))?;

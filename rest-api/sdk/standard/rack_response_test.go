@@ -11,7 +11,7 @@ import (
 )
 
 func TestRack_UnmarshalJSON(t *testing.T) {
-	const payload = `{"operationStatus":"Unknown","operationStatusDetails":null,"health":null,"nvLinkDomainIds":[],"taskStats":{"pendingTaskCount":0,"activeTaskCount":0}}`
+	const payload = `{"id":"rack-1","name":"Rack 1","manufacturer":"NVIDIA","model":"GB200","serialNumber":"SN-1","description":"","operationStatus":"Unknown","operationStatusDetails":null,"health":null,"nvLinkDomainIds":[],"taskStats":{"pendingTaskCount":0,"activeTaskCount":0}}`
 	tests := []struct {
 		name    string
 		missing string

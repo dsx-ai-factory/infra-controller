@@ -14,8 +14,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use carbide_uuid::rack::RackId;
 use mac_address::MacAddress;
@@ -24,7 +25,25 @@ use model::expected_machine::ExpectedMachine;
 use model::expected_power_shelf::ExpectedPowerShelf;
 use model::expected_switch::ExpectedSwitch;
 use model::machine::MachineInterfaceSnapshot;
+use model::network_segment::NetworkSegmentType;
 use model::site_explorer::ExploredEndpoint;
+use sqlx::PgPool;
+
+use crate::errors::SiteExplorerResult;
+use crate::expected_inventory::ExpectedInventory;
+use crate::{
+    should_scan_host_inband_interface_for_redfish, should_scan_underlay_interface_for_redfish,
+};
+
+/// Measurements collected while loading and building the endpoint index.
+pub(crate) struct LoadMetrics {
+    pub(crate) load_duration: Duration,
+    pub(crate) interface_load_duration: Duration,
+    pub(crate) build_index_duration: Duration,
+    pub(crate) explored_endpoint_count: usize,
+    pub(crate) scannable_interface_count: usize,
+    pub(crate) missing_expected_machine_count: usize,
+}
 
 /// An index into explored endpoints, allowing looking up expected endpoints by their MAC address,
 /// and by the IP address of the explored endpoint, if one was found.
@@ -32,6 +51,7 @@ pub struct ExploredEndpointIndex {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
     explored_endpoints: HashMap<IpAddr, ExploredEndpoint>,
     expected: HashMap<MacAddress, ExpectedEntity>,
+    expected_bmc_macs: HashSet<MacAddress>,
 
     // 2-level index: Look up the IpAddr to get the MacAddress, then look that up to get the actual data.
     underlay_interfaces_addr_index: HashMap<IpAddr, MacAddress>,
@@ -41,7 +61,150 @@ pub struct ExploredEndpointIndex {
 }
 
 impl ExploredEndpointIndex {
-    pub fn builder(
+    /// Loads explored endpoints and scannable interfaces after reservation preallocation.
+    pub(crate) async fn load(
+        database_connection: &PgPool,
+        expected: ExpectedInventory,
+    ) -> SiteExplorerResult<(Self, LoadMetrics)> {
+        let load_start = Instant::now();
+
+        let underlay_segments = db::network_segment::list_segment_ids(
+            database_connection,
+            Some(NetworkSegmentType::Underlay),
+        )
+        .await?;
+        // A BMC that shares the host network is preallocated on a HostInband segment so scan
+        // those too, but only for BMC interfaces. The host in-band NIC also DHCPs onto a
+        // HostInband segment with no machine_id and must never be treated as a Redfish endpoint.
+        let host_inband_segments = db::network_segment::list_segment_ids(
+            database_connection,
+            Some(NetworkSegmentType::HostInband),
+        )
+        .await?;
+        let explored_endpoints = db::explored_endpoints::find_all(database_connection).await?;
+        let load_duration = load_start.elapsed();
+        let explored_endpoint_count = explored_endpoints.len();
+
+        let expected_count = expected.machines.len();
+        let expected_host_bmc_macs = expected
+            .machines
+            .iter()
+            .map(|machine| machine.bmc_mac_address)
+            .collect::<HashSet<_>>();
+        let expected_bmc_macs = expected
+            .machines
+            .iter()
+            .map(|machine| machine.bmc_mac_address)
+            // A DpuBmc interface is the Redfish endpoint of a DPU declared on
+            // its host.
+            .chain(
+                expected
+                    .machines
+                    .iter()
+                    .flat_map(|machine| &machine.data.interfaces)
+                    .filter(|interface| {
+                        interface.role == model::expected_machine::ExpectedInterfaceRole::DpuBmc
+                    })
+                    .filter_map(|interface| interface.mac_address),
+            )
+            .chain(
+                expected
+                    .switches
+                    .iter()
+                    .map(|switch| switch.bmc_mac_address),
+            )
+            .chain(
+                expected
+                    .power_shelves
+                    .iter()
+                    .map(|power_shelf| power_shelf.bmc_mac_address),
+            )
+            .collect::<HashSet<_>>();
+        let expected_non_redfish_interface_macs = expected
+            .machines
+            .iter()
+            .flat_map(|machine| &machine.data.interfaces)
+            .filter(|interface| {
+                // Both declarations identify the OS/admin MAC, including when
+                // only loopback intent is supplied. Redfish uses DpuBmc.
+                matches!(
+                    interface.role,
+                    model::expected_machine::ExpectedInterfaceRole::DpuOs
+                        | model::expected_machine::ExpectedInterfaceRole::DpuLoopback
+                )
+            })
+            .filter_map(|interface| interface.mac_address)
+            .chain(
+                expected
+                    .switches
+                    .iter()
+                    .flat_map(|switch| switch.nvos_mac_addresses()),
+            )
+            // An explicit BMC identity wins if legacy data assigns the same
+            // MAC address to both a BMC and an OS interface.
+            .filter(|mac_address| !expected_bmc_macs.contains(mac_address))
+            .collect::<HashSet<_>>();
+
+        // Tenant and Admin segments are never Redfish discovery networks. The
+        // Underlay may contain DPU OS and switch NVOS data interfaces, so keep
+        // their explicit MACs out of the scan unless a MAC is also an expected
+        // BMC identity. Host remains the compatibility default for legacy
+        // ExpectedMachine entries, and DPU BMC interfaces remain eligible.
+        //
+        // Load interfaces after allocation reconciliation so this iteration
+        // also sees newly-created fixed reservations.
+        let interface_load_start = Instant::now();
+        let interfaces = db::machine_interface::find_all(database_connection).await?;
+        let interface_load_duration = interface_load_start.elapsed();
+
+        let build_index_start = Instant::now();
+        let scannable_interfaces: Vec<MachineInterfaceSnapshot> = interfaces
+            .into_iter()
+            .filter(|iface| {
+                let underlay = underlay_segments.contains(&iface.segment_id)
+                    && should_scan_underlay_interface_for_redfish(
+                        iface,
+                        &expected_non_redfish_interface_macs,
+                    );
+                // Host data interfaces also DHCP on HostInband. Only scan BMC
+                // rows plus an anonymous row at an ExpectedMachine BMC identity,
+                // which covers historical rows that were left typed as Data.
+                let host_inband = host_inband_segments.contains(&iface.segment_id)
+                    && should_scan_host_inband_interface_for_redfish(
+                        iface,
+                        &expected_host_bmc_macs,
+                    );
+                underlay || host_inband
+            })
+            .collect();
+        let scannable_interface_count = scannable_interfaces.len();
+
+        // Start an index of all scannable interfaces, expected machines, expected power shelves, and expected switches.
+        let index = ExploredEndpointIndex::builder(explored_endpoints, scannable_interfaces)
+            .with_expected_machines(expected.machines)
+            .with_expected_switches(expected.switches)
+            .with_expected_power_shelves(expected.power_shelves)
+            .build_with_expected_bmc_macs(expected_bmc_macs);
+        let build_index_duration = build_index_start.elapsed();
+
+        // Record the difference between the total expected machine count and
+        // the number of expected machines we've actually "seen."
+        let missing_expected_machine_count =
+            expected_count - index.all_matched_expected_machines().len();
+        Ok((
+            index,
+            LoadMetrics {
+                load_duration,
+                interface_load_duration,
+                build_index_duration,
+                explored_endpoint_count,
+                scannable_interface_count,
+                missing_expected_machine_count,
+            },
+        ))
+    }
+
+    fn builder(
         explored_endpoints: Vec<ExploredEndpoint>,
         explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>,
     ) -> ExploredEndpointIndexBuilder {
@@ -56,6 +219,11 @@ impl ExploredEndpointIndex {
     /// Get a HashMap of expected entities, indexed by their MAC address
     pub fn expected(&self) -> &HashMap<MacAddress, ExpectedEntity> {
         &self.expected
+    }
+
+    /// All declared BMC MACs, including DPU BMC interfaces declared on expected machines.
+    pub(crate) fn expected_bmc_macs(&self) -> &HashSet<MacAddress> {
+        &self.expected_bmc_macs
     }
 
     /// Get the underlay interface from `explored_underlay_interfaces` with the given address.
@@ -166,7 +334,7 @@ impl ExploredEndpointIndex {
 /// ExploredEndpointIndex, which is only available after moving (consuming) the builder via
 /// .build(). This is to prevent strange ordering bugs if we try to insert more data after reading
 /// values out of it.
-pub struct ExploredEndpointIndexBuilder {
+struct ExploredEndpointIndexBuilder {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
     explored_endpoints: HashMap<IpAddr, ExploredEndpoint>,
     expected: HashMap<MacAddress, ExpectedEntity>,
@@ -179,7 +347,7 @@ pub struct ExploredEndpointIndexBuilder {
 }
 
 impl ExploredEndpointIndexBuilder {
-    pub fn new(
+    fn new(
         explored_endpoints: Vec<ExploredEndpoint>,
         explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>,
     ) -> Self {
@@ -213,7 +381,7 @@ impl ExploredEndpointIndexBuilder {
         }
     }
 
-    pub fn with_expected_power_shelves(mut self, shelves: Vec<ExpectedPowerShelf>) -> Self {
+    fn with_expected_power_shelves(mut self, shelves: Vec<ExpectedPowerShelf>) -> Self {
         for shelf in shelves {
             tracing::info!(
                 bmc_mac_address = %shelf.bmc_mac_address,
@@ -240,7 +408,7 @@ impl ExploredEndpointIndexBuilder {
         self
     }
 
-    pub fn with_expected_switches(mut self, switches: Vec<ExpectedSwitch>) -> Self {
+    fn with_expected_switches(mut self, switches: Vec<ExpectedSwitch>) -> Self {
         // Create a mapping of expected switches by IP address and MAC address
         for switch in switches {
             tracing::info!(
@@ -268,7 +436,7 @@ impl ExploredEndpointIndexBuilder {
         self
     }
 
-    pub fn with_expected_machines(mut self, machines: Vec<ExpectedMachine>) -> Self {
+    fn with_expected_machines(mut self, machines: Vec<ExpectedMachine>) -> Self {
         for machine in machines {
             if let Some(iface) = self
                 .explored_underlay_interfaces
@@ -285,11 +453,41 @@ impl ExploredEndpointIndexBuilder {
         self
     }
 
-    pub fn build(self) -> ExploredEndpointIndex {
+    #[cfg(test)]
+    fn build(self) -> ExploredEndpointIndex {
+        let expected_bmc_macs = self
+            .expected
+            .keys()
+            .copied()
+            .chain(
+                self.expected
+                    .values()
+                    .filter_map(|expected| {
+                        if let ExpectedEntity::Machine(machine) = expected {
+                            Some(machine)
+                        } else {
+                            None
+                        }
+                    })
+                    .flat_map(|machine| &machine.data.interfaces)
+                    .filter(|interface| {
+                        interface.role == model::expected_machine::ExpectedInterfaceRole::DpuBmc
+                    })
+                    .filter_map(|interface| interface.mac_address),
+            )
+            .collect();
+        self.build_with_expected_bmc_macs(expected_bmc_macs)
+    }
+
+    fn build_with_expected_bmc_macs(
+        self,
+        expected_bmc_macs: HashSet<MacAddress>,
+    ) -> ExploredEndpointIndex {
         ExploredEndpointIndex {
             explored_underlay_interfaces: self.explored_underlay_interfaces,
             explored_endpoints: self.explored_endpoints,
             expected: self.expected,
+            expected_bmc_macs,
             underlay_interfaces_addr_index: self.underlay_interfaces_addr_index,
             explored_machines_addr_index: self.explored_machines_addr_index,
             explored_power_shelves_addr_index: self.explored_power_shelves_addr_index,
@@ -300,9 +498,52 @@ impl ExploredEndpointIndexBuilder {
 
 #[cfg(test)]
 mod tests {
-    use model::expected_machine::ExpectedMachineData;
+    use model::expected_machine::{ExpectedInterface, ExpectedInterfaceRole, ExpectedMachineData};
 
     use super::*;
+
+    #[test]
+    fn expected_bmc_macs_includes_declared_endpoints_without_interfaces() {
+        let [host, dpu_bmc, dpu_os, dpu_loopback, switch, power_shelf] =
+            [1, 2, 3, 4, 5, 6].map(|suffix| MacAddress::new([0x02, 0, 0, 0, 0, suffix]));
+        let interfaces = [
+            (Some(dpu_bmc), ExpectedInterfaceRole::DpuBmc),
+            (Some(dpu_os), ExpectedInterfaceRole::DpuOs),
+            (Some(dpu_loopback), ExpectedInterfaceRole::DpuLoopback),
+            (Some(host), ExpectedInterfaceRole::DpuOs),
+            (None, ExpectedInterfaceRole::DpuBmc),
+        ]
+        .into_iter()
+        .map(|(mac_address, role)| ExpectedInterface {
+            mac_address,
+            role,
+            ..Default::default()
+        })
+        .collect();
+        let index = ExploredEndpointIndex::builder(Vec::new(), Vec::new())
+            .with_expected_machines(vec![ExpectedMachine {
+                id: None,
+                bmc_mac_address: host,
+                data: ExpectedMachineData {
+                    interfaces,
+                    ..Default::default()
+                },
+            }])
+            .with_expected_switches(vec![ExpectedSwitch {
+                bmc_mac_address: switch,
+                ..Default::default()
+            }])
+            .with_expected_power_shelves(vec![ExpectedPowerShelf {
+                bmc_mac_address: power_shelf,
+                ..Default::default()
+            }])
+            .build();
+
+        assert_eq!(
+            index.expected_bmc_macs(),
+            &HashSet::from([host, dpu_bmc, switch, power_shelf]),
+        );
+    }
 
     /// An expected machine counts toward its rack whether or not an interface
     /// was found for it, a machine without a rack is not counted, and the

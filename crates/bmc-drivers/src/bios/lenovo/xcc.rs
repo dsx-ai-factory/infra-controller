@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosDiff, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx,
-    PlatformError,
+    Bios, BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus, BootInterfaceSelector,
+    DriverOutcome, FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::lenovo::ensure_bios_settings_unlocked;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected, settings};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected, settings};
 use crate::boot_order::lenovo::{NETWORK, first_group, network_group_first};
 use crate::resources::RedfishResourcesExt as _;
 
@@ -46,8 +46,10 @@ const ATTRIBUTES: &[BiosAttribute] = &[
 const INFINITE_BOOT: BiosAttribute =
     BiosAttribute::string("BootModes_InfiniteBootRetry", "Enabled").required();
 
+const TPM_OPERATION: &str = "TrustedComputingGroup_DeviceOperation";
+
 fn tpm_clear() -> BiosSettings {
-    settings([("TrustedComputingGroup_DeviceOperation", json!("Clear"))])
+    settings([(TPM_OPERATION, json!("Clear"))])
 }
 
 /// XCC names CPU virtualization after the CPU vendor.
@@ -78,11 +80,15 @@ fn expected_settings(
     profile: &BiosSettings,
 ) -> Result<BiosSettings, PlatformError> {
     require_virtualization_attribute(current)?;
-    Ok(expected(ATTRIBUTES, current, profile))
+    Ok(expected(ATTRIBUTES, current, profile, &reserved()))
 }
 
 /// The status difference reporting which device group boots first.
 const FIRST_BOOT_GROUP: &str = "boot_first_type";
+
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(exact(ATTRIBUTES).chain([BiosAttributePattern::Exact(TPM_OPERATION)]))
+}
 
 #[async_trait]
 impl<B: Bmc> Bios<B> for XccBios
@@ -91,6 +97,10 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
+    }
+
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
     }
 
     /// Also puts the network device group first so boot order setup, after
@@ -103,10 +113,8 @@ where
     ) -> Result<DriverOutcome, PlatformError> {
         ensure_bios_settings_unlocked(cx).await?;
         let current = cx.current_bios_settings().await?;
-        let mut settings = tpm_clear();
-        settings
-            .attributes
-            .extend(expected_settings(&current, profile)?.attributes);
+        let mut settings = expected_settings(&current, profile)?;
+        settings.attributes.extend(tpm_clear().attributes);
         let staged = cx.stage_bios_attributes(&settings.attributes).await?;
         Ok(staged.merge(network_group_first(cx).await?))
     }

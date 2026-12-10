@@ -24,8 +24,8 @@ var _ MappedNullable = &ExpectedRackGroupMember{}
 
 // ExpectedRackGroupMember External device identity; the case-sensitive tuple (type, manufacturer, id) is unique within a group.
 type ExpectedRackGroupMember struct {
-	// Cartridge index, or null for a legacy member without an index.
-	CartridgeIndex NullableUint32 `json:"cartridgeIndex,omitempty"`
+	// Rack-unit (U) position, or null when unknown.
+	Position NullableUint32 `json:"position,omitempty"`
 	// Case-sensitive REST rack component type. NVSwitch maps to Switch in Core.
 	Type string `json:"type"`
 	// Non-blank manufacturer name.
@@ -56,47 +56,47 @@ func NewExpectedRackGroupMemberWithDefaults() *ExpectedRackGroupMember {
 	return &this
 }
 
-// GetCartridgeIndex returns the CartridgeIndex field value if set, zero value otherwise (both if not set or set to explicit null).
-func (o *ExpectedRackGroupMember) GetCartridgeIndex() uint32 {
-	if o == nil || IsNil(o.CartridgeIndex.Get()) {
+// GetPosition returns the Position field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *ExpectedRackGroupMember) GetPosition() uint32 {
+	if o == nil || IsNil(o.Position.Get()) {
 		var ret uint32
 		return ret
 	}
-	return *o.CartridgeIndex.Get()
+	return *o.Position.Get()
 }
 
-// GetCartridgeIndexOk returns a tuple with the CartridgeIndex field value if set, nil otherwise
+// GetPositionOk returns a tuple with the Position field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *ExpectedRackGroupMember) GetCartridgeIndexOk() (*uint32, bool) {
+func (o *ExpectedRackGroupMember) GetPositionOk() (*uint32, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return o.CartridgeIndex.Get(), o.CartridgeIndex.IsSet()
+	return o.Position.Get(), o.Position.IsSet()
 }
 
-// HasCartridgeIndex returns a boolean if a field has been set.
-func (o *ExpectedRackGroupMember) HasCartridgeIndex() bool {
-	if o != nil && o.CartridgeIndex.IsSet() {
+// HasPosition returns a boolean if a field has been set.
+func (o *ExpectedRackGroupMember) HasPosition() bool {
+	if o != nil && o.Position.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetCartridgeIndex gets a reference to the given NullableUint32 and assigns it to the CartridgeIndex field.
-func (o *ExpectedRackGroupMember) SetCartridgeIndex(v uint32) {
-	o.CartridgeIndex.Set(&v)
+// SetPosition gets a reference to the given NullableUint32 and assigns it to the Position field.
+func (o *ExpectedRackGroupMember) SetPosition(v uint32) {
+	o.Position.Set(&v)
 }
 
-// SetCartridgeIndexNil sets the value for CartridgeIndex to be an explicit nil
-func (o *ExpectedRackGroupMember) SetCartridgeIndexNil() {
-	o.CartridgeIndex.Set(nil)
+// SetPositionNil sets the value for Position to be an explicit nil
+func (o *ExpectedRackGroupMember) SetPositionNil() {
+	o.Position.Set(nil)
 }
 
-// UnsetCartridgeIndex ensures that no value is present for CartridgeIndex, not even an explicit nil
-func (o *ExpectedRackGroupMember) UnsetCartridgeIndex() {
-	o.CartridgeIndex.Unset()
+// UnsetPosition ensures that no value is present for Position, not even an explicit nil
+func (o *ExpectedRackGroupMember) UnsetPosition() {
+	o.Position.Unset()
 }
 
 // GetType returns the Type field value
@@ -181,8 +181,8 @@ func (o ExpectedRackGroupMember) MarshalJSON() ([]byte, error) {
 
 func (o ExpectedRackGroupMember) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.CartridgeIndex.IsSet() {
-		toSerialize["cartridgeIndex"] = o.CartridgeIndex.Get()
+	if o.Position.IsSet() {
+		toSerialize["position"] = o.Position.Get()
 	}
 	toSerialize["type"] = o.Type
 	toSerialize["manufacturer"] = o.Manufacturer

@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,50 +26,72 @@ var _ MappedNullable = &ExpectedSwitch{}
 // ExpectedSwitch An Expected Switch represents a network switch that is expected to be discovered at a site, with hardware identifiers and metadata.  Note: BMC and NvOS credentials (username/password) are only accepted during creation and updates but are not returned in responses.
 type ExpectedSwitch struct {
 	// Unique identifier for the Expected Switch
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// ID of the site the Expected Switch belongs to
-	SiteId *string `json:"siteId,omitempty"`
+	SiteId string `json:"siteId"`
+	// Summary of the Site, present when requested through includeRelation
+	Site *SiteSummary `json:"site,omitempty"`
 	// MAC address of the Expected Switch's BMC (Baseboard Management Controller)
-	BmcMacAddress *string `json:"bmcMacAddress,omitempty" validate:"regexp=^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$"`
+	BmcMacAddress string `json:"bmcMacAddress" validate:"regexp=^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$"`
 	// Serial number of the Expected Switch
-	SwitchSerialNumber *string `json:"switchSerialNumber,omitempty"`
+	SwitchSerialNumber string `json:"switchSerialNumber"`
 	// NVOS ethernet ports of the Expected Switch, with the primary (eth0) port flagged. Array order is not stable across inventory synchronization; identify ports by MAC and use isPrimary for selection.
-	NvosInterfaces []NvosInterface `json:"nvosInterfaces,omitempty"`
+	NvosInterfaces []NvosInterface `json:"nvosInterfaces"`
 	// Deprecated flat NVOS MAC list retained for v2 compatibility. Use `nvosInterfaces`. Responses emit both fields, and this array contains the same MACs in the same order as `nvosInterfaces`.
 	// Deprecated
-	NvosMacAddresses []string `json:"nvosMacAddresses,omitempty"`
+	NvosMacAddresses []string `json:"nvosMacAddresses"`
 	// Optional rack identifier for this component
-	RackId NullableString `json:"rackId,omitempty"`
+	RackId NullableString `json:"rackId"`
 	// Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC.
-	BmcIpAddress NullableString `json:"bmcIpAddress,omitempty"`
+	BmcIpAddress NullableString `json:"bmcIpAddress"`
 	// Display name for this component
-	Name NullableString `json:"name,omitempty"`
+	Name NullableString `json:"name"`
 	// Manufacturer of this component
-	Manufacturer NullableString `json:"manufacturer,omitempty"`
+	Manufacturer NullableString `json:"manufacturer"`
 	// Model of this component
-	Model NullableString `json:"model,omitempty"`
+	Model NullableString `json:"model"`
 	// Description of this component
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// Slot ID within the rack
-	SlotId NullableInt32 `json:"slotId,omitempty"`
+	SlotId NullableInt32 `json:"slotId"`
 	// Tray index within the rack
-	TrayIdx NullableInt32 `json:"trayIdx,omitempty"`
+	TrayIdx NullableInt32 `json:"trayIdx"`
 	// Host ID within the tray
-	HostId NullableInt32 `json:"hostId,omitempty"`
+	HostId NullableInt32 `json:"hostId"`
 	// User-defined key-value pairs for organizing and categorizing Expected Switches
-	Labels map[string]string `json:"labels,omitempty"`
+	Labels map[string]string `json:"labels"`
 	// ISO 8601 datetime when the Expected Switch was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// ISO 8601 datetime when the Expected Switch was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
+
+type _ExpectedSwitch ExpectedSwitch
 
 // NewExpectedSwitch instantiates a new ExpectedSwitch object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedSwitch() *ExpectedSwitch {
+func NewExpectedSwitch(id string, siteId string, bmcMacAddress string, switchSerialNumber string, nvosInterfaces []NvosInterface, nvosMacAddresses []string, rackId NullableString, bmcIpAddress NullableString, name NullableString, manufacturer NullableString, model NullableString, description NullableString, slotId NullableInt32, trayIdx NullableInt32, hostId NullableInt32, labels map[string]string, created time.Time, updated time.Time) *ExpectedSwitch {
 	this := ExpectedSwitch{}
+	this.Id = id
+	this.SiteId = siteId
+	this.BmcMacAddress = bmcMacAddress
+	this.SwitchSerialNumber = switchSerialNumber
+	this.NvosInterfaces = nvosInterfaces
+	this.NvosMacAddresses = nvosMacAddresses
+	this.RackId = rackId
+	this.BmcIpAddress = bmcIpAddress
+	this.Name = name
+	this.Manufacturer = manufacturer
+	this.Model = model
+	this.Description = description
+	this.SlotId = slotId
+	this.TrayIdx = trayIdx
+	this.HostId = hostId
+	this.Labels = labels
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -79,211 +103,197 @@ func NewExpectedSwitchWithDefaults() *ExpectedSwitch {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *ExpectedSwitch) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *ExpectedSwitch) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetSiteId returns the SiteId field value if set, zero value otherwise.
+// GetSiteId returns the SiteId field value
 func (o *ExpectedSwitch) GetSiteId() string {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.SiteId
+
+	return o.SiteId
 }
 
-// GetSiteIdOk returns a tuple with the SiteId field value if set, nil otherwise
+// GetSiteIdOk returns a tuple with the SiteId field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetSiteIdOk() (*string, bool) {
-	if o == nil || IsNil(o.SiteId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SiteId, true
+	return &o.SiteId, true
 }
 
-// HasSiteId returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasSiteId() bool {
-	if o != nil && !IsNil(o.SiteId) {
+// SetSiteId sets field value
+func (o *ExpectedSwitch) SetSiteId(v string) {
+	o.SiteId = v
+}
+
+// GetSite returns the Site field value if set, zero value otherwise.
+func (o *ExpectedSwitch) GetSite() SiteSummary {
+	if o == nil || IsNil(o.Site) {
+		var ret SiteSummary
+		return ret
+	}
+	return *o.Site
+}
+
+// GetSiteOk returns a tuple with the Site field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedSwitch) GetSiteOk() (*SiteSummary, bool) {
+	if o == nil || IsNil(o.Site) {
+		return nil, false
+	}
+	return o.Site, true
+}
+
+// HasSite returns a boolean if a field has been set.
+func (o *ExpectedSwitch) HasSite() bool {
+	if o != nil && !IsNil(o.Site) {
 		return true
 	}
 
 	return false
 }
 
-// SetSiteId gets a reference to the given string and assigns it to the SiteId field.
-func (o *ExpectedSwitch) SetSiteId(v string) {
-	o.SiteId = &v
+// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+func (o *ExpectedSwitch) SetSite(v SiteSummary) {
+	o.Site = &v
 }
 
-// GetBmcMacAddress returns the BmcMacAddress field value if set, zero value otherwise.
+// GetBmcMacAddress returns the BmcMacAddress field value
 func (o *ExpectedSwitch) GetBmcMacAddress() string {
-	if o == nil || IsNil(o.BmcMacAddress) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.BmcMacAddress
+
+	return o.BmcMacAddress
 }
 
-// GetBmcMacAddressOk returns a tuple with the BmcMacAddress field value if set, nil otherwise
+// GetBmcMacAddressOk returns a tuple with the BmcMacAddress field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetBmcMacAddressOk() (*string, bool) {
-	if o == nil || IsNil(o.BmcMacAddress) {
+	if o == nil {
 		return nil, false
 	}
-	return o.BmcMacAddress, true
+	return &o.BmcMacAddress, true
 }
 
-// HasBmcMacAddress returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasBmcMacAddress() bool {
-	if o != nil && !IsNil(o.BmcMacAddress) {
-		return true
-	}
-
-	return false
-}
-
-// SetBmcMacAddress gets a reference to the given string and assigns it to the BmcMacAddress field.
+// SetBmcMacAddress sets field value
 func (o *ExpectedSwitch) SetBmcMacAddress(v string) {
-	o.BmcMacAddress = &v
+	o.BmcMacAddress = v
 }
 
-// GetSwitchSerialNumber returns the SwitchSerialNumber field value if set, zero value otherwise.
+// GetSwitchSerialNumber returns the SwitchSerialNumber field value
 func (o *ExpectedSwitch) GetSwitchSerialNumber() string {
-	if o == nil || IsNil(o.SwitchSerialNumber) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.SwitchSerialNumber
+
+	return o.SwitchSerialNumber
 }
 
-// GetSwitchSerialNumberOk returns a tuple with the SwitchSerialNumber field value if set, nil otherwise
+// GetSwitchSerialNumberOk returns a tuple with the SwitchSerialNumber field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetSwitchSerialNumberOk() (*string, bool) {
-	if o == nil || IsNil(o.SwitchSerialNumber) {
+	if o == nil {
 		return nil, false
 	}
-	return o.SwitchSerialNumber, true
+	return &o.SwitchSerialNumber, true
 }
 
-// HasSwitchSerialNumber returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasSwitchSerialNumber() bool {
-	if o != nil && !IsNil(o.SwitchSerialNumber) {
-		return true
-	}
-
-	return false
-}
-
-// SetSwitchSerialNumber gets a reference to the given string and assigns it to the SwitchSerialNumber field.
+// SetSwitchSerialNumber sets field value
 func (o *ExpectedSwitch) SetSwitchSerialNumber(v string) {
-	o.SwitchSerialNumber = &v
+	o.SwitchSerialNumber = v
 }
 
-// GetNvosInterfaces returns the NvosInterfaces field value if set, zero value otherwise.
+// GetNvosInterfaces returns the NvosInterfaces field value
 func (o *ExpectedSwitch) GetNvosInterfaces() []NvosInterface {
-	if o == nil || IsNil(o.NvosInterfaces) {
+	if o == nil {
 		var ret []NvosInterface
 		return ret
 	}
+
 	return o.NvosInterfaces
 }
 
-// GetNvosInterfacesOk returns a tuple with the NvosInterfaces field value if set, nil otherwise
+// GetNvosInterfacesOk returns a tuple with the NvosInterfaces field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetNvosInterfacesOk() ([]NvosInterface, bool) {
-	if o == nil || IsNil(o.NvosInterfaces) {
+	if o == nil {
 		return nil, false
 	}
 	return o.NvosInterfaces, true
 }
 
-// HasNvosInterfaces returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasNvosInterfaces() bool {
-	if o != nil && !IsNil(o.NvosInterfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetNvosInterfaces gets a reference to the given []NvosInterface and assigns it to the NvosInterfaces field.
+// SetNvosInterfaces sets field value
 func (o *ExpectedSwitch) SetNvosInterfaces(v []NvosInterface) {
 	o.NvosInterfaces = v
 }
 
-// GetNvosMacAddresses returns the NvosMacAddresses field value if set, zero value otherwise.
+// GetNvosMacAddresses returns the NvosMacAddresses field value
 // Deprecated
 func (o *ExpectedSwitch) GetNvosMacAddresses() []string {
-	if o == nil || IsNil(o.NvosMacAddresses) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.NvosMacAddresses
 }
 
-// GetNvosMacAddressesOk returns a tuple with the NvosMacAddresses field value if set, nil otherwise
+// GetNvosMacAddressesOk returns a tuple with the NvosMacAddresses field value
 // and a boolean to check if the value has been set.
 // Deprecated
 func (o *ExpectedSwitch) GetNvosMacAddressesOk() ([]string, bool) {
-	if o == nil || IsNil(o.NvosMacAddresses) {
+	if o == nil {
 		return nil, false
 	}
 	return o.NvosMacAddresses, true
 }
 
-// HasNvosMacAddresses returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasNvosMacAddresses() bool {
-	if o != nil && !IsNil(o.NvosMacAddresses) {
-		return true
-	}
-
-	return false
-}
-
-// SetNvosMacAddresses gets a reference to the given []string and assigns it to the NvosMacAddresses field.
+// SetNvosMacAddresses sets field value
 // Deprecated
 func (o *ExpectedSwitch) SetNvosMacAddresses(v []string) {
 	o.NvosMacAddresses = v
 }
 
-// GetRackId returns the RackId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRackId returns the RackId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedSwitch) GetRackId() string {
-	if o == nil || IsNil(o.RackId.Get()) {
+	if o == nil || o.RackId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.RackId.Get()
 }
 
-// GetRackIdOk returns a tuple with the RackId field value if set, nil otherwise
+// GetRackIdOk returns a tuple with the RackId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetRackIdOk() (*string, bool) {
@@ -293,40 +303,23 @@ func (o *ExpectedSwitch) GetRackIdOk() (*string, bool) {
 	return o.RackId.Get(), o.RackId.IsSet()
 }
 
-// HasRackId returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasRackId() bool {
-	if o != nil && o.RackId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRackId gets a reference to the given NullableString and assigns it to the RackId field.
+// SetRackId sets field value
 func (o *ExpectedSwitch) SetRackId(v string) {
 	o.RackId.Set(&v)
 }
 
-// SetRackIdNil sets the value for RackId to be an explicit nil
-func (o *ExpectedSwitch) SetRackIdNil() {
-	o.RackId.Set(nil)
-}
-
-// UnsetRackId ensures that no value is present for RackId, not even an explicit nil
-func (o *ExpectedSwitch) UnsetRackId() {
-	o.RackId.Unset()
-}
-
-// GetBmcIpAddress returns the BmcIpAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBmcIpAddress returns the BmcIpAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedSwitch) GetBmcIpAddress() string {
-	if o == nil || IsNil(o.BmcIpAddress.Get()) {
+	if o == nil || o.BmcIpAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BmcIpAddress.Get()
 }
 
-// GetBmcIpAddressOk returns a tuple with the BmcIpAddress field value if set, nil otherwise
+// GetBmcIpAddressOk returns a tuple with the BmcIpAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetBmcIpAddressOk() (*string, bool) {
@@ -336,40 +329,23 @@ func (o *ExpectedSwitch) GetBmcIpAddressOk() (*string, bool) {
 	return o.BmcIpAddress.Get(), o.BmcIpAddress.IsSet()
 }
 
-// HasBmcIpAddress returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasBmcIpAddress() bool {
-	if o != nil && o.BmcIpAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBmcIpAddress gets a reference to the given NullableString and assigns it to the BmcIpAddress field.
+// SetBmcIpAddress sets field value
 func (o *ExpectedSwitch) SetBmcIpAddress(v string) {
 	o.BmcIpAddress.Set(&v)
 }
 
-// SetBmcIpAddressNil sets the value for BmcIpAddress to be an explicit nil
-func (o *ExpectedSwitch) SetBmcIpAddressNil() {
-	o.BmcIpAddress.Set(nil)
-}
-
-// UnsetBmcIpAddress ensures that no value is present for BmcIpAddress, not even an explicit nil
-func (o *ExpectedSwitch) UnsetBmcIpAddress() {
-	o.BmcIpAddress.Unset()
-}
-
-// GetName returns the Name field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetName returns the Name field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedSwitch) GetName() string {
-	if o == nil || IsNil(o.Name.Get()) {
+	if o == nil || o.Name.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Name.Get()
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetNameOk() (*string, bool) {
@@ -379,40 +355,23 @@ func (o *ExpectedSwitch) GetNameOk() (*string, bool) {
 	return o.Name.Get(), o.Name.IsSet()
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasName() bool {
-	if o != nil && o.Name.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given NullableString and assigns it to the Name field.
+// SetName sets field value
 func (o *ExpectedSwitch) SetName(v string) {
 	o.Name.Set(&v)
 }
 
-// SetNameNil sets the value for Name to be an explicit nil
-func (o *ExpectedSwitch) SetNameNil() {
-	o.Name.Set(nil)
-}
-
-// UnsetName ensures that no value is present for Name, not even an explicit nil
-func (o *ExpectedSwitch) UnsetName() {
-	o.Name.Unset()
-}
-
-// GetManufacturer returns the Manufacturer field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetManufacturer returns the Manufacturer field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedSwitch) GetManufacturer() string {
-	if o == nil || IsNil(o.Manufacturer.Get()) {
+	if o == nil || o.Manufacturer.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Manufacturer.Get()
 }
 
-// GetManufacturerOk returns a tuple with the Manufacturer field value if set, nil otherwise
+// GetManufacturerOk returns a tuple with the Manufacturer field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetManufacturerOk() (*string, bool) {
@@ -422,40 +381,23 @@ func (o *ExpectedSwitch) GetManufacturerOk() (*string, bool) {
 	return o.Manufacturer.Get(), o.Manufacturer.IsSet()
 }
 
-// HasManufacturer returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasManufacturer() bool {
-	if o != nil && o.Manufacturer.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetManufacturer gets a reference to the given NullableString and assigns it to the Manufacturer field.
+// SetManufacturer sets field value
 func (o *ExpectedSwitch) SetManufacturer(v string) {
 	o.Manufacturer.Set(&v)
 }
 
-// SetManufacturerNil sets the value for Manufacturer to be an explicit nil
-func (o *ExpectedSwitch) SetManufacturerNil() {
-	o.Manufacturer.Set(nil)
-}
-
-// UnsetManufacturer ensures that no value is present for Manufacturer, not even an explicit nil
-func (o *ExpectedSwitch) UnsetManufacturer() {
-	o.Manufacturer.Unset()
-}
-
-// GetModel returns the Model field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetModel returns the Model field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedSwitch) GetModel() string {
-	if o == nil || IsNil(o.Model.Get()) {
+	if o == nil || o.Model.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Model.Get()
 }
 
-// GetModelOk returns a tuple with the Model field value if set, nil otherwise
+// GetModelOk returns a tuple with the Model field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetModelOk() (*string, bool) {
@@ -465,40 +407,23 @@ func (o *ExpectedSwitch) GetModelOk() (*string, bool) {
 	return o.Model.Get(), o.Model.IsSet()
 }
 
-// HasModel returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasModel() bool {
-	if o != nil && o.Model.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetModel gets a reference to the given NullableString and assigns it to the Model field.
+// SetModel sets field value
 func (o *ExpectedSwitch) SetModel(v string) {
 	o.Model.Set(&v)
 }
 
-// SetModelNil sets the value for Model to be an explicit nil
-func (o *ExpectedSwitch) SetModelNil() {
-	o.Model.Set(nil)
-}
-
-// UnsetModel ensures that no value is present for Model, not even an explicit nil
-func (o *ExpectedSwitch) UnsetModel() {
-	o.Model.Unset()
-}
-
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExpectedSwitch) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetDescriptionOk() (*string, bool) {
@@ -508,40 +433,23 @@ func (o *ExpectedSwitch) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *ExpectedSwitch) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *ExpectedSwitch) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *ExpectedSwitch) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetSlotId returns the SlotId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSlotId returns the SlotId field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *ExpectedSwitch) GetSlotId() int32 {
-	if o == nil || IsNil(o.SlotId.Get()) {
+	if o == nil || o.SlotId.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.SlotId.Get()
 }
 
-// GetSlotIdOk returns a tuple with the SlotId field value if set, nil otherwise
+// GetSlotIdOk returns a tuple with the SlotId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetSlotIdOk() (*int32, bool) {
@@ -551,40 +459,23 @@ func (o *ExpectedSwitch) GetSlotIdOk() (*int32, bool) {
 	return o.SlotId.Get(), o.SlotId.IsSet()
 }
 
-// HasSlotId returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasSlotId() bool {
-	if o != nil && o.SlotId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSlotId gets a reference to the given NullableInt32 and assigns it to the SlotId field.
+// SetSlotId sets field value
 func (o *ExpectedSwitch) SetSlotId(v int32) {
 	o.SlotId.Set(&v)
 }
 
-// SetSlotIdNil sets the value for SlotId to be an explicit nil
-func (o *ExpectedSwitch) SetSlotIdNil() {
-	o.SlotId.Set(nil)
-}
-
-// UnsetSlotId ensures that no value is present for SlotId, not even an explicit nil
-func (o *ExpectedSwitch) UnsetSlotId() {
-	o.SlotId.Unset()
-}
-
-// GetTrayIdx returns the TrayIdx field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTrayIdx returns the TrayIdx field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *ExpectedSwitch) GetTrayIdx() int32 {
-	if o == nil || IsNil(o.TrayIdx.Get()) {
+	if o == nil || o.TrayIdx.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.TrayIdx.Get()
 }
 
-// GetTrayIdxOk returns a tuple with the TrayIdx field value if set, nil otherwise
+// GetTrayIdxOk returns a tuple with the TrayIdx field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetTrayIdxOk() (*int32, bool) {
@@ -594,40 +485,23 @@ func (o *ExpectedSwitch) GetTrayIdxOk() (*int32, bool) {
 	return o.TrayIdx.Get(), o.TrayIdx.IsSet()
 }
 
-// HasTrayIdx returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasTrayIdx() bool {
-	if o != nil && o.TrayIdx.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTrayIdx gets a reference to the given NullableInt32 and assigns it to the TrayIdx field.
+// SetTrayIdx sets field value
 func (o *ExpectedSwitch) SetTrayIdx(v int32) {
 	o.TrayIdx.Set(&v)
 }
 
-// SetTrayIdxNil sets the value for TrayIdx to be an explicit nil
-func (o *ExpectedSwitch) SetTrayIdxNil() {
-	o.TrayIdx.Set(nil)
-}
-
-// UnsetTrayIdx ensures that no value is present for TrayIdx, not even an explicit nil
-func (o *ExpectedSwitch) UnsetTrayIdx() {
-	o.TrayIdx.Unset()
-}
-
-// GetHostId returns the HostId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetHostId returns the HostId field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *ExpectedSwitch) GetHostId() int32 {
-	if o == nil || IsNil(o.HostId.Get()) {
+	if o == nil || o.HostId.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.HostId.Get()
 }
 
-// GetHostIdOk returns a tuple with the HostId field value if set, nil otherwise
+// GetHostIdOk returns a tuple with the HostId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedSwitch) GetHostIdOk() (*int32, bool) {
@@ -637,124 +511,81 @@ func (o *ExpectedSwitch) GetHostIdOk() (*int32, bool) {
 	return o.HostId.Get(), o.HostId.IsSet()
 }
 
-// HasHostId returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasHostId() bool {
-	if o != nil && o.HostId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetHostId gets a reference to the given NullableInt32 and assigns it to the HostId field.
+// SetHostId sets field value
 func (o *ExpectedSwitch) SetHostId(v int32) {
 	o.HostId.Set(&v)
 }
 
-// SetHostIdNil sets the value for HostId to be an explicit nil
-func (o *ExpectedSwitch) SetHostIdNil() {
-	o.HostId.Set(nil)
-}
-
-// UnsetHostId ensures that no value is present for HostId, not even an explicit nil
-func (o *ExpectedSwitch) UnsetHostId() {
-	o.HostId.Unset()
-}
-
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value
 func (o *ExpectedSwitch) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
+
 	return o.Labels
 }
 
-// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// GetLabelsOk returns a tuple with the Labels field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetLabelsOk() (map[string]string, bool) {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
 }
 
-// HasLabels returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasLabels() bool {
-	if o != nil && !IsNil(o.Labels) {
-		return true
-	}
-
-	return false
-}
-
-// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+// SetLabels sets field value
 func (o *ExpectedSwitch) SetLabels(v map[string]string) {
 	o.Labels = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *ExpectedSwitch) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *ExpectedSwitch) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *ExpectedSwitch) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *ExpectedSwitch) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *ExpectedSwitch) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o ExpectedSwitch) MarshalJSON() ([]byte, error) {
@@ -767,61 +598,99 @@ func (o ExpectedSwitch) MarshalJSON() ([]byte, error) {
 
 func (o ExpectedSwitch) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
+	toSerialize["id"] = o.Id
+	toSerialize["siteId"] = o.SiteId
+	if !IsNil(o.Site) {
+		toSerialize["site"] = o.Site
 	}
-	if !IsNil(o.SiteId) {
-		toSerialize["siteId"] = o.SiteId
-	}
-	if !IsNil(o.BmcMacAddress) {
-		toSerialize["bmcMacAddress"] = o.BmcMacAddress
-	}
-	if !IsNil(o.SwitchSerialNumber) {
-		toSerialize["switchSerialNumber"] = o.SwitchSerialNumber
-	}
-	if !IsNil(o.NvosInterfaces) {
-		toSerialize["nvosInterfaces"] = o.NvosInterfaces
-	}
-	if !IsNil(o.NvosMacAddresses) {
-		toSerialize["nvosMacAddresses"] = o.NvosMacAddresses
-	}
-	if o.RackId.IsSet() {
-		toSerialize["rackId"] = o.RackId.Get()
-	}
-	if o.BmcIpAddress.IsSet() {
-		toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
-	}
-	if o.Name.IsSet() {
-		toSerialize["name"] = o.Name.Get()
-	}
-	if o.Manufacturer.IsSet() {
-		toSerialize["manufacturer"] = o.Manufacturer.Get()
-	}
-	if o.Model.IsSet() {
-		toSerialize["model"] = o.Model.Get()
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.SlotId.IsSet() {
-		toSerialize["slotId"] = o.SlotId.Get()
-	}
-	if o.TrayIdx.IsSet() {
-		toSerialize["trayIdx"] = o.TrayIdx.Get()
-	}
-	if o.HostId.IsSet() {
-		toSerialize["hostId"] = o.HostId.Get()
-	}
-	if !IsNil(o.Labels) {
-		toSerialize["labels"] = o.Labels
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["bmcMacAddress"] = o.BmcMacAddress
+	toSerialize["switchSerialNumber"] = o.SwitchSerialNumber
+	toSerialize["nvosInterfaces"] = o.NvosInterfaces
+	toSerialize["nvosMacAddresses"] = o.NvosMacAddresses
+	toSerialize["rackId"] = o.RackId.Get()
+	toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
+	toSerialize["name"] = o.Name.Get()
+	toSerialize["manufacturer"] = o.Manufacturer.Get()
+	toSerialize["model"] = o.Model.Get()
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["slotId"] = o.SlotId.Get()
+	toSerialize["trayIdx"] = o.TrayIdx.Get()
+	toSerialize["hostId"] = o.HostId.Get()
+	toSerialize["labels"] = o.Labels
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
+}
+
+func (o *ExpectedSwitch) UnmarshalJSON(data []byte) (err error) {
+	// This validates that all required properties are included in the JSON object
+	// by unmarshalling the object into a generic map with string keys and checking
+	// that every required field exists as a key in the generic map.
+	requiredProperties := []string{
+		"id",
+		"siteId",
+		"bmcMacAddress",
+		"switchSerialNumber",
+		"nvosInterfaces",
+		"nvosMacAddresses",
+		"labels",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+
+	err = json.Unmarshal(data, &allProperties)
+
+	if err != nil {
+		return err
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["rackId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "rackId")
+	}
+	if _, exists := allProperties["bmcIpAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bmcIpAddress")
+	}
+	if _, exists := allProperties["name"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "name")
+	}
+	if _, exists := allProperties["manufacturer"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "manufacturer")
+	}
+	if _, exists := allProperties["model"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "model")
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["slotId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "slotId")
+	}
+	if _, exists := allProperties["trayIdx"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "trayIdx")
+	}
+	if _, exists := allProperties["hostId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "hostId")
+	}
+
+	varExpectedSwitch := _ExpectedSwitch{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExpectedSwitch)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedSwitch(varExpectedSwitch)
+
+	return err
 }
 
 type NullableExpectedSwitch struct {

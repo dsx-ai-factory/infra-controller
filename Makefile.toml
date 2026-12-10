@@ -846,6 +846,7 @@ for artifact in \
   nico-admin-cli \
   carbide-dsx-exchange-consumer \
   forge-dpu-agent \
+  nico-service-vpc-ipam \
   forge-dhcp-server \
   forge-hw-health \
   forge-log-parser \

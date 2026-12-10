@@ -58,7 +58,6 @@ resources:
     cpu: "500m"
 
 secrets:
-  dbCreds: db-creds
   siteRegistration: site-registration
   nicoTlsCerts: core-grpc-client-site-agent-certs
   temporalClientCerts: temporal-client-site-agent-certs

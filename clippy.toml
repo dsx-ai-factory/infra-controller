@@ -16,3 +16,11 @@
 #
 avoid-breaking-exported-api = false
 enum-variant-name-threshold = 2
+
+# Clippy warns on these calls by default. The repository-wide -D warnings makes them errors.
+disallowed-methods = [
+    { path = "carbide_instrument::emit", reason = "use the service or test fixture instrumentation" },
+    { path = "carbide_instrument::emit_count", reason = "use the service or test fixture instrumentation" },
+    { path = "carbide_instrument::initialize_counter_series", reason = "use the service or test fixture instrumentation" },
+    { path = "carbide_instrument::Instrumentation::global", reason = "use the service or test fixture instrumentation" },
+]

@@ -15,14 +15,19 @@
  * limitations under the License.
  */
 
+use std::sync::Arc;
+
 use bmc_platform::{
-    DriverOutcome, OperationReference, OperationStatus, PlatformError, VendorJobId,
+    Cancellation, DriverOutcome, OperationReference, OperationStatus, PlatformError,
+    Task as RedfishTask, VendorJobId,
 };
 use libredfish::model::task::{Task, TaskState};
 use libredfish::{JobState, Redfish};
 
 use crate::BackendBmc;
 use crate::convert::platform_error;
+
+const TASKS_COLLECTION: &str = "/redfish/v1/TaskService/Tasks";
 
 impl BackendBmc {
     /// See [`bmc_runtime::ConnectedBmc::operation_status`].
@@ -37,6 +42,112 @@ impl BackendBmc {
             // Boxed so callers' futures stay within the stack limit.
             Self::Drivers(bmc) => Box::pin(bmc.operation_status(reference)).await,
         }
+    }
+
+    /// See [`bmc_runtime::ConnectedBmc::cancel_operation`].
+    pub async fn cancel_operation(
+        &self,
+        reference: &OperationReference,
+    ) -> Result<Cancellation, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                libredfish_cancel_operation(client.as_ref(), reference).await
+            }
+            // Boxed so callers' futures stay within the stack limit.
+            Self::Drivers(bmc) => Box::pin(bmc.cancel_operation(reference)).await,
+        }
+    }
+
+    /// See [`bmc_runtime::ConnectedBmc::task`].
+    pub async fn task(
+        &self,
+        reference: &OperationReference,
+    ) -> Result<Arc<RedfishTask>, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                let task_id = reference
+                    .redfish_task_id()
+                    .ok_or(PlatformError::Unsupported)?;
+                let task = client.get_task(&task_id).await.map_err(platform_error)?;
+                let value =
+                    serde_json::to_value(task).map_err(|error| PlatformError::InvalidResponse {
+                        message: error.to_string(),
+                    })?;
+                redfish_task_from_value(value).map(Arc::new)
+            }
+            // Boxed so callers' futures stay within the stack limit.
+            Self::Drivers(bmc) => Box::pin(bmc.task(reference)).await,
+        }
+    }
+
+    /// See [`bmc_runtime::ConnectedBmc::tasks`].
+    pub async fn tasks(&self) -> Result<Vec<Arc<RedfishTask>>, PlatformError> {
+        match self {
+            Self::Libredfish(client) => libredfish_tasks(client.as_ref()).await,
+            // Boxed so callers' futures stay within the stack limit.
+            Self::Drivers(bmc) => Box::pin(bmc.tasks()).await,
+        }
+    }
+}
+
+async fn libredfish_tasks(client: &dyn Redfish) -> Result<Vec<Arc<RedfishTask>>, PlatformError> {
+    let mut collection = client
+        .get_collection(TASKS_COLLECTION.into())
+        .await
+        .map_err(platform_error)?;
+    let members =
+        collection
+            .body
+            .remove("Members")
+            .ok_or_else(|| PlatformError::InvalidResponse {
+                message: "expanded task collection is missing the members array".to_string(),
+            })?;
+    let members: Vec<serde_json::Value> =
+        serde_json::from_value(members).map_err(|error| PlatformError::InvalidResponse {
+            message: error.to_string(),
+        })?;
+    members
+        .into_iter()
+        .map(|value| redfish_task_from_value(value).map(Arc::new))
+        .collect()
+}
+
+fn redfish_task_from_value(mut value: serde_json::Value) -> Result<RedfishTask, PlatformError> {
+    if let Some(object) = value.as_object_mut()
+        && let Some(id) = object
+            .get("Id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    {
+        if object.get("Name").is_none_or(serde_json::Value::is_null) {
+            object.insert("Name".to_string(), serde_json::Value::String(id.clone()));
+        }
+        if object
+            .get("@odata.id")
+            .is_none_or(serde_json::Value::is_null)
+        {
+            object.insert(
+                "@odata.id".to_string(),
+                serde_json::Value::String(format!("{TASKS_COLLECTION}/{id}")),
+            );
+        }
+    }
+    serde_json::from_value(value).map_err(|error| PlatformError::InvalidResponse {
+        message: error.to_string(),
+    })
+}
+
+async fn libredfish_cancel_operation(
+    client: &dyn Redfish,
+    reference: &OperationReference,
+) -> Result<Cancellation, PlatformError> {
+    let task_id = reference
+        .redfish_task_id()
+        .ok_or(PlatformError::Unsupported)?;
+    match client.cancel_task(&task_id).await {
+        Ok(true) => Ok(Cancellation::Stopped),
+        Ok(false) => Ok(Cancellation::Requested),
+        Err(error) => Err(platform_error(error)),
     }
 }
 
@@ -53,7 +164,9 @@ pub async fn libredfish_operation_status(
             .map(job_status)
             .map_err(platform_error),
         OperationReference::RedfishTask { .. } => {
-            let task_id = redfish_task_id(reference).ok_or(PlatformError::Unsupported)?;
+            let task_id = reference
+                .redfish_task_id()
+                .ok_or(PlatformError::Unsupported)?;
             let task = client.get_task(&task_id).await.map_err(platform_error)?;
             task_status(task)
         }
@@ -82,33 +195,19 @@ pub fn idrac_outcome(job_id: Option<String>) -> DriverOutcome {
 /// Task id.
 pub fn redfish_task(task_id: &str) -> OperationReference {
     OperationReference::RedfishTask {
-        uri: format!("/redfish/v1/TaskService/Tasks/{task_id}").into(),
+        uri: format!("{TASKS_COLLECTION}/{task_id}").into(),
         retry_after_seconds: None,
         task: None,
     }
-}
-
-/// The libredfish Task id of `reference`, from the Task the BMC named or else
-/// the URI it polls, when either lies under `TaskService/Tasks`.
-pub fn redfish_task_id(reference: &OperationReference) -> Option<String> {
-    let OperationReference::RedfishTask { uri, task, .. } = reference else {
-        return None;
-    };
-    task.iter().chain([uri]).find_map(|id| {
-        id.to_string()
-            .split('/')
-            .skip_while(|segment| *segment != "Tasks")
-            .nth(1)
-            .filter(|task_id| !task_id.is_empty())
-            .map(str::to_string)
-    })
 }
 
 /// An iDRAC job state libredfish does not recognize is still running.
 fn job_status(state: JobState) -> OperationStatus {
     match state {
         JobState::Scheduled => OperationStatus::AwaitingReset,
-        JobState::Running | JobState::Unknown => OperationStatus::Running,
+        JobState::Running | JobState::Unknown => OperationStatus::Running {
+            percent_complete: None,
+        },
         JobState::Completed => OperationStatus::Completed,
         JobState::ScheduledWithErrors | JobState::CompletedWithErrors | JobState::Failed => {
             OperationStatus::Failed {
@@ -119,21 +218,38 @@ fn job_status(state: JobState) -> OperationStatus {
     }
 }
 
-/// A Task that reports no state is an empty response.
+/// Mirrors [`bmc_runtime::status::task_status`]: non-terminal states and an
+/// omitted `TaskState` are still running; only terminal failure states map to
+/// `OperationStatus::Failed`.
 fn task_status(task: Task) -> Result<OperationStatus, PlatformError> {
-    Ok(match task.task_state.ok_or(PlatformError::NoContent)? {
-        TaskState::New | TaskState::Starting | TaskState::Running | TaskState::Pending => {
-            OperationStatus::Running
-        }
-        TaskState::Completed => OperationStatus::Completed,
-        state => OperationStatus::Failed {
-            state: format!("{state:?}"),
-            message: task
-                .messages
-                .into_iter()
-                .next()
-                .map(|message| message.message),
+    Ok(match task.task_state {
+        None
+        | Some(
+            TaskState::New
+            | TaskState::Starting
+            | TaskState::Running
+            | TaskState::Suspended
+            | TaskState::Interrupted
+            | TaskState::Pending
+            | TaskState::Stopping
+            | TaskState::Service
+            | TaskState::Cancelling,
+        ) => OperationStatus::Running {
+            percent_complete: task.percent_complete,
         },
+        Some(TaskState::Completed) => OperationStatus::Completed,
+        Some(state @ (TaskState::Killed | TaskState::Exception | TaskState::Cancelled)) => {
+            OperationStatus::Failed {
+                state: format!("{state:?}"),
+                message: (!task.messages.is_empty()).then(|| {
+                    task.messages
+                        .iter()
+                        .map(|message| message.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }),
+            }
+        }
     })
 }
 
@@ -154,8 +270,8 @@ mod tests {
                 JobState::Scheduled => OperationStatus::AwaitingReset,
             }
             "running, including states libredfish does not recognize" {
-                JobState::Running => OperationStatus::Running,
-                JobState::Unknown => OperationStatus::Running,
+                JobState::Running => OperationStatus::Running { percent_complete: None },
+                JobState::Unknown => OperationStatus::Running { percent_complete: None },
             }
             "completed" {
                 JobState::Completed => OperationStatus::Completed,
@@ -183,41 +299,10 @@ mod tests {
     }
 
     #[test]
-    fn a_task_is_known_by_the_id_under_its_task_service() {
-        let task = |uri: &str, task: Option<&str>| OperationReference::RedfishTask {
-            uri: uri.to_string().into(),
-            retry_after_seconds: None,
-            task: task.map(|task| task.to_string().into()),
-        };
-        let job = OperationReference::VendorJob {
-            uri: "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_42"
-                .to_string()
-                .into(),
-            job_id: "JID_42".parse().expect("nonempty"),
-            retry_after_seconds: None,
-        };
-        value_scenarios!(run = |reference: OperationReference| redfish_task_id(&reference);
-            "the Task the BMC named" {
-                task(
-                    "/redfish/v1/TaskService/TaskMonitors/7",
-                    Some("/redfish/v1/TaskService/Tasks/7"),
-                ) => Some("7".to_string()),
-            }
-            "the URI it polls" {
-                task("/redfish/v1/TaskService/Tasks/7/Monitor", None) => Some("7".to_string()),
-                redfish_task("dpu-certificate-task") => Some("dpu-certificate-task".to_string()),
-            }
-            "no Task" {
-                task("/redfish/v1/TaskService/TaskMonitors/7", None) => None,
-                job => None,
-            }
-        );
-    }
-
-    #[test]
     fn task_states_map_to_operation_statuses() {
-        let task = |task_state| Task {
+        let task = |task_state, percent_complete| Task {
             task_state,
+            percent_complete,
             ..serde_json::from_value(serde_json::json!({
                 "@odata.id": "/redfish/v1/TaskService/Tasks/7",
                 "@odata.type": "#Task.v1_4_3.Task",
@@ -225,27 +310,108 @@ mod tests {
             }))
             .expect("minimal task")
         };
-        value_scenarios!(run = |task_state: Option<TaskState>| task_status(task(task_state));
-            "running" {
-                Some(TaskState::New) => Ok(OperationStatus::Running),
-                Some(TaskState::Pending) => Ok(OperationStatus::Running),
+        value_scenarios!(run = |(task_state, percent_complete)| task_status(task(task_state, percent_complete));
+            "running, including non-terminal and omitted states" {
+                (None, None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::New), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Pending), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Suspended), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Stopping), None) => Ok(OperationStatus::Running { percent_complete: None }),
+                (Some(TaskState::Cancelling), None) => Ok(OperationStatus::Running { percent_complete: None }),
+            }
+            "running, with the progress it reports" {
+                (Some(TaskState::Running), Some(45)) => Ok(OperationStatus::Running { percent_complete: Some(45) }),
             }
             "completed" {
-                Some(TaskState::Completed) => Ok(OperationStatus::Completed),
+                (Some(TaskState::Completed), None) => Ok(OperationStatus::Completed),
             }
             "ended without completing" {
-                Some(TaskState::Suspended) => Ok(OperationStatus::Failed {
-                    state: "Suspended".to_string(),
+                (Some(TaskState::Killed), None) => Ok(OperationStatus::Failed {
+                    state: "Killed".to_string(),
                     message: None,
                 }),
-                Some(TaskState::Exception) => Ok(OperationStatus::Failed {
+                (Some(TaskState::Exception), None) => Ok(OperationStatus::Failed {
                     state: "Exception".to_string(),
                     message: None,
                 }),
+                (Some(TaskState::Cancelled), None) => Ok(OperationStatus::Failed {
+                    state: "Cancelled".to_string(),
+                    message: None,
+                }),
             }
-            "reports no state" {
-                None => Err(PlatformError::NoContent),
-            }
+        );
+    }
+
+    #[test]
+    fn a_failed_task_reports_every_message() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "@odata.id": "/redfish/v1/TaskService/Tasks/7",
+            "@odata.type": "#Task.v1_4_3.Task",
+            "Id": "7",
+            "TaskState": "Exception",
+            "Messages": [
+                {"MessageId": "Update.1.0.UpdateInProgress", "Message": "flashing"},
+                {"MessageId": "Base.1.0.GeneralError", "Message": "flash failed"},
+            ],
+        }))
+        .expect("failed task");
+
+        assert_eq!(
+            task_status(task),
+            Ok(OperationStatus::Failed {
+                state: "Exception".to_string(),
+                message: Some("flashing; flash failed".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn libredfish_task_converts_to_redfish_task_preserving_payload_and_messages() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "@odata.id": "/redfish/v1/TaskService/Tasks/7",
+            "@odata.type": "#Task.v1_4_3.Task",
+            "Id": "7",
+            "TaskState": "Exception",
+            "PercentComplete": 45,
+            "Messages": [
+                {"MessageId": "Update.1.0.TransferFailed", "Message": "BFB transfer failed"},
+                {"MessageId": "Update.1.0.InstallFailed", "Message": "DPU restart rejected"},
+            ],
+            "Payload": {
+                "HttpOperation": "POST",
+                "TargetUri": "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate",
+                "JsonBody": "{\"ImageURI\":\"http://images.invalid/preingestion.bfb\"}",
+            },
+        }))
+        .expect("libredfish task");
+
+        let converted = redfish_task_from_value(serde_json::to_value(task).expect("serializes"))
+            .expect("converts to nv-redfish Task");
+        assert_eq!(converted.id, "7");
+        assert_eq!(
+            converted.task_state,
+            Some(bmc_platform::TaskState::Exception)
+        );
+        assert_eq!(converted.percent_complete, Some(Some(45)));
+        let messages: Vec<&str> = converted
+            .messages
+            .iter()
+            .flatten()
+            .filter_map(|message| message.message.as_deref())
+            .collect();
+        assert_eq!(
+            messages,
+            vec!["BFB transfer failed", "DPU restart rejected"]
+        );
+        let payload = converted.payload.as_ref().expect("payload preserved");
+        assert_eq!(payload.http_operation.as_deref(), Some("POST"));
+        assert_eq!(
+            payload.target_uri.as_deref(),
+            Some("/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate")
+        );
+        assert_eq!(
+            payload.json_body.as_deref(),
+            Some("{\"ImageURI\":\"http://images.invalid/preingestion.bfb\"}")
         );
     }
 }

@@ -69,6 +69,23 @@ pub async fn get_candidate_machine_record_by_id(
         .map_err(|e| e.with_op_name("get_candidate_machine_record_by_id"))
 }
 
+/// Keep the submitting machine's topology stable through commit. Discovery may
+/// hold this row while waiting for a quote credential, so never wait for it here.
+pub(in crate::measured_boot) async fn try_lock_report_topology(
+    txn: &mut crate::Transaction<'_>,
+    machine_id: MachineId,
+) -> Result<Option<CandidateMachineRecord>, DatabaseError> {
+    let query = format!(
+        "SELECT {} FROM machine_topologies WHERE machine_id = $1 FOR SHARE SKIP LOCKED",
+        CandidateMachineRecord::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(machine_id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|e| DatabaseError::new("try_lock_report_topology", e))
+}
+
 /// get_candidate_machine_records returns all MockMachineRecord rows,
 /// primarily for the purpose of `mock-machine list`.
 pub async fn get_candidate_machine_records(

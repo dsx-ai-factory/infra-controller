@@ -99,7 +99,7 @@ func TestClient_DNSDomain(t *testing.T) {
 		},
 		{
 			name: "create returns the API error", wantMethod: http.MethodPost, wantPath: basePath,
-			status: http.StatusBadRequest, respBody: map[string]any{"message": "invalid Domain name"},
+			status: http.StatusBadRequest, respBody: map[string]any{"source": "nico", "message": "invalid Domain name"},
 			call: func(t *testing.T, client *Client) {
 				got, apiErr := client.CreateDNSDomain(context.Background(), DNSDomainCreateRequest{Name: "tenant-a.example.com"})
 				assert.Nil(t, got)
@@ -110,7 +110,7 @@ func TestClient_DNSDomain(t *testing.T) {
 		},
 		{
 			name: "list returns the API error", wantMethod: http.MethodGet, wantPath: basePath, wantSiteInQuery: true,
-			status: http.StatusForbidden, respBody: map[string]any{"message": "not a Provider Admin"},
+			status: http.StatusForbidden, respBody: map[string]any{"source": "nico", "message": "not a Provider Admin"},
 			call: func(t *testing.T, client *Client) {
 				got, page, apiErr := client.GetDNSDomains(context.Background(), nil, nil)
 				assert.Nil(t, got)
@@ -122,7 +122,7 @@ func TestClient_DNSDomain(t *testing.T) {
 		},
 		{
 			name: "get of an unknown Domain returns the API error", wantMethod: http.MethodGet, wantPath: basePath + "/" + domainID, wantSiteInQuery: true,
-			status: http.StatusNotFound, respBody: map[string]any{"message": "Domain not found"},
+			status: http.StatusNotFound, respBody: map[string]any{"source": "nico", "message": "Domain not found"},
 			call: func(t *testing.T, client *Client) {
 				got, apiErr := client.GetDNSDomain(context.Background(), domainID)
 				assert.Nil(t, got)
@@ -133,7 +133,7 @@ func TestClient_DNSDomain(t *testing.T) {
 		},
 		{
 			name: "update returns the API error", wantMethod: http.MethodPatch, wantPath: basePath + "/" + domainID,
-			status: http.StatusBadRequest, respBody: map[string]any{"message": "defaultTtl is out of range"},
+			status: http.StatusBadRequest, respBody: map[string]any{"source": "nico", "message": "defaultTtl is out of range"},
 			call: func(t *testing.T, client *Client) {
 				got, apiErr := client.UpdateDNSDomain(context.Background(), domainID, DNSDomainUpdateRequest{DefaultTTL: 5})
 				assert.Nil(t, got)
@@ -174,7 +174,7 @@ func TestClient_DNSDomain(t *testing.T) {
 		},
 		{
 			name: "delete of a Domain still in use returns the API error", wantMethod: http.MethodDelete, wantPath: basePath + "/" + domainID, wantSiteInQuery: true,
-			status: http.StatusPreconditionFailed, respBody: map[string]any{"message": "domain is still referenced"},
+			status: http.StatusPreconditionFailed, respBody: map[string]any{"source": "nico", "message": "domain is still referenced"},
 			call: func(t *testing.T, client *Client) {
 				apiErr := client.DeleteDNSDomain(context.Background(), domainID)
 				require.NotNil(t, apiErr)

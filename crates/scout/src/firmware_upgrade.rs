@@ -658,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn redelivery_reuses_bounded_completion() {
         let fixture = FirmwareUpgradeFixture::new();
-        let instrumentation = Instrumentation::global();
+        let instrumentation = Instrumentation::noop();
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("executions");
         let script = format!(
