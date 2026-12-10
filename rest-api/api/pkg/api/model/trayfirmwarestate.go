@@ -331,3 +331,614 @@ func (e *APIFirmwareReadError) FromCoreProto(p corev1.ComponentFirmwareErrorCode
 func (s *APIFirmwareComparisonStatus) FromProto(p corev1.ComponentFirmwareComparisonStatus) {
 	*s = enumOr(firmwareComparisonStatusNames, p, "Unrecognized")
 }
+
+// APIFirmwareOperations reports recorded controller work and outstanding tasks.
+// Empty lists do not establish that an update completed.
+type APIFirmwareOperations struct {
+	// Actions lists current work, requests, backend jobs, unresolved references,
+	// then a local stage, preserving service order within each category.
+	Actions []APIFirmwareAction `json:"actions"`
+	// ActionsError preserves independent read failures; healthy actions remain visible.
+	// Nil means all action sections were available, including successful empty reads.
+	ActionsError *APIFirmwareActionReadErrors `json:"actionsError"`
+	// Tasks lists outstanding firmware tasks in creation-time then ID order;
+	// empty when TasksError is set.
+	Tasks []APIFirmwareTask `json:"tasks"`
+	// TasksError explains an unavailable task list, not task execution failure.
+	TasksError *APIFirmwareReadError `json:"tasksError"`
+}
+
+// APIFirmwareActionReadErrors identifies which independent reads were unavailable.
+// Every field is nullable; the containing ActionsError is nil when all are nil.
+type APIFirmwareActionReadErrors struct {
+	// Read is the aggregate read error, or nil when the action response was available.
+	Read *APIFirmwareReadError `json:"read"`
+	// Stored is the managed-member read error, including `Unsupported` for an omitted section.
+	Stored *APIFirmwareReadError `json:"stored"`
+	// RackContext is the owning-rack read error; independent per-device work survives.
+	RackContext *APIFirmwareReadError `json:"rackContext"`
+	// Backend explains unavailable backend evidence; `Unsupported` covers an omitted section or unsupported reader.
+	// A completed tracking reply can still include a sampled local stage after a read failure.
+	Backend *APIFirmwareReadError `json:"backend"`
+}
+
+// APIFirmwareAction contains exactly one populated payload. These are independent
+// records, not correlated steps or a unified history of an update.
+type APIFirmwareAction struct {
+	// Current is recorded controller work, including work awaiting controller cleanup.
+	Current *APIFirmwareCurrentWork `json:"current"`
+	// Request is a saved request, without a promise of approval or admission.
+	Request *APIFirmwareRequest `json:"request"`
+	// Job is an entry from the backend's active-job list; State describes what was observed.
+	Job *APIFirmwareJob `json:"job"`
+	// Unresolved retains a job reference whose state could not be established.
+	Unresolved *APIFirmwareUnresolvedReference `json:"unresolved"`
+	// LocalStage is a process-local sample that can disappear on restart.
+	LocalStage *APIFirmwareLocalStage `json:"localStage"`
+}
+
+// APIFirmwareCurrentWork describes the controller's saved target and job handles.
+// A saved job handle does not establish that the backend is executing it.
+type APIFirmwareCurrentWork struct {
+	// Target is the recorded target, or nil when the target kind is unavailable.
+	Target *APIFirmwareActionTarget `json:"target"`
+	// JobID is the recorded firmware/image job handle, or nil when unknown.
+	JobID *string `json:"jobId"`
+	// Started is the recorded start, or nil without a usable timestamp.
+	Started *time.Time `json:"started"`
+	// PasswordRecoveryJobID is a separate recorded recovery handle, or nil when unknown.
+	PasswordRecoveryJobID *string `json:"passwordRecoveryJobId"`
+}
+
+// APIFirmwareRequestSource names the saved record supplying request evidence.
+type APIFirmwareRequestSource string
+
+// APIFirmwareRequest is outstanding intent and can replace work already executing.
+type APIFirmwareRequest struct {
+	// Source identifies the saved request record, or `Unknown` for an unrecognized value.
+	Source APIFirmwareRequestSource `json:"source"`
+	// Target is the saved target, independent of a later configured default.
+	Target *APIFirmwareActionTarget `json:"target"`
+	// Requested is the saved request time, or nil for unavailable metadata.
+	Requested *time.Time `json:"requested"`
+	// Initiator preserves a supplied empty string; nil means it was not recorded.
+	Initiator *string `json:"initiator"`
+}
+
+// APIFirmwareActionTarget contains one recorded target kind. Missing leaf fields
+// mean unknown metadata; installed firmware and defaults never fill those gaps.
+type APIFirmwareActionTarget struct {
+	// Host is the recorded host component/version, or nil for other kinds.
+	Host *APIFirmwareHostTarget `json:"host"`
+	// FirmwareObject is the recorded firmware-object identity, or nil for other kinds.
+	FirmwareObject *APIFirmwareObjectTarget `json:"firmwareObject"`
+	// NVOS is the recorded system-image target, or nil for other kinds.
+	NVOS *APIFirmwareNVOSTarget `json:"nvos"`
+}
+
+// APIFirmwareHostTarget uses the typed host component reference for recorded work.
+type APIFirmwareHostTarget struct {
+	// Type is nil when the typed reference is absent or unrecognized.
+	Type *HostFirmwareComponentType `json:"type"`
+	// DriveModel preserves the supplied drive model, or nil when absent.
+	DriveModel *string `json:"driveModel"`
+	// Version is the recorded target version, or nil when unknown.
+	Version *string `json:"version"`
+}
+
+// APIFirmwareObjectTarget exposes an object identity without its body or location.
+type APIFirmwareObjectTarget struct {
+	// ObjectID is the recorded object identity, or nil when unknown or withheld
+	// for safe display.
+	ObjectID *string `json:"objectId"`
+}
+
+// APIFirmwareNVOSTarget describes a saved system-image target.
+type APIFirmwareNVOSTarget struct {
+	// ObjectID is the recorded firmware-object identity, or nil when unknown or
+	// withheld for safe display.
+	ObjectID *string `json:"objectId"`
+	// Version is the recorded NVOS version, or nil when unknown.
+	Version *string `json:"version"`
+}
+
+// APIFirmwareJobKind names the protocol owning a retained backend handle.
+type APIFirmwareJobKind string
+
+// APIFirmwareJobState describes backend work; `Unknown` means an unrecognized service value.
+type APIFirmwareJobState string
+
+// APIFirmwareJob is a passive observation of a retained job, not remote discovery.
+type APIFirmwareJob struct {
+	// Kind identifies the protocol owning JobID.
+	Kind APIFirmwareJobKind `json:"kind"`
+	// JobID is the exact retained handle, not a remote echoed replacement.
+	JobID string `json:"jobId"`
+	// State is `Queued`, `InProgress`, `Verifying`, or `Unknown` for an unrecognized value.
+	State APIFirmwareJobState `json:"state"`
+	// Source is the selected reader, or nil when absent or unrecognized.
+	Source *APIFirmwareSource `json:"source"`
+	// Observed is NICo's batch reply receipt, not a remote job timestamp.
+	Observed *time.Time `json:"observed"`
+}
+
+// APIFirmwareUnresolvedReference retains a job handle whose state could not be read.
+// An unavailable state does not mean the update failed.
+type APIFirmwareUnresolvedReference struct {
+	// Kind identifies the protocol associated with JobID.
+	Kind APIFirmwareJobKind `json:"kind"`
+	// JobID remains available even when the backend no longer knows the job.
+	JobID string `json:"jobId"`
+	// Error explains why the job's state could not be established.
+	Error APIFirmwareReadError `json:"error"`
+	// Source is the selected reader, or nil when absent or unrecognized.
+	Source *APIFirmwareSource `json:"source"`
+	// Observed is NICo's batch reply receipt, or nil without a usable timestamp.
+	Observed *time.Time `json:"observed"`
+}
+
+// APIFirmwareLocalStageState names a process-local firmware-object submission phase.
+type APIFirmwareLocalStageState string
+
+// APIFirmwareLocalStage is a sample from one updater process. It can change
+// before the reply, differ between replicas, or disappear on restart.
+type APIFirmwareLocalStage struct {
+	// State is `Queued`, `Submitting`, or `Unknown`; none proves backend acceptance.
+	State APIFirmwareLocalStageState `json:"state"`
+	// SystemImageJobID is the preceding image handle, not a whole-update identity.
+	SystemImageJobID string `json:"systemImageJobId"`
+	// Source is the selected reader, or nil when absent or unrecognized.
+	Source *APIFirmwareSource `json:"source"`
+	// Observed is NICo's backend reply receipt, not when the stage was sampled.
+	Observed *time.Time `json:"observed"`
+}
+
+// FromProto replaces both lists independently, preserving usable evidence beside
+// read failures and treating absent sections as `Unsupported`.
+func (d *APIFirmwareOperations) FromProto(p *flowv1.FirmwareOperations) {
+	d.actionsFromProto(p.GetActions())
+	d.tasksFromProto(p.GetTasks())
+}
+
+// tasksFromProto replaces the task list independently so tray and rack responses
+// can share availability handling without constructing an unrelated action section.
+func (d *APIFirmwareOperations) tasksFromProto(tasks *flowv1.FirmwareTaskDetailsList) {
+	d.Tasks, d.TasksError = []APIFirmwareTask{}, cutil.GetPtr[APIFirmwareReadError]("Unsupported")
+	if tasks == nil {
+		return
+	}
+	if tasks.Error != nil {
+		d.TasksError.FromProto(*tasks.Error)
+		return
+	}
+	d.TasksError = nil
+	for _, task := range tasks.Entries {
+		var entry APIFirmwareTask
+		entry.FromProto(task)
+		d.Tasks = append(d.Tasks, entry)
+	}
+}
+
+// actionsFromProto preserves each evidence category and its independent failure.
+// No action ID or relationship between a request and a job is synthesized.
+func (d *APIFirmwareOperations) actionsFromProto(p *flowv1.FirmwareActionDetails) {
+	d.Actions = []APIFirmwareAction{}
+	d.ActionsError = &APIFirmwareActionReadErrors{Read: cutil.GetPtr[APIFirmwareReadError]("Unsupported")}
+	failure, isError := p.GetResult().(*flowv1.FirmwareActionDetails_Error)
+	if isError {
+		d.ActionsError.Read.FromProto(failure.Error)
+		return
+	}
+	value := p.GetValue()
+	if value == nil {
+		return
+	}
+	d.ActionsError = &APIFirmwareActionReadErrors{}
+	stored := value.GetStored()
+	if stored == nil {
+		d.ActionsError.Stored = cutil.GetPtr[APIFirmwareReadError]("Unsupported")
+	} else {
+		if stored.Error != nil {
+			d.ActionsError.Stored = new(APIFirmwareReadError)
+			d.ActionsError.Stored.FromCoreProto(stored.Error.Code)
+		}
+		if stored.RackContextError != nil {
+			d.ActionsError.RackContext = new(APIFirmwareReadError)
+			d.ActionsError.RackContext.FromCoreProto(stored.RackContextError.Code)
+		}
+		for _, current := range stored.Current {
+			entry := &APIFirmwareCurrentWork{}
+			entry.FromProto(current)
+			d.Actions = append(d.Actions, APIFirmwareAction{Current: entry})
+		}
+		for _, request := range stored.OutstandingRequests {
+			entry := &APIFirmwareRequest{}
+			entry.FromProto(request)
+			d.Actions = append(d.Actions, APIFirmwareAction{Request: entry})
+		}
+	}
+
+	backend := value.GetBackend()
+	if backend == nil {
+		d.ActionsError.Backend = cutil.GetPtr[APIFirmwareReadError]("Unsupported")
+	} else {
+		if backend.Error != nil {
+			d.ActionsError.Backend = new(APIFirmwareReadError)
+			d.ActionsError.Backend.FromCoreProto(backend.Error.Code)
+		}
+		var source APIFirmwareSource
+		source.FromProto(backend.Source)
+		var sourcePtr *APIFirmwareSource
+		if source != "" {
+			sourcePtr = &source
+		}
+		observed := detailsTimestamp(backend.ObservedAt)
+		for _, job := range backend.ActiveJobs {
+			entry := &APIFirmwareJob{JobID: job.GetJobId(), Source: sourcePtr, Observed: observed}
+			entry.Kind.FromProto(job.GetKind())
+			entry.State.FromProto(job.GetState())
+			d.Actions = append(d.Actions, APIFirmwareAction{Job: entry})
+		}
+		for _, reference := range backend.UnresolvedReferences {
+			entry := &APIFirmwareUnresolvedReference{JobID: reference.GetJobId(), Source: sourcePtr, Observed: observed}
+			entry.Kind.FromProto(reference.GetKind())
+			entry.Error.FromCoreProto(reference.GetError().GetCode())
+			d.Actions = append(d.Actions, APIFirmwareAction{Unresolved: entry})
+		}
+		if backend.LocalStage != nil {
+			entry := &APIFirmwareLocalStage{SystemImageJobID: backend.LocalStage.SystemImageJobId, Source: sourcePtr, Observed: observed}
+			entry.State.FromProto(backend.LocalStage.State)
+			d.Actions = append(d.Actions, APIFirmwareAction{LocalStage: entry})
+		}
+	}
+	if *d.ActionsError == (APIFirmwareActionReadErrors{}) {
+		d.ActionsError = nil
+	}
+}
+
+// FromProto retains recorded handles and times without inferring backend activity.
+func (d *APIFirmwareCurrentWork) FromProto(p *corev1.ComponentCurrentFirmwareWork) {
+	*d = APIFirmwareCurrentWork{}
+	if p == nil {
+		return
+	}
+	d.JobID, d.Started, d.PasswordRecoveryJobID = p.JobId, detailsTimestamp(p.StartedAt), p.PasswordRecoveryJobId
+	if p.GetTarget().GetTarget() != nil {
+		d.Target = &APIFirmwareActionTarget{}
+		d.Target.FromProto(p.Target)
+	}
+}
+
+// FromProto keeps saved request metadata separate from admitted or observed work.
+func (d *APIFirmwareRequest) FromProto(p *corev1.ComponentFirmwareRequest) {
+	*d = APIFirmwareRequest{}
+	d.Source.FromProto(p.GetSource())
+	if p == nil {
+		return
+	}
+	d.Requested, d.Initiator = detailsTimestamp(p.RequestedAt), p.Initiator
+	if p.GetTarget().GetTarget() != nil {
+		d.Target = &APIFirmwareActionTarget{}
+		d.Target.FromProto(p.Target)
+	}
+}
+
+// FromProto preserves the recorded target kind and unknown leaf metadata. Typed
+// host references are authoritative; legacy component strings are not parsed.
+func (d *APIFirmwareActionTarget) FromProto(p *corev1.ComponentFirmwareWorkTarget) {
+	*d = APIFirmwareActionTarget{}
+	switch target := p.GetTarget().(type) {
+	case *corev1.ComponentFirmwareWorkTarget_Host:
+		d.Host = &APIFirmwareHostTarget{}
+		d.Host.FromProto(target.Host)
+	case *corev1.ComponentFirmwareWorkTarget_FirmwareObject:
+		d.FirmwareObject = &APIFirmwareObjectTarget{}
+		if target.FirmwareObject != nil {
+			d.FirmwareObject.ObjectID = target.FirmwareObject.ObjectId
+		}
+	case *corev1.ComponentFirmwareWorkTarget_Nvos:
+		d.NVOS = &APIFirmwareNVOSTarget{}
+		if target.Nvos != nil {
+			d.NVOS.ObjectID, d.NVOS.Version = target.Nvos.ObjectId, target.Nvos.Version
+		}
+	}
+}
+
+// FromProto keeps the recorded version even when a typed component is absent.
+func (d *APIFirmwareHostTarget) FromProto(p *corev1.ComponentHostFirmwareTarget) {
+	*d = APIFirmwareHostTarget{}
+	if p == nil {
+		return
+	}
+	d.Version = p.Version
+	component := p.GetComponentRef()
+	if component != nil {
+		var componentType HostFirmwareComponentType
+		componentType.FromProto(component.Type)
+		if componentType != "" {
+			d.Type = &componentType
+		}
+		d.DriveModel = component.DriveModel
+	}
+}
+
+// FromProto categorizes saved requests; unrecognized sources become `Unknown`.
+func (s *APIFirmwareRequestSource) FromProto(p corev1.ComponentFirmwareRequestSource) {
+	switch p {
+	case corev1.ComponentFirmwareRequestSource_COMPONENT_FIRMWARE_REQUEST_SOURCE_HOST_REPROVISION:
+		*s = "HostReprovision"
+	case corev1.ComponentFirmwareRequestSource_COMPONENT_FIRMWARE_REQUEST_SOURCE_SWITCH_REPROVISION:
+		*s = "SwitchReprovision"
+	case corev1.ComponentFirmwareRequestSource_COMPONENT_FIRMWARE_REQUEST_SOURCE_SHELF_REPROVISION:
+		*s = "ShelfReprovision"
+	case corev1.ComponentFirmwareRequestSource_COMPONENT_FIRMWARE_REQUEST_SOURCE_RACK_MAINTENANCE:
+		*s = "RackMaintenance"
+	default:
+		*s = "Unknown"
+	}
+}
+
+// FromProto identifies the job protocol; unrecognized kinds become `Unknown`.
+func (k *APIFirmwareJobKind) FromProto(p corev1.ComponentFirmwareJobKind) {
+	switch p {
+	case corev1.ComponentFirmwareJobKind_COMPONENT_FIRMWARE_JOB_KIND_FIRMWARE_OBJECT:
+		*k = "FirmwareObject"
+	case corev1.ComponentFirmwareJobKind_COMPONENT_FIRMWARE_JOB_KIND_SWITCH_SYSTEM_IMAGE:
+		*k = "SwitchSystemImage"
+	default:
+		*k = "Unknown"
+	}
+}
+
+// FromProto preserves nonterminal states; unrecognized states become `Unknown`.
+func (s *APIFirmwareJobState) FromProto(p corev1.ComponentFirmwareActiveJobState) {
+	switch p {
+	case corev1.ComponentFirmwareActiveJobState_COMPONENT_FIRMWARE_ACTIVE_JOB_STATE_QUEUED:
+		*s = "Queued"
+	case corev1.ComponentFirmwareActiveJobState_COMPONENT_FIRMWARE_ACTIVE_JOB_STATE_IN_PROGRESS:
+		*s = "InProgress"
+	case corev1.ComponentFirmwareActiveJobState_COMPONENT_FIRMWARE_ACTIVE_JOB_STATE_VERIFYING:
+		*s = "Verifying"
+	default:
+		*s = "Unknown"
+	}
+}
+
+// FromProto reports submission progress; unrecognized stages become `Unknown`.
+func (s *APIFirmwareLocalStageState) FromProto(p corev1.ComponentFirmwareLocalStageState) {
+	switch p {
+	case corev1.ComponentFirmwareLocalStageState_COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_QUEUED:
+		*s = "Queued"
+	case corev1.ComponentFirmwareLocalStageState_COMPONENT_FIRMWARE_LOCAL_STAGE_STATE_SUBMITTING:
+		*s = "Submitting"
+	default:
+		*s = "Unknown"
+	}
+}
+
+// APIFirmwareTaskOperation names the firmware operation requested through Flow.
+type APIFirmwareTaskOperation string
+
+// APIFirmwareTargetKind distinguishes an explicit version or manifest from the
+// updater's configured default and unavailable request metadata.
+type APIFirmwareTargetKind string
+
+// APIFirmwareTask reports saved firmware intent independently of installed
+// firmware, effective defaults, and hardware execution.
+type APIFirmwareTask struct {
+	// ID is the Flow task UUID, usable with the existing task management APIs.
+	ID string `json:"id"`
+	// RackID is the external inventory rack ID, or nil when TargetsError is set.
+	RackID *string `json:"rackId"`
+	// Operation is the requested operation, or `Unknown` for an unrecognized value.
+	Operation APIFirmwareTaskOperation `json:"operation"`
+	// Targets is the complete recorded selection, or nil when TargetsError is set.
+	Targets []APIFirmwareTaskTargetGroup `json:"targets"`
+	// TargetsError explains unavailable identities without hiding the task metadata.
+	TargetsError *APIFirmwareReadError `json:"targetsError"`
+	// Status uses the public task status; `Waiting` and `Pending` both report `Pending`.
+	Status string `json:"status"`
+	// Created is the recorded creation time, or nil without a usable timestamp.
+	Created *time.Time `json:"created"`
+	// Updated is the recorded update time, or nil without a usable timestamp.
+	Updated *time.Time `json:"updated"`
+	// Started is the recorded execution start, not proof of hardware dispatch.
+	Started *time.Time `json:"started"`
+	// RequestedTargets preserves shared or explicitly type-specific request metadata.
+	// Nil means the service did not supply a recognized selection.
+	RequestedTargets *APIFirmwareRequestedTargets `json:"requestedTargets"`
+	// SubTargets preserves recorded selectors; empty uses backend defaults without opting into `dpu`.
+	SubTargets []string `json:"subTargets"`
+	// OverrideReadinessCheck records whether the request asked to bypass the readiness gate.
+	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
+	// OverrideVersionCheck records a requested version-check bypass; backend support determines its effect.
+	OverrideVersionCheck bool `json:"overrideVersionCheck"`
+	// StartTime is the recorded requested window start in Unix seconds; omitted or stored-zero bounds are nil.
+	StartTime *int64 `json:"startTime"`
+	// EndTime is the recorded requested window end in Unix seconds; omitted or stored-zero bounds are nil.
+	// The requested window does not establish whether the selected backend enforces it.
+	EndTime *int64 `json:"endTime"`
+	// WaitingContext describes scheduling for `Waiting` tasks; nil for other statuses.
+	WaitingContext *APIFirmwareTaskWaitingContext `json:"waitingContext"`
+}
+
+// APIFirmwareTaskTargetGroup identifies recorded targets using retained external
+// inventory, including soft-deleted members, without requiring current membership.
+type APIFirmwareTaskTargetGroup struct {
+	// Type is the recorded component type.
+	Type string `json:"type"`
+	// ComponentIDs preserves recorded selection order within the type.
+	ComponentIDs []string `json:"componentIds"`
+}
+
+// APIFirmwareRequestedTargets distinguishes shared input from explicit type
+// sections. Exactly one of Shared and ByType is populated; neither implies membership.
+type APIFirmwareRequestedTargets struct {
+	// Shared is the common requested target, or nil for type-specific input.
+	Shared *APIFirmwareTargetMetadata `json:"shared"`
+	// ByType contains only supplied sections in component-type order, or nil for shared input.
+	ByType []APIFirmwareTargetForType `json:"byType"`
+}
+
+// APIFirmwareTargetForType preserves one explicitly supplied type section.
+type APIFirmwareTargetForType struct {
+	// Type is the recorded component type, or `Unknown` for an unrecognized value.
+	Type string `json:"type"`
+	// Target is the sanitized requested version or manifest metadata.
+	Target APIFirmwareTargetMetadata `json:"target"`
+}
+
+// APIFirmwareTargetMetadata contains display metadata, never a manifest body or URL.
+type APIFirmwareTargetMetadata struct {
+	// Kind identifies the retained metadata; missing or unrecognized kinds use `Unavailable`.
+	Kind APIFirmwareTargetKind `json:"kind"`
+	// Value preserves the exact `Version` input, including whitespace, or `Manifest` ID.
+	// It does not establish which firmware the updater will select; other kinds use nil.
+	Value *string `json:"value"`
+}
+
+// APIFirmwareTaskWaitingContext reports other work in the rack without claiming
+// a saved waiting reason, readiness verdict, or queue position.
+type APIFirmwareTaskWaitingContext struct {
+	// ActiveConflicts lists `Pending`/`Running` tasks that conflict under the scheduler rule,
+	// ordered by creation time then ID. Both lists are empty when Error is set.
+	ActiveConflicts []APITaskSummary `json:"activeConflicts"`
+	// EarlierWaiting lists strictly earlier `Waiting` tasks, ordered by creation time then ID.
+	EarlierWaiting []APITaskSummary `json:"earlierWaiting"`
+	// Error is a context read failure, or nil on success.
+	Error *APIFirmwareReadError `json:"error"`
+}
+
+// FromProto keeps task intent usable when its full external selection cannot be
+// read. Firmware tasks select recorded members only, without power's rack effects.
+func (d *APIFirmwareTask) FromProto(p *flowv1.FirmwareTaskDetails) {
+	*d = APIFirmwareTask{
+		ID:                     p.GetId().GetId(),
+		Status:                 enumOr(ProtoToAPITaskStatusName, p.GetStatus(), "Unknown"),
+		Created:                detailsTimestamp(p.GetCreatedAt()),
+		Updated:                detailsTimestamp(p.GetUpdatedAt()),
+		Started:                detailsTimestamp(p.GetStartedAt()),
+		SubTargets:             append([]string{}, p.GetSubTargets()...),
+		OverrideReadinessCheck: p.GetOverrideReadinessCheck(),
+		OverrideVersionCheck:   p.GetOverrideVersionCheck(),
+		TargetsError:           cutil.GetPtr[APIFirmwareReadError]("Unsupported"),
+	}
+	d.Operation.FromProto(p.GetOperation())
+	if p != nil {
+		d.StartTime, d.EndTime = p.StartTime, p.EndTime
+	}
+	if p.GetRequestedTargets().GetSelection() != nil {
+		d.RequestedTargets = &APIFirmwareRequestedTargets{}
+		d.RequestedTargets.FromProto(p.GetRequestedTargets())
+	}
+	// REST combines `Waiting` and admitted `Pending`. Missing waiting context must
+	// remain visible so clients do not mistake it for an evaluated empty result.
+	// Context on other statuses is ignored because Flow supplies it only while waiting.
+	if p.GetStatus() == flowv1.TaskStatus_TASK_STATUS_WAITING {
+		d.WaitingContext = &APIFirmwareTaskWaitingContext{}
+		d.WaitingContext.FromProto(p.GetWaitingContext())
+	}
+
+	external := p.GetExternalTargets()
+	if external == nil {
+		return
+	}
+	if external.Error != nil {
+		d.TargetsError.FromProto(*external.Error)
+		return
+	}
+	d.TargetsError = cutil.GetPtr[APIFirmwareReadError]("InvalidResponse")
+	if external.RackId == "" {
+		return
+	}
+
+	groups, complete := taskTargetGroupsFromProto(p.GetTargets(), external.Targets)
+	if !complete {
+		return
+	}
+	targets := make([]APIFirmwareTaskTargetGroup, 0, len(groups))
+	for _, group := range groups {
+		targets = append(targets, APIFirmwareTaskTargetGroup(group))
+	}
+	d.RackID, d.Targets, d.TargetsError = &external.RackId, targets, nil
+}
+
+// FromProto replaces metadata without inferring type sections from task membership.
+func (d *APIFirmwareRequestedTargets) FromProto(p *flowv1.FirmwareRequestedTargets) {
+	*d = APIFirmwareRequestedTargets{}
+	switch selection := p.GetSelection().(type) {
+	case *flowv1.FirmwareRequestedTargets_Shared:
+		d.Shared = &APIFirmwareTargetMetadata{}
+		d.Shared.FromProto(selection.Shared)
+	case *flowv1.FirmwareRequestedTargets_ByType:
+		d.ByType = []APIFirmwareTargetForType{}
+		for _, item := range selection.ByType.GetEntries() {
+			entry := APIFirmwareTargetForType{Type: enumOr(ProtoToAPIRackComponentTypeName, item.GetComponentType(), "Unknown")}
+			entry.Target.FromProto(item.GetTarget())
+			d.ByType = append(d.ByType, entry)
+		}
+	}
+}
+
+// FromProto exposes only the metadata selected by its kind. `Unknown` metadata
+// cannot turn into a configured-default request or expose arbitrary text.
+func (d *APIFirmwareTargetMetadata) FromProto(p *flowv1.FirmwareTargetMetadata) {
+	*d = APIFirmwareTargetMetadata{}
+	d.Kind.FromProto(p.GetKind())
+	if d.Kind == "Version" || d.Kind == "Manifest" {
+		d.Value = cutil.GetPtr(p.GetValue())
+	}
+}
+
+// FromProto clears stale context; missing context reports `Unsupported`, while
+// an evaluated empty context has two empty lists and no error.
+func (d *APIFirmwareTaskWaitingContext) FromProto(p *flowv1.FirmwareTaskWaitingContext) {
+	*d = APIFirmwareTaskWaitingContext{ActiveConflicts: []APITaskSummary{}, EarlierWaiting: []APITaskSummary{}}
+	if p == nil {
+		d.Error = cutil.GetPtr[APIFirmwareReadError]("Unsupported")
+		return
+	}
+	if p.Error != nil {
+		d.Error = new(APIFirmwareReadError)
+		d.Error.FromProto(*p.Error)
+		return
+	}
+	for _, task := range p.ActiveConflicts {
+		entry := APITaskSummary{}
+		entry.FromProto(task)
+		d.ActiveConflicts = append(d.ActiveConflicts, entry)
+	}
+	for _, task := range p.EarlierWaiting {
+		entry := APITaskSummary{}
+		entry.FromProto(task)
+		d.EarlierWaiting = append(d.EarlierWaiting, entry)
+	}
+}
+
+// FromProto maps recorded firmware operations; unrecognized operations become `Unknown`.
+func (o *APIFirmwareTaskOperation) FromProto(p flowv1.FirmwareControlOperation) {
+	switch p {
+	case flowv1.FirmwareControlOperation_FIRMWARE_CONTROL_OPERATION_UPGRADE:
+		*o = "Upgrade"
+	case flowv1.FirmwareControlOperation_FIRMWARE_CONTROL_OPERATION_DOWNGRADE:
+		*o = "Downgrade"
+	case flowv1.FirmwareControlOperation_FIRMWARE_CONTROL_OPERATION_ROLLBACK:
+		*o = "Rollback"
+	default:
+		*o = "Unknown"
+	}
+}
+
+// FromProto preserves explicit defaults; missing or unrecognized kinds become `Unavailable`.
+func (k *APIFirmwareTargetKind) FromProto(p flowv1.FirmwareTargetKind) {
+	switch p {
+	case flowv1.FirmwareTargetKind_FIRMWARE_TARGET_KIND_CONFIGURED_DEFAULT:
+		*k = "ConfiguredDefault"
+	case flowv1.FirmwareTargetKind_FIRMWARE_TARGET_KIND_VERSION:
+		*k = "Version"
+	case flowv1.FirmwareTargetKind_FIRMWARE_TARGET_KIND_MANIFEST:
+		*k = "Manifest"
+	default:
+		*k = "Unavailable"
+	}
+}

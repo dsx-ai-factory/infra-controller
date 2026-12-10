@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn snippet_base_url_prefers_the_machines_override() {
         let mut state = test_app_state();
-        state.runtime_config.static_pxe_url = "http://nginx-cache.forge".to_string();
+        state.runtime_config.static_pxe_url = Some("http://nginx-cache.forge".to_string());
 
         let mut machine = machine_with_interface(None);
         assert_eq!(

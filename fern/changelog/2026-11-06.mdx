@@ -15,6 +15,10 @@ tags: ["unreleased", "deployment", "provisioning"]
 
 Follow [Upgrade Kea to 3.0 LTS](../../docs/provisioning/kea-lts-upgrade.md) for exact configuration changes, candidate validation, AppArmor requirements, and recovery steps.
 
+### Expected Rack Group member positions
+
+The new `position` field records an Expected Rack Group member's [physical rack unit from inventory](../../docs/provisioning/expected-inventory.md#resources-and-relationships). For a device at U19, set `position` to `19`. If the rack unit is unknown, you can leave the field unset.
+
 ### Scout boot artifacts move to Ubuntu 26.04 LTS
 
 Builds containing [PR #10216](https://github.com/dsx-ai-factory/infra-controller/pull/10216)

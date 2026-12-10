@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/uuid"
@@ -3626,6 +3627,343 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 	}
 }
 
+// infiniBandRecoveryFixture is an Instance with no InfiniBand Interfaces and a Ready
+// InfiniBand Partition owned by its Tenant.
+type infiniBandRecoveryFixture struct {
+	user      *cdbm.User
+	ip        *cdbm.InfrastructureProvider
+	site      *cdbm.Site
+	tenant    *cdbm.Tenant
+	partition *cdbm.InfiniBandPartition
+	instance  *cdbm.Instance
+}
+
+func newInfiniBandRecoveryFixture(t *testing.T, ctx context.Context, dbSession *cdb.Session) *infiniBandRecoveryFixture {
+	f := &infiniBandRecoveryFixture{}
+	f.user = util.TestBuildUser(t, dbSession, uuid.NewString(), []string{"test-org"}, []string{"admin"})
+	f.ip = util.TestBuildInfrastructureProvider(t, dbSession, "test-provider", "test-org", f.user)
+	f.site = util.TestBuildSite(t, dbSession, f.ip, "test-site", cdbm.SiteStatusRegistered, nil, f.user)
+	f.tenant = util.TestBuildTenant(t, dbSession, "test-tenant", "test-tenant-org", nil, f.user)
+	vpc := util.TestBuildVpc(t, dbSession, f.ip, f.site, f.tenant, "test-vpc")
+	f.partition = util.TestBuildInfiniBandPartition(t, dbSession, "test-ibp", f.site, f.tenant, cutil.GetPtr(uuid.New()), cdbm.InfiniBandPartitionStatusReady, false)
+
+	f.instance = &cdbm.Instance{
+		ID:                       uuid.New(),
+		Name:                     "test-instance",
+		TenantID:                 f.tenant.ID,
+		InfrastructureProviderID: f.ip.ID,
+		SiteID:                   f.site.ID,
+		VpcID:                    vpc.ID,
+		Labels:                   map[string]string{},
+		Status:                   cdbm.InstanceStatusReady,
+		CreatedBy:                f.user.ID,
+	}
+	f.instance.ControllerInstanceID = &f.instance.ID
+	_, err := dbSession.DB.NewInsert().Model(f.instance).Exec(ctx)
+	require.NoError(t, err)
+	return f
+}
+
+func TestManageInstance_createOrUpdateInfiniBandInterfaceFromSite(t *testing.T) {
+	const device = "MT2910 Family [ConnectX-7]"
+	physicalConfig := func(f *infiniBandRecoveryFixture) *corev1.InstanceIBInterfaceConfig {
+		return &corev1.InstanceIBInterfaceConfig{
+			Device:         device,
+			DeviceInstance: 0,
+			FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+			IbPartitionId:  &corev1.IBPartitionId{Value: f.partition.ControllerIBPartitionID.String()},
+		}
+	}
+	virtualConfig := func(f *infiniBandRecoveryFixture) *corev1.InstanceIBInterfaceConfig {
+		ifc := physicalConfig(f)
+		ifc.FunctionType = corev1.InterfaceFunctionType_VIRTUAL_FUNCTION
+		ifc.VirtualFunctionId = cutil.GetPtr(uint32(2))
+		return ifc
+	}
+	createInfiniBandInterface := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture, input cdbm.InfiniBandInterfaceCreateInput) *cdbm.InfiniBandInterface {
+		input.InstanceID = f.instance.ID
+		input.SiteID = f.site.ID
+		input.CreatedBy = f.user.ID
+		if input.InfiniBandPartitionID == uuid.Nil {
+			input.InfiniBandPartitionID = f.partition.ID
+		}
+		if input.Device == "" {
+			input.Device = device
+		}
+		if input.Status == "" {
+			input.Status = cdbm.InfiniBandInterfaceStatusPending
+		}
+		ibifc, err := cdbm.NewInfiniBandInterfaceDAO(dbSession).Create(ctx, nil, input)
+		require.NoError(t, err)
+		return ibifc
+	}
+	deleteInfiniBandInterface := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+		ibifc := createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{
+			IsPhysical:   true,
+			PhysicalGUID: cutil.GetPtr("1070fd0300bd43ad"),
+			GUID:         cutil.GetPtr("1070fd0300bd43ad"),
+			Status:       cdbm.InfiniBandInterfaceStatusDeleting,
+		})
+		require.NoError(t, cdbm.NewInfiniBandInterfaceDAO(dbSession).Delete(ctx, nil, ibifc.ID))
+		return ibifc
+	}
+	updatePartition := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, partition *cdbm.InfiniBandPartition, column string) {
+		_, err := dbSession.DB.NewUpdate().Model(partition).Column(column).WherePK().Exec(ctx)
+		require.NoError(t, err)
+	}
+
+	tests := []struct {
+		name   string
+		config func(f *infiniBandRecoveryFixture) *corev1.InstanceIBInterfaceConfig
+		// setup returns the existing or soft-deleted InfiniBand Interface the recovery should return, if any.
+		setup func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface
+		// want checks the recovered InfiniBand Interface; nil means recovery skips.
+		want func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface)
+	}{
+		{
+			name: "creates physical InfiniBand Interface by Controller IB Partition ID",
+			config: func(f *infiniBandRecoveryFixture) *corev1.InstanceIBInterfaceConfig {
+				ifc := physicalConfig(f)
+				ifc.Vendor = cutil.GetPtr("Mellanox Technologies")
+				ifc.DeviceInstance = 1
+				return ifc
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Equal(t, f.partition.ID, ibifc.InfiniBandPartitionID)
+				assert.Equal(t, f.site.ID, ibifc.SiteID)
+				assert.Equal(t, device, ibifc.Device)
+				assert.Equal(t, cutil.GetPtr("Mellanox Technologies"), ibifc.Vendor)
+				assert.Equal(t, 1, ibifc.DeviceInstance)
+				assert.True(t, ibifc.IsPhysical)
+				assert.Nil(t, ibifc.VirtualFunctionID)
+			},
+		},
+		{
+			name:   "creates virtual function InfiniBand Interface with its ID",
+			config: virtualConfig,
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.False(t, ibifc.IsPhysical)
+				assert.Equal(t, cutil.GetPtr(2), ibifc.VirtualFunctionID)
+			},
+		},
+		{
+			name:   "returns active InfiniBand Interface for the same partition, device, and function",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				return createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{IsPhysical: true})
+			},
+			want: func(*testing.T, *infiniBandRecoveryFixture, *cdbm.InfiniBandInterface) {},
+		},
+		{
+			name:   "distinguishes InfiniBand Interfaces by partition, device, device instance, and function type",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				other := util.TestBuildInfiniBandPartition(t, dbSession, "other-ibp", f.site, f.tenant, cutil.GetPtr(uuid.New()), cdbm.InfiniBandPartitionStatusReady, false)
+				createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{InfiniBandPartitionID: other.ID, IsPhysical: true})
+				createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{Device: "other-device", IsPhysical: true})
+				createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{DeviceInstance: 1, IsPhysical: true})
+				createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{})
+				return nil
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Equal(t, f.partition.ID, ibifc.InfiniBandPartitionID)
+				assert.Equal(t, device, ibifc.Device)
+				assert.Equal(t, 0, ibifc.DeviceInstance)
+				assert.True(t, ibifc.IsPhysical)
+			},
+		},
+		{
+			name:   "distinguishes virtual functions by ID",
+			config: virtualConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{VirtualFunctionID: cutil.GetPtr(1)})
+				return nil
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Equal(t, cutil.GetPtr(2), ibifc.VirtualFunctionID)
+			},
+		},
+		{
+			name:   "restores stale soft-deleted InfiniBand Interface as Pending without its old GUIDs",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				ibifc := deleteInfiniBandInterface(t, ctx, dbSession, f)
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.InfiniBandInterface)(nil), ibifc.ID)
+				return ibifc
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Nil(t, ibifc.Deleted)
+				assert.Nil(t, ibifc.PhysicalGUID)
+				assert.Nil(t, ibifc.GUID)
+			},
+		},
+		{
+			name:   "defers recently soft-deleted InfiniBand Interface",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				deleteInfiniBandInterface(t, ctx, dbSession, f)
+				return nil
+			},
+		},
+		{
+			name: "restores soft-deleted REST-created virtual function when the Site reports no ID",
+			config: func(f *infiniBandRecoveryFixture) *corev1.InstanceIBInterfaceConfig {
+				ifc := virtualConfig(f)
+				ifc.VirtualFunctionId = nil
+				return ifc
+			},
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				ibifc := createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{VirtualFunctionID: cutil.GetPtr(1)})
+				require.NoError(t, cdbm.NewInfiniBandInterfaceDAO(dbSession).Delete(ctx, nil, ibifc.ID))
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.InfiniBandInterface)(nil), ibifc.ID)
+				return ibifc
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Nil(t, ibifc.Deleted)
+				assert.Equal(t, cutil.GetPtr(1), ibifc.VirtualFunctionID)
+			},
+		},
+		{
+			name: "restores soft-deleted InfiniBand Interface with the reported vendor",
+			config: func(f *infiniBandRecoveryFixture) *corev1.InstanceIBInterfaceConfig {
+				ifc := physicalConfig(f)
+				ifc.Vendor = cutil.GetPtr("Mellanox Technologies")
+				return ifc
+			},
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				ibifc := createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{IsPhysical: true, Vendor: cutil.GetPtr("Old Vendor")})
+				require.NoError(t, cdbm.NewInfiniBandInterfaceDAO(dbSession).Delete(ctx, nil, ibifc.ID))
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.InfiniBandInterface)(nil), ibifc.ID)
+				return ibifc
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Equal(t, cutil.GetPtr("Mellanox Technologies"), ibifc.Vendor)
+			},
+		},
+		{
+			name:   "restores soft-deleted InfiniBand Interface without a vendor the Site no longer reports",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				ibifc := createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{IsPhysical: true, Vendor: cutil.GetPtr("Old Vendor")})
+				require.NoError(t, cdbm.NewInfiniBandInterfaceDAO(dbSession).Delete(ctx, nil, ibifc.ID))
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.InfiniBandInterface)(nil), ibifc.ID)
+				return ibifc
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Nil(t, ibifc.Vendor)
+			},
+		},
+		{
+			name:   "skips InfiniBand Interface an Instance update is removing",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{IsPhysical: true, Status: cdbm.InfiniBandInterfaceStatusDeleting})
+				return nil
+			},
+		},
+		{
+			name:   "creates InfiniBand Interface while an Instance update removes another one",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				createInfiniBandInterface(t, ctx, dbSession, f, cdbm.InfiniBandInterfaceCreateInput{DeviceInstance: 1, IsPhysical: true, Status: cdbm.InfiniBandInterfaceStatusDeleting})
+				return nil
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Equal(t, 0, ibifc.DeviceInstance)
+			},
+		},
+		{
+			name: "skips unknown Controller IB Partition ID",
+			config: func(f *infiniBandRecoveryFixture) *corev1.InstanceIBInterfaceConfig {
+				ifc := physicalConfig(f)
+				ifc.IbPartitionId = &corev1.IBPartitionId{Value: uuid.NewString()}
+				return ifc
+			},
+		},
+		{
+			name:   "skips InfiniBand Partition owned by another Tenant",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				f.partition.TenantID = util.TestBuildTenant(t, dbSession, "other-tenant", "other-tenant-org", nil, f.user).ID
+				updatePartition(t, ctx, dbSession, f.partition, "tenant_id")
+				return nil
+			},
+		},
+		{
+			name:   "skips InfiniBand Partition on another Site",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				f.partition.SiteID = util.TestBuildSite(t, dbSession, f.ip, "other-site", cdbm.SiteStatusRegistered, nil, f.user).ID
+				updatePartition(t, ctx, dbSession, f.partition, "site_id")
+				return nil
+			},
+		},
+		{
+			name:   "creates InfiniBand Interface for a Partition that is not Ready yet",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *infiniBandRecoveryFixture) *cdbm.InfiniBandInterface {
+				f.partition.Status = cdbm.InfiniBandPartitionStatusPending
+				updatePartition(t, ctx, dbSession, f.partition, "status")
+				return nil
+			},
+			want: func(t *testing.T, f *infiniBandRecoveryFixture, ibifc *cdbm.InfiniBandInterface) {
+				assert.Equal(t, f.partition.ID, ibifc.InfiniBandPartitionID)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbSession := util.TestInitDB(t)
+			t.Cleanup(func() {
+				dbSession.Close()
+			})
+			util.TestSetupSchema(t, dbSession)
+
+			f := newInfiniBandRecoveryFixture(t, ctx, dbSession)
+			var existing *cdbm.InfiniBandInterface
+			if tc.setup != nil {
+				existing = tc.setup(t, ctx, dbSession, f)
+			}
+			ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(dbSession)
+			before, _, err := ibifcDAO.GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
+			require.NoError(t, err)
+
+			activity := ManageInstance{dbSession: dbSession}
+			config := tc.config(f)
+			ibifc, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, f.site, f.instance, config)
+			require.NoError(t, err)
+
+			after, _, err := ibifcDAO.GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
+			require.NoError(t, err)
+			if tc.want == nil {
+				assert.Nil(t, ibifc)
+				assert.Equal(t, before, after)
+				return
+			}
+
+			require.NotNil(t, ibifc)
+			assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifc.Status)
+			assert.Equal(t, f.user.ID, ibifc.CreatedBy)
+			wantLen := len(before) + 1
+			if existing != nil {
+				assert.Equal(t, existing.ID, ibifc.ID)
+				if slices.ContainsFunc(before, func(b cdbm.InfiniBandInterface) bool { return b.ID == existing.ID }) {
+					wantLen = len(before)
+				}
+			}
+			tc.want(t, f, ibifc)
+			require.Len(t, after, wantLen)
+
+			repeated, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, f.site, f.instance, config)
+			require.NoError(t, err)
+			require.NotNil(t, repeated)
+			assert.Equal(t, ibifc.ID, repeated.ID)
+		})
+	}
+}
+
 // interfaceRecoveryFixture is an Instance with no Interfaces whose VPC holds a Subnet and a VPC Prefix.
 type interfaceRecoveryFixture struct {
 	user      *cdbm.User
@@ -5376,8 +5714,7 @@ func TestUpdateInstancesInDB_InfiniBandInterfaceReconciliation(t *testing.T) {
 		fx := newSpectrumXInventoryFixture(t)
 		ctx := context.Background()
 		const device = "MT2910 Family [ConnectX-7]"
-		controllerPartitionID := uuid.New()
-		partition := util.TestBuildInfiniBandPartition(t, fx.dbSession, "ib-partition", fx.site, fx.tenant, &controllerPartitionID, cdbm.InfiniBandPartitionStatusReady, false)
+		partition := util.TestBuildInfiniBandPartition(t, fx.dbSession, "ib-partition", fx.site, fx.tenant, cutil.GetPtr(uuid.New()), cdbm.InfiniBandPartitionStatusReady, false)
 		first := util.TestBuildInfiniBandInterface(t, fx.dbSession, fx.instance.ID, fx.site.ID, partition.ID, device, 0, true, nil, cdbm.InfiniBandInterfaceStatusPending, false)
 		second := util.TestBuildInfiniBandInterface(t, fx.dbSession, fx.instance.ID, fx.site.ID, partition.ID, device, 1, true, nil, cdbm.InfiniBandInterfaceStatusPending, false)
 
@@ -5387,7 +5724,7 @@ func TestUpdateInstancesInDB_InfiniBandInterfaceReconciliation(t *testing.T) {
 				Device:         device,
 				DeviceInstance: uint32(ibi.DeviceInstance),
 				FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
-				IbPartitionId:  &corev1.IBPartitionId{Value: controllerPartitionID.String()},
+				IbPartitionId:  &corev1.IBPartitionId{Value: partition.ControllerIBPartitionID.String()},
 			})
 		}
 
@@ -5421,4 +5758,363 @@ func TestUpdateInstancesInDB_InfiniBandInterfaceReconciliation(t *testing.T) {
 		assert.Nil(t, secondPersisted.GUID, "the second Interface has no reported status, so it must stay empty")
 		assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, secondPersisted.Status)
 	})
+
+	const device = "MT2910 Family [ConnectX-7]"
+	const guid = "1070fd0300bd43ad"
+
+	// newPartition builds a Ready InfiniBand Partition for the SpectrumX fixture's Tenant.
+	newPartition := func(t *testing.T, fx *spectrumXInventoryFixture) *cdbm.InfiniBandPartition {
+		return util.TestBuildInfiniBandPartition(t, fx.dbSession, "ib-partition", fx.site, fx.tenant, cutil.GetPtr(uuid.New()), cdbm.InfiniBandPartitionStatusReady, false)
+	}
+	physical := func(partition *cdbm.InfiniBandPartition, deviceInstance uint32) *corev1.InstanceIBInterfaceConfig {
+		return &corev1.InstanceIBInterfaceConfig{
+			Device:         device,
+			DeviceInstance: deviceInstance,
+			FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+			IbPartitionId:  &corev1.IBPartitionId{Value: partition.ControllerIBPartitionID.String()},
+		}
+	}
+	addInterface := func(t *testing.T, fx *spectrumXInventoryFixture, partition *cdbm.InfiniBandPartition, deviceInstance int, status string) *cdbm.InfiniBandInterface {
+		return util.TestBuildInfiniBandInterface(t, fx.dbSession, fx.instance.ID, fx.site.ID, partition.ID, device, deviceInstance, true, nil, status, false)
+	}
+	age := func(t *testing.T, fx *spectrumXInventoryFixture, ibifc *cdbm.InfiniBandInterface) {
+		_, err := fx.dbSession.DB.Exec("UPDATE infiniband_interface SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), ibifc.ID.String())
+		require.NoError(t, err)
+	}
+	report := func(t *testing.T, fx *spectrumXInventoryFixture, configs []*corev1.InstanceIBInterfaceConfig, statuses []*corev1.InstanceIBInterfaceStatus, syncState corev1.SyncState) []cdbm.InfiniBandInterface {
+		ctx := context.Background()
+		_, err := fx.manager.UpdateInstancesInDB(ctx, fx.site.ID, &corev1.InstanceInventory{
+			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+			Timestamp:       timestamppb.Now(),
+			Instances: []*corev1.Instance{{
+				Id:     &corev1.InstanceId{Value: fx.instance.ControllerInstanceID.String()},
+				Config: &corev1.InstanceConfig{Infiniband: &corev1.InstanceInfinibandConfig{IbInterfaces: configs}},
+				Status: &corev1.InstanceStatus{Infiniband: &corev1.InstanceInfinibandStatus{IbInterfaces: statuses, ConfigsSynced: syncState}},
+			}},
+			InventoryPage: &corev1.InventoryPage{
+				TotalPages: 1, CurrentPage: 1, PageSize: 1, TotalItems: 1,
+				ItemIds: []string{fx.instance.ControllerInstanceID.String()},
+			},
+		})
+		require.NoError(t, err)
+		ibifcs, _, err := cdbm.NewInfiniBandInterfaceDAO(fx.dbSession).GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{fx.instance.ID}}, cdbp.PageInput{}, nil)
+		require.NoError(t, err)
+		return ibifcs
+	}
+	bothGUIDs := []*corev1.InstanceIBInterfaceStatus{{PfGuid: cutil.GetPtr(guid), Guid: cutil.GetPtr(guid)}}
+
+	t.Run("recovers an Interface the Site reports and REST does not have", func(t *testing.T) {
+		fx := newSpectrumXInventoryFixture(t)
+		partition := newPartition(t, fx)
+
+		ibifcs := report(t, fx, []*corev1.InstanceIBInterfaceConfig{physical(partition, 0)}, bothGUIDs, corev1.SyncState_SYNCED)
+
+		require.Len(t, ibifcs, 1)
+		assert.Equal(t, partition.ID, ibifcs[0].InfiniBandPartitionID)
+		assert.Equal(t, cdbm.InfiniBandInterfaceStatusReady, ibifcs[0].Status)
+		assert.Equal(t, cutil.GetPtr(guid), ibifcs[0].PhysicalGUID)
+		assert.Equal(t, cutil.GetPtr(guid), ibifcs[0].GUID)
+	})
+
+	// Core reports no virtual function ID, so the function type alone keeps a virtual function
+	// that replaces a recovered physical function on the same slot from matching its row.
+	t.Run("a virtual function on a recovered physical function's slot gets its own row", func(t *testing.T) {
+		fx := newSpectrumXInventoryFixture(t)
+		partition := newPartition(t, fx)
+		recovered := report(t, fx, []*corev1.InstanceIBInterfaceConfig{physical(partition, 0)}, bothGUIDs, corev1.SyncState_SYNCED)
+		require.Len(t, recovered, 1)
+		virtual := physical(partition, 0)
+		virtual.FunctionType = corev1.InterfaceFunctionType_VIRTUAL_FUNCTION
+		const virtualGUID = "1070fd0300bd43ae"
+
+		ibifcs := report(t, fx, []*corev1.InstanceIBInterfaceConfig{virtual},
+			[]*corev1.InstanceIBInterfaceStatus{{PfGuid: cutil.GetPtr(guid), Guid: cutil.GetPtr(virtualGUID)}}, corev1.SyncState_SYNCED)
+
+		require.Len(t, ibifcs, 2)
+		byPhysical := map[bool]cdbm.InfiniBandInterface{}
+		for _, ibifc := range ibifcs {
+			byPhysical[ibifc.IsPhysical] = ibifc
+		}
+		assert.Equal(t, recovered[0].ID, byPhysical[true].ID)
+		assert.Equal(t, cutil.GetPtr(guid), byPhysical[true].GUID, "the physical function keeps its GUID")
+		assert.Equal(t, cutil.GetPtr(virtualGUID), byPhysical[false].GUID)
+		assert.Equal(t, cdbm.InfiniBandInterfaceStatusReady, byPhysical[false].Status)
+	})
+
+	t.Run("a reported Interface without a Partition ID is skipped", func(t *testing.T) {
+		fx := newSpectrumXInventoryFixture(t)
+		partition := newPartition(t, fx)
+		missingPartition := physical(partition, 0)
+		missingPartition.IbPartitionId = nil
+
+		ibifcs := report(t, fx, []*corev1.InstanceIBInterfaceConfig{missingPartition}, bothGUIDs, corev1.SyncState_SYNCED)
+
+		assert.Empty(t, ibifcs)
+	})
+
+	// The only reported Interface is recovered in the same pass that retires the row the Site
+	// dropped. Neither may wait on the other, or both stay stuck on every later pass.
+	t.Run("recovers a reported Interface and retires another the Site dropped", func(t *testing.T) {
+		fx := newSpectrumXInventoryFixture(t)
+		partition := newPartition(t, fx)
+		remove := addInterface(t, fx, partition, 1, cdbm.InfiniBandInterfaceStatusDeleting)
+		age(t, fx, remove)
+
+		ibifcs := report(t, fx, []*corev1.InstanceIBInterfaceConfig{physical(partition, 0)}, bothGUIDs, corev1.SyncState_SYNCED)
+
+		require.Len(t, ibifcs, 1)
+		assert.NotEqual(t, remove.ID, ibifcs[0].ID)
+		assert.Equal(t, 0, ibifcs[0].DeviceInstance)
+		assert.Equal(t, cdbm.InfiniBandInterfaceStatusReady, ibifcs[0].Status)
+	})
+
+	t.Run("keeps a Deleting Interface the Site still reports", func(t *testing.T) {
+		fx := newSpectrumXInventoryFixture(t)
+		partition := newPartition(t, fx)
+		retiring := addInterface(t, fx, partition, 0, cdbm.InfiniBandInterfaceStatusDeleting)
+		age(t, fx, retiring)
+
+		ibifcs := report(t, fx, []*corev1.InstanceIBInterfaceConfig{physical(partition, 0)}, bothGUIDs, corev1.SyncState_SYNCED)
+
+		require.Len(t, ibifcs, 1, "the Deleting row must be kept and not revived or duplicated")
+		assert.Equal(t, retiring.ID, ibifcs[0].ID)
+		assert.Equal(t, cdbm.InfiniBandInterfaceStatusDeleting, ibifcs[0].Status)
+	})
+
+	t.Run("records a physical GUID the Site reports before the GUID", func(t *testing.T) {
+		fx := newSpectrumXInventoryFixture(t)
+		partition := newPartition(t, fx)
+		ibifc := addInterface(t, fx, partition, 0, cdbm.InfiniBandInterfaceStatusPending)
+
+		ibifcs := report(t, fx, []*corev1.InstanceIBInterfaceConfig{physical(partition, 0)},
+			[]*corev1.InstanceIBInterfaceStatus{{PfGuid: cutil.GetPtr(guid)}}, corev1.SyncState_PENDING)
+
+		require.Len(t, ibifcs, 1)
+		assert.Equal(t, ibifc.ID, ibifcs[0].ID)
+		assert.Equal(t, cutil.GetPtr(guid), ibifcs[0].PhysicalGUID)
+		assert.Nil(t, ibifcs[0].GUID)
+		assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[0].Status)
+	})
+}
+
+func TestManageInstance_UpdateInstanceMetadata(t *testing.T) {
+	fullConfig := &corev1.InstanceConfig{
+		Tenant: &corev1.TenantConfig{
+			TenantOrganizationId: "test-tenant-org-1",
+			TenantKeysetIds:      []string{"keyset-1"},
+			Hostname:             cutil.GetPtr("node-1.example.com"),
+		},
+		Os: &corev1.InstanceOperatingSystemConfig{
+			PhoneHomeEnabled: true,
+			Variant: &corev1.InstanceOperatingSystemConfig_Ipxe{
+				Ipxe: &corev1.InlineIpxe{IpxeScript: "#!ipxe\nboot"},
+			},
+		},
+		Network: &corev1.InstanceNetworkConfig{
+			Interfaces: []*corev1.InstanceInterfaceConfig{{
+				FunctionType:     corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				NetworkSegmentId: &corev1.NetworkSegmentId{Value: uuid.NewString()},
+			}},
+		},
+		Infiniband: &corev1.InstanceInfinibandConfig{
+			IbInterfaces: []*corev1.InstanceIBInterfaceConfig{{
+				Device:         "MT2910 Family [ConnectX-7]",
+				DeviceInstance: 0,
+				FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				IbPartitionId:  &corev1.IBPartitionId{Value: uuid.NewString()},
+			}},
+		},
+		DpuExtensionServices: &corev1.InstanceDpuExtensionServicesConfig{
+			ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{{
+				ServiceId: uuid.NewString(),
+				Version:   "V1-T1761856992374052",
+			}},
+		},
+		Nvlink: &corev1.InstanceNVLinkConfig{
+			GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{{
+				DeviceInstance:     0,
+				LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: uuid.NewString()},
+			}},
+		},
+		NetworkSecurityGroupId: cutil.GetPtr(uuid.NewString()),
+		Spxconfig: &corev1.InstanceSpxConfig{
+			SpxAttachments: []*corev1.InstanceSpxAttachment{{
+				SpxPartitionId: &corev1.SpxPartitionId{Value: uuid.NewString()},
+				Device:         testSpectrumXDevice,
+				DeviceInstance: 0,
+				AttachmentType: corev1.SpxAttachmentType_Physical,
+			}},
+		},
+		PowerProfile: cutil.GetPtr("high-performance"),
+	}
+
+	promotedConfig := proto.Clone(fullConfig).(*corev1.InstanceConfig)
+	promotedConfig.Network = &corev1.InstanceNetworkConfig{
+		Interfaces: []*corev1.InstanceInterfaceConfig{
+			fullConfig.Network.Interfaces[0],
+			{
+				FunctionType:      corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+				VirtualFunctionId: cutil.GetPtr(uint32(1)),
+				NetworkSegmentId:  &corev1.NetworkSegmentId{Value: uuid.NewString()},
+			},
+		},
+	}
+
+	syncedNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_SYNCED,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_SYNCED,
+		},
+	}
+
+	pendingNetworkStatus := &corev1.InstanceStatus{
+		ConfigsSynced: corev1.SyncState_PENDING,
+		Network: &corev1.InstanceNetworkStatus{
+			ConfigsSynced: corev1.SyncState_PENDING,
+		},
+	}
+
+	tests := []struct {
+		name                   string
+		dbDescription          *string
+		dbLabels               map[string]string
+		configVersion          string
+		reportedConfig         *corev1.InstanceConfig
+		reportedStatus         *corev1.InstanceStatus
+		expectDeferred         bool
+		followUpConfig         *corev1.InstanceConfig
+		followUpStatus         *corev1.InstanceStatus
+		expectedConfig         *corev1.InstanceConfig
+		expectedIfVersionMatch *string
+	}{
+		{
+			name:                   "preserves full reported InstanceConfig and sets IfVersionMatch",
+			dbDescription:          cutil.GetPtr("updated-description"),
+			dbLabels:               map[string]string{"env": "prod"},
+			configVersion:          "V5-T1761856992374052",
+			reportedConfig:         fullConfig,
+			reportedStatus:         syncedNetworkStatus,
+			expectedConfig:         fullConfig,
+			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
+		},
+		{
+			name:           "omits IfVersionMatch and defaults nil Config when absent",
+			expectedConfig: &corev1.InstanceConfig{},
+		},
+		{
+			name:                   "defers staged network snapshot until Network reports SYNCED with promoted Interfaces",
+			dbDescription:          cutil.GetPtr("updated-description"),
+			dbLabels:               map[string]string{"env": "prod"},
+			configVersion:          "V5-T1761856992374052",
+			reportedConfig:         fullConfig,
+			reportedStatus:         pendingNetworkStatus,
+			expectDeferred:         true,
+			followUpConfig:         promotedConfig,
+			followUpStatus:         syncedNetworkStatus,
+			expectedConfig:         promotedConfig,
+			expectedIfVersionMatch: cutil.GetPtr("V5-T1761856992374052"),
+		},
+		{
+			name:           "defers metadata sync when Network config is present without Network status",
+			reportedConfig: fullConfig,
+			expectDeferred: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newSpectrumXInventoryFixture(t)
+			ctx := context.Background()
+
+			if tt.dbDescription != nil || tt.dbLabels != nil {
+				err := cdb.WithTx(ctx, fx.dbSession, func(tx *cdb.Tx) error {
+					updated, updateErr := cdbm.NewInstanceDAO(fx.dbSession).Update(ctx, tx, cdbm.InstanceUpdateInput{
+						InstanceID: fx.instance.ID,
+						InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{
+							Description: tt.dbDescription,
+							Labels:      tt.dbLabels,
+						},
+					})
+					if updateErr != nil {
+						return updateErr
+					}
+					fx.instance = updated
+					return nil
+				})
+				require.NoError(t, err)
+			}
+
+			controllerInstance := &corev1.Instance{
+				Id:            &corev1.InstanceId{Value: fx.instance.ControllerInstanceID.String()},
+				ConfigVersion: tt.configVersion,
+				Config:        tt.reportedConfig,
+				Status:        tt.reportedStatus,
+				Metadata: &corev1.Metadata{
+					Name:        "stale-site-name",
+					Description: "stale-site-description",
+					Labels: []*corev1.Label{
+						{Key: "cloud-unsafe-op", Value: cutil.GetPtr("true")},
+					},
+				},
+			}
+
+			temporalClient := &tmocks.Client{}
+			if tt.expectDeferred {
+				err := fx.manager.UpdateInstanceMetadata(ctx, fx.site.ID, temporalClient, fx.instance.ID, controllerInstance)
+				require.NoError(t, err)
+				temporalClient.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				if tt.followUpConfig == nil {
+					return
+				}
+				controllerInstance.Config = tt.followUpConfig
+				controllerInstance.Status = tt.followUpStatus
+			}
+
+			workflowRun := &tmocks.WorkflowRun{}
+			workflowRun.On("GetID").Return("test-workflow-id")
+			var capturedRequest *corev1.InstanceConfigUpdateRequest
+			temporalClient.Mock.On(
+				"ExecuteWorkflow",
+				mock.Anything,
+				client.StartWorkflowOptions{
+					ID:        "site-instance-update-metadata-" + fx.instance.ID.String(),
+					TaskQueue: queue.SiteTaskQueue,
+				},
+				"UpdateInstance",
+				mock.Anything,
+			).Run(func(args mock.Arguments) {
+				var ok bool
+				capturedRequest, ok = args.Get(3).(*corev1.InstanceConfigUpdateRequest)
+				require.True(t, ok)
+			}).Return(workflowRun, nil).Once()
+
+			err := fx.manager.UpdateInstanceMetadata(ctx, fx.site.ID, temporalClient, fx.instance.ID, controllerInstance)
+			require.NoError(t, err)
+			require.NotNil(t, capturedRequest)
+
+			assert.Equal(t, fx.instance.ControllerInstanceID.String(), capturedRequest.GetInstanceId().GetValue())
+			assert.Equal(t, tt.expectedIfVersionMatch, capturedRequest.IfVersionMatch)
+			assert.Equal(t, fx.instance.Name, capturedRequest.GetMetadata().GetName())
+
+			expectedDescription := ""
+			if tt.dbDescription != nil {
+				expectedDescription = *tt.dbDescription
+			}
+			assert.Equal(t, expectedDescription, capturedRequest.GetMetadata().GetDescription())
+
+			gotLabels := make(map[string]string, len(capturedRequest.GetMetadata().GetLabels()))
+			for _, label := range capturedRequest.GetMetadata().GetLabels() {
+				gotLabels[label.GetKey()] = label.GetValue()
+			}
+			expectedLabels := map[string]string{}
+			for k, v := range tt.dbLabels {
+				expectedLabels[k] = v
+			}
+			assert.Equal(t, expectedLabels, gotLabels)
+			assert.True(t, proto.Equal(tt.expectedConfig, capturedRequest.GetConfig()), "expected InstanceConfig to be preserved intact")
+
+			temporalClient.AssertExpectations(t)
+			workflowRun.AssertExpectations(t)
+		})
+	}
 }

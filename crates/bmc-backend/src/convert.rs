@@ -15,8 +15,9 @@
  * limitations under the License.
  */
 
-use bmc_platform::{AuthError, PlatformError};
+use bmc_platform::{AuthError, PlatformError, ServiceRootIdentity, UnreachableCause};
 use libredfish::RedfishError;
+use libredfish::model::service_root::{RedfishVendor, ServiceRoot};
 
 /// Classifies a libredfish failure as the drivers classify theirs, keeping
 /// libredfish's message wherever the platform error can carry one. Callers
@@ -49,8 +50,11 @@ pub fn platform_error(error: RedfishError) -> PlatformError {
             message_id: None,
             message: error.to_string(),
         },
-        RedfishError::NetworkError { .. } | RedfishError::ReqwestError(_) => {
-            PlatformError::Unreachable
+        RedfishError::NetworkError { ref source, .. } | RedfishError::ReqwestError(ref source) => {
+            PlatformError::Unreachable {
+                cause: UnreachableCause::from_transport(source.is_connect(), source.is_timeout()),
+                message: error.to_string(),
+            }
         }
         RedfishError::JsonDeserializeError { .. }
         | RedfishError::JsonSerializeError { .. }
@@ -67,11 +71,55 @@ pub fn platform_error(error: RedfishError) -> PlatformError {
     }
 }
 
+/// The vendor libredfish resolves from a service root's `Vendor`, `Product`,
+/// and `Oem` keys. Some BMCs, such as the Supermicro SYS-121H-TNR, leave
+/// `Vendor` null and name themselves only in `Oem` (NVBug 6338388). `Err`
+/// carries the vendor text libredfish observed when it recognizes none.
+pub fn redfish_vendor(root: &ServiceRootIdentity) -> Result<RedfishVendor, Option<String>> {
+    let root = ServiceRoot {
+        vendor: root.vendor.clone(),
+        product: root.product.clone(),
+        // libredfish reads only the `Oem` keys.
+        oem: (!root.oem_keys.is_empty()).then(|| {
+            root.oem_keys
+                .iter()
+                .map(|key| (key.clone(), serde_json::Value::Null))
+                .collect()
+        }),
+        ..Default::default()
+    };
+    match root.vendor() {
+        Some(vendor) if vendor != RedfishVendor::Unknown => Ok(vendor),
+        _ => Err(root.vendor_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use carbide_test_support::value_scenarios;
 
     use super::*;
+
+    #[test]
+    fn a_service_root_names_its_vendor_in_vendor_or_oem() {
+        let root = |vendor: Option<&str>, oem_keys: &[&str]| ServiceRootIdentity {
+            vendor: vendor.map(str::to_string),
+            product: None,
+            oem_keys: oem_keys.iter().map(ToString::to_string).collect(),
+        };
+        value_scenarios!(run = |root: ServiceRootIdentity| redfish_vendor(&root);
+            "named in Vendor" {
+                root(Some("Dell"), &[]) => Ok(RedfishVendor::Dell),
+            }
+            "named only in Oem" {
+                root(None, &["Supermicro"]) => Ok(RedfishVendor::Supermicro),
+            }
+            "not recognized" {
+                root(Some("Acme"), &[]) => Err(Some("Acme".to_string())),
+                root(None, &[]) => Err(None),
+            }
+        );
+    }
 
     #[test]
     fn libredfish_errors_keep_the_cases_callers_branch_on() {

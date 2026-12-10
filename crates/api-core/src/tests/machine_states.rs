@@ -16,8 +16,7 @@
  */
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use ::rpc::measured_boot::FromGrpc;
 use base64::prelude::*;
@@ -1203,8 +1202,26 @@ async fn test_nvme_clean_failed_state_host(pool: sqlx::PgPool) {
         .await
         .unwrap();
 
-    // let state machine check the failure condition.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // Expire only the reboot request. Its one-minute deadline must follow the
+    // real `Failed` entry so the retry does not use the state-entry fallback.
+    let retry_at = Utc::now();
+    assert!(host.current_version().timestamp() < retry_at);
+    let reboot_request = MachineLastRebootRequested {
+        time: retry_at - Duration::minutes(1),
+        ..host.status.last_reboot_requested.unwrap()
+    };
+    let mut txn = env.db_txn().await;
+    db::machine::record_reboot_request(&host.id, txn.as_mut(), &reboot_request)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let retry_host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(retry_host.current_version(), host.current_version());
+    assert_eq!(
+        retry_host.status.last_reboot_requested,
+        Some(reboot_request)
+    );
     env.run_machine_state_controller_iteration().await;
 
     let host = mh.host().db_machine(&env.pool).await;
@@ -2095,9 +2112,18 @@ async fn test_dpu_heartbeat(pool: sqlx::PgPool) -> sqlx::Result<()> {
     // Ensure DPU network status is recorded
     mh.network_configured(&env).await;
 
+    // Use one nondefault deadline for both healthy and expired heartbeats.
+    let dpu_up_threshold = Duration::minutes(2);
+    let handler = MachineStateHandlerBuilder::builder(env.api.instrumentation.clone())
+        .dpu_up_threshold(dpu_up_threshold)
+        .reachability_params(env.reachability_params)
+        .attestation_enabled(env.attestation_enabled)
+        .hardware_models(env.config.get_firmware_config())
+        .power_options_config(env.config.power_manager_options.clone().into())
+        .build();
+    env.override_machine_state_controller_handler(handler).await;
     env.run_machine_state_controller_iteration().await;
 
-    // create_dpu_machine runs record_dpu_network_status, so machine should be healthy
     let dpu_machine = mh.dpu().db_machine(&env.pool).await;
     assert!(
         dpu_machine
@@ -2126,45 +2152,94 @@ async fn test_dpu_heartbeat(pool: sqlx::PgPool) -> sqlx::Result<()> {
     );
     assert_eq!(
         env.test_meter
-            .formatted_metric("carbide_hosts_unhealthy_by_probe_id_count{fresh=\"true\",probe_id=\"HeartbeatTimeout\",probe_target=\"forge-dpu-agent\"}"),
+            .formatted_metric("carbide_hosts_unhealthy_by_probe_id_count{fresh=\"true\",in_use=\"false\",probe_id=\"HeartbeatTimeout\",probe_target=\"forge-dpu-agent\"}"),
         None,
     );
     assert_eq!(
         env.test_meter
-            .formatted_metric("carbide_hosts_unhealthy_by_probe_id_count{fresh=\"true\",probe_id=\"HeartbeatTimeout\",probe_target=\"hardware-health\"}"),
+            .formatted_metric("carbide_hosts_unhealthy_by_probe_id_count{fresh=\"true\",in_use=\"false\",probe_id=\"HeartbeatTimeout\",probe_target=\"hardware-health\"}"),
         None,
     );
 
-    // Tell state handler to mark DPU as unhealthy after 1 second
-    let handler = MachineStateHandlerBuilder::builder(env.api.instrumentation.clone())
-        .dpu_up_threshold(chrono::Duration::seconds(1))
-        .reachability_params(env.reachability_params)
-        .attestation_enabled(env.attestation_enabled)
-        .hardware_models(env.config.get_firmware_config())
-        .power_options_config(env.config.power_manager_options.clone().into())
-        .build();
-    env.override_machine_state_controller_handler(handler).await;
-    env.run_machine_state_controller_iteration().await;
+    // `update_network_status_observation` rejects older reports, so backdate
+    // the stored fixture directly. Two and a half minutes exceeds the override
+    // but not the five-minute default. Keep health fresh and the timestamp gap
+    // below the override so only the network heartbeat's age triggers timeout.
+    let now = Utc::now();
+    let stale_observed_at = now - Duration::seconds(150);
+    let health_observed_at = now - Duration::minutes(1);
+    let mut txn = env.db_txn().await;
+    let updated = sqlx::query(
+        "UPDATE machines \
+         SET network_status_observation = \
+             jsonb_set(network_status_observation, '{observed_at}', $2), \
+             health_reports = \
+             jsonb_set(health_reports, '{merges,forge-dpu-agent,observed_at}', $3) \
+         WHERE id = $1",
+    )
+    .bind(dpu_machine.id)
+    .bind(sqlx::types::Json(stale_observed_at))
+    .bind(sqlx::types::Json(health_observed_at))
+    .execute(txn.as_mut())
+    .await?;
+    assert_eq!(updated.rows_affected(), 1);
+    txn.commit().await.expect("commit the stale heartbeat");
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-    // Run the state state handler *twice* because metrics are reported before
-    // state transitions occur in `handle_object_state`. Thus, we can only see
-    // the updated metrics set in the first iteration by running another round.
-    env.run_machine_state_controller_iteration().await;
-    env.run_machine_state_controller_iteration().await;
-
-    // Now the network should be marked unhealthy
     let dpu_machine = mh.dpu().db_machine(&env.pool).await;
-    assert!(
-        !dpu_machine
-            .dpu_agent_health_report()
-            .unwrap()
-            .alerts
-            .is_empty(),
-        "DPU is not healthy: {:?}",
-        dpu_machine.dpu_agent_health_report().unwrap()
+    assert_eq!(
+        dpu_machine
+            .network_status_observation
+            .as_ref()
+            .expect("DPU should have reported network status")
+            .observed_at,
+        stale_observed_at,
     );
+    assert_eq!(
+        dpu_machine.dpu_agent_health_report().unwrap().observed_at,
+        Some(health_observed_at),
+    );
+
+    let host_before_timeout = mh.host().db_machine(&env.pool).await;
+
+    // The first iteration persists the timeout.
+    env.run_machine_state_controller_iteration().await;
+
+    let dpu_machine = mh.dpu().db_machine(&env.pool).await;
+    let report = dpu_machine.dpu_agent_health_report().unwrap();
+    assert_eq!(
+        report.alerts.len(),
+        1,
+        "expected a persisted heartbeat timeout"
+    );
+    let alert = &report.alerts[0];
+    assert_eq!(alert.id, HealthProbeId::heartbeat_timeout());
+    assert_eq!(
+        alert.target.as_deref(),
+        Some(HealthReport::DPU_AGENT_SOURCE)
+    );
+    assert_eq!(
+        alert.message,
+        format!("Last seen over {dpu_up_threshold} ago"),
+    );
+
+    let host_after_timeout = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host_after_timeout.current_state(), &ManagedHostState::Ready);
+    assert_eq!(
+        host_after_timeout.current_version(),
+        host_before_timeout.current_version(),
+    );
+    let Some(PersistentStateHandlerOutcome::DoNothing {
+        source_ref: Some(timeout_source),
+    }) = &host_after_timeout.controller_state_outcome
+    else {
+        panic!("expected a committed heartbeat timeout iteration");
+    };
+
+    // The second iteration collects metrics from the persisted timeout.
+    env.run_machine_state_controller_iteration().await;
+
+    let dpu_after_metrics = mh.dpu().db_machine(&env.pool).await;
+    assert_eq!(dpu_after_metrics.dpu_agent_health_report(), Some(report));
 
     // The up count reflects the heartbeat timeout.
     assert_eq!(
@@ -2205,6 +2280,20 @@ async fn test_dpu_heartbeat(pool: sqlx::PgPool) -> sqlx::Result<()> {
             .unwrap(),
         "1"
     );
+
+    let host_after_metrics = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host_after_metrics.current_state(), &ManagedHostState::Ready);
+    assert_eq!(
+        host_after_metrics.current_version(),
+        host_before_timeout.current_version(),
+    );
+    let Some(PersistentStateHandlerOutcome::DoNothing {
+        source_ref: Some(metrics_source),
+    }) = &host_after_metrics.controller_state_outcome
+    else {
+        panic!("expected a committed metrics iteration");
+    };
+    assert_ne!(metrics_source, timeout_source);
 
     Ok(())
 }
@@ -3017,9 +3106,9 @@ async fn test_measurement_host_init_failed_to_waiting_for_measurements_to_pendin
     let mut overrides = TestEnvOverrides::with_config(config);
 
     // set NRAS verifier to fail
-    let nras_should_fail_parsing_flag = Arc::new(AtomicBool::new(true));
+    let nras_appraisal_status = Arc::new(Mutex::new(nras::EarStatus::Contraindicated));
 
-    overrides.nras_should_fail_parsing = Some(nras_should_fail_parsing_flag.clone());
+    overrides.nras_appraisal_status = Some(nras_appraisal_status.clone());
 
     let env = create_test_env_with_overrides(pool, overrides).await;
 
@@ -3158,7 +3247,7 @@ async fn test_measurement_host_init_failed_to_waiting_for_measurements_to_pendin
 
     spdm_attestation_run_to_failed_then_to_success(
         env,
-        nras_should_fail_parsing_flag,
+        nras_appraisal_status,
         &mh,
         &mut txn,
         |job_id| ManagedHostState::HostInit {

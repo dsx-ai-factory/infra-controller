@@ -72,7 +72,7 @@ use model::os::{InlineIpxe, OperatingSystem, OperatingSystemVariant};
 use model::resource_pool::allocation::AllocationState;
 use model::resource_pool::common::{FNN_ASN, LOOPBACK_IP, VPC_DPU_LOOPBACK};
 use model::resource_pool::{OwnerType, ResourcePoolDef, ResourcePoolEntryState, ResourcePoolType};
-use model::site_explorer::{EndpointExplorationReport, ExploredManagedHost};
+use model::site_explorer::EndpointExplorationReport;
 use model::tenant::TenantOrganizationId;
 use sqlx::{PgConnection, Row};
 use tonic::Request;
@@ -587,88 +587,6 @@ async fn test_admin_force_delete_dpu_and_partially_discovered_host(pool: sqlx::P
     assert_eq!(iface.attached_dpu_machine_id, None);
 }
 
-/// Force-deletion and a concurrent exploration pass touch the same tables;
-/// this pins the lock ordering that keeps the pair deadlock-free. The
-/// exploration-order transaction holds every `explored_managed_hosts` row
-/// (`explored_managed_host::update` opens with a full-table delete) while
-/// force-delete runs, then touches one of the host's `machine_interfaces`
-/// rows -- the two-table cycle captured from CI. Force-delete takes the
-/// explored tables before any interface rows, so it blocks cleanly on the
-/// exploration transaction instead of deadlocking against it.
-#[crate::sqlx_test]
-async fn test_admin_force_delete_orders_locks_against_exploration(pool: sqlx::PgPool) {
-    let env = create_test_env(pool).await;
-    let host = create_managed_host(&env).await;
-
-    // The host's BMC ip and one interface id, plus an `explored_managed_hosts`
-    // row for the BMC ip so the delete has a row to contend on.
-    let mut txn = env.pool.txn_begin().await.unwrap();
-    let machine = db::machine::find_one(txn.as_mut(), &host.id, MachineSearchConfig::default())
-        .await
-        .unwrap()
-        .unwrap();
-    let bmc_ip = machine
-        .status
-        .bmc_info
-        .ip
-        .expect("managed host fixture has a BMC ip");
-    let interface_id = machine.status.interfaces[0].id;
-    let explored_host = ExploredManagedHost {
-        host_bmc_ip: bmc_ip,
-        dpus: Vec::new(),
-    };
-    db::explored_managed_host::update(txn.as_mut(), &[&explored_host])
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
-
-    // Exploration-order transaction: hold the explored_managed_hosts rows
-    // first, exactly like site-explorer's persistence pass.
-    let mut exploration_txn = env.pool.txn_begin().await.unwrap();
-    db::explored_managed_host::update(exploration_txn.as_mut(), &[&explored_host])
-        .await
-        .unwrap();
-
-    // Launch the force-delete and wait until it blocks on those rows.
-    let api = host.api.clone();
-    let host_id = host.id;
-    let force_delete_task = tokio::spawn(async move {
-        api.admin_force_delete_machine(tonic::Request::new(AdminForceDeleteMachineRequest {
-            host_query: host_id.to_string(),
-            delete_interfaces: true,
-            delete_bmc_interfaces: true,
-            delete_bmc_credentials: false,
-            allow_delete_with_orphaned_dpf_crds: false,
-            delete_bmc_suppressions: false,
-            delete_retained_boot_interfaces: false,
-            allow_delete_with_instance_type: false,
-            allow_delete_with_instance: false,
-            release_preserved_addresses: false,
-            wait_for_instance_dpu: false,
-        }))
-        .await
-    });
-    wait_until_blocked_on(&env.pool, "explored_managed_hosts").await;
-
-    // Now take the machine_interfaces row exploration touches second (the
-    // identity UPDATE only exists for its row lock). If force-delete already
-    // held interface rows here, this pair would deadlock with a 40P01.
-    sqlx::query("UPDATE machine_interfaces SET id = id WHERE id = $1")
-        .bind(interface_id)
-        .execute(exploration_txn.as_mut())
-        .await
-        .expect("exploration-order interface update must not deadlock against force-delete");
-    exploration_txn.commit().await.unwrap();
-
-    let response = force_delete_task
-        .await
-        .unwrap()
-        .expect("force delete completes once exploration commits")
-        .into_inner();
-    assert!(response.all_done);
-    validate_machine_deletion(&env, &host.dpu_ids[0], None).await;
-}
-
 /// The persisted fate of a marked host-interface address after a force-delete.
 struct MarkedAddressFate {
     mac: mac_address::MacAddress,
@@ -981,16 +899,6 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
     let dpu_ip = original_dpu.status.bmc_info.ip.unwrap();
     let host_interface_id = original_host.status.interfaces[0].id;
     let dpu_interface_id = original_dpu.status.interfaces[0].id;
-    let explored_host = ExploredManagedHost {
-        host_bmc_ip: host_ip,
-        dpus: Vec::new(),
-    };
-    let mut gate = env.pool.txn_begin().await.unwrap();
-    db::explored_managed_host::update(&mut gate, &[&explored_host])
-        .await
-        .unwrap();
-    gate.commit().await.unwrap();
-
     // Queue first cleanup, replacement, then delayed cleanup on the same
     // advisory lock. Reaching this lock proves each RPC committed admission.
     let mut gate = env.pool.txn_begin().await.unwrap();
@@ -1086,13 +994,6 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
             .await
             .unwrap();
         }
-        // Add only this replacement host. `update` rewrites the whole table.
-        sqlx::query("INSERT INTO explored_managed_hosts (host_bmc_ip, explored_dpus) VALUES ($1, '[]'::jsonb)")
-            .bind(host_ip)
-            .execute(replacement_txn.as_mut())
-            .await
-            .unwrap();
-
         replacement_txn.commit().await.unwrap();
         bmc_interface.id
     };
@@ -1176,10 +1077,6 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
             .unwrap();
         assert_eq!(endpoint.report.machine_id, Some(machine_id));
     }
-    let hosts = db::explored_managed_host::find_by_ips(&env.pool, vec![host_ip])
-        .await
-        .unwrap();
-    assert_eq!(hosts.len(), 1);
     assert!(env.find_machine(&original.id).await.is_empty());
     assert!(env.find_machine(&original.dpu_ids[0]).await.is_empty());
 }

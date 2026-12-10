@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -45,6 +46,11 @@ type fixtureSite struct {
 	configReads    int
 	readHook       func(string)
 	tenantAt       time.Time
+	settings       *InstanceSettings
+	postSetup      chan struct{}
+	postSetupOnce  sync.Once
+	postSetupFrame int64
+	afterSweep     func()
 }
 
 func (s *fixtureSite) Fixture(ctx context.Context, kind string) (probeapi.FixtureResponse, error) {
@@ -89,6 +95,12 @@ func (s *fixtureSite) Fixture(ctx context.Context, kind string) (probeapi.Fixtur
 	return reply, nil
 }
 func (s *fixtureSite) Units(ctx context.Context, q probeapi.Filter, pattern *string, page probe.Page) (probeapi.UnitsResponse, error) {
+	s.mu.Lock()
+	if s.afterSweep != nil && s.postSetupFrame != 0 && s.meta(probeapi.FamilyHost).SweepStart.Unix() != s.postSetupFrame {
+		s.afterSweep()
+		s.afterSweep, s.frame = nil, -1
+	}
+	s.mu.Unlock()
 	if s.mode == "first-instance-sweep" && time.Now().Before(s.tenantAt) && familyFor(q) == probeapi.FamilyRestInstances {
 		return probeapi.UnitsResponse{}, &probe.Error{Kind: probe.NoCompleteSweep}
 	}
@@ -102,6 +114,26 @@ func (s *fixtureSite) Config(ctx context.Context, q probe.ConfigFilter) (probeap
 	v.Metrics, v.RestSite = nil, nil
 	if s.mode == "first-allocation-sweep" && time.Now().Before(s.tenantAt) {
 		v.Rest = nil
+	}
+	setup := s.settings.setupAt
+	postSetup := !setup.IsZero() && v.Rest != nil && v.Rest.ReadStart.After(setup)
+	if postSetup {
+		s.postSetupOnce.Do(func() {
+			s.mu.Lock()
+			s.postSetupFrame = s.meta(probeapi.FamilyHost).SweepStart.Unix()
+			s.mu.Unlock()
+			close(s.postSetup)
+		})
+	}
+	// A read that began before setup cannot hold the allocation setup created.
+	switch {
+	case s.mode == "post-setup-short" && !setup.IsZero() && v.Rest != nil:
+		v.Rest.TenantAllocation.UnusedUsable = 1
+	case strings.HasPrefix(s.mode, "post-setup-") && !setup.IsZero() && v.Rest != nil && (!postSetup || s.mode == "post-setup-stale"):
+		v.Rest.TenantAllocation.UnusedUsable = 0
+		if s.mode == "post-setup-stale" {
+			v.Rest.ReadStart.Time, v.Rest.ReadAt.Time = setup.Add(-time.Second), setup
+		}
 	}
 	switch s.allocationMode {
 	case "failed":
@@ -144,6 +176,7 @@ func fixtureRig(t *testing.T) (*fixtureRun, *fixtureSite, *rig) {
 	test.s.Rest.Org = "tenant"
 	test.s.Fixture = FixtureSettings{Name: "fixture", SiteID: instanceUUID(800), SetupSeconds: 3600, IPBlockCIDR: "10.210.0.0/16", FabricPrefixCIDRs: []string{"10.210.0.0/16"}, MachineCapabilities: []probeapi.MachineCapability{{Type: "GPU", Name: "gpu", Count: new(uint64(4))}}}
 	test.s.sidecar = site
+	site.settings, site.postSetup = &test.s, make(chan struct{})
 	test.rest.client = &http.Client{Transport: site}
 	test.rest.settings = test.s
 	in := &instanceRun{t: test, w: r.w, ctx: c.Context(), end: time.Now().Add(time.Hour), fixtureRESTClosed: true, d: instanceDetail{Evidence: map[string]any{}}}
@@ -506,7 +539,7 @@ func TestFixtureDryRunFreezesBeforePlanning(t *testing.T) {
 }
 
 func TestFixtureCreateDeleteOwnedAndBorrowedResources(t *testing.T) {
-	for _, mode := range []string{"background", "fresh-account", "unstable-selected", "rack", "dpu", "lifecycle-assigned-ready", "lifecycle-failure", "all-instances-gone", "missing-candidate", "fabric-root", "fallback-root", "partial-overlap", "partial-rerun", "unattested-child", "delayed-child", "delayed-id", "delayed-parent", "delayed-prefix", "delayed-tenant", "delayed-site", "delayed-status", "first-allocation-sweep", "first-instance-sweep", "borrowed-invited", "borrowed-unlinked", "borrowed-disabled", "account-link-id", "account-link-scope", "account-accept-id", "account-accept-scope", "account-capability-scope", "cleanup-config-present", "cleanup-config-missing", "cleanup-retained-error"} {
+	for _, mode := range []string{"background", "fresh-account", "unstable-selected", "rack", "dpu", "lifecycle-assigned-ready", "lifecycle-failure", "all-instances-gone", "missing-candidate", "fabric-root", "fallback-root", "partial-overlap", "partial-rerun", "unattested-child", "delayed-child", "delayed-id", "delayed-parent", "delayed-prefix", "delayed-tenant", "delayed-site", "delayed-status", "first-allocation-sweep", "post-setup-allocation", "post-setup-stale", "post-setup-short", "first-instance-sweep", "borrowed-invited", "borrowed-unlinked", "borrowed-disabled", "account-link-id", "account-link-scope", "account-accept-id", "account-accept-scope", "account-capability-scope", "cleanup-config-present", "cleanup-config-missing", "cleanup-retained-error"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f, s, r := fixtureRig(t)
@@ -514,6 +547,9 @@ func TestFixtureCreateDeleteOwnedAndBorrowedResources(t *testing.T) {
 				test.s.preparing = true
 				if strings.HasPrefix(mode, "first-") {
 					s.mode, s.tenantAt = mode, time.Now().Add(120*time.Second)
+				}
+				if strings.HasPrefix(mode, "post-setup-") {
+					s.mode = mode
 				}
 				if strings.HasPrefix(mode, "lifecycle") {
 					test.cfg.Command = "instance-lifecycle"
@@ -644,6 +680,16 @@ func TestFixtureCreateDeleteOwnedAndBorrowedResources(t *testing.T) {
 					if strings.HasPrefix(mode, "first-") && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/instance/batch") && time.Now().Before(s.tenantAt) {
 						t.Fatal("instance write preceded first tenant sweep")
 					}
+					if strings.HasPrefix(mode, "post-setup-") && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/instance/batch") {
+						select {
+						case <-s.postSetup:
+							if mode != "post-setup-allocation" {
+								t.Fatal("instance write used an allocation read the mode keeps from before setup")
+							}
+						default:
+							t.Fatal("instance write preceded any allocation read taken after setup")
+						}
+					}
 					if req.Method == http.MethodPost {
 						creates[req.URL.Path]++
 					}
@@ -733,15 +779,14 @@ func TestFixtureCreateDeleteOwnedAndBorrowedResources(t *testing.T) {
 							s.state[probeapi.FamilyHost]["h0"].Host.Allocatable = new(false)
 							s.frame = -1
 						}
-						go func() {
-							time.Sleep(20 * time.Second)
-							s.mu.Lock()
-							defer s.mu.Unlock()
+						s.mu.Lock()
+						s.afterSweep = func() {
 							s.state[probeapi.FamilyHost]["h5"].Host.Allocatable = new(false)
 							if mode == "unstable-selected" {
 								s.state[probeapi.FamilyHost]["h0"].Host.Allocatable = new(true)
 							}
-						}()
+						}
+						s.mu.Unlock()
 						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"` + instanceUUID(825) + `"}`))}, nil
 					}
 					if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/vpc/") {
@@ -792,6 +837,16 @@ func TestFixtureCreateDeleteOwnedAndBorrowedResources(t *testing.T) {
 				if mode == "unattested-child" || strings.HasPrefix(mode, "delayed-") && mode != "delayed-child" {
 					if out.Verdict != result.NotReady || creates["/v2/org/tenant/nico/vpc"] != 0 || creates["/v2/org/tenant/nico/subnet"] != 0 || creates["/v2/org/tenant/nico/instance/batch"] != 0 || !strings.Contains(strings.Join(out.Reasons, " "), map[bool]string{true: "fabric-prefix prerequisite", false: "IP allocation"}[mode == "unattested-child"]) {
 						t.Fatalf("unsafe child: %s creates=%v err=%v reasons=%v", out.Verdict, creates, err, out.Reasons)
+					}
+					return
+				}
+				if strings.HasPrefix(mode, "post-setup-") && mode != "post-setup-allocation" {
+					want := "allocation scope or source freshness unproven"
+					if mode == "post-setup-short" {
+						want = "tenant usable allocation is below requested N: unusedUsable=1 "
+					}
+					if out.Verdict != result.NotReady || !strings.Contains(strings.Join(out.Reasons, " "), want) || creates["/v2/org/tenant/nico/instance/batch"] != 0 {
+						t.Fatalf("%s: %s err=%v reasons=%v", mode, out.Verdict, err, out.Reasons)
 					}
 					return
 				}
@@ -847,6 +902,9 @@ func TestFixtureCreateDeleteOwnedAndBorrowedResources(t *testing.T) {
 					return
 				}
 				if mode == "unstable-selected" || mode == "rack" || mode == "dpu" {
+					if mode == "unstable-selected" && !strings.Contains(strings.Join(out.Reasons, " "), "frozen fixture cohort lost eligibility") {
+						t.Fatalf("wrong reason: %v verdict=%s err=%v", out.Reasons, out.Verdict, err)
+					}
 					if err != nil || out.Verdict != result.NotReady || !r.j.Unsettled() || labelWrites != 0 {
 						t.Fatalf("frozen unstable cohort accepted: %s %v", out.Verdict, err)
 					}
@@ -1657,6 +1715,33 @@ func TestFixtureFinalHealthContention(t *testing.T) {
 			if waited || site.writes != want || healthy && err != nil || !healthy && !errors.Is(err, errSafetyStop) || mode == "lease-loss" && !r.gate.lost.Load() {
 				t.Fatalf("mode=%s waited=%v writes=%d err=%v", mode, waited, site.writes, err)
 			}
+		})
+	}
+}
+
+func TestPollMachinesWaitsOutFailedSweep(t *testing.T) {
+	for _, tc := range []string{"recovers", "deadline"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, s, _ := fixtureRig(t)
+				f.end, f.epoch = time.Now().Add(2*time.Minute+5*time.Second), s.process
+				s.instanceSite.mode = "sweep-failed"
+				if tc == "recovers" {
+					time.AfterFunc(45*time.Second, func() {
+						s.mu.Lock()
+						s.instanceSite.mode = ""
+						s.mu.Unlock()
+					})
+				}
+				start := time.Now()
+				rows, err := f.pollMachines(start.Add(-time.Hour), func(map[string]probeapi.Unit, probeapi.SweepInfo) (bool, error) { return true, nil })
+				switch {
+				case tc == "recovers" && (err != nil || len(rows) == 0 || time.Since(start) < 45*time.Second):
+					t.Fatalf("machine poll did not wait for recovery: %v after %s", err, time.Since(start))
+				case tc == "deadline" && (err == nil || !strings.Contains(err.Error(), "total changed during paging") || time.Now().After(f.end.Add(time.Second))):
+					t.Fatalf("deadline lost the probe error: %v", err)
+				}
+			})
 		})
 	}
 }

@@ -87,6 +87,11 @@ with your network team before filling in the site values below.
 
 ### 3a. Set Deployment Environment Variables
 
+<Warning>
+Multitenancy requires both Rack Management Service (RMS) and DOCA Platform
+Framework (DPF). If you plan to enable multitenancy, keep both enabled.
+</Warning>
+
 ```bash
 # export KUBECONFIG=/path/to/kubeconfig                  # optional if the current kubectl context is correct
 export NICO_IMAGE_REGISTRY=my-registry.example.com/nico  # base registry for all NICo images

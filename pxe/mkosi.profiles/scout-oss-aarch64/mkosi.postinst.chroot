@@ -116,6 +116,9 @@ ln -s /etc/systemd/system/check-scout-updates.timer /etc/systemd/system/timers.t
 cp /build-output/load_modules.sh /opt/forge/
 cp /build-output/forge-scout-network.sh /opt/forge/
 
+# Scout supervises /bin/cat when reading a NIC's running firmware version.
+test -x /bin/cat
+
 # Ensure key commands are present
 for bin in /opt/forge/forge-scout \
            /opt/forge/mlx-firmware-supervisor \
