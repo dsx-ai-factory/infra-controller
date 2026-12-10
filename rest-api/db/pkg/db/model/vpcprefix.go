@@ -290,6 +290,7 @@ type VpcPrefixDAO interface {
 	GetAll(ctx context.Context, tx *db.Tx, filter VpcPrefixFilterInput, page paginator.PageInput, includeRelations []string) ([]VpcPrefix, int, error)
 	//
 	Update(ctx context.Context, tx *db.Tx, input VpcPrefixUpdateInput) (*VpcPrefix, error)
+	UpdateStatusByIDIfCurrent(ctx context.Context, tx *db.Tx, id uuid.UUID, currentStatus, newStatus string) (bool, error)
 	//
 	Clear(ctx context.Context, tx *db.Tx, input VpcPrefixClearInput) (*VpcPrefix, error)
 	//
@@ -534,6 +535,26 @@ func (vpsd VpcPrefixSQLDAO) Update(ctx context.Context, tx *db.Tx, input VpcPref
 		return nil, err
 	}
 	return nvp, nil
+}
+
+// UpdateStatusByIDIfCurrent writes a known status if the active row still has the observed value.
+// The observed value can come from an older writer.
+func (vpsd VpcPrefixSQLDAO) UpdateStatusByIDIfCurrent(ctx context.Context, tx *db.Tx, id uuid.UUID, currentStatus, newStatus string) (_ bool, retErr error) {
+	if !VpcPrefixStatusMap[newStatus] {
+		return false, db.ErrInvalidValue
+	}
+	ctx, span := cotel.StartSpan(ctx, "VpcPrefixDAO.UpdateStatusByIDIfCurrent")
+	defer func() { cotel.EndSpan(span, retErr) }()
+	cotel.SetAttribute(span, attribute.String("status", newStatus))
+
+	result, err := db.GetIDB(tx, vpsd.dbSession).NewUpdate().Model((*VpcPrefix)(nil)).
+		Set("status = ?", newStatus).Set("updated = ?", db.GetCurTime()).
+		Where("id = ?", id).Where("status = ?", currentStatus).Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	updated, err := result.RowsAffected()
+	return updated > 0, err
 }
 
 // Clear clears VpcPrefix attributes based on provided arguments

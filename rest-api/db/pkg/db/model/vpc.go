@@ -601,6 +601,8 @@ type VpcFilterInput struct {
 	SearchQuery        *string
 	// IncludeDeleted returns soft-deleted rows in addition to active ones.
 	IncludeDeleted bool
+	// SiteVpcID matches the identity returned by GetSiteID, including legacy rows.
+	SiteVpcID *uuid.UUID
 }
 
 var _ bun.BeforeAppendModelHook = (*Vpc)(nil)
@@ -789,6 +791,10 @@ func (vsd VpcSQLDAO) setQueryWithFilter(filter VpcFilterInput, query *bun.Select
 
 	if filter.VpcIDs != nil {
 		query = query.Where("v.id IN (?)", bun.In(filter.VpcIDs))
+	}
+
+	if filter.SiteVpcID != nil {
+		query = query.Where("COALESCE(v.controller_vpc_id, v.id) = ?", *filter.SiteVpcID)
 	}
 
 	if filter.ControllerVpcIDs != nil {

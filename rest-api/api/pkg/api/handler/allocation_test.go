@@ -2640,6 +2640,8 @@ func TestAllocationHandler_Delete(t *testing.T) {
 		deleteSubnetID     *uuid.UUID
 		deleteVpcPrefixID  *uuid.UUID
 		lockedIPBlockID    *uuid.UUID
+		commitChild        bool
+		holdChildLock      bool
 		checkFullGrant     bool
 		verifyChildSpanner bool
 		tenantSiteCount    int
@@ -2740,7 +2742,7 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			allocation:      aIPB,
 			lockedIPBlockID: &childIPB.ID,
 			expectedErr:     true,
-			expectedStatus:  http.StatusInternalServerError,
+			expectedStatus:  http.StatusConflict,
 		},
 		{
 			name:           "error when tenant has subnets using IPBlock",
@@ -2783,6 +2785,26 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			verifyChildSpanner: true,
 			tenantSiteCount:    1, // Allocations left
 			tmc:                tmc3,
+		},
+		{
+			name:           "busy provider grant returns a retryable conflict",
+			reqOrgName:     ipOrg1,
+			user:           ipu,
+			aID:            aIPBFG.ID,
+			allocation:     aIPBFG,
+			holdChildLock:  true,
+			expectedErr:    true,
+			expectedStatus: http.StatusConflict,
+		},
+		{
+			name:           "rechecks child prefixes after an in-flight allocation commits",
+			reqOrgName:     ipOrg1,
+			user:           ipu,
+			aID:            aIPBFG.ID,
+			allocation:     aIPBFG,
+			commitChild:    true,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:            "success case with IPBlock with Full Grant which should be cleared",
@@ -2861,6 +2883,48 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				dbSession.DB.AddQueryHook(lockHook)
 				ec.SetRequest(ec.Request().WithContext(context.WithValue(ctx, lockHook, true)))
 			}
+			if tc.holdChildLock {
+				lock, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, lock.Rollback()) })
+				key := cdbm.TenantIPBlockLockID(tenant1.ID, uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID))
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, key, false))
+			}
+			if tc.commitChild {
+				dah.dbSession = testProviderGrantRepeatableReadSession(t)
+				blockID := uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID)
+				key := cdbm.TenantIPBlockLockID(tenant1.ID, blockID)
+				writer, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				committed := false
+				t.Cleanup(func() {
+					if !committed {
+						require.NoError(t, writer.Rollback())
+					}
+				})
+				require.NoError(t, writer.AcquireAdvisoryLock(ctx, key, false))
+				child, err := vpcPrefixDAO.Create(ctx, writer, cdbm.VpcPrefixCreateInput{
+					Name: "in-flight", TenantOrg: tnOrg1, TenantID: tenant1.ID, VpcID: vpc1.ID,
+					SiteID: site.ID, IpBlockID: &blockID, Prefix: "192.170.1.0/24", PrefixLength: 24,
+					Status: cdbm.VpcPrefixStatusReady, CreatedBy: tnu.ID,
+				})
+				require.NoError(t, err)
+				hook := &expectedMachineQueryHook{
+					queryPrefix: fmt.Sprintf("SELECT pg_try_advisory_xact_lock(%d)", key), armed: true,
+					afterQuery: func(event *bun.QueryEvent) {
+						require.NoError(t, event.Err)
+						require.NoError(t, writer.Commit())
+						committed = true
+					},
+				}
+				dah.dbSession.DB.AddQueryHook(hook)
+				t.Cleanup(func() {
+					if committed {
+						require.NoError(t, vpcPrefixDAO.Delete(ctx, nil, child.ID))
+					}
+					assert.True(t, hook.fired)
+				})
+			}
 			err := dah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusAccepted)
@@ -2869,7 +2933,7 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				// Neither dependency query may run before the lock. Later rows delete this same grant.
 				require.True(t, lockHook.attempted)
 				assert.Empty(t, lockHook.dependencyReads)
-				assert.Contains(t, rec.Body.String(), "Failed to delete Allocation, unable to acquire Tenant IP Block lock")
+				assert.Contains(t, rec.Body.String(), tenantIPBlockLockConflictMessage)
 				namespace := ipam.GetIpamNamespaceForIPBlock(ctx, childIPB.RoutingType, ip.ID.String(), site.ID.String())
 				prefix, readErr := ipamStorage.ReadPrefix(ctx, ipam.GetCidrForIPBlock(ctx, childIPB.Prefix, childIPB.PrefixLength), namespace)
 				require.NoError(t, readErr)
@@ -2882,6 +2946,17 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				require.NoError(t, err)
 				_, err = subnetDAO.GetByID(ctx, nil, subnet.ID, nil)
 				require.NoError(t, err)
+			}
+			if tc.holdChildLock {
+				assert.Contains(t, rec.Body.String(), tenantIPBlockLockConflictMessage)
+			}
+			if tc.commitChild || tc.holdChildLock {
+				id := uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID)
+				_, err = ipbDAO.GetByID(ctx, nil, id, nil)
+				require.NoError(t, err)
+				root, err := ipbDAO.GetByID(ctx, nil, ipbFG.ID, nil)
+				require.NoError(t, err)
+				assert.True(t, root.FullGrant)
 			}
 			if !tc.expectedErr {
 				// verify allocation deleted

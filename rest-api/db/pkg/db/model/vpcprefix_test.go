@@ -772,6 +772,58 @@ func TestVpcPrefixSQLDAO_GetAll(t *testing.T) {
 	}
 }
 
+func TestVpcPrefixSQLDAO_UpdateStatusByIDIfCurrent(t *testing.T) {
+	ctx := context.Background()
+	session := testVpcPrefixInitDB(t)
+	defer session.Close()
+	testVpcPrefixSetupSchema(t, session)
+	ip := testVpcPrefixBuildInfrastructureProvider(t, session, "provider")
+	site := testVpcPrefixBuildSite(t, session, ip, "site")
+	tenant := testVpcPrefixBuildTenant(t, session, "tenant")
+	vpc := testVpcPrefixBuildVpc(t, session, ip, site, tenant, "vpc")
+	user := testVpcPrefixBuildUser(t, session, "user")
+	dao := NewVpcPrefixDAO(session)
+	tests := []struct {
+		name                          string
+		stored, observed, next        string
+		missing, deleted, wantUpdated bool
+		wantErr                       error
+	}{
+		{name: "recovers a previously stored status", stored: "legacy", observed: "legacy", next: VpcPrefixStatusReady, wantUpdated: true},
+		{name: "preserves a newer status", stored: VpcPrefixStatusDeleting, observed: VpcPrefixStatusProvisioning, next: VpcPrefixStatusReady},
+		{name: "skips a soft-deleted row", stored: VpcPrefixStatusDeleting, observed: VpcPrefixStatusDeleting, next: VpcPrefixStatusReady, deleted: true},
+		{name: "skips a missing row", stored: VpcPrefixStatusProvisioning, observed: VpcPrefixStatusProvisioning, next: VpcPrefixStatusReady, missing: true},
+		{name: "rejects an invalid new status", stored: VpcPrefixStatusReady, observed: VpcPrefixStatusReady, next: "invalid", wantErr: db.ErrInvalidValue},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			child, err := dao.Create(ctx, nil, VpcPrefixCreateInput{
+				Name: tc.name, TenantOrg: tenant.Org, TenantID: tenant.ID, VpcID: vpc.ID, SiteID: site.ID,
+				Prefix: "10.0.0.0/24", PrefixLength: 24, Status: tc.stored, CreatedBy: user.ID,
+			})
+			require.NoError(t, err)
+			if tc.deleted {
+				require.NoError(t, dao.Delete(ctx, nil, child.ID))
+			}
+			id := child.ID
+			if tc.missing {
+				id = uuid.New()
+			}
+			updated, err := dao.UpdateStatusByIDIfCurrent(ctx, nil, id, tc.observed, tc.next)
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.wantUpdated, updated)
+			saved := new(VpcPrefix)
+			require.NoError(t, session.DB.NewSelect().Model(saved).WhereAllWithDeleted().Where("id = ?", child.ID).Scan(ctx))
+			want := tc.stored
+			if tc.wantUpdated {
+				want = tc.next
+			}
+			assert.Equal(t, want, saved.Status)
+			assert.Equal(t, tc.deleted, saved.Deleted != nil)
+		})
+	}
+}
+
 func TestVpcPrefixSQLDAO_Update(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testVpcPrefixInitDB(t)
