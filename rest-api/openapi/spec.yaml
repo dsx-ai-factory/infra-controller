@@ -19850,6 +19850,19 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: An SSH Key Group in the current Tenant already has the requested `name`. `data.id` is the ID of the existing SSH Key Group, and no SSH Key Group is created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                name-conflict:
+                  value:
+                    source: nico
+                    message: An SSH Key Group with specified name already exists for Tenant
+                    data:
+                      id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
       description: |-
         Create an SSH Key Group for the current Tenant.
 
@@ -20070,6 +20083,19 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another SSH Key Group in the current Tenant already has the requested `name`. `data.id` is the ID of the conflicting SSH Key Group, and the SSH Key Group is not updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                name-conflict:
+                  value:
+                    source: nico
+                    message: Another SSH Key Group with specified name already exists for Tenant
+                    data:
+                      id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
       description: |-
         Update a specific SSH Key Group.
 
