@@ -1044,7 +1044,7 @@ func TestVpc_GetAll(t *testing.T) {
 				require.Error(t, err)
 			}
 
-			assert.Equal(t, tt.wantCount, len(got))
+			require.Len(t, got, tt.wantCount)
 			assert.Equal(t, tt.wantTotalCount, total)
 
 			if len(got) > 0 && len(tt.args.paramRelations) > 0 {

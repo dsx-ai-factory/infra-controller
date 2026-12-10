@@ -1390,6 +1390,7 @@ func TestManageVpc_CreateOrUpdateVpcFromSite_SkipsIncompleteOwnership(t *testing
 	providerUser := testVPCBuildUser(t, dbSession, uuid.NewString(), providerOrg, []string{"FORGE_PROVIDER_ADMIN"})
 	provider := testVPCSiteBuildInfrastructureProvider(t, dbSession, "test-provider", providerOrg, providerUser)
 	site := testVPCBuildSite(t, dbSession, provider, "test-site", providerUser)
+	otherSite := testVPCBuildSite(t, dbSession, provider, "test-other-site", providerUser)
 	manager := ManageVpc{dbSession: dbSession}
 
 	authorizedTenantOrg := "test-authorized-tenant"
@@ -1406,6 +1407,16 @@ func TestManageVpc_CreateOrUpdateVpcFromSite_SkipsIncompleteOwnership(t *testing
 		nil,
 		site,
 		otherTenant,
+		cdbm.NVLinkLogicalPartitionStatusReady,
+		false,
+	)
+	otherSiteNVLink := util.TestBuildNVLinkLogicalPartition(
+		t,
+		dbSession,
+		"test-other-site-nvlink",
+		nil,
+		otherSite,
+		authorizedTenant,
 		cdbm.NVLinkLogicalPartitionStatusReady,
 		false,
 	)
@@ -1468,6 +1479,19 @@ func TestManageVpc_CreateOrUpdateVpcFromSite_SkipsIncompleteOwnership(t *testing
 					},
 				},
 				Metadata: &corev1.Metadata{Name: "cross-tenant-nvlink-vpc"},
+			},
+		},
+		{
+			name: "NVLink Logical Partition from another Site is rejected",
+			controllerVpc: &corev1.Vpc{
+				Id: &corev1.VpcId{Value: uuid.NewString()},
+				Config: &corev1.VpcConfig{
+					TenantOrganizationId: authorizedTenantOrg,
+					DefaultNvlinkLogicalPartitionId: &corev1.NVLinkLogicalPartitionId{
+						Value: otherSiteNVLink.ID.String(),
+					},
+				},
+				Metadata: &corev1.Metadata{Name: "cross-site-nvlink-vpc"},
 			},
 		},
 		{
