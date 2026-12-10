@@ -276,6 +276,12 @@ impl Runner {
         self
     }
 
+    /// The time one command may run, for tests of the callers that set it.
+    #[cfg(test)]
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// An environment variable the child does not inherit: the one that holds a secret this run
     /// sends on stdin, which `ssh` would otherwise pass on (`SendEnv`) or log.
     pub(crate) fn without_env(mut self, name: &str) -> Self {

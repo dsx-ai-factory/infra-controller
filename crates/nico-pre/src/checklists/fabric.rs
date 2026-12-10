@@ -413,7 +413,10 @@ pub(crate) const CHECKS: &[Check] = &[
                  a shell command, so only a name does, and it is quoted). One `dig` \
                  script over SSH on `hosts.probeHosts.admin` (which stands for the DPU network \
                  with DPF, and runs the registry and repository lookups) and on \
-                 `hosts.bmcProbeHost`.\n\
+                 `hosts.bmcProbeHost`. A name is asked for `A` and `AAAA` and the addresses of \
+                 both are compared, so a planned IPv6 VIP counts and an unplanned address of \
+                 either family fails; a failed `AAAA` adds no address. The command's deadline \
+                 grows with the number of lookups.\n\
                  Pass: every lookup answers the expected record; observed `2 vantage points, 4 \
                  lookups through 10.10.0.11 ok; api.site1.dc1.example.net -> 10.10.126.208`.\n\
                  Warn: the reverse lookup of the API VIP has no PTR record, or only a CNAME that \
@@ -431,8 +434,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  (answers, PTR, REFUSED, NXDOMAIN, no server); the judge over each way a lookup \
                  can answer; the queries each decision adds; the repository names read from the \
                  setup (defaults, an address, a source, one host named three ways); the whole \
-                 check over a stand-in `ssh` with a wrong address, a missing PTR and no BMC \
-                 probe host.",
+                 check over a stand-in `ssh` with a wrong address, an unplanned `AAAA`, a missing \
+                 PTR and no BMC probe host; both families compared; the deadline.",
         run: Some(dns::run),
     },
     Check {

@@ -31,6 +31,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use eyre::eyre;
 
@@ -43,6 +44,19 @@ use crate::sitedef::SiteDef;
 
 /// Seconds `dig` waits for an answer, and the number of tries.
 const DIG: [&str; 4] = ["+time=2", "+tries=2", "+noall", "+comments"];
+/// The longest one `dig` can take: two tries, each waiting 2 seconds.
+const DIG_SECONDS: u64 = 4;
+/// What the connection and the shell's start can take, and the least the command is given.
+const SETUP_SECONDS: u64 = 10;
+const MIN_DEADLINE_SECONDS: u64 = 30;
+
+/// How long the command may run for `queries` asked one after the other: each `dig` can use its
+/// whole two tries, and a forward lookup asks twice (`A`, `AAAA`), so a silent resolver still
+/// finishes and is reported lookup by lookup, not as a timeout of the whole.
+fn deadline(queries: &[&Query]) -> Duration {
+    let digs: u64 = queries.iter().map(|q| if q.reverse { 1 } else { 2 }).sum();
+    Duration::from_secs((SETUP_SECONDS + DIG_SECONDS * digs).max(MIN_DEADLINE_SECONDS))
+}
 
 pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
     let what = Scope {
@@ -218,20 +232,68 @@ fn queries(sd: &SiteDef, scope: &Scope) -> Vec<Query> {
     out
 }
 
-/// The script one vantage point runs: one `dig` per query, each under a `@@` line.
+/// The marker line before the `AAAA` answer of query `i`; the `A` answer is under `@@i`.
+const V6: &str = "6";
+
+/// The script one vantage point runs: one `dig` per reverse query, and an `A` and an `AAAA` for
+/// each forward one (a planned IPv6 VIP answers only the second), each under a `@@` line.
 fn script(resolver: IpAddr, queries: &[&Query]) -> String {
     let mut s = String::new();
     for (i, q) in queries.iter().enumerate() {
-        let _ = write!(s, "echo '@@{i}'; dig @{resolver} ");
+        let dig = DIG.join(" ");
         // The subject is a validated name or an address; it is quoted all the same.
         if q.reverse {
-            let _ = write!(s, "-x '{}' ", q.subject);
+            let _ = writeln!(
+                s,
+                "echo '@@{i}'; dig @{resolver} -x '{}' {dig} +answer 2>&1",
+                q.subject
+            );
         } else {
-            let _ = write!(s, "'{}' A ", q.subject);
+            let _ = writeln!(
+                s,
+                "echo '@@{i}'; dig @{resolver} '{0}' A {dig} +answer 2>&1; \
+echo '@@{i}{V6}'; dig @{resolver} '{0}' AAAA {dig} +answer 2>&1",
+                q.subject
+            );
         }
-        let _ = writeln!(s, "{} +answer 2>&1", DIG.join(" "));
     }
     s
+}
+
+/// The runner for the script of `queries`: the given one with the deadline those lookups need.
+fn lookup_runner(runner: &Runner, queries: &[&Query]) -> Runner {
+    runner.clone().with_timeout(deadline(queries))
+}
+
+/// The `A` reply and the `AAAA` reply of a forward lookup as one: the addresses of both. The
+/// `A` reply decides the status, and when it is not a `Got` it is returned as it is. An
+/// `AAAA` reply that is not an answer (the resolver failed it, or printed nothing) holds no
+/// record and so adds no address: a missing family never fails a name whose other family
+/// answered.
+fn merge(a: Reply, aaaa: Option<Reply>) -> Reply {
+    match (a, aaaa) {
+        (
+            Reply::Got {
+                status,
+                mut data,
+                mut kinds,
+            },
+            Some(Reply::Got {
+                data: d6,
+                kinds: k6,
+                ..
+            }),
+        ) => {
+            data.extend(d6);
+            kinds.extend(k6);
+            Reply::Got {
+                status,
+                data,
+                kinds,
+            }
+        }
+        (a, _) => a,
+    }
 }
 
 /// What one `dig` printed.
@@ -368,6 +430,7 @@ fn check(sd: &SiteDef, scope: &Scope, runner: &Runner) -> eyre::Result<Outcome> 
     let mut api = String::new();
     for v in &vantages {
         let mine: Vec<&Query> = all.iter().filter(|q| v.admin || !q.admin_only).collect();
+        let runner = lookup_runner(runner, &mine);
         let out = match runner.run(&v.target, &["sh", "-c", &script(resolver, &mine)], None) {
             Ok(out) => out,
             Err(e) => {
@@ -376,10 +439,10 @@ fn check(sd: &SiteDef, scope: &Scope, runner: &Runner) -> eyre::Result<Outcome> 
             }
         };
         let text = out.stdout_text();
-        let mut sections: Vec<(usize, String)> = Vec::new();
+        let mut sections: Vec<(String, String)> = Vec::new();
         for line in text.lines() {
-            if let Some(n) = line.strip_prefix("@@").and_then(|n| n.trim().parse().ok()) {
-                sections.push((n, String::new()));
+            if let Some(n) = line.strip_prefix("@@") {
+                sections.push((n.trim().to_string(), String::new()));
             } else if let Some((_, body)) = sections.last_mut() {
                 body.push_str(line);
                 body.push('\n');
@@ -395,10 +458,18 @@ fn check(sd: &SiteDef, scope: &Scope, runner: &Runner) -> eyre::Result<Outcome> 
         }
         for (i, q) in mine.iter().enumerate() {
             lookups += 1;
-            let reply = sections
-                .iter()
-                .find(|(n, _)| *n == i)
-                .map_or(Reply::Other("no output".to_string()), |(_, b)| parse_dig(b));
+            let section = |label: String| {
+                sections
+                    .iter()
+                    .find(|(n, _)| *n == label)
+                    .map(|(_, b)| parse_dig(b))
+            };
+            let a = section(i.to_string()).unwrap_or(Reply::Other("no output".to_string()));
+            let reply = if q.reverse {
+                a
+            } else {
+                merge(a, section(format!("{i}{V6}")))
+            };
             if reply == Reply::Missing {
                 unreached.push(format!("{}: `dig` is not installed there", v.name));
                 break;
@@ -816,7 +887,8 @@ mod tests {
         }
     }
 
-    /// The script holds one `dig` per query through the resolver, forward or reverse.
+    /// The script holds one `dig` per reverse query and an `A` and an `AAAA` for each forward one,
+    /// through the resolver.
     #[test]
     fn the_script_asks_the_resolver_for_each_query() {
         let q = [
@@ -831,9 +903,109 @@ mod tests {
         let s = script("10.10.0.11".parse().unwrap(), &refs);
         assert!(s.contains("echo '@@0'; dig @10.10.0.11 'api.site1.dc1.example.net' A +time=2 +tries=2 +noall +comments +answer 2>&1"), "{s}");
         assert!(
+            s.contains("echo '@@06'; dig @10.10.0.11 'api.site1.dc1.example.net' AAAA +time=2"),
+            "{s}"
+        );
+        assert!(
             s.contains("echo '@@1'; dig @10.10.0.11 -x '10.10.126.208' +time=2"),
             "{s}"
         );
+        assert!(!s.contains("@@16"), "a reverse lookup has no AAAA: {s}");
+    }
+
+    /// The `AAAA` answer counts: a planned IPv6 VIP that only `AAAA` returns passes, an address
+    /// of either family that is not planned fails, and a family the resolver could not answer
+    /// adds nothing and fails nothing.
+    #[test]
+    fn both_address_families_are_compared() {
+        let header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; ANSWER SECTION:\n";
+        let a = |ip: &str| format!("{header}ntp.site. 300 IN A {ip}\n");
+        let aaaa = |ip: &str| format!("{header}ntp.site. 300 IN AAAA {ip}\n");
+        let empty = header.to_string();
+        let servfail = ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1\n";
+        let both = query(Expect::Exactly(set(&["10.10.126.199", "fd00:10::199"])));
+        let v4 = query(Expect::Exactly(set(&["10.10.126.199"])));
+        let v6 = query(Expect::Exactly(set(&["fd00:10::199"])));
+        let cases: Vec<(&str, &Query, String, Option<String>, &str)> = vec![
+            (
+                "v4 and v6 as planned",
+                &both,
+                a("10.10.126.199"),
+                Some(aaaa("fd00:10::199")),
+                "ok",
+            ),
+            (
+                "v6 missing from the answer",
+                &both,
+                a("10.10.126.199"),
+                Some(empty.clone()),
+                "fail",
+            ),
+            (
+                "v4 plan with a stray AAAA",
+                &v4,
+                a("10.10.126.199"),
+                Some(aaaa("fd00:10::99")),
+                "fail",
+            ),
+            (
+                "v4 plan, no AAAA",
+                &v4,
+                a("10.10.126.199"),
+                Some(empty.clone()),
+                "ok",
+            ),
+            ("v6 only", &v6, empty, Some(aaaa("fd00:10::199")), "ok"),
+            (
+                "AAAA failed by the resolver",
+                &v4,
+                a("10.10.126.199"),
+                Some(servfail.to_string()),
+                "ok",
+            ),
+            ("AAAA not printed", &v4, a("10.10.126.199"), None, "ok"),
+            (
+                "A answered NXDOMAIN",
+                &v4,
+                ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1\n".to_string(),
+                Some(aaaa("fd00:10::99")),
+                "fail",
+            ),
+        ];
+        for (name, q, a_text, aaaa_text, want) in cases {
+            let reply = merge(parse_dig(&a_text), aaaa_text.as_deref().map(parse_dig));
+            let got = match judge(q, &reply) {
+                Verdict::Ok(_) => "ok",
+                Verdict::Warn(_) => "warn",
+                Verdict::Fail(_) => "fail",
+            };
+            assert_eq!(got, want, "{name}: {reply:?}");
+        }
+    }
+
+    /// The command is given time for every `dig` it runs, each two tries of 2 seconds: nine
+    /// forward lookups and a reverse one need 78 seconds, which the default 30 could not hold.
+    #[test]
+    fn the_deadline_holds_every_lookup_its_two_tries() {
+        let fwd = query(Expect::Resolves);
+        let rev = Query {
+            reverse: true,
+            ..query(Expect::Ptr)
+        };
+        let q = |forward: usize, reverse: usize| -> Vec<&Query> {
+            [vec![&fwd; forward], vec![&rev; reverse]].concat()
+        };
+        assert_eq!(deadline(&q(1, 1)), Duration::from_secs(30));
+        // The runner the check uses carries it, over whatever the given one had.
+        let long = q(9, 1);
+        let given = Runner::default().with_timeout(Duration::from_secs(5));
+        assert_eq!(lookup_runner(&given, &long).timeout(), deadline(&long));
+        assert_eq!(deadline(&q(9, 1)), Duration::from_secs(10 + 4 * 19));
+        for n in 1..30 {
+            let qs = q(n, 1);
+            let digs = 2 * n as u64 + 1;
+            assert!(deadline(&qs).as_secs() > DIG_SECONDS * digs, "{n} lookups");
+        }
     }
 
     /// Fake `ssh` that is a probe host with a resolver behind it: it answers every `dig` in the
@@ -946,6 +1118,40 @@ printf '\n@nico-pre-exit=0@\n' >&2"#
         });
     }
 
+    /// The whole check reads the `AAAA` answer a probe host prints under its own marker: an
+    /// address nobody planned fails, naming it.
+    #[test]
+    fn the_check_fails_on_an_unplanned_aaaa_record() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ssh");
+            let head = "echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1'; echo ';; ANSWER SECTION:'";
+            probe::write_script(
+                &path,
+                &format!(
+                    "echo '@@0'; {head}; echo 'api.site1.dc1.example.net. 300 IN A 10.10.126.208'\n\
+                     echo '@@06'; {head}; echo 'api.site1.dc1.example.net. 300 IN AAAA fd00:10::99'\n\
+                     printf '\\n@nico-pre-exit=0@\\n' >&2"
+                ),
+            );
+            let scope = Scope {
+                external_dns: false,
+                dpf: false,
+                repos: vec![],
+            };
+            let runner = Runner::default().with_ssh_program(path);
+            let outcome = check(ctx.sd, &scope, &runner).unwrap();
+            let Outcome::Fail { observed, .. } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            assert!(
+                observed.contains("answers 10.10.126.208, fd00:10::99, expected 10.10.126.208"),
+                "{observed}"
+            );
+        });
+    }
+
     /// A probe host without `dig` is an error, not a pass; no probe host at all is a skip.
     #[test]
     fn a_missing_dig_is_an_error_and_no_vantage_point_is_a_skip() {
@@ -1035,6 +1241,10 @@ printf '\n@nico-pre-exit=0@\n' >&2"#
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("ARGS: @10.10.0.11 nvcr.io A "), "{text}");
+        assert!(
+            text.contains("@@06\nARGS: @10.10.0.11 nvcr.io AAAA "),
+            "{text}"
+        );
     }
 
     /// A reverse lookup is a pass only with a PTR record: a CNAME that leads to none is a
