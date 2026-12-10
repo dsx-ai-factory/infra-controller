@@ -579,13 +579,20 @@ pub(crate) async fn delete(
 ) -> Result<tonic::Response<()>, tonic::Status> {
     log_request_data(&request);
 
+    let request = request.into_inner();
+    let allow_delete = request.allow_delete_with_actual_inventory;
     let req: ExpectedMachineRequest = request
-        .into_inner()
         .try_into()
         .map_err(|e| CarbideError::InvalidArgument(format!("{}", e)))?;
 
     let mut txn = api.txn_begin().await?;
 
+    let mac = db::expected_machine::find_mac_for_delete(&mut txn, &req)
+        .await
+        .map_err(CarbideError::from)?;
+    if !allow_delete {
+        check_removal(&mut txn, &[mac]).await?;
+    }
     db::expected_machine::delete(&mut txn, &req)
         .await
         .map_err(CarbideError::from)?;
@@ -967,8 +974,12 @@ pub(crate) async fn replace_all(
     api: &Api,
     request: tonic::Request<rpc::ExpectedMachineList>,
 ) -> Result<tonic::Response<()>, tonic::Status> {
-    log_request_data(&request);
     let request = request.into_inner();
+    log_request_data_redacted(format!(
+        "entry_count={}, allow_delete_with_actual_inventory={}",
+        request.expected_machines.len(),
+        request.allow_delete_with_actual_inventory,
+    ));
 
     let mut txn = api.txn_begin().await?;
     let previous = db::expected_machine::find_all_for_replace(&mut txn).await?;
@@ -1004,6 +1015,14 @@ pub(crate) async fn replace_all(
         parsed_replacements.push(write);
     }
 
+    if !request.allow_delete_with_actual_inventory {
+        let removed = previous
+            .into_iter()
+            .map(|machine| machine.bmc_mac_address)
+            .filter(|mac| !seen_bmc_macs.contains(mac))
+            .collect::<Vec<_>>();
+        check_removal(&mut txn, &removed).await?;
+    }
     db::expected_machine::clear(&mut txn).await?;
     for write in parsed_replacements {
         // Replace-all returns the database's insertion error directly, unlike Add.
@@ -1027,6 +1046,7 @@ pub(crate) async fn get_all(
 
     Ok(tonic::Response::new(rpc::ExpectedMachineList {
         expected_machines: expected_machine_list.into_iter().map(Into::into).collect(),
+        allow_delete_with_actual_inventory: false,
     }))
 }
 
@@ -1070,14 +1090,77 @@ pub(crate) async fn delete_all(
     request: tonic::Request<()>,
 ) -> Result<tonic::Response<()>, tonic::Status> {
     log_request_data(&request);
+    clear_inventory(api, false).await
+}
 
+/// Clears expected inventory with the admin caller's explicit guard setting.
+pub(crate) async fn delete_all_with_options(
+    api: &Api,
+    request: tonic::Request<rpc::DeleteAllExpectedMachinesRequest>,
+) -> Result<tonic::Response<()>, tonic::Status> {
+    log_request_data(&request);
+    clear_inventory(api, request.into_inner().allow_delete_with_actual_inventory).await
+}
+
+/// For guarded erase, locks the inventory so the check and delete use the same rows.
+async fn clear_inventory(
+    api: &Api,
+    allow_delete: bool,
+) -> Result<tonic::Response<()>, tonic::Status> {
     let mut txn = api.txn_begin().await?;
-
+    if !allow_delete {
+        let macs = db::expected_machine::find_all_for_replace(&mut txn)
+            .await
+            .map_err(CarbideError::from)?
+            .into_iter()
+            .map(|machine| machine.bmc_mac_address)
+            .collect::<Vec<_>>();
+        check_removal(&mut txn, &macs).await?;
+    }
     db::expected_machine::clear(&mut txn).await?;
 
     txn.commit().await?;
 
     Ok(tonic::Response::new(()))
+}
+
+/// Rejects the entire removal if any of the candidate BMC MACs still has actual inventory.
+/// Read actual inventory once in the removal transaction. Site Explorer records endpoints
+/// without the expected-inventory lock, so an endpoint recorded after this read does not block.
+async fn check_removal(
+    txn: &mut sqlx::PgConnection,
+    macs: &[MacAddress],
+) -> Result<(), CarbideError> {
+    if macs.is_empty() {
+        return Ok(());
+    }
+
+    let blockers = db::expected_machine::find_macs_with_actual_inventory(txn, macs).await?;
+    if blockers.is_empty() {
+        return Ok(());
+    }
+    Err(CarbideError::FailedPrecondition(removal_error_message(
+        &blockers,
+    )))
+}
+
+/// Shows the first ten blockers and the full count when the diagnostic is truncated.
+fn removal_error_message(blockers: &[MacAddress]) -> String {
+    const MAX_SHOWN: usize = 10;
+    let macs = blockers
+        .iter()
+        .take(MAX_SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = if blockers.len() > MAX_SHOWN {
+        format!(" ({} total)", blockers.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: {macs}{count}"
+    )
 }
 
 /// Reject invalid expected-interface allocation and primary declarations.
@@ -1796,6 +1879,34 @@ mod tests {
     use carbide_test_support::{Case, Check, check_cases, check_values};
 
     use super::*;
+
+    /// Tests the display boundary without provisioning eleven live machines.
+    #[test]
+    fn removal_error_message_bounds_blocker_list() {
+        let blockers = (0xaa..=0xb4)
+            .map(|suffix| MacAddress::new([0, 0x11, 0x22, 0x33, 0x44, suffix]))
+            .collect::<Vec<_>>();
+        let first_ten = "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: \
+                         00:11:22:33:44:AA, 00:11:22:33:44:AB, 00:11:22:33:44:AC, \
+                         00:11:22:33:44:AD, 00:11:22:33:44:AE, 00:11:22:33:44:AF, \
+                         00:11:22:33:44:B0, 00:11:22:33:44:B1, 00:11:22:33:44:B2, \
+                         00:11:22:33:44:B3";
+        check_values(
+            [
+                Check {
+                    scenario: "ten blockers fit without a total",
+                    input: &blockers[..10],
+                    expect: first_ten.to_string(),
+                },
+                Check {
+                    scenario: "eleven omit the last MAC but show the total",
+                    input: blockers.as_slice(),
+                    expect: format!("{first_ten} (11 total)"),
+                },
+            ],
+            removal_error_message,
+        );
+    }
 
     #[test]
     fn fixed_addresses_must_identify_a_single_interface() {

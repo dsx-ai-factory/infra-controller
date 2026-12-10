@@ -2567,6 +2567,7 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 		id             string
 		setupContext   func(c echo.Context)
 		expectedStatus int
+		run            func(*testing.T)
 	}{
 		{
 			name: "successful delete",
@@ -2588,12 +2589,23 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 			},
 			expectedStatus: http.StatusForbidden,
 		},
+		// A Core refusal keeps the requested row and identifies its BMC MAC.
+		{
+			name: "actual inventory prevents delete",
+			run: func(t *testing.T) {
+				testExpectedMachineActualInventoryPrecondition(t, "single delete")
+			},
+		},
 	}
 
 	_ = infraProv // Ensure infraProv is used to avoid compiler warning
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.run != nil {
+				tt.run(t)
+				return
+			}
 			url := "/v2/org/" + org + "/nico/expected-machine/" + tt.id
 			req := httptest.NewRequest(http.MethodDelete, url, nil)
 			req = req.WithContext(context.Background())

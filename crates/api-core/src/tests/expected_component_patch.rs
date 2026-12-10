@@ -356,6 +356,7 @@ async fn patch_expected_machine_preserves_unselected_fields(pool: PgPool) {
 async fn reservations_of(env: &TestEnv, id: Uuid) -> Vec<forge::ExpectedInterface> {
     env.api
         .get_expected_machine(Request::new(forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: String::new(),
             id: rpc_id(id),
         }))
@@ -912,6 +913,7 @@ async fn host_bmc_address_echo_on_replace_and_override_on_patch(pool: PgPool) {
     replacement.replace_host_nics = true;
     env.api
         .replace_all_expected_machines(Request::new(forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![replacement.clone()],
         }))
         .await

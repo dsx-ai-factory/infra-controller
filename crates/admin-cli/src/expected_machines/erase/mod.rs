@@ -37,7 +37,7 @@ impl Run for Args {
                 )
                 .exit();
         }
-        cmd::erase(&ctx.api_client).await?;
+        cmd::erase(&ctx.api_client, self.allow_delete_with_actual_inventory).await?;
         Ok(())
     }
 }

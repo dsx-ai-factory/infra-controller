@@ -433,6 +433,7 @@ impl InternalRBACRules {
         );
         x.perm("ReplaceAllExpectedMachines", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("DeleteAllExpectedMachines", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("DeleteAllExpectedMachinesWithOptions", vec![ForgeAdminCLI]);
         x.perm(
             "GetAllExpectedMachinesLinked",
             vec![ForgeAdminCLI, SiteAgent, Flow],
@@ -1744,6 +1745,38 @@ mod rbac_rule_tests {
                 "{method} should reject unrelated services"
             );
         }
+    }
+
+    /// The options RPC must restrict access to the admin CLI even though legacy erase
+    /// is available to the Site Agent.
+    #[test]
+    fn expected_machine_erase_with_options_requires_admin_cli() {
+        check_values(
+            [
+                // An admin CLI principal may request an override for site-wide erase.
+                Check {
+                    scenario: "admin CLI can call erase with options",
+                    input: Principal::ExternalUser(ExternalUserInfo::new(
+                        None,
+                        "nico-cli-client".into(),
+                        None,
+                    )),
+                    expect: true,
+                },
+                // Permission to call legacy erase must not extend to the options RPC.
+                Check {
+                    scenario: "Site Agent cannot call erase with options",
+                    input: Principal::SpiffeServiceIdentifier("elektra-site-agent".into()),
+                    expect: false,
+                },
+            ],
+            |principal| {
+                InternalRBACRules::allowed_from_static(
+                    "DeleteAllExpectedMachinesWithOptions",
+                    std::slice::from_ref(&principal),
+                )
+            },
+        );
     }
 
     #[test]

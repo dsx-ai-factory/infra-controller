@@ -1653,7 +1653,13 @@ nico-admin-cli expected-machine replace-all --filename em-all.json
 ```
 
 <Warning>
-This is **not a merge**. Any expected-machine row that is not present in the file is **deleted**. Each entry is then re-created via the same path as `add`, so any entry whose `dpf_enabled` is omitted is re-inserted with `dpf_enabled = true` (the default). Set `dpf_enabled = false` explicitly to keep a host on iPXE.
+This replaces the entire set. On success, NICo deletes expected machines
+whose BMC MACs you omit from the file. If an omitted BMC MAC still belongs
+to a machine or is linked to an explored endpoint, NICo rejects the entire
+replacement unless you pass `--allow-delete-with-actual-inventory`.
+An entry that omits `dpf_enabled` defaults to `true`. To keep a host on iPXE,
+set `dpf_enabled` to `false` explicitly.
+Refer to the [Core build requirement](../provisioning/expected-inventory.md#removing-expected-machines).
 </Warning>
 
 #### 3.7.e. Quick reference

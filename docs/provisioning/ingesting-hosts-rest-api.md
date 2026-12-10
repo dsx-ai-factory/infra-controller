@@ -323,6 +323,9 @@ nicocli expected-machine delete <expected-machine-id>
 
 `update` accepts the same flags as `create` (all optional on update). For complex updates, use `--data-file` with the full `ExpectedMachineUpdateRequest` JSON.
 
+`delete` returns an HTTP `412` error if the BMC MAC still belongs to a machine
+or is linked to an explored endpoint. Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines).
+
 ### Batch Update
 
 ```bash

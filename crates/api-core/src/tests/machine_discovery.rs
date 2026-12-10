@@ -978,6 +978,7 @@ async fn test_direct_discovery_applies_dpu_loopback_reservation(
     let mut expected = env
         .api
         .get_expected_machine(Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "aa:bb:cc:dd:ee:10".to_string(),
             id: None,
         }))

@@ -1236,6 +1236,7 @@ impl ApiClient {
             (Some(mac), None) => {
                 self.0
                     .get_expected_machine(rpc::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: mac.to_string(),
                         id: None,
                     })
@@ -1362,10 +1363,12 @@ impl ApiClient {
                 ));
             }
             (_, Some(id)) => ::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: String::new(),
                 id: Some(::rpc::common::Uuid { value: id }),
             },
             (Some(mac), None) => ::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: mac.to_string(),
                 id: None,
             },
@@ -1465,6 +1468,7 @@ impl ApiClient {
     pub(crate) async fn replace_all_expected_machines(
         &self,
         expected_machine_list: Vec<ExpectedMachineJson>,
+        allow_delete_with_actual_inventory: bool,
     ) -> Result<(), CarbideCliError> {
         let request = rpc::ExpectedMachineList {
             expected_machines: expected_machine_list
@@ -1506,9 +1510,14 @@ impl ApiClient {
                     server_name: machine.server_name,
                 })
                 .collect(),
+            allow_delete_with_actual_inventory,
         };
 
-        Ok(self.0.replace_all_expected_machines(request).await?)
+        Ok(self
+            .0
+            .replace_all_expected_machines(request)
+            .await
+            .wrap_err("replace expected machine inventory")?)
     }
 
     pub(crate) async fn replace_all_expected_power_shelves(
