@@ -24018,7 +24018,9 @@ type Instance struct {
 	// Current version of the extension service configuration that is applied on the instance
 	DpuExtensionServiceVersion string `protobuf:"bytes,205,opt,name=dpu_extension_service_version,json=dpuExtensionServiceVersion,proto3" json:"dpu_extension_service_version,omitempty"`
 	NvlinkConfigVersion        string `protobuf:"bytes,206,opt,name=nvlink_config_version,json=nvlinkConfigVersion,proto3" json:"nvlink_config_version,omitempty"`
-	// Current version of the SPX configuration that is applied on the instance
+	// Version of the desired SPX configuration of the instance. It advances when
+	// the SPX configuration changes, before the change is applied;
+	// status.spx_status.configs_synced reports whether it has been applied.
 	SpxConfigVersion string `protobuf:"bytes,207,opt,name=spx_config_version,json=spxConfigVersion,proto3" json:"spx_config_version,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache

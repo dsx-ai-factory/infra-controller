@@ -4497,7 +4497,9 @@ message Instance {
   // Current version of the extension service configuration that is applied on the instance
   string dpu_extension_service_version = 205;
   string nvlink_config_version = 206;
-  // Current version of the SPX configuration that is applied on the instance
+  // Version of the desired SPX configuration of the instance. It advances when
+  // the SPX configuration changes, before the change is applied;
+  // status.spx_status.configs_synced reports whether it has been applied.
   string spx_config_version = 207;
 }
 
