@@ -5113,24 +5113,44 @@ func TestSiteInstanceNetworkFromProto(t *testing.T) {
 			}}},
 		},
 		{
-			name: "maps device-bound VPC selection with its family mode",
-			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{{
-				FunctionType:      corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
-				NetworkDetails:    vpcSelection(corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK),
-				Device:            &device,
-				DeviceInstance:    1,
-				VirtualFunctionId: cutil.GetPtr(uint32(2)),
-			}}},
-			want: &siteInstanceNetwork{interfaces: []siteInstanceInterface{{
-				input: cdbm.InterfaceCreateInput{
-					VpcIPFamilyMode:   &dualStack,
-					Device:            &device,
-					DeviceInstance:    cutil.GetPtr(1),
-					VirtualFunctionID: cutil.GetPtr(2),
-					Status:            cdbm.InterfaceStatusPending,
+			name: "maps distinct device-bound functions selecting the same VPC",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+				{
+					FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+					NetworkDetails: vpcSelection(corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK),
+					Device:         &device,
+					DeviceInstance: 1,
 				},
-				controllerVpcID: &vpcID,
-			}}},
+				{
+					FunctionType:      corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+					NetworkDetails:    vpcSelection(corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_DUAL_STACK),
+					Device:            &device,
+					DeviceInstance:    1,
+					VirtualFunctionId: cutil.GetPtr(uint32(2)),
+				},
+			}},
+			want: &siteInstanceNetwork{interfaces: []siteInstanceInterface{
+				{
+					input: cdbm.InterfaceCreateInput{
+						IsPhysical:      true,
+						VpcIPFamilyMode: &dualStack,
+						Device:          &device,
+						DeviceInstance:  cutil.GetPtr(1),
+						Status:          cdbm.InterfaceStatusPending,
+					},
+					controllerVpcID: &vpcID,
+				},
+				{
+					input: cdbm.InterfaceCreateInput{
+						VpcIPFamilyMode:   &dualStack,
+						Device:            &device,
+						DeviceInstance:    cutil.GetPtr(1),
+						VirtualFunctionID: cutil.GetPtr(2),
+						Status:            cdbm.InterfaceStatusPending,
+					},
+					controllerVpcID: &vpcID,
+				},
+			}},
 		},
 		{
 			name: "rejects automatic and explicit interfaces together",
@@ -5164,6 +5184,20 @@ func TestSiteInstanceNetworkFromProto(t *testing.T) {
 				NetworkDetails: vpcSelection(corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_UNSPECIFIED),
 			}}},
 			wantErr: "unsupported VPC IP family mode",
+		},
+		{
+			name: "rejects device-less interfaces that share a VPC reconciliation key",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+				{
+					FunctionType:   corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+					NetworkDetails: vpcSelection(corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY),
+				},
+				{
+					FunctionType:   corev1.InterfaceFunctionType_VIRTUAL_FUNCTION,
+					NetworkDetails: vpcSelection(corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY),
+				},
+			}},
+			wantErr: "share a reconciliation key",
 		},
 	}
 
@@ -5246,7 +5280,7 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 	tests := []struct {
 		name          string
 		setup         func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture)
-		viaInventory  bool
+		inventory     func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func())
 		wantRecovered bool
 	}{
 		{
@@ -5264,8 +5298,79 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			wantRecovered: true,
 		},
 		{
-			name:          "inventory reconciles Interface status of the recovered Instance in the same pass",
-			viaInventory:  true,
+			name: "inventory recovers attachments for a missing Instance and retries a missing partition",
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				ibID := uuid.New()
+				ibGUID := cutil.GetPtr("1070fd0300bd43ad")
+				f.reported.Config.Infiniband = &corev1.InstanceInfinibandConfig{IbInterfaces: []*corev1.InstanceIBInterfaceConfig{{
+					IbPartitionId: &corev1.IBPartitionId{Value: ibID.String()},
+					Device:        "MT2910 Family [ConnectX-7]",
+					FunctionType:  corev1.InterfaceFunctionType_PHYSICAL_FUNCTION,
+				}}}
+				f.reported.Status.Infiniband = &corev1.InstanceInfinibandStatus{
+					ConfigsSynced: corev1.SyncState_SYNCED,
+					IbInterfaces:  []*corev1.InstanceIBInterfaceStatus{{Guid: ibGUID}},
+				}
+				nv := util.TestBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp", nil, f.site, f.tenant, cdbm.NVLinkLogicalPartitionStatusReady, false)
+				nvID := &corev1.NVLinkLogicalPartitionId{Value: nv.ID.String()}
+				f.reported.Config.Nvlink = &corev1.InstanceNVLinkConfig{GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{{LogicalPartitionId: nvID}}}
+				f.reported.Status.Nvlink = &corev1.InstanceNVLinkStatus{
+					ConfigsSynced: corev1.SyncState_SYNCED,
+					GpuStatuses:   []*corev1.InstanceNVLinkGpuStatus{{LogicalPartitionId: nvID, GpuGuid: cutil.GetPtr("a8f4c20500d71e9f")}},
+				}
+				spx := util.TestBuildSpectrumXPartition(t, dbSession, "test-spx", f.site, f.tenant, cutil.GetPtr(42), cdbm.SpectrumXPartitionStatusReady, false)
+				f.reported.Config.Spxconfig = &corev1.InstanceSpxConfig{SpxAttachments: []*corev1.InstanceSpxAttachment{{
+					SpxPartitionId: &corev1.SpxPartitionId{Value: spx.ID.String()},
+					Device:         testSpectrumXDevice,
+					AttachmentType: corev1.SpxAttachmentType_Physical,
+				}}}
+				f.reported.Status.SpxStatus = &corev1.InstanceSpxStatus{
+					ConfigsSynced:      corev1.SyncState_SYNCED,
+					AttachmentStatuses: []*corev1.InstanceSpxAttachmentStatus{{MacAddr: cutil.GetPtr("02:00:00:00:00:02")}},
+				}
+
+				getIB := func() []cdbm.InfiniBandInterface {
+					rows, _, err := cdbm.NewInfiniBandInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					return rows
+				}
+				getNVAndSpectrumXIDs := func() [2]uuid.UUID {
+					nvRows, _, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					require.Len(t, nvRows, 1)
+					assert.Equal(t, nv.ID, nvRows[0].NVLinkLogicalPartitionID)
+					assert.Equal(t, cdbm.NVLinkInterfaceStatusReady, nvRows[0].Status)
+
+					spxRows, _, err := cdbm.NewSpectrumXAttachmentDAO(dbSession).GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					require.Len(t, spxRows, 1)
+					assert.Equal(t, spx.ID, spxRows[0].SpectrumXPartitionID)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusReady, spxRows[0].Status)
+					return [2]uuid.UUID{nvRows[0].ID, spxRows[0].ID}
+				}
+
+				report()
+				machine, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, f.machine.ID, nil, false)
+				require.NoError(t, err)
+				require.True(t, machine.IsAssigned, "the missing partition must not delay Instance recovery")
+				interfaces, _, err := cdbm.NewInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Len(t, interfaces, 1)
+				assert.Equal(t, cdbm.InterfaceStatusReady, interfaces[0].Status)
+				assert.Equal(t, &reportedMac, interfaces[0].MacAddress)
+				require.Empty(t, getIB(), "the InfiniBand Partition is not in REST yet")
+				childIDs := getNVAndSpectrumXIDs()
+
+				partition := util.TestBuildInfiniBandPartition(t, dbSession, "test-ib", f.site, f.tenant, &ibID, cdbm.InfiniBandPartitionStatusReady, false)
+				util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
+				report()
+				rows := getIB()
+				require.Len(t, rows, 1)
+				assert.Equal(t, partition.ID, rows[0].InfiniBandPartitionID)
+				assert.Equal(t, ibGUID, rows[0].GUID)
+				assert.Equal(t, cdbm.InfiniBandInterfaceStatusReady, rows[0].Status)
+				assert.Equal(t, childIDs, getNVAndSpectrumXIDs())
+			},
 			wantRecovered: true,
 		},
 		{
@@ -5360,14 +5465,6 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			},
 		},
 		{
-			name: "skips unsupported InfiniBand configuration",
-			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
-				f.reported.Config.Infiniband = &corev1.InstanceInfinibandConfig{
-					IbInterfaces: []*corev1.InstanceIBInterfaceConfig{{}},
-				}
-			},
-		},
-		{
 			name: "suffixes name that conflicts with an active Instance",
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
 				insertInstance(t, ctx, dbSession, f, uuid.New(), f.site.ID, reportedName, nil)
@@ -5427,12 +5524,14 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 
 			activity := ManageInstance{dbSession: dbSession}
 			var got *cdbm.Instance
-			if tc.viaInventory {
+			if tc.inventory != nil {
 				tSiteClientPool := testTemporalSiteClientPool(t)
 				tSiteClientPool.IDClientMap[f.site.ID.String()] = &tmocks.Client{}
 				manager := NewManageInstance(dbSession, tSiteClientPool, &tmocks.Client{}, config.GetTestConfig())
-				_, err := manager.UpdateInstancesInDB(ctx, f.site.ID, &corev1.InstanceInventory{Instances: []*corev1.Instance{f.reported}})
-				require.NoError(t, err)
+				tc.inventory(t, ctx, dbSession, f, func() {
+					_, err := manager.UpdateInstancesInDB(ctx, f.site.ID, &corev1.InstanceInventory{Instances: []*corev1.Instance{f.reported}})
+					require.NoError(t, err)
+				})
 			} else {
 				got = activity.createOrUpdateInstanceFromSite(ctx, f.site, f.reported)
 			}
@@ -5460,7 +5559,7 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 
 			require.Len(t, active, 1)
 			recovered := active[0]
-			if !tc.viaInventory {
+			if tc.inventory == nil {
 				require.NotNil(t, got)
 				assert.Equal(t, f.instanceID, got.ID)
 			}
@@ -5488,7 +5587,7 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 					require.NotNil(t, interfaces[0].VpcID)
 					assert.Equal(t, f.vpc.ID, *interfaces[0].VpcID)
 				}
-				if tc.viaInventory {
+				if tc.inventory != nil {
 					assert.Equal(t, cdbm.InterfaceStatusReady, interfaces[0].Status)
 					require.NotNil(t, interfaces[0].MacAddress)
 					assert.Equal(t, reportedMac, *interfaces[0].MacAddress)
@@ -5505,7 +5604,7 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			}
 			assertChildren(t)
 
-			if !tc.viaInventory {
+			if tc.inventory == nil {
 				// A repeated report finds the active row and must not recreate its children.
 				assert.Nil(t, activity.createOrUpdateInstanceFromSite(ctx, f.site, f.reported))
 				assertChildren(t)
