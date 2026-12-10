@@ -35,6 +35,10 @@ func (s *powerProvisionerStub) CreateResourceGroup(_ context.Context, resourceGr
 	return s.call("create:" + resourceGroup)
 }
 
+func (s *powerProvisionerStub) EnsureResourceGroup(_ context.Context, resourceGroup string, _ int64) (bool, error) {
+	return true, s.call("ensure:" + resourceGroup)
+}
+
 func (s *powerProvisionerStub) DeleteResourceGroup(_ context.Context, resourceGroup string) error {
 	return s.call("delete:" + resourceGroup)
 }

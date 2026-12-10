@@ -372,13 +372,29 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			logger.Error().Err(derr).Str("vpcID", apiRequest.ID.String()).Msg("failed to derive DPS resource group ID")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to derive DPS resource group ID", nil)
 		}
-		derr = cvh.dps.CreateResourceGroup(ctx, *apiRequest.PowerResourceGroup, externalID)
+		// A group left by an earlier attempt for the same VPC ID is reused, so a
+		// retry after an ambiguous create does not conflict with its own group.
+		created, derr := cvh.dps.EnsureResourceGroup(ctx, *apiRequest.PowerResourceGroup, externalID)
 		if derr != nil {
 			logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to create DPS resource group")
 			apiErr := powerResourceGroupAPIError(derr, "Failed to create DPS resource group")
 			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 		}
-		dpsGroupCreated = true
+		if !created {
+			// The DPS external ID covers only part of the VPC ID, so reuse the
+			// group only when no VPC references it.
+			_, groupUsers, derr := vpcDAO.GetAll(ctx, nil, cdbm.VpcFilterInput{PowerResourceGroup: apiRequest.PowerResourceGroup}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+			if derr != nil {
+				logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("db error checking for VPCs using DPS resource group")
+				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Vpc due to DB error", nil)
+			}
+			if groupUsers > 0 {
+				logger.Warn().Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("DPS resource group is already used by a VPC")
+				apiErr := powerResourceGroupAPIError(dpsclient.ErrResourceGroupAlreadyExists, "Failed to create DPS resource group")
+				return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+			}
+		}
+		dpsGroupCreated = created
 	}
 
 	sdDAO := cdbm.NewStatusDetailDAO(cvh.dbSession)
