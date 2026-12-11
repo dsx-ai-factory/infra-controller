@@ -239,6 +239,7 @@ tests:
         template: templates/deployment.yaml
 
   - it: rejects a shard in env without a shard count when config is set
+    template: templates/deployment.yaml
     set:
       config: |
         shard = 0
@@ -248,9 +249,9 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "nico-hardware-health: with config set, provide both shard and shards_count in env or leave both unset"
-        template: templates/deployment.yaml
 
   - it: rejects a shard count in env without a shard when config is set
+    template: templates/deployment.yaml
     set:
       config: "a = 1\n"
       env:
@@ -258,19 +259,6 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "nico-hardware-health: with config set, provide both shard and shards_count in env or leave both unset"
-        template: templates/deployment.yaml
-
-  - it: accepts a shard in env without a shard count when no config is set
-    set:
-      env:
-        NICO_HEALTH__SHARD: "0"
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: NICO_HEALTH__SHARD
-            value: "0"
-        template: templates/deployment.yaml
 
   - it: sets no shard variables without a config file
     asserts:

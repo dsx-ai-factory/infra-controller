@@ -157,12 +157,15 @@ nico-hardware-health:
 
 The chart sets the shard variables when `config` is set, so `shard` and
 `shards_count` in the file have no effect. With `shards` at `1`, the pod runs
-as shard `0` of `1`. The exception is an `env` that sets both a shard and a
-shard count, under either prefix. The chart then adds no shard variables.
-Rendering fails when `env` sets only one of the two. With `shards` above `1`,
-each pod gets its own shard. An environment variable
-for a list setting replaces the whole list in the file. For example, when `env`
-sets `CARBIDE_HEALTH__SINKS__OTLP__TARGETS`, the service ignores every
+as shard `0` of `1`. The exception is an `env` that sets both a shard,
+`NICO_HEALTH__SHARD` or `CARBIDE_HEALTH__SHARD`, and a shard count,
+`NICO_HEALTH__SHARDS_COUNT` or `CARBIDE_HEALTH__SHARDS_COUNT`, in any letter
+case. The chart then adds no shard variables. Rendering fails when `env` sets
+only one of the two. A build without the `NICO_HEALTH__` prefix reads only the
+`CARBIDE_HEALTH__` names, so set both under that prefix for such a build. With
+`shards` above `1`, each pod gets its own shard. An environment variable for a
+list setting replaces the whole list in the file. For example, when `env` sets
+`CARBIDE_HEALTH__SINKS__OTLP__TARGETS`, the service ignores every
 `[[sinks.otlp.targets]]` table in the file. Remove that variable from `env`
 when you move the targets to the file. Refer to
 `crates/health/example/config.example.toml` for the available settings.
@@ -233,9 +236,12 @@ Rendering fails in the following cases:
 - `shards` is above `1` and `env` sets `POD_NAME` or a chart-managed shard setting.
   The service treats `NICO_HEALTH__SHARD`, `NICO_HEALTH__SHARDS_COUNT`,
   `CARBIDE_HEALTH__SHARD`, and `CARBIDE_HEALTH__SHARDS_COUNT` case-insensitively.
+- `shards` is `1`, `config` is set, and `env` sets a shard without a shard
+  count or a shard count without a shard. Refer to
+  [Configuration File](#configuration-file).
 
 With `shards` at `1`, the chart applies neither the `replicas` check nor the
-`env` check.
+check for `POD_NAME` and chart-managed shard settings.
 
 Change the number of shards only through the `shards` value. A change restarts
 every pod and moves racks between pods, because the service assigns a rack by a

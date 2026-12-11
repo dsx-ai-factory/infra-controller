@@ -46,8 +46,9 @@ shards: 1
 ## Environment variables in `env`, including the chart defaults below, override
 ## the same keys in this file, and a variable for a list setting replaces the
 ## whole list. With config set, the chart supplies shard defaults. In
-## single-shard mode, an explicit shard override in env takes precedence, and
-## it must set both the shard and the shard count.
+## single-shard mode, an explicit shard override in env takes precedence.
+## The override must set both a SHARD and a SHARDS_COUNT variable. Rendering
+## fails if env sets only one.
 ## Set shutdown_timeout in the file below terminationGracePeriodSeconds.
 ## Rendering does not check the timeout in the file.
 ## Empty renders no ConfigMap and passes no path. With config set,
