@@ -291,7 +291,39 @@ pub(crate) async fn create(
 ) -> Result<Response<rpc::VpcPrefix>, Status> {
     log_request_data(&request);
 
-    let mut new_prefix = vpc_prefix::NewVpcPrefix::try_from(request.into_inner())?;
+    create_with_grant(api, request.into_inner(), None).await
+}
+
+pub(super) async fn create_with_grant(
+    api: &Api,
+    mut request: rpc::VpcPrefixCreationRequest,
+    grant: Option<(uuid::Uuid, model::provider_ip_block::PrefixSelection)>,
+) -> Result<Response<rpc::VpcPrefix>, Status> {
+    let mut txn = api.txn_begin().await?;
+    ::db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    if let Some((id, selection)) = grant {
+        if let Some(id) = request.id
+            && !db::get_for_allocation_by_ids(&mut *txn, &[id])
+                .await?
+                .is_empty()
+        {
+            return Err(CarbideError::AlreadyFoundError {
+                kind: "VpcPrefix",
+                id: id.to_string(),
+            }
+            .into());
+        }
+        let vpc = request
+            .vpc_id
+            .ok_or(CarbideError::MissingArgument("vpc_id"))?;
+        let (prefix, site_prefix) =
+            ::db::provider_ip_block::select_for_vpc(&mut txn, id, vpc, selection).await?;
+        request.config = Some(rpc::VpcPrefixConfig {
+            prefix: prefix.to_string(),
+        });
+        request.site_prefix_id = site_prefix;
+    }
+    let mut new_prefix = vpc_prefix::NewVpcPrefix::try_from(request)?;
 
     // Validate that the new VPC prefix is in canonical form (no bits set to
     // 1 after the prefix).
@@ -306,9 +338,6 @@ pub(crate) async fn create(
         );
         return Err(CarbideError::InvalidArgument(msg).into());
     }
-
-    let mut txn = api.txn_begin().await?;
-    ::db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
 
     // Resolve and lock the exact SitePrefix before locking the VPC. The shared
     // row lock permits concurrent child creation but conflicts with retirement
@@ -475,7 +504,38 @@ pub(crate) async fn create(
         .validate(true)
         .map_err(CarbideError::from)?;
 
+    let grant_id = match grant {
+        Some((id, _)) => Some(id),
+        None if selected_site_prefix
+            .as_ref()
+            .is_some_and(|sp| sp.status.authority == SitePrefixAuthority::TenantManaged) =>
+        {
+            None
+        }
+        None => {
+            let adopted: Vec<_> = segment_prefixes.iter().map(|prefix| prefix.id).collect();
+            let inferred = ::db::provider_ip_block::grant_for_prefix(
+                &mut txn,
+                Some(vpc.id),
+                new_prefix.config.prefix,
+                &adopted,
+            )
+            .await?;
+            if let Some((_, Some(expected))) = inferred
+                && Some(expected) != new_prefix.site_prefix_id
+            {
+                return Err(CarbideError::FailedPrecondition(
+                    "VPC prefix must use the provider source SitePrefix".into(),
+                )
+                .into());
+            }
+            inferred.map(|(id, _)| id)
+        }
+    };
     let vpc_prefix = db::persist(new_prefix, expected_vpc_version, &mut txn).await?;
+    if let Some(id) = grant_id {
+        ::db::provider_ip_block::bind_vpc_prefix(&mut txn, vpc_prefix.id, id).await?;
+    }
     let vpc_prefix_id = vpc_prefix.id;
     let vpc_prefix_network = vpc_prefix.config.prefix;
 

@@ -63,6 +63,7 @@ mod power_shelf_delete;
 mod power_shelf_find;
 mod power_shelf_health;
 mod power_shelf_maintenance;
+mod provider_ip_block;
 mod rack_find;
 mod rack_maintenance;
 mod rack_profile;
