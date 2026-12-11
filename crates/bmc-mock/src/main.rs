@@ -353,6 +353,7 @@ impl LibvirtArgs {
             ]),
             restart_loads_persistent_definition: false,
             virtual_media_timeout: None,
+            virtual_media_returns_when_queued: false,
         }
     }
 }

@@ -98,6 +98,7 @@ impl LibvirtActor {
         }));
         let (actor, mailbox) = Actor::new();
         let (initialized, initialization) = watch::channel(false);
+        let virtual_media_returns_when_queued = config.virtual_media_returns_when_queued;
         (
             LibvirtActor {
                 actor,
@@ -113,6 +114,7 @@ impl LibvirtActor {
                 power_state,
                 initialized: initialization,
                 tray_power: None,
+                virtual_media_returns_when_queued,
                 _stop: guard,
             },
         )
@@ -183,6 +185,13 @@ pub struct Config {
     /// inserted, instead of opening it in place, can need longer for a large image.
     /// `None` keeps the 30-second deadline.
     pub virtual_media_timeout: Option<Duration>,
+    /// Answer `InsertMedia` and `EjectMedia` once the change is queued, as a BMC that attaches
+    /// a remote image at once, instead of once the backend has applied it. The drive reports
+    /// the requested contents at once; the actor applies the change in order, so a later
+    /// power command runs after it, and reports an empty drive if the change fails. For a
+    /// connection that imports the whole image when it is inserted, where a large image takes
+    /// longer than a Redfish client waits.
+    pub virtual_media_returns_when_queued: bool,
 }
 
 /// Backend handle that sends operations to one sequential libvirt actor.
@@ -209,6 +218,7 @@ pub struct LibvirtCallbacks {
     power_state: Arc<RwLock<PowerObservation>>,
     initialized: watch::Receiver<bool>,
     tray_power: Option<TrayPower>,
+    virtual_media_returns_when_queued: bool,
     _stop: DropGuard,
 }
 
@@ -777,8 +787,14 @@ impl ActorCallbacks<LibvirtMessage> for LibvirtBackend {
             LibvirtMessage::SetVirtualMedia { update, reply } => {
                 let media = MediaLifecycle::new(self.virsh(), &self.config.virtual_media_targets);
                 let result = media.apply(&update.device_id, &update.contents).await;
-                if result.is_ok() {
-                    update.commit();
+                match &result {
+                    Ok(()) => update.commit(),
+                    // The drive reported the contents when the change was queued.
+                    Err(error) if self.config.virtual_media_returns_when_queued => {
+                        tracing::warn!(device = %update.device_id, %error, "queued virtual media change failed");
+                        update.fail();
+                    }
+                    Err(_) => {}
                 }
                 // Publication belongs to the actor even if the HTTP caller has gone away.
                 reply.send(result).ok();
@@ -898,6 +914,14 @@ impl LibvirtCallbacks {
 impl Callbacks for LibvirtCallbacks {
     async fn set_virtual_media(&self, update: VirtualMediaUpdate) -> Result<(), ActionError> {
         let (reply, response) = oneshot::channel();
+        if self.virtual_media_returns_when_queued {
+            update.publish_pending();
+            self.mailbox
+                .send(LibvirtMessage::SetVirtualMedia { update, reply })
+                .map_err(|error| ActionError::Internal(error.into()))?;
+            drop(response);
+            return Ok(());
+        }
         self.mailbox
             .send(LibvirtMessage::SetVirtualMedia { update, reply })
             .map_err(|error| ActionError::Internal(error.into()))?;

@@ -69,6 +69,19 @@ impl VirtualMediaUpdate {
     pub fn commit(self) {
         *self.device.media.lock().expect("mutex poisoned") = self.contents;
     }
+
+    /// Publishes the requested contents before the backend has applied them, as a BMC that
+    /// attaches a remote image at once and reads it later. The drive lock stays held until
+    /// [`Self::commit`] or [`Self::fail`].
+    pub fn publish_pending(&self) {
+        *self.device.media.lock().expect("mutex poisoned") = self.contents.clone();
+    }
+
+    /// Publishes an empty drive after contents published by [`Self::publish_pending`] could
+    /// not be applied, and releases the drive lock.
+    pub fn fail(self) {
+        *self.device.media.lock().expect("mutex poisoned") = VirtualMediaContents::Empty;
+    }
 }
 
 /// A library user's handle to one configured virtual-media drive.

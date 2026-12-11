@@ -30,6 +30,7 @@ fn unstarted() -> (TestDomain, LibvirtActor) {
             virtual_media_targets: Default::default(),
             restart_loads_persistent_definition: false,
             virtual_media_timeout: None,
+            virtual_media_returns_when_queued: false,
         },
         stop.drop_guard(),
     );
@@ -243,6 +244,7 @@ async fn hpe_integrated_event_log_records_only_successful_backend_commands() {
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition: false,
                 virtual_media_timeout: None,
+                virtual_media_returns_when_queued: false,
             },
             stop.clone().drop_guard(),
         );
@@ -332,6 +334,7 @@ impl StubDomain {
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition,
                 virtual_media_timeout: None,
+                virtual_media_returns_when_queued: false,
             },
             stop.clone().drop_guard(),
         );
@@ -785,4 +788,110 @@ async fn a_media_change_runs_under_the_virtual_media_deadline() {
     );
     std::fs::remove_file(directory.path().join("hold-media")).unwrap();
     virsh.execute(media()).await.unwrap();
+}
+
+/// With `virtual_media_returns_when_queued`, `InsertMedia` answers while the import still runs,
+/// as a BMC that attaches a remote image at once, and a change that then fails leaves the drive
+/// empty.
+#[tokio::test]
+async fn a_queued_media_change_reports_at_once_and_clears_the_drive_when_it_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    std::fs::write(path.join("exit-code"), "0").unwrap();
+    std::fs::write(path.join("release"), "").unwrap();
+    std::fs::write(path.join("hold-media"), "").unwrap();
+    let stop = CancellationToken::new();
+    let (actor, callbacks) = LibvirtActor::new(
+        Config {
+            state_file: None,
+            virsh_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("src/libvirt/testdata/fake-virsh"),
+            uri: format!("test://{}", path.display()),
+            domain: "test-domain".into(),
+            virtual_media_targets: [("Cd".to_owned(), "sdb".to_owned())].into(),
+            restart_loads_persistent_definition: false,
+            virtual_media_timeout: None,
+            virtual_media_returns_when_queued: true,
+        },
+        stop.clone().drop_guard(),
+    );
+    let callbacks = Arc::new(callbacks);
+    let (router, state) = crate::machine_router(
+        &host_info(HardwareType::GenericAmi),
+        callbacks.clone(),
+        "test".into(),
+        false,
+        MachineRouterOptions {
+            virtual_media_devices: Some(vec![crate::VirtualMediaDeviceConfig {
+                id: "Cd".into(),
+                name: "Virtual CD".into(),
+                media_types: vec!["CD".into()],
+            }]),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(state);
+    let mut tasks = JoinSet::new();
+    actor.run(&state, &mut tasks, stop.clone()).await.unwrap();
+    let system = state.system_state.primary_system_odata_id().unwrap();
+    let drive = format!("{system}/VirtualMedia/Cd");
+    let insert = format!("{drive}/Actions/VirtualMedia.InsertMedia");
+    let send = |method: &'static str, uri: String, body: &'static str| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+
+    // The import is held, yet InsertMedia answers and the drive reports the image.
+    let (status, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send("POST", insert.clone(), r#"{"Image": "http://iso/os.iso"}"#),
+    )
+    .await
+    .expect("InsertMedia waited for the queued import");
+    assert!(status.is_success(), "{status}");
+    let (_, body) = send("GET", drive.clone(), "").await;
+    assert_eq!(body["Inserted"], true);
+    assert_eq!(body["Image"], "http://iso/os.iso");
+
+    // A queued change that fails leaves the drive empty. The second insert waits for the first
+    // change, which holds the drive, before it is queued.
+    std::fs::remove_file(path.join("hold-media")).unwrap();
+    let (status, _) = send(
+        "POST",
+        insert.clone(),
+        r#"{"Image": "http://iso/fail.iso"}"#,
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    let mut body = serde_json::Value::Null;
+    for _ in 0..500 {
+        body = send("GET", drive.clone(), "").await.1;
+        if body["Inserted"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(body["Inserted"], false, "{body}");
+    stop.cancel();
+    tasks.shutdown().await;
 }

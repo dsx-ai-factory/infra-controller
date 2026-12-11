@@ -19,8 +19,10 @@ case "$1" in
   define|attach-device|detach-device) cat >/dev/null ;;
   # A media change runs until the test removes hold-media, as an import would.
   update-device)
-    cat >/dev/null
+    xml=$(cat)
     while [ -e "$directory/hold-media" ]; do sleep 0.01; done
+    # An image named *fail* cannot be read, as an import of a missing image fails.
+    case "$xml" in *fail*) exit 1 ;; esac
     ;;
   dumpxml) printf '<domain><name>test-domain</name><os><type>hvm</type><boot dev="hd"/></os><devices/></domain>\n' ;;
   reset)
