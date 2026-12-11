@@ -16,6 +16,7 @@
  */
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carbide_uuid::rack::RackId;
@@ -37,20 +38,17 @@ use crate::{
 
 /// Measurements collected while loading and building the endpoint index.
 pub(crate) struct LoadMetrics {
-    pub(crate) load_duration: Duration,
+    pub(crate) segment_load_duration: Duration,
     pub(crate) interface_load_duration: Duration,
     pub(crate) build_index_duration: Duration,
-    pub(crate) explored_endpoint_count: usize,
     pub(crate) scannable_interface_count: usize,
     pub(crate) missing_expected_machine_count: usize,
 }
 
-/// An index into explored endpoints, allowing looking up expected endpoints by their MAC address,
-/// and by the IP address of the explored endpoint, if one was found.
+/// Indexes scannable interfaces and expected entities by BMC IP and MAC address.
 pub struct ExploredEndpointIndex {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
-    explored_endpoints: HashMap<IpAddr, ExploredEndpoint>,
-    expected: HashMap<MacAddress, ExpectedEntity>,
+    expected: HashMap<MacAddress, Arc<ExpectedEntity>>,
     expected_bmc_macs: HashSet<MacAddress>,
 
     // 2-level index: Look up the IpAddr to get the MacAddress, then look that up to get the actual data.
@@ -61,12 +59,12 @@ pub struct ExploredEndpointIndex {
 }
 
 impl ExploredEndpointIndex {
-    /// Loads explored endpoints and scannable interfaces after reservation preallocation.
+    /// Loads scannable interfaces after reservation preallocation.
     pub(crate) async fn load(
         database_connection: &PgPool,
         expected: ExpectedInventory,
     ) -> SiteExplorerResult<(Self, LoadMetrics)> {
-        let load_start = Instant::now();
+        let segment_load_start = Instant::now();
 
         let underlay_segments = db::network_segment::list_segment_ids(
             database_connection,
@@ -81,9 +79,7 @@ impl ExploredEndpointIndex {
             Some(NetworkSegmentType::HostInband),
         )
         .await?;
-        let explored_endpoints = db::explored_endpoints::find_all(database_connection).await?;
-        let load_duration = load_start.elapsed();
-        let explored_endpoint_count = explored_endpoints.len();
+        let segment_load_duration = segment_load_start.elapsed();
 
         let expected_count = expected.machines.len();
         let expected_host_bmc_macs = expected
@@ -180,7 +176,7 @@ impl ExploredEndpointIndex {
         let scannable_interface_count = scannable_interfaces.len();
 
         // Start an index of all scannable interfaces, expected machines, expected power shelves, and expected switches.
-        let index = ExploredEndpointIndex::builder(explored_endpoints, scannable_interfaces)
+        let index = ExploredEndpointIndex::builder(scannable_interfaces)
             .with_expected_machines(expected.machines)
             .with_expected_switches(expected.switches)
             .with_expected_power_shelves(expected.power_shelves)
@@ -194,10 +190,9 @@ impl ExploredEndpointIndex {
         Ok((
             index,
             LoadMetrics {
-                load_duration,
+                segment_load_duration,
                 interface_load_duration,
                 build_index_duration,
-                explored_endpoint_count,
                 scannable_interface_count,
                 missing_expected_machine_count,
             },
@@ -205,20 +200,14 @@ impl ExploredEndpointIndex {
     }
 
     fn builder(
-        explored_endpoints: Vec<ExploredEndpoint>,
         explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>,
     ) -> ExploredEndpointIndexBuilder {
-        ExploredEndpointIndexBuilder::new(explored_endpoints, explored_underlay_interfaces)
+        ExploredEndpointIndexBuilder::new(explored_underlay_interfaces)
     }
 
-    /// Get a HashMap of explored endpoints, indexed by their IP address
-    pub fn explored_endpoints(&self) -> &HashMap<IpAddr, ExploredEndpoint> {
-        &self.explored_endpoints
-    }
-
-    /// Get a HashMap of expected entities, indexed by their MAC address
-    pub fn expected(&self) -> &HashMap<MacAddress, ExpectedEntity> {
-        &self.expected
+    /// Get the expected entity declared for a BMC MAC.
+    pub(super) fn expected_by_mac(&self, mac: &MacAddress) -> Option<&ExpectedEntity> {
+        self.expected.get(mac).map(Arc::as_ref)
     }
 
     /// All declared BMC MACs, including DPU BMC interfaces declared on expected machines.
@@ -234,7 +223,7 @@ impl ExploredEndpointIndex {
     }
 
     /// Get the [`ExpectedEntity`] that was matched with an ExploredEndpoint, if one was given.
-    pub fn matched_expected(&self, addr: &IpAddr) -> Option<&ExpectedEntity> {
+    pub(super) fn matched_expected(&self, addr: &IpAddr) -> Option<&Arc<ExpectedEntity>> {
         self.explored_machines_addr_index
             .get(addr)
             .or_else(|| self.explored_power_shelves_addr_index.get(addr))
@@ -245,7 +234,7 @@ impl ExploredEndpointIndex {
     /// Get the [`ExpectedMachine`] that was matched with an ExploredEndpoint, if one was given.
     pub fn matched_expected_machine(&self, addr: &IpAddr) -> Option<&ExpectedMachine> {
         self.explored_machines_addr_index.get(addr).and_then(|mac| {
-            if let Some(ExpectedEntity::Machine(v)) = self.expected.get(mac) {
+            if let Some(ExpectedEntity::Machine(v)) = self.expected_by_mac(mac) {
                 Some(v)
             } else {
                 None
@@ -258,7 +247,7 @@ impl ExploredEndpointIndex {
         self.explored_power_shelves_addr_index
             .get(addr)
             .and_then(|mac| {
-                if let Some(ExpectedEntity::PowerShelf(v)) = self.expected.get(mac) {
+                if let Some(ExpectedEntity::PowerShelf(v)) = self.expected_by_mac(mac) {
                     Some(v)
                 } else {
                     None
@@ -269,7 +258,7 @@ impl ExploredEndpointIndex {
     /// Get the [`ExpectedSwitch`] that was matched with an ExploredEndpoint, if one was given.
     pub fn matched_expected_switch(&self, addr: &IpAddr) -> Option<&ExpectedSwitch> {
         self.explored_switches_addr_index.get(addr).and_then(|mac| {
-            if let Some(ExpectedEntity::Switch(v)) = self.expected.get(mac) {
+            if let Some(ExpectedEntity::Switch(v)) = self.expected_by_mac(mac) {
                 Some(v)
             } else {
                 None
@@ -279,11 +268,14 @@ impl ExploredEndpointIndex {
 
     /// Get [`MachineInterfaceSnapshot`]s from `explored_underlay_interfaces` that do not have
     /// corresponding [`ExploredEndpoints`] in the index.
-    pub fn get_unexplored_endpoints(&self) -> Vec<(IpAddr, &MachineInterfaceSnapshot)> {
+    pub fn get_unexplored_endpoints(
+        &self,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
+    ) -> Vec<(IpAddr, &MachineInterfaceSnapshot)> {
         self.underlay_interfaces_addr_index
             .iter()
             .filter_map(|(address, mac)| {
-                if self.explored_endpoints.contains_key(address) {
+                if explored_endpoints.contains_key(address) {
                     None
                 } else {
                     let iface = self.explored_underlay_interfaces
@@ -301,7 +293,7 @@ impl ExploredEndpointIndex {
     pub(crate) fn expected_hosts_per_rack(&self) -> HashMap<&RackId, usize> {
         let mut counts = HashMap::new();
         for expected in self.expected.values() {
-            if let ExpectedEntity::Machine(machine) = expected
+            if let ExpectedEntity::Machine(machine) = expected.as_ref()
                 && let Some(rack_id) = machine.data.rack_id.as_ref()
             {
                 *counts.entry(rack_id).or_default() += 1;
@@ -315,7 +307,7 @@ impl ExploredEndpointIndex {
         self.expected
             .iter()
             .filter_map(|(mac, expected)| {
-                if let ExpectedEntity::Machine(expected_machine) = expected
+                if let ExpectedEntity::Machine(expected_machine) = expected.as_ref()
                     && self.explored_underlay_interfaces.contains_key(mac)
                 {
                     Some((*mac, expected_machine))
@@ -336,8 +328,7 @@ impl ExploredEndpointIndex {
 /// values out of it.
 struct ExploredEndpointIndexBuilder {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
-    explored_endpoints: HashMap<IpAddr, ExploredEndpoint>,
-    expected: HashMap<MacAddress, ExpectedEntity>,
+    expected: HashMap<MacAddress, Arc<ExpectedEntity>>,
 
     // 2-level index: Look up the IpAddr to get the MacAddress, then look that up to get the actual data.
     underlay_interfaces_addr_index: HashMap<IpAddr, MacAddress>,
@@ -347,10 +338,7 @@ struct ExploredEndpointIndexBuilder {
 }
 
 impl ExploredEndpointIndexBuilder {
-    fn new(
-        explored_endpoints: Vec<ExploredEndpoint>,
-        explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>,
-    ) -> Self {
+    fn new(explored_underlay_interfaces: Vec<MachineInterfaceSnapshot>) -> Self {
         let explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot> =
             explored_underlay_interfaces
                 .into_iter()
@@ -366,14 +354,9 @@ impl ExploredEndpointIndexBuilder {
                         .map(move |addr| (*addr, iface.mac_address))
                 })
                 .collect();
-        let explored_endpoints = explored_endpoints
-            .into_iter()
-            .map(|e| (e.address, e))
-            .collect();
         Self {
             explored_underlay_interfaces,
             underlay_interfaces_addr_index,
-            explored_endpoints,
             expected: Default::default(),
             explored_machines_addr_index: Default::default(),
             explored_power_shelves_addr_index: Default::default(),
@@ -402,8 +385,10 @@ impl ExploredEndpointIndexBuilder {
                         .insert(*addr, shelf.bmc_mac_address);
                 }
             }
-            self.expected
-                .insert(shelf.bmc_mac_address, ExpectedEntity::PowerShelf(shelf));
+            self.expected.insert(
+                shelf.bmc_mac_address,
+                Arc::new(ExpectedEntity::PowerShelf(shelf)),
+            );
         }
         self
     }
@@ -430,8 +415,10 @@ impl ExploredEndpointIndexBuilder {
                         .insert(*addr, switch.bmc_mac_address);
                 }
             }
-            self.expected
-                .insert(switch.bmc_mac_address, ExpectedEntity::Switch(switch));
+            self.expected.insert(
+                switch.bmc_mac_address,
+                Arc::new(ExpectedEntity::Switch(switch)),
+            );
         }
         self
     }
@@ -447,8 +434,10 @@ impl ExploredEndpointIndexBuilder {
                         .insert(*addr, machine.bmc_mac_address);
                 }
             }
-            self.expected
-                .insert(machine.bmc_mac_address, ExpectedEntity::Machine(machine));
+            self.expected.insert(
+                machine.bmc_mac_address,
+                Arc::new(ExpectedEntity::Machine(machine)),
+            );
         }
         self
     }
@@ -463,7 +452,7 @@ impl ExploredEndpointIndexBuilder {
                 self.expected
                     .values()
                     .filter_map(|expected| {
-                        if let ExpectedEntity::Machine(machine) = expected {
+                        if let ExpectedEntity::Machine(machine) = expected.as_ref() {
                             Some(machine)
                         } else {
                             None
@@ -485,7 +474,6 @@ impl ExploredEndpointIndexBuilder {
     ) -> ExploredEndpointIndex {
         ExploredEndpointIndex {
             explored_underlay_interfaces: self.explored_underlay_interfaces,
-            explored_endpoints: self.explored_endpoints,
             expected: self.expected,
             expected_bmc_macs,
             underlay_interfaces_addr_index: self.underlay_interfaces_addr_index,
@@ -520,7 +508,7 @@ mod tests {
             ..Default::default()
         })
         .collect();
-        let index = ExploredEndpointIndex::builder(Vec::new(), Vec::new())
+        let index = ExploredEndpointIndex::builder(Vec::new())
             .with_expected_machines(vec![ExpectedMachine {
                 id: None,
                 bmc_mac_address: host,
@@ -559,7 +547,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let index = ExploredEndpointIndex::builder(Vec::new(), Vec::new())
+        let index = ExploredEndpointIndex::builder(Vec::new())
             .with_expected_machines(vec![
                 machine("02:00:00:00:00:01", Some(&rack_a)),
                 machine("02:00:00:00:00:02", Some(&rack_a)),
