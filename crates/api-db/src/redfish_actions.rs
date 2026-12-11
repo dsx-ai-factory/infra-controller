@@ -23,7 +23,7 @@ use model::redfish::{ActionRequest, BMCResponse};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{ConditionalWrite, DatabaseError};
 
 /// `list_requests` returns actions, optionally filtered by a BMC's IP address.
@@ -88,14 +88,16 @@ pub async fn fetch_request(
 /// `find_serials` maps each distinct BMC address to its chassis serial using
 /// the database's address text. Equivalent inputs identify one BMC; any missing
 /// or invalid input returns `NotFoundError` with the requested address text.
-pub async fn find_serials<DB>(
+/// Missing topology or DMI data returns `NotFoundError` keyed by machine ID;
+/// multiple topologies return an internal error.
+///
+/// Both lookups borrow the supplied [`AsDbReader`]; no transaction is started
+/// here. A shared snapshot depends on the caller's handle and isolation level.
+pub async fn find_serials<DB: AsDbReader>(
     ips: &[String],
     conn: &mut DB,
-) -> Result<HashMap<String, String>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let pairs = crate::machine_topology::find_machine_bmc_pairs(&mut *conn, ips).await?;
+) -> Result<HashMap<String, String>, DatabaseError> {
+    let pairs = crate::machine_topology::find_machine_bmc_pairs(conn.as_db_reader(), ips).await?;
     let found_ips = pairs
         .iter()
         .map(|(_, ip)| ip.parse())
@@ -116,7 +118,7 @@ where
         });
     }
     let topologies = crate::machine_topology::find_by_machine_ids(
-        conn,
+        conn.as_db_reader(),
         pairs.iter().map(|p| p.0).collect::<Vec<_>>().as_slice(),
     )
     .await?;
