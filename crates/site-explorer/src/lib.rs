@@ -36,7 +36,7 @@ use chrono::Utc;
 use component_manager::MachineInfoProvider;
 use config::SiteExplorerConfig;
 use db::explored_endpoints::EndpointReportNotCurrent;
-use db::{self, ConditionalWrite, DatabaseError, Transaction, TransactionVending as _, machine};
+use db::{self, ConditionalWrite, DatabaseError, TransactionVending as _, machine};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryFutureExt};
 use itertools::Itertools;
@@ -108,11 +108,15 @@ mod expected_inventory;
 use expected_interface_reconciler::ExpectedInterfaceReconciler;
 pub use expected_interface_reconciler::{try_apply_expected_interface, try_preallocate_one};
 pub mod explored_endpoint_index;
+mod managed_host_report;
+pub use managed_host_report::{
+    ManagedHostReportScope, ReportedManagedHost, match_explored_managed_hosts,
+};
 mod managed_host;
 mod rack_order;
 use carbide_uuid::rack::RackId;
 use db::ObjectColumnFilter;
-use db::work_lock_manager::WorkLockManagerHandle;
+use db::work_lock_manager::{AcquireLockError, KeepAliveError, WorkLock, WorkLockManagerHandle};
 pub use managed_host::is_endpoint_in_managed_host;
 use model::expected_machine::HostDpuPolicy;
 use model::firmware::FirmwareComponentType;
@@ -444,7 +448,8 @@ impl db::TransactionVending for SiteExplorer {
 }
 
 impl SiteExplorer {
-    const ITERATION_WORK_KEY: &'static str = "SiteExplorer::run_single_iteration";
+    // Keep the existing key so older replicas honor the worker's lease during a rolling upgrade.
+    const WORK_KEY: &'static str = "SiteExplorer::run_single_iteration";
     const SITE_EXPLORER_HEALTH_REPORT_WRITE_BATCH_SIZE: usize = 500;
 
     #[allow(clippy::too_many_arguments)]
@@ -520,8 +525,8 @@ impl SiteExplorer {
         }
     }
 
-    /// Start the SiteExplorer background task. The task always runs and checks
-    /// `config.enabled` each iteration, allowing runtime pause/unpause via the API.
+    /// Start the SiteExplorer background task. While enabled, the active replica
+    /// holds the site-wide lock across iterations. Pausing releases the lock.
     pub fn start(
         mut self,
         join_set: &mut JoinSet<()>,
@@ -540,30 +545,64 @@ impl SiteExplorer {
 
     async fn run(&mut self, cancel_token: CancellationToken) {
         let timer = PeriodicTimer::new(self.config.run_interval);
-        loop {
+        let mut work_lock: Option<WorkLock> = None;
+        while !cancel_token.is_cancelled() {
             let tick = timer.tick();
 
-            if self.config.enabled.load(Ordering::Relaxed) {
-                match self.run_single_iteration().await {
-                    Ok(identified_hosts) => self
-                        .boot_order_tracker
-                        .track_hosts(Instant::now(), &identified_hosts),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "SiteExplorer error");
-                    }
+            match &work_lock {
+                _ if !self.config.enabled.load(Ordering::Relaxed) => {
+                    drop(work_lock.take());
+                    tracing::warn!("SiteExplorer is disabled, skipping iteration");
                 }
-            } else {
-                tracing::warn!("SiteExplorer is disabled, skipping iteration");
+                None => match self.acquire_work_lock().await {
+                    Ok(lock) => {
+                        work_lock = Some(lock);
+                        continue;
+                    }
+                    Err(AcquireLockError::WorkAlreadyLocked(_)) => {}
+                    Err(error) => tracing::warn!(%error, "Failed to acquire the SiteExplorer lock"),
+                },
+                Some(lock) => match lock.renew().await {
+                    Ok(()) if cancel_token.is_cancelled() => break,
+                    Ok(()) => match self
+                        .run_iteration(Utc::now(), SiteExplorationMetrics::new())
+                        .await
+                    {
+                        Ok(identified_hosts) => self
+                            .boot_order_tracker
+                            .track_hosts(Instant::now(), &identified_hosts),
+                        Err(error) => tracing::warn!(%error, "SiteExplorer error"),
+                    },
+                    Err(KeepAliveError::LockLost(error)) => {
+                        tracing::warn!(%error, "SiteExplorer lost the lock");
+                        work_lock = None;
+                        continue;
+                    }
+                    Err(error) => tracing::warn!(%error, "Failed to renew the SiteExplorer lock"),
+                },
             }
 
             tokio::select! {
                 _ = tick.sleep() => {},
-                _ = cancel_token.cancelled() => {
-                    tracing::info!("SiteExplorer stop was requested");
-                    return;
-                }
+                _ = cancel_token.cancelled() => break,
             }
         }
+
+        tracing::info!("SiteExplorer stop was requested");
+        if let Some(lock) = work_lock
+            && let Err(error) = lock.release().await
+        {
+            tracing::warn!(%error, "Failed to release the SiteExplorer lock");
+        }
+    }
+
+    async fn acquire_work_lock(&self) -> Result<WorkLock, AcquireLockError> {
+        let lock = self
+            .work_lock_manager_handle
+            .try_acquire_lock(Self::WORK_KEY.into())
+            .await?;
+        tracing::trace!(lock = Self::WORK_KEY, "SiteExplorer acquired the lock");
+        Ok(lock)
     }
 
     // This function can just async when
@@ -676,11 +715,7 @@ impl SiteExplorer {
         let started_at = Utc::now();
         let mut metrics = SiteExplorationMetrics::new();
 
-        let _work_lock = match self
-            .work_lock_manager_handle
-            .try_acquire_lock(Self::ITERATION_WORK_KEY.into())
-            .await
-        {
+        let _work_lock = match self.acquire_work_lock().await {
             Ok(lock) => lock,
             Err(e) => {
                 let result = Err(SiteExplorerError::internal(format!(
@@ -689,21 +724,21 @@ impl SiteExplorer {
                 Self::record_run_status_metric(&mut metrics, &result);
                 self.record_last_run_result(started_at, &metrics, &result)
                     .await;
-                // `run` already records this returned error at `WARN`. Passing
-                // `None` keeps `SiteExplorerIterationFinished` metric-only, so
-                // expected replica contention does not also produce an
-                // `ERROR`.
+                // Expected lock contention only needs the iteration metrics here.
                 Self::emit_iteration_finished(&metrics, None, &self.instrumentation);
                 self.metric_holder.update_metrics(metrics);
                 return result;
             }
         };
 
-        tracing::trace!(
-            lock = SiteExplorer::ITERATION_WORK_KEY,
-            "SiteExplorer acquired the lock",
-        );
+        self.run_iteration(started_at, metrics).await
+    }
 
+    async fn run_iteration(
+        &self,
+        started_at: chrono::DateTime<Utc>,
+        mut metrics: SiteExplorationMetrics,
+    ) -> SiteExplorerResult<SiteIdentifiedHosts> {
         let span_id: String = format!("{:#x}", u64::from_le_bytes(rand::random::<[u8; 8]>()));
 
         let explore_site_span = tracing::span!(
@@ -779,7 +814,7 @@ impl SiteExplorer {
     ///
     /// * `metrics`                   - A metrics collector for accumulating and later emitting metrics.
     /// * `expected_endpoint_index`  - Expected entities matched with explored endpoints.
-    /// * `explored_managed_hosts`   - The complete host/DPU associations persisted this iteration.
+    /// * `explored_managed_hosts`   - The host/DPU associations identified this iteration.
     async fn audit_exploration_results<'a>(
         &self,
         metrics: &mut SiteExplorationMetrics,
@@ -1120,10 +1155,7 @@ impl SiteExplorer {
         // physical card. BF4 does not expose that serial on the DPU system
         // object, so this uses `EndpointExplorationReport::dpu_pairing_serial_number`
         // rather than reading `systems[0].serial_number` directly.
-        let dpu_sn_to_endpoint = explored_dpus
-            .values()
-            .filter_map(|ep| ep.report.dpu_pairing_serial_number().map(|sn| (sn, ep)))
-            .collect::<HashMap<_, _>>();
+        let dpu_sn_to_endpoint = HostDpuMatches::index_dpus(explored_dpus.values());
 
         let mut candidates = Vec::with_capacity(explored_hosts.len());
         for (_, ep) in explored_hosts {
@@ -1205,7 +1237,6 @@ impl SiteExplorer {
         unmatched_host_reports.extend(unmatched_reports);
 
         let mut txn = self.txn_begin().await?;
-        Self::persist_identified_managed_hosts(&mut txn, &identified_hosts).await?;
         boot_interfaces.persist(&mut txn).await?;
         nic_boot_interfaces.persist(&mut txn).await?;
         txn.commit().await?;
@@ -1593,23 +1624,6 @@ impl SiteExplorer {
         }
 
         cfg_status
-    }
-
-    async fn persist_identified_managed_hosts(
-        txn: &mut Transaction<'_>,
-        managed_hosts: &[IdentifiedManagedHost],
-    ) -> SiteExplorerResult<()> {
-        db::explored_managed_host::update(
-            txn,
-            managed_hosts
-                .iter()
-                .map(|identified| &identified.explored_host)
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )
-        .await?;
-
-        Ok(())
     }
 
     /// Sends a mode-setting request when the DPU reports a different current mode.

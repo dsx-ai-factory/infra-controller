@@ -29,10 +29,12 @@ type DpuExtensionServiceSummary struct {
 	// Name for the DPU Extension Service. Must be unique for a given Tenant
 	Name string `json:"name"`
 	// Type of the DPU Extension Service
-	ServiceType    string                            `json:"serviceType"`
-	DeploymentType DpuExtensionServiceDeploymentType `json:"deploymentType"`
+	ServiceType    string                             `json:"serviceType"`
+	DeploymentType *DpuExtensionServiceDeploymentType `json:"deploymentType,omitempty"`
 	// Immutable host-scoped placement for `DemandDriven` Helm services; null for `Baseline` Helm and KubernetesPod services
-	DpuTarget NullableDpuExtensionServiceDpuTarget `json:"dpuTarget"`
+	DpuTarget NullableDpuExtensionServiceDpuTarget `json:"dpuTarget,omitempty"`
+	// Service-facing interface requirements in attachment ordinal order. Reported values can lag configuration changes. An empty array can mean that no interfaces are required or that requirements have not yet been reported. Servers with service VPC support always return this array. Earlier servers can omit the field.
+	ServiceVpcInterfaces []ServiceVpcInterfaceRequirement `json:"serviceVpcInterfaces,omitempty"`
 	// Latest version of the DPU Extension Service
 	LatestVersion NullableString `json:"latestVersion"`
 	// Status of the DPU Extension Service
@@ -45,13 +47,13 @@ type _DpuExtensionServiceSummary DpuExtensionServiceSummary
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewDpuExtensionServiceSummary(id string, name string, serviceType string, deploymentType DpuExtensionServiceDeploymentType, dpuTarget NullableDpuExtensionServiceDpuTarget, latestVersion NullableString, status DpuExtensionServiceStatus) *DpuExtensionServiceSummary {
+func NewDpuExtensionServiceSummary(id string, name string, serviceType string, latestVersion NullableString, status DpuExtensionServiceStatus) *DpuExtensionServiceSummary {
 	this := DpuExtensionServiceSummary{}
 	this.Id = id
 	this.Name = name
 	this.ServiceType = serviceType
-	this.DeploymentType = deploymentType
-	this.DpuTarget = dpuTarget
+	var deploymentType DpuExtensionServiceDeploymentType = DPUEXTENSIONSERVICEDEPLOYMENTTYPE_DEMAND_DRIVEN
+	this.DeploymentType = &deploymentType
 	this.LatestVersion = latestVersion
 	this.Status = status
 	return &this
@@ -63,7 +65,7 @@ func NewDpuExtensionServiceSummary(id string, name string, serviceType string, d
 func NewDpuExtensionServiceSummaryWithDefaults() *DpuExtensionServiceSummary {
 	this := DpuExtensionServiceSummary{}
 	var deploymentType DpuExtensionServiceDeploymentType = DPUEXTENSIONSERVICEDEPLOYMENTTYPE_DEMAND_DRIVEN
-	this.DeploymentType = deploymentType
+	this.DeploymentType = &deploymentType
 	return &this
 }
 
@@ -139,42 +141,48 @@ func (o *DpuExtensionServiceSummary) SetServiceType(v string) {
 	o.ServiceType = v
 }
 
-// GetDeploymentType returns the DeploymentType field value
+// GetDeploymentType returns the DeploymentType field value if set, zero value otherwise.
 func (o *DpuExtensionServiceSummary) GetDeploymentType() DpuExtensionServiceDeploymentType {
-	if o == nil {
+	if o == nil || IsNil(o.DeploymentType) {
 		var ret DpuExtensionServiceDeploymentType
 		return ret
 	}
-
-	return o.DeploymentType
+	return *o.DeploymentType
 }
 
-// GetDeploymentTypeOk returns a tuple with the DeploymentType field value
+// GetDeploymentTypeOk returns a tuple with the DeploymentType field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *DpuExtensionServiceSummary) GetDeploymentTypeOk() (*DpuExtensionServiceDeploymentType, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.DeploymentType) {
 		return nil, false
 	}
-	return &o.DeploymentType, true
+	return o.DeploymentType, true
 }
 
-// SetDeploymentType sets field value
+// HasDeploymentType returns a boolean if a field has been set.
+func (o *DpuExtensionServiceSummary) HasDeploymentType() bool {
+	if o != nil && !IsNil(o.DeploymentType) {
+		return true
+	}
+
+	return false
+}
+
+// SetDeploymentType gets a reference to the given DpuExtensionServiceDeploymentType and assigns it to the DeploymentType field.
 func (o *DpuExtensionServiceSummary) SetDeploymentType(v DpuExtensionServiceDeploymentType) {
-	o.DeploymentType = v
+	o.DeploymentType = &v
 }
 
-// GetDpuTarget returns the DpuTarget field value
-// If the value is explicit nil, the zero value for DpuExtensionServiceDpuTarget will be returned
+// GetDpuTarget returns the DpuTarget field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *DpuExtensionServiceSummary) GetDpuTarget() DpuExtensionServiceDpuTarget {
-	if o == nil || o.DpuTarget.Get() == nil {
+	if o == nil || IsNil(o.DpuTarget.Get()) {
 		var ret DpuExtensionServiceDpuTarget
 		return ret
 	}
-
 	return *o.DpuTarget.Get()
 }
 
-// GetDpuTargetOk returns a tuple with the DpuTarget field value
+// GetDpuTargetOk returns a tuple with the DpuTarget field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DpuExtensionServiceSummary) GetDpuTargetOk() (*DpuExtensionServiceDpuTarget, bool) {
@@ -184,9 +192,60 @@ func (o *DpuExtensionServiceSummary) GetDpuTargetOk() (*DpuExtensionServiceDpuTa
 	return o.DpuTarget.Get(), o.DpuTarget.IsSet()
 }
 
-// SetDpuTarget sets field value
+// HasDpuTarget returns a boolean if a field has been set.
+func (o *DpuExtensionServiceSummary) HasDpuTarget() bool {
+	if o != nil && o.DpuTarget.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDpuTarget gets a reference to the given NullableDpuExtensionServiceDpuTarget and assigns it to the DpuTarget field.
 func (o *DpuExtensionServiceSummary) SetDpuTarget(v DpuExtensionServiceDpuTarget) {
 	o.DpuTarget.Set(&v)
+}
+
+// SetDpuTargetNil sets the value for DpuTarget to be an explicit nil
+func (o *DpuExtensionServiceSummary) SetDpuTargetNil() {
+	o.DpuTarget.Set(nil)
+}
+
+// UnsetDpuTarget ensures that no value is present for DpuTarget, not even an explicit nil
+func (o *DpuExtensionServiceSummary) UnsetDpuTarget() {
+	o.DpuTarget.Unset()
+}
+
+// GetServiceVpcInterfaces returns the ServiceVpcInterfaces field value if set, zero value otherwise.
+func (o *DpuExtensionServiceSummary) GetServiceVpcInterfaces() []ServiceVpcInterfaceRequirement {
+	if o == nil || IsNil(o.ServiceVpcInterfaces) {
+		var ret []ServiceVpcInterfaceRequirement
+		return ret
+	}
+	return o.ServiceVpcInterfaces
+}
+
+// GetServiceVpcInterfacesOk returns a tuple with the ServiceVpcInterfaces field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *DpuExtensionServiceSummary) GetServiceVpcInterfacesOk() ([]ServiceVpcInterfaceRequirement, bool) {
+	if o == nil || IsNil(o.ServiceVpcInterfaces) {
+		return nil, false
+	}
+	return o.ServiceVpcInterfaces, true
+}
+
+// HasServiceVpcInterfaces returns a boolean if a field has been set.
+func (o *DpuExtensionServiceSummary) HasServiceVpcInterfaces() bool {
+	if o != nil && !IsNil(o.ServiceVpcInterfaces) {
+		return true
+	}
+
+	return false
+}
+
+// SetServiceVpcInterfaces gets a reference to the given []ServiceVpcInterfaceRequirement and assigns it to the ServiceVpcInterfaces field.
+func (o *DpuExtensionServiceSummary) SetServiceVpcInterfaces(v []ServiceVpcInterfaceRequirement) {
+	o.ServiceVpcInterfaces = v
 }
 
 // GetLatestVersion returns the LatestVersion field value
@@ -252,45 +311,21 @@ func (o DpuExtensionServiceSummary) ToMap() (map[string]interface{}, error) {
 	toSerialize["id"] = o.Id
 	toSerialize["name"] = o.Name
 	toSerialize["serviceType"] = o.ServiceType
-	toSerialize["deploymentType"] = o.DeploymentType
-	toSerialize["dpuTarget"] = o.DpuTarget.Get()
+	if !IsNil(o.DeploymentType) {
+		toSerialize["deploymentType"] = o.DeploymentType
+	}
+	if o.DpuTarget.IsSet() {
+		toSerialize["dpuTarget"] = o.DpuTarget.Get()
+	}
+	if !IsNil(o.ServiceVpcInterfaces) {
+		toSerialize["serviceVpcInterfaces"] = o.ServiceVpcInterfaces
+	}
 	toSerialize["latestVersion"] = o.LatestVersion.Get()
 	toSerialize["status"] = o.Status
 	return toSerialize, nil
 }
 
 func (o *DpuExtensionServiceSummary) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"serviceType",
-		"deploymentType",
-		"status",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["dpuTarget"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "dpuTarget")
-	}
-	if _, exists := allProperties["latestVersion"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "latestVersion")
-	}
-
 	varDpuExtensionServiceSummary := _DpuExtensionServiceSummary{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -303,6 +338,42 @@ func (o *DpuExtensionServiceSummary) UnmarshalJSON(data []byte) (err error) {
 	*o = DpuExtensionServiceSummary(varDpuExtensionServiceSummary)
 
 	return err
+}
+
+func (o *DpuExtensionServiceSummary) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"serviceType",
+		"status",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuExtensionServiceSummary")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["latestVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "latestVersion")
+	}
+
+	varDpuExtensionServiceSummary := _DpuExtensionServiceSummary{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceSummary)
+	if err != nil {
+		return err
+	}
+
+	*o = DpuExtensionServiceSummary(varDpuExtensionServiceSummary)
+	return nil
 }
 
 type NullableDpuExtensionServiceSummary struct {

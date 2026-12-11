@@ -1005,7 +1005,6 @@ async fn test_state_handler_metrics_are_stable(pool: sqlx::PgPool) -> eyre::Resu
     let state_handler = Arc::new(CyclicTransitionStateHandler);
     const ITERATION_TIME: Duration = Duration::from_millis(100);
     const TEST_TIME: Duration = Duration::from_secs(10);
-    let start_time = std::time::Instant::now();
 
     StateController::<TestStateControllerIO>::builder()
         .iteration_config(IterationConfig {
@@ -1027,13 +1026,27 @@ async fn test_state_handler_metrics_are_stable(pool: sqlx::PgPool) -> eyre::Resu
         .build_and_spawn(&mut join_set, cancel_token.clone())
         .unwrap();
 
+    let object_count = || test_meter.formatted_metric("test_objects_total{fresh=\"true\"}");
+    let expected_count = Some(num_objects.to_string());
+
+    // Aggregate metrics fill as objects are processed, so wait for the initial
+    // complete snapshot before checking that it stays stable.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while object_count() != expected_count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("State handler did not publish metrics for all objects during startup");
+
     // Check metrics periodically. We always expect to see 100 objects
+    let start_time = std::time::Instant::now();
     while start_time.elapsed() < TEST_TIME {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
         assert_eq!(
-            test_meter.formatted_metric("test_objects_total{fresh=\"true\"}"),
-            Some(num_objects.to_string()),
+            object_count(),
+            expected_count,
             "Test failed after {}s",
             start_time.elapsed().as_secs_f32()
         );

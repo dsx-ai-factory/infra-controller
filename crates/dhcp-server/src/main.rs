@@ -846,8 +846,9 @@ async fn handle_reload_with_service_config(
 
     let new_dhcp = format!("{}_new", args.dhcp_config);
     let has_new_dhcp = tokio::fs::try_exists(&new_dhcp).await?;
-    let has_new_host = if let Some(host_path) = &args.host_config {
-        tokio::fs::try_exists(format!("{}_new", host_path)).await?
+    let new_host = args.host_config.as_ref().map(|path| format!("{path}_new"));
+    let has_new_host = if let Some(host_path) = &new_host {
+        tokio::fs::try_exists(host_path).await?
     } else {
         false
     };
@@ -862,13 +863,11 @@ async fn handle_reload_with_service_config(
     } else {
         &args.dhcp_config
     };
-    let candidate_host = args.host_config.as_ref().map(|path| {
-        if has_new_host {
-            format!("{path}_new")
-        } else {
-            path.clone()
-        }
-    });
+    let candidate_host = if has_new_host {
+        new_host.as_deref()
+    } else {
+        args.host_config.as_deref()
+    };
     let config = load_config(args, candidate_dhcp, candidate_host, true, instrumentation)
         .await?
         .with_service_config(service_config);
@@ -1001,12 +1000,10 @@ async fn apply_update_with_service_config(
             if dhcp_handle.is_some() {
                 let mut generation_args = args.clone();
                 generation_args.interfaces.clone_from(active_interfaces);
-                let live_dhcp = generation_args.dhcp_config.clone();
-                let live_host = generation_args.host_config.clone();
                 let config = load_config(
                     &generation_args,
-                    &live_dhcp,
-                    live_host,
+                    &generation_args.dhcp_config,
+                    generation_args.host_config.as_deref(),
                     true,
                     &instrumentation,
                 )
@@ -1280,7 +1277,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         load_config(
             &args,
             candidate,
-            args.host_config.clone(),
+            args.host_config.as_deref(),
             false,
             &Instrumentation::noop(),
         )
@@ -1363,7 +1360,7 @@ async fn init(args: Args, instrumentation: &Instrumentation) -> Result<Config, D
     load_config(
         &args,
         &args.dhcp_config,
-        args.host_config.clone(),
+        args.host_config.as_deref(),
         false,
         instrumentation,
     )
@@ -1405,7 +1402,7 @@ async fn pin_server_identity(args: &Args) -> Result<(), DhcpError> {
 async fn load_config(
     args: &Args,
     candidate_dhcp: &str,
-    candidate_host: Option<String>,
+    candidate_host: Option<&str>,
     allow_missing_host: bool,
     instrumentation: &Instrumentation,
 ) -> Result<Config, DhcpError> {
@@ -1414,7 +1411,6 @@ async fn load_config(
 
     let host_config;
     if let ServerMode::Dpu = args.mode {
-        let host_path = candidate_host.clone();
         host_config = match get_host_config(candidate_host).await {
             Ok(host_config) => host_config,
             // Controlled replacements may omit host.yaml because service reservations are served
@@ -1426,9 +1422,9 @@ async fn load_config(
                 None
             }
             Err(error) => {
-                return Err(match host_path {
+                return Err(match candidate_host {
                     Some(path) => DhcpError::ConfigFile {
-                        path,
+                        path: path.to_owned(),
                         source: Box::new(error),
                     },
                     None => error,

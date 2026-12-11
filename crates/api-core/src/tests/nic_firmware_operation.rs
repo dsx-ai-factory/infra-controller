@@ -18,6 +18,8 @@
 //! Exercise admitted NIC work through authenticated reporting, Scout delivery,
 //! and persisted controller iterations. Admission itself remains disabled.
 
+use std::error::Error as _;
+
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_libmlx_model::firmware::operation::{
     FirmwareOperation, FirmwareOperationPhase, FirmwareOperationState,
@@ -73,6 +75,11 @@ use crate::tests::common::postgres::wait_for_blocked_query;
 use crate::tests::common::rpc_builder::{
     InstanceAllocationRequest, InstanceConfig, InstanceConfigExt,
 };
+use crate::tests::mlx_device_report::{
+    live_report, observation as stored_inventory, scout_connection,
+};
+
+mod initial_preparation;
 
 fn authenticated<T>(message: T, machine_id: MachineId) -> Request<T> {
     let mut request = Request::new(message);
@@ -389,6 +396,7 @@ async fn inventory_at(
     env.api
         .publish_mlx_device_report(authenticated(
             pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
                 report: Some(pb::MlxDeviceReport {
                     machine_id: Some(host_id.into()),
                     timestamp: Some(observed_at.into()),
@@ -400,6 +408,329 @@ async fn inventory_at(
         ))
         .await
         .expect("publish ordinary inventory");
+}
+
+/// Seed a completed burn that now needs a whole-host inventory. The caller
+/// exercises the report RPC or changes phase while that RPC is waiting.
+async fn seed_inventory_request(
+    env: &TestEnv,
+    host_id: HostMachineId,
+    not_before: chrono::DateTime<Utc>,
+) -> NicFirmwareOperation {
+    let mut saved = fixtures::operation();
+    saved.targets[0].supervisor_instance_id = Some("helper".into());
+    saved.targets[0].receipt = Some(complete(&saved, &saved.targets[0]));
+    saved.phase = NicFirmwarePhase::Reobserving { not_before };
+    seed(env, host_id, saved.clone()).await;
+    saved
+}
+
+/// Only a requested Scout inventory may report that every NIC disappeared. An
+/// admin read still returns its live results while the controller waits for Scout.
+#[crate::sqlx_test]
+async fn requested_scout_inventory_can_replace_the_host_report_with_no_devices(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let target = device(&fixtures::target());
+    let empty_at = |time: chrono::DateTime<Utc>| pb::MlxDeviceReport {
+        timestamp: Some(time.into()),
+        ..Default::default()
+    };
+    let publish = |report| {
+        env.api.publish_mlx_device_report(authenticated(
+            pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
+                report: Some(report),
+            },
+            host_id.into(),
+        ))
+    };
+
+    let not_before = Utc::now() - chrono::Duration::minutes(1);
+    publish(pb::MlxDeviceReport {
+        devices: vec![target.clone()],
+        ..empty_at(not_before - chrono::Duration::seconds(1))
+    })
+    .await
+    .unwrap();
+    let original = stored_inventory(&env.pool, host_id).await.unwrap();
+
+    // An unsolicited empty publication on a Ready host must preserve its last inventory.
+    let error = publish(empty_at(Utc::now())).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(
+        stored_inventory(&env.pool, host_id).await.as_ref(),
+        Some(&original)
+    );
+
+    let request = seed_inventory_request(&env, host_id, not_before).await;
+    assert!(matches!(
+        action(&env, host_id).await,
+        fac::Action::MlxDeviceInfoReport(_)
+    ));
+
+    // The activation boundary and the whole-host requirement both apply to an empty report.
+    for rejected in [
+        empty_at(not_before),
+        pb::MlxDeviceReport {
+            filters: Some(pb::DeviceFilterSet {
+                filters: vec![pb::DeviceFilter {
+                    field: pb::DeviceField::DeviceType.into(),
+                    values: vec!["ConnectX-8".into()],
+                    match_mode: pb::MatchMode::Exact.into(),
+                }],
+            }),
+            ..empty_at(Utc::now())
+        },
+    ] {
+        let error = publish(rejected).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(
+            stored_inventory(&env.pool, host_id).await.as_ref(),
+            Some(&original)
+        );
+    }
+
+    let (sender, mut requests) = scout_connection(&env.api, host_id.into(), Some(host_id.into()))
+        .await
+        .unwrap();
+    // A fully populated live diagnostic still cannot replace firmware inventory.
+    live_report(
+        &env.api,
+        host_id.into(),
+        &sender,
+        &mut requests,
+        pb::MlxDeviceReport {
+            devices: vec![target.clone()],
+            ..empty_at(Utc::now())
+        },
+    )
+    .await;
+    assert_eq!(
+        stored_inventory(&env.pool, host_id).await.as_ref(),
+        Some(&original)
+    );
+
+    // A post-activation collection is eligible, but a later populated report still wins.
+    let old = not_before + chrono::Duration::seconds(1);
+    publish(pb::MlxDeviceReport {
+        devices: vec![target],
+        ..empty_at(old + chrono::Duration::seconds(1))
+    })
+    .await
+    .unwrap();
+    let populated = stored_inventory(&env.pool, host_id).await.unwrap();
+    publish(empty_at(old)).await.unwrap();
+    assert_eq!(stored_inventory(&env.pool, host_id).await, Some(populated));
+
+    let observed_at = inventory(&env, host_id, vec![]).await;
+    let stored = stored_inventory(&env.pool, host_id).await.unwrap();
+    assert!(stored.devices.is_empty());
+    assert_eq!(stored.observed_at, observed_at);
+    assert!(stored.received_at.is_some());
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert_eq!(operation(&env, host_id).await, request);
+    assert!(
+        matches!(machine(&env, host_id).await.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+        if reason.contains("does not match any observed device"))
+    );
+}
+
+/// Optional admin snapshots must not hold up the live reply on a busy Ready host.
+/// A newer report and no firmware operation leave the row lock as the only reason
+/// to skip storage; after release, the same report must be retained.
+#[crate::sqlx_test]
+async fn admin_report_does_not_wait_for_busy_ready_host(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    assert_eq!(
+        machine(&env, host_id).await.state.value,
+        ManagedHostState::Ready
+    );
+    let target = device(&fixtures::target());
+    inventory(&env, host_id, vec![target.clone()]).await;
+    let original = stored_inventory(&env.pool, host_id).await.unwrap();
+    let observed_at = original.observed_at + chrono::Duration::seconds(1);
+    let diagnostic = pb::MlxDeviceReport {
+        timestamp: Some(observed_at.into()),
+        devices: vec![target],
+        ..Default::default()
+    };
+    let (sender, mut requests) = scout_connection(&env.api, host_id.into(), Some(host_id.into()))
+        .await
+        .unwrap();
+
+    // Scout contact writes use the same host row without changing firmware state.
+    // Keep this lock until the real stream reply has reached the admin caller.
+    let mut writer = env.pool.txn_begin().await.unwrap();
+    db::machine::update_scout_contact_time(&host_id.into(), writer.as_mut())
+        .await
+        .unwrap();
+    live_report(
+        &env.api,
+        host_id.into(),
+        &sender,
+        &mut requests,
+        diagnostic.clone(),
+    )
+    .await;
+    assert_eq!(
+        stored_inventory(&env.pool, host_id).await.as_ref(),
+        Some(&original)
+    );
+    writer.commit().await.unwrap();
+
+    live_report(&env.api, host_id.into(), &sender, &mut requests, diagnostic).await;
+    let retained = stored_inventory(&env.pool, host_id).await.unwrap();
+    assert_eq!(retained.observed_at, observed_at);
+    assert_eq!(retained.devices, original.devices);
+}
+
+/// A report waiting on another transaction observes its committed phase change.
+/// An unlocked read would see the previous request and replace the populated report.
+#[crate::sqlx_test]
+async fn empty_scout_inventory_waits_for_the_current_firmware_phase(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let id = *host.id;
+    let mut request = seed_inventory_request(&env, id, Utc::now()).await;
+    inventory(&env, id, vec![device(&request.targets[0])]).await;
+    let original = stored_inventory(&env.pool, id).await.unwrap();
+
+    let mut writer = env.pool.txn_begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.as_mut())
+        .await
+        .unwrap();
+    request.phase = NicFirmwarePhase::RestoringLockdown {
+        target_index: 0,
+        failure: None,
+    };
+    db::machine::update_state(
+        &mut writer,
+        &id,
+        &ManagedHostState::NicFirmwareUpdating { operation: request },
+    )
+    .await
+    .unwrap();
+
+    let empty = pb::MlxDeviceReport {
+        timestamp: Some(Utc::now().into()),
+        ..Default::default()
+    };
+    // A busy row must return the database's lock timeout without replacing inventory.
+    // Keep the writer alive so a hung publication cannot pass by eventual lock release.
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        env.api.publish_mlx_device_report(authenticated(
+            pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
+                report: Some(empty.clone()),
+            },
+            id.into(),
+        )),
+    )
+    .await
+    .expect("the database lock deadline must return while the row is still busy")
+    .unwrap_err();
+    assert_eq!(error.code(), Code::Internal);
+    let source = error
+        .source()
+        .unwrap()
+        .downcast_ref::<crate::errors::CarbideErrorWithLocation>()
+        .unwrap();
+    let crate::CarbideError::DBError(database) = &source.error else {
+        panic!("expected the original database error: {source:?}");
+    };
+    assert_eq!(
+        database
+            .source
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("55P03")
+    );
+    assert_eq!(
+        stored_inventory(&env.pool, id).await.as_ref(),
+        Some(&original)
+    );
+
+    // Ordering uses a longer test-only lock budget; the call above proves the
+    // production deadline independently of scheduler speed.
+    let publication = crate::handlers::INVENTORY_LOCK_ORDER_TEST.scope(
+        (),
+        env.api.publish_mlx_device_report(authenticated(
+            pb::PublishMlxDeviceReportRequest {
+                is_partial: false,
+                report: Some(empty),
+            },
+            id.into(),
+        )),
+    );
+    let commit = async {
+        wait_for_blocked_query(&env.pool, pid, "SELECT controller_state FROM machines").await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(publication, commit)
+    })
+    .await
+    .expect("the publication must finish after the transition commits");
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains(
+        "requires an eligible firmware phase and a collection after its inventory cutoff"
+    ));
+    assert_eq!(
+        stored_inventory(&env.pool, id).await.as_ref(),
+        Some(&original)
+    );
+}
+
+/// If a report validates the phase first, the same transaction must continue
+/// to hold the host row while its inventory write is waiting to run.
+#[crate::sqlx_test]
+async fn empty_scout_inventory_holds_the_phase_lock_through_its_write(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let id = *host.id;
+    seed_inventory_request(&env, id, Utc::now()).await;
+    let mut blocker = env.pool.txn_begin().await.unwrap();
+    // SHARE permits the report's locking SELECT but prevents its UPDATE.
+    sqlx::query("LOCK TABLE machines IN SHARE MODE")
+        .execute(blocker.as_mut())
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(blocker.as_mut())
+        .await
+        .unwrap();
+    // The watchdog, rather than the short production deadline, bounds this ordering proof.
+    let publish = crate::handlers::INVENTORY_LOCK_ORDER_TEST.scope((), inventory(&env, id, vec![]));
+    let check = async {
+        wait_for_blocked_query(&env.pool, pid, "UPDATE machines SET mlx_device_observation").await;
+        assert!(
+            !db::machine::try_lock_by_id_for_no_key_update(blocker.as_mut(), &id.into())
+                .await
+                .unwrap(),
+            "the pending inventory write must still own the host row"
+        );
+        blocker.commit().await.unwrap();
+    };
+    let (observed_at, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(publish, check)
+    })
+    .await
+    .expect("the report must finish once its write is released");
+    let stored = stored_inventory(&env.pool, id).await.unwrap();
+    assert_eq!(stored.observed_at, observed_at);
+    assert!(stored.devices.is_empty());
 }
 
 #[crate::sqlx_test]

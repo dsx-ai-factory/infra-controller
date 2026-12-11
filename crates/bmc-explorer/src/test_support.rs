@@ -33,7 +33,7 @@ use crate::chassis::ExploredChassisCollection;
 use crate::computer_system::{self, ExploredComputerSystem};
 use crate::{
     Config, Error, ErrorClass, build_chassis_explore_config, hw, hw_type, is_bluefield_system_id,
-    nv_generate_exploration_report,
+    nv_generate_exploration_report, primary_system_index,
 };
 
 /// Resolve the [`hw::HwType`] for an endpoint, running only the chassis +
@@ -63,21 +63,17 @@ pub async fn detect_hw_type<B: Bmc>(
         root = root.as_ref().clone().restrict_expand().into();
     }
 
-    // Mirrors nv_generate_exploration_report's system selection.
-    let mut systems_iter = root
+    let mut systems = root
         .systems()
         .await
         .map_err(Error::nv_redfish("systems"))?
         .ok_or_else(Error::bmc_not_provided("systems"))?
         .members()
         .await
-        .map_err(Error::nv_redfish("systems members"))?
-        .into_iter();
-    let first_system = systems_iter
-        .next()
+        .map_err(Error::nv_redfish("systems members"))?;
+    let primary_index = primary_system_index(&systems)
         .ok_or_else(Error::bmc_not_provided("at least one computer system"))?;
-    let other_system_with_bios = systems_iter.find(|system| system.raw().bios.is_some());
-    let system = other_system_with_bios.unwrap_or(first_system);
+    let system = systems.swap_remove(primary_index);
 
     let is_bluefield_system = is_bluefield_system_id(&system.raw().id);
     let system_explore_config = computer_system::Config {

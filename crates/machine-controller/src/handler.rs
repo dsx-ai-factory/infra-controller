@@ -40,7 +40,6 @@ use carbide_firmware::{
 };
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::conv::IntoPlatform as _;
-use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_resource_pool::{
     AllocationOwnerIds, IntegratedAllocationOwner, ResourcePoolBackendError, ResourcePoolRegistry,
@@ -108,6 +107,7 @@ use model::resource_pool::common::CommonPools;
 use model::site_explorer::ExploredEndpoint;
 use model::vpc::VpcDpuLoopback;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
+use nv_redfish::schema::software_inventory::SoftwareInventory;
 use sku::{
     handle_bom_validation_requested, handle_bom_validation_state, is_sku_verification_requested,
 };
@@ -938,6 +938,43 @@ impl MachineStateHandler {
     ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
         let mh_state = mh_snapshot.managed_state.clone();
 
+        if mh_snapshot.host_snapshot.decommission_requested
+            && mh_snapshot.instance.is_none()
+            && !matches!(
+                mh_state,
+                ManagedHostState::ForceDeletion | ManagedHostState::Decommissioning { .. }
+            )
+        {
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
+            db::machine::clear_decommission_requested(&mut txn, *host_machine_id).await?;
+            // Takeover replaces an active reset. A queued reset can still interrupt cleanup.
+            if mh_snapshot
+                .host_snapshot
+                .reset_requested
+                .as_ref()
+                .is_some_and(|request| request.started_at.is_some())
+            {
+                db::machine::clear_managed_host_reset_request(&mut txn, host_machine_id, false)
+                    .await?;
+            }
+            // An existing failure would return the host to Failed on the next iteration.
+            db::machine::clear_failure_details(host_machine_id, &mut txn).await?;
+            for dpu in &mh_snapshot.dpu_snapshots {
+                db::machine::clear_failure_details(&dpu.id, &mut txn).await?;
+            }
+            return Ok(
+                StateHandlerOutcome::transition(ManagedHostState::Decommissioning {
+                    decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+                })
+                .with_txn(txn),
+            );
+        }
+
         // If it's been more than 5 minutes since DPU reported status, consider it unhealthy
         for dpu_snapshot in &mh_snapshot.dpu_snapshots {
             if let Some(dpu_health) = dpu_snapshot.dpu_agent_health_report() {
@@ -1403,36 +1440,6 @@ impl MachineStateHandler {
                 if let Some(outcome) = maintenance::maintenance_transition_if_requested(mh_snapshot)
                 {
                     return Ok(outcome);
-                }
-
-                // Health and maintenance handling take precedence. A pending request is cleared
-                // in the same transaction that enters Decommissioning. If an instance exists, the
-                // request stays pending and the instance path runs. Decommission then starts after
-                // the instance is released and cleaned up.
-                if mh_snapshot.host_snapshot.decommission_requested {
-                    if let Some(instance) = mh_snapshot.instance.as_ref() {
-                        tracing::warn!(
-                            %host_machine_id,
-                            instance_id = %instance.id,
-                            "Deferring decommission while an instance exists",
-                        );
-                    } else {
-                        let mut txn = ctx
-                            .services
-                            .db_pool
-                            .txn_begin()
-                            .await
-                            .map_err(StateHandlerError::from_transaction)?;
-                        db::machine::clear_decommission_requested(&mut txn, *host_machine_id)
-                            .await?;
-                        return Ok(StateHandlerOutcome::transition(
-                            ManagedHostState::Decommissioning {
-                                decommissioning_state:
-                                    DecommissioningState::SuppressingSiteExplorer,
-                            },
-                        )
-                        .with_txn(txn));
-                    }
                 }
 
                 // An already-committed instance wins before disruptive boot
@@ -3503,6 +3510,41 @@ async fn handle_restart_verification(
                 mh_snapshot.host_snapshot.id,
                 verification_attempts
             );
+            if let ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { preparation },
+            } = &mh_snapshot.managed_state
+            {
+                let mut txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
+                // Lock history before the host row so the processor's queued
+                // reboot write cannot reverse the state transition's lock order.
+                db::machine::lock_controller_state(
+                    &mut txn,
+                    &mh_snapshot.host_snapshot.id,
+                    mh_snapshot.host_snapshot.state.version,
+                )
+                .await?
+                .check_applied()?;
+                // The inventory collected before this restart cannot establish
+                // the running firmware afterward. Ask Scout for another report.
+                let mut preparation = preparation.clone();
+                preparation.retry_inventory_after =
+                    Some(db::machine::database_now(txn.as_mut()).await?);
+                preparation.preflight_inventory_received_at = None;
+                preparation.targets.clear();
+                preparation.observed_dispatch = None;
+                preparation.diagnostic = None;
+                return Ok(Some(
+                    StateHandlerOutcome::transition(ManagedHostState::HostInit {
+                        machine_state: MachineState::CheckingNicFirmware { preparation },
+                    })
+                    .with_txn(txn),
+                ));
+            }
             return Ok(None);
         }
 
@@ -4062,14 +4104,13 @@ impl StateHandler for MachineStateHandler {
             continue_state_machine,
             msg,
         } = match mh_snapshot.host_snapshot.state.value {
-            // A pending maintenance request takes precedence over power-manager
+            // Pending decommission and maintenance requests take precedence over power-manager
             // handling: `handle_power` can return `continue_state_machine = false`
             // (e.g. desired state Off), which would keep `attempt_state_transition`
-            // -- and therefore `maintenance_transition_if_requested` -- from ever
-            // running, starving the queued operation. Skipping power handling here
-            // lets the request reach the Maintenance transition.
+            // from consuming the request.
             ManagedHostState::Ready
                 if self.power_options_config.enabled
+                    && !mh_snapshot.host_snapshot.decommission_requested
                     && mh_snapshot
                         .host_snapshot
                         .machine_maintenance_requested
@@ -4167,6 +4208,10 @@ impl StateHandler for MachineStateHandler {
                 msg.unwrap_or_default()
             )))
         };
+
+        if let Ok(outcome) = result {
+            result = nic_firmware::initial::lifecycle_transition(mh_snapshot, outcome, ctx).await;
+        }
 
         if was_ready && let Ok(outcome) = result {
             if matches!(&outcome, StateHandlerOutcome::Transition { .. }) {
@@ -5415,10 +5460,7 @@ async fn check_fw_component_version(
     dpu_snapshot: &DpuMachine,
     hardware_models: &FirmwareConfigSnapshot,
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
-    let redfish_client = ctx
-        .services
-        .create_redfish_client_from_machine(dpu_snapshot)
-        .await?;
+    let bmc = ctx.services.connect_bmc(dpu_snapshot).await?;
 
     let redfish_component_name_map = HashMap::from([
         // Note: DPU uses different name for BMC Firmware as
@@ -5429,10 +5471,10 @@ async fn check_fw_component_version(
         (FirmwareComponentType::Uefi, "DPU_UEFI"),
         (FirmwareComponentType::Cec, "Bluefield_FW_ERoT"),
     ]);
-    let inventories = redfish_client
-        .get_software_inventories()
+    let inventories = async { bmc.firmware()?.inventory().await }
         .await
-        .map_err(|e| redfish_error("get_software_inventories", e))?;
+        .map_err(|e| platform_error("firmware_inventory", e))?;
+    let version = |inventory: &SoftwareInventory| inventory.version.clone().flatten();
 
     for component in [
         FirmwareComponentType::Bmc,
@@ -5440,26 +5482,20 @@ async fn check_fw_component_version(
         FirmwareComponentType::Nic,
     ] {
         let component_name = redfish_component_name_map.get(&component).unwrap();
-        let inventory_id = inventories
+        let inventory = inventories
             .iter()
-            .find(|i| i.contains(component_name))
-            .ok_or_else(|| StateHandlerError::FirmwareUpdateError(eyre!(
-                "no inventory found that matches redfish component name: {component_name}; inventory list: {inventories:#?}",
-            )))?;
+            .find(|inventory| inventory.id.contains(component_name))
+            .ok_or_else(|| {
+                let inventory_ids: Vec<&str> = inventories
+                    .iter()
+                    .map(|inventory| inventory.id.as_str())
+                    .collect();
+                StateHandlerError::FirmwareUpdateError(eyre!(
+                    "no inventory found that matches redfish component name: {component_name}; inventory list: {inventory_ids:#?}",
+                ))
+            })?;
 
-        let inventory = match redfish_client.get_firmware(inventory_id).await {
-            Ok(inventory) => inventory,
-            Err(e) => {
-                tracing::error!(
-                    machine_id = %dpu_snapshot.id,
-                    error = %e,
-                    "redfish command get_firmware error"
-                );
-                return Err(redfish_error("get_firmware", e));
-            }
-        };
-
-        if inventory.version.is_none() {
+        let Some(cur_version) = version(inventory) else {
             let msg = format!("Unknown {component_name:?} version");
             tracing::error!(
                 machine_id = %dpu_snapshot.id,
@@ -5468,10 +5504,6 @@ async fn check_fw_component_version(
             );
             return Err(StateHandlerError::FirmwareUpdateError(eyre!(msg)));
         };
-
-        let cur_version = inventory
-            .version
-            .unwrap_or_else(|| "Unknown current installed BMC FW version".to_string());
 
         let model = identify_dpu(dpu_snapshot);
 
@@ -5537,18 +5569,10 @@ async fn check_fw_component_version(
                 .firmware_version
                 .is_some_and(|v| v != cur_version)
         {
-            let bios_version: String = redfish_client
-                .get_firmware("DPU_UEFI")
-                .await
-                .inspect_err(|e| {
-                    tracing::error!(
-                        machine_id = %dpu_snapshot.id,
-                        error = %e,
-                        "redfish command get_firmware error"
-                    );
-                })
-                .ok()
-                .and_then(|uefi| uefi.version)
+            let bios_version: String = inventories
+                .iter()
+                .find(|inventory| inventory.id == "DPU_UEFI")
+                .and_then(|uefi| version(uefi))
                 .unwrap_or_else(|| {
                     dpu_snapshot
                         .status
@@ -9862,6 +9886,9 @@ impl StateHandler for HostMachineStateHandler {
                             }
                         }
                     }
+                }
+                MachineState::CheckingNicFirmware { preparation } => {
+                    nic_firmware::initial::check(mh_snapshot, preparation, ctx).await
                 }
                 MachineState::Discovered {
                     skip_reboot_wait: skip_reboot,

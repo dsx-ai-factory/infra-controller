@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
+
 use bmc_drivers::CatalogError;
 use bmc_platform::{Bios, DriverOutcome, PlatformError};
 use bmc_runtime::BoundDriver;
@@ -24,6 +26,8 @@ use carbide_redfish::libredfish::{
 };
 use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::Redfish;
+use serde_json::json;
+use tracing::warn;
 
 use crate::BackendBmc;
 use crate::convert::platform_error;
@@ -35,6 +39,17 @@ impl BackendBmc {
         match self {
             Self::Libredfish(client) => Ok(BackendBios::Libredfish(client.as_ref())),
             Self::Drivers(bmc) => bmc.bios().map(BackendBios::Drivers),
+        }
+    }
+
+    /// Whether the BIOS retries booting indefinitely, `None` on a platform
+    /// without the setting, including one whose drivers mark BIOS
+    /// unsupported.
+    pub async fn infinite_boot_enabled(&self) -> Result<Option<bool>, PlatformError> {
+        match self.bios() {
+            Ok(bios) => bios.infinite_boot_enabled().await,
+            Err(CatalogError::Unsupported { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
 }
@@ -107,12 +122,47 @@ impl BackendBios<'_> {
     /// See [`Bios::reset`].
     pub async fn reset(&self) -> Result<DriverOutcome, PlatformError> {
         match self {
-            Self::Libredfish(client) => client
-                .reset_bios()
-                .await
-                .map(|()| DriverOutcome::complete())
-                .map_err(platform_error),
+            Self::Libredfish(client) => {
+                // Perform the standard BIOS reset
+                client
+                    .reset_bios()
+                    .await
+                    .map(|()| DriverOutcome::complete())
+                    .map_err(platform_error)?;
+
+                // For GB200/GB300 hosts, also reset the EGM hypervisor reserved memory to 0
+                // This ensures tenant-specific EGM settings are cleared during host sanitization
+                let system = client.get_system().await.map_err(platform_error)?;
+                let model = system.model.as_deref().unwrap_or("");
+                if (model.contains("GB200") || model.contains("GB300"))
+                    && let Err(e) = client
+                        .set_bios(HashMap::from([(
+                            "EGMHypervisorReservedMemory".to_string(),
+                            json!(0),
+                        )]))
+                        .await
+                {
+                    warn!(
+                        host_model = model,
+                        error = %e,
+                        "failed to reset EGM hypervisor reserved memory"
+                    );
+                }
+
+                Ok(DriverOutcome::complete())
+            }
             Self::Drivers(bios) => bios.reset().await,
+        }
+    }
+
+    /// See [`Bios::infinite_boot_enabled`].
+    pub async fn infinite_boot_enabled(&self) -> Result<Option<bool>, PlatformError> {
+        match self {
+            Self::Libredfish(client) => client
+                .is_infinite_boot_enabled()
+                .await
+                .map_err(platform_error),
+            Self::Drivers(bios) => bios.infinite_boot_enabled().await,
         }
     }
 }

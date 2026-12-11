@@ -162,15 +162,15 @@ pub(crate) async fn remove_machine_health_report(
 
 /// Shared implementation of the `Find<Type>HealthHistories` RPCs. Each per-type
 /// handler unwraps its request and forwards the object IDs, the target history
-/// table, and the optional inclusive time range; the map returned by
-/// [`db::health_history::find_by_object_ids`] is keyed by the object-id string,
-/// which is what the shared `HealthHistories` response expects.
+/// table, and the optional inclusive time range. Paged rack requests supply a
+/// record limit and, on continuation, the last record ID from the preceding page.
 pub(crate) async fn find_health_histories<Id, Ts>(
     api: &Api,
     ids: Vec<Id>,
     table_id: db::health_history::HealthHistoryTableId,
     start_time: Option<Ts>,
     end_time: Option<Ts>,
+    page: Option<db::health_history::HistoryPageRequest>,
 ) -> Result<Response<rpc::HealthHistories>, Status>
 where
     Id: std::fmt::Display,
@@ -198,12 +198,25 @@ where
         .transpose()
         .map_err(|_| CarbideError::InvalidArgument("invalid end_time timestamp".to_string()))?;
 
-    let results =
-        db::health_history::find_by_object_ids(api.pg_pool(), table_id, &ids, start_time, end_time)
-            .await?;
-
-    let mut response = rpc::HealthHistories::default();
-    for (object_id, records) in results {
+    let results = db::health_history::find_page_by_object_ids(
+        api.pg_pool(),
+        table_id,
+        &ids,
+        start_time,
+        end_time,
+        page,
+    )
+    .await?;
+    let mut response = rpc::HealthHistories {
+        next_page_token: page.map(|_| {
+            results
+                .next_before_id
+                .map(|id| id.to_string())
+                .unwrap_or_default()
+        }),
+        ..Default::default()
+    };
+    for (object_id, records) in results.histories {
         response.histories.insert(
             object_id,
             ::rpc::forge::HealthHistoryRecords {

@@ -73,7 +73,8 @@ impl Example {
         self.with_ctx(|ctx| crate::derived::derive_all(ctx).expect("the collaterals load"))
     }
 
-    fn with_ctx<T>(&self, f: impl FnOnce(&Ctx) -> T) -> T {
+    /// Calls `f` with the context of the copied site definition.
+    pub(crate) fn with_ctx<T>(&self, f: impl FnOnce(&Ctx) -> T) -> T {
         let path = self.root.join("site-def.yaml");
         let sd = crate::sitedef::load(&path).expect("the copied site definition parses");
         let dec = crate::gate::effective_decisions(&sd, Register::builtin());

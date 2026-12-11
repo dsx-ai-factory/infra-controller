@@ -11,13 +11,15 @@ different ways.
 
 ```text
 nico-admin-cli attestation measured-boot profile show
-[--is-id] [--is-name] [--extended] [--sort-by]
+[--is-id] [--is-name] [--extended]
 [-h|--help] [IDENTIFIER]
 ```
 
 ## DESCRIPTION
 
-Show profiles in different ways.
+Show one or all profiles. In JSON and YAML, --extended adds
+attribute_id, profile_id, and the creation timestamp (ts) to each
+profile attribute.
 
 ## OPTIONS
 
@@ -31,21 +33,7 @@ Explicitly say the identifier is a profile name.
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

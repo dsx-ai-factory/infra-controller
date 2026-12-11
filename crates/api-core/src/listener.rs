@@ -886,20 +886,30 @@ mod tests {
         TlsCertsRefreshed, accept_tls_connection, get_tls_acceptor,
     };
 
-    #[test]
-    fn forge_router_preserves_the_status_when_operator_text_does_not_fit() {
-        let args = sqlx::testing::TestArgs::new(concat!(
-            module_path!(),
-            "::forge_router_preserves_the_status_when_operator_text_does_not_fit"
-        ));
-        let test: fn(sqlx::PgPool) -> _ = check_operator_text_on_forge_router;
-        // The generated Forge dispatcher needs the same worker stack as Core.
+    /// The generated Forge dispatcher runs on Core's worker stack. Keep both
+    /// router tests on that same stack while SQLx creates their isolated databases.
+    fn run_router_test<F: std::future::Future<Output = ()> + Send + 'static>(
+        name: &'static str,
+        test: fn(sqlx::PgPool) -> F,
+    ) {
+        let args = sqlx::testing::TestArgs::new(name);
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || sqlx_testing::TestFn::run_test(test, args))
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn forge_router_preserves_the_status_when_operator_text_does_not_fit() {
+        run_router_test(
+            concat!(
+                module_path!(),
+                "::forge_router_preserves_the_status_when_operator_text_does_not_fit"
+            ),
+            check_operator_text_on_forge_router,
+        );
     }
 
     async fn check_operator_text_on_forge_router(pool: sqlx::PgPool) {
@@ -940,6 +950,20 @@ mod tests {
                 assert!(!status.metadata().contains_key("nico-error-text-encoding"));
             }
         }
+    }
+
+    #[test]
+    fn force_delete_admission_timeout_preserves_the_commit_boundary() {
+        async fn check(pool: sqlx::PgPool) {
+            crate::tests::check_force_delete_admission_timeout(pool, super::forge_router).await;
+        }
+        run_router_test(
+            concat!(
+                module_path!(),
+                "::force_delete_admission_timeout_preserves_the_commit_boundary"
+            ),
+            check,
+        );
     }
 
     const FAILURE_METRIC: &str = "carbide_api_tls_connection_fail_total";
