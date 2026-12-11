@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
@@ -194,7 +195,7 @@ pub(super) async fn create_with_grant(
         SegmentAllocations::requires_external_preparation(api, new_network_segment.segment_type);
     // Admission uses the usual database connection and lock waits. The provider
     // deadline starts after this check, when a reservation can exist.
-    let allocate_svi_ip =
+    let admission =
         validate_creation(api, &mut txn, &new_network_segment, VpcRowLock::None).await?;
     if grant.is_none() {
         ensure_requested_id_available(&mut txn, requested_id).await?;
@@ -224,8 +225,8 @@ pub(super) async fn create_with_grant(
     let segment_id = new_network_segment.id;
     let mut committing = false;
     let completion = async {
-        let (mut txn, allocate_svi_ip) = match native_txn {
-            Some(txn) => (txn, allocate_svi_ip),
+        let (mut txn, admission) = match native_txn {
+            Some(txn) => (txn, admission),
             None => {
                 let mut txn = database_transaction(&api.database_connection).await?;
                 db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
@@ -237,13 +238,13 @@ pub(super) async fn create_with_grant(
                         select_granted_prefix(&mut txn, grant, new_network_segment.vpc_id).await?;
                     new_network_segment.prefixes = vec![prefix.try_into()?];
                 }
-                let allocate_svi_ip =
+                let admission =
                     validate_creation(api, &mut txn, &new_network_segment, VpcRowLock::Mutation)
                         .await?;
                 if grant.is_none() {
                     ensure_requested_id_available(&mut txn, requested_id).await?;
                 }
-                (txn, allocate_svi_ip)
+                (txn, admission)
             }
         };
         let network_segment = save_validated_segment(
@@ -251,7 +252,7 @@ pub(super) async fn create_with_grant(
             &mut txn,
             new_network_segment,
             false,
-            allocate_svi_ip,
+            admission,
             &allocations,
         )
         .await?;
@@ -337,14 +338,18 @@ async fn ensure_requested_id_available(
     Ok(())
 }
 
+struct SegmentAdmission {
+    allocate_svi_ip: bool,
+    grants: HashMap<IpNetwork, uuid::Uuid>,
+}
+
 /// Check public VPC, SitePrefix, and persistence rules under the overlap lock.
-/// Returns whether this VPC/segment combination needs SVI allocation.
 async fn validate_creation(
     api: &Api,
     txn: &mut db::Transaction<'_>,
     ns: &NewNetworkSegment,
     row_lock: VpcRowLock,
-) -> CarbideResult<bool> {
+) -> CarbideResult<SegmentAdmission> {
     // Only actual ::Tenant segments need to be contained within site
     // fabric prefixes. ::HostInband segments (which, yes, are also part
     // of `is_tenant()` for binding rules) are underlay networks not
@@ -432,8 +437,11 @@ async fn validate_creation(
         reject_vpc_prefix_overlaps(txn, &prefixes, Some(vpc_id)).await?;
     }
 
-    validate_segment_persistence(txn, ns).await?;
-    Ok(allocate_svi_ip)
+    let grants = validate_segment_persistence(txn, ns).await?;
+    Ok(SegmentAdmission {
+        allocate_svi_ip,
+        grants,
+    })
 }
 
 /// The database accepts a supplied gateway only strictly inside an IPv4 prefix.
@@ -851,8 +859,19 @@ pub(crate) async fn save_initial_segment(
     allocate_svi_ip: bool,
     allocations: &SegmentAllocations<'_>,
 ) -> Result<NetworkSegment, CarbideError> {
-    validate_segment_persistence(txn, &ns).await?;
-    save_validated_segment(api, txn, ns, true, allocate_svi_ip, allocations).await
+    let grants = validate_segment_persistence(txn, &ns).await?;
+    save_validated_segment(
+        api,
+        txn,
+        ns,
+        true,
+        SegmentAdmission {
+            allocate_svi_ip,
+            grants,
+        },
+        allocations,
+    )
+    .await
 }
 
 /// Persist a validated segment and its allocations in the same transaction.
@@ -862,7 +881,7 @@ async fn save_validated_segment(
     txn: &mut db::Transaction<'_>,
     mut ns: NewNetworkSegment,
     set_to_ready: bool,
-    allocate_svi_ip: bool,
+    admission: SegmentAdmission,
     allocations: &SegmentAllocations<'_>,
 ) -> Result<NetworkSegment, CarbideError> {
     match (ns.segment_type, &allocations.overlay) {
@@ -908,17 +927,6 @@ async fn save_validated_segment(
     } else {
         NetworkSegmentControllerState::Provisioning
     };
-    let mut grant_ids = Vec::new();
-    let vpc = (ns.segment_type == NetworkSegmentType::Tenant)
-        .then_some(ns.vpc_id)
-        .flatten();
-    for prefix in &ns.prefixes {
-        if let Some((grant, _)) =
-            db::provider_ip_block::grant_for_prefix(txn, vpc, prefix.prefix, &[]).await?
-        {
-            grant_ids.push((prefix.prefix, grant));
-        }
-    }
     let mut network_segment = match db::network_segment::persist(ns, txn, initial_state).await {
         Ok(segment) => segment,
         Err(DatabaseError::Sqlx(error))
@@ -939,11 +947,11 @@ async fn save_validated_segment(
     };
 
     for prefix in &network_segment.prefixes {
-        if let Some((_, grant)) = grant_ids.iter().find(|(cidr, _)| *cidr == prefix.prefix) {
+        if let Some(grant) = admission.grants.get(&prefix.prefix) {
             db::provider_ip_block::bind_segment_prefix(txn, prefix.id, *grant).await?;
         }
     }
-    if allocate_svi_ip {
+    if admission.allocate_svi_ip {
         db::network_segment::allocate_svi_ip(&network_segment, txn).await?;
         let network_segments = db::network_segment::find_by(
             txn.as_mut(),
@@ -969,7 +977,7 @@ async fn save_validated_segment(
 pub(crate) async fn validate_segment_persistence(
     txn: &mut db::Transaction<'_>,
     ns: &NewNetworkSegment,
-) -> CarbideResult<()> {
+) -> CarbideResult<HashMap<IpNetwork, uuid::Uuid>> {
     if let Some(domain_id) = ns.subdomain_id {
         db::dns::domain::lock_live_for_reference(txn.as_mut(), domain_id).await?;
     }
@@ -994,7 +1002,18 @@ pub(crate) async fn validate_segment_persistence(
     // the RPC's attached-segment rule above is intentionally stricter.
     reject_vpc_prefix_overlaps(txn.as_mut(), &prefixes, None).await?;
 
-    Ok(())
+    let mut grants = HashMap::new();
+    let vpc = (ns.segment_type == NetworkSegmentType::Tenant)
+        .then_some(ns.vpc_id)
+        .flatten();
+    for prefix in &ns.prefixes {
+        if let Some((grant, _)) =
+            db::provider_ip_block::grant_for_prefix(txn, vpc, prefix.prefix, &[]).await?
+        {
+            grants.insert(prefix.prefix, grant);
+        }
+    }
+    Ok(grants)
 }
 
 /// Holds the VLAN and VNI reservations used to save a segment. Dropping a pair

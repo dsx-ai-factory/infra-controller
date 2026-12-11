@@ -3492,20 +3492,11 @@ async fn check_segment_id_taken_during_preparation(
     fixture.stop().await
 }
 
-/// The CIDR seen by preliminary admission may be taken while the provider
-/// prepares a VLAN. The persisted subnet and gateway must use the next CIDR.
-#[crate::sqlx_test]
-async fn provider_subnet_reselects_after_external_preparation(
-    database: PgPool,
-) -> eyre::Result<()> {
-    let fixture = segment_fixture(database, &SEGMENT_POOLS).await?;
-    create_fixture_tenant(&fixture.env, FIXTURE_TENANT_ORG_ID).await?;
+async fn fixture_provider_grant(
+    fixture: &RemotePoolFixture,
+    prefix: &str,
+) -> eyre::Result<rpc::common::Uuid> {
     let api = &fixture.env.api;
-    let vpc = api
-        .create_vpc(VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID).tonic_request())
-        .await?
-        .into_inner()
-        .id;
     let id = || rpc::common::Uuid {
         value: uuid::Uuid::new_v4().to_string(),
     };
@@ -3513,7 +3504,7 @@ async fn provider_subnet_reselects_after_external_preparation(
     let grant = id();
     api.register_provider_ip_source(Request::new(forge::RegisterProviderIpSourceRequest {
         id: Some(root.clone()),
-        prefix: "192.0.4.0/24".into(),
+        prefix: prefix.into(),
         site_prefix_id: None,
         routing_type: forge::ProviderIpRoutingType::Public as i32,
     }))
@@ -3532,6 +3523,46 @@ async fn provider_subnet_reselects_after_external_preparation(
         }],
     }))
     .await?;
+    Ok(grant)
+}
+
+#[crate::sqlx_test]
+async fn provider_grant_rejects_admin_segment_before_external_preparation(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let fixture = segment_fixture(database, &SEGMENT_POOLS).await?;
+    create_fixture_tenant(&fixture.env, FIXTURE_TENANT_ORG_ID).await?;
+    let segment_id = NetworkSegmentId::new();
+    let request = creation_request(segment_id, "admin in tenant grant");
+    fixture_provider_grant(&fixture, &request.prefixes[0].prefix).await?;
+    let err = fixture
+        .env
+        .api
+        .create_network_segment(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert!(err.message().contains("requires its tenant VPC"), "{err}");
+    assert_eq!(segment_rows(&fixture, segment_id).await?, 0);
+    assert_eq!(fixture.provider.allocations.load(Ordering::SeqCst), 0);
+    fixture.stop().await
+}
+
+/// The CIDR seen by preliminary admission may be taken while the provider
+/// prepares a VLAN. The persisted subnet and gateway must use the next CIDR.
+#[crate::sqlx_test]
+async fn provider_subnet_reselects_after_external_preparation(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let fixture = segment_fixture(database, &SEGMENT_POOLS).await?;
+    create_fixture_tenant(&fixture.env, FIXTURE_TENANT_ORG_ID).await?;
+    let api = &fixture.env.api;
+    let vpc = api
+        .create_vpc(VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID).tonic_request())
+        .await?
+        .into_inner()
+        .id;
+    let grant = fixture_provider_grant(&fixture, "192.0.4.0/24").await?;
     let pause = &fixture.provider.allocate_pause;
     pause.pause_next.store(true, Ordering::SeqCst);
     let creation = api.create_network_segment_from_ip_block(Request::new(

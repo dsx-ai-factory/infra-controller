@@ -45,6 +45,22 @@ async fn tenant(api: &Api, name: &str) {
     .unwrap();
 }
 
+async fn tenant_vpc(api: &Api, owner: &str, name: &str) -> carbide_uuid::vpc::VpcId {
+    api.create_vpc(Request::new(pb::VpcCreationRequest {
+        tenant_organization_id: owner.into(),
+        metadata: Some(pb::Metadata {
+            name: name.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+    .await
+    .unwrap()
+    .into_inner()
+    .id
+    .unwrap()
+}
+
 async fn source(api: &Api, prefix: &str) -> rpc::common::Uuid {
     let source = id();
     api.register_provider_ip_source(Request::new(pb::RegisterProviderIpSourceRequest {
@@ -138,19 +154,7 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
     let api = harness.api();
     let owner = "ip-owner";
     tenant(api, owner).await;
-    let vpc = api
-        .create_vpc(Request::new(pb::VpcCreationRequest {
-            tenant_organization_id: owner.into(),
-            metadata: Some(pb::Metadata {
-                name: "IP owner VPC".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .into_inner()
-        .id;
+    let vpc = Some(tenant_vpc(api, owner, "IP owner VPC").await);
     let root = source(api, "192.0.4.0/24").await;
     let request = allocation(owner, &root, Value::PrefixLength(24));
     let grant = request.grants[0].id.clone();
@@ -279,6 +283,100 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
 }
 
 #[sqlx_test]
+async fn explicit_prefixes_recover_their_grant_and_enforce_ownership(pool: PgPool) {
+    let pools = ResourcePoolBuilder::default()
+        .with_vlan_ids(1, 10)
+        .with_vnis(10001, 10010)
+        .build();
+    let harness = TestHarness::builder(pool)
+        .with_resource_pools(pools)
+        .build()
+        .await;
+    let api = harness.api();
+    let owner = "grant-owner";
+    let other = "other-owner";
+    tenant(api, owner).await;
+    tenant(api, other).await;
+    let vpc = Some(tenant_vpc(api, owner, "grant VPC").await);
+    let other_vpc = Some(tenant_vpc(api, other, "other VPC").await);
+    let root = source(api, "192.0.4.0/24").await;
+    let request = allocation(owner, &root, Value::PrefixLength(25));
+    let grant = request.grants[0].id.clone().unwrap();
+    api.create_provider_ip_allocation(Request::new(request))
+        .await
+        .unwrap();
+    api.create_provider_ip_allocation(Request::new(allocation(
+        other,
+        &root,
+        Value::PrefixLength(25),
+    )))
+    .await
+    .unwrap();
+
+    let prefix_request = |vpc_id, cidr: &str| {
+        Request::new(pb::VpcPrefixCreationRequest {
+            vpc_id,
+            config: Some(pb::VpcPrefixConfig {
+                prefix: cidr.into(),
+            }),
+            ..Default::default()
+        })
+    };
+    for (vpc_id, cidr, reason) in [
+        (
+            other_vpc,
+            "192.0.4.0/26",
+            "VPC and grant must belong to the same tenant",
+        ),
+        (vpc, "192.0.4.0/24", "prefix crosses provider grants"),
+    ] {
+        let error = api
+            .create_vpc_prefix(prefix_request(vpc_id, cidr))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{cidr}: {error}");
+        assert!(error.message().contains(reason), "{cidr}: {error}");
+    }
+    let prefix = api
+        .create_vpc_prefix(prefix_request(vpc, "192.0.4.0/26"))
+        .await
+        .unwrap()
+        .into_inner();
+    let segment = api
+        .create_network_segment(Request::new(pb::NetworkSegmentCreationRequest {
+            vpc_id: vpc,
+            name: "explicit subnet".into(),
+            prefixes: vec![pb::NetworkPrefix {
+                prefix: "192.0.4.64/26".into(),
+                gateway: Some("192.0.4.65".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    for filter in [
+        pb::ProviderIpBlockSearchFilter {
+            network_segment_id: segment.id,
+            ..Default::default()
+        },
+        pb::ProviderIpBlockSearchFilter {
+            vpc_prefix_id: prefix.id,
+            ..Default::default()
+        },
+    ] {
+        let ids = api
+            .find_provider_ip_block_ids(Request::new(filter))
+            .await
+            .unwrap()
+            .into_inner()
+            .ids;
+        assert_eq!(ids, [grant.clone()]);
+    }
+}
+
+#[sqlx_test]
 async fn concurrent_ipv6_grants_resize_and_release_without_reusing_space(pool: PgPool) {
     let harness = TestHarness::builder(pool).build().await;
     let api = harness.api();
@@ -356,19 +454,7 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
     let api = harness.api();
     tenant(api, "legacy-owner").await;
     tenant(api, "other-owner").await;
-    let vpc = api
-        .create_vpc(Request::new(pb::VpcCreationRequest {
-            tenant_organization_id: "legacy-owner".into(),
-            metadata: Some(pb::Metadata {
-                name: "legacy-vpc".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .into_inner()
-        .id;
+    let vpc = Some(tenant_vpc(api, "legacy-owner", "legacy-vpc").await);
     let direct = api
         .create_network_segment(Request::new(pb::NetworkSegmentCreationRequest {
             vpc_id: vpc,
@@ -534,6 +620,44 @@ async fn operator_adoption_preserves_grants_and_retirement_stops_new_allocations
         .into_inner();
     assert_eq!(adopted.id, Some(source_id.clone()));
     assert_eq!(adopted.site_prefix_id, Some(site));
+    let mut txn = harness.db_txn().await;
+    let wider = "10.36.0.0/16";
+    db::site_prefix::reconcile_configured(
+        &mut txn,
+        &[prefix.parse().unwrap(), wider.parse().unwrap()],
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    let wider_site = api
+        .find_site_prefix_ids(Request::new(pb::SitePrefixSearchFilter {
+            prefix_match: Some(wider.into()),
+            prefix_match_type: Some(pb::PrefixMatchType::PrefixExact as i32),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .site_prefix_ids[0];
+    let vpc = tenant_vpc(api, tenant_id, "operator grant VPC").await;
+    let error = api
+        .create_vpc_prefix(Request::new(pb::VpcPrefixCreationRequest {
+            vpc_id: Some(vpc),
+            site_prefix_id: Some(wider_site),
+            config: Some(pb::VpcPrefixConfig {
+                prefix: "10.36.0.0/28".into(),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
+    assert!(
+        error
+            .message()
+            .contains("must use the provider source SitePrefix"),
+        "{error}"
+    );
     let mut txn = harness.db_txn().await;
     db::site_prefix::reconcile_configured(&mut txn, &[])
         .await

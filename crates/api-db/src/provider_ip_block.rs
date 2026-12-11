@@ -59,7 +59,7 @@ pub async fn find_by_ids(
         .map_err(|e| DatabaseError::query(sql, e))
 }
 
-async fn block(conn: &mut PgConnection, id: Uuid) -> DatabaseResult<ProviderIpBlock> {
+async fn block(conn: impl DbReader<'_>, id: Uuid) -> DatabaseResult<ProviderIpBlock> {
     find_by_ids(conn, &[id])
         .await?
         .pop()
@@ -178,7 +178,7 @@ pub async fn register_source(
             .await
             .map_err(|e| write_error(sql, id, e))?;
     }
-    block(conn, id).await
+    block(&mut *conn, id).await
 }
 
 /// Remove a manual source once all of its grants have been released. A missing ID succeeds.
@@ -212,7 +212,7 @@ pub async fn delete_source(conn: &mut PgConnection, id: Uuid) -> DatabaseResult<
 // prefix covers its attached segments. Imports may overlap independent legacy
 // resources, but cannot transfer an existing grant's bound children.
 async fn occupied_prefixes(
-    conn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     prefix: IpNetwork,
     admission: Admission,
     adopted: &[NetworkPrefixId],
@@ -274,7 +274,7 @@ fn select(
 }
 
 async fn child_prefixes(
-    conn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     parent: Uuid,
     except: Option<Uuid>,
 ) -> DatabaseResult<Vec<IpNetwork>> {
@@ -326,7 +326,7 @@ async fn create_grant(
     request: &GrantRequest,
     admission: Admission,
 ) -> DatabaseResult<()> {
-    let source = block(conn, request.source_id).await?;
+    let source = block(&mut *conn, request.source_id).await?;
     if source.allocation_id == Some(allocation) {
         return Err(DatabaseError::InvalidArgument(
             "an Allocation cannot grant from itself".into(),
@@ -339,8 +339,8 @@ async fn create_grant(
         admission,
     )
     .await?;
-    let mut used = child_prefixes(conn, source.id, None).await?;
-    used.extend(occupied_prefixes(conn, source.prefix, admission, &[]).await?);
+    let mut used = child_prefixes(&mut *conn, source.id, None).await?;
+    used.extend(occupied_prefixes(&mut *conn, source.prefix, admission, &[]).await?);
     let prefix = select(source.prefix, request.selection, used)?;
     let sql = "INSERT INTO provider_ip_blocks (id, parent_id, parent_prefix, prefix, allocation_id, allocation_constraint_id, tenant_organization_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7)";
@@ -478,7 +478,7 @@ pub async fn import_allocations(
     Ok(rows)
 }
 
-async fn require_unused(conn: &mut PgConnection, grant: &ProviderIpBlock) -> DatabaseResult<()> {
+async fn require_unused(conn: impl DbReader<'_>, grant: &ProviderIpBlock) -> DatabaseResult<()> {
     let sql = "SELECT EXISTS (SELECT 1 FROM provider_ip_blocks WHERE parent_id = $1)
         OR EXISTS (SELECT 1 FROM network_prefixes WHERE provider_ip_block_id = $1)
         OR EXISTS (SELECT 1 FROM network_vpc_prefixes WHERE provider_ip_block_id = $1)";
@@ -505,7 +505,7 @@ pub async fn resize(
     expected: IpNetwork,
     length: u8,
 ) -> DatabaseResult<ProviderIpBlock> {
-    let grant = block(conn, id).await?;
+    let grant = block(&mut *conn, id).await?;
     let parent = grant
         .parent_id
         .filter(|_| grant.tenant_organization_id.as_deref() == Some(tenant))
@@ -521,8 +521,8 @@ pub async fn resize(
             expected.to_string(),
         ));
     }
-    require_unused(conn, &grant).await?;
-    let source = block(conn, parent).await?;
+    require_unused(&mut *conn, &grant).await?;
+    let source = block(&mut *conn, parent).await?;
     check_site_prefix(
         conn,
         source.root_site_prefix_id,
@@ -530,8 +530,8 @@ pub async fn resize(
         Admission::New,
     )
     .await?;
-    let mut used = child_prefixes(conn, parent, Some(id)).await?;
-    used.extend(occupied_prefixes(conn, source.prefix, Admission::New, &[]).await?);
+    let mut used = child_prefixes(&mut *conn, parent, Some(id)).await?;
+    used.extend(occupied_prefixes(&mut *conn, source.prefix, Admission::New, &[]).await?);
     let prefix = select(source.prefix, PrefixSelection::Length(length), used)?;
     let sql = "UPDATE provider_ip_blocks SET prefix = $2 WHERE id = $1";
     sqlx::query(sql)
@@ -540,7 +540,7 @@ pub async fn resize(
         .execute(&mut *conn)
         .await
         .map_err(|e| write_error(sql, id, e))?;
-    block(conn, id).await
+    block(&mut *conn, id).await
 }
 
 /// Release all grants of the named tenant's Allocation once every grant is unused.
@@ -557,7 +557,7 @@ pub async fn delete_allocation(
                 "allocation does not belong to the tenant".into(),
             ));
         }
-        require_unused(conn, &grant).await?;
+        require_unused(&mut *conn, &grant).await?;
     }
     let sql = "DELETE FROM provider_ip_blocks WHERE allocation_id = $1";
     sqlx::query(sql)
@@ -585,7 +585,7 @@ async fn select_for_vpc_with_adoption(
     selection: PrefixSelection,
     adopted: &[NetworkPrefixId],
 ) -> DatabaseResult<(IpNetwork, Option<SitePrefixId>)> {
-    let grant = block(conn, grant_id).await?;
+    let grant = block(&mut *conn, grant_id).await?;
     if grant.parent_id.is_none() {
         return Err(DatabaseError::InvalidArgument(
             "expected a tenant IP grant".into(),
@@ -613,8 +613,8 @@ async fn select_for_vpc_with_adoption(
         Admission::New,
     )
     .await?;
-    let mut used = child_prefixes(conn, grant.id, None).await?;
-    used.extend(occupied_prefixes(conn, grant.prefix, Admission::New, adopted).await?);
+    let mut used = child_prefixes(&mut *conn, grant.id, None).await?;
+    used.extend(occupied_prefixes(&mut *conn, grant.prefix, Admission::New, adopted).await?);
     Ok((
         select(grant.prefix, selection, used)?,
         grant.root_site_prefix_id,
@@ -622,7 +622,7 @@ async fn select_for_vpc_with_adoption(
 }
 
 async fn overlapping_leaf_grants(
-    conn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     prefix: IpNetwork,
 ) -> DatabaseResult<Vec<Uuid>> {
     let sql = "SELECT b.id FROM provider_ip_blocks b WHERE b.parent_id IS NOT NULL AND b.prefix && $1
@@ -642,7 +642,7 @@ pub async fn grant_for_prefix(
     prefix: IpNetwork,
     adopted: &[NetworkPrefixId],
 ) -> DatabaseResult<Option<(Uuid, Option<SitePrefixId>)>> {
-    let ids = overlapping_leaf_grants(conn, prefix).await?;
+    let ids = overlapping_leaf_grants(&mut *conn, prefix).await?;
     match ids.as_slice() {
         [] => Ok(None),
         [id] => {
