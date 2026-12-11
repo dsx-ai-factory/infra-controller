@@ -19,6 +19,9 @@ pub mod client;
 pub mod config;
 pub mod types;
 
+#[cfg(feature = "validator")]
+pub mod validator;
+
 #[cfg(test)]
 mod test_support;
 
