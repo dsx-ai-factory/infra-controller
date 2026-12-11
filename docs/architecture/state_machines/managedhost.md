@@ -1253,13 +1253,14 @@ stateDiagram-v2
 
     C_SEB_UnlockHost --> C_SEB_SecureEraseBoss : Otherwise, continue with the saved controller ID
     C_SEB_UnlockHost --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
-    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : Otherwise, submit erase for the saved controller ID
+    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : Erase submission succeeds, save job ID if returned
     C_SEB_SecureEraseBoss --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
     C_SEB_WaitForJobCompletion --> C_HostCleanup : Job success
-    C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job fail
-    C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : Wait job to complete
+    C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job fails, needs intervention, or lookup fails after grace while recovery is allowed
+    C_SEB_WaitForJobCompletion --> C_SEB_SecureEraseBoss : After grace and budget exhausted, NICo classifies job as failed or status read returns HTTP 404
+    C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : No job ID, job pending, failure within grace, or intervention or other lookup error after exhaustion
     C_SEB_HandleJobFailure --> C_SEB_HandleJobFailure : Power off OR Power on if needed
-    C_SEB_HandleJobFailure --> C_SEB_SecureEraseBoss : Retry
+    C_SEB_HandleJobFailure --> C_SEB_SecureEraseBoss : Retry with recovery count incremented
     C_SEB_HandleJobFailure --> C_SEB_HandleJobFailure : Power cycle (Off / On)
     C_HostCleanup --> C_HostCleanup : Wait for cleanup
     C_HostCleanup --> C_SBV_CreateBossVolume : if BOSS cleanup ran
@@ -1268,20 +1269,56 @@ stateDiagram-v2
     state "Reset/DeletingCrs" as C_Reset
     C_HostCleanup --> c_return_context : No BOSS controller or BOSS reports zero drives
 
-    C_SBV_CreateBossVolume --> C_SBV_WaitForJobScheduled
-    C_SBV_WaitForJobScheduled --> C_SBV_RebootHost
+    C_SBV_CreateBossVolume --> C_SBV_WaitForJobScheduled : Create submission succeeds, save job ID if returned
+    C_SBV_WaitForJobScheduled --> C_SBV_RebootHost : Job awaits reset
+    C_SBV_WaitForJobScheduled --> C_SBV_CreateBossVolume : After grace and budget exhausted, NICo classifies job as failed or status read returns HTTP 404
+    C_SBV_WaitForJobScheduled --> C_SBV_WaitForJobScheduled : No job ID, job pending, failure within grace, or intervention or other lookup error after exhaustion
     C_SBV_RebootHost --> C_SBV_WaitForJobCompletion
-    C_SBV_WaitForJobCompletion --> C_SBV_HandleJobFailure : Job fail
-    C_SBV_WaitForJobCompletion --> C_SBV_LockHost : Job success
-    C_SBV_WaitForJobCompletion --> C_SBV_WaitForJobCompletion : Wait job to complete
+    C_SBV_WaitForJobCompletion --> C_SBV_HandleJobFailure : Job fails, needs intervention, or lookup fails after grace while recovery is allowed
+    C_SBV_WaitForJobCompletion --> C_SBV_CreateBossVolume : After grace and budget exhausted, NICo classifies job as failed or status read returns HTTP 404
+    C_SBV_WaitForJobCompletion --> C_SBV_LockHost : Job success, reset or deprovision
+    C_SBV_WaitForJobCompletion --> C_SBV_WaitForJobCompletion : No job ID, job pending, failure within grace, or intervention or other lookup error after exhaustion
     C_SBV_HandleJobFailure --> C_SBV_HandleJobFailure : Power off OR Power on if needed
-    C_SBV_HandleJobFailure --> C_SBV_CreateBossVolume : Retry
+    C_SBV_HandleJobFailure --> C_SBV_CreateBossVolume : Retry with recovery count incremented
     C_SBV_HandleJobFailure --> C_SBV_HandleJobFailure : Power cycle (Off / On)
     C_SBV_LockHost --> c_return_context
     c_return_context --> BomValidating_BV_UpdatingInventory : Deprovision, retain Cleanup context and NIC readiness qualification obligation
     c_return_context --> C_InitialDiscovery : Initial discovery cleanup
     c_return_context --> C_Reset : Reset cleanup
 ```
+
+NICo reports submission errors in `Reason` and retries the submission on each
+controller iteration in the submit sub-state. Submission errors do not start
+power recovery or increment the job recovery count. A successful submission
+enters polling even if the response has no vendor job ID. Without an ID, NICo
+reports the missing ID and stays in polling without another submission.
+
+For each operation, `iteration` counts completed recovery cycles. Polling
+failures with a job ID return an error during the first five minutes in the
+polling sub-state. After that grace period, a failed job, a job needing
+intervention, or a failed status read enters `HandleJobFailure` while
+`iteration <= 3`. NICo powers the host off if it isn't already off, resets
+the BMC, then powers the host on if it isn't already on. It increments
+`iteration` on return to submission.
+
+When `iteration > 3`, after the same grace period NICo clears the saved ID
+and returns to submission without power recovery if it classifies the job as
+failed or the status read returns HTTP 404. This classification includes
+jobs that completed with errors or failed during scheduling, even if the
+raw Redfish state is not `Failed`. Other read failures and jobs needing
+intervention keep the ID. The drivers backend can report `NeedsIntervention`
+for Dell jobs the legacy backend treats as still running. In either case NICo
+keeps the job ID above the limit and reports in `Reason` that recovery
+attempts are used up and manual intervention is needed, alongside the polling
+detail. This message also appears while polling a newly submitted job if
+recovery is already exhausted. Unless a health alert excludes the host from
+SLA tracking, BOSS cleanup above this limit is above SLA even after a sub-state
+transition resets its age.
+
+Erase advances only after the decommission job completes or through the
+pre-job zero-drive skip; NICo does not use volume inventory to advance erase.
+See [Dell BOSS Cleanup](../../operations/tenant-lifecycle-cleanup.md#dell-boss-cleanup)
+for BMC repair guidance. Do not create `VD_0` by hand.
 
 ## Measuring and PostAssignedMeasuring State Details
 

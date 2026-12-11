@@ -160,8 +160,8 @@ impl CommonIterationMetrics {
                 })
                 .or_default();
             next_state_metrics.num_objects += 1;
-            // The object will never be above sla in the new state,
-            // given it just entered this state
+            // Above-SLA counts use the observed state on non-transitioning
+            // iterations; the new state may itself have an immediate breach.
         }
     }
 }
