@@ -22,7 +22,7 @@ machine to the Expected Machines table.
 |---|---|---|
 | [BMC credentials match what NICo has](#bmc-credentials) | `Unauthorized` or `AvoidLockout` during exploration | Reset the BMC to factory defaults, or store the BMC's actual password in NICo |
 | [BMC addresses do not collide with other leases](#bmc-ip-addresses-and-dhcp-leases) | Duplicate IPs, or an exploration report that belongs to a different device | Release stale leases before resetting a BMC |
-| [TPM identity is stable](#tpm-and-host-identity) | The host is recorded with an unexpected host ID, and re-ingestion produces a different one | Use a NICo release that includes the fix, or clear the TPM |
+| [TPM identity is stable](#tpm-and-host-identity) | The host is recorded with an unexpected host ID, and re-ingestion produces a different one | Use a NICo release that includes the fix, or delete the stale machine record and re-ingest |
 | [DPU is in a known state](#dpu-state) | `dpu_nic_mode_unknown` or `dpu_pf0_mac_missing` pairing blockers | Install a fresh DPU OS |
 
 ## BMC Credentials
@@ -43,10 +43,17 @@ password it has:
 
 - To reset the BMC, follow [Resetting DPU BMC password to
   default](../playbooks/stuck_objects/adding_new_machines.md#resetting-dpu-bmc-password-to-default---from-dpu-bmc).
-- To update the password NICo holds for a BMC, use
-  [`nico-admin-cli credential add-bmc`](../manuals/nico-admin-cli/commands/credential/credential-add-bmc.md).
-  It takes `--kind` (`site-wide-root`, `bmc-root`, or `bmc-forge-admin`),
-  `--password`, and optionally `--username` and `--mac-address`.
+- To update the password NICo holds for one BMC, use
+  [`nico-admin-cli credential add-bmc`](../manuals/nico-admin-cli/commands/credential/credential-add-bmc.md)
+  with `--kind=bmc-root`, the BMC's `--mac-address`, `--password`, and
+  optionally `--username`. Use `--kind=site-wide-root` only to change the
+  site-wide credential, which applies to all BMCs.
+
+  <Note>
+  The CLI accepts the password only as the `--password` argument, which can
+  appear in process listings and shell history. Run the command only from a
+  trusted host and clear the shell history afterward.
+  </Note>
 
 NICo cannot recover a BMC password that it was never given. If neither the
 default nor the stored password works, reset the BMC.
@@ -62,14 +69,17 @@ same hardware:
 - After you reset a BMC, the new site can assign it an address that another
   machine still holds from the previous site.
 
-Before resetting BMCs on a rebuilt site, record the address and MAC of each BMC
-and confirm that no two devices share an address. If a collision occurs, follow
+Before resetting any BMC on a rebuilt site, record the address and MAC of each
+BMC, confirm that no two devices share an address, and reserve each recorded
+address for its MAC or exclude it from the allocatable range. Put the
+reservations in place before the BMC's first DHCP or Static allocation on the
+new site. See the [DHCP Cutover
+Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist).
+
+If a collision occurs, follow
 [DPU IP Conflicts](../playbooks/stuck_objects/host_ingestion_failures.md#dpu-ip-conflicts)
 and [Stale Exploration
 Record](../playbooks/stuck_objects/host_ingestion_failures.md#stale-exploration-record).
-To avoid depending on dynamic allocation for these addresses, configure
-reservations as described in the [DHCP Cutover
-Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist).
 
 A reset of the BMC is a different operation from a factory reset. Use the
 vendor's supported BMC cold-reset procedure and wait for Redfish to return
@@ -95,13 +105,16 @@ different bytes than the fixed code produces. Compare the host ID NICo holds
 against the ID produced after upgrading before re-ingesting such a machine.
 </Note>
 
-If you must clear the TPM on a release without the fix, use the host vendor's
-documented procedure. Many BMCs expose a staged BIOS attribute that clears the
-TPM at the next reboot. The attribute name, the Redfish path, and whether an
-`If-Match` ETag is required all differ by vendor and firmware, so read the
-current BIOS settings from your BMC first and follow your vendor's
-documentation. Clearing the TPM destroys keys that the host owns; do it only on
-a host that is not in use.
+Clearing the TPM does not change the host ID NICo has already recorded. On a
+release without the fix, recover by deleting the stale machine record and
+re-ingesting the host. See [Decommissioning Hosts](../decommissioning/hosts.md).
+
+If you also need to clear the TPM, use the host vendor's documented procedure.
+Many BMCs expose a staged BIOS attribute that clears the TPM at the next
+reboot. The attribute name, the Redfish path, and whether an `If-Match` ETag is
+required all differ by vendor and firmware, so read the current BIOS settings
+from your BMC first and follow your vendor's documentation. Clearing the TPM
+destroys keys that the host owns; do it only on a host that is not in use.
 
 ## DPU State
 
