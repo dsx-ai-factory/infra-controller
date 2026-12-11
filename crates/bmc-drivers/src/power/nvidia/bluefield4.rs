@@ -93,7 +93,7 @@ where
         cx: &OpCx<'_, B>,
         since: SystemTime,
     ) -> Result<Option<SystemTime>, PlatformError> {
-        bluefield::restarted_since(cx, since).await
+        bluefield::BlueFieldPower.restarted_since(cx, since).await
     }
 }
 

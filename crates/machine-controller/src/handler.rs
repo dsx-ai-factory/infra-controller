@@ -134,7 +134,7 @@ use crate::platform_config::{self, DpuSettings};
 use crate::redfish::{
     PowerControlError, did_dpu_finish_booting, host_power_control,
     host_power_control_with_location, poll_idrac_job, power_state, power_state_name,
-    reboot_requested_mode, reset_bmc, set_power,
+    reboot_requested_mode, reset_bmc, restarted_since, set_power,
 };
 use crate::uefi_password::{set_dpu_uefi_password, set_host_uefi_password};
 use crate::{
@@ -3442,8 +3442,8 @@ async fn handle_restart_verification(
             }
         };
 
-        let restart_found = match check_restart_in_logs(&host_bmc, last_reboot.time).await {
-            Ok(found) => found,
+        let restart_found = match restarted_since(&host_bmc, last_reboot.time).await {
+            Ok(restarted) => restarted.is_some(),
             Err(err) => {
                 tracing::debug!(
                     machine_id = %mh_snapshot.host_snapshot.id,
@@ -3540,8 +3540,8 @@ async fn handle_restart_verification(
                 }
             };
 
-            let restart_found = match check_restart_in_logs(&dpu_bmc, last_reboot.time).await {
-                Ok(found) => found,
+            let restart_found = match restarted_since(&dpu_bmc, last_reboot.time).await {
+                Ok(restarted) => restarted.is_some(),
                 Err(err) => {
                     tracing::debug!(
                         machine_id = %dpu.id,
@@ -3636,18 +3636,6 @@ async fn handle_restart_verification(
     } else {
         Ok(None)
     }
-}
-
-/// Whether `bmc`'s log records a restart at or after `restart_time`.
-async fn check_restart_in_logs(
-    bmc: &BackendBmc,
-    restart_time: DateTime<Utc>,
-) -> Result<bool, PlatformError> {
-    Ok(bmc
-        .power()?
-        .restarted_since(restart_time.into())
-        .await?
-        .is_some())
 }
 
 // Function to wait for some time in state machine.

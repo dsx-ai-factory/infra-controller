@@ -238,6 +238,14 @@ pub(crate) fn path(request: &RecordedRequest) -> &str {
         .unwrap_or(&request.uri)
 }
 
+/// The value of query parameter `key` in the request URI.
+pub(crate) fn query(request: &RecordedRequest, key: &str) -> Option<String> {
+    Url::parse(&request.uri)
+        .ok()?
+        .query_pairs()
+        .find_map(|(name, value)| (name == key).then(|| value.into_owned()))
+}
+
 pub(crate) fn assert_bios_writes_covered(
     bmc: &FixtureBmc,
     fixed: &FixedBiosSettings,

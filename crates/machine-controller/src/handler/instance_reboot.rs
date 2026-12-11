@@ -18,8 +18,8 @@ use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
-use crate::context::MachineStateHandlerContextObjects;
-use crate::redfish::PowerControlError;
+use crate::context::{MachineStateHandlerContextObjects, MutationRetries};
+use crate::redfish::{PowerControlError, restarted_since};
 
 /// Cancel an unsent reboot after provisioning fails or its allocation or BMC target changes.
 pub(super) async fn cancel_unsent_request(
@@ -248,15 +248,16 @@ async fn attempt(
             missing: "saved BMC MAC",
         })?,
     };
-    // Restart evidence is read before the mutation is prepared, so a mutation
-    // client that cannot be prepared does not prevent settlement from valid evidence.
+    // Restart evidence is read first: valid evidence settles the request
+    // without preparing a resend.
     let observed_attempt = if let Some(last_attempt) = *last_attempt_at {
         let first_attempt = first_attempt_at.unwrap_or(last_attempt);
         let now = tokio::time::Instant::now();
         let observation_deadline = now + deadline.saturating_duration_since(now) / 2;
         match tokio::time::timeout_at(
             observation_deadline,
-            ctx.services.connect_bmc_at((*machine_id).into(), &access),
+            ctx.services
+                .connect_bmc_at((*machine_id).into(), &access, MutationRetries::Allowed),
         )
         .await
         {
@@ -302,7 +303,7 @@ async fn attempt(
     } else {
         Some(
             ctx.services
-                .connect_bmc_for_mutation((*machine_id).into(), &access)
+                .connect_bmc_at((*machine_id).into(), &access, MutationRetries::None)
                 .await?,
         )
     };
@@ -555,14 +556,13 @@ async fn read_restart_logs(
     last_attempt: chrono::DateTime<chrono::Utc>,
     deadline: tokio::time::Instant,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    let read = async |from: chrono::DateTime<chrono::Utc>| match before_deadline(deadline, async {
-        Ok(async { bmc.power()?.restarted_since(from.into()).await }.await)
+    let read = async |from| match before_deadline(deadline, async {
+        Ok(restarted_since(bmc, from).await)
     })
     .await
     {
-        Ok(Ok(restarted)) => {
-            observed_restart_attempt(restarted.map(Into::into), first_attempt, last_attempt)
-        }
+        Ok(Ok(restarted)) => restarted
+            .and_then(|restarted| observed_restart_attempt(restarted, first_attempt, last_attempt)),
         Ok(Err(error)) => {
             tracing::debug!(host_machine_id = %machine_id, %from, %error, "Could not read instance reboot logs");
             None
@@ -597,14 +597,13 @@ async fn read_restart_logs(
     observed.max(remaining.await)
 }
 
-/// Return the newest saved attempt that the host's last logged restart, if
-/// any, strictly follows.
+/// Return the newest saved attempt that the host's last restart strictly
+/// follows.
 fn observed_restart_attempt(
-    restarted: Option<chrono::DateTime<chrono::Utc>>,
+    restarted: chrono::DateTime<chrono::Utc>,
     first_attempt: chrono::DateTime<chrono::Utc>,
     last_attempt: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    let restarted = restarted?;
     [last_attempt, first_attempt]
         .into_iter()
         .find(|attempt| restarted > *attempt)
@@ -637,14 +636,13 @@ mod tests {
         carbide_test_support::value_scenarios!(
             run = |restarted| observed_restart_attempt(restarted, first, retry);
             "after a checkpoint" {
-                Some(at("2026-11-19T01:00:03Z")) => Some(retry),
-                Some(at("2026-11-19T01:00:01Z")) => Some(first),
-                Some(at("2026-11-19T01:00:02Z")) => Some(first),
+                at("2026-11-19T01:00:03Z") => Some(retry),
+                at("2026-11-19T01:00:01Z") => Some(first),
+                at("2026-11-19T01:00:02Z") => Some(first),
             }
             "not after any checkpoint" {
-                Some(at("2026-11-19T01:00:00.500Z")) => None,
-                Some(at("2026-11-19T01:00:00Z")) => None,
-                None => None,
+                at("2026-11-19T01:00:00.500Z") => None,
+                at("2026-11-19T01:00:00Z") => None,
             }
         );
     }

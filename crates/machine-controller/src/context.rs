@@ -40,6 +40,14 @@ use crate::config::MachineStateHandlerSiteConfig;
 use crate::metrics::MachineMetrics;
 use crate::per_object::MachinePerObjectInfo;
 
+/// How a connection treats a failed mutation request.
+pub(crate) enum MutationRetries {
+    /// Reads and idempotent requests: the client may repeat them.
+    Allowed,
+    /// A durable hardware request: send it at most once.
+    None,
+}
+
 pub struct MachineStateHandlerContextObjects {}
 
 impl StateHandlerContextObjects for MachineStateHandlerContextObjects {
@@ -114,40 +122,22 @@ impl MachineStateHandlerServices {
             .map_err(StateHandlerError::from)
     }
 
-    /// Connects to `machine`'s BMC through the configured `bmc_backend`.
+    /// Connects to `machine`'s BMC at its current inventory address.
     pub(crate) async fn connect_bmc(
         &self,
         machine: &Machine<impl MachineIdSubtypeTrait>,
     ) -> Result<BackendBmc, StateHandlerError> {
-        let bmc_access_info = self.bmc_access_info_for_machine(machine).await?;
-        self.connect_by_access(machine.id.into(), &bmc_access_info, false)
+        let access = self.bmc_access_info_for_machine(machine).await?;
+        self.connect_bmc_at(machine.id.into(), &access, MutationRetries::Allowed)
             .await
     }
 
-    /// Connects to the BMC at the captured `access` for reads, which do not
-    /// need the single-attempt client of [`Self::connect_bmc_for_mutation`].
+    /// Connects to the BMC at the captured `access`.
     pub(crate) async fn connect_bmc_at(
         &self,
         machine_id: MachineId,
         access: &BmcAccessInfo,
-    ) -> Result<BackendBmc, StateHandlerError> {
-        self.connect_by_access(machine_id, access, false).await
-    }
-
-    /// Use a captured endpoint and one mutation attempt for a durable hardware request.
-    pub(crate) async fn connect_bmc_for_mutation(
-        &self,
-        machine_id: MachineId,
-        access: &BmcAccessInfo,
-    ) -> Result<BackendBmc, StateHandlerError> {
-        self.connect_by_access(machine_id, access, true).await
-    }
-
-    async fn connect_by_access(
-        &self,
-        machine_id: MachineId,
-        access: &BmcAccessInfo,
-        single_attempt: bool,
+        retries: MutationRetries,
     ) -> Result<BackendBmc, StateHandlerError> {
         let report = || async {
             let ip = access
@@ -165,14 +155,15 @@ impl MachineStateHandlerServices {
                 })
         };
         // Boxed so the state handler's future stays within the query depth limit.
-        let result = if single_attempt {
-            Box::pin(
-                self.bmc_connector
-                    .connect_without_mutation_retries(access, report),
-            )
-            .await
-        } else {
-            Box::pin(self.bmc_connector.connect(access, report)).await
+        let result = match retries {
+            MutationRetries::Allowed => Box::pin(self.bmc_connector.connect(access, report)).await,
+            MutationRetries::None => {
+                Box::pin(
+                    self.bmc_connector
+                        .connect_without_mutation_retries(access, report),
+                )
+                .await
+            }
         };
         result.map_err(|error| match error {
             BmcConnectError::Report(error) => error,

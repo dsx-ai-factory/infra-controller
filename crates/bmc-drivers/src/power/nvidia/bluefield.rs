@@ -39,16 +39,8 @@ where
         cx: &OpCx<'_, B>,
         since: SystemTime,
     ) -> Result<Option<SystemTime>, PlatformError> {
-        restarted_since(cx, since).await
+        restart_logged_since(cx, RestartLog::System("EventLog"), RESTART_MESSAGES, since).await
     }
-}
-
-/// When the DPU last restarted at or after `since`, as its event log records.
-pub(super) async fn restarted_since<B: Bmc>(
-    cx: &OpCx<'_, B>,
-    since: SystemTime,
-) -> Result<Option<SystemTime>, PlatformError> {
-    restart_logged_since(cx, RestartLog::System("EventLog"), RESTART_MESSAGES, since).await
 }
 
 /// The boot progress `standard` reads, with the OEM running state reported

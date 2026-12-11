@@ -1130,8 +1130,7 @@ async fn instance_reboot_uses_one_backend_attempt(pool: sqlx::PgPool) {
                 *http_requests.lock().unwrap(),
                 vec![serde_json::json!({"ResetType": "ForceRestart"})]
             );
-            // The drivers also read the restart evidence, so a restart the libredfish
-            // pool would report does not settle the request.
+            // Restart evidence comes from the drivers, not the libredfish log below.
             let mut retryable = attempted.clone();
             let HardwareDispatchOwner::InstanceReboot {
                 last_attempt_at,

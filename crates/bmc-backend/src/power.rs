@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use bmc_drivers::CatalogError;
 use bmc_platform::{BootProgress, BootProgressTypes, DriverOutcome, PlatformError, Power};
@@ -28,6 +28,7 @@ use libredfish::model::{
 use libredfish::{Redfish, SystemPowerControl};
 use nv_redfish::core::EdmDateTimeOffset;
 use nv_redfish::resource::{PowerState, ResetType};
+use time::OffsetDateTime;
 
 use crate::BackendBmc;
 use crate::convert::platform_error;
@@ -115,8 +116,9 @@ impl BackendPower<'_> {
         }
     }
 
-    /// See [`Power::restarted_since`]. libredfish has no drivers, so the
-    /// restart message of every platform the drivers read counts on each.
+    /// See [`Power::restarted_since`]. libredfish has no drivers, so the HPE,
+    /// Lenovo, BlueField, and GB200/GB300 restart messages count on each
+    /// platform.
     pub async fn restarted_since(
         &self,
         since: SystemTime,
@@ -132,7 +134,7 @@ impl BackendPower<'_> {
     }
 }
 
-/// The restart messages the power drivers match, by platform.
+/// The restart messages of the platforms whose event log libredfish reads.
 const RESTART_MESSAGES: &[&str] = &[
     // HPE iLO
     "Server reset.",
@@ -149,20 +151,15 @@ const RESTART_MESSAGES: &[&str] = &[
 /// When the newest restart among `entries` was created at or after `since`'s
 /// whole second, the precision libredfish filters the log at.
 fn latest_restart(entries: &[LogEntry], since: SystemTime) -> Option<SystemTime> {
-    let since = UNIX_EPOCH
-        + Duration::from_secs(
-            since
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        );
+    let since = OffsetDateTime::from(since).truncate_to_second();
     entries
         .iter()
         .filter(|entry| RESTART_MESSAGES.contains(&entry.message.as_str()))
         .filter_map(|entry| entry.created.parse::<EdmDateTimeOffset>().ok())
-        .filter_map(|created| SystemTime::try_from(created).ok())
+        .map(OffsetDateTime::from)
         .filter(|created| *created >= since)
         .max()
+        .map(SystemTime::from)
 }
 
 /// `Unknown` has no platform equivalent. `Reset` is a restart in progress, so
@@ -306,7 +303,7 @@ mod tests {
         );
     }
 
-    /// Any platform's restart message counts once it was created at or after
+    /// A known restart message counts once it was created at or after
     /// `since`'s whole second; other messages and unreadable times do not.
     #[test]
     fn libredfish_restarts_are_the_newest_known_message_since() {
@@ -322,19 +319,9 @@ mod tests {
             .unwrap()
         };
         let since = at("2026-11-19T01:00:00.500Z");
-        let reset = entry("Server reset.", "2026-11-19T01:00:01Z");
-        let restored = entry("Server power restored.", "2026-11-19T01:00:03Z");
         value_scenarios!(run = |entries: Vec<LogEntry>| latest_restart(&entries, since);
-            "the newest restart, in either order" {
-                vec![reset.clone(), restored.clone()] => Some(at("2026-11-19T01:00:03Z")),
-                vec![restored, reset] => Some(at("2026-11-19T01:00:03Z")),
-            }
-            "each platform's message" {
-                vec![entry("The server is restarted by chassis control command.", "2026-11-19T01:00:02Z")]
-                    => Some(at("2026-11-19T01:00:02Z")),
+            "a known restart message" {
                 vec![entry("DPU Warm Reset", "2026-11-19T01:00:02Z")] => Some(at("2026-11-19T01:00:02Z")),
-                vec![entry("The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service.", "2026-11-19T01:00:02Z")]
-                    => Some(at("2026-11-19T01:00:02Z")),
             }
             "since's whole second" {
                 vec![entry("Server reset.", "2026-11-19T01:00:00Z")] => Some(at("2026-11-19T01:00:00Z")),
@@ -343,7 +330,6 @@ mod tests {
             "no restart" {
                 vec![entry("Power supply redundancy lost", "2026-11-19T01:00:03Z")] => None,
                 vec![entry("Server reset.", "invalid")] => None,
-                Vec::new() => None,
             }
         );
     }

@@ -5,7 +5,7 @@
 
 //! Power mechanics shared by several vendor drivers.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use bmc_platform::{DriverOutcome, OpCx, PlatformError, Power};
 use nv_redfish::chassis::PowerSupply;
@@ -44,16 +44,12 @@ pub(super) async fn restart_logged_since<B: Bmc>(
         .into_iter()
         .find(|service| service.raw().id == id)
         .ok_or(PlatformError::Unsupported)?;
-    let since = UNIX_EPOCH
-        + Duration::from_secs(
-            since
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        );
-    let created_since = EdmDateTimeOffset::from(OffsetDateTime::from(since)).to_string();
+    let since = OffsetDateTime::from(since).truncate_to_second();
     let entries = service
-        .filter_entries(FilterQuery::ge(&"Created", created_since))
+        .filter_entries(FilterQuery::ge(
+            &"Created",
+            EdmDateTimeOffset::from(since).to_string(),
+        ))
         .await
         .map_err(|error| cx.map_redfish_error(error))?
         .ok_or(PlatformError::Unsupported)?;
@@ -66,13 +62,10 @@ pub(super) async fn restart_logged_since<B: Bmc>(
                 .and_then(Option::as_deref)
                 .is_some_and(|message| messages.contains(&message))
         })
-        .filter_map(|entry| {
-            entry
-                .created
-                .and_then(|created| SystemTime::try_from(created).ok())
-        })
+        .filter_map(|entry| entry.created.map(OffsetDateTime::from))
         .filter(|created| *created >= since)
-        .max())
+        .max()
+        .map(SystemTime::from))
 }
 
 /// The selected system's power state as the BMC reports it now; the
@@ -168,7 +161,7 @@ mod tests {
     use crate::power::nvidia::bluefield::BlueFieldPower;
     use crate::power::nvidia::bluefield4::BlueField4Power;
     use crate::power::nvidia::openbmc::Gbx00Power;
-    use crate::test_support::{Fixture, body, path};
+    use crate::test_support::{Fixture, body, path, query};
 
     /// An off host passes at once; any other host answers `NotReady` without
     /// waiting, after a ForceOff unless it is already powering off.
@@ -284,21 +277,39 @@ mod tests {
             .expect("representable")
     }
 
-    /// `None` for `Unsupported`, the restart time otherwise.
-    fn observed(
-        result: Result<Option<SystemTime>, PlatformError>,
-        scenario: &str,
-    ) -> Option<Option<SystemTime>> {
-        match result {
-            Ok(restarted) => Some(restarted),
-            Err(PlatformError::Unsupported) => None,
-            Err(error) => panic!("{scenario}: {error:?}"),
-        }
+    /// The log is read with a `Created ge` filter at `since`'s whole second.
+    #[tokio::test]
+    async fn the_log_is_filtered_at_the_whole_second() {
+        let bmc = with_log(
+            Fixture::new("Contoso", "Server", "1", "1"),
+            SYSTEM,
+            "EventLog",
+            &[],
+        )
+        .build()
+        .await;
+        let cx = bmc.cx().await;
+
+        restart_logged_since(
+            &cx,
+            RestartLog::System("EventLog"),
+            &["Reset"],
+            at("2026-11-19T01:00:00.700Z"),
+        )
+        .await
+        .expect("the log is readable");
+
+        let filters: Vec<String> = bmc
+            .requests()
+            .iter()
+            .filter_map(|request| query(request, "$filter"))
+            .collect();
+        assert_eq!(filters, ["Created ge '2026-11-19T01:00:00Z'"]);
     }
 
     /// The newest restart message created at or after `since`'s whole second
-    /// counts, whatever else the BMC returns for the `Created ge` filter at
-    /// that second; a BMC without the log cannot say.
+    /// counts, whatever else the BMC returns for the filter; a BMC without
+    /// the log cannot say.
     #[tokio::test]
     async fn the_newest_restart_message_since_the_whole_second_counts() {
         struct Case {
@@ -306,11 +317,9 @@ mod tests {
             /// The `Id` of the log service the BMC serves.
             id: &'static str,
             entries: &'static [(&'static str, &'static str)],
-            /// `None` for `Unsupported`.
-            expected: Option<Option<SystemTime>>,
+            expected: Result<Option<SystemTime>, PlatformError>,
         }
         const MESSAGES: &[&str] = &["Reset", "Restored"];
-        let since = at("2026-11-19T01:00:00.700Z");
         let cases = [
             Case {
                 scenario: "the newest of several restarts",
@@ -320,31 +329,31 @@ mod tests {
                     ("Restored", "2026-11-19T01:02:00Z"),
                     ("Fan replaced", "2026-11-19T01:05:00Z"),
                 ],
-                expected: Some(Some(at("2026-11-19T01:02:00Z"))),
+                expected: Ok(Some(at("2026-11-19T01:02:00Z"))),
             },
             Case {
                 scenario: "earlier in since's second",
                 id: "EventLog",
                 entries: &[("Reset", "2026-11-19T01:00:00.200Z")],
-                expected: Some(Some(at("2026-11-19T01:00:00.200Z"))),
+                expected: Ok(Some(at("2026-11-19T01:00:00.200Z"))),
             },
             Case {
                 scenario: "before since, though the BMC returned it",
                 id: "EventLog",
                 entries: &[("Reset", "2026-11-19T00:59:59Z")],
-                expected: Some(None),
+                expected: Ok(None),
             },
             Case {
                 scenario: "no restart message",
                 id: "EventLog",
                 entries: &[("Fan replaced", "2026-11-19T01:05:00Z")],
-                expected: Some(None),
+                expected: Ok(None),
             },
             Case {
                 scenario: "no such log service",
                 id: "AuditLog",
                 entries: &[("Reset", "2026-11-19T01:02:00Z")],
-                expected: None,
+                expected: Err(PlatformError::Unsupported),
             },
         ];
         for Case {
@@ -364,26 +373,15 @@ mod tests {
             .await;
             let cx = bmc.cx().await;
 
-            let result =
-                restart_logged_since(&cx, RestartLog::System("EventLog"), MESSAGES, since).await;
+            let result = restart_logged_since(
+                &cx,
+                RestartLog::System("EventLog"),
+                MESSAGES,
+                at("2026-11-19T01:00:00.700Z"),
+            )
+            .await;
 
-            assert_eq!(observed(result, scenario), expected, "{scenario}");
-            if expected.is_some() {
-                let filters: Vec<String> = bmc
-                    .requests()
-                    .iter()
-                    .filter(|request| {
-                        path(request).starts_with(&format!("{SYSTEM}/LogServices/EventLog/Entries"))
-                    })
-                    .filter_map(|request| {
-                        url::Url::parse(&request.uri)
-                            .ok()?
-                            .query_pairs()
-                            .find_map(|(key, value)| (key == "$filter").then(|| value.into_owned()))
-                    })
-                    .collect();
-                assert_eq!(filters, ["Created ge '2026-11-19T01:00:00Z'"], "{scenario}");
-            }
+            assert_eq!(result, expected, "{scenario}");
         }
     }
 
@@ -399,9 +397,9 @@ mod tests {
             /// The `Id` of the log service the BMC serves.
             id: &'static str,
             message: &'static str,
-            supported: bool,
+            expected: Result<Option<SystemTime>, PlatformError>,
         }
-        let restarted = "2026-11-19T01:02:00Z";
+        const RESTARTED: &str = "2026-11-19T01:02:00Z";
         let cases = [
             Case {
                 scenario: "HPE iLO",
@@ -409,7 +407,7 @@ mod tests {
                 owner: MANAGER,
                 id: "IEL",
                 message: "Server power restored.",
-                supported: true,
+                expected: Ok(Some(at(RESTARTED))),
             },
             Case {
                 scenario: "Lenovo XCC",
@@ -417,7 +415,7 @@ mod tests {
                 owner: SYSTEM,
                 id: "AuditLog",
                 message: "The server is restarted by chassis control command.",
-                supported: true,
+                expected: Ok(Some(at(RESTARTED))),
             },
             Case {
                 scenario: "BlueField",
@@ -425,7 +423,7 @@ mod tests {
                 owner: SYSTEM,
                 id: "EventLog",
                 message: "BMC IP Address Deleted",
-                supported: true,
+                expected: Ok(Some(at(RESTARTED))),
             },
             Case {
                 scenario: "BlueField-4",
@@ -433,7 +431,7 @@ mod tests {
                 owner: SYSTEM,
                 id: "EventLog",
                 message: "DPU Warm Reset",
-                supported: true,
+                expected: Ok(Some(at(RESTARTED))),
             },
             Case {
                 scenario: "GB200 and GB300",
@@ -441,7 +439,7 @@ mod tests {
                 owner: SYSTEM,
                 id: "EventLog",
                 message: "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service.",
-                supported: true,
+                expected: Ok(Some(at(RESTARTED))),
             },
             Case {
                 scenario: "standard Redfish",
@@ -449,7 +447,7 @@ mod tests {
                 owner: SYSTEM,
                 id: "EventLog",
                 message: "DPU Warm Reset",
-                supported: false,
+                expected: Err(PlatformError::Unsupported),
             },
         ];
         for Case {
@@ -458,14 +456,14 @@ mod tests {
             owner,
             id,
             message,
-            supported,
+            expected,
         } in cases
         {
             let bmc = with_log(
                 Fixture::new("Contoso", "Server", "1", "1"),
                 owner,
                 id,
-                &[(message, restarted)],
+                &[(message, RESTARTED)],
             )
             .build()
             .await;
@@ -475,8 +473,7 @@ mod tests {
                 .restarted_since(&cx, at("2026-11-19T01:00:00Z"))
                 .await;
 
-            let expected = supported.then(|| Some(at(restarted)));
-            assert_eq!(observed(result, scenario), expected, "{scenario}");
+            assert_eq!(result, expected, "{scenario}");
         }
     }
 }

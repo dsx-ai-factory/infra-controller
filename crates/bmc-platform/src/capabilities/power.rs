@@ -98,12 +98,11 @@ pub trait Power<B: Bmc>: Send + Sync {
             .await
     }
 
-    /// When the system last restarted at or after `since`, to the whole
-    /// second, as the BMC's log records it; `None` when the log records no
-    /// restart since then. Only the messages the platform logs for a restart
-    /// count, and only the entries the BMC returns in one response are read.
-    /// [`PlatformError::Unsupported`] on a platform whose log records no
-    /// restart.
+    /// When the system last restarted at or after `since`, compared to the
+    /// whole second, as the BMC reports it; `None` when it reports no restart
+    /// since then. A platform reading a paged source reads only its first
+    /// page, so `None` does not prove the system did not restart.
+    /// [`PlatformError::Unsupported`] on a platform that reports no restarts.
     async fn restarted_since(
         &self,
         cx: &OpCx<'_, B>,
