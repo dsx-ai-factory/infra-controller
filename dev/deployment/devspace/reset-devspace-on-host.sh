@@ -383,10 +383,12 @@ delete_kind_cluster() {
     log "Cleaning up kind cluster ${CLUSTER_NAME} and its kubeconfig entries"
     run_as_user kind delete cluster --name "${CLUSTER_NAME}"
     # k3s setup needs the default path to be absent. Remove only an empty
-    # regular file or the exact empty config kind writes after its last entry.
+    # regular file or the empty config kind writes, with or without preferences: {}.
     local config="${USER_HOME}/.kube/config"
     if [[ -f "${config}" && ! -L "${config}" ]] && {
-      [[ ! -s "${config}" ]] || cmp -s -- "${config}" <(printf 'apiVersion: v1\nkind: Config\n')
+      [[ ! -s "${config}" ]] ||
+        cmp -s -- "${config}" <(printf '%s\n' 'apiVersion: v1' 'kind: Config') ||
+        cmp -s -- "${config}" <(printf '%s\n' 'apiVersion: v1' 'kind: Config' 'preferences: {}')
     }; then
       run_as_user rm -f -- "${config}"
     fi

@@ -588,7 +588,8 @@ class PurgeTests(unittest.TestCase):
         cleanup = script[script.index("remove_user_state() {"):
                          script.index("\nremove_checkout() {")]
         other_config = "apiVersion: v1\nkind: Config\ncontexts:\n- name: other\n  context: {}\n"
-        for contents in ("", "apiVersion: v1\nkind: Config\n", other_config):
+        empty_config = "apiVersion: v1\nkind: Config\n"
+        for contents in ("", empty_config, empty_config + "preferences: {}\n", other_config):
             with self.subTest(contents=contents), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 home = root / "user home"
