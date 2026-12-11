@@ -330,9 +330,17 @@ assert_eq "smallest selector picks the sole disk" "/dev/vda" "$image_disk"
 
 mock_lsblk_scan=
 mock_lsblk_esp_disk=
+for image_disk in "" smallest; do
+	if ( find_bootdisk ) >/dev/null 2>&1; then
+		fail "bootdisk selection accepted an empty disk inventory"
+	fi
+	assert_log_contains "No disks detected or specified"
+done
+
+mock_lsblk_scan='/dev/mmcblk0 8589934592 disk'
 image_disk=
 if ( find_bootdisk ) >/dev/null 2>&1; then
-	fail "bootdisk selection accepted an empty disk inventory"
+	fail "bootdisk selection accepted an unsupported fallback disk"
 fi
 assert_log_contains "Boot drive not detected or specified"
 

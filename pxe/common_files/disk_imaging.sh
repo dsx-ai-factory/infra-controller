@@ -162,6 +162,10 @@ function find_efi_disk() {
 
 function find_bootdisk() {
 	disks=$(lsblk -bdnpo NAME,SIZE,TYPE | awk '$3 == "disk" { print $1, $2 }' | sort -k2,2n -k1,1V)
+	if [ -z "$disks" ]; then
+		echo "No disks detected or specified" | tee "$log_output"
+		return 1
+	fi
 	disk_names=$(echo "$disks" | awk 'NF { print $1 }' | sort -V)
 
 	if [ "$image_disk" == "smallest" ]; then
@@ -1622,7 +1626,7 @@ function main() {
 		fi
 	fi
 	if [ -z "$image_disk" -o "$image_disk" == "smallest" ]; then
-		find_bootdisk
+		find_bootdisk || return 1
 	fi
 	resolved_image_disk=$(readlink -e -- "$image_disk")
 	if [ -z "$resolved_image_disk" ] || [ ! -b "$resolved_image_disk" ]; then
