@@ -496,6 +496,25 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
         .await
         .unwrap_err();
     assert_eq!(wrong.code(), Code::FailedPrecondition);
+    assert!(
+        wrong.message().contains(&legacy.id.unwrap().to_string()),
+        "{wrong}"
+    );
+    for (subnets, prefixes) in [
+        (vec![direct.id.unwrap(); 2], vec![]),
+        (vec![], vec![legacy.id.unwrap(); 2]),
+    ] {
+        let mut duplicate = import("legacy-owner");
+        duplicate.grants[0].existing_subnet_ids = subnets;
+        duplicate.grants[0].existing_vpc_prefix_ids = prefixes;
+        let err = api
+            .import_provider_ip_allocations(Request::new(pb::ImportProviderIpAllocationsRequest {
+                allocations: vec![duplicate],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+    }
     let parent = import("other-owner");
     let parent_id = parent.grants[0].id.clone().unwrap();
     let mut leaf = allocation(
