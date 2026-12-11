@@ -111,10 +111,28 @@ pub struct DomainProfile {
     pub firmware_object: Option<RackFirmwareObjectConfig>,
 }
 
+impl DomainProfile {
+    /// Returns a copy that is safe to log or show to operators. Firmware URLs
+    /// lose any credentials they carry.
+    pub fn redacted(&self) -> Self {
+        Self {
+            firmware_object: self
+                .firmware_object
+                .as_ref()
+                .map(RackFirmwareObjectConfig::redacted),
+            ..self.clone()
+        }
+    }
+}
+
 /// DomainProfileConfig contains all known Domain Profiles, keyed by profile id.
+///
+/// The section is a transparent map rather than a flattened field. Figment
+/// keeps the profile key in the path of an unknown-field error only for a map,
+/// and the loader needs that key to apply the unknown-field policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct DomainProfileConfig {
-    #[serde(default, flatten)]
     pub domain_profiles: HashMap<String, DomainProfile>,
 }
 
@@ -309,5 +327,48 @@ count = 9
             };
             assert_eq!(config.validate().err().as_deref(), expect, "{scenario}");
         }
+    }
+
+    #[test]
+    fn redacted_strips_firmware_url_credentials_and_keeps_the_rest() {
+        let profile: DomainProfile = toml::from_str(
+            r#"
+topology = "gb200_nvl72r1_c2g4_topology"
+[members.compute]
+count = 18
+[members.switch]
+count = 9
+[firmware_object]
+url = "https://user:private-password@example.com/sot.json?private-token#private-fragment"
+access_token_credential = "firmware-token"
+fetch_timeout = "45s"
+"#,
+        )
+        .unwrap();
+
+        let redacted = profile.redacted();
+        let firmware = redacted.firmware_object.as_ref().unwrap();
+        assert_eq!(firmware.url.as_str(), "https://example.com/sot.json");
+        assert!(!format!("{redacted:?}").contains("private-"));
+        // Everything except the URL is retained, and the source is untouched.
+        let original = profile.firmware_object.as_ref().unwrap();
+        assert_eq!(
+            firmware.access_token_credential,
+            original.access_token_credential
+        );
+        assert_eq!(firmware.fetch_timeout, original.fetch_timeout);
+        assert_eq!(redacted.members, profile.members);
+        assert!(original.url.as_str().contains("private-password"));
+    }
+
+    #[test]
+    fn redacted_replaces_a_url_without_an_authority() {
+        // Without a host, "user:password" parses as a scheme and path.
+        let firmware: RackFirmwareObjectConfig =
+            toml::from_str(r#"url = "user:private-password""#).unwrap();
+
+        let redacted = firmware.redacted();
+        assert_eq!(redacted.url.as_str(), "about:invalid-firmware-url");
+        assert!(!format!("{redacted:?}").contains("private-"));
     }
 }

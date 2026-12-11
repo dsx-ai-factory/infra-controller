@@ -912,6 +912,130 @@ count = 16
         Ok(())
     }
 
+    /// Unknown Domain Profile fields follow the configured policy at every depth: the
+    /// loader warns and drops them by default and rejects them when strict.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn domain_profile_unknown_fields_follow_the_configured_policy() {
+        // Each argument adds one line to the table named by its position.
+        fn profile(profile: &str, members: &str, switch: &str) -> String {
+            format!(
+                "[domain_profiles.NVL72]\ntopology = \"gb200_nvl72r1_c2g4_topology\"\n{profile}\n\
+                 [domain_profiles.NVL72.members]\n{members}\n\
+                 [domain_profiles.NVL72.members.compute]\ncount = 18\n\
+                 [domain_profiles.NVL72.members.switch]\ncount = 9\n{switch}\n"
+            )
+        }
+        let strict = |profile: String| format!("deny_unknown_fields = true\n{profile}");
+
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!(
+                            "{}\n{settings}\n",
+                            include_str!("test_data/min_config.toml")
+                        ),
+                    )
+                    .unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| {
+                            let profile = config.domain_profiles.get("NVL72").unwrap();
+                            (profile.members.compute.count, profile.members.switch.count)
+                        })
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "domain profile unknown fields" {
+                    // The loader warns about a typo and drops it; the rest loads.
+                    &profile("", "", "") => Yields((18, 9)),
+                    &profile("extra = 1", "", "") => Yields((18, 9)),
+                    &profile("", "extra = 1", "") => Yields((18, 9)),
+                    &profile("", "", "extra = 1") => Yields((18, 9)),
+                    // Strict configuration names the full path, including the profile key.
+                    &strict(profile("extra = 1", "", ""))
+                        => FailsWith(
+                            "failed to load configuration files: unknown configuration fields: domain_profiles.NVL72.extra (config.toml)".to_string(),
+                        ),
+                    &strict(profile("", "extra = 1", ""))
+                        => FailsWith(
+                            "failed to load configuration files: unknown configuration fields: domain_profiles.NVL72.members.extra (config.toml)".to_string(),
+                        ),
+                    &strict(profile("", "", "extra = 1"))
+                        => FailsWith(
+                            "failed to load configuration files: unknown configuration fields: domain_profiles.NVL72.members.switch.extra (config.toml)".to_string(),
+                        ),
+                }
+            );
+            Ok(())
+        })
+    }
+
+    /// Unknown Rack Profile fields follow the configured policy at every depth: the
+    /// loader warns and drops them by default and rejects them when strict.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn rack_profile_unknown_fields_follow_the_configured_policy() {
+        // Each argument adds one line to the table named by its position.
+        fn profile(profile: &str, capabilities: &str, compute: &str) -> String {
+            format!(
+                "[rack_profiles.NVL72]\nproduct_family = \"gb200\"\n{profile}\n\
+                 [rack_profiles.NVL72.rack_capabilities]\n{capabilities}\n\
+                 [rack_profiles.NVL72.rack_capabilities.compute]\ncount = 18\n{compute}\n\
+                 [rack_profiles.NVL72.rack_capabilities.switch]\ncount = 9\n\
+                 [rack_profiles.NVL72.rack_capabilities.power_shelf]\ncount = 8\n"
+            )
+        }
+        let strict = |profile: String| format!("deny_unknown_fields = true\n{profile}");
+
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!(
+                            "{}\n{settings}\n",
+                            include_str!("test_data/min_config.toml")
+                        ),
+                    )
+                    .unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| {
+                            config
+                                .rack_profiles
+                                .get("NVL72")
+                                .unwrap()
+                                .rack_capabilities
+                                .compute
+                                .count
+                        })
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "rack profile unknown fields" {
+                    // The loader warns about a typo and drops it; the rest loads.
+                    &profile("", "", "") => Yields(18),
+                    &profile("extra = 1", "", "") => Yields(18),
+                    &profile("", "extra = 1", "") => Yields(18),
+                    &profile("", "", "extra = 1") => Yields(18),
+                    // Strict configuration names the full path, including the profile key.
+                    &strict(profile("extra = 1", "", ""))
+                        => FailsWith(
+                            "failed to load configuration files: unknown configuration fields: rack_profiles.NVL72.extra (config.toml)".to_string(),
+                        ),
+                    &strict(profile("", "extra = 1", ""))
+                        => FailsWith(
+                            "failed to load configuration files: unknown configuration fields: rack_profiles.NVL72.rack_capabilities.extra (config.toml)".to_string(),
+                        ),
+                    &strict(profile("", "", "extra = 1"))
+                        => FailsWith(
+                            "failed to load configuration files: unknown configuration fields: rack_profiles.NVL72.rack_capabilities.compute.extra (config.toml)".to_string(),
+                        ),
+                }
+            );
+            Ok(())
+        })
+    }
+
     /// Loads downloader limits through the startup configuration path, including
     /// omission defaults, and rejects invalid limits before activating Core.
     #[test]
