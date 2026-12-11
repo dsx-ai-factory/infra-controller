@@ -152,19 +152,14 @@ async fn select_granted_prefix(
     vpc: Option<VpcId>,
 ) -> CarbideResult<rpc::NetworkPrefix> {
     let vpc = vpc.ok_or(CarbideError::MissingArgument("vpc_id"))?;
-    let (network, _) = db::provider_ip_block::select_for_vpc(
+    let (prefix, _) = db::provider_ip_block::select_for_vpc(
         txn,
         grant.id,
         vpc,
-        model::provider_ip_block::PrefixSelection::Length(grant.length),
+        db::provider_ip_block::GrantPrefixSelection::Ipv4Subnet(grant.length),
     )
     .await?;
-    let IpNetwork::V4(prefix) = network else {
-        return Err(CarbideError::InvalidArgument(
-            "a provider Subnet requires an IPv4 grant".into(),
-        ));
-    };
-    let gateway = prefix.nth(1).ok_or_else(|| {
+    let gateway = prefix.iter().nth(1).ok_or_else(|| {
         CarbideError::InvalidArgument("Subnet prefix has no gateway address".into())
     })?;
     Ok(rpc::NetworkPrefix {

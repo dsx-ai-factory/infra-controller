@@ -319,8 +319,13 @@ pub(super) async fn create_with_grant(
         let vpc = request
             .vpc_id
             .ok_or(CarbideError::MissingArgument("vpc_id"))?;
-        let (prefix, site_prefix) =
-            ::db::provider_ip_block::select_for_vpc(&mut txn, id, vpc, selection).await?;
+        let (prefix, site_prefix) = ::db::provider_ip_block::select_for_vpc(
+            &mut txn,
+            id,
+            vpc,
+            ::db::provider_ip_block::GrantPrefixSelection::Prefix(selection),
+        )
+        .await?;
         request.config = Some(rpc::VpcPrefixConfig {
             prefix: prefix.to_string(),
         });
