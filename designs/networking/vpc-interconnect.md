@@ -67,25 +67,22 @@ Out of scope for v1: IPv6 (open question 4), VPN tunnels over the internet, laye
 The same figure appears in all three edge-service designs for [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988). This document covers the border pair.
 
 ```mermaid
-flowchart LR
-    subgraph hosts["Tenant hosts"]
-        web["web-1, web-2, web-3"]
-        db["db-1"]
-        bastion["bastion-1"]
-    end
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+flowchart TB
+    hosts["Tenant hosts<br/>bastion-1, db-1, web-1 to web-3"]
     dpu["Each host's own DPU<br/>public IPs, egress, load-balancer listeners<br/>(public IP and load-balancer designs)"]
+    edge["Edge pair, optional<br/>shared NAT gateway, with its own<br/>leaf link (load-balancer design)"]
     leaf["Leaf internet VRF<br/>same configuration on every tray port"]
     border["Border pair<br/>interconnect VRFs (this document)"]
-    edge["Edge pair, optional<br/>shared NAT gateway (load-balancer design)"]
     inet(("Internet"))
     office["Customer router"]
     hosts --> dpu
     dpu -->|"VLAN sub-interfaces, eBGP"| leaf
-    leaf --> border --> inet
-    border <-->|"eBGP"| office
-    dpu <-->|"EVPN"| border
     dpu <-->|"EVPN"| edge
-    edge --> leaf
+    dpu <-->|"EVPN"| border
+    leaf --> border
+    border --> inet
+    border <-->|"eBGP"| office
     classDef focus stroke-width:3px
     class border focus
 ```
@@ -93,17 +90,18 @@ flowchart LR
 ### 2.2 Today and With This Design
 
 ```mermaid
-flowchart LR
-    subgraph today["Today"]
-        t1["Network team<br/>builds a border VRF by hand<br/>and picks a route target"] --> t2["Border pair"]
-        t3["Operator<br/>adds that target to a<br/>routing profile"] --> t4["DPUs of VPC prod"]
-        t2 <-->|"EVPN, target chosen by hand"| t4
-    end
+%%{init: {"flowchart": {"wrappingWidth": 190}}}%%
+flowchart TB
     subgraph proposed["With this design"]
-        p1["Tenant<br/>creates an attachment"] --> p2["NICo Core<br/>vets it, allocates a VNI and /31s"]
+        p1["Tenant creates an attachment"] --> p2["NICo Core vets it, allocates a VNI and /31s"]
         p2 -->|"provider contract"| p3["Border pair"]
         p2 -->|"network config"| p4["DPUs of VPC prod"]
-        p3 <-->|"EVPN, targets derived from the VNI"| p4
+        p3 <-->|"EVPN, targets from the VNI"| p4
+    end
+    subgraph today["Today"]
+        t1["Network team builds a border VRF by hand, picks a route target"] --> t2["Border pair"]
+        t3["Operator adds that target to a routing profile"] --> t4["DPUs of VPC prod"]
+        t2 <-->|"EVPN, target chosen by hand"| t4
     end
 ```
 
@@ -123,18 +121,19 @@ All three designs use one tenant, `acme`:
 Each attachment comes down to two route targets:
 
 ```mermaid
-flowchart LR
+%%{init: {"flowchart": {"wrappingWidth": 280}}}%%
+flowchart TB
+    cust["acme's office router<br/>AS 65010, 172.16.0.0/16"]
     subgraph fabric["EVPN fabric"]
+        vrf["Border VRF for acme-office<br/>VNI 4100012<br/>import 64512:2024501<br/>export 64512:4100012"]
         dpuA["DPUs of VPC prod<br/>VNI 2024501<br/>export 64512:2024501<br/>import 64512:4100012"]
         dpuB["DPUs of VPC analytics, peered<br/>VNI 2024502<br/>import 64512:2024501"]
-        vrf["Border VRF for acme-office<br/>VNI 4100012<br/>import 64512:2024501<br/>export 64512:4100012"]
     end
-    cust["acme's office router<br/>AS 65010, 172.16.0.0/16"]
-    dpuA -->|"10.20.0.0/16 routes<br/>RT 64512:2024501"| vrf
-    vrf -->|"172.16.0.0/16<br/>RT 64512:4100012"| dpuA
-    dpuA -->|"prod's own routes, as peering does today"| dpuB
-    vrf -->|"advertises 10.20.0.0/16"| cust
     cust -->|"announces 172.16.0.0/16"| vrf
+    vrf -->|"advertises 10.20.0.0/16"| cust
+    vrf -->|"172.16.0.0/16<br/>RT 64512:4100012"| dpuA
+    dpuA -->|"10.20.0.0/16 routes<br/>RT 64512:2024501"| vrf
+    dpuA -->|"prod's own routes,<br/>as peering does today"| dpuB
 ```
 
 - The border VRF imports prod's native route target, so it learns prod's own routes and nothing else. Routes from `analytics` carry its native target, which the border VRF does not import.
@@ -389,27 +388,27 @@ The two halves of an attachment converge separately, and its state waits for bot
 **DPUs.** When an attachment is created, Core advances the network config version of every host that carries the VPC, in the same transaction, with `try_update_network_config`. VPC peering deletion does the same. The attachment controller then waits until each of those hosts reports the host's current network config version, the same equality check the peering controller makes, with the attachment VNI in `imported_vnis`. Like the peering controller, it reads the hosts again on every pass, so a host that joins the VPC in the meantime is waited for too. An instance created later gets the import with the rest of its network config.
 
 ```mermaid
+%%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
 sequenceDiagram
     participant T as Tenant
     participant C as NICo Core
-    participant M as Interconnect manager
-    participant P as Provider
-    participant B as Border routers
-    participant D as DPUs of VPC prod
+    participant D as DPUs of prod
+    participant M as Interconnect<br/>manager
+    participant P as Provider and<br/>border routers
     T->>C: create attachment
-    C->>C: vet, allocate VNI 4100012 and two /31s, advance prod's hosts
+    C->>C: vet, allocate VNI<br/>4100012 and two /31s,<br/>advance hosts
     C-->>T: Pending
-    D->>C: fetch network config, import 64512:4100012
-    D->>C: report imported_vnis includes 4100012
-    M->>P: EnsureAttachment(spec, request id)
-    P->>B: VRF, sub-interfaces, BGP, route targets
+    D->>C: fetch config (import<br/>64512:4100012)
+    D->>C: imported_vnis<br/>includes 4100012
+    M->>P: EnsureAttachment<br/>(spec, request id)
+    Note over P: border VRF, BGP,<br/>route targets
     M->>P: ListAttachments
-    P-->>M: both legs configured, BGP Active
+    P-->>M: legs configured,<br/>BGP Active
     C->>C: Ready
-    Note over B: customer configures its side
-    B-->>D: 172.16.0.0/16 under 64512:4100012
+    Note over P: customer<br/>configures its side
+    P-->>D: 172.16.0.0/16 under 64512:4100012
     M->>P: ListAttachments
-    P-->>M: both legs Established, 1 prefix accepted
+    P-->>M: legs Established,<br/>1 prefix accepted
 ```
 
 ```mermaid
