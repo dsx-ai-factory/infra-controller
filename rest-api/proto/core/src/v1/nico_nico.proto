@@ -7119,7 +7119,13 @@ message PxeInstructions {
   // env var URLs, allowing external hosts to reach services via an
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 2;
+  // PXE service URL for boot script rendering. nico-api supplies an applicable
+  // external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
+  // If this field is absent, nico-pxe uses its CARBIDE_PXE_URL fallback.
   optional string pxe_url_override = 3;
+  // Static artifact URL override for external clients.
+  // When present, this field takes precedence over CARBIDE_STATIC_PXE_URL and
+  // DHCP discovery for artifact downloads.
   optional string static_pxe_url_override = 4;
 }
 
@@ -7186,6 +7192,9 @@ message CloudInitInstructions {
   // env var URLs, allowing external hosts to reach services via an
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 4;
+  // PXE service URL for generated cloud-init resource links. nico-api supplies
+  // an applicable external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
+  // If this field is absent, nico-pxe uses its CARBIDE_PXE_URL fallback.
   optional string pxe_url_override = 5;
   // MAC addresses of the host NICs behind the instance's physical
   // interfaces, in instance interface order, without duplicates. Virtual
