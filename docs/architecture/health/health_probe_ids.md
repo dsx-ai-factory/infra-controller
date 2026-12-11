@@ -265,8 +265,8 @@ connection error.
 
 ### `NmxtUnreachable`
 
-The NMX-T telemetry listener on a primary switch did not accept a TCP
-connection on `nvlink_config.switch_reachability.nmx_t_port` (default `9352`).
+The NMX-T management listener on a primary switch did not accept a TCP
+connection on `nvlink_config.switch_reachability.nmx_t_port` (default `9351`).
 Only switches marked `is_primary` host NMX-T, so other switches never receive
 this alert, and a primary that is demoted has the alert removed on the next
 pass while its `SwitchUnreachable` checks continue. The alert's `target` is
