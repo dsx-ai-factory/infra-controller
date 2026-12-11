@@ -40,15 +40,8 @@ func (v *DhcpOptionSetStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := DhcpOptionSetStatus(value)
-	for _, existing := range AllowedDhcpOptionSetStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid DhcpOptionSetStatus", value)
+	*v = DhcpOptionSetStatus(value)
+	return nil
 }
 
 // NewDhcpOptionSetStatusFromValue returns a pointer to a valid DhcpOptionSetStatus

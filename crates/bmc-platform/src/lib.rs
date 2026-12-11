@@ -44,7 +44,7 @@ pub use capabilities::{
     ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError, Power,
     RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus,
 };
-pub use error::{AuthError, PlatformError};
+pub use error::{AuthError, PlatformError, UnreachableCause};
 pub use identity::{
     ChassisIdentity, FirmwareInventoryIdentity, ManagerIdentity, PlatformIdentity,
     ServiceRootIdentity, SystemIdentity,
@@ -55,6 +55,8 @@ pub use matcher::{
 };
 /// The Redfish power types the [`Power`] capability reads and requests.
 pub use nv_redfish::resource::{PowerState, ResetType};
+/// Standard Redfish Task schema types returned by task inspection operations.
+pub use nv_redfish::schema::task::{Task, TaskState};
 pub use operation::{
     Cancellation, DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
 };

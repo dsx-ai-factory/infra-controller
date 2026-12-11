@@ -84,10 +84,12 @@ impl BorrowckShim {
             // Check locals defined in the closure
             TxnHeldAcrossAwait::default().check_closure_locals(tcx, closure);
 
-            if matches!(coroutine_source, CoroutineSource::Block) {
-                // For explicit async blocks, check any "upvars" (locals defined in the
-                // parent scope and referenced inside the closure.) This requires distinct logic
-                // and so is a separate function.
+            if matches!(
+                coroutine_source,
+                CoroutineSource::Block | CoroutineSource::Closure
+            ) {
+                // An async block can capture a transaction. A native async closure also
+                // captures its arguments in the future it returns to its caller.
                 TxnHeldAcrossAwait::default().check_closure_upvars(tcx, closure);
             }
         }

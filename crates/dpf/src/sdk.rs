@@ -127,7 +127,7 @@ use crate::types::{
     HostDpfSnapshot, InitDpfResourcesConfig, MAX_BLUEFIELD_VFS_PER_PF, OTEL_COLLECTOR_SERVICE_NAME,
     PF_TOTAL_SF_BF4_ASTRA_FUDGE, SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL,
     SERVICE_VPC_CHAIN_SELECTOR_VERSION_ANNOTATION, ServiceConfigPortProtocol, ServiceDefinition,
-    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion,
+    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion, latest_condition,
 };
 #[cfg(test)]
 use crate::types::{DEFAULT_PF_TOTAL_SF_RESERVED, InitDpfResourcesConfigBuilder};
@@ -3943,6 +3943,7 @@ impl DpuPhaseObservation {
         if dpu.metadata.deletion_timestamp.is_some() {
             return Ok(Self {
                 phase: DpuPhase::Deleting,
+                latest_condition: None,
                 failure: None,
             });
         }
@@ -3956,6 +3957,7 @@ impl DpuPhaseObservation {
             .clone()
             .ok_or_else(|| DpfError::InvalidState(format!("DPU {cr_name} has no status phase")))?;
         let phase = DpuPhase::from(phase);
+        let latest_condition = latest_condition(&status);
         let failure = (phase == DpuPhase::Error).then(|| DpuFailureObservation {
             name: dpu.metadata.name,
             namespace: dpu.metadata.namespace,
@@ -3973,7 +3975,11 @@ impl DpuPhaseObservation {
             blue_field_software: dpu.spec.blue_field_software,
             status,
         });
-        Ok(Self { phase, failure })
+        Ok(Self {
+            phase,
+            latest_condition,
+            failure,
+        })
     }
 }
 

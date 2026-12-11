@@ -179,17 +179,30 @@ func (o MachineBMCInfo) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineBMCInfo) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varMachineBMCInfo := _MachineBMCInfo{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineBMCInfo)
 
 	if err != nil {
 		return err
+	}
+
+	*o = MachineBMCInfo(varMachineBMCInfo)
+
+	return err
+}
+
+func (o *MachineBMCInfo) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineBMCInfo")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -211,17 +224,13 @@ func (o *MachineBMCInfo) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varMachineBMCInfo := _MachineBMCInfo{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineBMCInfo)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineBMCInfo)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineBMCInfo(varMachineBMCInfo)
-
-	return err
+	return nil
 }
 
 type NullableMachineBMCInfo struct {

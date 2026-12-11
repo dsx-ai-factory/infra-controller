@@ -60,17 +60,6 @@ fn parse(args: &[&str]) -> Result<Cmd, clap::Error> {
 fn required_arguments_are_validated_before_dispatch() {
     for (args, expected) in [
         (
-            vec![
-                "add",
-                "group-01",
-                "NVLINK_V6",
-                "topology",
-                "--rack",
-                r#"{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01"}]}"#,
-            ],
-            clap::error::ErrorKind::ValueValidation,
-        ),
-        (
             vec!["update", "group-01"],
             clap::error::ErrorKind::MissingRequiredArgument,
         ),
@@ -144,7 +133,7 @@ fn populated_group() -> forge::ExpectedRackGroup {
 async fn writes_dispatch_expected_rpc_payloads() {
     let attributes = [
         "--rack",
-        r#"{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","position":0}]}"#,
+        r#"{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01"}]}"#,
         "--rack",
         r#"{"rack_id":"rack-02","members":[]}"#,
         "--meta-name",
@@ -154,6 +143,8 @@ async fn writes_dispatch_expected_rpc_payloads() {
         "--label",
         "location.datacenter:JHB01",
     ];
+    let mut unpositioned = populated_group();
+    unpositioned.racks[0].members[0].position = None;
     for (args, method, expected) in [
         (
             ["add", "nvl5-gp1-jhb01", "NVLINK_V6", "gb200_nvl72r1_c2g4"]
@@ -161,7 +152,7 @@ async fn writes_dispatch_expected_rpc_payloads() {
                 .chain(attributes)
                 .collect::<Vec<_>>(),
             "AddExpectedRackGroup",
-            populated_group(),
+            unpositioned.clone(),
         ),
         (
             [
@@ -176,7 +167,7 @@ async fn writes_dispatch_expected_rpc_payloads() {
             .chain(attributes)
             .collect(),
             "UpdateExpectedRackGroup",
-            populated_group(),
+            unpositioned,
         ),
         (
             vec![
@@ -461,6 +452,14 @@ async fn json_export_round_trips_and_count_guard_prevents_replace() {
             r#"{"expected_rack_groups":[],"expected_rack_group_count":1}"#.into(),
             None,
         ),
+        (
+            r#"{"expected_rack_groups":[{"rack_group_id":"group","protocol":"NVLINK_V6","topology":"topology","racks":[{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","postion":19}]}]}]}"#.into(),
+            None,
+        ),
+        (
+            r#"{"expected_rack_groups":[{"rack_group_id":"group","protocol":"NVLINK_V6","topology":"topology","racks":[{"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","cartridge_index":7}]}]}]}"#.into(),
+            None,
+        ),
     ] {
         std::fs::write(&path, json).unwrap();
         let (result, _, calls) = dispatch(
@@ -486,6 +485,26 @@ async fn json_export_round_trips_and_count_guard_prevents_replace() {
         }
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rack_argument_rejects_unknown_member_keys() {
+    let member = |extra: &str| {
+        format!(
+            r#"{{"rack_id":"rack-01","members":[{{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01"{extra}}}]}}"#
+        )
+    };
+    for (extra, accepted) in [
+        ("", true),
+        (r#","position":0"#, true),
+        (r#","position":null"#, true),
+        (r#","postion":19"#, false),
+        (r#","cartridge_index":7"#, false),
+    ] {
+        let rack = member(extra);
+        let result = parse(&["add", "group-01", "NVLINK_V6", "topology", "--rack", &rack]);
+        assert_eq!(result.is_ok(), accepted, "{extra}");
+    }
 }
 
 async fn dispatch(

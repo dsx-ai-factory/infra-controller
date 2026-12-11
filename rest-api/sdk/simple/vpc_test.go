@@ -4,7 +4,6 @@
 package simple
 
 import (
-	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,12 +12,11 @@ import (
 
 func TestClient_GetVpc(t *testing.T) {
 	tests := []struct {
-		name    string
-		body    string
-		siteID  string
-		labels  map[string]string
-		status  string
-		wantErr bool
+		name   string
+		body   string
+		siteID string
+		labels map[string]string
+		status string
 	}{
 		{
 			name:   "returns site, labels and status",
@@ -28,21 +26,14 @@ func TestClient_GetVpc(t *testing.T) {
 			status: "Deleting",
 		},
 		{
-			name:    "returns error when response misses required fields",
-			body:    `{}`,
-			wantErr: true,
+			name: "omitted metadata from partial response",
+			body: `{}`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := newJSONResponseClient(t, tt.body)
 			vpc, apiErr := client.GetVpc(t.Context(), "vpc-1")
-			if tt.wantErr {
-				require.NotNil(t, apiErr)
-				assert.Equal(t, http.StatusOK, apiErr.Code)
-				assert.Nil(t, vpc)
-				return
-			}
 			require.Nil(t, apiErr)
 			require.NotNil(t, vpc)
 			assert.Equal(t, tt.siteID, vpc.SiteID)

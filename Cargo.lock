@@ -809,6 +809,7 @@ dependencies = [
  "nv-redfish 0.23.1",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1526,6 +1527,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",
@@ -3897,6 +3899,7 @@ name = "carbide-spdm-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bmc-backend",
  "bmc-platform",
  "carbide-api-db",
@@ -8428,10 +8431,12 @@ dependencies = [
  "async-trait",
  "base64",
  "carbide-instrument",
+ "carbide-test-support",
  "clap",
  "fmt",
  "jsonwebtoken",
  "mockito",
+ "rcgen",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",

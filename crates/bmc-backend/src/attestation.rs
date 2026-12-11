@@ -27,7 +27,6 @@ use libredfish::model::component_integrity::{
     CaCertificate as LibredfishCaCertificate, ComponentIntegrity as LibredfishComponentIntegrity,
     Evidence as LibredfishEvidence,
 };
-use libredfish::model::software_inventory::SoftwareInventory as LibredfishSoftwareInventory;
 use libredfish::model::task::{Task as LibredfishTask, TaskState as LibredfishTaskState};
 use nv_redfish::component_integrity::SpdmGetSignedMeasurementsResponse;
 use nv_redfish::schema::certificate::Certificate;
@@ -38,8 +37,8 @@ use nv_redfish::schema::task::TaskState;
 use serde_json::{Value, json};
 
 use crate::BackendBmc;
-use crate::convert::platform_error;
-use crate::status::{redfish_task, redfish_task_id};
+use crate::convert::{platform_error, software_inventory_from_libredfish};
+use crate::status::redfish_task;
 
 impl BackendBmc {
     /// See [`bmc_runtime::ConnectedBmc::attestation`].
@@ -207,7 +206,9 @@ impl BackendAttestation<'_> {
     ) -> Result<BackendEvidenceProgress, PlatformError> {
         match self {
             Self::Libredfish(client) => {
-                let task_id = redfish_task_id(pending).ok_or(PlatformError::Unsupported)?;
+                let task_id = pending
+                    .redfish_task_id()
+                    .ok_or(PlatformError::Unsupported)?;
                 let task = client.get_task(&task_id).await.map_err(platform_error)?;
                 if matches!(task.task_state, Some(LibredfishTaskState::Completed)) {
                     let Some(url) = evidence_target else {
@@ -317,30 +318,6 @@ fn component_integrity_from_libredfish(
         .map(Arc::new)
         .map_err(|error| PlatformError::InvalidResponse {
             message: format!("failed to convert libredfish ComponentIntegrity {id}: {error}"),
-        })
-}
-
-fn software_inventory_from_libredfish(
-    inventory: LibredfishSoftwareInventory,
-) -> Result<Arc<SoftwareInventory>, PlatformError> {
-    let odata_id = if inventory.odata.odata_id.is_empty() {
-        format!(
-            "/redfish/v1/UpdateService/FirmwareInventory/{}",
-            inventory.id
-        )
-    } else {
-        inventory.odata.odata_id
-    };
-    let value = json!({
-        "@odata.id": odata_id,
-        "Id": inventory.id,
-        "Name": inventory.id,
-        "Version": inventory.version,
-    });
-    serde_json::from_value::<SoftwareInventory>(value)
-        .map(Arc::new)
-        .map_err(|error| PlatformError::InvalidResponse {
-            message: format!("failed to convert libredfish SoftwareInventory: {error}"),
         })
 }
 
@@ -475,24 +452,6 @@ mod tests {
                 .as_ref()
                 .and_then(|spdm| spdm.slot_id.flatten()),
             Some(0)
-        );
-    }
-
-    #[test]
-    fn converts_libredfish_software_inventory() {
-        let inventory: LibredfishSoftwareInventory = serde_json::from_value(json!({
-            "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_GPU_0",
-            "@odata.type": "#SoftwareInventory.v1_4_0.SoftwareInventory",
-            "Id": "HGX_FW_GPU_0",
-            "Version": "96.00.89.00.01",
-        }))
-        .expect("libredfish SoftwareInventory");
-
-        let converted = software_inventory_from_libredfish(inventory).expect("converted");
-        assert_eq!(converted.id, "HGX_FW_GPU_0");
-        assert_eq!(
-            converted.version.as_ref().and_then(Option::as_deref),
-            Some("96.00.89.00.01")
         );
     }
 

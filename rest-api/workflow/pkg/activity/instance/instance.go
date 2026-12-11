@@ -1111,14 +1111,15 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			desdMap[desvID] = &curDesd
 		}
 
-		if controllerInstance.Config.DpuExtensionServices != nil && controllerInstance.Status.DpuExtensionServices != nil {
-			configuredDeployments := map[string]bool{}
-			for _, serviceConfig := range controllerInstance.Config.DpuExtensionServices.ServiceConfigs {
+		// Core omits active service config while terminating deployments still report status.
+		if controllerInstance.Status.DpuExtensionServices != nil {
+			configuredDeployments := map[string]*corev1.InstanceDpuExtensionServiceConfig{}
+			for _, serviceConfig := range controllerInstance.GetConfig().GetDpuExtensionServices().GetServiceConfigs() {
 				if serviceConfig == nil {
 					continue
 				}
 				key := fmt.Sprintf("%s-%s", serviceConfig.ServiceId, serviceConfig.Version)
-				configuredDeployments[key] = true
+				configuredDeployments[key] = serviceConfig
 			}
 
 			for _, desdStatus := range controllerInstance.Status.DpuExtensionServices.DpuExtensionServices {
@@ -1132,6 +1133,11 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					// A reported deployment remains present even if a newer Core version
 					// introduces a status REST does not understand yet.
 					controllerDesdMap[desvID] = desd
+
+					// Preserve recent deployment writes until a later inventory cycle.
+					if site.IsTimeWithinStaleInventoryThreshold(desd.Updated) {
+						continue
+					}
 				}
 
 				reportedStatus, recoverable := dpuExtensionServiceDeploymentStatusFromSite(desdStatus.DeploymentStatus)
@@ -1142,8 +1148,17 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 
+				serviceConfig := configuredDeployments[desvID]
+				var serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
+				if serviceConfig != nil {
+					serviceVpcIDs.FromProto(serviceConfig.ServiceVpcIds)
+				} else if exists {
+					// Keep the selection until cleanup removes the terminating deployment's status.
+					serviceVpcIDs = desd.ServiceVpcIDs
+				}
+
 				if !exists {
-					if !configuredDeployments[desvID] {
+					if serviceConfig == nil {
 						slogger.Warn().Str("DPU Extension Service Deployment ID", desvID).
 							Msg("DPU Extension Service Deployment is absent from desired Instance configuration, skipping recovery")
 						continue
@@ -1154,7 +1169,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						continue
 					}
 
-					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, site, instance, desdStatus, reportedStatus)
+					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
 					if serr != nil {
 						slogger.Error().Err(serr).Str("DPU Extension Service Deployment ID", desvID).
 							Msg("failed to recover DPU Extension Service Deployment from Site inventory")
@@ -1170,13 +1185,14 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 				controllerDesdMap[desvID] = desd
 
-				if reportedStatus == desd.Status {
+				if reportedStatus == desd.Status && slices.Equal(serviceVpcIDs, desd.ServiceVpcIDs) {
 					continue
 				}
 
 				_, serr := desdDAO.Update(ctx, nil, cdbm.DpuExtensionServiceDeploymentUpdateInput{
 					DpuExtensionServiceDeploymentID: desd.ID,
 					Status:                          &reportedStatus,
+					ServiceVpcIDs:                   &serviceVpcIDs,
 				})
 				if serr != nil {
 					logger.Error().Err(serr).Str("DPU Extension Service Deployment ID", desd.ID.String()).Msg("failed to update DPU Extension Service Deployment in DB")
@@ -1549,6 +1565,7 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 	instance *cdbm.Instance,
 	reported *corev1.InstanceDpuExtensionServiceStatus,
 	status string,
+	serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs,
 ) (*cdbm.DpuExtensionServiceDeployment, error) {
 	logger := log.With().
 		Str("Activity", "UpdateInstancesInDB").
@@ -1653,12 +1670,13 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 			if clearErr != nil {
 				return nil, fmt.Errorf("unable to recover DPU Extension Service Deployment: failed to undelete deployment, DB error: %w", clearErr)
 			}
-			if restored.Status == status {
+			if restored.Status == status && slices.Equal(restored.ServiceVpcIDs, serviceVpcIDs) {
 				return restored, nil
 			}
 			updated, updateErr := deploymentDAO.Update(ctx, tx, cdbm.DpuExtensionServiceDeploymentUpdateInput{
 				DpuExtensionServiceDeploymentID: restored.ID,
 				Status:                          &status,
+				ServiceVpcIDs:                   &serviceVpcIDs,
 			})
 			if updateErr != nil {
 				return nil, fmt.Errorf("unable to recover DPU Extension Service Deployment: failed to refresh deployment status, DB error: %w", updateErr)
@@ -1672,6 +1690,7 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 			InstanceID:            instance.ID,
 			DpuExtensionServiceID: serviceID,
 			Version:               version,
+			ServiceVpcIDs:         serviceVpcIDs,
 			Status:                status,
 			CreatedBy:             lockedInstance.CreatedBy,
 		})
@@ -2697,6 +2716,18 @@ func (mi ManageInstance) UpdateInstanceMetadata(ctx context.Context, siteID uuid
 
 	logger.Info().Msg("starting activity")
 
+	// Core stages Ethernet Interface updates in update_network_config_request while
+	// advancing ConfigVersion, so Config.Network still reports the old Interfaces until
+	// the state machine promotes them and advances NetworkConfigVersion without changing
+	// ConfigVersion. Defer metadata sync until Status.Network reports SYNCED so a delayed
+	// snapshot cannot pass IfVersionMatch and roll back the promoted Interfaces.
+	networkStatus := controllerInstance.GetStatus().GetNetwork()
+	if (networkStatus != nil && networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED) ||
+		(controllerInstance.GetConfig().GetNetwork() != nil && networkStatus == nil) {
+		logger.Info().Msg("deferring Instance metadata update while network configuration is unsynced")
+		return nil
+	}
+
 	instanceDAO := cdbm.NewInstanceDAO(mi.dbSession)
 	instance, err := instanceDAO.GetByID(ctx, nil, instanceID, nil, false)
 	if err != nil {
@@ -2726,25 +2757,28 @@ func (mi ManageInstance) UpdateInstanceMetadata(ctx context.Context, siteID uuid
 		TaskQueue: queue.SiteTaskQueue,
 	}
 
-	// Prepare the config update request workflow object
+	config := controllerInstance.GetConfig()
+	if config == nil {
+		config = &corev1.InstanceConfig{}
+	}
+
+	var ifVersionMatch *string
+	if controllerInstance.GetConfigVersion() != "" {
+		ifVersionMatch = cwutil.GetPtr(controllerInstance.GetConfigVersion())
+	}
+
+	// Core replaces the entire InstanceConfig on UpdateInstanceConfig, so carry
+	// the reported config forward intact. IfVersionMatch prevents a delayed
+	// inventory snapshot from overwriting a newer config update.
 	updateInstanceRequest := &corev1.InstanceConfigUpdateRequest{
-		InstanceId: controllerInstance.GetId(),
+		InstanceId:     controllerInstance.GetId(),
+		IfVersionMatch: ifVersionMatch,
 		Metadata: &corev1.Metadata{
 			Name:        instance.Name,
 			Description: description,
 			Labels:      labels,
 		},
-		Config: &corev1.InstanceConfig{
-			Tenant: &corev1.TenantConfig{
-				TenantOrganizationId: controllerInstance.Config.GetTenant().GetTenantOrganizationId(),
-				TenantKeysetIds:      controllerInstance.Config.GetTenant().GetTenantKeysetIds(),
-			},
-			Os:                   controllerInstance.GetConfig().GetOs(),
-			Network:              controllerInstance.GetConfig().GetNetwork(),
-			Infiniband:           controllerInstance.GetConfig().GetInfiniband(),
-			Nvlink:               controllerInstance.GetConfig().GetNvlink(),
-			DpuExtensionServices: controllerInstance.GetConfig().GetDpuExtensionServices(),
-		},
+		Config: config,
 	}
 
 	// The error is only logged because it'll be retried on next inventory update

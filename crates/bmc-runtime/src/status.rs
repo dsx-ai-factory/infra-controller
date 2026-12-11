@@ -23,11 +23,13 @@ use bmc_platform::{
     Cancellation, ClassifyBmcError, OperationReference, OperationStatus, PlatformError,
 };
 use nv_redfish::Bmc;
-use nv_redfish::core::{EntityTypeRef, ModificationResponse, ODataId};
+use nv_redfish::core::query::ExpandQuery;
+use nv_redfish::core::{AsyncTask, EntityTypeRef, ModificationResponse, ODataId};
 use nv_redfish::oem::dell::schema::dell_job::{DellJob, JobState as DellJobState};
 use nv_redfish::schema::job::{Job, JobState};
 use nv_redfish::schema::message::Message;
 use nv_redfish::schema::task::{Task, TaskState};
+use nv_redfish::schema::task_collection::TaskCollection;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -54,6 +56,81 @@ where
             None,
             "operation_status",
             async { self.read_operation_status(reference).await },
+        )
+        .await
+    }
+
+    /// Reads the Redfish Task resource behind `reference` through the BMC's
+    /// `TaskService`, including its captured request `Payload` when the BMC
+    /// records one.
+    ///
+    /// Resolves to the canonical `Tasks/<id>` URI (preferring the secondary
+    /// `task` URI and stripping any trailing `/Monitor` segment). Monitor-only
+    /// references without a Task URI, vendor jobs, and BMCs without a
+    /// `TaskService` return `Unsupported`.
+    pub async fn task(&self, reference: &OperationReference) -> Result<Arc<Task>, PlatformError> {
+        observe(
+            &self.instrumentation,
+            self.endpoint(),
+            None,
+            "task",
+            async {
+                let task_uri = reference
+                    .redfish_task_uri()
+                    .ok_or(PlatformError::Unsupported)?;
+                let task_service = self
+                    .service_root()
+                    .task_service()
+                    .await
+                    .map_err(PlatformError::from_redfish)?
+                    .ok_or(PlatformError::Unsupported)?;
+                task_service
+                    .task_link(AsyncTask {
+                        location: task_uri.into(),
+                        retry_after: None,
+                        task: None,
+                    })
+                    .map_err(PlatformError::from_redfish)?
+                    .fetch()
+                    .await
+                    .map_err(PlatformError::from_redfish)
+            },
+        )
+        .await
+    }
+
+    /// Lists every Task in the BMC's `TaskService`, expanding members in one
+    /// request.
+    pub async fn tasks(&self) -> Result<Vec<Arc<Task>>, PlatformError> {
+        observe(
+            &self.instrumentation,
+            self.endpoint(),
+            None,
+            "tasks",
+            async {
+                let task_service = self
+                    .service_root()
+                    .task_service()
+                    .await
+                    .map_err(PlatformError::from_redfish)?
+                    .ok_or(PlatformError::Unsupported)?;
+                let tasks_collection = task_service.tasks().ok_or(PlatformError::Unsupported)?;
+                let collection = self
+                    .bmc()
+                    .expand::<TaskCollection>(tasks_collection.odata_id(), ExpandQuery::current())
+                    .await
+                    .map_err(ClassifyBmcError::classify)?;
+                let mut tasks = Vec::with_capacity(collection.members.len());
+                for member in &collection.members {
+                    tasks.push(
+                        member
+                            .get(self.bmc())
+                            .await
+                            .map_err(ClassifyBmcError::classify)?,
+                    );
+                }
+                Ok(tasks)
+            },
         )
         .await
     }

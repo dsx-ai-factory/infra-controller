@@ -202,33 +202,6 @@ func (o DpuExtensionServiceVersionInfo) ToMap() (map[string]interface{}, error) 
 }
 
 func (o *DpuExtensionServiceVersionInfo) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"version",
-		"data",
-		"hasCredentials",
-		"created",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["observability"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "observability")
-	}
-
 	varDpuExtensionServiceVersionInfo := _DpuExtensionServiceVersionInfo{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -241,6 +214,42 @@ func (o *DpuExtensionServiceVersionInfo) UnmarshalJSON(data []byte) (err error) 
 	*o = DpuExtensionServiceVersionInfo(varDpuExtensionServiceVersionInfo)
 
 	return err
+}
+
+func (o *DpuExtensionServiceVersionInfo) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"version",
+		"data",
+		"hasCredentials",
+		"created",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuExtensionServiceVersionInfo")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["observability"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observability")
+	}
+
+	varDpuExtensionServiceVersionInfo := _DpuExtensionServiceVersionInfo{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceVersionInfo)
+	if err != nil {
+		return err
+	}
+
+	*o = DpuExtensionServiceVersionInfo(varDpuExtensionServiceVersionInfo)
+	return nil
 }
 
 type NullableDpuExtensionServiceVersionInfo struct {

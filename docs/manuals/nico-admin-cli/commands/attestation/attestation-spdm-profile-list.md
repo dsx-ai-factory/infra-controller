@@ -10,8 +10,7 @@ attestation profile
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm profile list [--sort-by]
-[-h|--help]
+nico-admin-cli attestation spdm profile list [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -19,16 +18,6 @@ nico-admin-cli attestation spdm profile list [--sort-by]
 List every stored attestation profile
 
 ## OPTIONS
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

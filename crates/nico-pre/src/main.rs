@@ -86,7 +86,7 @@ enum Command {
     /// Step 3: each site controller over Redfish, before the control-plane DPU is provisioned
     Host(ChecklistArgs),
     /// Step 4: the fabric from a site controller and its DPU, against the datacenter worksheet
-    Fabric(ChecklistArgs),
+    Fabric(FabricArgs),
     /// Step 5: the Kubernetes cluster before setup.sh
     Platform(ChecklistArgs),
     /// Step 6: NICo as a system after setup.sh, nothing ingested
@@ -106,6 +106,20 @@ enum Command {
     Run(run_cmd::RunArgs),
     /// Print the tool version
     Version,
+}
+
+/// The fabric checklist's arguments: the common ones, and the flag only it has.
+#[derive(Args, Clone)]
+struct FabricArgs {
+    #[command(flatten)]
+    common: ChecklistArgs,
+    /// Run only the checks that can run before the fabric is up, from this host, and report the
+    /// others as deferred: `services` is DNS, NTP and the DHCP relay, from this host (the staging
+    /// host) and the BMC probe host, before any site controller is on the fabric; `pre-dpu` is
+    /// the MTU, DNS and NTP checks on the admin segment, from a site controller's installed OS
+    /// before its DPU is set up. A check named in `--only` that the scope leaves out is an error
+    #[arg(long, value_enum)]
+    scope: Option<checklists::fabric::Scope>,
 }
 
 /// The config checklist's arguments: the common ones, and the flag only it has.
@@ -263,7 +277,10 @@ fn main() -> std::process::ExitCode {
         Command::Build(a) => run_checklist(Checklist::Build, &a),
         Command::Stage(a) => run_checklist(Checklist::Stage, &a),
         Command::Host(a) => run_checklist(Checklist::Host, &a),
-        Command::Fabric(a) => run_checklist(Checklist::Fabric, &a),
+        Command::Fabric(a) => {
+            checklists::fabric::configure_scope(a.scope);
+            run_checklist(Checklist::Fabric, &a.common)
+        }
         Command::Platform(a) => run_checklist(Checklist::Platform, &a),
         Command::Install(a) => run_checklist(Checklist::Install, &a),
         Command::Ingest(a) => run_checklist(Checklist::Ingest, &a),
@@ -706,6 +723,38 @@ fn site_def_template(args: &SiteDefArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--scope` is a flag of `fabric` only, takes `services` or `pre-dpu`, and is optional.
+    #[test]
+    fn scope_is_a_fabric_flag() {
+        use checklists::fabric::Scope;
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["nico-pre"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+        let scope = |args: &[&str]| match parse(args).expect("parses").command {
+            Command::Fabric(a) => a.scope,
+            _ => panic!("not fabric"),
+        };
+        assert_eq!(scope(&["fabric", "--site-def", "s.yaml"]), None);
+        assert_eq!(
+            scope(&["fabric", "--site-def", "s.yaml", "--scope", "services"]),
+            Some(Scope::Services)
+        );
+        assert_eq!(
+            scope(&["fabric", "--site-def", "s.yaml", "--scope", "pre-dpu"]),
+            Some(Scope::PreDpu)
+        );
+        let err = parse(&["fabric", "--site-def", "s.yaml", "--scope", "underlay"])
+            .err()
+            .expect("refused");
+        assert!(
+            err.to_string().contains("services") && err.to_string().contains("pre-dpu"),
+            "{err}"
+        );
+        assert!(parse(&["config", "--site-def", "s.yaml", "--scope", "services"]).is_err());
+    }
 
     /// The publish path without hard links: the name is taken exclusively with the content,
     /// and a name already in use is reported, not replaced.

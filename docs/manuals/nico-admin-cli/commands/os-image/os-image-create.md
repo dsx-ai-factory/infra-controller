@@ -15,10 +15,9 @@ nico-admin-cli os-image create <-i|--id>
 <-t|--tenant-org-id> [-v|--create-volume]
 [-s|--capacity] [-n|--name]
 [-d|--description] [-y|--auth-type]
-[--extended] [-p|--auth-token]
-[-f|--rootfs-id] [-l|--rootfs-label]
-[-b|--boot-disk] [--bootfs-id] [--efifs-id]
-[--sort-by] [-h|--help]
+[-p|--auth-token] [-f|--rootfs-id]
+[-l|--rootfs-label] [-b|--boot-disk]
+[--bootfs-id] [--efifs-id] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -69,14 +68,6 @@ Description of the OS image entry.
 
 Authentication type, usually Bearer.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `-p, --auth-token <AUTH_TOKEN>`
 
 Authentication token, usually in base64.
@@ -107,16 +98,6 @@ UUID of the image boot filesystem (/boot)
 `--efifs-id <EFIFS_ID>`
 
 UUID of the image EFI filesystem (/boot/efi)
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 
