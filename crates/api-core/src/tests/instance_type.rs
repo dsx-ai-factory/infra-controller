@@ -607,6 +607,23 @@ async fn test_instance_type_associate(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env(pool).await;
 
+    // A missing instance type takes precedence over malformed machine IDs.
+    let error = env
+        .api
+        .associate_machines_with_instance_type(tonic::Request::new(
+            rpc::forge::AssociateMachinesWithInstanceTypeRequest {
+                instance_type_id: "missing-instance-type".to_string(),
+                machine_ids: vec!["not-a-machine-id".to_string()],
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::NotFound);
+    assert_eq!(
+        error.message(),
+        "InstanceType not found: missing-instance-type"
+    );
+
     // Find the existing instance types in the test env
     let existing_instance_type_ids = env
         .api
