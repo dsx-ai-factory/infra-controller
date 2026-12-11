@@ -44,7 +44,7 @@ use mac_address::MacAddress;
 use prost::Message as _;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 use version_compare::Version;
@@ -411,9 +411,6 @@ pub(super) async fn setup_and_run(
         agent_platform_type: options.agent_platform_type.clone(),
     };
 
-    // Get all DPU Ip addresses via gRPC call
-    let (close_sender, mut close_receiver) = watch::channel(false);
-
     // Initialize network monitor and perform network check once
     let network_pinger_type = periodic_config_reader
         .net_conf_read()
@@ -426,7 +423,7 @@ pub(super) async fn setup_and_run(
     let network_monitor_metrics_state =
         crate::instrumentation::NetworkMonitorMetricsState::initialize(agent_meter, machine_id);
 
-    let network_monitor_handle: Option<JoinHandle<()>> = match network_pinger_type {
+    match network_pinger_type {
         Some(pinger_type) => {
             tracing::debug!(%pinger_type, "Starting network monitor");
             let mut network_monitor = network_monitor::NetworkMonitor::new(
@@ -436,24 +433,23 @@ pub(super) async fn setup_and_run(
             );
             let forge_api_clone = forge_api_server.clone();
             let carbide_client_config_clone = Arc::clone(&carbide_client_config);
-            let network_monitor_handle = tokio::spawn(async move {
+            let monitor_cancellation = cancel_token.clone();
+            background_tasks.spawn(async move {
                 network_monitor
                     .run(
                         &forge_api_clone,
                         carbide_client_config_clone,
-                        &mut close_receiver,
+                        &monitor_cancellation,
                     )
                     .await
             });
-            Some(network_monitor_handle)
         }
         None => {
             tracing::debug!(
                 "No network pinger type provided from ManagedHostNetworkConfigResponse. Network monitor not started."
             );
-            None
         }
-    };
+    }
 
     // default to hbn 2.3 and above for the hbn device names. This will be properly set once the
     // HBN runtime container is online. This is set here initially so once it is read it can be properly
@@ -525,8 +521,6 @@ pub(super) async fn setup_and_run(
         nvue_minimum_hbn_version,
         factory_mac_address,
         service_addrs,
-        close_sender,
-        network_monitor_handle,
         extension_service_manager,
         nvue_context,
         dhcp_interface_translation_mode,
@@ -611,8 +605,6 @@ struct LinuxAgentPlatform<'a> {
     fmds_minimum_hbn_version: Version<'static>,
     nvue_minimum_hbn_version: Version<'static>,
     service_addrs: ServiceAddresses,
-    network_monitor_handle: Option<JoinHandle<()>>,
-    close_sender: watch::Sender<bool>,
     extension_service_manager: extension_services::ExtensionServiceManager,
     nvue_context: Option<NvueClientContext>,
     dhcp_interface_translation_mode: Option<InterfaceTranslationMode>,
@@ -1131,10 +1123,6 @@ impl LinuxAgentPlatform<'_> {
         } else {
             Ok(())
         };
-        let _ = self.close_sender.send(true);
-        if let Some(handle) = self.network_monitor_handle.take() {
-            let _ = handle.await;
-        }
         if terminated {
             tracing::info!(
                 version = carbide_version::v!(build_version),

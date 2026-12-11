@@ -32,8 +32,9 @@ use eyre::{Context, Result};
 use opentelemetry::metrics::{Meter, MeterProvider};
 use opentelemetry_sdk::metrics;
 use prometheus::{Encoder, TextEncoder};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify};
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use tonic::async_trait;
 use tracing::info;
 
@@ -88,6 +89,52 @@ async fn test_network_monitor() -> eyre::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn cancellation_stops_a_stalled_peer_fetch() -> Result<()> {
+    let fetching = Arc::new(Notify::new());
+    let app = Router::new()
+        .route("/up", get(handle_up))
+        .route(::rpc::service_path!("Version"), post(handle_version))
+        .route(
+            ::rpc::service_path!("GetDpuInfoList"),
+            post({
+                let fetching = fetching.clone();
+                move || async move {
+                    common::respond_then_stall_before_trailers(
+                        rpc::GetDpuInfoListResponse::default(),
+                        fetching,
+                    )
+                }
+            }),
+        );
+    let (addr, server) = common::run_grpc_server(app).await?;
+    let result = async {
+        let api = format!("https://{addr}");
+        let config = Arc::new(CarbideClientConfig::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/test-certs/tls.crt").into(),
+            None,
+        ));
+        let cancellation = CancellationToken::new();
+        let mut monitor = NetworkMonitor::new(DPU_ID.parse()?, None, Arc::new(MockPinger));
+        let run = monitor.run(&api, config, &cancellation);
+        tokio::pin!(run);
+        tokio::select! {
+            () = &mut run => { eyre::bail!("monitor exited before cancellation"); }
+            pending = timeout(SHUTDOWN_TIMEOUT, fetching.notified()) => {
+                pending.wrap_err("Core never started the incomplete GetDpuInfoList response")?;
+            }
+        }
+        cancellation.cancel();
+        timeout(Duration::from_secs(2), run)
+            .await
+            .wrap_err("monitor did not exit while Core held the response open")
+    }
+    .await;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    result
+}
+
 /// Collects metrics and joins the monitor while its fixture is alive. The caller
 /// joins the mock API before returning setup, collection, or shutdown errors.
 /// Returns `None` when the shared fixture skips for a missing repository root.
@@ -136,7 +183,8 @@ async fn collect_network_monitor_metrics(addr: &SocketAddr) -> Result<Option<Tes
     // Initialize network monitor
     let forge_api_clone = forge_api.clone();
     let carbide_client_config_clone = Arc::clone(&carbide_client_config);
-    let (close_sender, mut close_receiver) = watch::channel(false);
+    let cancellation = CancellationToken::new();
+    let monitor_cancellation = cancellation.clone();
 
     info!("Initializing network monitor");
     let mut network_monitor = NetworkMonitor::new(
@@ -151,7 +199,7 @@ async fn collect_network_monitor_metrics(addr: &SocketAddr) -> Result<Option<Tes
             .run(
                 &forge_api_clone,
                 carbide_client_config_clone,
-                &mut close_receiver,
+                &monitor_cancellation,
             )
             .await
     });
@@ -182,7 +230,7 @@ async fn collect_network_monitor_metrics(addr: &SocketAddr) -> Result<Option<Tes
 
     // Finish the monitor before its API server, even when metrics never arrive.
     info!("Sending close signal");
-    let close_result = close_sender.send(true);
+    cancellation.cancel();
     let monitor_result = timeout(SHUTDOWN_TIMEOUT, &mut monitor_handle).await;
     if monitor_result.is_err() {
         monitor_handle.abort();
@@ -195,7 +243,6 @@ async fn collect_network_monitor_metrics(addr: &SocketAddr) -> Result<Option<Tes
     monitor_result
         .wrap_err("timed out stopping the network monitor")?
         .wrap_err("network monitor task failed")?;
-    close_result.wrap_err("network monitor exited before shutdown was requested")?;
     metrics_ready?;
 
     Ok(Some(test_meter))
