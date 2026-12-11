@@ -647,6 +647,17 @@ powerShelfStateController:
 apiAdmissionControl:
   enabled: true
 
+## Optional base URL for the PXE service (e.g. "http://pxe.example:8080").
+## If empty or omitted, nico_pxe_service_url is left unset in the generated config.
+## When set, this value is passed unchanged and overrides:
+##   - pxe_public_base_url (default http://carbide-pxe.forge:8080) for Scout
+##     firmware downloads.
+##   - The default DHCPv4 HTTP boot base URL derived from the DPU dhcp-server's
+##     provisioning server IP; per-host booturl redirects still take precedence.
+## It is also forwarded to DPU agents so the DPU dhcp-server advertises it in
+## DHCPv4 replies. It does not override DHCPv4 next-server or DHCPv6 boot URLs.
+nicoPxeServiceUrl: ""
+
 ## Config files -- can be overridden with custom content
 configFiles:
   nicoApiConfig: ""  # If empty, uses the default from files/
