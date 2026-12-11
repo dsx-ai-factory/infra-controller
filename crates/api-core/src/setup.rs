@@ -2645,6 +2645,19 @@ async fn initialize_and_start_controllers<'a>(
         .build_and_spawn(join_set, cancel_token.clone())
         .expect("Unable to build RackStateController");
 
+    if carbide_config.managed_domain {
+        join_set
+            .build_task()
+            .name("nvlink_domain_default_reconciler")
+            .spawn(carbide_nvlink_domain_controller::reconcile_default_domains(
+                db_pool.clone(),
+                carbide_config
+                    .nvlink_domain_state_controller
+                    .controller
+                    .iteration_time,
+                cancel_token.clone(),
+            ))?;
+    }
     StateController::<NvLinkDomainStateControllerIO>::builder()
         .database(
             db_pool.clone(),

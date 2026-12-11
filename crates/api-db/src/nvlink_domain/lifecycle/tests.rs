@@ -27,9 +27,12 @@ async fn declaration(pool: &sqlx::PgPool) -> NvLinkDomain {
 async fn migration_preserves_unadopted_declarations_and_predecessor_writer(pool: sqlx::PgPool) {
     let domain = declaration(&pool).await;
     sqlx::raw_sql(
-        "ALTER TABLE nvlink_domains DROP COLUMN controller_state,
-        DROP COLUMN controller_state_version, DROP COLUMN controller_state_outcome,
-        DROP COLUMN config, DROP COLUMN version, DROP COLUMN deleted;
+        "DROP TRIGGER trigger_update_nvlink_domains_timestamp ON nvlink_domains;
+        DROP FUNCTION set_nvlink_domain_updated();
+        ALTER TABLE nvlink_domains DROP COLUMN created, DROP COLUMN updated,
+        DROP COLUMN controller_state, DROP COLUMN controller_state_version,
+        DROP COLUMN controller_state_outcome, DROP COLUMN config, DROP COLUMN version,
+        DROP COLUMN deleted;
         DROP TABLE nvlink_domain_controller_iteration_ids;
         DROP TABLE nvlink_domain_controller_queued_objects;
         DROP TABLE nvlink_domain_state_history;
@@ -44,6 +47,12 @@ async fn migration_preserves_unadopted_declarations_and_predecessor_writer(pool:
 
     sqlx::raw_sql(include_str!(
         "../../../migrations/20261113203000_nvlink_domain_controller.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261207091500_nvlink_domain_timestamps.sql"
     ))
     .execute(&pool)
     .await
