@@ -232,8 +232,8 @@ type APIInstanceTypeAllocationStats struct {
 	Used int `json:"used"`
 	// Unused is the total number of allocated Machines of this Instance Type that is currently not being used by Tenants
 	Unused int `json:"unused"`
-	// UnusedUsable is the total number of allocated Machines of this Instance Type that is currently not in use
-	// but in Ready state, therefore can be provisioned by Tenant
+	// UnusedUsable is the number of unused Machines of this Instance Type whose status is Ready, capped at Unused.
+	// A counted Machine can still be rejected when an Instance is created on it.
 	UnusedUsable int `json:"unusedUsable"`
 	// MaxAllocatable is the maximum number of Machines of this Instance Type that can be allocated to a Tenant
 	MaxAllocatable *int `json:"maxAllocatable,omitempty"`

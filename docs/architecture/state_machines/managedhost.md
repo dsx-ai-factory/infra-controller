@@ -776,6 +776,8 @@ Refer to [DPU Firmware Updates](../../operations/firmware-updates/dpu-firmware.m
 for the start checks, saved start timestamps, and retry behavior behind the
 reprovisioning transitions in these diagrams.
 
+NICo rejects an allocation request for a `Ready` host until every associated DPU acknowledges the current managed host network configuration version. Refer to [Allocation Requires the Applied Configuration](../../playbooks/stuck_objects/waiting_for_network_config.md#allocation-requires-the-applied-configuration) for the error and blocking reason.
+
 Shows what can happen in Ready state:
 
 ```mermaid

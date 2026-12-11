@@ -10101,8 +10101,22 @@ paths:
                     data: null
                     retryable: true
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
-          $ref: '#/components/responses/GenericHttpError'
+          description: >-
+            A Site with `dpsPowerManagement` set to `false` rejects a non-empty power profile.
+            Core also rejects the selected Machine if any of its DPUs has yet to acknowledge the
+            current managed host network configuration. The response message in this case includes
+            `has not applied the current network configuration`. For a request with `machineId`,
+            retry after every DPU on the selected Machine has acknowledged the current version.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Example 1:
+                  value:
+                    source: nico
+                    message: Error handling API request
+                    data: null
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
         '500':
@@ -10373,8 +10387,21 @@ paths:
           description: Insufficient compatible Machines are available, or another resource conflict prevents batch creation.
           $ref: '#/components/responses/GenericHttpError'
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
-          $ref: '#/components/responses/GenericHttpError'
+          description: >-
+            A Site with `dpsPowerManagement` set to `false` rejects a non-empty power profile.
+            Core also rejects a selected Machine if any of its DPUs has yet to acknowledge the
+            current managed host network configuration. In this case the entire batch fails,
+            and the response message includes `has not applied the current network configuration`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Example 1:
+                  value:
+                    source: nico
+                    message: Error handling API request
+                    data: null
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
       description: |
@@ -28318,7 +28345,7 @@ components:
           description: Total number of allocated Machines of this Instance Type that is currently not being used by Tenants
         unusedUsable:
           type: integer
-          description: 'Total number of allocated Machines of this Instance Type that is currently not in use but in Ready state, therefore can be provisioned by Tenant'
+          description: 'Number of unused Machines of this Instance Type whose status is `Ready`, capped at `unused`. A counted Machine can still be rejected when an Instance is created on it, for example while one of its DPUs has not acknowledged the current network configuration.'
         maxAllocatable:
           type: integer
           description: Maximum number of Machines of this Instance Type that can be allocated to a Tenant

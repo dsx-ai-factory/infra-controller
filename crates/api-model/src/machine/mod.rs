@@ -315,6 +315,10 @@ pub enum NotAllocatableReason {
     MaintenanceMode,
     #[error("A health alert prevents the machine from being allocated: {0:?}")]
     HealthAlert(Box<health_report::HealthProbeAlert>),
+    /// A DPU in the host topology has not reported the current host network
+    /// configuration version as applied.
+    #[error("a DPU of the machine has not applied the current network configuration")]
+    DpuNetworkConfigNotApplied,
 }
 
 impl NotAllocatableReason {
@@ -330,6 +334,7 @@ impl NotAllocatableReason {
             Self::NoDpuSnapshots => "no_dpu_snapshots",
             Self::MaintenanceMode => "maintenance_mode",
             Self::HealthAlert(_) => "health_alert",
+            Self::DpuNetworkConfigNotApplied => "dpu_network_config_not_applied",
         }
     }
 }
@@ -612,6 +617,8 @@ impl ManagedHostStateSnapshot {
     /// - no pending or operator maintenance, even when `allow_unhealthy` is true
     /// - the desired boot-interface generation to have a matching observation
     /// - no started DPU reprovision request, even when `allow_unhealthy` is true
+    /// - every DPU in the host topology to have applied the current host network
+    ///   configuration, even when `allow_unhealthy` is true
     ///
     /// `FindHostStatesByIds` also runs this on a compact snapshot that blanks
     /// host topology, interface addresses and vendors, DPU interfaces,
@@ -682,6 +689,15 @@ impl ManagedHostStateSnapshot {
             )
         {
             return Err(NotAllocatableReason::HealthAlert(Box::new(alert.clone())));
+        }
+
+        // `InstanceState::WaitingForNetworkConfig` holds a new instance until
+        // every DPU applies the host network configuration, whatever
+        // `allow_unhealthy` was. A DPU that has not applied the current version
+        // may never apply the next one, so the host is not offered. This check
+        // stays last so that hosts blocked above keep their reason.
+        if !self.managed_host_network_config_version_synced() {
+            return Err(NotAllocatableReason::DpuNetworkConfigNotApplied);
         }
 
         Ok(())
@@ -5109,6 +5125,40 @@ mod tests {
         );
     }
 
+    /// Keeps a host out of allocation while a DPU in its topology has not applied the current
+    /// network configuration.
+    #[test]
+    fn unapplied_dpu_network_config_blocks_allocation() {
+        let blocking_alert = alert_with_classifications(vec![
+            health_report::HealthAlertClassification::prevent_allocations(),
+        ]);
+
+        scenarios!(
+            run = |(with_blocking_alert, allow_unhealthy)| {
+                let mut snapshot = managed_host_state_snapshot();
+                let dpu = snapshot
+                    .dpu_snapshots
+                    .last_mut()
+                    .expect("fixture has two DPUs");
+                dpu.network_status_observation
+                    .as_mut()
+                    .expect("fixture DPU has reported its network status")
+                    .network_config_version = None;
+                if with_blocking_alert {
+                    snapshot.aggregate_health.alerts.push(blocking_alert.clone());
+                }
+                snapshot.is_usable_as_instance(allow_unhealthy)
+            };
+            "an unapplied network configuration on any DPU blocks even unhealthy allocation" {
+                (false, true) => FailsWith(NotAllocatableReason::DpuNetworkConfigNotApplied),
+            }
+            "a blocking health alert keeps its own reason" {
+                (true, false) =>
+                    FailsWith(NotAllocatableReason::HealthAlert(Box::new(blocking_alert.clone()))),
+            }
+        );
+    }
+
     /// Preserves distinct allocation rejection codes so API clients can identify why a Machine
     /// is unavailable, including a force-delete that has not reached terminal cleanup.
     #[test]
@@ -5125,6 +5175,7 @@ mod tests {
             NotAllocatableReason::NoDpuSnapshots,
             NotAllocatableReason::MaintenanceMode,
             NotAllocatableReason::HealthAlert(Box::new(alert)),
+            NotAllocatableReason::DpuNetworkConfigNotApplied,
         ]
         .map(|reason| reason.code());
 
@@ -5141,6 +5192,7 @@ mod tests {
                 "no_dpu_snapshots",
                 "maintenance_mode",
                 "health_alert",
+                "dpu_network_config_not_applied",
             ]
         );
         assert_eq!(HashSet::from(codes).len(), codes.len());
