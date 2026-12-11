@@ -831,6 +831,7 @@ func (rs *FlowServerImpl) PowerOnRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		req.GetDryRun(),
 	)
 }
 
@@ -854,6 +855,7 @@ func (rs *FlowServerImpl) PowerOffRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		req.GetDryRun(),
 	)
 }
 
@@ -877,6 +879,7 @@ func (rs *FlowServerImpl) PowerResetRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		req.GetDryRun(),
 	)
 }
 
@@ -896,6 +899,7 @@ func (rs *FlowServerImpl) ACPowerCycleRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
+		req.GetDryRun(),
 	)
 }
 
@@ -1099,6 +1103,7 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	dryRun bool,
 ) (*pb.SubmitTaskResponse, error) {
 	if rs.taskManager == nil {
 		return nil, errors.New("task manager is not available")
@@ -1127,6 +1132,17 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	req.ExecutionMode, err = executionModeFromProto(executionMode)
 	if err != nil {
 		return nil, err
+	}
+
+	if dryRun {
+		previews, err := rs.taskManager.PreviewTask(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return &pb.SubmitTaskResponse{
+			DryRun:       true,
+			WouldBeTasks: wouldBeTasksTo(previews),
+		}, nil
 	}
 
 	// Task Manager handles resolve + split by rack + create tasks

@@ -19,6 +19,7 @@ import (
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
+	taskmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/manager"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	taskstore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/store"
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
@@ -1353,4 +1354,8 @@ func (s *mockTaskStore) ListTasksForReconciliation(context.Context, taskcommon.E
 }
 func (s *mockTaskStore) FinishTaskExecution(context.Context, *taskdef.Task, *taskdef.ExecutionStatus) (bool, error) {
 	panic("unexpected FinishTaskExecution")
+}
+
+func (*mockTaskManager) PreviewTask(context.Context, *operation.Request) ([]taskmanager.TaskPreview, error) {
+	return nil, nil
 }

@@ -1198,6 +1198,14 @@
                   <a href="#v1.VersionRequest"><span class="badge">M</span>VersionRequest</a>
                 </li>
 
+                <li>
+                  <a href="#v1.WouldBeTask"><span class="badge">M</span>WouldBeTask</a>
+                </li>
+
+                <li>
+                  <a href="#v1.WouldBeTaskComponent"><span class="badge">M</span>WouldBeTaskComponent</a>
+                </li>
+
 
                 <li>
                   <a href="#v1.BMCType"><span class="badge">E</span>BMCType</a>
@@ -1332,6 +1340,10 @@
                 </li>
 
                 <li>
+                  <a href="#v1.TaskAdmission"><span class="badge">E</span>TaskAdmission</a>
+                </li>
+
+                <li>
                   <a href="#v1.TaskExecutorType"><span class="badge">E</span>TaskExecutorType</a>
                 </li>
 
@@ -1424,6 +1436,15 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>dry_run</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>When true, run target resolution, rule selection, validation, and conflict
+evaluation without creating, locking, or dispatching any task. The
+response carries would_be_tasks instead of task_ids. </p></td>
                 </tr>
 
             </tbody>
@@ -8127,6 +8148,15 @@ All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
                 </tr>
 
+                <tr>
+                  <td>dry_run</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>When true, run target resolution, rule selection, validation, and conflict
+evaluation without creating, locking, or dispatching any task. The
+response carries would_be_tasks instead of task_ids. </p></td>
+                </tr>
+
             </tbody>
           </table>
 
@@ -8194,6 +8224,15 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>dry_run</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>When true, run target resolution, rule selection, validation, and conflict
+evaluation without creating, locking, or dispatching any task. The
+response carries would_be_tasks instead of task_ids. </p></td>
                 </tr>
 
             </tbody>
@@ -8301,6 +8340,15 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>dry_run</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>When true, run target resolution, rule selection, validation, and conflict
+evaluation without creating, locking, or dispatching any task. The
+response carries would_be_tasks instead of task_ids. </p></td>
                 </tr>
 
             </tbody>
@@ -9829,7 +9877,22 @@ Defaults to &#34;UTC&#34;. Ignored for interval and one-time specs. </p></td>
                   <td>task_ids</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td>repeated</td>
-                  <td><p>Multiple task IDs (1 task per rack) </p></td>
+                  <td><p>Multiple task IDs (1 task per rack). Empty for a dry run, which creates no tasks. </p></td>
+                </tr>
+
+                <tr>
+                  <td>dry_run</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>True when the request was a dry run: nothing was persisted, locked, or
+dispatched, and would_be_tasks describes what a real submission would do. </p></td>
+                </tr>
+
+                <tr>
+                  <td>would_be_tasks</td>
+                  <td><a href="#v1.WouldBeTask">WouldBeTask</a></td>
+                  <td>repeated</td>
+                  <td><p>One entry per rack, ordered by rack ID. Populated only for a dry run. </p></td>
                 </tr>
 
             </tbody>
@@ -10958,6 +11021,119 @@ Expected by Flow but not found in the component manager service </p></td>
 
         <h3 id="v1.VersionRequest">VersionRequest</h3>
         <p>Version API messages</p>
+
+
+
+
+
+        <h3 id="v1.WouldBeTask">WouldBeTask</h3>
+        <p>WouldBeTask describes the task a real submission would create for one rack.</p><p>It is a point-in-time snapshot: a later real submission can still be</p><p>rejected or queued if rack state changes in between. Checks that run at</p><p>execution time, such as component readiness, are not evaluated.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>rack_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>rack_name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>components</td>
+                  <td><a href="#v1.WouldBeTaskComponent">WouldBeTaskComponent</a></td>
+                  <td>repeated</td>
+                  <td><p>Components the task would operate on. </p></td>
+                </tr>
+
+                <tr>
+                  <td>skipped_components</td>
+                  <td><a href="#v1.WouldBeTaskComponent">WouldBeTaskComponent</a></td>
+                  <td>repeated</td>
+                  <td><p>Components selected by the request but excluded before execution
+(only possible with EXECUTION_MODE_BEST_EFFORT). </p></td>
+                </tr>
+
+                <tr>
+                  <td>rule_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td>optional</td>
+                  <td><p>The operation rule that would be applied. rule_id is unset when the
+built-in default rule applies. </p></td>
+                </tr>
+
+                <tr>
+                  <td>rule_name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>admission</td>
+                  <td><a href="#v1.TaskAdmission">TaskAdmission</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>admission_reason</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Human-readable explanation when admission is REJECT or QUEUE. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.WouldBeTaskComponent">WouldBeTaskComponent</h3>
+        <p>WouldBeTaskComponent identifies a component a would-be task targets or skips.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>type</td>
+                  <td><a href="#v1.ComponentType">ComponentType</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>reason</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Why the component is excluded. Set only on skipped components. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
 
 
 
@@ -12322,6 +12498,44 @@ Known disagreement takes precedence and reports Mixed instead.</p></td>
                 <td>SCHEDULE_SPEC_TYPE_ONE_TIME</td>
                 <td>3</td>
                 <td><p>spec is an RFC3339 timestamp</p></td>
+              </tr>
+
+          </tbody>
+        </table>
+
+        <h3 id="v1.TaskAdmission">TaskAdmission</h3>
+        <p>TaskAdmission is the conflict outcome a task would have if it were submitted.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Name</td><td>Number</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+
+              <tr>
+                <td>TASK_ADMISSION_UNSPECIFIED</td>
+                <td>0</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>TASK_ADMISSION_RUN</td>
+                <td>1</td>
+                <td><p>No conflicting active task; the task would start immediately.</p></td>
+              </tr>
+
+              <tr>
+                <td>TASK_ADMISSION_QUEUE</td>
+                <td>2</td>
+                <td><p>A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE;
+the task would wait until the rack is available.</p></td>
+              </tr>
+
+              <tr>
+                <td>TASK_ADMISSION_REJECT</td>
+                <td>3</td>
+                <td><p>The task would not be admitted (conflicting task with
+CONFLICT_STRATEGY_REJECT, or the rack&#39;s waiting queue is full).
+A real submission of the same request fails as a whole.</p></td>
               </tr>
 
           </tbody>

@@ -260,6 +260,8 @@
   - [ValidateComponentsRequest](#v1-ValidateComponentsRequest)
   - [ValidateComponentsResponse](#v1-ValidateComponentsResponse)
   - [VersionRequest](#v1-VersionRequest)
+  - [WouldBeTask](#v1-WouldBeTask)
+  - [WouldBeTaskComponent](#v1-WouldBeTaskComponent)
   - [BMCType](#v1-BMCType)
   - [ComponentFilterField](#v1-ComponentFilterField)
   - [ComponentOrderByField](#v1-ComponentOrderByField)
@@ -293,6 +295,7 @@
   - [RackOrderByField](#v1-RackOrderByField)
   - [RackPowerState](#v1-RackPowerState)
   - [ScheduleSpecType](#v1-ScheduleSpecType)
+  - [TaskAdmission](#v1-TaskAdmission)
   - [TaskExecutorType](#v1-TaskExecutorType)
   - [TaskKind](#v1-TaskKind)
   - [TaskStatus](#v1-TaskStatus)
@@ -317,6 +320,7 @@
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the AC power cycle even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| dry_run | [bool](#bool) |  | When true, run target resolution, rule selection, validation, and conflict evaluation without creating, locking, or dispatching any task. The response carries would_be_tasks instead of task_ids. |
 
 <a name="v1-AddComponentRequest"></a>
 
@@ -2375,6 +2379,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-off even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| dry_run | [bool](#bool) |  | When true, run target resolution, rule selection, validation, and conflict evaluation without creating, locking, or dispatching any task. The response carries would_be_tasks instead of task_ids. |
 
 <a name="v1-PowerOnRackRequest"></a>
 
@@ -2388,6 +2393,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-on even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| dry_run | [bool](#bool) |  | When true, run target resolution, rule selection, validation, and conflict evaluation without creating, locking, or dispatching any task. The response carries would_be_tasks instead of task_ids. |
 
 <a name="v1-PowerOperations"></a>
 
@@ -2413,6 +2419,7 @@ Core maintenance and Flow tasks are separate records without a correlation ID.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the reset even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| dry_run | [bool](#bool) |  | When true, run target resolution, rule selection, validation, and conflict evaluation without creating, locking, or dispatching any task. The response carries would_be_tasks instead of task_ids. |
 
 <a name="v1-PowerTaskDetails"></a>
 
@@ -2915,7 +2922,9 @@ form &#34;&lt;schedule name&gt; — &lt;RFC3339 timestamp&gt;&#34;.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| task_ids | [UUID](#v1-UUID) | repeated | Multiple task IDs (1 task per rack) |
+| task_ids | [UUID](#v1-UUID) | repeated | Multiple task IDs (1 task per rack). Empty for a dry run, which creates no tasks. |
+| dry_run | [bool](#bool) |  | True when the request was a dry run: nothing was persisted, locked, or dispatched, and would_be_tasks describes what a real submission would do. |
+| would_be_tasks | [WouldBeTask](#v1-WouldBeTask) | repeated | One entry per rack, ordered by rack ID. Populated only for a dry run. |
 
 <a name="v1-Task"></a>
 
@@ -3243,6 +3252,38 @@ UpdateTaskScheduleScopeResponse returns the complete scope after reconciliation.
 ### VersionRequest
 
 Version API messages
+
+<a name="v1-WouldBeTask"></a>
+
+### WouldBeTask
+
+WouldBeTask describes the task a real submission would create for one rack.
+It is a point-in-time snapshot: a later real submission can still be
+rejected or queued if rack state changes in between. Checks that run at
+execution time, such as component readiness, are not evaluated.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| rack_id | [UUID](#v1-UUID) |  |  |
+| rack_name | [string](#string) |  |  |
+| components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components the task would operate on. |
+| skipped_components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components selected by the request but excluded before execution (only possible with EXECUTION_MODE_BEST_EFFORT). |
+| rule_id | [UUID](#v1-UUID) | optional | The operation rule that would be applied. rule_id is unset when the built-in default rule applies. |
+| rule_name | [string](#string) |  |  |
+| admission | [TaskAdmission](#v1-TaskAdmission) |  |  |
+| admission_reason | [string](#string) |  | Human-readable explanation when admission is REJECT or QUEUE. |
+
+<a name="v1-WouldBeTaskComponent"></a>
+
+### WouldBeTaskComponent
+
+WouldBeTaskComponent identifies a component a would-be task targets or skips.
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| type | [ComponentType](#v1-ComponentType) |  |  |
+| id | [UUID](#v1-UUID) |  |  |
+| reason | [string](#string) |  | Why the component is excluded. Set only on skipped components. |
 
 <a name="v1-BMCType"></a>
 
@@ -3680,6 +3721,19 @@ Unknown or Mixed; disabled management is coverage, never a desired Off vote.
 | SCHEDULE_SPEC_TYPE_INTERVAL | 1 | spec is a Go duration string, e.g. &#34;24h&#34; |
 | SCHEDULE_SPEC_TYPE_CRON | 2 | spec is a 5-field cron expression |
 | SCHEDULE_SPEC_TYPE_ONE_TIME | 3 | spec is an RFC3339 timestamp |
+
+<a name="v1-TaskAdmission"></a>
+
+### TaskAdmission
+
+TaskAdmission is the conflict outcome a task would have if it were submitted.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| TASK_ADMISSION_UNSPECIFIED | 0 |  |
+| TASK_ADMISSION_RUN | 1 | No conflicting active task; the task would start immediately. |
+| TASK_ADMISSION_QUEUE | 2 | A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE; the task would wait until the rack is available. |
+| TASK_ADMISSION_REJECT | 3 | The task would not be admitted (conflicting task with CONFLICT_STRATEGY_REJECT, or the rack&#39;s waiting queue is full). A real submission of the same request fails as a whole. |
 
 <a name="v1-TaskExecutorType"></a>
 
