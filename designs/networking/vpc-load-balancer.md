@@ -58,25 +58,22 @@ Out of scope for v1: internal VIPs (host BGP anycast), UDP listeners (open quest
 The same figure appears in all three edge-service designs for [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988). This document covers the load-balancer listeners on the backends' DPUs and the optional edge pair.
 
 ```mermaid
-flowchart LR
-    subgraph hosts["Tenant hosts"]
-        web["web-1, web-2, web-3"]
-        db["db-1"]
-        bastion["bastion-1"]
-    end
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+flowchart TB
+    hosts["Tenant hosts<br/>bastion-1, db-1, web-1 to web-3"]
     dpu["Each host's own DPU<br/>public IPs, egress, load-balancer listeners<br/>(public IP design and this document)"]
+    edge["Edge pair, optional<br/>shared NAT gateway, with its own<br/>leaf link (this document)"]
     leaf["Leaf internet VRF<br/>same configuration on every tray port"]
     border["Border pair<br/>interconnect VRFs (interconnect design)"]
-    edge["Edge pair, optional<br/>shared NAT gateway (this document)"]
     inet(("Internet"))
     office["Customer router"]
     hosts --> dpu
     dpu -->|"VLAN sub-interfaces, eBGP"| leaf
-    leaf --> border --> inet
-    border <-->|"eBGP"| office
-    dpu <-->|"EVPN"| border
     dpu <-->|"EVPN"| edge
-    edge --> leaf
+    dpu <-->|"EVPN"| border
+    leaf --> border
+    border --> inet
+    border <-->|"eBGP"| office
     classDef focus stroke-width:3px
     class dpu,edge focus
 ```
@@ -94,24 +91,25 @@ The listener binding keeps the distributed shape of anycast and moves each piece
 ### 2.3 A Load Balancer Is Bindings
 
 ```mermaid
-flowchart LR
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+flowchart TB
     client(("Client<br/>198.51.100.7")) --> border["Border pair"]
     border --> leaf["Leaf internet VRF<br/>203.0.113.40/32 via 2 paths, ECMP"]
     subgraph w1["web-1"]
-        d1["DPU: listener binding<br/>check passing, VIP announced"]
+        d1["DPU: listener binding<br/>check passing<br/>VIP announced"]
         h1["10.20.1.11"]
     end
     subgraph w2["web-2"]
-        d2["DPU: listener binding<br/>check passing, VIP announced"]
+        d2["DPU: listener binding<br/>check passing<br/>VIP announced"]
         h2["10.20.1.12"]
     end
     subgraph w3["web-3"]
-        d3["DPU: listener binding<br/>check failing, VIP withdrawn"]
+        d3["DPU: listener binding<br/>check failing<br/>VIP withdrawn, no route"]
         h3["10.20.1.13, down"]
     end
     leaf --> d1 --> h1
     leaf --> d2 --> h2
-    leaf -.->|"no route"| d3
+    leaf -.-x d3
     d3 --> h3
 ```
 
@@ -204,18 +202,19 @@ acl:
 A connection end to end:
 
 ```mermaid
+%%{init: {"sequence": {"actorMargin": 30, "width": 130}}}%%
 sequenceDiagram
-    participant C as Client 198.51.100.7
+    participant C as Client<br/>198.51.100.7
     participant L as Leaf
     participant D as web-2's DPU
-    participant B as web-2 10.20.1.12
-    C->>L: SYN to 203.0.113.40:443
-    L->>D: ECMP picks web-2's link
-    D->>D: rewrite to 10.20.1.12:8443, security group check
-    D->>B: SYN to 10.20.1.12:8443
-    B->>D: SYN-ACK from 10.20.1.12:8443
-    D->>D: rewrite source to 203.0.113.40:443
-    D->>L: SYN-ACK from 203.0.113.40:443
+    participant B as web-2<br/>10.20.1.12
+    C->>L: SYN to<br/>203.0.113.40:443
+    L->>D: ECMP picks<br/>web-2's link
+    D->>D: rewrite to 10.20.1.12:8443,<br/>security group check
+    D->>B: SYN to<br/>10.20.1.12:8443
+    B->>D: SYN-ACK from<br/>10.20.1.12:8443
+    D->>D: rewrite source<br/>to 203.0.113.40:443
+    D->>L: SYN-ACK from<br/>203.0.113.40:443
     L->>C: SYN-ACK
 ```
 
@@ -264,21 +263,22 @@ A consumer needs four calls, all from the public IP design. For a Kubernetes clu
 4. Read each binding's `healthy` and `announced` to report the service's state, and publish the VIP in the service's status.
 
 ```mermaid
+%%{init: {"sequence": {"actorMargin": 30, "width": 130}}}%%
 sequenceDiagram
-    participant K as Service controller
+    participant K as Service<br/>controller
     participant N as NICo
     participant D as Backend DPUs
     participant L as Leaf
-    K->>N: reserve public IP in VPC prod
+    K->>N: reserve public IP<br/>in VPC prod
     N-->>K: 203.0.113.40
     loop each node with a ready endpoint
-        K->>N: listener binding, whileHealthy
-        N->>D: binding in the DPU's network config
-        D->>D: rules installed, health check passing
-        D->>L: announce 203.0.113.40/32
-        D->>N: binding Ready, healthy, announced
+        K->>N: listener binding,<br/>whileHealthy
+        N->>D: binding in the<br/>DPU's network config
+        D->>D: rules installed,<br/>health check passing
+        D->>L: announce<br/>203.0.113.40/32
+        D->>N: binding Ready,<br/>healthy, announced
     end
-    K->>N: list bindings of 203.0.113.40
+    K->>N: list bindings<br/>of 203.0.113.40
     N-->>K: 3 Ready, 2 announced
 ```
 
@@ -364,21 +364,21 @@ Core reserves a public IP for the gateway from the public pool, visible to the t
 ### 3.10 On the Edges
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph vpc["VPC prod, hosts without a binding"]
         h["db-1 10.20.1.20"]
     end
     subgraph e1["Edge host 1, active"]
-        g1["DPU: gateway VRF for prod<br/>port translation to 203.0.113.50"]
+        g1["DPU: gateway VRF for prod<br/>port translation<br/>to 203.0.113.50"]
     end
     subgraph e2["Edge host 2, standby"]
         g2["DPU: same configuration<br/>routes prepended"]
     end
     leaf["Leaf internet VRF"]
-    h -->|"0/0 over EVPN, edge 1 preferred"| g1
-    h -.->|"used if edge 1 fails"| g2
-    g1 -->|"announces 203.0.113.50/32"| leaf
-    g2 -.->|"announces 203.0.113.50/32, prepended"| leaf
+    h -->|"0/0 over EVPN,<br/>edge 1 preferred"| g1
+    h -.->|"used if<br/>edge 1 fails"| g2
+    g1 -->|"announces<br/>203.0.113.50/32"| leaf
+    g2 -.->|"announces 203.0.113.50/32,<br/>prepended"| leaf
 ```
 
 Each edge DPU carries, per VPC with a gateway:
