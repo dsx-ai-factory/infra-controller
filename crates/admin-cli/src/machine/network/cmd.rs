@@ -16,6 +16,7 @@
  */
 
 use ::rpc::admin_cli::OutputFormat;
+use ::rpc::forge::ManagedHostNetworkConfigRequest;
 
 use super::args::Args;
 use crate::errors::CarbideCliResult;
@@ -41,7 +42,10 @@ pub(super) async fn network(
             );
             let network_config = api_client
                 .0
-                .get_managed_host_network_config(query.machine_id)
+                .get_managed_host_network_config(ManagedHostNetworkConfigRequest {
+                    dpu_machine_id: Some(query.machine_id),
+                    ..Default::default()
+                })
                 .await?;
             if format == OutputFormat::Json {
                 println!("{}", serde_json::ser::to_string_pretty(&network_config)?);

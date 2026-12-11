@@ -671,6 +671,7 @@ async fn instance_overlap_stored_pairs_validate_startup_and_dpu_config(pool: sql
     let request = || {
         Request::new(rpc::forge::ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         })
     };
     // Both configuration serving and startup must first accept the baseline.
@@ -764,6 +765,7 @@ async fn instance_overlap_stored_pairs_validate_startup_and_dpu_config(pool: sql
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(receiver_host.dpu().id),
+                ..Default::default()
             },
         ))
         .await
@@ -898,6 +900,7 @@ async fn instance_overlap_stored_pairs_validate_startup_and_dpu_config(pool: sql
             .get_managed_host_network_config(Request::new(
                 rpc::forge::ManagedHostNetworkConfigRequest {
                     dpu_machine_id: Some(dpu_id),
+                    ..Default::default()
                 },
             ))
             .await
@@ -1058,6 +1061,7 @@ async fn instance_overlap_gate_off_preserves_rootless_admin_transition(pool: sql
     let request = || {
         Request::new(rpc::forge::ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         })
     };
     let before = env
@@ -1412,6 +1416,7 @@ async fn instance_overlap_gate_off_freezes_duplicate_dependent_expansion(pool: s
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(host.dpu().id),
+                ..Default::default()
             },
         ))
         .await

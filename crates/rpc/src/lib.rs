@@ -1319,6 +1319,45 @@ mod tests {
         assert_eq!(ts2, updated_system_time);
     }
 
+    /// Keeps legacy DPU identity bytes compatible and pins capability support to tag 2.
+    #[test]
+    fn managed_host_network_config_capability_wire_contract() {
+        // Fixed wire bytes detect a changed tag or nested ID encoding independently of codegen.
+        const LEGACY: &[u8] =
+            b"\x0a\x3d\x0a\x3bfm100dtjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0";
+        const UNSUPPORTED: &[u8] =
+            b"\x0a\x3d\x0a\x3bfm100dtjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0\x10\x00";
+        const SUPPORTED: &[u8] =
+            b"\x0a\x3d\x0a\x3bfm100dtjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0\x10\x01";
+        let dpu_id: carbide_uuid::machine::DpuMachineId =
+            "fm100dtjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0"
+                .parse()
+                .unwrap();
+
+        carbide_test_support::value_scenarios!(run = |encoded: &[u8]| {
+            forge::ManagedHostNetworkConfigRequest::decode(encoded).map(|request| {
+                (
+                    request.dpu_machine_id,
+                    request.supports_vpc_route_targets,
+                    request.encode_to_vec(),
+                )
+            })
+        };
+            // Existing callers retain their identity and encode no capability field.
+            "older callers omit the capability" {
+                LEGACY => Ok((Some(dpu_id), false, LEGACY.to_vec())),
+            }
+            // Protobuf omits an explicitly supplied default when re-encoding.
+            "explicit false is equivalent to omission" {
+                UNSUPPORTED => Ok((Some(dpu_id), false, LEGACY.to_vec())),
+            }
+            // A capable caller adds field 2 without changing the legacy identity.
+            "support uses boolean field 2" {
+                SUPPORTED => Ok((Some(dpu_id), true, SUPPORTED.to_vec())),
+            }
+        );
+    }
+
     /// Verifies the additive DHCP discovery IPv6 fields survive protobuf encoding.
     #[test]
     fn dhcp_discovery_round_trips_with_ipv6_fields() {

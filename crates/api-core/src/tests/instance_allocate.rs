@@ -1969,6 +1969,7 @@ async fn test_single_dpu_instance_allocation(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id,
+            ..Default::default()
         }))
         .await
         .unwrap();

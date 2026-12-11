@@ -1407,6 +1407,7 @@ pub(super) async fn detail(
     if let Ok(dpu_machine_id) = DpuMachineId::try_from(machine_id) {
         let request = tonic::Request::new(forgerpc::ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         });
         if let Ok(netconf) = state
             .get_managed_host_network_config(request)

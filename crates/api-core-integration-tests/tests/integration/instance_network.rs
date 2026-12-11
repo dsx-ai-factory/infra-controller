@@ -178,6 +178,7 @@ async fn test_instance_address_creation(_: PgPoolOptions, options: PgConnectOpti
         .get_managed_host_network_config(tonic::Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(mh.first_dpu().id),
+                ..Default::default()
             },
         ))
         .await

@@ -29,7 +29,10 @@ use bmc_mock::{
 use carbide_network::virtualization::build_dual_stack_list;
 use carbide_uuid::machine::{DpuMachineId, InvalidMachineType, MachineId, MachineInterfaceId};
 use nv_redfish::schema::resource::PowerState;
-use rpc::forge::{MachineArchitecture, MachineDiscoveryResult, ManagedHostNetworkConfigResponse};
+use rpc::forge::{
+    MachineArchitecture, MachineDiscoveryResult, ManagedHostNetworkConfigRequest,
+    ManagedHostNetworkConfigResponse,
+};
 use rpc::forge_agent_control_response::Action;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -1285,7 +1288,10 @@ impl MachineStateMachine {
         let network_config = match self
             .app_context
             .carbide_api_client
-            .get_managed_host_network_config(DpuMachineId::try_from(machine_id)?)
+            .get_managed_host_network_config(ManagedHostNetworkConfigRequest {
+                dpu_machine_id: Some(DpuMachineId::try_from(machine_id)?),
+                ..Default::default()
+            })
             .await
         {
             Ok(config) => config,

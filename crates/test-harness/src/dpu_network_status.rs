@@ -77,6 +77,7 @@ impl<'a> DpuNetworkStatusBuilder<'a> {
         let network_config = api
             .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_machine_id),
+                ..Default::default()
             }))
             .await
             .expect("managed host network config should be available")

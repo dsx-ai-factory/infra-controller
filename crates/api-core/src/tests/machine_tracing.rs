@@ -143,6 +143,7 @@ async fn machine_rpc_errors_keep_resolved_identity(pool: sqlx::PgPool) {
                 .get_managed_host_network_config(Request::new(
                     rpc::forge::ManagedHostNetworkConfigRequest {
                         dpu_machine_id: Some(id),
+                        ..Default::default()
                     }
                 ))
                 .instrument(span)
@@ -241,6 +242,7 @@ async fn provisioning_and_network_config_operations_record_inventory_identity(po
             .get_managed_host_network_config(Request::new(
                 rpc::forge::ManagedHostNetworkConfigRequest {
                     dpu_machine_id: Some(id),
+                    ..Default::default()
                 },
             ))
             .instrument(tracing::info_span!("network_config"))

@@ -18,7 +18,10 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use ::rpc::admin_cli::OutputFormat;
-use ::rpc::forge::{AddressFamily, FlatInterfaceConfig, ManagedHostNetworkConfigResponse};
+use ::rpc::forge::{
+    AddressFamily, FlatInterfaceConfig, ManagedHostNetworkConfigRequest,
+    ManagedHostNetworkConfigResponse,
+};
 use carbide_uuid::machine::{DpuMachineId, MachineId};
 use prettytable::{Cell, Row, Table, format, row};
 
@@ -59,7 +62,13 @@ async fn show_dpu_network_config(
     dpu_id: DpuMachineId,
     output_format: OutputFormat,
 ) -> CarbideCliResult<()> {
-    let config = api_client.0.get_managed_host_network_config(dpu_id).await?;
+    let config = api_client
+        .0
+        .get_managed_host_network_config(ManagedHostNetworkConfigRequest {
+            dpu_machine_id: Some(dpu_id),
+            ..Default::default()
+        })
+        .await?;
     match output_format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string(&config)?);

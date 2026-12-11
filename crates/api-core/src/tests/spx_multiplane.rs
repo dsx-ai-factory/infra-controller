@@ -411,6 +411,7 @@ async fn spx_multiplane_invalid_declarations_preserve_network_config_poll(pool: 
         env.api.get_managed_host_network_config(Request::new(
             forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(host.dpu().id),
+                ..Default::default()
             },
         ))
     };
@@ -476,6 +477,7 @@ async fn spx_multiplane_requests_persist_and_reach_dpu_without_attachments(pool:
         env.api.get_managed_host_network_config(Request::new(
             forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(host.dpu().id),
+                ..Default::default()
             },
         ))
     };
@@ -790,6 +792,7 @@ async fn spx_multiplane_broadcasts_to_bf4_dpus_and_keeps_readback_independent(po
             env.api.get_managed_host_network_config(Request::new(
                 forge::ManagedHostNetworkConfigRequest {
                     dpu_machine_id: Some(*dpu),
+                    ..Default::default()
                 },
             )),
         )
@@ -898,6 +901,7 @@ async fn spx_multiplane_broadcasts_to_bf4_dpus_and_keeps_readback_independent(po
         .api
         .get_managed_host_network_config(Request::new(forge::ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu_ids[1]),
+            ..Default::default()
         }))
         .await
         .unwrap()

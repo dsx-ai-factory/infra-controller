@@ -100,6 +100,7 @@ async fn fnn_deletion_waits_for_every_receiver_and_dpu(pool: PgPool) {
             .api
             .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(first.dpu().id),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -138,6 +139,7 @@ async fn fnn_deletion_waits_for_every_receiver_and_dpu(pool: PgPool) {
             .api
             .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(first.dpu().id),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -319,6 +321,7 @@ async fn concurrent_peering_deletions_wait_for_the_receiver(
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu),
+            ..Default::default()
         }))
         .await?
         .into_inner();
@@ -365,6 +368,7 @@ async fn concurrent_peering_deletions_wait_for_the_receiver(
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu),
+            ..Default::default()
         }))
         .await?
         .into_inner();

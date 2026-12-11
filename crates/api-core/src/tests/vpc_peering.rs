@@ -983,6 +983,7 @@ async fn test_vpc_peering_network_config(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1017,6 +1018,7 @@ async fn existing_policy_none_disables_fnn_peer_imports(
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await?
         .into_inner();
@@ -1168,6 +1170,7 @@ async fn deprecated_mixed_policy_does_not_activate_existing_fnn_etv_peering(
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await?
         .into_inner();
@@ -1196,6 +1199,7 @@ async fn test_vpc_peering_network_config_exclusive_etv(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1231,6 +1235,7 @@ async fn etv_peering_removal_must_finish_before_vpc_deletion(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1285,6 +1290,7 @@ async fn etv_peering_removal_must_finish_before_vpc_deletion(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -1386,6 +1392,7 @@ async fn test_vpc_peering_network_config_ordered_peerings(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_machine_id),
+            ..Default::default()
         }))
         .await?
         .into_inner();

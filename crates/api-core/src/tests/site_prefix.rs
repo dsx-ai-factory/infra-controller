@@ -269,6 +269,7 @@ async fn dpu_isolation_includes_retained_tenant_roots_without_reactivating_opera
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(host.dpu_ids[0]),
+                ..Default::default()
             },
         ))
         .await
@@ -327,6 +328,7 @@ async fn dpu_isolation_includes_retained_tenant_roots_without_reactivating_opera
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -734,6 +736,7 @@ async fn open_isolation_does_not_require_tenant_null_routes_or_rule_budget(pool:
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -791,6 +794,7 @@ async fn uncovered_retained_tenant_root_blocks_fnn_admin_and_startup_but_not_ver
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -822,6 +826,7 @@ async fn uncovered_retained_tenant_root_blocks_fnn_admin_and_startup_but_not_ver
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -1770,6 +1775,7 @@ async fn dpu_response_retains_containing_roots_for_unassigned_predecessor_prefix
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         }))
         .await?
         .into_inner();
@@ -1850,6 +1856,7 @@ async fn dpu_response_uses_explicit_fnn_null_route_override(
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu().id),
+            ..Default::default()
         }))
         .await?
         .into_inner();

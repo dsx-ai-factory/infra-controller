@@ -306,6 +306,7 @@ async fn test_host_network_config_carries_tenant_dhcp_values_for_option_set_os(p
             .get_managed_host_network_config(Request::new(
                 rpc::forge::ManagedHostNetworkConfigRequest {
                     dpu_machine_id: Some(host.dpu().id),
+                    ..Default::default()
                 },
             ))
             .await
