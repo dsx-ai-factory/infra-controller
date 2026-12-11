@@ -127,7 +127,7 @@ async fn cancellation_stops_a_stalled_peer_fetch() -> Result<()> {
         cancellation.cancel();
         timeout(Duration::from_secs(2), run)
             .await
-            .wrap_err("monitor did not exit while Core held the response open")
+            .wrap_err("monitor did not exit while core held the response open")
     }
     .await;
     server.abort();
