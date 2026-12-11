@@ -3492,6 +3492,94 @@ async fn check_segment_id_taken_during_preparation(
     fixture.stop().await
 }
 
+/// The CIDR seen by preliminary admission may be taken while the provider
+/// prepares a VLAN. The persisted subnet and gateway must use the next CIDR.
+#[crate::sqlx_test]
+async fn provider_subnet_reselects_after_external_preparation(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let fixture = segment_fixture(database, &SEGMENT_POOLS).await?;
+    create_fixture_tenant(&fixture.env, FIXTURE_TENANT_ORG_ID).await?;
+    let api = &fixture.env.api;
+    let vpc = api
+        .create_vpc(VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID).tonic_request())
+        .await?
+        .into_inner()
+        .id;
+    let id = || rpc::common::Uuid {
+        value: uuid::Uuid::new_v4().to_string(),
+    };
+    let root = id();
+    let grant = id();
+    api.register_provider_ip_source(Request::new(forge::RegisterProviderIpSourceRequest {
+        id: Some(root.clone()),
+        prefix: "192.0.4.0/24".into(),
+        site_prefix_id: None,
+        routing_type: forge::ProviderIpRoutingType::Public as i32,
+    }))
+    .await?;
+    api.create_provider_ip_allocation(Request::new(forge::CreateProviderIpAllocationRequest {
+        allocation_id: Some(id()),
+        tenant_organization_id: FIXTURE_TENANT_ORG_ID.into(),
+        grants: vec![forge::ProviderIpGrantRequest {
+            id: Some(grant.clone()),
+            source_id: Some(root),
+            constraint_id: Some(id()),
+            selection: Some(forge::ProviderPrefixSelection {
+                value: Some(forge::provider_prefix_selection::Value::PrefixLength(24)),
+            }),
+            ..Default::default()
+        }],
+    }))
+    .await?;
+    let pause = &fixture.provider.allocate_pause;
+    pause.pause_next.store(true, Ordering::SeqCst);
+    let creation = api.create_network_segment_from_ip_block(Request::new(
+        forge::CreateNetworkSegmentFromIpBlockRequest {
+            segment: Some(forge::NetworkSegmentCreationRequest {
+                name: "provider subnet".into(),
+                vpc_id: vpc,
+                ..Default::default()
+            }),
+            grant_id: Some(grant.clone()),
+            prefix_length: Some(26),
+            reserve_first: 2,
+        },
+    ));
+    let segment = {
+        tokio::pin!(creation);
+        tokio::select! {
+            result = &mut creation => panic!("segment completed before provider reservation: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5),pause.entered.notified()) => result?,
+        }
+        // An older caller supplies its own prefix. It acquires the same grant
+        // association while the new Subnet RPC has released its transaction.
+        api.create_vpc_prefix(Request::new(forge::VpcPrefixCreationRequest {
+            vpc_id: vpc,
+            config: Some(forge::VpcPrefixConfig {
+                prefix: "192.0.4.0/26".into(),
+            }),
+            ..Default::default()
+        }))
+        .await?;
+        pause.resume.notify_one();
+        creation.await?.into_inner()
+    };
+    let prefix = &segment.config.unwrap().prefixes[0];
+    assert_eq!(prefix.prefix, "192.0.4.64/26");
+    assert_eq!(prefix.gateway.as_deref(), Some("192.0.4.65"));
+    assert_eq!(prefix.reserve_first, 2);
+    let blocks = api
+        .find_provider_ip_block_ids(Request::new(forge::ProviderIpBlockSearchFilter {
+            network_segment_id: segment.id,
+            ..Default::default()
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(blocks.ids, vec![grant]);
+    fixture.stop().await
+}
+
 /// A VPC prefix can be created while the segment is waiting for a provider.
 /// The final admission check must see it and release both unused reservations.
 #[crate::sqlx_test]

@@ -59,6 +59,16 @@ const (
 	Forge_CreateSitePrefix_FullMethodName                                   = "/forge.Forge/CreateSitePrefix"
 	Forge_UpdateSitePrefix_FullMethodName                                   = "/forge.Forge/UpdateSitePrefix"
 	Forge_DeleteSitePrefix_FullMethodName                                   = "/forge.Forge/DeleteSitePrefix"
+	Forge_RegisterProviderIpSource_FullMethodName                           = "/forge.Forge/RegisterProviderIpSource"
+	Forge_DeleteProviderIpSource_FullMethodName                             = "/forge.Forge/DeleteProviderIpSource"
+	Forge_CreateProviderIpAllocation_FullMethodName                         = "/forge.Forge/CreateProviderIpAllocation"
+	Forge_ImportProviderIpAllocations_FullMethodName                        = "/forge.Forge/ImportProviderIpAllocations"
+	Forge_ResizeProviderIpGrant_FullMethodName                              = "/forge.Forge/ResizeProviderIpGrant"
+	Forge_DeleteProviderIpAllocation_FullMethodName                         = "/forge.Forge/DeleteProviderIpAllocation"
+	Forge_FindProviderIpBlockIds_FullMethodName                             = "/forge.Forge/FindProviderIpBlockIds"
+	Forge_FindProviderIpBlocksByIds_FullMethodName                          = "/forge.Forge/FindProviderIpBlocksByIds"
+	Forge_CreateNetworkSegmentFromIpBlock_FullMethodName                    = "/forge.Forge/CreateNetworkSegmentFromIpBlock"
+	Forge_CreateVpcPrefixFromIpBlock_FullMethodName                         = "/forge.Forge/CreateVpcPrefixFromIpBlock"
 	Forge_FindSitePrefixIds_FullMethodName                                  = "/forge.Forge/FindSitePrefixIds"
 	Forge_FindSitePrefixesByIds_FullMethodName                              = "/forge.Forge/FindSitePrefixesByIds"
 	Forge_CreateVpcPeering_FullMethodName                                   = "/forge.Forge/CreateVpcPeering"
@@ -682,6 +692,26 @@ type ForgeClient interface {
 	CreateSitePrefix(ctx context.Context, in *SitePrefixCreationRequest, opts ...grpc.CallOption) (*SitePrefix, error)
 	UpdateSitePrefix(ctx context.Context, in *SitePrefixUpdateRequest, opts ...grpc.CallOption) (*SitePrefix, error)
 	DeleteSitePrefix(ctx context.Context, in *SitePrefixDeletionRequest, opts ...grpc.CallOption) (*SitePrefixDeletionResult, error)
+	// Register a manual source or attach its stable ID to the matching operator SitePrefix.
+	RegisterProviderIpSource(ctx context.Context, in *RegisterProviderIpSourceRequest, opts ...grpc.CallOption) (*ProviderIpBlock, error)
+	// Release an unused manual source. Repeating a successful delete succeeds.
+	DeleteProviderIpSource(ctx context.Context, in *DeleteProviderIpSourceRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Atomically grant free CIDRs to one tenant. Exact CIDRs must also be free.
+	CreateProviderIpAllocation(ctx context.Context, in *CreateProviderIpAllocationRequest, opts ...grpc.CallOption) (*ProviderIpBlockList, error)
+	// Restore exact grants and their matching pre-existing provider consumers in one transaction.
+	ImportProviderIpAllocations(ctx context.Context, in *ImportProviderIpAllocationsRequest, opts ...grpc.CallOption) (*ProviderIpBlockList, error)
+	// Move an unused grant to free space of the requested length within its parent.
+	ResizeProviderIpGrant(ctx context.Context, in *ResizeProviderIpGrantRequest, opts ...grpc.CallOption) (*ProviderIpBlock, error)
+	// Release every grant in an Allocation once all grants are unused.
+	DeleteProviderIpAllocation(ctx context.Context, in *DeleteProviderIpAllocationRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// List matching provider source and grant IDs in ascending ID order.
+	FindProviderIpBlockIds(ctx context.Context, in *ProviderIpBlockSearchFilter, opts ...grpc.CallOption) (*ProviderIpBlockIdList, error)
+	// Read blocks by stable ID in ascending ID order, omitting unknown IDs.
+	FindProviderIpBlocksByIds(ctx context.Context, in *ProviderIpBlockIdList, opts ...grpc.CallOption) (*ProviderIpBlockList, error)
+	// Choose a free CIDR and create a tenant Subnet using the named grant.
+	CreateNetworkSegmentFromIpBlock(ctx context.Context, in *CreateNetworkSegmentFromIpBlockRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
+	// Choose a free CIDR and create a VPC Prefix using the named grant.
+	CreateVpcPrefixFromIpBlock(ctx context.Context, in *CreateVpcPrefixFromIpBlockRequest, opts ...grpc.CallOption) (*VpcPrefix, error)
 	FindSitePrefixIds(ctx context.Context, in *SitePrefixSearchFilter, opts ...grpc.CallOption) (*SitePrefixIdList, error)
 	FindSitePrefixesByIds(ctx context.Context, in *SitePrefixesByIdsRequest, opts ...grpc.CallOption) (*SitePrefixList, error)
 	// VPC peering
@@ -2275,6 +2305,106 @@ func (c *forgeClient) DeleteSitePrefix(ctx context.Context, in *SitePrefixDeleti
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SitePrefixDeletionResult)
 	err := c.cc.Invoke(ctx, Forge_DeleteSitePrefix_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) RegisterProviderIpSource(ctx context.Context, in *RegisterProviderIpSourceRequest, opts ...grpc.CallOption) (*ProviderIpBlock, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProviderIpBlock)
+	err := c.cc.Invoke(ctx, Forge_RegisterProviderIpSource_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) DeleteProviderIpSource(ctx context.Context, in *DeleteProviderIpSourceRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_DeleteProviderIpSource_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CreateProviderIpAllocation(ctx context.Context, in *CreateProviderIpAllocationRequest, opts ...grpc.CallOption) (*ProviderIpBlockList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProviderIpBlockList)
+	err := c.cc.Invoke(ctx, Forge_CreateProviderIpAllocation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ImportProviderIpAllocations(ctx context.Context, in *ImportProviderIpAllocationsRequest, opts ...grpc.CallOption) (*ProviderIpBlockList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProviderIpBlockList)
+	err := c.cc.Invoke(ctx, Forge_ImportProviderIpAllocations_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ResizeProviderIpGrant(ctx context.Context, in *ResizeProviderIpGrantRequest, opts ...grpc.CallOption) (*ProviderIpBlock, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProviderIpBlock)
+	err := c.cc.Invoke(ctx, Forge_ResizeProviderIpGrant_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) DeleteProviderIpAllocation(ctx context.Context, in *DeleteProviderIpAllocationRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_DeleteProviderIpAllocation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindProviderIpBlockIds(ctx context.Context, in *ProviderIpBlockSearchFilter, opts ...grpc.CallOption) (*ProviderIpBlockIdList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProviderIpBlockIdList)
+	err := c.cc.Invoke(ctx, Forge_FindProviderIpBlockIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindProviderIpBlocksByIds(ctx context.Context, in *ProviderIpBlockIdList, opts ...grpc.CallOption) (*ProviderIpBlockList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProviderIpBlockList)
+	err := c.cc.Invoke(ctx, Forge_FindProviderIpBlocksByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CreateNetworkSegmentFromIpBlock(ctx context.Context, in *CreateNetworkSegmentFromIpBlockRequest, opts ...grpc.CallOption) (*NetworkSegment, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NetworkSegment)
+	err := c.cc.Invoke(ctx, Forge_CreateNetworkSegmentFromIpBlock_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CreateVpcPrefixFromIpBlock(ctx context.Context, in *CreateVpcPrefixFromIpBlockRequest, opts ...grpc.CallOption) (*VpcPrefix, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VpcPrefix)
+	err := c.cc.Invoke(ctx, Forge_CreateVpcPrefixFromIpBlock_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7714,6 +7844,26 @@ type ForgeServer interface {
 	CreateSitePrefix(context.Context, *SitePrefixCreationRequest) (*SitePrefix, error)
 	UpdateSitePrefix(context.Context, *SitePrefixUpdateRequest) (*SitePrefix, error)
 	DeleteSitePrefix(context.Context, *SitePrefixDeletionRequest) (*SitePrefixDeletionResult, error)
+	// Register a manual source or attach its stable ID to the matching operator SitePrefix.
+	RegisterProviderIpSource(context.Context, *RegisterProviderIpSourceRequest) (*ProviderIpBlock, error)
+	// Release an unused manual source. Repeating a successful delete succeeds.
+	DeleteProviderIpSource(context.Context, *DeleteProviderIpSourceRequest) (*emptypb.Empty, error)
+	// Atomically grant free CIDRs to one tenant. Exact CIDRs must also be free.
+	CreateProviderIpAllocation(context.Context, *CreateProviderIpAllocationRequest) (*ProviderIpBlockList, error)
+	// Restore exact grants and their matching pre-existing provider consumers in one transaction.
+	ImportProviderIpAllocations(context.Context, *ImportProviderIpAllocationsRequest) (*ProviderIpBlockList, error)
+	// Move an unused grant to free space of the requested length within its parent.
+	ResizeProviderIpGrant(context.Context, *ResizeProviderIpGrantRequest) (*ProviderIpBlock, error)
+	// Release every grant in an Allocation once all grants are unused.
+	DeleteProviderIpAllocation(context.Context, *DeleteProviderIpAllocationRequest) (*emptypb.Empty, error)
+	// List matching provider source and grant IDs in ascending ID order.
+	FindProviderIpBlockIds(context.Context, *ProviderIpBlockSearchFilter) (*ProviderIpBlockIdList, error)
+	// Read blocks by stable ID in ascending ID order, omitting unknown IDs.
+	FindProviderIpBlocksByIds(context.Context, *ProviderIpBlockIdList) (*ProviderIpBlockList, error)
+	// Choose a free CIDR and create a tenant Subnet using the named grant.
+	CreateNetworkSegmentFromIpBlock(context.Context, *CreateNetworkSegmentFromIpBlockRequest) (*NetworkSegment, error)
+	// Choose a free CIDR and create a VPC Prefix using the named grant.
+	CreateVpcPrefixFromIpBlock(context.Context, *CreateVpcPrefixFromIpBlockRequest) (*VpcPrefix, error)
 	FindSitePrefixIds(context.Context, *SitePrefixSearchFilter) (*SitePrefixIdList, error)
 	FindSitePrefixesByIds(context.Context, *SitePrefixesByIdsRequest) (*SitePrefixList, error)
 	// VPC peering
@@ -9046,6 +9196,36 @@ func (UnimplementedForgeServer) UpdateSitePrefix(context.Context, *SitePrefixUpd
 }
 func (UnimplementedForgeServer) DeleteSitePrefix(context.Context, *SitePrefixDeletionRequest) (*SitePrefixDeletionResult, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteSitePrefix not implemented")
+}
+func (UnimplementedForgeServer) RegisterProviderIpSource(context.Context, *RegisterProviderIpSourceRequest) (*ProviderIpBlock, error) {
+	return nil, status.Error(codes.Unimplemented, "method RegisterProviderIpSource not implemented")
+}
+func (UnimplementedForgeServer) DeleteProviderIpSource(context.Context, *DeleteProviderIpSourceRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteProviderIpSource not implemented")
+}
+func (UnimplementedForgeServer) CreateProviderIpAllocation(context.Context, *CreateProviderIpAllocationRequest) (*ProviderIpBlockList, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateProviderIpAllocation not implemented")
+}
+func (UnimplementedForgeServer) ImportProviderIpAllocations(context.Context, *ImportProviderIpAllocationsRequest) (*ProviderIpBlockList, error) {
+	return nil, status.Error(codes.Unimplemented, "method ImportProviderIpAllocations not implemented")
+}
+func (UnimplementedForgeServer) ResizeProviderIpGrant(context.Context, *ResizeProviderIpGrantRequest) (*ProviderIpBlock, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResizeProviderIpGrant not implemented")
+}
+func (UnimplementedForgeServer) DeleteProviderIpAllocation(context.Context, *DeleteProviderIpAllocationRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteProviderIpAllocation not implemented")
+}
+func (UnimplementedForgeServer) FindProviderIpBlockIds(context.Context, *ProviderIpBlockSearchFilter) (*ProviderIpBlockIdList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindProviderIpBlockIds not implemented")
+}
+func (UnimplementedForgeServer) FindProviderIpBlocksByIds(context.Context, *ProviderIpBlockIdList) (*ProviderIpBlockList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindProviderIpBlocksByIds not implemented")
+}
+func (UnimplementedForgeServer) CreateNetworkSegmentFromIpBlock(context.Context, *CreateNetworkSegmentFromIpBlockRequest) (*NetworkSegment, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateNetworkSegmentFromIpBlock not implemented")
+}
+func (UnimplementedForgeServer) CreateVpcPrefixFromIpBlock(context.Context, *CreateVpcPrefixFromIpBlockRequest) (*VpcPrefix, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateVpcPrefixFromIpBlock not implemented")
 }
 func (UnimplementedForgeServer) FindSitePrefixIds(context.Context, *SitePrefixSearchFilter) (*SitePrefixIdList, error) {
 	return nil, status.Error(codes.Unimplemented, "method FindSitePrefixIds not implemented")
@@ -11306,6 +11486,186 @@ func _Forge_DeleteSitePrefix_Handler(srv interface{}, ctx context.Context, dec f
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).DeleteSitePrefix(ctx, req.(*SitePrefixDeletionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_RegisterProviderIpSource_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisterProviderIpSourceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).RegisterProviderIpSource(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_RegisterProviderIpSource_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).RegisterProviderIpSource(ctx, req.(*RegisterProviderIpSourceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_DeleteProviderIpSource_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteProviderIpSourceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).DeleteProviderIpSource(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_DeleteProviderIpSource_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).DeleteProviderIpSource(ctx, req.(*DeleteProviderIpSourceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CreateProviderIpAllocation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateProviderIpAllocationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreateProviderIpAllocation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreateProviderIpAllocation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreateProviderIpAllocation(ctx, req.(*CreateProviderIpAllocationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ImportProviderIpAllocations_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ImportProviderIpAllocationsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ImportProviderIpAllocations(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ImportProviderIpAllocations_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ImportProviderIpAllocations(ctx, req.(*ImportProviderIpAllocationsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ResizeProviderIpGrant_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResizeProviderIpGrantRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ResizeProviderIpGrant(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ResizeProviderIpGrant_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ResizeProviderIpGrant(ctx, req.(*ResizeProviderIpGrantRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_DeleteProviderIpAllocation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteProviderIpAllocationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).DeleteProviderIpAllocation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_DeleteProviderIpAllocation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).DeleteProviderIpAllocation(ctx, req.(*DeleteProviderIpAllocationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindProviderIpBlockIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ProviderIpBlockSearchFilter)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindProviderIpBlockIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindProviderIpBlockIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindProviderIpBlockIds(ctx, req.(*ProviderIpBlockSearchFilter))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindProviderIpBlocksByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ProviderIpBlockIdList)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindProviderIpBlocksByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindProviderIpBlocksByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindProviderIpBlocksByIds(ctx, req.(*ProviderIpBlockIdList))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CreateNetworkSegmentFromIpBlock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateNetworkSegmentFromIpBlockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreateNetworkSegmentFromIpBlock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreateNetworkSegmentFromIpBlock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreateNetworkSegmentFromIpBlock(ctx, req.(*CreateNetworkSegmentFromIpBlockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CreateVpcPrefixFromIpBlock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateVpcPrefixFromIpBlockRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreateVpcPrefixFromIpBlock(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreateVpcPrefixFromIpBlock_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreateVpcPrefixFromIpBlock(ctx, req.(*CreateVpcPrefixFromIpBlockRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -21057,6 +21417,46 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteSitePrefix",
 			Handler:    _Forge_DeleteSitePrefix_Handler,
+		},
+		{
+			MethodName: "RegisterProviderIpSource",
+			Handler:    _Forge_RegisterProviderIpSource_Handler,
+		},
+		{
+			MethodName: "DeleteProviderIpSource",
+			Handler:    _Forge_DeleteProviderIpSource_Handler,
+		},
+		{
+			MethodName: "CreateProviderIpAllocation",
+			Handler:    _Forge_CreateProviderIpAllocation_Handler,
+		},
+		{
+			MethodName: "ImportProviderIpAllocations",
+			Handler:    _Forge_ImportProviderIpAllocations_Handler,
+		},
+		{
+			MethodName: "ResizeProviderIpGrant",
+			Handler:    _Forge_ResizeProviderIpGrant_Handler,
+		},
+		{
+			MethodName: "DeleteProviderIpAllocation",
+			Handler:    _Forge_DeleteProviderIpAllocation_Handler,
+		},
+		{
+			MethodName: "FindProviderIpBlockIds",
+			Handler:    _Forge_FindProviderIpBlockIds_Handler,
+		},
+		{
+			MethodName: "FindProviderIpBlocksByIds",
+			Handler:    _Forge_FindProviderIpBlocksByIds_Handler,
+		},
+		{
+			MethodName: "CreateNetworkSegmentFromIpBlock",
+			Handler:    _Forge_CreateNetworkSegmentFromIpBlock_Handler,
+		},
+		{
+			MethodName: "CreateVpcPrefixFromIpBlock",
+			Handler:    _Forge_CreateVpcPrefixFromIpBlock_Handler,
 		},
 		{
 			MethodName: "FindSitePrefixIds",

@@ -121,6 +121,27 @@ service Forge {
   rpc CreateSitePrefix(SitePrefixCreationRequest) returns (SitePrefix);
   rpc UpdateSitePrefix(SitePrefixUpdateRequest) returns (SitePrefix);
   rpc DeleteSitePrefix(SitePrefixDeletionRequest) returns (SitePrefixDeletionResult);
+  // Register a manual source or attach its stable ID to the matching operator SitePrefix.
+  rpc RegisterProviderIpSource(RegisterProviderIpSourceRequest) returns (ProviderIpBlock);
+  // Release an unused manual source. Repeating a successful delete succeeds.
+  rpc DeleteProviderIpSource(DeleteProviderIpSourceRequest) returns (google.protobuf.Empty);
+  // Atomically grant free CIDRs to one tenant. Exact CIDRs must also be free.
+  rpc CreateProviderIpAllocation(CreateProviderIpAllocationRequest) returns (ProviderIpBlockList);
+  // Restore exact grants and their matching pre-existing provider consumers in one transaction.
+  rpc ImportProviderIpAllocations(ImportProviderIpAllocationsRequest) returns (ProviderIpBlockList);
+  // Move an unused grant to free space of the requested length within its parent.
+  rpc ResizeProviderIpGrant(ResizeProviderIpGrantRequest) returns (ProviderIpBlock);
+  // Release every grant in an Allocation once all grants are unused.
+  rpc DeleteProviderIpAllocation(DeleteProviderIpAllocationRequest) returns (google.protobuf.Empty);
+  // List matching provider source and grant IDs in ascending ID order.
+  rpc FindProviderIpBlockIds(ProviderIpBlockSearchFilter) returns (ProviderIpBlockIdList);
+  // Read blocks by stable ID in ascending ID order, omitting unknown IDs.
+  rpc FindProviderIpBlocksByIds(ProviderIpBlockIdList) returns (ProviderIpBlockList);
+  // Choose a free CIDR and create a tenant Subnet using the named grant.
+  rpc CreateNetworkSegmentFromIpBlock(CreateNetworkSegmentFromIpBlockRequest) returns (NetworkSegment);
+  // Choose a free CIDR and create a VPC Prefix using the named grant.
+  rpc CreateVpcPrefixFromIpBlock(CreateVpcPrefixFromIpBlockRequest) returns (VpcPrefix);
+
   rpc FindSitePrefixIds(SitePrefixSearchFilter) returns (SitePrefixIdList);
   rpc FindSitePrefixesByIds(SitePrefixesByIdsRequest) returns (SitePrefixList);
 
@@ -12583,6 +12604,128 @@ message SitePrefixDeletionResult {
 
 message SitePrefixStateHistoriesRequest {
   repeated common.SitePrefixId site_prefix_ids = 1;
+}
+
+// Provider routing inherited by every grant from its top-level source.
+enum ProviderIpRoutingType {
+  PROVIDER_IP_ROUTING_TYPE_UNSPECIFIED = 0;
+  PROVIDER_IP_ROUTING_TYPE_DATACENTER_ONLY = 1;
+  PROVIDER_IP_ROUTING_TYPE_PUBLIC = 2;
+}
+
+// A provider source or tenant grant with its stable inventory identity and CIDR.
+message ProviderIpBlock {
+  common.UUID id = 1;
+  string prefix = 2;
+  ProviderIpRoutingType routing_type = 3;
+  // Set on sources adopted from an operator-managed SitePrefix.
+  common.SitePrefixId site_prefix_id = 4;
+  // The following fields are present only on grants.
+  common.UUID parent_id = 5;
+  optional string tenant_organization_id = 6;
+  common.UUID allocation_id = 7;
+  common.UUID constraint_id = 8;
+}
+
+message RegisterProviderIpSourceRequest {
+  // Required stable IP Block ID, including when adopting a pre-existing source.
+  common.UUID id = 1;
+  string prefix = 2;
+  // When supplied, the operator SitePrefix must have this exact CIDR and matching routing type.
+  // Omission on a retry preserves an existing association.
+  common.SitePrefixId site_prefix_id = 3;
+  ProviderIpRoutingType routing_type = 4;
+}
+
+message DeleteProviderIpSourceRequest {
+  // Only unused manually managed sources may be deleted by this RPC.
+  common.UUID id = 1;
+}
+
+message ProviderPrefixSelection {
+  // Required. Length selects the first available aligned CIDR, including the whole
+  // parent. An exact request requires a canonical CIDR within the parent.
+  oneof value {
+    uint32 prefix_length = 1;
+    string exact_prefix = 2;
+  }
+}
+
+message ProviderIpGrantRequest {
+  common.UUID id = 1;
+  // The provider source or previously granted block that supplies this allocation.
+  common.UUID source_id = 2;
+  common.UUID constraint_id = 3;
+  ProviderPrefixSelection selection = 4;
+  // Import only. Supply the IDs of existing Subnets and VPC Prefixes funded
+  // by this grant in REST. Their tenant and CIDR must match this grant.
+  repeated common.NetworkSegmentId existing_subnet_ids = 5;
+  repeated common.VpcPrefixId existing_vpc_prefix_ids = 6;
+}
+
+message CreateProviderIpAllocationRequest {
+  common.UUID allocation_id = 1;
+  string tenant_organization_id = 2;
+  // Complete, non-empty set of IP constraints, one per source. All succeed or
+  // fail together. Replaying an identical request returns the persisted grants.
+  repeated ProviderIpGrantRequest grants = 3;
+}
+
+// Restore complete REST Allocations and their known children in one transaction.
+// Supply parents before delegated grants, with original IDs and exact CIDRs.
+// Only explicitly listed Subnets and VPC Prefixes acquire a grant association.
+// Other retained prefixes still occupy space. An operator root may be draining.
+message ImportProviderIpAllocationsRequest {
+  repeated CreateProviderIpAllocationRequest allocations = 1;
+}
+
+message ResizeProviderIpGrantRequest {
+  common.UUID id = 1;
+  string tenant_organization_id = 2;
+  // Compare against the current CIDR before changing an unused grant.
+  string expected_prefix = 3;
+  optional uint32 prefix_length = 4;
+}
+
+message DeleteProviderIpAllocationRequest {
+  common.UUID allocation_id = 1;
+  string tenant_organization_id = 2;
+}
+
+message ProviderIpBlockSearchFilter {
+  // Omitted fields are unrestricted. Multiple filters must all match.
+  optional string tenant_organization_id = 1;
+  common.UUID allocation_id = 2;
+  common.NetworkSegmentId network_segment_id = 3;
+  common.VpcPrefixId vpc_prefix_id = 4;
+}
+
+message ProviderIpBlockIdList {
+  repeated common.UUID ids = 1;
+}
+message ProviderIpBlockList {
+  repeated ProviderIpBlock blocks = 1;
+}
+
+message CreateNetworkSegmentFromIpBlockRequest {
+  // A tenant segment with a VPC and empty prefixes. Core supplies one IPv4
+  // prefix and its first usable address as gateway. A supplied ID already in use
+  // returns ALREADY_EXISTS, including while deletion is pending.
+  NetworkSegmentCreationRequest segment = 1;
+  common.UUID grant_id = 2;
+  optional uint32 prefix_length = 3;
+  // Deployment's count of leading addresses reserved from dynamic allocation.
+  // Zero (the default) reserves no additional addresses. Negative values fail.
+  int32 reserve_first = 4;
+}
+
+message CreateVpcPrefixFromIpBlockRequest {
+  // Provide VPC, optional resource ID and metadata. Core supplies the CIDR and
+  // resolves the source SitePrefix. Omit prefix, config and site_prefix_id.
+  // A supplied ID already in use returns ALREADY_EXISTS, including during deletion.
+  VpcPrefixCreationRequest vpc_prefix = 1;
+  common.UUID grant_id = 2;
+  ProviderPrefixSelection selection = 3;
 }
 
 // All fields are optional. An empty filter returns the complete inventory.

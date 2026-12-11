@@ -87,6 +87,22 @@ impl InternalRBACRules {
         x.perm("CreateSitePrefix", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("UpdateSitePrefix", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("DeleteSitePrefix", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("RegisterProviderIpSource", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("DeleteProviderIpSource", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("CreateProviderIpAllocation", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm(
+            "ImportProviderIpAllocations",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm("ResizeProviderIpGrant", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("DeleteProviderIpAllocation", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("FindProviderIpBlockIds", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("FindProviderIpBlocksByIds", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm(
+            "CreateNetworkSegmentFromIpBlock",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm("CreateVpcPrefixFromIpBlock", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("FindSitePrefixIds", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("FindSitePrefixesByIds", vec![ForgeAdminCLI, SiteAgent]);
         x.perm(

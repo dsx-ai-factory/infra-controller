@@ -477,7 +477,7 @@ fn build_candidate_subnet(
 // be some fragmentation. However, if you then ask for a /32
 // or a /31, it will be able to allocate that next subnet
 // within the available space; we try not to waste IPs!
-fn next_available_prefix(
+pub(crate) fn next_available_prefix(
     network_segment: IpNetwork,
     prefix_length: u8,
     allocated_networks: Vec<IpNetwork>,

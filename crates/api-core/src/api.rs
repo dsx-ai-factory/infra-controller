@@ -413,6 +413,76 @@ impl Forge for Api {
         crate::handlers::vpc::get_routing_state(self, request).await
     }
 
+    async fn register_provider_ip_source(
+        &self,
+        request: Request<rpc::RegisterProviderIpSourceRequest>,
+    ) -> Result<Response<rpc::ProviderIpBlock>, Status> {
+        crate::handlers::provider_ip_block::register_source(self, request).await
+    }
+
+    async fn delete_provider_ip_source(
+        &self,
+        request: Request<rpc::DeleteProviderIpSourceRequest>,
+    ) -> Result<Response<()>, Status> {
+        crate::handlers::provider_ip_block::delete_source(self, request).await
+    }
+
+    async fn create_provider_ip_allocation(
+        &self,
+        request: Request<rpc::CreateProviderIpAllocationRequest>,
+    ) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
+        crate::handlers::provider_ip_block::create_allocation(self, request).await
+    }
+
+    async fn import_provider_ip_allocations(
+        &self,
+        request: Request<rpc::ImportProviderIpAllocationsRequest>,
+    ) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
+        crate::handlers::provider_ip_block::import_allocations(self, request).await
+    }
+
+    async fn resize_provider_ip_grant(
+        &self,
+        request: Request<rpc::ResizeProviderIpGrantRequest>,
+    ) -> Result<Response<rpc::ProviderIpBlock>, Status> {
+        crate::handlers::provider_ip_block::resize(self, request).await
+    }
+
+    async fn delete_provider_ip_allocation(
+        &self,
+        request: Request<rpc::DeleteProviderIpAllocationRequest>,
+    ) -> Result<Response<()>, Status> {
+        crate::handlers::provider_ip_block::delete_allocation(self, request).await
+    }
+
+    async fn find_provider_ip_block_ids(
+        &self,
+        request: Request<rpc::ProviderIpBlockSearchFilter>,
+    ) -> Result<Response<rpc::ProviderIpBlockIdList>, Status> {
+        crate::handlers::provider_ip_block::find_ids(self, request).await
+    }
+
+    async fn find_provider_ip_blocks_by_ids(
+        &self,
+        request: Request<rpc::ProviderIpBlockIdList>,
+    ) -> Result<Response<rpc::ProviderIpBlockList>, Status> {
+        crate::handlers::provider_ip_block::find_by_ids(self, request).await
+    }
+
+    async fn create_network_segment_from_ip_block(
+        &self,
+        request: Request<rpc::CreateNetworkSegmentFromIpBlockRequest>,
+    ) -> Result<Response<rpc::NetworkSegment>, Status> {
+        crate::handlers::provider_ip_block::create_network_segment(self, request).await
+    }
+
+    async fn create_vpc_prefix_from_ip_block(
+        &self,
+        request: Request<rpc::CreateVpcPrefixFromIpBlockRequest>,
+    ) -> Result<Response<rpc::VpcPrefix>, Status> {
+        crate::handlers::provider_ip_block::create_vpc_prefix(self, request).await
+    }
+
     async fn find_site_prefix_ids(
         &self,
         request: Request<rpc::SitePrefixSearchFilter>,
