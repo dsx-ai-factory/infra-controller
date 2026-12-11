@@ -29,10 +29,10 @@ use health_report::HealthReport;
 use model::machine::{HostHealthConfig, LoadSnapshotOptions, ManagedHostState};
 use sqlx::Error::{ColumnDecode, Decode};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use crate::cfg::file::{PeriodicStateRepublishConfig, RepublishScope};
+use crate::cfg::file::{PeriodicStateRepublishConfig, PublishRate, RepublishScope};
 use crate::mqtt_state_change_hook::message::ManagedHostStateMessage;
 
 const REPUBLISH_WORK_KEY: &str = "managed_host_state_republisher::iteration";
@@ -185,15 +185,7 @@ impl<P: MqttPublisher> ManagedHostStateRepublisher<P> {
         let host_ids = db::managed_host::load_host_ids(&self.db_pool).await?;
         let total = host_ids.len();
 
-        let mut pacing = self
-            .config
-            .max_publishes_per_second
-            .pacing_delay()
-            .map(|period| {
-                let mut ticker = tokio::time::interval_at(Instant::now() + period, period);
-                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                ticker
-            });
+        let mut pacing = pacing_ticker(self.config.max_publishes_per_second);
         let mut reader: db::db_read::PgPoolReader = self.db_pool.clone().into();
         let mut published = 0usize;
         let mut skipped_healthy = 0usize;
@@ -267,6 +259,15 @@ impl<P: MqttPublisher> ManagedHostStateRepublisher<P> {
 
         first_error.map_or(Ok(()), |error| Err(error.into()))
     }
+}
+
+/// A ticker that spaces publishes to `rate`. `None` when `rate` is unlimited.
+pub(super) fn pacing_ticker(rate: PublishRate) -> Option<Interval> {
+    rate.pacing_delay().map(|period| {
+        let mut ticker = tokio::time::interval_at(Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticker
+    })
 }
 
 /// Whether healthy hosts should be published on a given sweep (0-indexed).

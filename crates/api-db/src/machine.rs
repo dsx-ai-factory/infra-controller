@@ -38,9 +38,10 @@ use carbide_uuid::machine_validation::MachineValidationId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
-use health_report::{HealthReport, HealthReportApplyMode};
+use health_report::{HealthProbeAlert, HealthReport, HealthReportApplyMode};
 use lazy_static::lazy_static;
 use mac_address::MacAddress;
+use model::attestation::spdm::AttestationStandingWaiver;
 use model::attestation_scheduling::AttestationScheduling;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::expected_machine::ExpectedMachineData;
@@ -2263,21 +2264,23 @@ pub async fn update_sku_validation_health_report(
 
 /// Stores the complete `attestation` alert list, replacing whatever the source
 /// held before. A caller builds the whole list every time, so an empty one
-/// means the machine has nothing to report and the source is deleted.
+/// means the machine has nothing to report and the source is deleted. Returns
+/// the stored alerts, which keep each continuing alert's `in_alert_since`.
 pub async fn update_attestation_health_report(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     health_report: &HealthReport,
-) -> Result<(), DatabaseError> {
+) -> Result<Vec<HealthProbeAlert>, DatabaseError> {
     if health_report.alerts.is_empty() {
-        return crate::health_report::remove_health_report(
+        crate::health_report::remove_health_report(
             txn,
             "machines",
             machine_id,
             HealthReportApplyMode::Merge,
             HealthReport::ATTESTATION_SOURCE,
         )
-        .await;
+        .await?;
+        return Ok(Vec::new());
     }
 
     // The stored report is the only place an alert's original `in_alert_since`
@@ -2301,7 +2304,8 @@ pub async fn update_attestation_health_report(
         HealthReportApplyMode::Merge,
         &health_report,
     )
-    .await
+    .await?;
+    Ok(health_report.alerts)
 }
 
 /// Returns the latest attestation scheduling decision, or `None` when the
@@ -2338,6 +2342,94 @@ pub async fn set_attestation_scheduling(
         .map_err(|e| DatabaseError::query(query, e))?;
 
     Ok(())
+}
+
+/// Returns the machine's standing waiver, or `None` when none is set.
+pub async fn get_attestation_standing_waiver(
+    txn: impl DbReader<'_>,
+    machine_id: &MachineId,
+) -> Result<Option<AttestationStandingWaiver>, DatabaseError> {
+    let query = "SELECT attestation_standing_waiver_set_by, attestation_standing_waiver_set_at, \
+                 attestation_standing_waiver_reason FROM machines WHERE id=$1";
+
+    let (set_by, set_at, reason): (Option<String>, Option<DateTime<Utc>>, Option<String>) =
+        sqlx::query_as(query)
+            .bind(machine_id)
+            .fetch_one(txn)
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+
+    // The table's check constraint keeps the three columns set together.
+    Ok(match (set_by, set_at, reason) {
+        (Some(set_by), Some(set_at), Some(reason)) => Some(AttestationStandingWaiver {
+            set_by,
+            set_at,
+            reason,
+        }),
+        _ => None,
+    })
+}
+
+/// Sets the machine's standing waiver, replacing any earlier one, and returns it.
+pub async fn set_attestation_standing_waiver(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    set_by: &str,
+    reason: &str,
+) -> Result<AttestationStandingWaiver, DatabaseError> {
+    let query = "UPDATE machines SET attestation_standing_waiver_set_by=$1, \
+                 attestation_standing_waiver_set_at=now(), attestation_standing_waiver_reason=$2 \
+                 WHERE id=$3 RETURNING attestation_standing_waiver_set_at";
+
+    let set_at: DateTime<Utc> = sqlx::query_scalar(query)
+        .bind(set_by)
+        .bind(reason)
+        .bind(machine_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
+
+    Ok(AttestationStandingWaiver {
+        set_by: set_by.to_string(),
+        set_at,
+        reason: reason.to_string(),
+    })
+}
+
+/// Clears the machine's standing waiver, and returns whether it had one. A
+/// machine without one is left unchanged.
+pub async fn clear_attestation_standing_waiver(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT attestation_standing_waiver_set_at IS NOT NULL FROM machines \
+                 WHERE id=$1 FOR NO KEY UPDATE";
+    let waived: bool = sqlx::query_scalar(query)
+        .bind(machine_id)
+        .fetch_optional(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
+    if !waived {
+        return Ok(false);
+    }
+
+    let query = "UPDATE machines SET attestation_standing_waiver_set_by=NULL, \
+                 attestation_standing_waiver_set_at=NULL, attestation_standing_waiver_reason=NULL \
+                 WHERE id=$1";
+    sqlx::query(query)
+        .bind(machine_id)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(true)
 }
 
 pub async fn insert_health_report(

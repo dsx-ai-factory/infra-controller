@@ -842,6 +842,15 @@ impl InternalRBACRules {
         x.perm("TriggerMachineAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("WaiveAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("FailAttestation", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm(
+            "SetAttestationStandingWaiver",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm(
+            "ClearAttestationStandingWaiver",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm("GetMachineAttestationState", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ListAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GetAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm(
@@ -1692,9 +1701,10 @@ mod rbac_rule_tests {
             )],
         ));
 
-        // REST authorizes the caller before proxying these methods to Core as the site agent.
+        // These methods are for REST, which authorizes the caller before calling Core as the site agent.
         for method in [
             "CancelVpcCreation",
+            "ClearAttestationStandingWaiver",
             "CreateAttestationProfile",
             "CreateCredential",
             "CreateDomain",
@@ -1711,6 +1721,7 @@ mod rbac_rule_tests {
             "GetAttestationCoverage",
             "GetAttestationProfile",
             "GetCredentialRotationStatus",
+            "GetMachineAttestationState",
             "InsertPowerShelfHealthReport",
             "InsertRackHealthReport",
             "InsertSwitchHealthReport",
@@ -1726,6 +1737,7 @@ mod rbac_rule_tests {
             "RemoveSwitchHealthReport",
             "ReplaceSku",
             "RotateCredential",
+            "SetAttestationStandingWaiver",
             "TriggerMachineAttestation",
             "UpdateAttestationProfile",
             "UpdateDomain",

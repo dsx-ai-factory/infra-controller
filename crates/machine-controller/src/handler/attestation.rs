@@ -34,6 +34,7 @@ use model::attestation::spdm::{
     SpdmAttestationState, SpdmAttestationStatus, SpdmDeviceAttestation,
     SpdmDeviceAttestationDetails,
 };
+use model::attestation_message::WhatChanged;
 use model::attestation_scheduling::{AttestationScheduling, SchedulingDecision, SchedulingOutcome};
 use model::bmc_info::BmcInfo;
 use model::machine::{
@@ -347,8 +348,15 @@ async fn schedule(
     // need reporting finish here with no job and so no later result to report
     // from. The devices this call scheduled have not finished, so they change
     // nothing the report says yet.
-    let health_report = db::attestation::health::build_health_report(&mut txn, machine_id).await?;
-    db::machine::update_attestation_health_report(&mut txn, machine_id, &health_report).await?;
+    db::attestation::health::update_and_record(
+        &mut txn,
+        machine_id,
+        Some(match result.job_id {
+            Some(job_id) => WhatChanged::JobStarted { job_id },
+            None => WhatChanged::NotScheduled,
+        }),
+    )
+    .await?;
 
     // The caller commits the job with the state that records its ID when applicable.
     Ok((result, txn))
@@ -469,9 +477,19 @@ fn from_component_integrity(
     }
 }
 
+/// A standing waiver lets the host's lifecycle continue past an attestation failure.
+fn has_standing_waiver(mh_snapshot: &ManagedHostStateSnapshot) -> bool {
+    mh_snapshot
+        .host_snapshot
+        .config
+        .attestation_standing_waiver
+        .is_some()
+}
+
 /// Continue past SPDM when selected attesters have passed or been cancelled, or
-/// attestation is disabled or selects no work. The destination follows
-/// [`FailureDetails::source`] without scheduling another attestation.
+/// failed under a standing waiver, or attestation is disabled or selects no
+/// work. The destination follows [`FailureDetails::source`] without scheduling
+/// another attestation.
 /// While waiting, fill an empty machine failure record from the lifecycle failure.
 /// Accepted recovery clears the stored SPDM failure and preserves other failures.
 pub(crate) async fn handle_spdm_attestation_failed_recovery(
@@ -522,15 +540,20 @@ pub(crate) async fn handle_spdm_attestation_failed_recovery(
     // Cancellation waives attestation; a pass satisfies it. Neither needs a new job.
     // Disabled attestation and an empty selection follow scheduling's skip path.
     let should_advance = selected_device_ids.is_empty()
-        || matches!(
-            db::attestation::spdm::list_single_machine_attestation_status(
-                &mut txn,
-                host_machine_id,
-                Some(&selected_device_ids),
-            )
-            .await?,
-            SpdmAttestationStatus::Passed | SpdmAttestationStatus::Waived
-        );
+        || match db::attestation::spdm::list_single_machine_attestation_status(
+            &mut txn,
+            host_machine_id,
+            Some(&selected_device_ids),
+        )
+        .await?
+        {
+            SpdmAttestationStatus::Passed | SpdmAttestationStatus::Waived => true,
+            SpdmAttestationStatus::Failed => has_standing_waiver(mh_snapshot),
+            // Job results never produce the last two.
+            SpdmAttestationStatus::InProgress
+            | SpdmAttestationStatus::NotAttested
+            | SpdmAttestationStatus::SpdmDisabled => false,
+        };
     if !should_advance {
         // Keep already-failed hosts visible through the same machine API field.
         if machine.status.failure_details.cause == FailureCause::NoError {
@@ -676,6 +699,9 @@ pub(crate) async fn handle_spdm_poll_state(
         SpdmAttestationStatus::Passed | SpdmAttestationStatus::Waived => {
             Ok(StateHandlerOutcome::transition(next_skip_state).with_txn(txn))
         }
+        SpdmAttestationStatus::Failed if has_standing_waiver(mh_snapshot) => {
+            Ok(StateHandlerOutcome::transition(next_skip_state).with_txn(txn))
+        }
         SpdmAttestationStatus::Failed => {
             // Use the same job devices and latest revisions as the machine status.
             let attestation_states = db::attestation::spdm::get_latest_attestations_for_machine_id(
@@ -716,7 +742,10 @@ pub(crate) async fn handle_spdm_poll_state(
             })
             .with_txn(txn))
         }
-        SpdmAttestationStatus::InProgress => Ok(StateHandlerOutcome::do_nothing()),
+        // Job results never produce the last two.
+        SpdmAttestationStatus::InProgress
+        | SpdmAttestationStatus::NotAttested
+        | SpdmAttestationStatus::SpdmDisabled => Ok(StateHandlerOutcome::do_nothing()),
     }
 }
 

@@ -1082,7 +1082,7 @@ decisions:
   section: Firmware and hardware policy
   stated: false
   source: 'NICo TOML file: `[spdm]` `enabled`, `[spdm.nras_config]` `nras_url`, `nras_jwks_url`,
-    `validate_jwt_expiry` (`crates/api-core/src/cfg/README.md`; `docs/design/attestation/attestation-profiles.md`);
+    `validate_jwt_expiry`, optional `nras_issuer` (`crates/api-core/src/cfg/README.md`; `docs/design/attestation/attestation-profiles.md`);
     `nico-admin-cli attestation spdm {list,get,trigger,cancel,coverage,profile}`'
   options:
   - name: 'Off'

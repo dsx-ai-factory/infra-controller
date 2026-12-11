@@ -645,6 +645,17 @@ impl MachineStateHandler {
             .map(|instance| instance.config.tenant.tenant_organization_id.clone());
         ctx.metrics.is_host_bios_password_set =
             state.host_snapshot.bios_password_set_time.is_some();
+        ctx.metrics.attestation_standing_waivers = usize::from(
+            state
+                .host_snapshot
+                .config
+                .attestation_standing_waiver
+                .is_some(),
+        ) + state
+            .dpu_snapshots
+            .iter()
+            .filter(|dpu| dpu.config.attestation_standing_waiver.is_some())
+            .count();
         ctx.metrics.sku = state.host_snapshot.config.hw_sku.clone();
         ctx.metrics.sku_device_type = state.host_snapshot.status.hw_sku_device_type.clone();
 

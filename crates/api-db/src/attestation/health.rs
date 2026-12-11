@@ -22,10 +22,11 @@ use std::collections::HashSet;
 use carbide_uuid::machine::MachineId;
 use health_report::{HealthProbeAlert, HealthReport};
 use model::attestation::profile::{ProfileResolution, SelectionOutcome};
+use model::attestation_message::{NotAttestedReason, WhatChanged};
 use model::attestation_scheduling::AttestationScheduling;
 use sqlx::PgConnection;
 
-use crate::attestation::spdm;
+use crate::attestation::{message, spdm};
 use crate::{DatabaseError, Transaction};
 
 /// Builds the complete alert list for one machine's `attestation` source.
@@ -33,7 +34,8 @@ use crate::{DatabaseError, Transaction};
 /// The list is the coverage alert the stored scheduling decision calls for,
 /// plus one failure alert for each selected attester whose newest finished
 /// result counts as a failure, which an operator waiver suppresses and an
-/// operator failure creates. Callers store it with
+/// operator failure creates. Under a standing waiver, each failure alert names
+/// the waiver and does not prevent allocations. Callers store it with
 /// [`crate::machine::update_attestation_health_report`], which deletes the
 /// source when the list comes out empty.
 ///
@@ -54,8 +56,44 @@ pub async fn build_health_report(
     txn: &mut Transaction<'_>,
     machine_id: &MachineId,
 ) -> Result<HealthReport, DatabaseError> {
-    let mut report = HealthReport::empty(HealthReport::ATTESTATION_SOURCE.to_string());
+    lock_machine(txn, machine_id).await?;
+    let decision = current_decision(txn, machine_id).await?;
+    report_for(txn, machine_id, decision.as_ref()).await
+}
 
+/// Rebuilds and stores the machine's `attestation` health report and, with
+/// `what_changed`, records its message from the stored alerts. Both use one
+/// read of the decision and its selection, so they cannot disagree.
+pub async fn update_and_record(
+    txn: &mut Transaction<'_>,
+    machine_id: &MachineId,
+    what_changed: Option<WhatChanged>,
+) -> Result<(), DatabaseError> {
+    lock_machine(txn, machine_id).await?;
+    let decision = current_decision(txn, machine_id).await?;
+    let report = report_for(txn, machine_id, decision.as_ref()).await?;
+    let alerts = crate::machine::update_attestation_health_report(txn, machine_id, &report).await?;
+    if let Some(what_changed) = what_changed {
+        message::record_decided(txn, machine_id, what_changed, alerts, decision).await?;
+    }
+    Ok(())
+}
+
+/// [`update_and_record`] after an attester of `job_id` finished, recording the
+/// job's end once none of its attesters is unfinished.
+pub async fn update_and_record_job_end(
+    txn: &mut Transaction<'_>,
+    machine_id: &MachineId,
+    job_id: &uuid::Uuid,
+) -> Result<(), DatabaseError> {
+    // Check under the machine lock. Without it, two attesters finishing at once
+    // can each see the other unfinished, and neither records the job's end.
+    lock_machine(txn, machine_id).await?;
+    let what_changed = message::job_end(&mut *txn, machine_id, job_id).await?;
+    update_and_record(txn, machine_id, what_changed).await
+}
+
+async fn lock_machine(txn: &mut PgConnection, machine_id: &MachineId) -> Result<(), DatabaseError> {
     // Serialize rebuilds per machine. The reads below take no lock of their own,
     // so under READ COMMITTED two devices finishing at once would each build a
     // list from a snapshot missing the other's result, and the second store
@@ -75,24 +113,80 @@ pub async fn build_health_report(
         .fetch_optional(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(lock, e))?;
+    Ok(())
+}
 
-    // A machine that has never been scheduled has nothing to report.
+/// The machine's latest scheduling decision and what it selects now.
+pub(crate) struct Decision {
+    pub scheduling: AttestationScheduling,
+    pub selection: Selection,
+}
+
+/// What a decision selects now.
+pub(crate) enum Selection {
+    Attesters(HashSet<String>),
+    /// The current profile selects no attester, for this reason.
+    Nothing(NotAttestedReason),
+}
+
+impl Selection {
+    fn contains(&self, attester_id: &str) -> bool {
+        match self {
+            Self::Attesters(attesters) => attesters.contains(attester_id),
+            Self::Nothing(_) => false,
+        }
+    }
+}
+
+/// `None` when the machine has never been scheduled.
+pub(crate) async fn current_decision(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+) -> Result<Option<Decision>, DatabaseError> {
     let Some(scheduling) =
         crate::machine::get_attestation_scheduling(&mut *txn, machine_id).await?
+    else {
+        return Ok(None);
+    };
+    let selection = selected_attesters(&mut *txn, machine_id, &scheduling).await?;
+    Ok(Some(Decision {
+        scheduling,
+        selection,
+    }))
+}
+
+async fn report_for(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    decision: Option<&Decision>,
+) -> Result<HealthReport, DatabaseError> {
+    let mut report = HealthReport::empty(HealthReport::ATTESTATION_SOURCE.to_string());
+
+    // A machine that has never been scheduled has nothing to report.
+    let Some(Decision {
+        scheduling,
+        selection: selected,
+    }) = decision
     else {
         return Ok(report);
     };
     report.alerts.extend(scheduling.coverage_alert());
 
-    let selected = selected_attesters(&mut *txn, machine_id, &scheduling).await?;
+    let waiver = crate::machine::get_attestation_standing_waiver(&mut *txn, machine_id).await?;
     let newest = spdm::get_newest_finished_attestations_for_machine_id(txn, machine_id).await?;
     report.alerts.extend(newest.iter().filter_map(|details| {
-        let failure = details.failure_reason()?;
+        let failure = details.failure()?;
         selected.contains(&details.device_id).then(|| {
-            HealthProbeAlert::spdm_attestation_failed(
-                details.device_id.clone(),
-                format!("{failure} (job {})", details.job_id),
-            )
+            let mut message = failure.alert_message(details.job_id);
+            if let Some(waiver) = &waiver {
+                message.push_str(&waiver.alert_suffix());
+            }
+            let mut alert =
+                HealthProbeAlert::spdm_attestation_failed(details.device_id.clone(), message);
+            if waiver.is_some() {
+                alert.classifications.clear();
+            }
+            alert
         })
     }));
 
@@ -114,22 +208,28 @@ async fn selected_attesters(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     scheduling: &AttestationScheduling,
-) -> Result<HashSet<String>, DatabaseError> {
+) -> Result<Selection, DatabaseError> {
     // An override replaced the profile for the attempt that recorded it, so
     // what it selected stays in scope until a later decision replaces the
     // record, exactly as a profile's selection does. Only an override that
     // selected something is recorded, so there is no empty one to ignore.
     if let Some(overridden) = &scheduling.attester_override {
-        return Ok(overridden.iter().cloned().collect());
+        return Ok(Selection::Attesters(overridden.iter().cloned().collect()));
     }
 
-    let ProfileResolution::Resolved { profile, .. } = crate::attestation_profile::resolve(
+    let profile = match crate::attestation_profile::resolve(
         &mut *txn,
         scheduling.decision.hardware_class.as_deref(),
     )
     .await?
-    else {
-        return Ok(HashSet::new());
+    {
+        ProfileResolution::Resolved { profile, .. } => profile,
+        ProfileResolution::ClassNotRecorded => {
+            return Ok(Selection::Nothing(NotAttestedReason::ClassNotRecorded));
+        }
+        ProfileResolution::NoProfile => {
+            return Ok(Selection::Nothing(NotAttestedReason::NoProfile));
+        }
     };
 
     let device_ids = spdm::list_device_ids_for_machine_id(txn, machine_id).await?;
@@ -138,13 +238,84 @@ async fn selected_attesters(
         match profile.policy_document.selection.evaluate(&eligible) {
             SelectionOutcome::Scheduled(selected)
             | SelectionOutcome::PartiallySatisfied { selected, .. } => {
-                selected.into_iter().collect()
+                Selection::Attesters(selected.into_iter().collect())
             }
-            SelectionOutcome::AttestationDisabled
-            | SelectionOutcome::NoAttestersFound
-            | SelectionOutcome::PolicyMatchedNothing(_) => HashSet::new(),
+            SelectionOutcome::AttestationDisabled => {
+                Selection::Nothing(NotAttestedReason::AttestationDisabled)
+            }
+            SelectionOutcome::NoAttestersFound => {
+                Selection::Nothing(NotAttestedReason::NoAttestersFound)
+            }
+            SelectionOutcome::PolicyMatchedNothing(_) => {
+                Selection::Nothing(NotAttestedReason::PolicyMatchedNothing)
+            }
         },
     )
+}
+
+/// Run at startup with SPDM off. Records each affected machine's final
+/// `SpdmDisabled` message, then deletes all attestation history and those
+/// machines' attestation results, and clears their standing waivers,
+/// scheduling decisions, and `attestation` health alerts. Returns the machines
+/// it cleared.
+pub async fn clear_when_spdm_disabled(
+    txn: &mut PgConnection,
+) -> Result<Vec<MachineId>, DatabaseError> {
+    message::lock_startup_check(txn).await?;
+
+    // Lock the results before any machine row. A replica with SPDM on locks a
+    // result and then its machine, so the opposite order here can deadlock.
+    let query = "SELECT 1 FROM spdm_machine_devices_attestation \
+                 ORDER BY machine_id, device_id, job_id FOR UPDATE";
+    sqlx::query(query)
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    // A machine whose last message is not `SpdmDisabled` gets one, even with
+    // nothing to clear, such as after `SpdmEnabled`. The lock skips a machine
+    // deleted since the query started.
+    let query = "SELECT id FROM machines m \
+                 WHERE id IN (SELECT machine_id FROM spdm_machine_devices_attestation) \
+                 OR attestation_standing_waiver_set_at IS NOT NULL \
+                 OR attestation_scheduling IS NOT NULL \
+                 OR health_reports->'merges' ? 'attestation' \
+                 OR EXISTS (SELECT 1 FROM attestation_last_messages l \
+                            WHERE l.machine_id = m.id AND l.machine_created_at = m.created \
+                            AND l.message->'what_changed'->>'kind' <> 'SpdmDisabled') \
+                 ORDER BY id FOR NO KEY UPDATE OF m";
+    let affected: Vec<MachineId> = sqlx::query_scalar(query)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    for machine_id in &affected {
+        message::record(txn, machine_id, WhatChanged::SpdmDisabled, Vec::new()).await?;
+    }
+
+    let query = "DELETE FROM spdm_device_attestation_history";
+    sqlx::query(query)
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    // Only the machines that got `SpdmDisabled` above. A job started since by a
+    // replica with SPDM on is left for the next startup with SPDM off.
+    let query = "WITH results AS (DELETE FROM spdm_machine_devices_attestation \
+                 WHERE machine_id = ANY($1) RETURNING machine_id) \
+                 UPDATE machines SET attestation_standing_waiver_set_by=NULL, \
+                 attestation_standing_waiver_set_at=NULL, attestation_standing_waiver_reason=NULL, \
+                 attestation_scheduling=NULL, \
+                 health_reports = health_reports #- '{merges,attestation}' \
+                 WHERE id = ANY($1) AND (id IN (SELECT machine_id FROM results) \
+                 OR attestation_standing_waiver_set_at IS NOT NULL \
+                 OR attestation_scheduling IS NOT NULL \
+                 OR health_reports->'merges' ? 'attestation') \
+                 RETURNING id";
+    sqlx::query_scalar::<_, MachineId>(query)
+        .bind(&affected)
+        .fetch_all(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 #[cfg(test)]
@@ -154,7 +325,7 @@ mod tests {
         AttestationPolicyDocument, AttesterSelection, AttesterSelectionMode, ComponentIdMatch,
         UnsatisfiedRequirement,
     };
-    use model::attestation::spdm::{SpdmAttestationState, SpdmCancellationTarget};
+    use model::attestation::spdm::{SpdmAttestationState, SpdmCancellationTarget, SpdmFailure};
     use model::attestation_scheduling::{SchedulingDecision, SchedulingOutcome};
 
     use super::*;
@@ -229,18 +400,18 @@ mod tests {
         for (device_id, state, cancellation_target) in [
             (
                 "GPU_0",
-                SpdmAttestationState::Failed("bad GPU_0".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
                 None,
             ),
             ("GPU_1", SpdmAttestationState::Passed, None),
             (
                 "GPU_2",
-                SpdmAttestationState::Failed("bad GPU_2".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_2")),
                 None,
             ),
             (
                 "GPU_3",
-                SpdmAttestationState::Failed("bad GPU_3".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_3")),
                 Some(SpdmCancellationTarget::Waive),
             ),
         ] {
@@ -297,7 +468,10 @@ mod tests {
         );
         assert_eq!(
             report.alerts[1].message,
-            format!("bad GPU_0 (job {})", gpu_0_job.expect("GPU_0 was inserted")),
+            format!(
+                "bad GPU_0 (job {}, category Unknown)",
+                gpu_0_job.expect("GPU_0 was inserted")
+            ),
             "the failure alert names the job that produced the result"
         );
         assert_eq!(report.source, HealthReport::ATTESTATION_SOURCE);
@@ -334,7 +508,7 @@ mod tests {
                 txn.as_mut(),
                 &machine_id,
                 device_id,
-                SpdmAttestationState::Failed(format!("bad {device_id}")),
+                SpdmAttestationState::Failed(SpdmFailure::unknown(format!("bad {device_id}"))),
                 None,
             )
             .await?;
@@ -464,6 +638,185 @@ mod tests {
     }
 
     #[crate::sqlx_test]
+    async fn a_standing_waiver_stops_failures_blocking_allocation_until_cleared(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut(), 5).await?;
+        let job_id = insert_attestation(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
+            None,
+        )
+        .await?;
+        crate::machine::set_attestation_scheduling(
+            txn.as_mut(),
+            &machine_id,
+            &AttestationScheduling {
+                decision: SchedulingDecision {
+                    outcome: SchedulingOutcome::AttesterOverrideScheduled,
+                    hardware_class: None,
+                    used_any_fallback: false,
+                    profile_version: None,
+                },
+                unsatisfied: None,
+                attester_override: Some(vec!["GPU_0".to_string()]),
+                job_id: None,
+            },
+        )
+        .await?;
+
+        let waiver = crate::machine::set_attestation_standing_waiver(
+            txn.as_mut(),
+            &machine_id,
+            "admin@example.com",
+            "Known GPU firmware issue",
+        )
+        .await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
+        let [alert] = report.alerts.as_slice() else {
+            panic!("expected one alert: {:?}", report.alerts);
+        };
+        assert_eq!(
+            alert.message,
+            format!(
+                "bad GPU_0 (job {job_id}, category Unknown). Waived by admin@example.com at {}: Known GPU firmware issue",
+                waiver
+                    .set_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            )
+        );
+        assert!(alert.classifications.is_empty());
+
+        crate::machine::clear_attestation_standing_waiver(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
+        let [alert] = report.alerts.as_slice() else {
+            panic!("expected one alert: {:?}", report.alerts);
+        };
+        assert_eq!(
+            alert.message,
+            format!("bad GPU_0 (job {job_id}, category Unknown)")
+        );
+        assert_eq!(
+            alert.classifications,
+            vec![health_report::HealthAlertClassification::prevent_allocations()]
+        );
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn standing_waiver_of_an_unknown_machine_is_not_found(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [6; 32],
+            MachineType::Host,
+        );
+
+        let set =
+            crate::machine::set_attestation_standing_waiver(txn.as_mut(), &machine_id, "a", "b")
+                .await;
+        assert!(
+            matches!(set, Err(DatabaseError::NotFoundError { .. })),
+            "{set:?}"
+        );
+        let clear =
+            crate::machine::clear_attestation_standing_waiver(txn.as_mut(), &machine_id).await;
+        assert!(
+            matches!(clear, Err(DatabaseError::NotFoundError { .. })),
+            "{clear:?}"
+        );
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn clearing_with_spdm_disabled_leaves_no_attestation_state(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut(), 7).await?;
+        insert_machine(txn.as_mut(), 8).await?;
+        insert_attestation(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
+            None,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO spdm_device_attestation_history \
+             (machine_id, device_id, state_snapshot) VALUES ($1, 'GPU_0', '{}'::jsonb)",
+        )
+        .bind(machine_id)
+        .execute(txn.as_mut())
+        .await?;
+        crate::machine::set_attestation_scheduling(
+            txn.as_mut(),
+            &machine_id,
+            &AttestationScheduling {
+                decision: SchedulingDecision {
+                    outcome: SchedulingOutcome::AttesterOverrideScheduled,
+                    hardware_class: None,
+                    used_any_fallback: false,
+                    profile_version: None,
+                },
+                unsatisfied: None,
+                attester_override: Some(vec!["GPU_0".to_string()]),
+                job_id: None,
+            },
+        )
+        .await?;
+        crate::machine::set_attestation_standing_waiver(txn.as_mut(), &machine_id, "a", "b")
+            .await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
+        assert_eq!(report.alerts.len(), 1);
+        crate::machine::update_attestation_health_report(txn.as_mut(), &machine_id, &report)
+            .await?;
+
+        assert_eq!(
+            clear_when_spdm_disabled(txn.as_mut()).await?,
+            vec![machine_id]
+        );
+
+        let (results, history): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM spdm_machine_devices_attestation), \
+                    (SELECT count(*) FROM spdm_device_attestation_history)",
+        )
+        .fetch_one(txn.as_mut())
+        .await?;
+        assert_eq!((results, history), (0, 0));
+        assert_eq!(
+            crate::machine::get_attestation_standing_waiver(txn.as_mut(), &machine_id).await?,
+            None
+        );
+        assert_eq!(
+            crate::machine::get_attestation_scheduling(txn.as_mut(), &machine_id).await?,
+            None
+        );
+        let alerts: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT health_reports->'merges'->'attestation' FROM machines WHERE id=$1",
+        )
+        .bind(machine_id)
+        .fetch_one(txn.as_mut())
+        .await?;
+        assert_eq!(alerts, None);
+
+        assert_eq!(clear_when_spdm_disabled(txn.as_mut()).await?, vec![]);
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
     async fn a_machine_that_was_never_scheduled_reports_nothing(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -473,7 +826,7 @@ mod tests {
             txn.as_mut(),
             &machine_id,
             "GPU_0",
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
             None,
         )
         .await?;

@@ -114,6 +114,16 @@ fn convert_machine_to_nice_format(
         "Default".to_string()
     };
     data.push(("FIRMWARE AUTOUPDATE", autoupdate));
+    let attestation_waiver = match config.attestation_standing_waiver {
+        Some(waiver) => format!(
+            "Set by {} at {}: {}",
+            waiver.set_by,
+            waiver.set_at.unwrap_or_default(),
+            waiver.reason
+        ),
+        None => "None".to_string(),
+    };
+    data.push(("ATTESTATION WAIVER", attestation_waiver));
 
     let width = 1 + data
         .iter()
@@ -767,5 +777,38 @@ mod tests {
             "",
             "a column with no data should render as an empty cell"
         );
+    }
+
+    #[test]
+    fn show_renders_the_attestation_standing_waiver() {
+        let set_at: ::rpc::Timestamp = chrono::DateTime::from_timestamp(1_764_583_200, 0)
+            .unwrap()
+            .into();
+        let waiver = forgerpc::AttestationStandingWaiver {
+            set_by: "admin@example.com".to_string(),
+            set_at: Some(set_at),
+            reason: "known issue".to_string(),
+        };
+        for (waiver, expected) in [
+            (
+                Some(waiver),
+                format!("Set by admin@example.com at {set_at}: known issue"),
+            ),
+            (None, "None".to_string()),
+        ] {
+            let machine = Machine {
+                config: Some(forgerpc::MachineConfig {
+                    attestation_standing_waiver: waiver,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let rendered = convert_machine_to_nice_format(machine, 0).unwrap();
+            let line = rendered
+                .lines()
+                .find(|line| line.starts_with("ATTESTATION WAIVER"))
+                .expect("show renders the waiver line");
+            assert_eq!(line.split_once(": ").unwrap().1, expected);
+        }
     }
 }

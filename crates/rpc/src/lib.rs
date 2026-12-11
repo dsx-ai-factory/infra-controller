@@ -782,6 +782,34 @@ impl forge::ExpectedInterfaceIpAllocation {
     }
 }
 
+impl forge::SpdmFailureCategory {
+    /// Serialize an optional category by name, such as `Evidence`.
+    pub fn serialize_optional<S>(value: &Option<i32>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Some(value) = value else {
+            return serializer.serialize_none();
+        };
+        let category = Self::try_from(*value).map_err(Error::custom)?;
+        serializer.collect_str(&format_args!("{category:?}"))
+    }
+}
+
+impl forge::SpdmFailureReason {
+    /// Serialize an optional reason by name, such as `NonceMismatch`.
+    pub fn serialize_optional<S>(value: &Option<i32>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Some(value) = value else {
+            return serializer.serialize_none();
+        };
+        let reason = Self::try_from(*value).map_err(Error::custom)?;
+        serializer.collect_str(&format_args!("{reason:?}"))
+    }
+}
+
 /*  ****************************************************** */
 // Serialization/deserialization helpers for network
 // security group enums to let admin CLI callers describe

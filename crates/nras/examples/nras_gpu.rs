@@ -87,7 +87,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keystore =
         nras::NrasKeyStore::new_with_config(&config, &carbide_instrument::Instrumentation::noop())
             .await?;
-    let claims = response.validate_and_parse(&keystore, config.validate_jwt_expiry)?;
+    let claims = response.validate_and_parse(
+        &keystore,
+        config.validate_jwt_expiry,
+        config.nras_issuer.as_deref(),
+    )?;
     println!("{claims:#?}");
     Ok(())
 }

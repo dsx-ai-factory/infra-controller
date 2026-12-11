@@ -248,6 +248,8 @@ pub(in crate::tests) struct TestEnvOverrides {
     /// Replaces top-level claims to exercise incomplete or unrecognised appraisals.
     pub(in crate::tests) nras_appraisal_claim_overrides:
         Option<Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>>,
+    /// An error to return instead of the appraisal, such as a failed signature check.
+    pub(in crate::tests) nras_parse_error: Option<Arc<StdMutex<Option<NrasError>>>>,
     pub(in crate::tests) vpc_prefixes_drain_period: Option<chrono::Duration>,
     pub(in crate::tests) dhcp_lease_expiry_handling: Option<bool>,
 }
@@ -1246,6 +1248,7 @@ pub(in crate::tests) struct VerifierSimImpl {
     appraisal_error_details: Arc<StdMutex<Option<serde_json::Value>>>,
     appraisal_nonce_override: Arc<StdMutex<Option<serde_json::Value>>>,
     appraisal_claim_overrides: Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>,
+    parse_error: Arc<StdMutex<Option<NrasError>>>,
 }
 
 #[async_trait::async_trait]
@@ -1259,6 +1262,9 @@ impl Verifier for VerifierSimImpl {
         _nras_config: &nras::Config,
         state: &VerifierResponseJwt,
     ) -> Result<EarClaims, NrasError> {
+        if let Some(error) = self.parse_error.lock().unwrap().clone() {
+            return Err(error);
+        }
         // Preserve each submitted label and nonce so the controller can bind the
         // appraisal to the device and request it is processing.
         let devices: Vec<(String, String)> = serde_json::from_str(state.as_ref()).unwrap();
@@ -1722,6 +1728,7 @@ async fn create_test_env_with_overrides_inner(
             .nras_appraisal_nonce_override
             .unwrap_or_else(|| Arc::new(StdMutex::new(None))),
         appraisal_claim_overrides: overrides.nras_appraisal_claim_overrides.unwrap_or_default(),
+        parse_error: overrides.nras_parse_error.unwrap_or_default(),
     };
 
     let spdm_swap = SwapHandler {

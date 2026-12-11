@@ -101,9 +101,8 @@ impl StateControllerIO for SpdmStateControllerIO {
         // This is the whole list rather than this device's part of it, so it
         // does not matter whether scheduling or another device wrote it last.
         if matches!(write, ConditionalWrite::Applied(())) && new_controller_state.is_terminal() {
-            let machine_id = &object_id.0;
-            let report = db::attestation::health::build_health_report(txn, machine_id).await?;
-            db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
+            db::attestation::health::update_and_record_job_end(txn, &object_id.0, &object_id.2)
+                .await?;
         }
 
         Ok(write)
@@ -166,6 +165,7 @@ mod tests {
         AttestationPolicyDocument, AttesterSelection, AttesterSelectionMode, ComponentIdMatch,
         UnsatisfiedRequirement,
     };
+    use model::attestation::spdm::SpdmFailure;
     use model::attestation_scheduling::{
         AttestationScheduling, SchedulingDecision, SchedulingOutcome,
     };
@@ -318,7 +318,7 @@ mod tests {
             &mut txn,
             &failing,
             version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
@@ -429,7 +429,7 @@ mod tests {
             &mut txn,
             &older,
             version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
@@ -475,7 +475,7 @@ mod tests {
             &mut txn,
             &failing,
             failing_version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
