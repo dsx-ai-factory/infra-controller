@@ -195,7 +195,7 @@ func executePowerControlAction(actx actionExecutionContext) error {
 		powerInfo = &value
 	case map[string]any:
 		// A child workflow receives the operation as untyped JSON.
-		_, hasCredentials := value["device_credentials"]
+		_, hasCredentials := value["power_device_credentials"]
 		if hasCredentials {
 			data, err := json.Marshal(value)
 			if err != nil {

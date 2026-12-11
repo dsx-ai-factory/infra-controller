@@ -121,7 +121,7 @@ type PowerControlTaskInfo struct {
 	// the worker that executes the task; authorisation lives upstream.
 	OverrideReadinessCheck bool `json:"override_readiness_check,omitempty"`
 	// DeviceCredentials stores the encrypted login pairs for power dispatch.
-	DeviceCredentials *secret.EncryptedData `json:"device_credentials,omitempty"`
+	DeviceCredentials *secret.EncryptedData `json:"power_device_credentials,omitempty"`
 	// CredentialOverrides is populated only inside the dispatch activity.
 	CredentialOverrides *corev1.ComponentCredentialOverrides `json:"-"`
 }
