@@ -88,23 +88,11 @@ func (mspi *ManageSitePrefixInventory) DiscoverSitePrefixInventory(ctx context.C
 	if grpcClient == nil {
 		return cClient.ErrCoreGrpcClientNotConnected
 	}
-	buildInfo, err := grpcClient.GrpcServiceClient().Version(ctx, &corev1.VersionRequest{
-		DisplayConfig: true,
-	})
+	pageSize, err := inventoryImpl.readCoreSitePageSize(ctx, grpcClient, &logger)
 	if err != nil {
-		inventoryImpl.newCollector(grpcClient).reportFailure(ctx, &logger, err)
-		return fmt.Errorf("read Core max_find_by_ids for SitePrefix inventory: %w", err)
-	}
-	maxFindByIDs := buildInfo.GetRuntimeConfig().GetMaxFindByIds()
-	if maxFindByIDs == 0 {
-		// SitePrefix inventory has no legacy API fallback. Core enforces this value
-		// as a maximum, so zero cannot authorize a nonempty by-ID request.
-		err = errors.New("configured Core max_find_by_ids must be greater than zero for SitePrefix inventory")
-		inventoryImpl.newCollector(grpcClient).reportFailure(ctx, &logger, err)
 		return err
 	}
-
-	inventoryImpl.config.SitePageSize = min(max(1, inventoryImpl.config.SitePageSize), int(maxFindByIDs))
+	inventoryImpl.config.SitePageSize = pageSize
 	return inventoryImpl.CollectAndPublishInventory(ctx, &logger)
 }
 

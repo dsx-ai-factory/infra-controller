@@ -12,111 +12,78 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	tmocks "go.temporal.io/sdk/mocks"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestManageVpcPrefixInventory_DiscoverVpcPrefixInventory(t *testing.T) {
-	mockCoreGrpcClient := cClient.NewMockCoreGrpcClient()
-
-	coreGrpcAtomicClient := cClient.NewCoreGrpcAtomicClient(&cClient.CoreGrpcClientConfig{})
-	coreGrpcAtomicClient.SwapClient(mockCoreGrpcClient)
-
-	wid := "test-workflow-id"
-	wrun := &tmocks.WorkflowRun{}
-	wrun.On("GetID").Return(wid)
-
-	type fields struct {
-		siteID               uuid.UUID
-		coreGrpcAtomicClient *cClient.CoreGrpcAtomicClient
-		temporalPublishQueue string
-		sitePageSize         int
-		cloudPageSize        int
-	}
-	type args struct {
-		wantTotalItems int
-	}
 	tests := []struct {
-		name   string
-		fields fields
-		args   args
+		name          string
+		count         int
+		cloudPageSize int
+		limit         uint32
+		legacy        bool
+		wantFailure   string
 	}{
-		{
-			name: "test collecting and publishing VpcPrefix inventory, empty inventory",
-			fields: fields{
-				siteID:               uuid.New(),
-				coreGrpcAtomicClient: coreGrpcAtomicClient,
-				temporalPublishQueue: "test-queue",
-				sitePageSize:         100,
-				cloudPageSize:        25,
-			},
-			args: args{
-				wantTotalItems: 0,
-			},
-		},
-		{
-			name: "test collecting and publishing VpcPrefix inventory, normal inventory",
-			fields: fields{
-				siteID:               uuid.New(),
-				coreGrpcAtomicClient: coreGrpcAtomicClient,
-				temporalPublishQueue: "test-queue",
-				sitePageSize:         100,
-				cloudPageSize:        25,
-			},
-			args: args{
-				wantTotalItems: 195,
-			},
-		},
+		{name: "empty inventory", cloudPageSize: 25},
+		{name: "normal inventory", count: 195, cloudPageSize: 25, limit: 100},
+		{name: "three prefixes fit one cloud page with a Core limit of two", count: 3, cloudPageSize: 3, limit: 2},
+		{name: "configured zero limit reports unsuccessful collection", count: 1, cloudPageSize: 25, wantFailure: "max_find_by_ids must be greater than zero"},
+		{name: "legacy inventory succeeds without a Core limit", count: 1, cloudPageSize: 25, legacy: true},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tc := &tmocks.Client{}
-			tc.Mock.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
-				mock.AnythingOfType("string"), mock.AnythingOfType("uuid.UUID"), mock.Anything).Return(wrun, nil)
-			tc.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
-
-			manageVpcPrefix := NewManageVpcPrefixInventory(ManageInventoryConfig{
-				SiteID:                tt.fields.siteID,
-				CoreGrpcAtomicClient:  tt.fields.coreGrpcAtomicClient,
-				TemporalPublishClient: tc,
-				TemporalPublishQueue:  tt.fields.temporalPublishQueue,
-				SitePageSize:          tt.fields.sitePageSize,
-				CloudPageSize:         tt.fields.cloudPageSize,
-			})
-
-			ctx := context.Background()
-			ctx = context.WithValue(ctx, cClient.MockWantCount, tt.args.wantTotalItems)
+			core := cClient.NewMockCoreGrpcClient()
+			ctx := cClient.WithMockSitePrefixMaxFindByIDs(context.Background(), tt.limit)
+			ctx = context.WithValue(ctx, cClient.MockWantCount, tt.count)
 			ctx = context.WithValue(ctx, cClient.MockWantDeletedFilter, corev1.DeletedFilter_DELETED_FILTER_INCLUDE)
-
-			totalPages := tt.args.wantTotalItems / tt.fields.cloudPageSize
-			if tt.args.wantTotalItems%tt.fields.cloudPageSize > 0 {
-				totalPages++
+			if tt.legacy {
+				ctx = context.WithValue(ctx, cClient.MockWantError, status.Error(codes.Unimplemented, "search unavailable"))
+				core.GrpcServiceClient().(*cClient.MockCoreGrpcServiceClient).GetVpcPrefixesFunc = func(_ context.Context, req *corev1.VpcPrefixGetRequest) (*corev1.VpcPrefixList, error) {
+					require.Empty(t, req.GetVpcPrefixIds())
+					require.Equal(t, corev1.DeletedFilter_DELETED_FILTER_INCLUDE, req.GetDeleted())
+					return &corev1.VpcPrefixList{VpcPrefixes: []*corev1.VpcPrefix{{Id: &corev1.VpcPrefixId{Value: uuid.NewString()}}}}, nil
+				}
 			}
-
-			err := manageVpcPrefix.DiscoverVpcPrefixInventory(ctx)
-			assert.NoError(t, err)
-
-			if tt.args.wantTotalItems == 0 {
-				tc.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
-			} else {
-				tc.AssertNumberOfCalls(t, "ExecuteWorkflow", totalPages)
+			atomicClient := cClient.NewCoreGrpcAtomicClient(&cClient.CoreGrpcClientConfig{})
+			atomicClient.SwapClient(core)
+			tc := &tmocks.Client{}
+			run := &tmocks.WorkflowRun{}
+			run.On("GetID").Return("test-workflow-id")
+			tc.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+				mock.AnythingOfType("string"), mock.AnythingOfType("uuid.UUID"), mock.Anything).Return(run, nil)
+			manager := NewManageVpcPrefixInventory(ManageInventoryConfig{
+				SiteID: uuid.New(), CoreGrpcAtomicClient: atomicClient, TemporalPublishClient: tc,
+				TemporalPublishQueue: "test-queue", SitePageSize: 100, CloudPageSize: tt.cloudPageSize,
+			})
+			err := manager.DiscoverVpcPrefixInventory(ctx)
+			require.NotEmpty(t, tc.Calls)
+			inventory := tc.Calls[0].Arguments.Get(4).(*corev1.VpcPrefixInventory)
+			if tt.wantFailure != "" {
+				require.ErrorContains(t, err, tt.wantFailure)
+				require.Len(t, tc.Calls, 1)
+				require.Equal(t, corev1.InventoryStatus_INVENTORY_STATUS_FAILED, inventory.GetInventoryStatus())
+				require.Contains(t, inventory.GetStatusMsg(), tt.wantFailure)
+				require.Nil(t, inventory.GetInventoryPage())
+				return
 			}
-
-			inventory, ok := tc.Calls[0].Arguments[4].(*corev1.VpcPrefixInventory)
-			assert.True(t, ok)
-
-			if tt.args.wantTotalItems == 0 {
-				assert.Equal(t, 0, len(inventory.VpcPrefixes))
-			} else {
-				assert.Equal(t, tt.fields.cloudPageSize, len(inventory.VpcPrefixes))
+			require.NoError(t, err)
+			totalPages := (tt.count + tt.cloudPageSize - 1) / tt.cloudPageSize
+			tc.AssertNumberOfCalls(t, "ExecuteWorkflow", max(totalPages, 1))
+			require.Len(t, inventory.GetVpcPrefixes(), min(tt.count, tt.cloudPageSize))
+			require.Equal(t, corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, inventory.GetInventoryStatus())
+			page := inventory.GetInventoryPage()
+			require.EqualValues(t, totalPages, page.GetTotalPages())
+			require.EqualValues(t, 1, page.GetCurrentPage())
+			wantPageSize := tt.cloudPageSize
+			if tt.count > 0 {
+				wantPageSize = min(tt.count, tt.cloudPageSize)
 			}
-
-			assert.Equal(t, corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, inventory.InventoryStatus)
-			assert.Equal(t, totalPages, int(inventory.InventoryPage.TotalPages))
-			assert.Equal(t, 1, int(inventory.InventoryPage.CurrentPage))
-			assert.Equal(t, tt.fields.cloudPageSize, int(inventory.InventoryPage.PageSize))
-			assert.Equal(t, tt.args.wantTotalItems, int(inventory.InventoryPage.TotalItems))
-			assertItemIDsOnFinalPageOnly(t, tc.Calls, tt.args.wantTotalItems)
+			require.EqualValues(t, wantPageSize, page.GetPageSize())
+			require.EqualValues(t, tt.count, page.GetTotalItems())
+			assertItemIDsOnFinalPageOnly(t, tc.Calls, tt.count)
 		})
 	}
 }

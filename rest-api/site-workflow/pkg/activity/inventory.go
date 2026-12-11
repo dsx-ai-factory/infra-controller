@@ -59,11 +59,12 @@ type ManageInventoryConfig struct {
 }
 
 type manageInventoryImpl[K any, R any, P any] struct {
-	itemType               string
-	config                 ManageInventoryConfig
-	internalFindIDs        func(context.Context, *cClient.CoreGrpcClient) ([]K, error)
-	internalFindByIDs      func(context.Context, *cClient.CoreGrpcClient, []K) ([]R, error)
-	internalPagedInventory func([]K, []R, *pagedInventoryInput) P
+	itemType                  string
+	limitSitePageByCoreConfig bool
+	config                    ManageInventoryConfig
+	internalFindIDs           func(context.Context, *cClient.CoreGrpcClient) ([]K, error)
+	internalFindByIDs         func(context.Context, *cClient.CoreGrpcClient, []K) ([]R, error)
+	internalPagedInventory    func([]K, []R, *pagedInventoryInput) P
 	// itemIDsOnEveryPage keeps the reported ID list on every page for a resource whose Cloud
 	// consumer may still read it outside the deletion sweep. Only SSH Key Group sets it, and
 	// only until every Cloud worker requires a populated list before sweeping.
@@ -142,6 +143,13 @@ func (impl *manageInventoryImpl[K, R, P]) CollectAndPublishInventory(ctx context
 			return err
 		}
 		return nil
+	}
+
+	if impl.limitSitePageByCoreConfig {
+		collector.sitePageSize, err = impl.readCoreSitePageSize(ctx, grpcClient, logger)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Fetch the inventory a site page at a time and publish each site page onwards to Cloud, so
@@ -261,6 +269,22 @@ type inventoryCollector[K any, R any, P any] struct {
 	// pending holds items fetched but not yet published. It never exceeds one page, because the
 	// tail stays here until the caller flushes it.
 	pending []R
+}
+
+// readCoreSitePageSize reports a failed collection if Core cannot supply a positive by-ID limit.
+func (impl *manageInventoryImpl[K, R, P]) readCoreSitePageSize(ctx context.Context, grpcClient *cClient.CoreGrpcClient, logger *zerolog.Logger) (int, error) {
+	info, err := grpcClient.GrpcServiceClient().Version(ctx, &corev1.VersionRequest{DisplayConfig: true})
+	if err != nil {
+		impl.newCollector(grpcClient).reportFailure(ctx, logger, err)
+		return 0, fmt.Errorf("read Core max_find_by_ids for %s inventory: %w", impl.itemType, err)
+	}
+	limit := info.GetRuntimeConfig().GetMaxFindByIds()
+	if limit == 0 {
+		err := fmt.Errorf("configured Core max_find_by_ids must be greater than zero for %s inventory", impl.itemType)
+		impl.newCollector(grpcClient).reportFailure(ctx, logger, err)
+		return 0, err
+	}
+	return min(max(1, impl.config.SitePageSize), int(limit)), nil
 }
 
 // newCollector prepares the per-run state the collector carries across site pages.

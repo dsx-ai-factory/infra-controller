@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
@@ -645,6 +647,10 @@ func TestManageVpcPrefix_UpdateVpcPrefixesInDB(t *testing.T) {
 			run:  testMixedParentVpcPrefixRecovery,
 		},
 		{
+			name: "batches operator roots and retries the failed batch",
+			run:  testBatchedOperatorRootRecovery,
+		},
+		{
 			name: "reports conflicting live inventory status and accepts a fresh observation",
 			run:  testConcurrentVpcPrefixStatus,
 		},
@@ -727,6 +733,98 @@ func (f tenantVpcPrefixFixture) publishRetiringRoot(t *testing.T) *cdbm.IPBlock 
 	return root
 }
 
+func isCoreLimitRequest(req grpcproxy.Request) bool {
+	var version corev1.VersionRequest
+	return req.FullMethod == corev1.Forge_Version_FullMethodName &&
+		protojson.Unmarshal(req.RequestJSON, &version) == nil && version.GetDisplayConfig()
+}
+
+func mockVpcPrefixCoreLimit(t *testing.T, tc *tmocks.Client, limit uint32, calls int) *mock.Call {
+	t.Helper()
+	matches := mock.MatchedBy(isCoreLimitRequest)
+	payload, err := protojson.Marshal(&corev1.BuildInfo{RuntimeConfig: &corev1.RuntimeConfig{MaxFindByIds: limit}})
+	require.NoError(t, err)
+	run := &tmocks.WorkflowRun{}
+	run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		args.Get(1).(*grpcproxy.Response).ResponseJSON = payload
+	}).Return(nil).Times(calls)
+	return tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, matches).Return(run, nil).Times(calls)
+}
+
+func testBatchedOperatorRootRecovery(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	inventory := &corev1.VpcPrefixInventory{}
+	parents := map[string]*corev1.SitePrefix{}
+	for i := range 3 {
+		parentID := &corev1.SitePrefixId{Value: uuid.NewString()}
+		parents[parentID.Value] = &corev1.SitePrefix{
+			Id: parentID, Config: &corev1.SitePrefixConfig{Prefix: fmt.Sprintf("10.20.%d.0/24", i)},
+			Status: &corev1.SitePrefixStatus{Authority: corev1.SitePrefixAuthority_SITE_PREFIX_AUTHORITY_OPERATOR_MANAGED},
+		}
+		inventory.VpcPrefixes = append(inventory.VpcPrefixes, &corev1.VpcPrefix{
+			Id: &corev1.VpcPrefixId{Value: uuid.NewString()}, VpcId: f.child.VpcId, SitePrefixId: parentID,
+			Config: &corev1.VpcPrefixConfig{Prefix: fmt.Sprintf("10.20.%d.0/26", i)}, Status: f.child.Status,
+		})
+	}
+	pool := testTemporalSiteClientPool(t)
+	tc := &tmocks.Client{}
+	pool.IDClientMap[f.vpc.SiteID.String()] = tc
+	tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, mock.MatchedBy(isCoreLimitRequest)).Return(nil, context.DeadlineExceeded).Once()
+	mockVpcPrefixCoreLimit(t, tc, 2, 2)
+	lookup := mock.MatchedBy(func(req grpcproxy.Request) bool {
+		return req.FullMethod == corev1.Forge_FindSitePrefixesByIds_FullMethodName
+	})
+	var batchSizes []int
+	var response []byte
+	prepareResponse := func(args mock.Arguments) {
+		var ids corev1.SitePrefixesByIdsRequest
+		require.NoError(t, protojson.Unmarshal(args.Get(3).(grpcproxy.Request).RequestJSON, &ids))
+		batchSizes = append(batchSizes, len(ids.SitePrefixIds))
+		require.LessOrEqual(t, len(ids.SitePrefixIds), 2)
+		list := &corev1.SitePrefixList{}
+		for _, id := range ids.SitePrefixIds {
+			require.Contains(t, parents, id.Value)
+			list.SitePrefixes = append(list.SitePrefixes, parents[id.Value])
+		}
+		var err error
+		response, err = protojson.Marshal(list)
+		require.NoError(t, err)
+	}
+	run := &tmocks.WorkflowRun{}
+	run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		args.Get(1).(*grpcproxy.Response).ResponseJSON = response
+	}).Return(nil).Twice()
+	expectLookup := func() *mock.Call {
+		return tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, lookup).Run(prepareResponse).Once()
+	}
+	expectLookup().Return(run, nil)
+	expectLookup().Return(nil, context.DeadlineExceeded)
+	expectLookup().Return(run, nil)
+
+	manager := NewManageVpcPrefix(f.session, pool)
+	dao := cdbm.NewVpcPrefixDAO(f.session)
+	for _, wantRecovered := range []int{0, 2, 3} {
+		require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, inventory))
+		recovered := 0
+		for _, entry := range inventory.VpcPrefixes {
+			row, err := dao.GetByID(ctx, nil, uuid.MustParse(entry.Id.Value), nil)
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				require.Nil(t, f.ipamer.PrefixFrom(ctx, entry.Config.Prefix))
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, &f.allocated.ID, row.IPBlockID)
+			require.NotNil(t, f.ipamer.PrefixFrom(ctx, entry.Config.Prefix))
+			recovered++
+		}
+		require.Equal(t, wantRecovered, recovered)
+	}
+	require.Equal(t, []int{2, 1, 1}, batchSizes)
+	tc.AssertExpectations(t)
+	run.AssertExpectations(t)
+}
+
 func testMixedParentVpcPrefixRecovery(t *testing.T) {
 	ctx := context.Background()
 	f := newTenantVpcPrefixFixture(t)
@@ -748,6 +846,7 @@ func testMixedParentVpcPrefixRecovery(t *testing.T) {
 	manager := NewManageVpcPrefix(f.session, pool)
 	dao := cdbm.NewVpcPrefixDAO(f.session)
 
+	mockVpcPrefixCoreLimit(t, tc, 2, 2)
 	lookup := mock.MatchedBy(func(req grpcproxy.Request) bool {
 		var ids corev1.SitePrefixesByIdsRequest
 		if req.FullMethod != corev1.Forge_FindSitePrefixesByIds_FullMethodName || protojson.Unmarshal(req.RequestJSON, &ids) != nil {
@@ -1004,6 +1103,62 @@ func testTenantVpcPrefixRetirement(t *testing.T) {
 	_, err = dao.GetByID(ctx, nil, child.ID, nil)
 	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 	assert.NotNil(t, f.ipamer.PrefixFrom(ctx, child.Prefix))
+}
+
+func TestLookupOperatorRoots(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "slow configuration lookup leaves time for the first batch and bounds the page", run: func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tc := &tmocks.Client{}
+				checkBudget := func(args mock.Arguments, want time.Duration) {
+					t.Helper()
+					deadline, ok := args.Get(0).(context.Context).Deadline()
+					require.True(t, ok)
+					require.Equal(t, want, time.Until(deadline))
+					require.Equal(t, 5*time.Second, args.Get(1).(client.StartWorkflowOptions).WorkflowExecutionTimeout)
+				}
+				mockVpcPrefixCoreLimit(t, tc, 1, 1).Run(func(args mock.Arguments) {
+					checkBudget(args, 5*time.Second)
+					time.Sleep(4 * time.Second)
+				})
+				lookup := mock.MatchedBy(func(req grpcproxy.Request) bool {
+					return req.FullMethod == corev1.Forge_FindSitePrefixesByIds_FullMethodName
+				})
+				run := &tmocks.WorkflowRun{}
+				run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+					time.Sleep(4 * time.Second)
+					args.Get(1).(*grpcproxy.Response).ResponseJSON = []byte("{}")
+				}).Return(nil).Once()
+				tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, lookup).
+					Run(func(args mock.Arguments) { checkBudget(args, 5*time.Second) }).Return(run, nil).Once()
+				tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, lookup).
+					Run(func(args mock.Arguments) {
+						checkBudget(args, 2*time.Second)
+						<-args.Get(0).(context.Context).Done()
+					}).Return(nil, context.DeadlineExceeded).Once()
+
+				_, err := lookupOperatorRoots(context.Background(), tc, map[uuid.UUID]bool{uuid.New(): true, uuid.New(): true, uuid.New(): true})
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				tc.AssertExpectations(t)
+				run.AssertExpectations(t)
+			})
+		}},
+		{name: "zero Core limit defers every requested parent", run: func(t *testing.T) {
+			tc := &tmocks.Client{}
+			mockVpcPrefixCoreLimit(t, tc, 0, 1)
+			roots, err := lookupOperatorRoots(context.Background(), tc, map[uuid.UUID]bool{uuid.New(): true})
+			require.ErrorContains(t, err, "max_find_by_ids must be greater than zero")
+			require.Empty(t, roots)
+			tc.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
+			tc.AssertExpectations(t)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
 }
 
 func TestVerifiedOperatorRoots(t *testing.T) {

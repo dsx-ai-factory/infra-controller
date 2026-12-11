@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"path"
 	"slices"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 
 	"go.temporal.io/sdk/client"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -251,7 +253,7 @@ func (mvp ManageVpcPrefix) UpdateVpcPrefixesInDB(ctx context.Context, siteID uui
 	return nil
 }
 
-// findUnlinkedOperatorRoots looks up the authority of missing parents once per page,
+// findUnlinkedOperatorRoots looks up the authority of the page's missing parents,
 // before recovery opens any transaction. A missing tenant root must wait for publication.
 func (mvp ManageVpcPrefix) findUnlinkedOperatorRoots(ctx context.Context, siteID uuid.UUID, entries []*corev1.VpcPrefix, existing map[string]*cdbm.VpcPrefix) (map[uuid.UUID]netip.Prefix, error) {
 	missing := make(map[uuid.UUID]bool)
@@ -291,38 +293,68 @@ func (mvp ManageVpcPrefix) findUnlinkedOperatorRoots(ctx context.Context, siteID
 	return lookupOperatorRoots(ctx, tc, missing)
 }
 
+const operatorRootRPCTimeout = 5 * time.Second
+
 func lookupOperatorRoots(ctx context.Context, tc client.Client, requested map[uuid.UUID]bool) (map[uuid.UUID]netip.Prefix, error) {
-	request := &corev1.SitePrefixesByIdsRequest{}
-	for id := range requested {
-		request.SitePrefixIds = append(request.SitePrefixIds, &corev1.SitePrefixId{Value: id.String()})
+	// Allow a full RPC each for Version and the first batch, while reserving time for database reconciliation.
+	ctx, cancel := context.WithTimeout(ctx, 2*operatorRootRPCTimeout)
+	defer cancel()
+	var info corev1.BuildInfo
+	err := readCoreForVpcPrefixRecovery(ctx, tc, corev1.Forge_Version_FullMethodName, &corev1.VersionRequest{DisplayConfig: true}, &info)
+	if err != nil {
+		return nil, fmt.Errorf("read Core max_find_by_ids for VPC Prefix recovery: %w", err)
 	}
+	limit := int(info.GetRuntimeConfig().GetMaxFindByIds())
+	if limit == 0 {
+		return nil, errors.New("configured Core max_find_by_ids must be greater than zero for VPC Prefix recovery")
+	}
+
+	roots := make(map[uuid.UUID]netip.Prefix)
+	var lookupErr error
+	for batch := range slices.Chunk(slices.Collect(maps.Keys(requested)), limit) {
+		err = ctx.Err()
+		if err != nil {
+			return roots, errors.Join(lookupErr, err)
+		}
+		request := &corev1.SitePrefixesByIdsRequest{}
+		batchIDs := make(map[uuid.UUID]bool, len(batch))
+		for _, id := range batch {
+			request.SitePrefixIds = append(request.SitePrefixIds, &corev1.SitePrefixId{Value: id.String()})
+			batchIDs[id] = true
+		}
+		var parents corev1.SitePrefixList
+		err = readCoreForVpcPrefixRecovery(ctx, tc, corev1.Forge_FindSitePrefixesByIds_FullMethodName, request, &parents)
+		if err != nil {
+			lookupErr = errors.Join(lookupErr, err)
+			continue
+		}
+		maps.Copy(roots, verifiedOperatorRoots(batchIDs, parents.GetSitePrefixes()))
+	}
+	return roots, lookupErr
+}
+
+func readCoreForVpcPrefixRecovery(ctx context.Context, tc client.Client, method string, request, result proto.Message) error {
 	payload, err := protojson.Marshal(request)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	const lookupTimeout = 5 * time.Second
-	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	ctx, cancel := context.WithTimeout(ctx, operatorRootRPCTimeout)
 	defer cancel()
 	run, err := tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: "core-grpc-FindSitePrefixesByIds-" + uuid.NewString(), TaskQueue: queue.SiteTaskQueue,
-		WorkflowExecutionTimeout: lookupTimeout,
+		ID: "core-grpc-" + path.Base(method) + "-" + uuid.NewString(), TaskQueue: queue.SiteTaskQueue,
+		WorkflowExecutionTimeout: operatorRootRPCTimeout,
 	}, grpcproxy.Core.WorkflowName, grpcproxy.Request{
-		FullMethod: corev1.Forge_FindSitePrefixesByIds_FullMethodName, RequestJSON: payload,
+		FullMethod: method, RequestJSON: payload,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var response grpcproxy.Response
 	err = run.Get(ctx, &response)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var list corev1.SitePrefixList
-	err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(response.ResponseJSON, &list)
-	if err != nil {
-		return nil, err
-	}
-	return verifiedOperatorRoots(requested, list.GetSitePrefixes()), nil
+	return (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(response.ResponseJSON, result)
 }
 
 func verifiedOperatorRoots(requested map[uuid.UUID]bool, parents []*corev1.SitePrefix) map[uuid.UUID]netip.Prefix {

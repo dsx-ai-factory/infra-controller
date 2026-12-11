@@ -162,12 +162,13 @@ func (mvpi *ManageVpcPrefixInventory) DiscoverVpcPrefixInventory(ctx context.Con
 	logger.Info().Msg("Starting activity")
 
 	inventoryImpl := manageInventoryImpl[*corev1.VpcPrefixId, *corev1.VpcPrefix, *corev1.VpcPrefixInventory]{
-		itemType:               "VpcPrefix",
-		config:                 mvpi.config,
-		internalFindIDs:        vpcPrefixFindIDs,
-		internalFindByIDs:      vpcPrefixFindByIDs,
-		internalPagedInventory: vpcPrefixPagedInventory,
-		internalFindFallback:   vpcPrefixFindFallback,
+		itemType:                  "VpcPrefix",
+		limitSitePageByCoreConfig: true,
+		config:                    mvpi.config,
+		internalFindIDs:           vpcPrefixFindIDs,
+		internalFindByIDs:         vpcPrefixFindByIDs,
+		internalPagedInventory:    vpcPrefixPagedInventory,
+		internalFindFallback:      vpcPrefixFindFallback,
 	}
 	return inventoryImpl.CollectAndPublishInventory(ctx, &logger)
 }
