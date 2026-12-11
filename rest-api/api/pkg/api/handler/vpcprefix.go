@@ -15,6 +15,7 @@ import (
 	"strconv"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
 
 	"go.opentelemetry.io/otel/attribute"
 	temporalClient "go.temporal.io/sdk/client"
@@ -46,6 +47,21 @@ import (
 // ~~~~~ Create Handler ~~~~~ //
 
 const readyVpcPrefixIPBlockNotFound = "Could not find a Ready tenant IP Block specified by ipBlockId"
+
+func checkVpcPrefixName(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, tenantID, siteID uuid.UUID, name, duplicateMessage string) error {
+	conflict, err := cdbm.LockVpcPrefixName(ctx, tx, tenantID, siteID, name)
+	if errors.Is(err, cdb.ErrXactAdvisoryLockFailed) {
+		return cutil.NewAPIError(http.StatusConflict, "VPC Prefix name is being modified; retry the request", nil)
+	}
+	if err != nil {
+		logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant VPC prefix")
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create VPC prefix due to DB error", nil)
+	}
+	if conflict != nil {
+		return cutil.NewAPIError(http.StatusConflict, duplicateMessage, validation.Errors{"id": errors.New(conflict.String())})
+	}
+	return nil
+}
 
 // CreateVpcPrefixHandler is the API Handler for creating new VPC prefix
 type CreateVpcPrefixHandler struct {
@@ -278,18 +294,9 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		// Check for name uniqueness for the tenant, ie, Tenant cannot have another VPC prefix with same name at the Site
-		// TODO consider doing this with an advisory lock for correctness
-		vps, tot, derr := vpcPrefixDAO.GetAll(ctx, tx, cdbm.VpcPrefixFilterInput{Names: []string{apiRequest.Name}, SiteIDs: []uuid.UUID{vpc.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, cdbp.PageInput{}, nil)
+		derr = checkVpcPrefixName(ctx, logger, tx, tenant.ID, vpc.SiteID, apiRequest.Name, "A VPC prefix with specified name already exists for Tenant at this Site")
 		if derr != nil {
-			logger.Error().Err(derr).Msg("db error checking for name uniqueness of tenant VPC prefix")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create VPC prefix due to DB error", nil)
-		}
-		if tot > 0 {
-			logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("VPC prefix with same name already exists for tenant")
-			return cutil.NewAPIError(http.StatusConflict, "A VPC prefix with specified name already exists for Tenant at this Site", validation.Errors{
-				"id": errors.New(vps[0].ID.String()),
-			})
+			return derr
 		}
 
 		cidr := requestedPrefix.String()
@@ -940,19 +947,6 @@ func (ush UpdateVpcPrefixHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Tenant for VPC prefix in request does not match tenant in org", nil)
 	}
 
-	if apiRequest.Name != nil && *apiRequest.Name != vpcPrefix.Name {
-		vps, tot, serr := vpDAO.GetAll(ctx, nil, cdbm.VpcPrefixFilterInput{Names: []string{*apiRequest.Name}, SiteIDs: []uuid.UUID{vpcPrefix.SiteID}, TenantIDs: []uuid.UUID{vpcPrefix.TenantID}}, cdbp.PageInput{}, nil)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("db error checking for name uniqueness of tenant VPC prefix")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create VPC prefix due to DB error", nil)
-		}
-		if tot > 0 {
-			return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Another VPC prefix with specified name already exists for Tenant", validation.Errors{
-				"id": fmt.Errorf("%v", vps[0].ID),
-			})
-		}
-	}
-
 	sdDAO := cdbm.NewStatusDetailDAO(ush.dbSession)
 
 	var ssds []cdbm.StatusDetail
@@ -962,7 +956,7 @@ func (ush UpdateVpcPrefixHandler) Handle(c echo.Context) error {
 	// the DB tx unwinds before we make the second remote call. nil means
 	// no timeout occurred and the normal flow continues.
 	var timeoutResp func() error
-	err = cdb.WithTx(ctx, ush.dbSession, func(tx *cdb.Tx) error {
+	err = cdb.WithTxOpts(ctx, ush.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
 		derr := tx.TryAcquireAdvisoryLock(
 			ctx,
 			cdb.GetAdvisoryLockIDFromString(vpcPrefix.ID.String()),
@@ -971,6 +965,19 @@ func (ush UpdateVpcPrefixHandler) Handle(c echo.Context) error {
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to acquire VPC Prefix update lock")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update VPC prefix, could not acquire data store lock", nil)
+		}
+
+		if apiRequest.Name != nil {
+			current, err := vpDAO.GetByID(ctx, tx, vpcPrefix.ID, nil)
+			if err != nil {
+				return err
+			}
+			if *apiRequest.Name != current.Name {
+				derr = checkVpcPrefixName(ctx, logger, tx, current.TenantID, current.SiteID, *apiRequest.Name, "Another VPC prefix with specified name already exists for Tenant")
+				if derr != nil {
+					return derr
+				}
+			}
 		}
 
 		updated, derr := vpDAO.Update(ctx, tx, cdbm.VpcPrefixUpdateInput{

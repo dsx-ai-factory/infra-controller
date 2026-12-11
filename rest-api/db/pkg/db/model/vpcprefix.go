@@ -280,6 +280,30 @@ func (vp *VpcPrefix) BeforeCreateTable(ctx context.Context, query *bun.CreateTab
 	return nil
 }
 
+// LockVpcPrefixName serializes writers for a tenant/Site name and returns the ID
+// of an active prefix already using it. The caller holds the lock through commit.
+func LockVpcPrefixName(ctx context.Context, tx *db.Tx, tenantID, siteID uuid.UUID, name string) (*uuid.UUID, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("locking a VPC Prefix name requires a transaction")
+	}
+	key := db.GetAdvisoryLockIDFromString(fmt.Sprintf("vpc-prefix-name:%s:%s:%s", tenantID, siteID, name))
+	err := tx.TryAcquireAdvisoryLock(ctx, key, nil)
+	if err != nil {
+		return nil, err
+	}
+	query := tx.GetBunTx().NewSelect().Model((*VpcPrefix)(nil)).Column("id").
+		Where("tenant_id = ? AND site_id = ? AND name = ?", tenantID, siteID, name).Limit(1)
+	var id uuid.UUID
+	err = query.Scan(ctx, &id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
 // VpcPrefixDAO is an interface for interacting with the VpcPrefix model
 type VpcPrefixDAO interface {
 	//
