@@ -92,17 +92,18 @@ flowchart TB
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 190}}}%%
 flowchart TB
+    subgraph today["Today"]
+        t1["Network team builds a border VRF by hand, picks a route target"] --> t2["Border pair"]
+        t3["Operator adds that target to a routing profile"] --> t4["DPUs of VPC prod"]
+        t2 <-->|"EVPN, target chosen by hand"| t4
+    end
     subgraph proposed["With this design"]
         p1["Tenant creates an attachment"] --> p2["NICo Core vets it, allocates a VNI and /31s"]
         p2 -->|"provider contract"| p3["Border pair"]
         p2 -->|"network config"| p4["DPUs of VPC prod"]
         p3 <-->|"EVPN, targets from the VNI"| p4
     end
-    subgraph today["Today"]
-        t1["Network team builds a border VRF by hand, picks a route target"] --> t2["Border pair"]
-        t3["Operator adds that target to a routing profile"] --> t4["DPUs of VPC prod"]
-        t2 <-->|"EVPN, target chosen by hand"| t4
-    end
+    today ~~~ proposed
 ```
 
 Today the connection exists only in the border's configuration and in a routing profile, and the two are kept in step by people. With this design both sides come from one object. NICo vets what the customer may announce, derives every route target from a VNI it allocated, and removes the import from the DPUs before that VNI can be used again.
