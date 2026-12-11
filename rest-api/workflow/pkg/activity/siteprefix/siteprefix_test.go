@@ -1927,7 +1927,7 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 			},
 		},
 		{
-			name: "Tenant IP Block written since the inventory keeps its labels",
+			name: "Tenant IP Block updated within the stale inventory threshold keeps its labels",
 			existingIPBlocks: []testExistingIPBlock{
 				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "api"}},
 			},
