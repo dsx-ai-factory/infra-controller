@@ -1655,6 +1655,15 @@ func (rs *FlowServerImpl) UpgradeFirmware(
 			return nil, protectedAuthenticationStatusError(err)
 		}
 	}
+	if req.GetReuseCredentialsForTargetPower() {
+		if info.DeviceCredentials == nil || len(targetSpec.GetComponents().GetTargets()) != 1 {
+			return nil, status.Error(codes.InvalidArgument, "power credential reuse requires overrides and one explicit component target")
+		}
+		info.PostFirmwarePowerCredentials, err = firmwareauth.EncryptPowerDeviceCredentials(rs.dataCipher, req.GetDeviceCredentialOverrides())
+		if err != nil {
+			return nil, protectedAuthenticationStatusError(err)
+		}
+	}
 	err = rs.encryptFirmwareAuthenticationData(info, req.GetAuthenticationData())
 	if err != nil {
 		return nil, protectedAuthenticationStatusError(err)

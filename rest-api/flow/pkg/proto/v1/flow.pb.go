@@ -5466,8 +5466,11 @@ type UpgradeFirmwareRequest struct {
 	// All exclusions and failures remain in the task report. Tenant readiness
 	// and task conflict checks remain enforced. Omitted means Strict.
 	ExecutionMode ExecutionMode `protobuf:"varint,13,opt,name=execution_mode,json=executionMode,proto3,enum=v1.ExecutionMode" json:"execution_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Reuses supplied logins for later power actions on one explicit component.
+	// Requires device_credential_overrides and a single component selector.
+	ReuseCredentialsForTargetPower bool `protobuf:"varint,14,opt,name=reuse_credentials_for_target_power,json=reuseCredentialsForTargetPower,proto3" json:"reuse_credentials_for_target_power,omitempty"`
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *UpgradeFirmwareRequest) Reset() {
@@ -5589,6 +5592,13 @@ func (x *UpgradeFirmwareRequest) GetExecutionMode() ExecutionMode {
 		return x.ExecutionMode
 	}
 	return ExecutionMode_EXECUTION_MODE_UNSPECIFIED
+}
+
+func (x *UpgradeFirmwareRequest) GetReuseCredentialsForTargetPower() bool {
+	if x != nil {
+		return x.ReuseCredentialsForTargetPower
+	}
+	return false
 }
 
 // FirmwareAuthenticationData selects either one value shared by every target
@@ -19065,7 +19075,7 @@ const file_flow_proto_rawDesc = "" +
 	"\x1bGetRacksForNVLDomainRequest\x12B\n" +
 	"\x15nvl_domain_identifier\x18\x01 \x01(\v2\x0e.v1.IdentifierR\x13nvlDomainIdentifier\">\n" +
 	"\x1cGetRacksForNVLDomainResponse\x12\x1e\n" +
-	"\x05racks\x18\x01 \x03(\v2\b.v1.RackR\x05racks\"\xc8\x06\n" +
+	"\x05racks\x18\x01 \x03(\v2\b.v1.RackR\x05racks\"\x94\a\n" +
 	"\x16UpgradeFirmwareRequest\x128\n" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12*\n" +
@@ -19083,7 +19093,8 @@ const file_flow_proto_rawDesc = "" +
 	" \x01(\v2\x1e.v1.FirmwareAuthenticationDataR\x12authenticationData\x124\n" +
 	"\x16override_version_check\x18\v \x01(\bR\x14overrideVersionCheck\x12]\n" +
 	"\x1bdevice_credential_overrides\x18\f \x01(\v2\x1d.v1.DeviceCredentialOverridesR\x19deviceCredentialOverrides\x128\n" +
-	"\x0eexecution_mode\x18\r \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionModeB\x11\n" +
+	"\x0eexecution_mode\x18\r \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionMode\x12J\n" +
+	"\"reuse_credentials_for_target_power\x18\x0e \x01(\bR\x1ereuseCredentialsForTargetPowerB\x11\n" +
 	"\x0f_target_versionB\r\n" +
 	"\v_start_timeB\v\n" +
 	"\t_end_timeB\x10\n" +

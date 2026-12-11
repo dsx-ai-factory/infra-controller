@@ -2275,22 +2275,24 @@ func ExecuteFirmwareUpdateWorkflow(
 	workflowID string,
 	entityName string,
 	executionMode *string,
+	singleTray bool,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
 	if executionMode != nil && *executionMode == cam.ExecutionModeBestEffort {
 		workflowID += "-best-effort"
 	}
 
 	flowRequest := &flowv1.UpgradeFirmwareRequest{
-		TargetSpec:                targetSpec,
-		TargetVersion:             version,
-		SubTargets:                targets,
-		Description:               fmt.Sprintf("API firmware update %s", entityName),
-		RuleId:                    GetFlowUUIDPtr(ruleID),
-		OverrideReadinessCheck:    overrideReadinessCheck,
-		OverrideVersionCheck:      overrideVersionCheck,
-		AuthenticationData:        authenticationData,
-		ExecutionMode:             cam.ExecutionModeToProto(executionMode),
-		DeviceCredentialOverrides: deviceCredentialOverrides,
+		TargetSpec:                     targetSpec,
+		TargetVersion:                  version,
+		SubTargets:                     targets,
+		Description:                    fmt.Sprintf("API firmware update %s", entityName),
+		RuleId:                         GetFlowUUIDPtr(ruleID),
+		OverrideReadinessCheck:         overrideReadinessCheck,
+		OverrideVersionCheck:           overrideVersionCheck,
+		AuthenticationData:             authenticationData,
+		ExecutionMode:                  cam.ExecutionModeToProto(executionMode),
+		DeviceCredentialOverrides:      deviceCredentialOverrides,
+		ReuseCredentialsForTargetPower: singleTray && deviceCredentialOverrides != nil,
 	}
 	if overrideVersionCheck {
 		workflowID += "-override-version-check"

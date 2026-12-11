@@ -224,6 +224,16 @@ func executePowerControlAction(actx actionExecutionContext) error {
 		if powerInfo != nil {
 			override.DeviceCredentials = powerInfo.DeviceCredentials
 		}
+		if actx.config.UseTargetFirmwareCredentials {
+			credentials, err := scopedFirmwarePowerCredentials(actx.operationInfo, actx.target)
+			if err != nil {
+				return err
+			}
+			if credentials != nil {
+				override.DeviceCredentials = credentials
+				activityName = activity.NamePowerControlWithCredentials
+			}
+		}
 		info = override
 	}
 

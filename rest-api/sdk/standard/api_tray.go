@@ -884,6 +884,8 @@ Updating NVOS on a selected NVSwitch also schedules a graceful restart of comput
 
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
+When deviceCredentialOverrides are supplied, an existing power action after successful firmware work on the same tray also uses the supplied login pairs for direct dispatch. Related compute restarts use those compute trays' configured credentials.
+
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
 	@param id Component ID or component MAC address

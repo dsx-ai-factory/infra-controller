@@ -662,6 +662,9 @@ message UpgradeFirmwareRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 13;
+    // Reuses supplied logins for later power actions on one explicit component.
+    // Requires device_credential_overrides and a single component selector.
+    bool reuse_credentials_for_target_power = 14;
 }
 
 // FirmwareAuthenticationData selects either one value shared by every target

@@ -3998,7 +3998,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "firmware update",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecuteFirmwareUpdateWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), &version, []string{"bmc", "nvos"}, nil, nil, siteID, nil, false, true, workflowID, entityName, cutil.GetPtr("BestEffort"))
+				return ExecuteFirmwareUpdateWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), &version, []string{"bmc", "nvos"}, nil, nil, siteID, nil, false, true, workflowID, entityName, cutil.GetPtr("BestEffort"), false)
 			},
 			wantFullMethod:       flowv1.Flow_UpgradeFirmware_FullMethodName,
 			wantWorkflowIDPrefix: workflowID + "-best-effort-override-version-check-targets-",
@@ -4081,7 +4081,7 @@ func testExecuteFirmwareUpdateWorkflowEncryptsAuthenticationData(t *testing.T) {
 		context.Background(), zerolog.Nop(), temporalClient,
 		testMutationTargetSpec(rackID), nil, nil, authenticationData, nil, siteID, nil, false, false,
 		workflowID, "rack r1",
-		nil,
+		nil, false,
 	)
 
 	require.Nil(t, apiErr)
@@ -4121,14 +4121,17 @@ func testExecuteFirmwareUpdateWorkflowDeviceCredentials(t *testing.T) {
 	credentials := &flowv1.DeviceCredentialOverrides{Bmc: &flowv1.DeviceLogin{Username: "operator", Password: "device-secret-value"}}
 	target := &flowv1.OperationTargetSpec{Targets: &flowv1.OperationTargetSpec_Components{Components: &flowv1.ComponentTargets{Targets: []*flowv1.ComponentTarget{{Identifier: &flowv1.ComponentTarget_External{External: &flowv1.ExternalRef{Id: "aa:bb:cc:dd:ee:01"}}}}}}}
 	for _, tc := range []struct {
-		name   string
-		target *flowv1.OperationTargetSpec
+		name       string
+		target     *flowv1.OperationTargetSpec
+		singleTray bool
 	}{
-		{"tray credentials encrypted", target}, {"rack-filtered tray selection", testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04")},
+		{"single tray enables reuse", target, true},
+		{"batch resolving to one tray keeps reuse off", target, false},
+		{"rack-filtered tray selection", testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
-			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, tc.target, nil, nil, nil, credentials, siteID, nil, true, false, "tray-fw", "Tray", nil)
+			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, tc.target, nil, nil, nil, credentials, siteID, nil, true, false, "tray-fw", "Tray", nil, tc.singleTray)
 			require.Nil(t, apiErr)
 			require.NotContains(t, string(call.request.RequestJSON), "device-secret-value")
 			require.NotContains(t, string(call.request.RequestJSON), "operator")
@@ -4138,6 +4141,7 @@ func testExecuteFirmwareUpdateWorkflowDeviceCredentials(t *testing.T) {
 			require.NoError(t, protojson.Unmarshal(restored, &request))
 			require.True(t, proto.Equal(credentials, request.GetDeviceCredentialOverrides()))
 			require.True(t, request.GetOverrideReadinessCheck())
+			require.Equal(t, tc.singleTray, request.GetReuseCredentialsForTargetPower())
 		})
 	}
 }
@@ -4147,7 +4151,7 @@ func TestExecuteFirmwareUpdateWorkflow(t *testing.T) {
 		var ids []string
 		for _, mode := range []*string{nil, cutil.GetPtr(cam.ExecutionModeStrict)} {
 			client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
-			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, testMutationTargetSpec("550e8400-e29b-41d4-a716-446655440000"), nil, []string{"bmc"}, nil, nil, "site", nil, false, false, "firmware", "rack", mode)
+			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, testMutationTargetSpec("550e8400-e29b-41d4-a716-446655440000"), nil, []string{"bmc"}, nil, nil, "site", nil, false, false, "firmware", "rack", mode, false)
 			require.Nil(t, apiErr)
 			ids = append(ids, call.options.ID)
 		}
@@ -4228,7 +4232,7 @@ func testExecuteFirmwareUpdateWorkflowIdentity(t *testing.T) {
 				temporalClient, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
 				_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), temporalClient,
 					testMutationTargetSpec(rackID), &request.version, request.targets, nil, nil, siteID, nil, false, false,
-					workflowID, "rack r1", nil)
+					workflowID, "rack r1", nil, false)
 				require.Nil(t, apiErr)
 				assert.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, call.options.WorkflowIDConflictPolicy)
 				ids = append(ids, call.options.ID)

@@ -336,6 +336,9 @@ type FirmwareControlTaskInfo struct {
 	AccessToken        string                `json:"-"`
 	// DeviceCredentials stays encrypted in persisted tasks and workflow histories.
 	DeviceCredentials *secret.EncryptedData `json:"device_credentials,omitempty"`
+	// PostFirmwarePowerCredentials is sealed for power dispatch on the original
+	// standalone firmware target.
+	PostFirmwarePowerCredentials *secret.EncryptedData `json:"post_firmware_power_credentials,omitempty"`
 	// CredentialOverrides is populated only in the activity's in-memory copy.
 	CredentialOverrides *corev1.ComponentCredentialOverrides `json:"-"`
 }
@@ -366,6 +369,11 @@ func (t *FirmwareControlTaskInfo) Clone() Operation {
 		envelope := *t.DeviceCredentials
 		envelope.Ciphertext = slices.Clone(envelope.Ciphertext)
 		cloned.DeviceCredentials = &envelope
+	}
+	if t.PostFirmwarePowerCredentials != nil {
+		envelope := *t.PostFirmwarePowerCredentials
+		envelope.Ciphertext = slices.Clone(envelope.Ciphertext)
+		cloned.PostFirmwarePowerCredentials = &envelope
 	}
 	return &cloned
 }
