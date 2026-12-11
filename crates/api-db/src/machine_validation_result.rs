@@ -20,7 +20,7 @@ use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine_validation::MachineValidationResult;
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{
     ColumnInfo, DatabaseError, DatabaseResult, FilterableQueryBuilder, ObjectColumnFilter,
     machine_validation_suites,
@@ -41,18 +41,15 @@ impl ColumnInfo<'_> for MachineValidationIdColumn {
 /// validation runs referenced by the machine, or results from all its runs when
 /// `include_history` is set. Without history, a missing machine returns
 /// `NotFoundError`; other lookup errors propagate unchanged.
-pub async fn find_by_machine_id<DB>(
+pub async fn find_by_machine_id<DB: AsDbReader>(
     txn: &mut DB,
     machine_id: &MachineId,
     include_history: bool,
-) -> DatabaseResult<Vec<MachineValidationResult>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<MachineValidationResult>> {
     if include_history {
         // Fetch all validation_id from machine_validation table
         let machine_validation = crate::machine_validation::find_by(
-            &mut *txn,
+            txn.as_db_reader(),
             ObjectColumnFilter::List(
                 super::machine_validation::MachineIdColumn,
                 std::slice::from_ref(machine_id),
@@ -66,27 +63,31 @@ where
             .collect::<Vec<_>>();
 
         return find_by(
-            &mut *txn,
+            txn.as_db_reader(),
             ObjectColumnFilter::List(MachineValidationIdColumn, &machine_validation_ids),
         )
         .await;
     };
-    let machine =
-        match crate::machine::find_one(&mut *txn, machine_id, MachineSearchConfig::default()).await
-        {
-            Err(err) => {
-                tracing::warn!(%machine_id, error = %err, "failed loading machine");
-                return Err(err);
-            }
-            Ok(None) => {
-                tracing::info!(%machine_id, "machine not found");
-                return Err(DatabaseError::NotFoundError {
-                    kind: "machine",
-                    id: machine_id.to_string(),
-                });
-            }
-            Ok(Some(m)) => m,
-        };
+    let machine = match crate::machine::find_one(
+        txn.as_db_reader(),
+        machine_id,
+        MachineSearchConfig::default(),
+    )
+    .await
+    {
+        Err(err) => {
+            tracing::warn!(%machine_id, error = %err, "failed loading machine");
+            return Err(err);
+        }
+        Ok(None) => {
+            tracing::info!(%machine_id, "machine not found");
+            return Err(DatabaseError::NotFoundError {
+                kind: "machine",
+                id: machine_id.to_string(),
+            });
+        }
+        Ok(Some(m)) => m,
+    };
     let discovery_machine_validation_id =
         machine.discovery_machine_validation_id.unwrap_or_default();
     let cleanup_machine_validation_id = machine.cleanup_machine_validation_id.unwrap_or_default();
@@ -94,7 +95,7 @@ where
     let on_demand_machine_validation_id =
         machine.on_demand_machine_validation_id.unwrap_or_default();
     find_by(
-        &mut *txn,
+        txn.as_db_reader(),
         ObjectColumnFilter::List(
             MachineValidationIdColumn,
             &[

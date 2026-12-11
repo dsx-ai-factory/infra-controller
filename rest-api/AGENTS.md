@@ -537,6 +537,70 @@ regenerate standard SDK output; its handwritten helpers, such as `pagination.go`
 are separate. Do not give new helpers generated `api_`/`model_` prefixes.
 `sdk/simple/` remains handwritten. See [OpenAPI development](openapi/README.md).
 
+### Schema requiredness and nullability
+
+In OpenAPI, `required` controls whether a JSON key can be omitted (`{}`), while
+`'null'` controls whether a present key's value can be `null` (`{"key": null}`).
+`openapi/spec.yaml` targets OpenAPI `3.1.0`; do not use `nullable: true`. Express
+nullable inline types as `type: [<type>, 'null']` and nullable `$ref` properties
+as `oneOf` with the `$ref` and `{ type: 'null' }`.
+
+| Response attribute case | OpenAPI `required` | OpenAPI `'null'` | `sdk/standard/` field |
+| --- | --- | --- | --- |
+| New attribute on existing schema, non-nil Go value (`bool`, `string`, `[]`, `{}`, `APILabels`) | No (older Sites omit key) | No (unless an earlier supported release sent `null`) | `*T` (or slice/map) + `Has*()` |
+| New attribute on existing schema, nilable Go pointer (`*string`, `*APIFoo`, no `omitempty`) | No (older Sites omit key) | Yes (sends `null` when unset) | `Nullable*` + `Has*()` |
+| Sent by every supported release (or brand-new schema), non-nil Go value, never `null` in `v2.0` onward | Yes | No | `T` |
+| Sent by every supported release (or brand-new schema), nilable pointer or legacy-`null` collection | Yes | Yes | `Nullable*` (or slice/map) |
+| `omitempty` pointer (`includeRelation`, date-gated deprecation) | No (omitted when nil) | No (`encoding/json` omits nil) | `*T` + `Has*()` |
+
+- **New attribute on an existing response schema:** Omit `omitempty` on the Go
+  field so new servers always serialize it, leaving it out of OpenAPI `required`
+  while earlier releases in supported upgrade paths (`v2.0` onward) omit the
+  key. Existing attributes sent by every supported release remain `required`.
+  Leaving a new attribute out of `required` already generates `*T` and `Has*()`
+  in `sdk/standard/`; add `'null'` only when a supported release can send `"key": null`
+  (otherwise `sdk/standard/` wraps a non-null scalar in `Nullable*` instead of
+  `*T`). Record the property under its introducing release in
+  [Issue #10061](https://github.com/dsx-ai-factory/infra-controller/issues/10061)
+  so it moves into `required` once older releases leave supported upgrade paths.
+- **Response collections:** Initialize slice and map response fields in Go
+  constructors (`[]`, `{}` or `APILabels`) so empty collections serialize as
+  `[]` or `{}` rather than `null`. Keep collection OpenAPI types non-nullable
+  only when no supported release (`v2.0` onward) can return `null`; existing
+  collections that earlier releases can still serialize as `null` retain `'null'`
+  in `openapi/spec.yaml` until those releases leave supported upgrade paths
+  ([Issue #10061](https://github.com/dsx-ai-factory/infra-controller/issues/10061)).
+- **Request schemas:** Put a request property in `required` only when DTO
+  `Validate()` rejects omission on every valid request. Leave optional,
+  defaulted, conditionally required and partial-`PATCH` properties out of
+  `required`. Keep required request properties non-nullable when `Validate()`
+  rejects `null`; allow `'null'` on optional pointer properties (such as `PATCH`
+  fields) where Go binding treats `null` like omission.
+- **Shared request and response schemas:** Prefer separate `*Request` and
+  response schemas when request validation and response serialization differ.
+  When a schema is shared, mark a property `required` only when `Validate()`
+  requires it on requests and every supported release sends it in responses;
+  allow `'null'` only when `null` is valid in both directions.
+- **Lenient Go SDK decoding:** Templates in `openapi/templates/go/` keep
+  `sdk/standard/` struct and enum `UnmarshalJSON` lenient on omitted keys, `null`
+  values and unrecognized enum strings while `decodeOneOfVariant` preserves
+  required-field matching for `oneOf` schemas. `oneOf` `UnmarshalJSON` tries
+  variants with unknown fields rejected first, then retries while ignoring
+  unknown fields when no variant matched so a property added by a newer server
+  decodes without error. Keep `openapi/spec.yaml` accurate for supported wire
+  responses rather than relying on lenient Go decoding, because OpenAPI
+  `required` and nullability still drive generated Go field types,
+  `Has*`/`Nullable*` helpers and non-Go clients.
+- **`oneOf` object variants:** Prefer a `discriminator` when a `oneOf` has
+  multiple object variants. Without a `discriminator` on a response `oneOf`,
+  give every object variant at least one distinct `required` property so no
+  variant's `required` set is a subset of another's; otherwise a response with
+  an unknown field from a newer server matches multiple variants when unknown
+  fields are ignored and fails `UnmarshalJSON`. Do not combine
+  `additionalProperties` with another object variant in any undiscriminated
+  `oneOf`, because arbitrary keys can match both variants and fail
+  `UnmarshalJSON`.
+
 ## Commits, PRs, and CI
 
 - Use `git mv` for tracked-file moves. Explain non-obvious tradeoffs in commit

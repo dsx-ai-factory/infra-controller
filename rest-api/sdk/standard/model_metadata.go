@@ -115,28 +115,6 @@ func (o Metadata) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *Metadata) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"version",
-		"buildTime",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMetadata := _Metadata{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *Metadata) UnmarshalJSON(data []byte) (err error) {
 	*o = Metadata(varMetadata)
 
 	return err
+}
+
+func (o *Metadata) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"version",
+		"buildTime",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Metadata")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMetadata := _Metadata{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMetadata)
+	if err != nil {
+		return err
+	}
+
+	*o = Metadata(varMetadata)
+	return nil
 }
 
 type NullableMetadata struct {

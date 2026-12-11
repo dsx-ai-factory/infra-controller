@@ -14,13 +14,13 @@ nico-admin-cli expected-machine patch
 [-u|--bmc-username] [-p|--bmc-password]
 [-s|--chassis-serial-number]
 [-d|--fallback-dpu-serial-number] [--meta-name]
-[--meta-description] [--label] [--extended]
-[--sku-id] [--rack-id]
-[--default_pause_ingestion_and_poweron] [--dpf-enabled]
-[--bmc-ip-address] [--bmc-retain-credentials]
-[--dpu-policy] [--bmc-ip-allocation] [--interfaces]
+[--meta-description] [--label] [--sku-id]
+[--rack-id] [--default_pause_ingestion_and_poweron]
+[--dpf-enabled] [--bmc-ip-address]
+[--bmc-retain-credentials] [--dpu-policy]
+[--bmc-ip-allocation] [--interfaces]
 [--disable-lockdown] [--retain-hbn-config-on-boot]
-[--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -99,14 +99,6 @@ Repeat for each label. Duplicate keys are rejected; label order is not
 preserved. Core PATCH allows up to 16 keys. Keys must be nonempty ASCII
 and at most 255 characters; values allow at most 255 bytes. Whitespace
 around each key and value is trimmed. Omission preserves labels
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
 
 `--sku-id <SKU_ID>`
 
@@ -245,16 +237,6 @@ in order to boot.
 > - true
 >
 > - false
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

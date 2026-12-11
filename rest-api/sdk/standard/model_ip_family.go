@@ -39,15 +39,8 @@ func (v *IPFamily) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := IPFamily(value)
-	for _, existing := range AllowedIPFamilyEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid IPFamily", value)
+	*v = IPFamily(value)
+	return nil
 }
 
 // NewIPFamilyFromValue returns a pointer to a valid IPFamily

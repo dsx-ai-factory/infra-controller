@@ -12,8 +12,7 @@ nico-admin-cli-network-segment-create - Create Network Segment
 nico-admin-cli network-segment create <--name> [--id]
 [--vpc-id] [--subdomain-id] [--mtu] <--prefix>
 [--gateway] [--reserve-first] [--segment-type]
-[--extended] [--infer-slaac-eui64-addresses]
-[--sort-by] [-h|--help]
+[--infer-slaac-eui64-addresses] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -71,14 +70,6 @@ Network segment type
 >
 > - host-inband
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--infer-slaac-eui64-addresses`
 
 Infer modified EUI-64 SLAAC addresses for stateless DHCPv6 clients and
@@ -86,16 +77,6 @@ add them to interface address state. Off by default; use only when
 clients derive SLAAC addresses from their MAC addresses, and only on a
 dynamic segment with exactly one IPv6 /64. Existing IPv6 addresses are
 not replaced
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -115,28 +115,6 @@ func (o FirmwareTaskTargetGroup) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareTaskTargetGroup) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"type",
-		"componentIds",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varFirmwareTaskTargetGroup := _FirmwareTaskTargetGroup{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *FirmwareTaskTargetGroup) UnmarshalJSON(data []byte) (err error) {
 	*o = FirmwareTaskTargetGroup(varFirmwareTaskTargetGroup)
 
 	return err
+}
+
+func (o *FirmwareTaskTargetGroup) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"type",
+		"componentIds",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareTaskTargetGroup")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varFirmwareTaskTargetGroup := _FirmwareTaskTargetGroup{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareTaskTargetGroup)
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareTaskTargetGroup(varFirmwareTaskTargetGroup)
+	return nil
 }
 
 type NullableFirmwareTaskTargetGroup struct {

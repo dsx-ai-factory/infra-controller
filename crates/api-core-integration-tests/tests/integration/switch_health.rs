@@ -220,7 +220,7 @@ async fn switch_health_history(
 /// The `FindSwitchHealthHistories` handler must forward both time bounds from the
 /// request into the shared query. This proves the switch-specific wiring (a
 /// regression that passed `None` or swapped the fields would otherwise go
-/// unnoticed); the shared range-filtering query in `find_by_object_ids` is also
+/// unnoticed); the shared range-filtering query in `find_page_by_object_ids` is also
 /// exercised by the machine time-range test.
 #[sqlx_test]
 async fn test_switch_health_history_respects_time_range(

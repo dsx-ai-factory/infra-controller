@@ -73,6 +73,8 @@ jobs:
       pull-requests: read
     outputs:
       run_core_ci: ${{ steps.gate.outputs.run_core_ci }}
+      release_pr: ${{ steps.release-pr.outputs.release_pr || steps.validate-pr-publishing.outputs.release_pr }}
+      pr_base_ref: ${{ steps.release-pr.outputs.pr_base_ref || steps.validate-pr-publishing.outputs.pr_base_ref }}
       non_rest_changed: ${{ steps.non-rest-changes.outputs.non_rest }}
     steps:
       - name: Checkout code
@@ -81,10 +83,44 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # Look up the PR target for path filtering and artifact base-image selection.
+      - name: check if PR targets release
+        id: release-pr
+        if: >-
+          github.repository == 'dsx-ai-factory/infra-controller'
+          && github.event_name == 'push'
+          && startsWith(github.ref, 'refs/heads/pull-request/')
+        timeout-minutes: 5
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Match the full ref for a PR copy branch, refs/heads/pull-request/<number>.
+            // Capture the PR number for the API lookup.
+            const match = /^refs\/heads\/pull-request\/([1-9][0-9]*)$/.exec(context.ref);
+            if (!match) {
+              core.warning(`Ref does not match the PR copy branch format: ${context.ref}`);
+              return;
+            }
+
+            // Query the GitHub API for the branch this PR targets.
+            const prNumber = Number(match[1]);
+            let pr;
+            try {
+              ({ data: pr } = await github.rest.pulls.get({
+                ...context.repo, pull_number: prNumber,
+              }));
+            } catch (error) {
+              core.warning(`Could not look up PR #${prNumber}. Using :latest for reused artifact base images: ${error.message}`);
+              return;
+            }
+            core.setOutput('pr_base_ref', pr.base.ref);
+            core.setOutput('release_pr', pr.base.ref.startsWith('release/'));
+
       # Keep publishing checks in changes because skipped prerequisites can suppress ordinary builds.
       # https://github.com/actions/runner/issues/2205
       # A dispatch follows a mutable branch, so check its captured SHA before PR code.
       - name: Validate PR publishing request
+        id: validate-pr-publishing
         if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 5
         uses: actions/github-script@v7
@@ -100,10 +136,12 @@ jobs:
               throw new Error('Dispatch must target the exact authorized PR mirror commit');
             }
             const { authorizePush } = require('./.github/ci/pr_push.cjs');
-            await authorizePush({
+            const { baseRef } = await authorizePush({
               github, ...context.repo, prNumber: Number(match[1]),
               commentId: Number(process.env.COMMENT_ID), expectedSha: context.sha,
             });
+            core.setOutput('pr_base_ref', baseRef);
+            core.setOutput('release_pr', baseRef.startsWith('release/'));
 
       - name: Set up Node for PR publishing tests
         if: github.event_name == 'workflow_dispatch'
@@ -166,7 +204,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/pull-request/')
         uses: dorny/paths-filter@v3
         with:
-          base: main
+          base: ${{ steps.release-pr.outputs.pr_base_ref || steps.validate-pr-publishing.outputs.pr_base_ref || 'main' }}
           predicate-quantifier: every
           filters: |
             non_rest:
@@ -301,6 +339,7 @@ jobs:
         id: build-container-changes
         uses: dorny/paths-filter@v3
         with:
+          base: ${{ needs.changes.outputs.pr_base_ref }}
           filters: |
             build_artifacts_x86_64:
               - 'dev/docker/Dockerfile.build-artifacts-container-x86_64'
@@ -628,6 +667,7 @@ jobs:
           TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
           SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
           FORCE_REBUILD: ${{ steps.rebuild-request.outputs.force }}
+          RELEASE_PR: ${{ needs.changes.outputs.release_pr }}
           VERSION: ${{ steps.version.outputs.version }}
           BUILD_CONTAINER_X86_64_REF: ${{ steps.kea-bases.outputs.build_container_x86_64_ref }}
           BUILD_CONTAINER_AARCH64_REF: ${{ steps.kea-bases.outputs.build_container_aarch64_ref }}
@@ -699,11 +739,11 @@ jobs:
             build_container_aarch64_run=true
           fi
 
-          if [[ "${BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v* || "${BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
             build_artifacts_container_x86_64_run=true
           fi
 
-          if [[ "${BUILD_ARTIFACTS_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v* || "${BUILD_ARTIFACTS_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
             build_artifacts_container_aarch64_run=true
           fi
 
@@ -723,7 +763,7 @@ jobs:
           echo "major_minor_version=${MAJOR_MINOR}" >> "$GITHUB_OUTPUT"
 
           select_base() {
-            local name=$1 rebuild=$2 ref=$3 version=latest series_tag=""
+            local name=$1 rebuild=$2 ref=$3 version=${4:-latest} series_tag=""
             local output=${name//-/_}
             if [[ "$rebuild" == true ]]; then
               version="$VERSION"
@@ -749,12 +789,18 @@ jobs:
           select_base build-container-aarch64 "$build_container_aarch64_run" "$BUILD_CONTAINER_AARCH64_REF"
           select_base runtime-container-aarch64 "$runtime_container_aarch64_run" "$RUNTIME_CONTAINER_AARCH64_REF"
 
+          # Release PRs use the series tag seeded by release builds (ex: v2.5-latest).
+          # Other PRs use latest (ex: PR targeting main).
+          artifact_base_tag=latest
+          if [[ "${RELEASE_PR}" == "true" ]]; then
+            artifact_base_tag="${MAJOR_MINOR}-latest"
+          fi
           for arch in x86_64 aarch64; do
             name="build-artifacts-container-$arch"
             run_var="build_artifacts_container_${arch}_run"
-            ref="$SOURCE_REGISTRY/$name:latest"
+            ref="$SOURCE_REGISTRY/$name:$artifact_base_tag"
             if [[ "${!run_var}" == true ]]; then ref="$TARGET_REGISTRY/$name:$VERSION"; fi
-            select_base "$name" "${!run_var}" "$ref"
+            select_base "$name" "${!run_var}" "$ref" "$artifact_base_tag"
           done
 
       - name: Prepare release container build args

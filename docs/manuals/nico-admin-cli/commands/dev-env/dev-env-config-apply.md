@@ -10,7 +10,7 @@ nico-admin-cli-dev-env-config-apply - Apply devenv config
 
 ```text
 nico-admin-cli dev-env config apply <-m|--mode>
-[--extended] [--sort-by] [-h|--help] <PATH>
+[-h|--help] <PATH>
 ```
 
 ## DESCRIPTION
@@ -31,24 +31,6 @@ VPC prefix, tenant network segment, or HostInband segment?
 >
 > - host-inband-segment: Flat VPC plus HostInband segment for hosts with
 >   no DPU
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

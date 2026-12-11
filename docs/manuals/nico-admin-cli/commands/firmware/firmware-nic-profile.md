@@ -10,7 +10,7 @@ definitions in Core
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic profile [OPTIONS] <COMMAND>
+nico-admin-cli firmware nic profile <COMMAND>
 ```
 
 ## DESCRIPTION
@@ -31,27 +31,8 @@ create or update input; YAML output is not accepted as input.
 Output defaults to stdout. --output requires a path that does not exist;
 the file is created before the operation, even if the operation later
 fails. Delete writes no bytes but still creates a requested output file.
---sort-by and --extended have no effect on these commands.
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

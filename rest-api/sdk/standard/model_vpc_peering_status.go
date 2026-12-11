@@ -48,15 +48,8 @@ func (v *VpcPeeringStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := VpcPeeringStatus(value)
-	for _, existing := range AllowedVpcPeeringStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid VpcPeeringStatus", value)
+	*v = VpcPeeringStatus(value)
+	return nil
 }
 
 // NewVpcPeeringStatusFromValue returns a pointer to a valid VpcPeeringStatus

@@ -402,9 +402,21 @@ func (o InfiniBandInterface) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *InfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varInfiniBandInterface := _InfiniBandInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varInfiniBandInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandInterface(varInfiniBandInterface)
+
+	return err
+}
+
+func (o *InfiniBandInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"instanceId",
@@ -418,11 +430,12 @@ func (o *InfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InfiniBandInterface")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -441,17 +454,13 @@ func (o *InfiniBandInterface) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varInfiniBandInterface := _InfiniBandInterface{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varInfiniBandInterface)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfiniBandInterface)
 	if err != nil {
 		return err
 	}
 
 	*o = InfiniBandInterface(varInfiniBandInterface)
-
-	return err
+	return nil
 }
 
 type NullableInfiniBandInterface struct {
