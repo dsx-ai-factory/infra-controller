@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`.
+Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed.
 
 Statements about current behavior describe `main` at commit `aafad9407ad230281441dbae6ccc7cea4067ecb6`.
 
@@ -53,7 +53,7 @@ Two parts of [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9
 - The expected machine declares a logical name for every interface used on an External VPC. The field exists but is optional today, so NICo checks it when an instance is placed.
 - A port whose endpoint has no attachments is on the site's provisioning network, as the operator configured it. That's how a new host gets discovered, and how a released host gets back to NICo to be cleaned.
 - NICo and the agent authenticate each other with mTLS. NICo uses its existing workload identity, and the agent accepts only listed client identities.
-- Hosts on External VPCs still install through NICo (DHCP, iPXE, Scout), so the provider must be able to relay DHCP to NICo and let hosts reach NICo's boot and metadata services. Section 3.8 covers what that implies for addressing.
+- Hosts on External VPCs still install through NICo (DHCP, iPXE, Scout), so the provider must be able to relay DHCP to NICo and let hosts reach NICo's boot and metadata services. Section 3.7 covers what that implies for addressing.
 
 ## 2. System Architecture
 
@@ -114,11 +114,12 @@ The agent scopes what it holds to the client identity that created it, so two NI
 
 ### 3.2 External VPCs
 
-`VpcVirtualizationType` gains `External` (`external`, `EXTERNAL = 7` in `forge.proto`, after `FLAT = 6`). It comes with a new data plane kind, `ProviderManaged`, which maps to the `Nic` fabric interface type the way `OperatorManaged` does for `Flat`. Creating an External VPC requires a `network_provider` naming a configured provider. Other types refuse the field.
+`VpcVirtualizationType` gains `External` (`external`, `EXTERNAL = 7` in `forge.proto`, after `FLAT = 6`). It comes with a new data plane kind, `ProviderManaged`, which maps to the `Nic` fabric interface type the way `OperatorManaged` does for `Flat`. Creating an External VPC requires a `network_provider` naming a configured provider. Other types refuse the field. The name comes from [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) and has nothing to do with the `external-vpc-vni` pool, which FNN VPCs on profiles with `internal = false` draw from today.
 
 - The provider is fixed for the VPC's life. Changing a VPC's type into or out of `External` is refused.
 - Every VPC takes a VNI from a pool today. External VPCs skip that, and the provider decides how the VPC is realized.
 - v1 refuses network security groups on External VPCs and their instances. Otherwise a tenant could set rules nobody enforces (section 3.11).
+- v1 also refuses the FNN edge services proposed in [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320), [#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321) and [#10322](https://github.com/dsx-ai-factory/infra-controller/pull/10322) on External VPCs: interconnect attachments, public IPs and their bindings, load balancers and NAT gateways. They're rendered on the DPU, and an External VPC's edge would have to come from its provider, which the contract has no calls for yet.
 
 Peering is allowed only between External VPCs of the same provider, and only when it declares `peering`. Peering with another provider's VPC or another type is refused at the API. The contract expresses peering as route imports: each VPC lists the VPCs whose routes it receives, so a peering can go one way or both.
 
