@@ -23,6 +23,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -96,8 +97,30 @@ func testDpuExtensionServiceSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	require.NoError(t, err)
 }
 
+// testDpuExtensionServiceReadHook commits an edit after a service read so reconciliation must reject stale rows.
+type testDpuExtensionServiceReadHook struct {
+	afterRead func()
+}
+
+// BeforeQuery retains the context because edits must occur after the service query has completed.
+func (hook *testDpuExtensionServiceReadHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+// AfterQuery runs the edit once after loading service rows so the subsequent write uses an older observation.
+func (hook *testDpuExtensionServiceReadHook) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if hook.afterRead == nil || event.Err != nil || event.Operation() != "SELECT" ||
+		strings.HasPrefix(event.Query, "SELECT count(") || !strings.Contains(event.Query, `FROM "dpu_extension_service"`) {
+		return
+	}
+	afterRead := hook.afterRead
+	hook.afterRead = nil
+	afterRead()
+}
+
 // TestManageDpuExtensionService_UpdateDpuExtensionServicesInDB verifies inventory
-// advances cached lifecycle state while preserving placement and newer local intent.
+// advances cached lifecycle state and reconciles service VPC interface requirements
+// while preserving placement and newer local intent.
 func TestManageDpuExtensionService_UpdateDpuExtensionServicesInDB(t *testing.T) {
 	ctx := context.Background()
 	obsName := "service-metrics"
@@ -990,6 +1013,109 @@ func TestManageDpuExtensionService_UpdateDpuExtensionServicesInDB(t *testing.T) 
 		})
 	}
 
+	for _, tc := range []struct {
+		name          string
+		reported      []*corev1.ServiceVpcInterfaceRequirement
+		recent        bool
+		editAfterRead bool
+		uncached      bool
+		want          cdbm.ServiceVpcInterfaceRequirements
+		wantWrite     bool
+	}{
+		// A changed list replaces requirements even when version and lifecycle fields match.
+		{name: "inventory replaces service VPC interfaces", wantWrite: true,
+			reported: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6}},
+			want:     cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}},
+		// An empty reported list removes the cached service network.
+		{name: "inventory clears service VPC interfaces", want: cdbm.ServiceVpcInterfaceRequirements{}, wantWrite: true},
+		// A migrated NULL must become a known empty list after an empty observation.
+		{name: "inventory backfills empty service VPC interfaces", uncached: true,
+			want: cdbm.ServiceVpcInterfaceRequirements{}, wantWrite: true},
+		// The existing interval protection defers changes to recently written rows.
+		{name: "recent service VPC interfaces are retained", recent: true,
+			reported: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6}},
+			want:     cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}},
+		// An identical aged observation must not refresh Updated and defer later reconciliation.
+		{name: "identical definition leaves Updated alone",
+			reported: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4}},
+			want:     cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}},
+		// An edit after inventory's read must preserve both requirements and status.
+		{name: "concurrent row edit survives inventory", editAfterRead: true,
+			reported: []*corev1.ServiceVpcInterfaceRequirement{{AddressFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6}},
+			want:     cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Seed demand-driven placement and requirements on an isolated Site; absent version info keeps its reconciliation out of this test.
+			site := util.TestBuildSite(t, dbSession, ip, uuid.NewString(), cdbm.SiteStatusRegistered, nil, user)
+			service := util.TestBuildDpuExtensionService(t, dbSession, uuid.NewString(), site, tenant,
+				cdbm.DpuExtensionServiceServiceTypeDpfHelmChart, nil, nil, nil, cdbm.DpuExtensionServiceStatusReady, user)
+			initialInterfaces := cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}
+			_, err := dpuExtensionServiceDAO.Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+				DpuExtensionServiceID: service.ID, ServiceVpcInterfaces: &initialInterfaces,
+			})
+			require.NoError(t, err)
+			if tc.uncached {
+				// Reproduce the migration's SQL NULL without depending on JSON slice serialization.
+				_, err = dbSession.DB.Exec("UPDATE dpu_extension_service SET service_vpc_interfaces = NULL WHERE id = ?", service.ID)
+				require.NoError(t, err)
+			}
+			// Age the row unless recent-write protection is under test so changed requirements can reconcile.
+			if !tc.recent {
+				_, err = dbSession.DB.Exec("UPDATE dpu_extension_service SET updated = ? WHERE id = ?",
+					time.Now().Add(-cutil.DefaultInventoryReceiptInterval*2), service.ID)
+				require.NoError(t, err)
+			}
+			before, err := dpuExtensionServiceDAO.GetByID(ctx, nil, service.ID, nil)
+			require.NoError(t, err)
+			var concurrentService *cdbm.DpuExtensionService
+			if tc.editAfterRead {
+				// Commit a name edit after inventory loads its row so its later conditional write must be rejected.
+				hook := &testDpuExtensionServiceReadHook{afterRead: func() {
+					concurrentService, err = dpuExtensionServiceDAO.Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+						DpuExtensionServiceID: service.ID, Name: cutil.GetPtr("concurrent-name"),
+					})
+					require.NoError(t, err)
+				}}
+				dbSession.DB.AddQueryHook(hook)
+				t.Cleanup(func() { hook.afterRead = nil })
+			}
+			lifecycle := &corev1.LifecycleStatus{State: `{"state":"ready"}`}
+			if tc.editAfterRead {
+				// Report a different lifecycle so an unintended status/history write is observable.
+				lifecycle.State = `{"state":"creating"}`
+			}
+
+			// Report the complete placement and selected Core definition without version-info differences.
+			manager := NewManageDpuExtensionService(dbSession, tSiteClientPool)
+			require.NoError(t, manager.UpdateDpuExtensionServicesInDB(ctx, site.ID, &corev1.DpuExtensionServiceInventory{
+				InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+				DpuExtensionServices: []*corev1.DpuExtensionService{{
+					ServiceId: service.ID.String(), ServiceType: corev1.DpuExtensionServiceType_DPF_HELM_CHART,
+					DpuTarget:       cutil.GetPtr(corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL_ACTIVE),
+					LifecycleStatus: lifecycle, ServiceVpcInterfaces: tc.reported, VersionCtr: 2,
+				}},
+			}))
+
+			// Reload to prove requirements persisted and rejected or identical observations did not stamp Updated.
+			stored, err := dpuExtensionServiceDAO.GetByID(ctx, nil, service.ID, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, stored.ServiceVpcInterfaces)
+			assert.Equal(t, cdbm.DpuExtensionServiceStatusReady, stored.Status)
+			if tc.editAfterRead {
+				require.NotNil(t, concurrentService)
+				assert.Equal(t, concurrentService, stored)
+				// A rejected lifecycle write must not publish a status detail for an unapplied transition.
+				statusDetails, err := cdbm.NewStatusDetailDAO(dbSession).GetRecentByEntityIDs(ctx, nil, []string{service.ID.String()}, 1)
+				require.NoError(t, err)
+				assert.Empty(t, statusDetails)
+			} else if tc.wantWrite {
+				assert.True(t, stored.Updated.After(before.Updated))
+			} else {
+				assert.True(t, stored.Updated.Equal(before.Updated))
+			}
+		})
+	}
+
 	t.Run("DPF inventory retains deleting service until terminal absence", func(t *testing.T) {
 		site := util.TestBuildSite(t, dbSession, ip, uuid.NewString(), cdbm.SiteStatusRegistered, nil, user)
 		service := util.TestBuildDpuExtensionService(t, dbSession, uuid.NewString(), site, tenant,
@@ -1194,7 +1320,7 @@ func TestManageDpuExtensionService_UpdateDpuExtensionServicesInDB(t *testing.T) 
 }
 
 // TestManageDpuExtensionService_CreateOrUpdateDpuExtensionServiceFromSite verifies
-// inventory recovery preserves service identity and placement so recovered services remain safe to use.
+// inventory recovery preserves service identity, placement, and service VPC interfaces so recovered services remain safe to use.
 //
 //nolint:contextcheck,funlen,maintidx,paralleltest,thelper // DB-backed table cases share schema and builder context.
 func TestManageDpuExtensionService_CreateOrUpdateDpuExtensionServiceFromSite(t *testing.T) {
@@ -1234,12 +1360,13 @@ func TestManageDpuExtensionService_CreateOrUpdateDpuExtensionServiceFromSite(t *
 		}
 	}
 
-	tests := []struct {
+	type recoveryCase struct {
 		name    string
 		setup   func(t *testing.T, state *recoveryState)
 		wantNil bool
 		check   func(t *testing.T, state *recoveryState, got *cdbm.DpuExtensionService)
-	}{
+	}
+	tests := []recoveryCase{
 		// Site-only baseline services have no target and must retain that policy after recovery.
 		{
 			name: "recovers baseline Helm placement without a target",
@@ -1501,6 +1628,59 @@ func TestManageDpuExtensionService_CreateOrUpdateDpuExtensionServiceFromSite(t *
 			},
 			wantNil: true,
 		},
+	}
+
+	// Recovery creates and undeletes use different DAO operations; both must preserve the reported requirements.
+	for _, tc := range []struct {
+		name       string
+		restore    bool
+		interfaces cdbm.ServiceVpcInterfaceRequirements
+	}{
+		// A Site-only registration initializes requirements during insertion.
+		{name: "creates recovered service VPC interfaces",
+			interfaces: cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}},
+		// Recovery restores requirements under the existing service identity.
+		{name: "restores recovered service VPC interfaces", restore: true,
+			interfaces: cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}},
+	} {
+		tests = append(tests, recoveryCase{
+			name: tc.name,
+			setup: func(t *testing.T, state *recoveryState) {
+				// Networked definitions await Core reconciliation and require demand-driven placement.
+				state.controllerService.ServiceType = corev1.DpuExtensionServiceType_DPF_HELM_CHART
+				state.controllerService.DpuTarget = cutil.GetPtr(corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL)
+				state.controllerService.LifecycleStatus = &corev1.LifecycleStatus{State: `{"state":"updating"}`}
+				state.controllerService.VersionCtr = 2
+				state.controllerService.ServiceVpcInterfaces = tc.interfaces.ToProto()
+				if tc.restore {
+					// Seed the same soft-deleted identity without requirements to exercise restoration from Site.
+					service, err := state.dpuExtensionServiceDAO.Create(ctx, nil, cdbm.DpuExtensionServiceCreateInput{
+						DpuExtensionServiceID: cutil.GetPtr(uuid.MustParse(state.controllerService.ServiceId)),
+						Name:                  state.controllerService.ServiceName, ServiceType: cdbm.DpuExtensionServiceServiceTypeDpfHelmChart,
+						DpuTarget: cutil.GetPtr(cdbm.DpuExtensionServiceDpuTargetAll),
+						SiteID:    state.site.ID, TenantID: state.tenant.ID,
+						Status: cdbm.DpuExtensionServiceStatusDeleting, CreatedBy: state.user.ID,
+					})
+					require.NoError(t, err)
+					state.persistedServiceID = service.ID
+					require.NoError(t, state.dpuExtensionServiceDAO.Delete(ctx, nil, service.ID))
+					// Move deletion outside the stale inventory threshold so recovery reaches the undelete write.
+					_, err = dbSession.DB.Exec("UPDATE dpu_extension_service SET deleted = ? WHERE id = ?",
+						time.Now().Add(-cutil.DefaultInventoryReceiptInterval*2), service.ID)
+					require.NoError(t, err)
+				}
+			},
+			check: func(t *testing.T, state *recoveryState, got *cdbm.DpuExtensionService) {
+				// Read the reported identity so a new row with another ID cannot masquerade as restoration.
+				require.NotNil(t, got)
+				reportedID := uuid.MustParse(state.controllerService.ServiceId)
+				assert.Equal(t, reportedID, got.ID)
+				stored, err := state.dpuExtensionServiceDAO.GetByID(ctx, nil, reportedID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, tc.interfaces, stored.ServiceVpcInterfaces)
+				assert.Nil(t, stored.Deleted)
+			},
+		})
 	}
 
 	for _, testCase := range tests {

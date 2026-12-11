@@ -181,12 +181,35 @@ pub(crate) async fn find_rack_health_histories(
     log_request_data(&request);
     let request = request.into_inner();
 
+    let before_id = if request.page_token.is_empty() {
+        None
+    } else {
+        let id = request
+            .page_token
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                CarbideError::InvalidArgument("invalid rack health history page token".into())
+            })?;
+        if request.page_size == 0 {
+            return Err(CarbideError::InvalidArgument(
+                "page_token requires a positive page_size".into(),
+            )
+            .into());
+        }
+        Some(id)
+    };
+    let page = std::num::NonZeroU32::new(request.page_size.min(api.runtime_config.max_find_by_ids))
+        .map(|size| db::health_history::HistoryPageRequest { size, before_id });
+
     crate::handlers::health::find_health_histories(
         api,
         request.rack_ids,
         db::health_history::HealthHistoryTableId::Rack,
         request.start_time,
         request.end_time,
+        page,
     )
     .await
 }

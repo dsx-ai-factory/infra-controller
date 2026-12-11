@@ -27,7 +27,7 @@ use bmc_platform::{
     Accounts, Attestation, Bios, BiosSettings, BiosStatus, BmcControl, BootController,
     BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, Capability, ClassifyBmcError,
     Console, ConsoleSpec, ConsoleStatus, Dpu, DpuStatus, DriverOutcome, EvidenceProgress, Firmware,
-    FirmwareUpload, HostPrivilegeLevel, Lockdown, LockdownDesiredState, LockdownScope,
+    FirmwareUpload, HostPrivilegeLevel, ImageUpdate, Lockdown, LockdownDesiredState, LockdownScope,
     LockdownStatus, ManagerSettings, ManagerSettingsStatus, NicMode, OperationReference,
     PlatformError, Power, RshimState, SecureBoot, SecureBootStatus, Storage, SuperNic, TimeStatus,
 };
@@ -40,7 +40,6 @@ use nv_redfish::schema::computer_system::BootUpdate;
 use nv_redfish::schema::manager_account::ManagerAccount;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 use nv_redfish::schema::software_inventory::SoftwareInventory;
-use nv_redfish::schema::update_service::UpdateServiceSimpleUpdateAction;
 
 use crate::ConnectedBmc;
 use crate::observe::{driver_unavailable, observe};
@@ -231,7 +230,7 @@ capability_operations!(dpu: Dpu {
 capability_operations!(firmware: Firmware {
     fn inventory(&self) -> Vec<Arc<SoftwareInventory>>;
     fn multipart_update(&self, upload: FirmwareUpload) -> DriverOutcome;
-    fn simple_update(&self, request: &UpdateServiceSimpleUpdateAction) -> DriverOutcome;
+    fn simple_update(&self, update: &ImageUpdate) -> DriverOutcome;
 });
 
 capability_operations!(lockdown: Lockdown {

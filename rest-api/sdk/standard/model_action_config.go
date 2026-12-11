@@ -198,27 +198,6 @@ func (o ActionConfig) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ActionConfig) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varActionConfig := _ActionConfig{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -231,6 +210,36 @@ func (o *ActionConfig) UnmarshalJSON(data []byte) (err error) {
 	*o = ActionConfig(varActionConfig)
 
 	return err
+}
+
+func (o *ActionConfig) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ActionConfig")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varActionConfig := _ActionConfig{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varActionConfig)
+	if err != nil {
+		return err
+	}
+
+	*o = ActionConfig(varActionConfig)
+	return nil
 }
 
 type NullableActionConfig struct {

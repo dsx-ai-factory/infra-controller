@@ -423,7 +423,7 @@ impl prost::Message for SwitchId {
             // Deprecation: if they remove DecodeError::new, they hopefully will provide some other way
             // to impl prost::Message.
             #[allow(deprecated)]
-            DecodeError::new(format!("Invalid power shelf id: {}", legacy_message.id))
+            DecodeError::new(format!("Invalid switch id: {}", legacy_message.id))
         })?;
         Ok(())
     }

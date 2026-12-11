@@ -87,8 +87,8 @@ const MAX_SITE_PREFIX_ISOLATION_RULES: u32 = 64;
 
 // Deployment selectors must never reuse labels whose values NICo supplies independently.
 // The shared marker would make every deployment select every DPUNode, while the contextual
-// host-BMC label is overwritten with an address during registration and would match none.
-const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 2] = [
+// host-BMC and host-machine-ID labels are overwritten during registration and would match none.
+const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 3] = [
     (
         carbide_dpf::DPU_ENABLED_NODE_LABEL,
         "the shared DPF-enabled node marker",
@@ -96,6 +96,10 @@ const RESERVED_DPF_DEPLOYMENT_NODE_LABELS: [(&str, &str); 2] = [
     (
         carbide_machine_controller::dpf::HOST_BMC_IP_LABEL,
         "the per-node host BMC address",
+    ),
+    (
+        carbide_machine_controller::dpf::HOST_MACHINE_ID_LABEL,
+        "the per-node host machine ID",
     ),
 ];
 
@@ -657,6 +661,10 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub rack_state_controller: RackStateControllerConfig,
 
+    /// Create a default NVLink Domain for each expected rack group that has no Domain.
+    #[serde(default)]
+    pub managed_domain: bool,
+
     /// NVLink Domain controller scheduling, independent of the Rack controller.
     #[serde(default)]
     pub nvlink_domain_state_controller: NvLinkDomainStateControllerConfig,
@@ -693,7 +701,8 @@ pub struct CarbideConfig {
 
     /// Maximum number of IDs accepted by `find_*_by_ids` APIs,
     /// routing profile names accepted by `FindRoutingProfilesByNames`, and
-    /// card selections accepted by `SetMachineNicFirmwareConfig`.
+    /// card selections accepted by `SetMachineNicFirmwareConfig`. Also caps the
+    /// number of records in an explicitly paged `FindRackHealthHistories` reply.
     /// Default is 100.
     #[serde(default = "default_max_find_by_ids")]
     pub max_find_by_ids: u32,
@@ -1569,6 +1578,17 @@ impl CarbideConfig {
         prefixes
     }
 
+    /// Pairs the legacy Scout selection can actually match at this site.
+    pub(crate) fn legacy_supernic_firmware_pairs(&self) -> Vec<(String, String)> {
+        if !self.is_ewethers_enabled() || !self.is_svpc_enabled() {
+            return Vec::new();
+        }
+        self.supernic_firmware_profiles
+            .iter()
+            .flat_map(|(part, profiles)| profiles.keys().map(|psid| (part.clone(), psid.clone())))
+            .collect()
+    }
+
     pub fn machine_state_handler_site_config(&self) -> MachineStateHandlerSiteConfig {
         MachineStateHandlerSiteConfig {
             pxe_public_base_url: self
@@ -1578,6 +1598,7 @@ impl CarbideConfig {
                 .unwrap_or(&self.pxe_public_base_url)
                 .clone(),
             firmware_global: self.firmware_global.clone(),
+            legacy_supernic_firmware_pairs: self.legacy_supernic_firmware_pairs(),
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
             rack_profiles: self.rack_profiles.clone(),
@@ -2161,6 +2182,19 @@ pub struct DpfConfig {
     /// endpoints plus fixed allocations.
     #[serde(default = "default_dpf_pf_total_sf_reserved")]
     pub pf_total_sf_reserved: u32,
+    /// Chains the DHCP server on every static VF (VF0 through VF13) for topology-free BF3,
+    /// BF3 GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF7 subset.
+    ///
+    /// Defaults to false, which keeps existing ServiceInterfaces and SF use unchanged. When true,
+    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and consumes one more SF,
+    /// so the managed endpoints must fit `pf_total_sf_reserved`. NICo counts 33 endpoints for
+    /// BF3 or 34 for generic BF4 with the default 16-VF inventory and rejects a smaller pool at
+    /// startup; DPF and DPU services can use a few SFs that NICo does not count, so use 40.
+    /// Enabling or disabling it on a site with ingested DPUs is an inventory transition that
+    /// requires controlled cleanup and DPU re-ingestion. Ignored when intercept bridging is
+    /// configured, which already chains DHCP on every selected VF, and for BF4 Astra.
+    #[serde(default)]
+    pub dhcp_on_all_static_vfs: bool,
     /// Whether carbide automatically releases DPF maintenance holds for changed
     /// DPUDeployment-owned DPUService revisions whose upgrade policy enables NodeEffect.
     ///
@@ -2238,6 +2272,7 @@ impl Default for DpfConfig {
             enable_pci_switch_emulation: false,
             deployment_scoped_service_interfaces: false,
             pf_total_sf_reserved: default_dpf_pf_total_sf_reserved(),
+            dhcp_on_all_static_vfs: false,
             dpu_service_sync_enabled: default_to_true(),
             docker_image_pull_secret: None,
             dpu_agent_bootstrap_ca: DpfDpuAgentBootstrapCa::default(),
@@ -2959,9 +2994,9 @@ impl DpfDeploymentsConfig {
     }
 
     /// Validates the final Kubernetes identifiers, their uniqueness, and reserved labels.
-    /// `DPU_ENABLED_NODE_LABEL` and `HOST_BMC_IP_LABEL` are reserved for the
-    /// shared DPF node marker and host BMC IP. Neither can be used as the
-    /// `node_label_key` for an individual deployment.
+    /// `DPU_ENABLED_NODE_LABEL`, `HOST_BMC_IP_LABEL` and `HOST_MACHINE_ID_LABEL` are
+    /// reserved for the shared DPF node marker, host BMC IP and host machine ID. None can
+    /// be used as the `node_label_key` for an individual deployment.
     /// Returns every error so the operator can fix them all in one pass.
     pub fn validate_unique_identifiers(&self) -> eyre::Result<()> {
         let bf3_gb200 = self.bf3.bf3_gb200();
@@ -10582,6 +10617,13 @@ helm_repo_url = "oci://registry.example.test/doca"
                 (
                     "carbide.nvidia.com/bf4",
                     carbide_machine_controller::dpf::HOST_BMC_IP_LABEL,
+                ) => false,
+            }
+
+            "contextual host machine ID label" {
+                (
+                    "carbide.nvidia.com/bf4",
+                    carbide_machine_controller::dpf::HOST_MACHINE_ID_LABEL,
                 ) => false,
             }
         );

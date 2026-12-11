@@ -138,6 +138,95 @@ func loadInstanceInterfaceVpcs(ctx context.Context, logger *zerolog.Logger, dbSe
 	return vpcByID, nil
 }
 
+// validateDpuExtensionServiceVpcs verifies selection immutability, VPC eligibility, and access for attachment requests, returning an API error on failure.
+// Callers must validate DpuExtensionServiceID and ServiceVpcIDs UUID syntax before calling this function.
+// A supplied capability grant must have been resolved for this Tenant and Site.
+func validateDpuExtensionServiceVpcs(
+	ctx context.Context,
+	logger *zerolog.Logger,
+	dbSession *cdb.Session,
+	tx *cdb.Tx,
+	deployments []model.APIDpuExtensionServiceDeploymentRequest,
+	siteID uuid.UUID,
+	tenant *cdbm.Tenant,
+	existingDeployments map[string]*cdbm.DpuExtensionServiceDeployment,
+	hasCrossTenantInterfaceCreation bool,
+) *cutil.APIError {
+	// Fetch each requested VPC once, even when several services use it.
+	// Track new selections separately so a retained deployment cannot authorize another attachment.
+	requested := map[uuid.UUID]bool{}
+	for _, deployment := range deployments {
+		serviceID, _ := uuid.Parse(deployment.DpuExtensionServiceID)
+		existingDeployment := existingDeployments[fmt.Sprintf("%s:%s", serviceID, deployment.Version)]
+		serviceVpcIDs := deployment.ServiceVpcIDs
+		// Core preserves an empty selection and requires removal before selecting another VPC.
+		// Reject changes before checking access to a VPC that this attachment cannot select.
+		if existingDeployment != nil && len(serviceVpcIDs) > 0 && !slices.EqualFunc(existingDeployment.ServiceVpcIDs, serviceVpcIDs, strings.EqualFold) {
+			return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Cannot change serviceVpcIds to %v for existing DPU Extension Service: %s version: %s; remove the deployment and wait for cleanup before reattaching", serviceVpcIDs, serviceID, deployment.Version), nil)
+		}
+		retainsSelection := existingDeployment != nil &&
+			existingDeployment.Status != cdbm.DpuExtensionServiceDeploymentStatusTerminating
+
+		// Authorize cached selections during reattachment because empty IDs preserve the Terminating deployment's VPCs.
+		if existingDeployment != nil && existingDeployment.Status == cdbm.DpuExtensionServiceDeploymentStatusTerminating && len(serviceVpcIDs) == 0 {
+			serviceVpcIDs = existingDeployment.ServiceVpcIDs
+		}
+		for _, value := range serviceVpcIDs {
+			id, _ := uuid.Parse(value) // Requests are validated, and cached selections are stored as UUIDs.
+			requested[id] = requested[id] || !retainsSelection
+		}
+	}
+	if len(requested) == 0 {
+		return nil
+	}
+	ids := make([]uuid.UUID, 0, len(requested))
+	for id := range requested {
+		ids = append(ids, id)
+	}
+	vpcs, _, err := cdbm.NewVpcDAO(dbSession).GetAll(ctx, tx, cdbm.VpcFilterInput{VpcIDs: ids}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+	if err != nil {
+		logger.Error().Err(err).Msg("failed to retrieve service VPCs")
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve service VPCs", nil)
+	}
+
+	// Authorize service VPCs independently of the Instance's tenant OS interfaces.
+	// Check new selections before Site errors can reveal another Tenant's VPC state.
+	for _, vpc := range vpcs {
+		if vpc.TenantID == tenant.ID || !requested[vpc.ID] || hasCrossTenantInterfaceCreation {
+			continue
+		}
+		hasCrossTenantInterfaceCreation, err = cdbm.TenantHasCrossTenantInterfaceCreation(ctx, tx, dbSession, tenant, siteID)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to resolve crossTenantInterfaceCreation capability")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to resolve crossTenantInterfaceCreation capability, DB error", nil)
+		}
+		if !hasCrossTenantInterfaceCreation {
+			return cutil.NewAPIError(http.StatusForbidden, "Tenant does not have crossTenantInterfaceCreation capability enabled", nil)
+		}
+	}
+
+	// Keep Site and existence checks for every supplied selection, including retained selections.
+	for _, vpc := range vpcs {
+		if vpc.SiteID != siteID {
+			return cutil.NewAPIError(http.StatusForbidden, fmt.Sprintf("Service VPC: %s does not belong to Site where Instance is deployed", vpc.ID), nil)
+		}
+		// Revalidate new attachments and reattachments while preserving selections during VPC state changes.
+		if requested[vpc.ID] {
+			if vpc.ControllerVpcID == nil || vpc.Status != cdbm.VpcStatusReady {
+				return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Service VPC: %s is not ready for use", vpc.ID), nil)
+			}
+			if vpc.NetworkVirtualizationType == nil || *vpc.NetworkVirtualizationType != cdbm.VpcFNN {
+				return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Service VPC: %s must use FNN virtualization", vpc.ID), nil)
+			}
+		}
+		delete(requested, vpc.ID)
+	}
+	for id := range requested {
+		return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Service VPC: %s specified in request was not found", id), nil)
+	}
+	return nil
+}
+
 // instanceInterfaceVpcSelection converts persisted REST VPC intent to the
 // Controller request shape and returns nil for non-VPC-selection interfaces.
 func instanceInterfaceVpcSelection(ifc *cdbm.Interface) (*corev1.InstanceInterfaceVpcSelection, error) {
@@ -641,8 +730,10 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 	// crossTenantInterfaceCreation
 	// at the Site. Check it before validating the selectors, so the errors can't reveal another
 	// Tenant's VPC state.
+	hasCrossTenantInterfaceCreation := false
 	if model.HasCrossTenantInterface(apiRequest.Interfaces, tenant.ID, interfaceVpcIDMap, vpcPrefixIDMap) {
-		hasCrossTenantInterfaceCreation, capErr := cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, cih.dbSession, tenant, site.ID)
+		var capErr error
+		hasCrossTenantInterfaceCreation, capErr = cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, cih.dbSession, tenant, site.ID)
 		if capErr != nil {
 			logger.Error().Err(capErr).Msg("failed to resolve crossTenantInterfaceCreation capability")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to resolve crossTenantInterfaceCreation capability, DB error", nil)
@@ -1035,6 +1126,10 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 		if !versionFound {
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Version: %s was not found for DPU Extension Service: %s", apiDesd.Version, desID), nil)
 		}
+	}
+	serviceVpcErr := validateDpuExtensionServiceVpcs(ctx, &logger, cih.dbSession, nil, apiRequest.DpuExtensionServiceDeployments, site.ID, tenant, nil, hasCrossTenantInterfaceCreation)
+	if serviceVpcErr != nil {
+		return cutil.NewAPIErrorResponse(c, serviceVpcErr.Code, serviceVpcErr.Message, nil)
 	}
 	// End validating DPU Extension Service Deployments
 
@@ -1999,6 +2094,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 				InstanceID:            instance.ID,
 				DpuExtensionServiceID: desdID,
 				Version:               adesdr.Version,
+				ServiceVpcIDs:         adesdr.ServiceVpcIDs,
 				Status:                cdbm.DpuExtensionServiceDeploymentStatusPending,
 				CreatedBy:             dbUser.ID,
 			})
@@ -2013,8 +2109,9 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			desds = append(desds, *desd)
 
 			desdConfigs = append(desdConfigs, &corev1.InstanceDpuExtensionServiceConfig{
-				ServiceId: desd.DpuExtensionServiceID.String(),
-				Version:   desd.Version,
+				ServiceId:     desd.DpuExtensionServiceID.String(),
+				Version:       desd.Version,
+				ServiceVpcIds: desd.ServiceVpcIDs.ToProto(),
 			})
 		}
 
@@ -2274,14 +2371,95 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 	}
 
+	// A reboot leaves the Instance's Ethernet Interfaces, SSH Key Groups, InfiniBand
+	// Interfaces, SpectrumX Attachments, NVLink Interfaces and DPU Extension Service
+	// Deployments untouched. Load them before starting the transaction so pure reads stay
+	// out of the workflow-spanning transaction and any read failure stops before Core
+	// reboots the Machine.
+	ifcDAO := cdbm.NewInterfaceDAO(uih.dbSession)
+	retifc, _, err := ifcDAO.GetAll(
+		ctx,
+		nil,
+		cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+		cdbp.PageInput{
+			OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
+			Limit:   cutil.GetPtr(cdbp.TotalLimit),
+		},
+		[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
+	)
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving Instance Subnets Details from DB")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance Subnets for Instance", nil)
+	}
+
+	skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
+	skgias, _, err := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+		SiteIDs:     []uuid.UUID{instance.Site.ID},
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving ssh key group instance association Details from DB")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
+	}
+
+	dbskgs := make([]cdbm.SSHKeyGroup, 0, len(skgias))
+	for _, skgia := range skgias {
+		dbskgs = append(dbskgs, *skgia.SSHKeyGroup)
+	}
+
+	ibifcDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
+	ibIfcs, _, err := ibifcDAO.GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.InfiniBandPartitionRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving InfiniBand Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance InfiniBand Interfaces for Instance", nil)
+	}
+
+	sxaDAO := cdbm.NewSpectrumXAttachmentDAO(uih.dbSession)
+	sxas, _, err := sxaDAO.GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.SpectrumXPartitionRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving SpectrumX Attachments for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance", nil)
+	}
+
+	nvlDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
+	nvlIfcs, _, err := nvlDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, nil)
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving NVLink Interfaces for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instance NVLink interfaces for Instance", nil)
+	}
+
+	desdDAO := cdbm.NewDpuExtensionServiceDeploymentDAO(uih.dbSession)
+	desds, _, err := desdDAO.GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{
+		InstanceIDs: []uuid.UUID{instance.ID},
+	}, cdbp.PageInput{
+		OrderBy: &cdbp.OrderBy{Field: cdbm.DpuExtensionServiceDeploymentOrderByDefault, Order: cdbp.OrderAscending},
+		Limit:   cutil.GetPtr(cdbp.TotalLimit),
+	}, []string{cdbm.DpuExtensionServiceRelationName})
+	if err != nil {
+		logger.Error().Err(err).Msg("error retrieving DPU Extension Service Deployments for rebooted Instance")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service Deployments for instance", nil)
+	}
+
 	// Values populated inside the transaction closure that are needed for the response.
 	var ui *cdbm.Instance
-	var retifc []cdbm.Interface
-	var dbskgs []cdbm.SSHKeyGroup
 	var ssds []cdbm.StatusDetail
-	reqCtx := ctx
 
-	// timeoutResp lets the closure signal a post-rollback handler — the
+	// timeoutResp lets the closure signal a post-rollback handler. The
 	// TerminateWorkflow call has to run after the closure returns so that
 	// the DB tx unwinds before we make the second remote call. nil means
 	// no timeout occurred and the normal flow continues.
@@ -2327,29 +2505,6 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		if serr != nil {
 			logger.Error().Err(serr).Msg("error creating Status Detail DB entry")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for Instance reboot", nil)
-		}
-
-		// Get the instance subnets record from the db
-		ifcDAO := cdbm.NewInterfaceDAO(uih.dbSession)
-		retifc, _, derr = ifcDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}}, cdbp.PageInput{}, []string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName})
-		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving Instance Subnets Details from DB")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Instance Subnets for Instance", nil)
-		}
-
-		// Get the ssh key group instance associations record from the db
-		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
-		skgias, _, derr := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
-			SiteIDs:     []uuid.UUID{instance.Site.ID},
-			InstanceIDs: []uuid.UUID{instance.ID},
-		}, cdbp.PageInput{}, []string{cdbm.SSHKeyGroupRelationName})
-		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving ssh key group instance association Details from DB")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
-		}
-
-		for _, skgia := range skgias {
-			dbskgs = append(dbskgs, *skgia.SSHKeyGroup)
 		}
 
 		// Get status details
@@ -2426,24 +2581,10 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 		return timeoutResp()
 	}
 
-	// A reboot leaves the Instance's SpectrumX Attachments untouched, so load them rather
-	// than returning an empty array that contradicts the GET immediately afterward.
-	sxaDAO := cdbm.NewSpectrumXAttachmentDAO(uih.dbSession)
-	sxas, _, serr := sxaDAO.GetAll(reqCtx, nil, cdbm.SpectrumXAttachmentFilterInput{
-		InstanceIDs: []uuid.UUID{ui.ID},
-	}, cdbp.PageInput{
-		OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
-		Limit:   cutil.GetPtr(cdbp.TotalLimit),
-	}, []string{cdbm.SpectrumXPartitionRelationName})
-	if serr != nil {
-		logger.Error().Err(serr).Msg("error retrieving SpectrumX Attachments for rebooted Instance")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance", nil)
-	}
-
 	// Create response
-	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, nil, sxas, nil, nil, dbskgs, ssds)
+	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, ibIfcs, sxas, desds, nvlIfcs, dbskgs, ssds)
 	if ui.NetworkSecurityGroupID == nil {
-		err = AttachVpcNsgPropagationDetailsToApiInstance(c, reqCtx, logger, uih.dbSession, ui, retifc, apiInstance)
+		err = AttachVpcNsgPropagationDetailsToApiInstance(c, ctx, logger, uih.dbSession, ui, retifc, apiInstance)
 		if err != nil {
 			logger.Error().Err(err).Msg("failed to attach VPC NSG propagation details to rebooted Instance response")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC NSG propagation details for Instance", nil)
@@ -3033,6 +3174,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			requestedSxpIDs = append(requestedSxpIDs, partitionID)
 		}
 	}
+	sxpByID := make(map[uuid.UUID]*cdbm.SpectrumXPartition, len(requestedSxpIDs))
 	if len(requestedSxpIDs) > 0 {
 		requestedSxps, _, sxpErr := cdbm.NewSpectrumXPartitionDAO(uih.dbSession).GetAll(ctx, nil, cdbm.SpectrumXPartitionFilterInput{
 			SpectrumXPartitionIDs: requestedSxpIDs,
@@ -3042,9 +3184,8 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SpectrumX Partitions from DB by IDs", nil)
 		}
 
-		sxpByID := make(map[uuid.UUID]cdbm.SpectrumXPartition, len(requestedSxps))
-		for _, sxp := range requestedSxps {
-			sxpByID[sxp.ID] = sxp
+		for i := range requestedSxps {
+			sxpByID[requestedSxps[i].ID] = &requestedSxps[i]
 		}
 
 		for _, partitionID := range requestedSxpIDs {
@@ -3841,10 +3982,10 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 
 		// Get the existing ssh key group instance associations records from the db
 		skgiaDAO := cdbm.NewSSHKeyGroupInstanceAssociationDAO(uih.dbSession)
-		skgias, _, derr := skgiaDAO.GetAll(ctx, nil, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
+		skgias, _, derr := skgiaDAO.GetAll(ctx, tx, cdbm.SSHKeyGroupInstanceAssociationFilterInput{
 			SiteIDs:     []uuid.UUID{site.ID},
 			InstanceIDs: []uuid.UUID{instanceID},
-		}, cdbp.PageInput{}, []string{cdbm.SSHKeyGroupRelationName})
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, []string{cdbm.SSHKeyGroupRelationName})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving ssh key group instance association Details from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SSH Key Group Instance Association for Instance", nil)
@@ -3969,7 +4110,16 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// OrderAscending is our best-effort to make sure we send
 		// NICo the interfaces in the order it originally received them
 		// so the config doesn't get rejected.
-		existingIfcs, _, derr = ifcDAO.GetAll(ctx, tx, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}}, cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending}}, []string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName})
+		existingIfcs, _, derr = ifcDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{instance.ID}},
+			cdbp.PageInput{
+				OrderBy: &cdbp.OrderBy{Field: cdbm.InterfaceOrderByCreated, Order: cdbp.OrderAscending},
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+			},
+			[]string{cdbm.SubnetRelationName, cdbm.VpcRelationName, cdbm.VpcPrefixRelationName},
+		)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve current Ethernet Interfaces details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current Ethernet Interfaces for Instance, DB error", nil)
@@ -4098,13 +4248,23 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			existingIfcs = unmatchedIfcs
 		default:
 			newdbIfcs = existingIfcs
+			existingIfcs = nil
 		}
 
 		// Create new InfiniBand Interface records in the DB if specified in request
 		ibiDAO := cdbm.NewInfiniBandInterfaceDAO(uih.dbSession)
 
 		// OrderAscending is our best-effort to make sure we send NICo the interfaces in the order it originally received them. so the config doesn't get rejected
-		existingIbIfcs, _, derr = ibiDAO.GetAll(ctx, tx, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}}, cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending}}, nil)
+		existingIbIfcs, _, derr = ibiDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}},
+			cdbp.PageInput{
+				OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending},
+				Limit:   cutil.GetPtr(cdbp.TotalLimit),
+			},
+			[]string{cdbm.InfiniBandPartitionRelationName},
+		)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve InfinibandInterface details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infiniband Interfaces for Instance, DB error", nil)
@@ -4170,6 +4330,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 					logger.Error().Err(err).Msg("failed to create Infiniband Interface record in DB")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Infiniband Interface for Instance, DB error", nil)
 				}
+				dbibifc.InfiniBandPartition = ibpIDMap[ibpID]
 				newIbIfcs = append(newIbIfcs, *dbibifc)
 			}
 
@@ -4210,7 +4371,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}, cdbp.PageInput{
 			OrderBy: &cdbp.OrderBy{Field: cdbm.SpectrumXAttachmentOrderByDefault, Order: cdbp.OrderAscending},
 			Limit:   cutil.GetPtr(cdbp.TotalLimit),
-		}, nil)
+		}, []string{cdbm.SpectrumXPartitionRelationName})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve SpectrumX Attachment details for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve SpectrumX Attachments for Instance, DB error", nil)
@@ -4280,6 +4441,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 							}
 						}
 
+						updated.SpectrumXPartition = existing.SpectrumXPartition
 						newOrExistingSxAs = append(newOrExistingSxAs, *updated)
 						continue
 					}
@@ -4307,6 +4469,9 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			if derr != nil {
 				logger.Error().Err(derr).Msg("failed to create SpectrumX Attachment records in DB")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create SpectrumX Attachments for Instance, DB error", nil)
+			}
+			for i := range createdSxAs {
+				createdSxAs[i].SpectrumXPartition = sxpByID[createdSxAs[i].SpectrumXPartitionID]
 			}
 			newOrExistingSxAs = append(newOrExistingSxAs, createdSxAs...)
 
@@ -4354,6 +4519,12 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			existingDesdMap[fmt.Sprintf("%s:%s", desd.DpuExtensionServiceID, desd.Version)] = &desd
 		}
 
+		// Authorize against the deployments read after the Instance update locked its row.
+		serviceVpcErr := validateDpuExtensionServiceVpcs(ctx, &logger, uih.dbSession, tx, apiRequest.DpuExtensionServiceDeployments, site.ID, tenant, existingDesdMap, hasCrossTenantInterfaceCreation)
+		if serviceVpcErr != nil {
+			return serviceVpcErr
+		}
+
 		updatedDesdMap := map[string]*cdbm.DpuExtensionServiceDeployment{}
 
 		// If DPU extension services were omitted from the request, preserve existing
@@ -4371,6 +4542,20 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 
 				existingDesd, exists := existingDesdMap[desvID]
 				if exists {
+					if existingDesd.Status == cdbm.DpuExtensionServiceDeploymentStatusTerminating {
+						// Persist reattachment intent so a later PATCH keeps it after Core accepts.
+						// The transaction rolls this back if Core rejects while cleanup is in progress.
+						reattached, serr := desdDAO.Update(ctx, tx, cdbm.DpuExtensionServiceDeploymentUpdateInput{
+							DpuExtensionServiceDeploymentID: existingDesd.ID,
+							Status:                          cutil.GetPtr(cdbm.DpuExtensionServiceDeploymentStatusPending),
+						})
+						if serr != nil {
+							logger.Error().Err(serr).Msg("failed to update reattached DPU Extension Service Deployment in DB")
+							return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update reattached DPU Extension Service Deployment for Instance, DB error", nil)
+						}
+						reattached.DpuExtensionService = existingDesd.DpuExtensionService
+						existingDesd = reattached
+					}
 					updateDesds = append(updateDesds, *existingDesd)
 					updatedDesdMap[desvID] = existingDesd
 				} else {
@@ -4380,6 +4565,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 						InstanceID:            instance.ID,
 						DpuExtensionServiceID: desdID,
 						Version:               adesdr.Version,
+						ServiceVpcIDs:         adesdr.ServiceVpcIDs,
 						Status:                cdbm.DpuExtensionServiceDeploymentStatusPending,
 						CreatedBy:             dbUser.ID,
 					})
@@ -4616,14 +4802,15 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// Populate DPU Extension Service Deployment details for Site Controller request
 		desdConfigs := []*corev1.InstanceDpuExtensionServiceConfig{}
 		for _, desd := range updateDesds {
-			// Skip deployments that are being deleted
+			// Explicit reattachments are Pending; remaining Terminating rows must stay out of desired config.
 			if desd.Status == cdbm.DpuExtensionServiceDeploymentStatusTerminating {
 				continue
 			}
 
 			desdConfig := &corev1.InstanceDpuExtensionServiceConfig{
-				ServiceId: desd.DpuExtensionServiceID.String(),
-				Version:   desd.Version,
+				ServiceId:     desd.DpuExtensionServiceID.String(),
+				Version:       desd.Version,
+				ServiceVpcIds: desd.ServiceVpcIDs.ToProto(),
 			}
 
 			desdConfigs = append(desdConfigs, desdConfig)

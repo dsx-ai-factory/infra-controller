@@ -60,11 +60,11 @@ opentelemetry-semantic-conventions = "0.32.1"
 tracing-opentelemetry = "0.33.0"
 
 # Redfish and telemetry
-nv-redfish = { version = "0.22.2" }
-nv-redfish-dispatcher = { version = "0.22.2" }
-nv-redfish-server-core = { version = "0.22.2" }
-nv-redfish-csdl-compiler = { version = "0.22.2" }
-nv-redfish-schema = { version = "0.22.2" }
+nv-redfish = { version = "0.23.1" }
+nv-redfish-dispatcher = { version = "0.23.1" }
+nv-redfish-server-core = { version = "0.23.1" }
+nv-redfish-csdl-compiler = { version = "0.23.1" }
+nv-redfish-schema = { version = "0.23.1" }
 nv-telemetry-redfish = { version = "0.3.0" }
 
 ########
@@ -102,6 +102,7 @@ byte-unit = "5.1.6"
 cargo_metadata = "0.9.1"
 casbin = "2.0"
 chrono = "0.4"
+chrono-tz = "0.9"
 clap_complete = "4.5.58"
 clap_mangen = "0.3"
 colored = "3.1.1"
@@ -166,6 +167,7 @@ lru = "0.18.0"
 mac_address = "1.1"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
+mimalloc = "0.1.52"
 mime = "0.3"
 mockall = "0.14.0"
 mockito = "1.7.0"

@@ -132,9 +132,10 @@ impl BuildAndFillLegacyFields for ForgeAgentControlResponse {
                     })
                     .transpose()?,
             ),
-            // No legacy action requests inventory, and DISCOVERY would also
-            // re-register the host, so older readers see a no-op.
-            fac::Action::MlxDeviceInfoReport(_) => (fac::LegacyAction::Noop, None),
+            // Legacy DISCOVERY resets the IB configuration before registration.
+            fac::Action::MlxDeviceInfoReport(_) | fac::Action::Rediscovery(_) => {
+                (fac::LegacyAction::Noop, None)
+            }
         };
         Ok(ForgeAgentControlResponse {
             action: Some(action),
@@ -402,18 +403,45 @@ mod tests {
         );
     }
 
-    /// No legacy action requests inventory; mapping it to DISCOVERY would make
-    /// an older reader re-register the host.
+    /// An older Scout must not run discovery's IB reset for these newer actions.
     #[test]
-    fn response_from_inventory_refresh_sets_legacy_noop() {
-        let action = fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {});
+    fn inventory_and_rediscovery_do_not_request_legacy_discovery() {
+        use prost::Message;
 
-        let response =
-            ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();
+        // The old typed Scout dispatches ordinary discovery from oneof tag 5.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OlderDiscoveryReader {
+            #[prost(message, optional, tag = "5")]
+            discovery: Option<fac::Discovery>,
+        }
 
-        assert_eq!(response.legacy_action(), fac::LegacyAction::Noop);
-        assert_eq!(response.action, Some(action));
-        assert!(response.data.is_none());
+        // Prove this reader recognizes ordinary discovery before checking that
+        // the new actions cannot accidentally request it.
+        let ordinary = ForgeAgentControlResponse::build_and_fill_legacy_fields(
+            fac::Action::Discovery(fac::Discovery {}),
+        )
+        .unwrap();
+        assert!(
+            OlderDiscoveryReader::decode(ordinary.encode_to_vec().as_slice())
+                .unwrap()
+                .discovery
+                .is_some()
+        );
+
+        for action in [
+            // An inventory refresh asks only for a whole-host NIC observation.
+            fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+            // Post-flash registration must preserve the current IB settings.
+            fac::Action::Rediscovery(fac::Discovery {}),
+        ] {
+            let response =
+                ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();
+            let older = OlderDiscoveryReader::decode(response.encode_to_vec().as_slice()).unwrap();
+            assert!(older.discovery.is_none());
+            assert_eq!(response.legacy_action(), fac::LegacyAction::Noop);
+            assert_eq!(response.action, Some(action));
+            assert!(response.data.is_none());
+        }
     }
 
     #[test]

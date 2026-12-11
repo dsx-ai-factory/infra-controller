@@ -439,34 +439,13 @@ func (d *APIPowerTask) FromProto(p *flowv1.PowerTaskDetails) {
 		return
 	}
 
-	// Publish identities only after the complete recorded selection matches.
-	// Otherwise a malformed success could make a task appear to target fewer trays.
-	targets := []APIPowerTaskTargetGroup{}
-	nextTarget := 0
-	for _, group := range p.GetTargets().GetGroups() {
-		if len(group.GetComponentIds()) == 0 {
-			continue
-		}
-		componentType, known := ProtoToAPIRackComponentTypeName[group.GetType()]
-		if !known || group.GetType() == flowv1.ComponentType_COMPONENT_TYPE_UNKNOWN {
-			return
-		}
-		entry := APIPowerTaskTargetGroup{Type: componentType, ComponentIDs: []string{}}
-		for range group.GetComponentIds() {
-			if nextTarget >= len(external.Targets) {
-				return
-			}
-			target := external.Targets[nextTarget]
-			if target.GetType() != group.GetType() || target.GetId() == "" {
-				return
-			}
-			entry.ComponentIDs = append(entry.ComponentIDs, target.GetId())
-			nextTarget++
-		}
-		targets = append(targets, entry)
-	}
-	if nextTarget != len(external.Targets) {
+	groups, complete := taskTargetGroupsFromProto(p.GetTargets(), external.Targets)
+	if !complete {
 		return
+	}
+	targets := make([]APIPowerTaskTargetGroup, 0, len(groups))
+	for _, group := range groups {
+		targets = append(targets, APIPowerTaskTargetGroup(group))
 	}
 	d.RackID, d.Targets, d.TargetsError = &external.RackId, targets, nil
 }

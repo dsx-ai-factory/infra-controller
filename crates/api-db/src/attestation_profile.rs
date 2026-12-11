@@ -20,7 +20,7 @@ use model::attestation::profile::{
 };
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult, Transaction};
 
 const KIND: &str = "attestation profile";
@@ -108,15 +108,16 @@ pub async fn find_for_update(
 /// An exact class match wins over `any`, and an endpoint with no class reaches
 /// `any` too, since a profile written for everything is one an operator meant
 /// to apply to hardware they had not classified either.
-pub async fn resolve<DB>(
+///
+/// Each attempted lookup borrows the supplied [`AsDbReader`]; this helper
+/// starts no transaction. A shared snapshot depends on the caller's handle
+/// and isolation level.
+pub async fn resolve<DB: AsDbReader>(
     db: &mut DB,
     recorded_class: Option<&str>,
-) -> DatabaseResult<ProfileResolution>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<ProfileResolution> {
     if let Some(recorded_class) = recorded_class
-        && let Some(profile) = find(&mut *db, recorded_class).await?
+        && let Some(profile) = find(db.as_db_reader(), recorded_class).await?
     {
         return Ok(ProfileResolution::Resolved {
             profile,
@@ -124,7 +125,7 @@ where
         });
     }
 
-    match find(db, ANY_HARDWARE_CLASS).await? {
+    match find(db.as_db_reader(), ANY_HARDWARE_CLASS).await? {
         Some(profile) => Ok(ProfileResolution::Resolved {
             profile,
             used_any_fallback: true,

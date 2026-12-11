@@ -136,8 +136,14 @@ fn get_default_ovs_defaults_base() -> String {
         "_ovs-vsctl set bridge br-sfc datapath_type=netdev\n",
         "_ovs-vsctl set bridge br-sfc fail_mode=secure\n",
         // Configure p0 atomically to avoid initializing OVS-DOCA with the default MTU.
-        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216\n",
+        // hbn_uplink names the HBN interface the port is chained to (build_dpu_interfaces_vec). HBN
+        // learns its uplinks from it; without it every port is a host port and HBN refuses NAT rules.
+        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p0_if\n",
         "_ovs-vsctl set Port p0 external_ids:dpf-type=physical\n",
+        // p1 is HBN's second uplink. DPF would add it later with the same type, MTU and dpf-type;
+        // adding it here lets it carry hbn_uplink too.
+        "_ovs-vsctl --may-exist add-port br-sfc p1 -- set Interface p1 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p1_if\n",
+        "_ovs-vsctl set Port p1 external_ids:dpf-type=physical\n",
         "_ovs-vsctl --if-exists del-br br-hbn\n",
         "_ovs-vsctl --may-exist add-br br-hbn\n",
         "_ovs-vsctl set bridge br-hbn datapath_type=netdev\n",
@@ -183,8 +189,14 @@ fn get_bf4_ovs_defaults_base() -> String {
         "_ovs-vsctl set bridge br-sfc datapath_type=netdev\n",
         "_ovs-vsctl set bridge br-sfc fail_mode=secure\n",
         // Configure p0 atomically to avoid initializing OVS-DOCA with the default MTU.
-        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216\n",
+        // hbn_uplink names the HBN interface the port is chained to (build_dpu_interfaces_vec). HBN
+        // learns its uplinks from it; without it every port is a host port and HBN refuses NAT rules.
+        "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p0_if\n",
         "_ovs-vsctl set Port p0 external_ids:dpf-type=physical\n",
+        // p1 is HBN's second uplink. DPF would add it later with the same type, MTU and dpf-type;
+        // adding it here lets it carry hbn_uplink too.
+        "_ovs-vsctl --may-exist add-port br-sfc p1 -- set Interface p1 type=dpdk mtu_request=9216 external_ids:hbn_uplink=p1_if\n",
+        "_ovs-vsctl set Port p1 external_ids:dpf-type=physical\n",
 
         // br-hbn is absent on a fresh DPU, so a bare del-br would fail the run.
         "_ovs-vsctl --if-exists del-br br-hbn\n",
@@ -6489,13 +6501,17 @@ done
         value_scenarios!(
             run = |script: String| {
                 // Reject separate creation or Interface updates that expose an intermediate p0 configuration.
-                script
+                // Further Interface keys may ride in the same transaction.
+                let p0_lines: Vec<&str> = script
                     .lines()
                     .map(str::trim)
                     .filter(|line| {
                         line.contains("add-port br-sfc p0") || line.contains("set Interface p0 ")
                     })
-                    .eq(["_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216"])
+                    .collect();
+                matches!(p0_lines.as_slice(), [line] if line.starts_with(
+                    "_ovs-vsctl --may-exist add-port br-sfc p0 -- set Interface p0 type=dpdk mtu_request=9216"
+                ))
             };
 
             // BF3 and BF3Gb200 share this p0 initialization sequence.
@@ -6516,6 +6532,65 @@ done
             // Astra without Cerebro inventory selects the legacy embedded script.
             "Astra legacy" {
                 ovs_legacy_script_raw().to_string() => true,
+            }
+        );
+    }
+
+    #[test]
+    fn hbn_flavors_mark_every_physical_port_as_an_hbn_uplink() {
+        // HBN finds its uplinks by this key, and its value must be the HBN interface the port is
+        // chained to, or HBN treats the uplink as a host port and refuses NAT rules. Each port is
+        // created with its type, MTU and key in one transaction, then tagged as DPF tags it.
+        let uplinks: Vec<(String, String)> = crate::sdk::build_dpu_interfaces_vec()
+            .into_iter()
+            .filter(|interface| interface.iface_type == DpuServiceInterfaceTemplateType::Physical)
+            .map(|interface| {
+                let hbn_interface = interface
+                    .chained_svc_if
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|(service, _)| service == DOCA_HBN_SERVICE_NAME)
+                    .map(|(_, hbn_interface)| hbn_interface)
+                    .expect("every physical port is chained to HBN");
+                (interface.name, hbn_interface)
+            })
+            .collect();
+        assert_eq!(
+            uplinks
+                .iter()
+                .map(|(port, _)| port.as_str())
+                .collect::<Vec<_>>(),
+            ["p0", "p1"]
+        );
+        let marks_every_uplink = |script: String| {
+            uplinks.iter().all(|(port, hbn_interface)| {
+                let port_lines: Vec<&str> = script
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| {
+                        line.contains(&format!("add-port br-sfc {port}"))
+                            || line.contains(&format!("set Interface {port} "))
+                    })
+                    .collect();
+                port_lines
+                    == [format!(
+                        "_ovs-vsctl --may-exist add-port br-sfc {port} -- set Interface {port} \
+                         type=dpdk mtu_request=9216 external_ids:hbn_uplink={hbn_interface}"
+                    )]
+                    && script.contains(&format!(
+                        "_ovs-vsctl set Port {port} external_ids:dpf-type=physical\n"
+                    ))
+            })
+        };
+        value_scenarios!(
+            run = |script: String| marks_every_uplink(script);
+
+            "default BF3" {
+                get_default_ovs_defaults_base() => true,
+            }
+
+            "generic BF4" {
+                get_bf4_ovs_defaults_base() => true,
             }
         );
     }

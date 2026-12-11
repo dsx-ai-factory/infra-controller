@@ -11,8 +11,7 @@ credential rotation of a machine (host).
 
 ```text
 nico-admin-cli credential force-uefi set [-i|--id]
-[--bmc-mac] [--extended] [--sort-by]
-[-h|--help]
+[--bmc-mac] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -30,24 +29,6 @@ or --bmc-mac.
 
 MAC of the BMC for the machine. Provide this or --id; if both are given
 they must identify the same machine.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

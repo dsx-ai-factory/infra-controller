@@ -56,7 +56,7 @@ JSON/YAML. Missing table values are blank.
 
 Output defaults to stdout. --output requires a path that does not exist;
 the file is created before the operation, even if the operation later
-fails. --sort-by and --extended have no effect.
+fails.
 
 ## OPTIONS
 
@@ -65,24 +65,6 @@ fails. --sort-by and --extended have no effect.
 Optional case-sensitive profile ID for a machine-wide allocation
 preview; nonempty without surrounding whitespace or controls; omission
 uses saved selections
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

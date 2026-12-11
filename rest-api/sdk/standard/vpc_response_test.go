@@ -53,7 +53,7 @@ func TestVPCResponseDecodesSlaacEnabled(t *testing.T) {
 			decoded := &VPC{}
 			err := json.Unmarshal([]byte(response), decoded)
 			require.NoError(t, err)
-			assert.Equal(t, tt.slaacEnabled, decoded.SlaacEnabled)
+			assert.Equal(t, tt.slaacEnabled, decoded.GetSlaacEnabled())
 			assert.Equal(t, "497f6eca-6276-4993-bfeb-53cbbbba6f08", decoded.GetId())
 			assert.Equal(t, tt.networkVirtualizationType, decoded.GetNetworkVirtualizationType())
 		})

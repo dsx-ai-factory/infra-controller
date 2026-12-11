@@ -895,13 +895,11 @@ async fn test_zero_dpu_reconciliation_checks_persisted_dpu_attachments(
         .await?;
         txn.commit().await?;
 
-        explorer.run_single_iteration().await?;
-
-        let observed_dpu_count =
-            db::explored_managed_host::find_by_ips(&env.pool, vec![fixture.host.host_bmc_ip])
-                .await?
-                .first()
-                .map_or(0, |host| host.dpus.len());
+        let identified = explorer.run_single_iteration().await?;
+        let observed_dpu_count = identified
+            .iter()
+            .find(|(host, _)| host.host_bmc_ip == fixture.host.host_bmc_ip)
+            .map_or(0, |(host, _)| host.dpus.len());
         assert_eq!(
             observed_dpu_count,
             usize::from(!omit_dpu_inventory),
@@ -1245,10 +1243,11 @@ async fn test_host_reconciler_rolls_back_conflicting_oob_ownership(
     let (explorer, fixtures) =
         ingest_hosts_then_disable_creation(&env, std::slice::from_ref(&host)).await?;
     let fixture = &fixtures[0];
-    let observed =
-        db::explored_managed_host::find_by_ips(&env.pool, vec![fixture.host.host_bmc_ip])
-            .await?
-            .remove(0);
+    let identified = explorer.run_single_iteration().await?;
+    let (observed, _) = identified
+        .iter()
+        .find(|(host, _)| host.host_bmc_ip == fixture.host.host_bmc_ip)
+        .expect("the fixture host is identified");
     let first_index = fixture
         .host
         .dpus
@@ -1558,12 +1557,20 @@ async fn test_predicted_zero_dpu_refresh_rechecks_ownership_after_admission(
         let permits = hold_every_admin_lock_admission_permit().await;
         let iteration = explorer.run_single_iteration();
         tokio::pin!(iteration);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(250), &mut iteration)
-                .await
-                .is_err(),
-            "{scenario}: predicted interface updates must wait for admission"
-        );
+        // Keep polling the iteration until it reaches the held admission gate.
+        tokio::select! {
+            biased;
+            result = &mut iteration => {
+                result?;
+                panic!("{scenario}: iteration completed before admission");
+            }
+            result = tokio::time::timeout(
+                Duration::from_secs(30),
+                explorer.wait_for_predicted_host_admission_request(),
+            ) => {
+                result.unwrap_or_else(|_| panic!("{scenario}: iteration did not reach admission"));
+            }
+        }
         let idle_transactions: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND state = 'idle in transaction'",
@@ -1836,7 +1843,7 @@ async fn test_ingested_host_ipv6_alias_preserves_inventory_and_settled_dpu_mode(
     .await?;
     txn.commit().await?;
     explorer.insert_endpoints(vec![(alias, fixture.host_report.clone())]);
-    explorer.run_single_iteration().await?;
+    let identified = explorer.run_single_iteration().await?;
 
     assert!(
         mock.explore_endpoint_calls
@@ -1857,10 +1864,9 @@ async fn test_ingested_host_ipv6_alias_preserves_inventory_and_settled_dpu_mode(
             .await?
             .remove(&host_machine_id)
             .expect("the host topology remains saved");
-    let identified = db::explored_managed_host::find_all(&env.pool).await?;
-    let aliased_host = identified
+    let (aliased_host, _) = identified
         .iter()
-        .find(|identified| identified.host_bmc_ip == alias)
+        .find(|(host, _)| host.host_bmc_ip == alias)
         .expect("the alias reached host identification in the same iteration");
     assert_eq!(aliased_host.dpus.len(), 1);
     assert_eq!(aliased_host.dpus[0].bmc_ip, dpu.bmc_ip);

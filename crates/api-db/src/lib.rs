@@ -49,7 +49,6 @@ pub mod expected_rack;
 pub mod expected_rack_group;
 pub mod expected_switch;
 pub mod explored_endpoints;
-pub mod explored_managed_host;
 pub mod extension_service;
 pub mod firmware_baseline;
 pub mod hardware_class_attesters;
@@ -105,7 +104,6 @@ pub mod retained_boot_interface;
 pub mod retired_ib_membership;
 pub mod route_servers;
 pub mod secrets;
-pub mod site_exploration_report;
 pub mod site_explorer_run_status;
 pub mod site_prefix;
 pub mod sku;
@@ -830,6 +828,18 @@ impl DatabaseTransactionRollbackFailed {
 pub struct Transaction<'a> {
     inner: sqlx::Transaction<'a, Postgres>,
     instrumentation: Option<Instrumentation>,
+}
+
+/// A busy host can retry on the next Scout poll. Preserve a shorter site timeout.
+pub async fn limit_scout_lock_wait(conn: &mut sqlx::PgConnection) -> Result<(), DatabaseError> {
+    let query =
+        "SELECT set_config('lock_timeout', LEAST(NULLIF(setting::bigint, 0), 100)::text, true)
+                 FROM pg_settings WHERE name = 'lock_timeout'";
+    sqlx::query(query)
+        .execute(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
 }
 
 impl AsMut<sqlx::PgConnection> for Transaction<'_> {

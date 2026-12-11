@@ -11,8 +11,7 @@ the Metadata of a Power Shelf
 
 ```text
 nico-admin-cli power-shelf metadata remove-labels [--keys]
-[--extended] [--sort-by] [-h|--help]
-<POWER_SHELF>
+[-h|--help] <POWER_SHELF>
 ```
 
 ## DESCRIPTION
@@ -24,24 +23,6 @@ Removes labels from the Metadata of a Power Shelf
 `--keys <KEYS>`
 
 The keys to remove
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

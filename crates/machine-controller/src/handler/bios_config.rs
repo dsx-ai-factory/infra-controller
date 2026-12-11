@@ -91,7 +91,7 @@ const SERVICE_UNAVAILABLE: u16 = 503;
 fn bmc_unavailable(error: &PlatformError) -> bool {
     matches!(
         error,
-        PlatformError::Unreachable
+        PlatformError::Unreachable { .. }
             | PlatformError::Bmc {
                 status: SERVICE_UNAVAILABLE,
                 ..
