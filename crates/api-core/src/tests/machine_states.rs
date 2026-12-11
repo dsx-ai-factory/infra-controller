@@ -6979,7 +6979,8 @@ async fn run_wait_for_set_boot_order_job_scheduled(
     job_state: libredfish::JobState,
     retry_count: u32,
 ) -> SetBootOrderInfo {
-    env.redfish_sim.set_job_state_sequence(vec![job_state]);
+    env.redfish_sim
+        .set_job_state_sequence(vec![job_state.clone()]);
     set_host_controller_state_stuck_in(
         env,
         mh.host().id,
@@ -7007,190 +7008,143 @@ async fn run_wait_for_set_boot_order_job_scheduled(
     } = host.current_state()
     else {
         panic!(
-            "expected HostInit/SetBootOrder, got: {:?}",
+            "{job_state:?}: expected HostInit/SetBootOrder, got: {:?}",
             host.current_state()
         );
     };
     set_boot_order_info.clone()
 }
 
-/// A scheduled job still advances to the reboot phase with its job and retry
-/// context intact.
+/// Boot-order scheduling follows the vendor job state, preserving job and retry
+/// context, skipping redundant reboots, and retaining failure diagnostics.
 #[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_advances_to_reboot(pool: sqlx::PgPool) {
+async fn test_wait_for_set_boot_order_job_scheduled_follows_job_state(pool: sqlx::PgPool) {
     const RETRY_COUNT: u32 = 2;
 
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-
-    let set_boot_order_info = run_wait_for_set_boot_order_job_scheduled(
-        &env,
-        &mh,
-        libredfish::JobState::Scheduled,
-        RETRY_COUNT,
-    )
-    .await;
-
-    assert_eq!(
-        set_boot_order_info,
-        SetBootOrderInfo {
-            set_boot_order_jid: Some(TEST_BOOT_ORDER_JOB_ID.to_string()),
-            set_boot_order_state: SetBootOrderState::RebootHost,
-            retry_count: RETRY_COUNT,
-        }
-    );
-}
-
-/// A completed boot-order job skips the redundant reboot and moves directly
-/// to final verification with its job and retry context intact.
-#[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_skips_reboot_for_completed_job(
-    pool: sqlx::PgPool,
-) {
-    const RETRY_COUNT: u32 = 2;
-
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-
-    let redfish_timepoint = env.redfish_sim.timepoint();
-    let set_boot_order_info = run_wait_for_set_boot_order_job_scheduled(
-        &env,
-        &mh,
-        libredfish::JobState::Completed,
-        RETRY_COUNT,
-    )
-    .await;
-
-    assert_eq!(
-        set_boot_order_info,
-        SetBootOrderInfo {
-            set_boot_order_jid: Some(TEST_BOOT_ORDER_JOB_ID.to_string()),
-            set_boot_order_state: SetBootOrderState::CheckBootOrder,
-            retry_count: RETRY_COUNT,
-        }
-    );
-
-    let actions = env
-        .redfish_sim
-        .actions_since(&redfish_timepoint)
-        .all_hosts();
-    assert!(
-        actions.iter().all(|action| !matches!(
-            action,
-            RedfishSimAction::Power(libredfish::SystemPowerControl::ForceRestart)
-        )),
-        "an already-completed boot-order job should not trigger another reboot, got: {actions:?}"
-    );
-}
-
-/// A job that is still running remains in the scheduling wait without losing
-/// its job or retry context.
-#[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_keeps_waiting_for_running_job(
-    pool: sqlx::PgPool,
-) {
-    const RETRY_COUNT: u32 = 2;
-
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-
-    let set_boot_order_info = run_wait_for_set_boot_order_job_scheduled(
-        &env,
-        &mh,
-        libredfish::JobState::Running,
-        RETRY_COUNT,
-    )
-    .await;
-
-    assert_eq!(
-        set_boot_order_info,
-        SetBootOrderInfo {
-            set_boot_order_jid: Some(TEST_BOOT_ORDER_JOB_ID.to_string()),
-            set_boot_order_state: SetBootOrderState::WaitForSetBootOrderJobScheduled,
-            retry_count: RETRY_COUNT,
-        }
-    );
-}
-
-/// Terminal job states observed before the boot-order reboot enter the existing
-/// job-failure recovery without losing the retry budget or diagnostic context.
-#[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_routes_terminal_errors_to_recovery(
-    pool: sqlx::PgPool,
-) {
-    use carbide_test_support::Outcome::Yields;
-    use carbide_test_support::{Case, check_cases_async};
-
-    const RETRY_COUNT: u32 = 2;
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct FailureTransition {
-        power_state: PowerState,
-        job_id_cleared: bool,
-        retry_count: u32,
-        diagnostic_has_job_id: bool,
-        diagnostic_has_job_state: bool,
+    struct Case {
+        job_state: libredfish::JobState,
+        expected_job_id: Option<&'static str>,
+        expected_state: fn(&SetBootOrderState) -> bool,
     }
 
-    let expected = || FailureTransition {
-        power_state: PowerState::Off,
-        job_id_cleared: true,
-        retry_count: RETRY_COUNT,
-        diagnostic_has_job_id: true,
-        diagnostic_has_job_state: true,
-    };
-
     let env = create_test_env(pool).await;
     let mh = create_managed_host(&env).await;
 
-    check_cases_async(
-        [
-            Case {
-                scenario: "scheduled with errors",
-                input: libredfish::JobState::ScheduledWithErrors,
-                expect: Yields(expected()),
-            },
-            Case {
-                scenario: "completed with errors",
-                input: libredfish::JobState::CompletedWithErrors,
-                expect: Yields(expected()),
-            },
-            Case {
-                scenario: "failed",
-                input: libredfish::JobState::Failed,
-                expect: Yields(expected()),
-            },
-        ],
-        |job_state| {
-            let env = &env;
-            let mh = &mh;
-            async move {
-                let job_state_diagnostic = format!("{job_state:?}");
-                let set_boot_order_info =
-                    run_wait_for_set_boot_order_job_scheduled(env, mh, job_state, RETRY_COUNT)
-                        .await;
-                let SetBootOrderState::HandleJobFailure {
-                    failure,
-                    power_state,
-                } = &set_boot_order_info.set_boot_order_state
-                else {
-                    return Err(format!(
-                        "expected HandleJobFailure, got: {:?}",
-                        set_boot_order_info.set_boot_order_state
-                    ));
-                };
-
-                Ok(FailureTransition {
-                    power_state: *power_state,
-                    job_id_cleared: set_boot_order_info.set_boot_order_jid.is_none(),
-                    retry_count: set_boot_order_info.retry_count,
-                    diagnostic_has_job_id: failure.contains(TEST_BOOT_ORDER_JOB_ID),
-                    diagnostic_has_job_state: failure.contains(&job_state_diagnostic),
-                })
-            }
+    let cases = [
+        Case {
+            job_state: libredfish::JobState::Scheduled,
+            expected_job_id: Some(TEST_BOOT_ORDER_JOB_ID),
+            expected_state: |state| matches!(state, SetBootOrderState::RebootHost),
         },
-    )
-    .await;
+        Case {
+            job_state: libredfish::JobState::Completed,
+            expected_job_id: Some(TEST_BOOT_ORDER_JOB_ID),
+            expected_state: |state| matches!(state, SetBootOrderState::CheckBootOrder),
+        },
+        Case {
+            job_state: libredfish::JobState::Running,
+            expected_job_id: Some(TEST_BOOT_ORDER_JOB_ID),
+            expected_state: |state| {
+                matches!(state, SetBootOrderState::WaitForSetBootOrderJobScheduled)
+            },
+        },
+        Case {
+            job_state: libredfish::JobState::ScheduledWithErrors,
+            expected_job_id: None,
+            expected_state: |state| {
+                matches!(
+                    state,
+                    SetBootOrderState::HandleJobFailure {
+                        power_state: PowerState::Off,
+                        ..
+                    }
+                )
+            },
+        },
+        Case {
+            job_state: libredfish::JobState::CompletedWithErrors,
+            expected_job_id: None,
+            expected_state: |state| {
+                matches!(
+                    state,
+                    SetBootOrderState::HandleJobFailure {
+                        power_state: PowerState::Off,
+                        ..
+                    }
+                )
+            },
+        },
+        Case {
+            job_state: libredfish::JobState::Failed,
+            expected_job_id: None,
+            expected_state: |state| {
+                matches!(
+                    state,
+                    SetBootOrderState::HandleJobFailure {
+                        power_state: PowerState::Off,
+                        ..
+                    }
+                )
+            },
+        },
+    ];
+
+    // Each row replaces the persisted scheduling state and simulator job
+    // response before running the controller against the same one-DPU host.
+    for Case {
+        job_state,
+        expected_job_id,
+        expected_state,
+    } in cases
+    {
+        let job_state_diagnostic = format!("{job_state:?}");
+        let is_completed_job = matches!(job_state, libredfish::JobState::Completed);
+        let redfish_timepoint = env.redfish_sim.timepoint();
+        let set_boot_order_info =
+            run_wait_for_set_boot_order_job_scheduled(&env, &mh, job_state, RETRY_COUNT).await;
+
+        assert_eq!(
+            set_boot_order_info.set_boot_order_jid.as_deref(),
+            expected_job_id,
+            "{job_state_diagnostic}"
+        );
+        assert_eq!(
+            set_boot_order_info.retry_count, RETRY_COUNT,
+            "{job_state_diagnostic}"
+        );
+        assert!(
+            expected_state(&set_boot_order_info.set_boot_order_state),
+            "{job_state_diagnostic}: unexpected {:?}",
+            set_boot_order_info.set_boot_order_state
+        );
+
+        if let SetBootOrderState::HandleJobFailure { failure, .. } =
+            &set_boot_order_info.set_boot_order_state
+        {
+            assert!(
+                failure.contains(TEST_BOOT_ORDER_JOB_ID),
+                "{job_state_diagnostic}: missing job ID in failure: {failure}"
+            );
+            assert!(
+                failure.contains(&job_state_diagnostic),
+                "{job_state_diagnostic}: missing job state in failure: {failure}"
+            );
+        }
+
+        if is_completed_job {
+            let actions = env
+                .redfish_sim
+                .actions_since(&redfish_timepoint)
+                .all_hosts();
+            assert!(
+                actions.iter().all(|action| !matches!(
+                    action,
+                    RedfishSimAction::Power(libredfish::SystemPowerControl::ForceRestart)
+                )),
+                "an already-completed boot-order job should not trigger another reboot, got: {actions:?}"
+            );
+        }
+    }
 }
 
 /// The reboot that applies a boot-order job can independently revert a managed
