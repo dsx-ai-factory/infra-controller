@@ -392,11 +392,28 @@ async fn attester_entries(
     let mut selected: Vec<String> = selected.into_iter().collect();
     selected.sort();
 
+    // Older versions recorded an unsupported firmware version as Passed, with no evidence.
+    let query = r#"
+        SELECT device_id, job_id
+        FROM spdm_machine_devices_attestation
+        WHERE machine_id = $1 AND state = '"Passed"'::jsonb AND evidence IS NULL
+    "#;
+    let unverified_passes: HashSet<(String, uuid::Uuid)> = sqlx::query_as(query)
+        .bind(machine_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?
+        .into_iter()
+        .collect();
     let mut results: HashMap<String, AttesterResult> =
         spdm::get_newest_finished_attestations_for_machine_id(&mut *txn, machine_id)
             .await?
             .into_iter()
             .map(|details| (details.device_id.clone(), attester_result(details)))
+            .filter(|(device_id, result)| {
+                !(matches!(result.outcome, AttesterOutcome::Passed)
+                    && unverified_passes.contains(&(device_id.clone(), result.job_id)))
+            })
             .collect();
 
     let query = const_format::formatcp!(
@@ -510,6 +527,7 @@ mod tests {
     }
 
     /// Inserts one attester's job row. A terminal state completes when it starts.
+    /// A `Passed` row has evidence, as a verified pass does.
     async fn insert_job(
         txn: &mut PgConnection,
         machine_id: &MachineId,
@@ -523,8 +541,9 @@ mod tests {
         sqlx::query(
             "INSERT INTO spdm_machine_devices_attestation \
              (machine_id, device_id, nonce, state, failure_reason, metadata, job_id, started_at, \
-              completed_at) \
-             VALUES ($1, $2, $3, $4, $5, jsonb_build_object('firmware_version', $6::text), $7, $8, $9)",
+              completed_at, evidence) \
+             VALUES ($1, $2, $3, $4, $5, jsonb_build_object('firmware_version', $6::text), $7, $8, $9, \
+              CASE WHEN $4 = '\"Passed\"'::jsonb THEN '{}'::jsonb END)",
         )
         .bind(machine_id)
         .bind(device_id)
@@ -658,6 +677,56 @@ mod tests {
 
         let next = record(txn.as_mut(), &machine_id, what_changed, Vec::new()).await?;
         assert_eq!(next.revision, 2, "the stored revision goes up by one");
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_pass_without_evidence_is_no_result(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        insert_job(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            SpdmAttestationState::Passed,
+            at(0),
+            "1.0",
+        )
+        .await?;
+        sqlx::query("UPDATE spdm_machine_devices_attestation SET evidence = NULL")
+            .execute(txn.as_mut())
+            .await?;
+        schedule_override(txn.as_mut(), &machine_id, &["GPU_0"]).await?;
+
+        let message = record(
+            txn.as_mut(),
+            &machine_id,
+            WhatChanged::NotScheduled,
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(
+            (
+                message.state.status,
+                message.state.not_attested_reason,
+                message.state.attesters
+            ),
+            (
+                SpdmAttestationStatus::NotAttested,
+                Some(NotAttestedReason::NoResult),
+                vec![AttesterEntry {
+                    attester_id: "GPU_0".to_string(),
+                    firmware_version: Some("1.0".to_string()),
+                    result: None,
+                    unfinished_job: None,
+                }]
+            ),
+            "a pass recorded without evidence was never verified"
+        );
 
         txn.rollback().await?;
         Ok(())

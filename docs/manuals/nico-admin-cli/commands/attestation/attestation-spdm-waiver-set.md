@@ -11,7 +11,7 @@ waiver, replacing any earlier one
 
 ```text
 nico-admin-cli attestation spdm waiver set <--reason>
-[--sort-by] [-h|--help] <MACHINE_ID>
+[-h|--help] <MACHINE_ID>
 ```
 
 ## DESCRIPTION
@@ -25,16 +25,6 @@ alerts name the waiver. Refused while SPDM is disabled.
 `--reason <REASON>`
 
 Why the failures are waived. Must not be empty
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

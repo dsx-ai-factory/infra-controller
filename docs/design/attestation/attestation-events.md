@@ -116,7 +116,7 @@ Every step that calls the BMC or the verifier retries errors up to a limit, then
 
 ### 3.4 Unsupported firmware version
 
-A `NotSupported` firmware version fails the attester with `FirmwareVersionUnavailable`. This lands after the standing waiver (§4.2), so an admin can waive machines whose BMC has no supported driver.
+A `NotSupported` firmware version fails the attester with `FirmwareVersionUnavailable`. This lands after the standing waiver (§4.2), so an admin can waive machines whose BMC has no supported driver. Older versions recorded such an attester as `Passed`, with no evidence. Messages and `GetMachineAttestationState` show that pass as no result (`NoResult`), so the consumer attests again. Health alerts do not change.
 
 ## 4 Enforcement
 
@@ -161,7 +161,7 @@ The checks run only at startup. During a rolling change of the SPDM setting, a r
 
 ## 5 The event message
 
-This section describes the current attestation event contract. The versioned AsyncAPI contract (§8) is its authoritative form.
+This section describes the current attestation event contract. Once [DSX Exchange PR #138](https://github.com/dsx-ai-factory/dsx-exchange/pull/138) merges, the versioned AsyncAPI contract (§8) is its authoritative form.
 
 Each message carries the machine's full attestation state, with a typed status, what changed, and a revision. A consumer acts on the typed fields only. The failure text and alert messages are for people. `GetMachineAttestationState` returns the same fields (§7).
 
@@ -283,7 +283,7 @@ For `NotAttested`, `not_attested_reason` names the first case that matches. For 
 | `NoAttestersFound` | The BMC reported no attesters to attest |
 | `PolicyMatchedNothing` | The profile's requirements matched no attester, so nothing was attested |
 | `PartiallySatisfied` | Some attesters were attested, but a profile requirement matched no attester |
-| `NoResult` | A selected attester has no result |
+| `NoResult` | A selected attester has no result, or only a pass without evidence (§3.4) |
 
 `NoProfile` to `PartiallySatisfied` are the outcome of the latest scheduling decision. If the machine's current profile now selects no attester, for example because the profile was deleted, `NoProfile` to `PolicyMatchedNothing` say why instead. A profile change records no message. After one, attest again (§6.4) before relying on `Passed`. `not_attested_reason` can gain values. Treat an unknown value like `NoResult`: the machine is not attested, so keep any quarantine.
 
@@ -594,7 +594,7 @@ The consumer keeps the quarantine while the status is `InProgress`, and releases
 
 ### 6.3 Verifier outage
 
-Many machines fail at once, with failures in category `Verifier`. The consumer does not quarantine them. It raises an alert for the verifier, and attests the machines again once the verifier is back (§6.4).
+Many machines fail at once, with failures in category `Verifier`. The consumer does not quarantine them. It raises an alert for the verifier, and attests the machines again once the verifier is back (§6.4). Until the retry limits (§3.3) are in place, NICo retries verifier errors with no limit, so a verifier outage shows as `InProgress` instead (§6.5).
 
 ### 6.4 Attesting again, or periodically
 
@@ -621,7 +621,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 **Loss and repeats.** A message can be lost or sent twice, and close changes can go out as one message, so revisions can skip. On the managed-host republish interval, NICo sends each machine's last message again. `MachineRemoved` is not republished; its row is deleted once it is published.
 
-**Size.** When publishing, failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`. `text_truncated` is set on a cut failure text. The full texts are in `GetMachineAttestationState`; failure texts are also in `GetAttestation`. If a message is still larger than the MQTT client's packet limit, NICo drops it with a log.
+**Size.** When publishing, failure texts, alert messages, and the standing waiver reason are cut to a fixed length. Cut text ends with `[truncated]`. `text_truncated` is set on a cut failure text. The full texts are in `GetMachineAttestationState`; failure texts are also in `GetAttestation`. If a message is still larger than the MQTT client's packet limit, NICo drops it with a log.
 
 **Reading it back.** `GetMachineAttestationState` returns the machine's last message, from the database only. A machine with no message yet returns its state built from what is stored, with revision 0 and no `updated_at` or `what_changed`. An unknown machine returns `NotFound`. A consumer reads it at startup, and from time to time to catch up on lost messages.
 
@@ -637,7 +637,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 ## 8 Contract and publishing
 
-The topic and payload are in the AsyncAPI contract ([`schemas/asyncapi/nico/nico.yaml`](https://github.com/dsx-ai-factory/dsx-exchange/blob/main/schemas/asyncapi/nico/nico.yaml) in DSX Exchange), with a version, updated together with the code. NICo publishes whenever the event bus (`DsxExchangeEventBusConfig`) is on, with SPDM on or off.
+The topic and payload are added to the AsyncAPI contract (`schemas/asyncapi/nico/nico.yaml` in DSX Exchange) by [DSX Exchange PR #138](https://github.com/dsx-ai-factory/dsx-exchange/pull/138), with a version, updated together with the code. Until it merges, §5 to §7 describe the payload. NICo publishes whenever the event bus (`DsxExchangeEventBusConfig`) is on, with SPDM on or off.
 
 ## 9 Implementation
 

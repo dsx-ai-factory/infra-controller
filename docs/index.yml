@@ -732,6 +732,14 @@ navigation:
               path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-machines.md
             - page: SPDM Machine Attestation Status
               path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-machines-list.md
+            - page: Attestation Events
+              path: design/attestation/attestation-events.md
+            - page: SPDM Standing Waiver Commands
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-waiver.md
+            - page: Set a Standing Waiver
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-waiver-set.md
+            - page: Clear a Standing Waiver
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-waiver-clear.md
             - link: Machine Lifecycle States
               href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine/machine-states.md
             - link: Create a Domain
