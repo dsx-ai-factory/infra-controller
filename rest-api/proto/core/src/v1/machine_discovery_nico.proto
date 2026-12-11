@@ -1,13 +1,8 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 syntax = "proto3";
 
 package machine_discovery;
 
-option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
-
-// Carries information about a host that was discovered by the NICo system
+// Carries information about a host that was discovered by the Forge system
 message DiscoveryInfo {
   // Enumerates discovered network interfaces on the host
   repeated NetworkInterface network_interfaces = 1;

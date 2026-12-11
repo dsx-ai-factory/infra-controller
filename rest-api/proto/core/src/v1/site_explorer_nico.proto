@@ -1,13 +1,8 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 syntax = "proto3";
 
 package site_explorer;
 
 import "google/protobuf/duration.proto";
-
-option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
 
 message OperatorErrorSchema {
   // Stable identifier for alerting and centralized log filtering.
@@ -269,12 +264,11 @@ message ComputerSystem {
 
   repeated EthernetInterface ethernet_interfaces = 11;
   repeated PCIeDevice pcie_devices = 12;
-  ComputerSystemPowerState power_state = 13;
+  PowerState power_state = 13;
   optional BootOrder boot_order = 14;
 }
 
-// WARNING: This enum conflicts with PowerState in nico_nico.proto and must be renamed to ComputerSystemPowerState
-enum ComputerSystemPowerState {
+enum PowerState {
   On = 0;
   Off = 1;
   PoweringOff = 2;
@@ -308,7 +302,7 @@ message Chassis {
   optional string manufacturer = 6;
   optional string model = 3;
   optional string part_number = 4;
-  optional string serial_number = 5;
+  optional string serial_number = 5;    
   // Redfish `SKU` of the chassis, as reported. Absent when the BMC does not report it.
   optional string sku = 7;
 }

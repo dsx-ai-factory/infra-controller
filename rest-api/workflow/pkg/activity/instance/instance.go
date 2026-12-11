@@ -646,6 +646,11 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						vfID = cwutil.GetPtr(int(*interfaceStatus.VirtualFunctionId))
 					}
 					macAddress := interfaceStatus.MacAddress
+					// DPU that serves this interface, once Core has resolved it
+					var dpuMachineID *string
+					if interfaceStatus.GetDpuMachineId().GetId() != "" {
+						dpuMachineID = cwutil.GetPtr(interfaceStatus.GetDpuMachineId().GetId())
+					}
 					ipAddresses := []string{}
 					ipAddresses = append(ipAddresses, interfaceStatus.Addresses...)
 
@@ -735,6 +740,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						RequestedIpAddress:   requestedIpAddress,
 						InlineRoutingProfile: inlineRoutingProfile,
 						MacAddress:           macAddress,
+						DpuMachineID:         dpuMachineID,
 						IpAddresses:          ipAddresses,
 						IPPrefixes:           append([]string{}, interfaceStatus.Prefixes...),
 						Status:               status,
@@ -2108,6 +2114,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				VpcPrefixID:          input.VpcID != nil,
 				SecondaryVpcPrefixID: true,
 				MacAddress:           true,
+				DpuMachineID:         true,
 				Device:               input.Device == nil,
 				DeviceInstance:       input.DeviceInstance == nil,
 				VirtualFunctionID:    input.VirtualFunctionID == nil,

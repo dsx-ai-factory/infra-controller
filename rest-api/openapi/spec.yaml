@@ -29854,6 +29854,13 @@ components:
             - string
             - 'null'
           description: 'MAC address of the Interface'
+        dpuMachineId:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: ID of the DPU that serves the Interface. Set by the Site Controller once it has resolved the DPU; null until then.
+          example: fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg
         ipAddresses:
           type:
             - array

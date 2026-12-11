@@ -1,14 +1,9 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 syntax = "proto3";
 
 package dns;
 
-import "common_nico.proto";
+import "common.proto";
 import "google/protobuf/timestamp.proto";
-
-option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
 
 message DnsResourceRecordLookupRequest {
   string qtype = 1;
@@ -70,8 +65,7 @@ message DnsResourceRecord {
   optional string auth = 7;
 }
 
-// WARNING: This type conflicts with Metadata in nico_nico.proto and must be renamed to DomainMetadata
-message DomainMetadata {
+message Metadata {
   repeated string allow_axfr_from = 2;
 }
 message DomainMetadataRequest {
@@ -79,7 +73,7 @@ message DomainMetadataRequest {
 }
 
 message DomainMetadataResponse {
-  DomainMetadata result = 1;
+  Metadata result = 1;
 }
 
 message DomainList {
@@ -116,7 +110,7 @@ message Domain {
   google.protobuf.Timestamp created = 3;
   google.protobuf.Timestamp updated = 4;
   google.protobuf.Timestamp deleted = 5;
-  DomainMetadata metadata = 6;
+  Metadata metadata = 6;
   optional string soa = 7;
   // Default TTL in seconds for the zone's records, 30 to 86400 inclusive.
   // Absent means the site default of 300. On UpdateDomain,
@@ -150,7 +144,7 @@ message UpdateDomainRequest {
 
 message DomainSearchQuery {
   optional common.DomainId id = 1;
-  optional string name = 2;
+  optional string name = 2; 
 }
 
 message DomainDeletionRequest {

@@ -1,16 +1,28 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 syntax = "proto3";
 
 package fmds;
 
-import "common_nico.proto";
-
-option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
+import "common.proto";
 
 // gRPC service definition that the standalone FMDS service
-// exposes for receiving config updates from nico-dpu-agent.
+// exposes for receiving config updates from carbide-dpu-agent.
 service FmdsConfigService {
   rpc UpdateConfig(UpdateConfigRequest) returns (UpdateConfigResponse);
 }
@@ -23,7 +35,7 @@ message UpdateConfigResponse {
 }
 
 // FmdsConfigUpdate is the config update pushed from
-// nico-dpu-agent to the standalone FMDS service.
+// carbide-dpu-agent to the standalone FMDS service.
 // This contains only the fields that FMDS serves to
 // tenants via its REST API, ensuring the data stored
 // within FMDS is targeted specifically for FMDS use.
@@ -44,7 +56,7 @@ message FmdsConfigUpdate {
   // until the first update that includes this field).
   optional FmdsMachineIdentityConfig machine_identity = 9;
 
-  // Human-readable instance name from nico.Instance.metadata.name.
+  // Human-readable instance name from forge.Instance.metadata.name.
   optional string instance_name = 10;
 
   // IPv6 value served by `GET …/meta-data/public-ipv6`.
@@ -53,7 +65,7 @@ message FmdsConfigUpdate {
   string address_ipv6 = 11;
 }
 
-// Mirrors nico-dpu-agent `[machine-identity]` for standalone FMDS.
+// Mirrors carbide-dpu-agent `[machine-identity]` for standalone FMDS.
 message FmdsMachineIdentityConfig {
   uint32 requests_per_second = 1;
   uint32 burst = 2;

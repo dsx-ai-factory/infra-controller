@@ -5,10 +5,9 @@ syntax = "proto3";
 
 package forge;
 
-import "common_nico.proto";
+import "codegen/v1/rust_type.proto";
+import "common.proto";
 import "google/protobuf/timestamp.proto";
-
-option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
 
 // Durable external-validation hold lifecycle. UNSPECIFIED is never persisted.
 enum ExternalValidationHoldState {
@@ -104,7 +103,7 @@ message ExternalValidationHold {
   // Stable UUID of this hold; it never rebinds to another validation cycle.
   common.ExternalValidationHoldId hold_id = 1;
   // Held host machine; required and never a DPU machine.
-  common.MachineId machine_id = 2;
+  common.MachineId machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   // Configured Core tenant organization authorized to perform validation.
   string tenant_org_id = 3;
   // Opaque UUID for discovery/reprovision; normal validation release reuses it.
@@ -137,7 +136,7 @@ message ExternalValidationHoldSearchFilter {
   reserved "page_size", "after";
   // Optional exact host machine; omission searches all hosts in the selected scope.
   // A malformed ID or a DPU ID is INVALID_ARGUMENT; an unknown host returns no IDs.
-  common.MachineId machine_id = 4;
+  common.MachineId machine_id = 4 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   // Omitted searches active states (Pending, AttemptOpen, AwaitingCleanup, Recovery).
   // Present selects exactly one state, including Satisfied; UNSPECIFIED and
   // unknown enum values are INVALID_ARGUMENT.
@@ -179,7 +178,7 @@ message ExternalValidationHoldList {
 // return FAILED_PRECONDITION for a new key. Existing keyed replay takes precedence.
 message StartExternalValidationRequest {
   // Required held host machine. Replay uses the original identity even after assignment.
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   // Required Core tenant organization, authorized for this site's policy.
   string tenant_org_id = 2;
   // Required caller UUID persisted before Start; replay always returns its original
@@ -193,7 +192,7 @@ message StartExternalValidationResponse {
   // Opened, AlreadyOpen, or NoActiveHold; never an unspecified response.
   ExternalValidationStartStatus status = 1;
   // Machine from the request, returned for every status.
-  common.MachineId machine_id = 2;
+  common.MachineId machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   // Original hold for replay, even if satisfied; otherwise the existing active
   // hold, including an ineligible one. Absent only when neither exists.
   common.ExternalValidationHoldId hold_id = 3;
@@ -209,7 +208,7 @@ message StartExternalValidationResponse {
 // service caller and cannot infer the original end-user role from that identity.
 message RemoveExternalValidationHoldRequest {
   // Required held host machine at the connected Core site.
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   // Required expected hold UUID. A stale ID must never remove a newer hold.
   // Unknown holds return NOT_FOUND; a machine mismatch or superseded hold without
   // a matching removal receipt returns ALREADY_EXISTS.
@@ -237,7 +236,7 @@ message CancelExternalValidationRequest {
   // Optional expected host, for callers routing by machine. A valid mismatch
   // returns NOT_FOUND, including on replay. Malformed/DPU IDs are INVALID_ARGUMENT.
   // Omission relies on the saved request identity; it never grants permission.
-  common.MachineId machine_id = 4;
+  common.MachineId machine_id = 4 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
 }
 
 // Records a result for an allocated instance without releasing the allocation gate.
@@ -256,5 +255,5 @@ message CompleteExternalValidationRequest {
   optional string details = 5;
   // Optional expected host, checked against the saved attempt before replay or
   // mutation. A valid mismatch is NOT_FOUND; malformed/DPU IDs are INVALID_ARGUMENT.
-  common.MachineId machine_id = 6;
+  common.MachineId machine_id = 6 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
 }

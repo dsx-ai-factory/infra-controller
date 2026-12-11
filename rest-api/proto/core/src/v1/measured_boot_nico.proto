@@ -1,15 +1,11 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 syntax = "proto3";
 
 package measured_boot;
 
+import "codegen/v1/extern_path.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
-
-option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
 
 ////////////////////////////////////////////////////////////////////////////////
 // RPC messages for Bundles
@@ -285,7 +281,7 @@ message ShowMeasurementJournalsResponse {
 
 message ListMeasurementJournalRequest {
   oneof selector {
-    string machine_id = 1;
+    string machine_id = 1; 
   }
 }
 
@@ -454,7 +450,7 @@ message PromoteMeasurementReportResponse {
 // pcr_registers: An optional list of PCR register indexes to
 //                select, which is a comma-separated list of
 //                numbers and/or X-Y combinations. For example,
-//
+//   
 
 message RevokeMeasurementReportRequest {
   MeasurementReportId report_id = 1;
@@ -529,7 +525,7 @@ message ShowMeasurementReportsResponse {
 
 message ListMeasurementReportRequest {
   oneof selector {
-    string machine_id = 1;
+    string machine_id = 1; 
   }
 }
 
@@ -730,7 +726,7 @@ message ListMeasurementSystemProfileBundlesResponse {
 //
 // selector: Select how you want to query the profile, where:
 //      profile_id: Select by profile ID.
-//
+//   
 
 message ListMeasurementSystemProfileMachinesRequest {
   oneof selector {
@@ -939,7 +935,7 @@ enum ImportSiteResult {
 }
 
 message ListAttestationSummaryRequest {
-
+  
 }
 
 message ListAttestationSummaryResponse {
@@ -1141,29 +1137,38 @@ message KvPair {
 // Placeholder ID types: These are not code-generated, but overridden by our own type-safe UUID wrappers. They are
 // identical to common.UUID over the wire, for backwards compatibility.
 message MeasurementSystemProfileId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementSystemProfileId";
   string value = 1;
 }
 message MeasurementSystemProfileAttrId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementSystemProfileAttrId";
   string value = 1;
 }
 message MeasurementBundleId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementBundleId";
   string value = 1;
 }
 message MeasurementBundleValueId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementBundleValueId";
   string value = 1;
 }
 message MeasurementReportId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementReportId";
   string value = 1;
 }
 message MeasurementReportValueId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementReportValueId";
   string value = 1;
 }
 message MeasurementJournalId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementJournalId";
   string value = 1;
 }
 message MeasurementApprovedMachineId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementApprovedMachineId";
   string value = 1;
 }
 message MeasurementApprovedProfileId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::measured_boot::MeasurementApprovedProfileId";
   string value = 1;
 }

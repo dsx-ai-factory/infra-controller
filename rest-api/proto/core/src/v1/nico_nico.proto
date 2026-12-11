@@ -1,27 +1,35 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 syntax = "proto3";
 
 package forge;
 
-import "common_nico.proto";
-import "console_log_nico.proto";
-import "dns_nico.proto";
-import "external_validation_nico.proto";
+import "codegen/v1/derive.proto";
+import "codegen/v1/extern_path.proto";
+import "codegen/v1/rust_type.proto";
+
+import "common.proto";
+import "console_log.proto";
+import "dns.proto";
+import "external_validation.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/field_mask.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
-import "health_nico.proto";
-import "machine_discovery_nico.proto";
-import "measured_boot_nico.proto";
-import "mlx_device_nico.proto";
-import "scout_firmware_upgrade_nico.proto";
-import "site_explorer_nico.proto";
+import "health.proto";
+import "machine_discovery.proto";
+import "measured_boot.proto";
+import "mlx_device.proto";
+import "scout_firmware_upgrade.proto";
+import "site_explorer.proto";
 
-option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
+option (carbide.codegen.v1.imported_extern_path) = {
+  protobuf_type: ".google.protobuf.Duration"
+  rust_type: "crate::Duration"
+};
+option (carbide.codegen.v1.imported_extern_path) = {
+  protobuf_type: ".google.protobuf.Timestamp"
+  rust_type: "crate::Timestamp"
+};
 
 // Errors can include an operator description in nico-error-text. Read an
 // unmarked value as plain text. When nico-error-text-encoding is "json",
@@ -31,7 +39,7 @@ option go_package = "github.com/NVIDIA/infra-controller/rest-api/proto/core";
 // description and its marker when the HTTP/2 header list would reach 8 KiB.
 // Clients can use the standard gRPC status message when the description is absent.
 service Forge {
-  // What version of NICo is this service running? Matches `--version` command line.
+  // What version of Forge is this service running? Matches `--version` command line.
   rpc Version(VersionRequest) returns (BuildInfo);
 
   // What version is the RMS backend running?
@@ -226,7 +234,7 @@ service Forge {
   rpc FindInstancesByIds(InstancesByIdsRequest) returns (InstanceList);
   rpc FindInstanceByMachineID(common.MachineId) returns (InstanceList);
 
-  // nico-dpu-agent -> nico-core-api
+  // forge-dpu-agent -> carbide-api
   rpc GetManagedHostNetworkConfig(ManagedHostNetworkConfigRequest) returns (ManagedHostNetworkConfigResponse);
   rpc RecordDpuNetworkStatus(DpuNetworkStatus) returns (google.protobuf.Empty);
   // Lists all health report sources for a Machine
@@ -277,7 +285,7 @@ service Forge {
 
   rpc DpuAgentUpgradeCheck(DpuAgentUpgradeCheckRequest) returns (DpuAgentUpgradeCheckResponse);
   rpc DpuAgentUpgradePolicyAction(DpuAgentUpgradePolicyRequest) returns (DpuAgentUpgradePolicyResponse);
-  // Looks up a DNS record for DNS names assigned by NICo
+  // Looks up a DNS record for DNS names assigned by Forge
   rpc LookupRecord(dns.DnsResourceRecordLookupRequest)returns (dns.DnsResourceRecordLookupResponse);
 
   // Get all DNS domains
@@ -306,7 +314,7 @@ service Forge {
   rpc RenewMachineCertificate(MachineCertificateRenewRequest) returns (MachineCertificateResult);
   rpc DiscoveryCompleted(MachineDiscoveryCompletedRequest) returns (MachineDiscoveryCompletedResponse);
   rpc CleanupMachineCompleted(MachineCleanupInfo) returns (MachineCleanupResult);
-  // Invoked by nico-scout whenever a certain Machine can not be properly acted on
+  // Invoked by forge-scout whenever a certain Machine can not be properly acted on
   rpc ReportForgeScoutError(ForgeScoutErrorReport) returns (ForgeScoutErrorReportResult);
   rpc DiscoverDhcp(DhcpDiscovery) returns (DhcpRecord);
   rpc ExpireDhcpLease(ExpireDhcpLeaseRequest) returns (ExpireDhcpLeaseResponse);
@@ -340,7 +348,9 @@ service Forge {
   rpc FindSitePrefixStateHistories(SitePrefixStateHistoriesRequest) returns (StateHistories);
   rpc FindTenantOrganizationIds(TenantSearchFilter) returns (TenantOrganizationIdList);
   rpc FindTenantsByOrganizationIds(TenantByOrganizationIdsRequest) returns (TenantList);
-  rpc FindConnectedDevicesByDpuMachineIds(common.MachineIdList) returns (ConnectedDeviceList);
+  rpc FindConnectedDevicesByDpuMachineIds(common.MachineIdList) returns (ConnectedDeviceList) {
+    option (carbide.codegen.v1.method_rust_input_type) = ".common.DpuMachineIdList";
+  }
   rpc FindMachineIdsByBmcIps(BmcIpList) returns (MachineIdBmcIpPairs);
   rpc FindMacAddressByBmcIp(BmcIp) returns (MacAddressBmcIp);
   rpc FindBmcIps(FindBmcIpsRequest) returns (BmcIpList);
@@ -377,7 +387,7 @@ service Forge {
 
   // Admin CLI actions
 
-  // List all machines network status (HBN), as reported by `nico-dpu-agent`
+  // List all machines network status (HBN), as reported by `forge-dpu-agent`
   rpc GetAllManagedHostNetworkStatus(ManagedHostNetworkStatusRequest) returns (ManagedHostNetworkStatusResponse);
 
   // Gets the latest Site Exploration report
@@ -427,7 +437,7 @@ service Forge {
   rpc FindExploredMlxDevicesByIds(site_explorer.ExploredMlxDevicesByIdsRequest) returns (site_explorer.ExploredMlxDeviceList);
   rpc UpdateMachineHardwareInfo(UpdateMachineHardwareInfoRequest) returns (google.protobuf.Empty);
 
-  // Force deletes a Machine and the associated DPU from NICo databases,
+  // Force deletes a Machine and the associated DPU from Forge databases,
   // with the intention of rediscovering the host later on.
   // The attached-Instance override removes the attached Instance control-plane
   // record without first requesting a graceful workload shutdown. Force-delete
@@ -1107,7 +1117,9 @@ service Forge {
   rpc SetManagedHostQuarantineState(SetManagedHostQuarantineStateRequest) returns (SetManagedHostQuarantineStateResponse);
   rpc ClearManagedHostQuarantineState(ClearManagedHostQuarantineStateRequest) returns (ClearManagedHostQuarantineStateResponse);
 
-  rpc ResetHostReprovisioning(common.MachineId) returns (google.protobuf.Empty);
+  rpc ResetHostReprovisioning(common.MachineId) returns (google.protobuf.Empty) {
+    option (carbide.codegen.v1.method_rust_input_type) = ".common.StableHostMachineId";
+  }
   // Copy BFB to DPU's RSHIM
   rpc CopyBfbToDpuRshim(CopyBfbToDpuRshimRequest) returns (google.protobuf.Empty);
 
@@ -1244,8 +1256,8 @@ service Forge {
   rpc GetOpenIDConfiguration(OpenIdConfigRequest) returns (OpenIdConfiguration);
 
   // ScoutStream establishes a bidirectional streaming connection between
-  // scout agents and nico-core-api. The initial use-case for this is for
-  // Mellanox device management using nico-admin-cli, but there's an
+  // scout agents and carbide-api. The initial use-case for this is for
+  // Mellanox device management using forge-admin-cli, but there's an
   // opportunity to pull the ForgeAgentControl flow into here as well.
   rpc ScoutStream(stream ScoutStreamApiBoundMessage) returns (stream ScoutStreamScoutBoundMessage);
 
@@ -1262,7 +1274,7 @@ service Forge {
   rpc ScoutStreamPing(ScoutStreamAdminPingRequest) returns (ScoutStreamAdminPingResponse);
 
   // Mellanox administrative endpoints for profile management, which are called by
-  // the CLI (nico-admin-cli) and potentially the UI. These endpoints ultimately
+  // the CLI (forge-admin-cli) and potentially the UI. These endpoints ultimately
   // interconnect with a scout agent listening via an open ScoutStream connection.
   //
   // MlxAdminProfileSync is used to sync an MlxConfigProfile to a given device.
@@ -1274,20 +1286,20 @@ service Forge {
   // unresolved work as a replacement command. Read-only requests remain available.
   rpc MlxAdminProfileSync(mlx_device.MlxAdminProfileSyncRequest) returns (mlx_device.MlxAdminProfileSyncResponse);
   // MlxAdminProfileShow shows the configuration of a specific MlxConfigProfile
-  // loaded into nico-core-api.
+  // loaded into carbide-api.
   rpc MlxAdminProfileShow(mlx_device.MlxAdminProfileShowRequest) returns (mlx_device.MlxAdminProfileShowResponse);
   // MlxAdminProfileCompare compares the running config of a device to
   // the values of a given MlxConfigProfile.
   rpc MlxAdminProfileCompare(mlx_device.MlxAdminProfileCompareRequest) returns (mlx_device.MlxAdminProfileCompareResponse);
-  // MlxAdminProfileList lists all configured MlxConfigProfiles in nico-core-api.
+  // MlxAdminProfileList lists all configured MlxConfigProfiles in carbide-api.
   rpc MlxAdminProfileList(mlx_device.MlxAdminProfileListRequest) returns (mlx_device.MlxAdminProfileListResponse);
 
   // Mellanox administrative endpoints for lockdown management, which are called by
-  // the CLI (nico-admin-cli) and potentially the UI. These endpoints ultimately
+  // the CLI (forge-admin-cli) and potentially the UI. These endpoints ultimately
   // interconnect with a scout agent listening via an open ScoutStream connection.
   //
   // MlxAdminLockdownLock locks a Mellanox device, using whatever key is currently
-  // managed internally within NICo.
+  // managed internally within Carbide.
   // Reserves the managed host (including commands sent to an attached DPU).
   // Pending hardware commands or admitted NIC firmware work reject this request
   // with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
@@ -1296,7 +1308,7 @@ service Forge {
   // unresolved work as a replacement command. Read-only requests remain available.
   rpc MlxAdminLockdownLock(mlx_device.MlxAdminLockdownLockRequest) returns (mlx_device.MlxAdminLockdownLockResponse);
   // MlxAdminLockdownUnlock unlocks a Mellanox device, using whatever key is currently
-  // managed internally within NICo.
+  // managed internally within Carbide.
   // Reserves the managed host (including commands sent to an attached DPU).
   // Pending hardware commands or admitted NIC firmware work reject this request
   // with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
@@ -1309,7 +1321,7 @@ service Forge {
   rpc MlxAdminLockdownStatus(mlx_device.MlxAdminLockdownStatusRequest) returns (mlx_device.MlxAdminLockdownStatusResponse);
 
   // Mellanox administrative endpoints for device info querying, which are called by
-  // the CLI (nico-admin-cli) and potentially the UI. These endpoints ultimately
+  // the CLI (forge-admin-cli) and potentially the UI. These endpoints ultimately
   // interconnect with a scout agent listening via an open ScoutStream connection.
   //
   // MlxAdminShowDevice will show MlxDeviceInfo data for a given device on a machine.
@@ -1322,7 +1334,7 @@ service Forge {
   rpc MlxAdminShowDeviceIdentities(mlx_device.MlxAdminDeviceIdentitiesRequest) returns (mlx_device.MlxAdminDeviceIdentitiesResponse);
 
   // Mellanox administrative endpoints for registry querying, which are called by
-  // the CLI (nico-admin-cli) and potentially the UI. These endpoints ultimately
+  // the CLI (forge-admin-cli) and potentially the UI. These endpoints ultimately
   // interconnect with a scout agent listening via an open ScoutStream connection.
   //
   // MlxAdminRegistryList lists all known mlxconfig variable registries
@@ -1333,7 +1345,7 @@ service Forge {
   rpc MlxAdminRegistryShow(mlx_device.MlxAdminRegistryShowRequest) returns (mlx_device.MlxAdminRegistryShowResponse);
 
   // Mellanox administrative endpoints for direct mlxconfig management, called by
-  // the CLI (nico-admin-cli) and potentially the UI. These endpoints ultimately
+  // the CLI (forge-admin-cli) and potentially the UI. These endpoints ultimately
   // interconnect with a scout agent listening via an open ScoutStream connection.
   //
   // MlxAdminConfigQuery is used to fetch one or more running mlxconfig
@@ -1389,8 +1401,8 @@ service Forge {
   rpc GetDPFState(GetDPFStateRequest) returns (DPFStateResponse);
   // Curated snapshot of DPF CRs (DPUNode + DPUDevices + DPUs) for one host.
   rpc GetDPFHostSnapshot(GetDPFHostSnapshotRequest) returns (DPFHostSnapshotResponse);
-  // Helm/docker versions for the nico DPF mandatory services, from both
-  // the nico config and the live DPUServiceTemplate CRs.
+  // Helm/docker versions for the carbide DPF mandatory services, from both
+  // the carbide config and the live DPUServiceTemplate CRs.
   rpc GetDPFServiceVersions(GetDPFServiceVersionsRequest) returns (DPFServiceVersionsResponse);
   // Predicted or stable host machines DPF is waiting on before a changed
   // DPUService can roll out.
@@ -1399,7 +1411,9 @@ service Forge {
   // this is the only way to discover which machines to name. Split ids-then-
   // details because a fleet-wide rollout can leave every host waiting at once,
   // and the worklist must not become one unbounded response.
-  rpc FindPendingDPUServiceSyncIds(FindPendingDPUServiceSyncIdsRequest) returns (common.MachineIdList);
+  rpc FindPendingDPUServiceSyncIds(FindPendingDPUServiceSyncIdsRequest) returns (common.MachineIdList) {
+    option (carbide.codegen.v1.method_rust_output_type) = ".common.HostMachineIdList";
+  }
   rpc FindPendingDPUServiceSyncsByIds(FindPendingDPUServiceSyncsByIdsRequest) returns (ListPendingDPUServiceSyncsResponse);
   // One machine's recorded sync history, newest first. Needs no paging: the
   // database caps retained history per machine.
@@ -1407,7 +1421,7 @@ service Forge {
   // Release the DPF maintenance hold for named machines and complete their
   // pending DPU service sync.
   //
-  // Bypasses the host-state requirement nico applies to itself -- that is
+  // Bypasses the host-state requirement carbide applies to itself -- that is
   // what strands a host which can never reach Ready, and a site that has turned
   // the automatic rollout off. It does not bypass the DPU currency check: new
   // services must never land on a DPU whose OS is about to be replaced, and that
@@ -1516,6 +1530,8 @@ service Forge {
 
 // Indicates the lifecycle state of a resource that is controlled by a state controller
 message LifecycleStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // The current state of the resource
   string state = 1;
   // The state version. This version number is incremented each time the resource transitions into a new state
@@ -1538,6 +1554,7 @@ enum SpdmAttestationStatus{
 }
 
 message SpdmAttestationJobStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   reserved 1;
   reserved "machine_id";
   SpdmAttestationStatus attestation_status = 2;
@@ -1613,6 +1630,7 @@ enum SpdmCancellationTarget {
 }
 
 message SpdmAttestationDetails{
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineId machine_id = 1;
   string device_id = 2;
   string state = 3;
@@ -1626,6 +1644,7 @@ message SpdmAttestationDetails{
 }
 
 message SpdmGetAttestationResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated SpdmAttestationDetails attestations_details = 1;
 }
 
@@ -1674,6 +1693,7 @@ message SpdmListAttestationRequest {
 }
 
 message SpdmListAttestationResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Matching jobs in ascending UUID order; empty when no jobs match.
   repeated SpdmAttestationJobStatus statuses = 1;
   // Empty when no further matching jobs exist; otherwise pass it as page_token.
@@ -1731,7 +1751,7 @@ message UpdateAttestationProfileRequest {
   string hardware_class = 1;
   AttesterSelection selection = 2;
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current version on the NICo Site.
+  // is equivalent to the current version on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 3;
@@ -1740,7 +1760,7 @@ message UpdateAttestationProfileRequest {
 message DeleteAttestationProfileRequest {
   string hardware_class = 1;
   // If the field here is set, the delete will only be applied if the version
-  // is equivalent to the current version on the NICo Site.
+  // is equivalent to the current version on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -1883,6 +1903,8 @@ message TenantIdentityConfigResponse {
 // Token delegation config (per-org token exchange for machine identity).
 // The structure used when CREATING or UPDATING a secret
 message ClientSecretBasic {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string client_id = 1;
   string client_secret = 2;  // Required for input, never returned
 }
@@ -2004,15 +2026,21 @@ message MachineIngestionStateResponse{
 }
 
 message TpmCaAddedCaStatus{
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   TpmCaCertId id = 1;
   int32 matched_ek_certs = 2;
 }
 
 message TpmCaCertId{
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   int32 ca_cert_id = 1;
 }
 
 message TpmEkCertStatus{
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string serial_num = 1;
   common.MachineId machine_id = 2;
   string issuer = 3;
@@ -2020,6 +2048,8 @@ message TpmEkCertStatus{
 }
 
 message TpmEkCertStatusCollection{
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated TpmEkCertStatus tpm_ek_cert_statuses = 1;
 }
 
@@ -2029,6 +2059,8 @@ message TpmCaCert{
 }
 
 message TpmCaCertDetail{
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   int32 ca_cert_id = 1;
   string not_valid_before = 2;
   string not_valid_after = 3;
@@ -2036,6 +2068,8 @@ message TpmCaCertDetail{
 }
 
 message TpmCaCertDetailCollection{
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated TpmCaCertDetail tpm_ca_cert_details = 1;
 }
 
@@ -2129,6 +2163,8 @@ message CredentialDeletionResult {
 // CredentialType because rotation is version-addressed and operates per family,
 // not per individual vault path.
 enum RotationCredentialType {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   // Unset sentinel. The server rejects this with InvalidArgument so a caller
   // that forgets to set the family never falls through to a destructive
   // default (proto3 zero value); rotation is too sensitive to guess a target.
@@ -2155,6 +2191,8 @@ message RotateCredentialRequest {
 }
 
 message RotateCredentialResult {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   RotationCredentialType credential_type = 1;
   // The newly published site-wide target version devices will converge to.
   uint32 target_version = 2;
@@ -2174,6 +2212,8 @@ message CredentialRotationStatusRequest {
 // Per-device convergence detail, populated on the result only when the request
 // targeted a specific device by MAC.
 message DeviceCredentialRotationStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // The device this status describes.
   string device_mac = 1;
   // Credential version currently live on the hardware (the convergence marker).
@@ -2198,6 +2238,8 @@ message DeviceCredentialRotationStatus {
 }
 
 message CredentialRotationStatusResult {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // Current site-wide target version for this family.
   uint32 target_version = 1;
   // Devices whose recorded version is at or beyond the target. When the request
@@ -2235,6 +2277,8 @@ enum BuildCapability {
 }
 
 message BuildInfo {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string build_version = 1; // v2023.06-rc2-1-gc5c05de3
   string build_date = 2; // 2023-06-05
   string git_sha = 3; // c5c05de3
@@ -2259,6 +2303,8 @@ message GetRmsVersionResponse {
 }
 
 message RuntimeConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string listen = 1;
   string metrics_endpoint = 2;
   reserved 3; // Was: string otlp_endpoint
@@ -2376,7 +2422,7 @@ message EchoRequest {
 message EchoResponse {
   string message = 1;
 }
-// Deprecated DNSMessage format used by NICo DNS service
+// Deprecated DNSMessage format used by Forge DNS service
 message DNSMessage {
 
   message DNSQuestion {
@@ -2401,6 +2447,32 @@ message DnsRequest {
 
 message DnsReply {
   string reply = 1;
+}
+
+message DomainList {
+  repeated Domain domains = 1;
+}
+
+message Domain {
+  common.DomainId id = 1;
+  string name = 2;
+
+  google.protobuf.Timestamp created = 3;
+  google.protobuf.Timestamp updated = 4;
+  google.protobuf.Timestamp deleted = 5;
+}
+
+message DomainDeletion {
+  common.DomainId id = 1;
+}
+
+message DomainDeletionResult {
+
+}
+
+message DomainSearchQuery {
+  optional common.DomainId id = 1;
+  optional string name = 2;
 }
 
 message ConsoleInput {
@@ -2440,6 +2512,7 @@ message TenantSearchQuery {
 
 // A presence-aware list of prefix-filter entries.
 message PrefixFilterPolicyEntries {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated PrefixFilterPolicyEntry values = 1;
 }
 
@@ -2461,6 +2534,7 @@ enum ExportPrefixMatchType {
 // address families. Repeated configured pairs also count.
 // This does not originate routes, authorize host announcements, or configure imports.
 message PrefixRouteTarget {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required IPv4 or IPv6 CIDR prefix; host bits are cleared during conversion.
   string prefix = 1;
   // Omission defaults to GE; unknown enum values are rejected.
@@ -2475,6 +2549,7 @@ message PrefixRouteTarget {
 
 // Presence-aware conditional export list: omission inherits; empty clears.
 message PrefixRouteTargets {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated PrefixRouteTarget values = 1;
 }
 
@@ -2484,6 +2559,7 @@ message PrefixRouteTargets {
 // `internal` and `access_tier` are intentionally not exposed because allocation
 // and access controls must always come from the named base profile.
 message VpcRoutingProfileOverrides {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional common.RouteTargets route_target_imports = 1;
   optional common.RouteTargets route_targets_on_exports = 2;
   optional bool leak_default_route_from_underlay = 3;
@@ -2499,6 +2575,7 @@ message VpcRoutingProfileOverrides {
 // VpcRoutingProfileOverrides, this includes protected base-profile properties,
 // and every route target has a present concrete `vni` with `vni_self` cleared.
 message VpcEffectiveRoutingProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.RouteTarget route_target_imports = 1;
   repeated common.RouteTarget route_targets_on_exports = 2;
   bool leak_default_route_from_underlay = 3;
@@ -2513,6 +2590,7 @@ message VpcEffectiveRoutingProfile {
 }
 
 message VpcConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string tenant_organization_id = 1;
   optional string tenant_keyset_id = 2;
   optional VpcVirtualizationType network_virtualization_type = 3;
@@ -2546,6 +2624,7 @@ message VpcConfig {
 }
 
 message VpcStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Active VNI allocated to the VPC. `config.vni` retains the optional
   // creation-time request and can differ after a routing-profile change.
   optional uint32 vni = 1;
@@ -2556,8 +2635,9 @@ message VpcStatus {
 }
 
 message Vpc {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.VpcId id = 1;
-  string name = 2; // Removed in v0.9.x and above, retained here for backwards compatibility
+  reserved 2;  // was: string name, replaced with metadata.name
   reserved 3;  // was: string tenantOrganizationId, replaced with config.tenant_organization_id
   reserved "tenantOrganizationId";
 
@@ -2600,16 +2680,16 @@ message Vpc {
 }
 
 message VpcCreationRequest {
-  string name = 2; // Removed in v0.9.x and above, retained here for backwards compatibility
+  reserved 2;  // was: string name, replaced with metadata.name
   // Must identify an existing tenant with a routing profile when creating an FNN VPC.
   string tenantOrganizationId = 3; // protolint:disable:this FIELD_NAMES_LOWER_SNAKE_CASE
   // this keyset will enable any key contained within it to access any instance associated with this VPC.
   optional string tenantKeysetId = 4; // protolint:disable:this FIELD_NAMES_LOWER_SNAKE_CASE
   optional VpcVirtualizationType network_virtualization_type = 5;
 
-  // Desired ID for this VPC. If the ID is not provided, NICo will generate
+  // Desired ID for this VPC. If the ID is not provided, Forge will generate
   // a random ID.
-  // The VPC ID must be unique within the NICo site, including soft-deleted
+  // The VPC ID must be unique within the Forge site, including soft-deleted
   // VPCs whose rows remain stored.
   // An existing ID found during admission fails ALREADY_EXISTS before
   // allocation preparation. Concurrent insertion remains subject to uniqueness
@@ -2627,7 +2707,7 @@ message VpcCreationRequest {
   optional common.NVLinkLogicalPartitionId default_nvlink_logical_partition_id = 14;
 
 
-  // Desired VNI for this VPC. If the VNI is not provided, NICo will
+  // Desired VNI for this VPC. If the VNI is not provided, Carbide will
   // auto-allocate one.
   // The requested VNI must be available in a resource-pool range that is not
   // marked for auto-assignment; otherwise, the request will be rejected.
@@ -2675,9 +2755,9 @@ enum VpcVirtualizationType {
   FNN = 5;
   // FLAT is for VPCs whose tenant instances live directly on the underlay
   // (zero-DPU hosts, or hosts with their DPU in NIC mode). Their interfaces
-  // are bound to `HostInband` network segments rather than a NICo-managed
+  // are bound to `HostInband` network segments rather than a Carbide-managed
   // overlay. Flat VPCs are still real tenant VPCs with a VNI and NSGs, but
-  // NICo doesn't drive their data plane -- routing and ACL enforcement
+  // Carbide doesn't drive their data plane -- routing and ACL enforcement
   // between Flat VPCs and other VPCs is the network operator's
   // responsibility.
   FLAT = 6;
@@ -2686,7 +2766,7 @@ enum VpcVirtualizationType {
 message VpcUpdateRequest {
   common.VpcId id = 1;
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current version on the NICo Site.
+  // is equivalent to the current version on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -2696,7 +2776,7 @@ message VpcUpdateRequest {
   // a `message VpcConfig/VpcSettings`. However I don't feel like this would add
   // a lot for primitive types like Vpc.
 
-  string name = 3; // Removed in v0.9.x and above, retained here for backwards compatibility
+  reserved 3; // was string name, replaced with metadata.name
   reserved 4; // was tenantOrganizationId
   reserved 5; // was tenantKeysetId
 
@@ -2732,7 +2812,7 @@ message VpcUpdateVirtualizationRequest {
   common.VpcId id = 1;
 
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current version on the NICo Site.
+  // is equivalent to the current version on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -2757,6 +2837,7 @@ message VpcDeletionResult {
 }
 
 message VpcList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated Vpc vpcs = 1;
 }
 
@@ -2773,9 +2854,10 @@ enum PrefixMatchType {
 }
 
 message VpcPrefix {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.VpcPrefixId id = 1;
   string prefix = 2; // Deprecated, use config instead
-  string name = 3; // Removed in v0.9.x and above, retained here for backwards compatibility
+  reserved 3; // was string name, replaced with metadata instead
   common.VpcId vpc_id = 4;
   reserved 5; // tenant_prefix_id
   uint32 total_31_segments = 6; // Deprecated, use status instead
@@ -2789,11 +2871,13 @@ message VpcPrefix {
 }
 
 message VpcPrefixConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // IPv4 or IPv6 prefix in CIDR notation
   string prefix = 1;
 }
 
 message VpcPrefixStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   uint32 total_31_segments = 1;
   uint32 available_31_segments = 2;
   // Total interface prefixes this VPC prefix can provide. IPv4 uses /31;
@@ -2815,7 +2899,7 @@ message VpcPrefixCreationRequest {
   optional common.VpcPrefixId id = 1;
   // IPv4 or IPv6 prefix in CIDR notation
   string prefix = 2; // Deprecated, use config instead
-  string name = 3; // Removed in v0.9.x and above, retained here for backwards compatibility
+  reserved 3; // was string name, replaced with metadata
   common.VpcId vpc_id = 4;
   reserved 5; // tenant_prefix_id
   VpcPrefixConfig config = 6;
@@ -2860,7 +2944,7 @@ message VpcPrefixUpdateRequest {
   // 2. It is not larger than its containing site prefix.
   // 3. It contains all of its associated network segment prefixes.
   optional string prefix = 2; // Deprecated, use config instead
-  optional string name = 3; // Removed in v0.9.x and above, retained here for backwards compatibility
+  reserved 3;  // was string name, replaced metadata
   VpcPrefixConfig config = 4;
   Metadata metadata = 5;
 }
@@ -2873,11 +2957,13 @@ message VpcPrefixDeletionResult {
 }
 
 message VpcPrefixStateHistoriesRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.VpcPrefixId vpc_prefix_ids = 1;
 }
 
 // A peering remains discoverable until affected DPUs acknowledge its removal.
 message VpcPeering {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.VpcPeeringId id = 1;
   common.VpcId vpc_id = 2;
   common.VpcId peer_vpc_id = 3;
@@ -2901,6 +2987,7 @@ message VpcPeeringIdList {
 }
 
 message VpcPeeringList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated VpcPeering vpc_peerings = 1;
 }
 
@@ -2971,7 +3058,7 @@ enum TenantState {
   // Host or DPU firmware updates
   UPDATING = 8;
 
-  // Something Wrong happened at nico. Check logs for more info.
+  // Something Wrong happened at carbide. Check logs for more info.
   INVALID = 9;
   // Instance is undergoing online repair (health override active).
   REPAIRING = 10;
@@ -2979,13 +3066,14 @@ enum TenantState {
 
 // Describe the desired configuration of an IBPartition
 message IBPartitionConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Deprecated: use Metadata instead  - the name of IBPartition.
   string name = 1;
   // The ID of tenant that IBPartition belong to
   string tenantOrganizationId = 2; // protolint:disable:this FIELD_NAMES_LOWER_SNAKE_CASE
 
   // Desired PKEY for this IB partition (in hexidecimal format, e.g.: 0x76b).
-  // If the PKEY is not provided, NICo will auto-allocate one.
+  // If the PKEY is not provided, Carbide will auto-allocate one.
   // The requested PKEY must be available in a resource-pool range that is not
   // marked for auto-assignment; otherwise, the request will be rejected.
   optional string pkey = 3;
@@ -2993,6 +3081,7 @@ message IBPartitionConfig {
 
 // Describe the status and applied configuration of an IBPartition
 message IBPartitionStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Provisioning state of this partition
   TenantState state = 1;
   // The result of last state controller run - its outcome and an optional reason for that outcome
@@ -3016,6 +3105,7 @@ message IBPartitionStatus {
 
 // Describe an Infiniband based Partition configuration and status
 message IBPartition {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.IBPartitionId id = 1;
 
   IBPartitionConfig config = 2;
@@ -3027,14 +3117,15 @@ message IBPartition {
 }
 
 message IBPartitionList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated IBPartition ib_partitions = 1;
 }
 
 message IBPartitionCreationRequest {
   IBPartitionConfig config = 1;
-  // Desired ID for this Partition. If the ID is not provided, NICo will generate
+  // Desired ID for this Partition. If the ID is not provided, Forge will generate
   // a random ID.
-  // The Partition ID must be unique within the NICo site.
+  // The Partition ID must be unique within the Forge site.
   optional common.IBPartitionId id = 2;
 
   Metadata metadata = 3;
@@ -3069,11 +3160,13 @@ message IBPartitionsByIdsRequest {
 }
 
 message IBPartitionIdList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.IBPartitionId ib_partition_ids = 1;
 }
 
 // Describe the desired configuration of a PowerShelf
 message PowerShelfConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The name of PowerShelf.
   string name = 1;
   // Power capacity in watts
@@ -3085,6 +3178,7 @@ message PowerShelfConfig {
 
 // Describe the status and applied configuration of a PowerShelf
 message PowerShelfStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The result of last state controller run - its outcome and an optional reason for that outcome
   // deprecated: Use lifecycle field
   optional ControllerStateReason state_reason = 1;
@@ -3118,6 +3212,7 @@ message PowerShelfStatus {
 
 // Describe a PowerShelf configuration and status
 message PowerShelf {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.PowerShelfId id = 1;
 
   PowerShelfConfig config = 2;
@@ -3149,14 +3244,15 @@ message PowerShelf {
 }
 
 message PowerShelfList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated PowerShelf power_shelves = 1;
 }
 
 message PowerShelfCreationRequest {
   PowerShelfConfig config = 1;
-  // Desired ID for this PowerShelf. If the ID is not provided, NICo will generate
+  // Desired ID for this PowerShelf. If the ID is not provided, Forge will generate
   // a random ID.
-  // The PowerShelf ID must be unique within the NICo site.
+  // The PowerShelf ID must be unique within the Forge site.
   optional common.PowerShelfId id = 2;
 }
 
@@ -3249,6 +3345,7 @@ message PowerShelvesByIdsRequest {
 }
 
 message ExpectedPowerShelf {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string bmc_mac_address = 1;
   string bmc_username = 2;
   string bmc_password = 3;
@@ -3268,16 +3365,6 @@ message ExpectedPowerShelf {
   // When true, site-explorer skips BMC password rotation and stores the
   // factory-default credentials in Vault as-is.
   optional bool bmc_retain_credentials = 9;
-
-  // WARNING: Following fields are not present in Core, but added directly in REST snapshot
-  optional string name = 21;
-  optional string manufacturer = 22;
-  optional string model = 23;
-  optional string description = 24;
-  optional string firmware_version = 25;
-  optional int32 slot_id = 26;
-  optional int32 tray_idx = 27;
-  optional int32 host_id = 28;
 }
 
 message ExpectedPowerShelfRequest {
@@ -3288,6 +3375,7 @@ message ExpectedPowerShelfRequest {
 }
 
 message ExpectedPowerShelfList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ExpectedPowerShelf expected_power_shelves = 1;
 }
 
@@ -3306,6 +3394,7 @@ message LinkedExpectedPowerShelf {
 
 // Describe the desired configuration of a Switch
 message SwitchConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The name of Switch.
   string name = 1;
   bool enable_nmxc = 2;
@@ -3315,6 +3404,7 @@ message SwitchConfig {
 
 // Describe the desired configuration of Fabric Manager
 message FabricManagerConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   map<string, string> config_map = 1;
 }
 
@@ -3326,6 +3416,7 @@ enum FabricManagerState {
 }
 
 message FabricManagerStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   FabricManagerState fabric_manager_state = 1;
   optional string addition_info = 2;
   optional string reason = 3;
@@ -3334,6 +3425,7 @@ message FabricManagerStatus {
 
 // Describe the status and applied configuration of a Switch
 message SwitchStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The result of last state controller run - its outcome and an optional reason for that outcome
   // deprecated: Use lifecycle field
   optional ControllerStateReason state_reason = 1;
@@ -3367,12 +3459,14 @@ message SwitchStatus {
 }
 
 message PlacementInRack {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional int32 slot_number = 1;
   optional int32 tray_index = 2;
 }
 
 // Describe a Switch configuration and status
 message Switch {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.SwitchId id = 1;
 
   SwitchConfig config = 2;
@@ -3409,14 +3503,15 @@ message Switch {
 }
 
 message SwitchList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated Switch switches = 1;
 }
 
 message SwitchCreationRequest {
   SwitchConfig config = 1;
-  // Desired ID for this Switch. If the ID is not provided, NICo will generate
+  // Desired ID for this Switch. If the ID is not provided, Forge will generate
   // a random ID.
-  // The Switch ID must be unique within the NICo site.
+  // The Switch ID must be unique within the Forge site.
   optional common.UUID id = 2;
 
   optional PlacementInRack placement_in_rack = 3;
@@ -3438,6 +3533,7 @@ message DecommissionSwitchResponse {
 
 // The state that a object/resource had at a certain point in time
 message StateHistoryRecord {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string state = 1;
   string version = 2;
   google.protobuf.Timestamp time = 3;
@@ -3499,6 +3595,7 @@ message SwitchesByIdsRequest {
 // A single NVOS ethernet port of a switch. Both ports of a switch reach the
 // same NVOS instance; `is_primary` marks the one (eth0) NICo talks to via RMS.
 message ExpectedNvosInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // MAC address of this NVOS ethernet port.
   string mac_address = 1;
   // Whether NICo treats this as the primary (eth0) NVOS port. Exactly one port
@@ -3508,6 +3605,7 @@ message ExpectedNvosInterface {
 }
 
 message ExpectedSwitch {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string bmc_mac_address = 1;
   string bmc_username = 2;
   string bmc_password = 3;
@@ -3545,16 +3643,6 @@ message ExpectedSwitch {
   // `is_primary` when more than one is present; a single port is primary
   // implicitly. On reads the flags report the current primary.
   repeated ExpectedNvosInterface nvos_interfaces = 14;
-
-  // WARNING: Following fields are not present in Core, but added directly in REST snapshot
-  optional string name = 21;
-  optional string manufacturer = 22;
-  optional string model = 23;
-  optional string description = 24;
-  optional string firmware_version = 25;
-  optional int32 slot_id = 26;
-  optional int32 tray_idx = 27;
-  optional int32 host_id = 28;
 }
 
 message ExpectedSwitchRequest {
@@ -3565,6 +3653,7 @@ message ExpectedSwitchRequest {
 }
 
 message ExpectedSwitchList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ExpectedSwitch expected_switches = 1;
 }
 
@@ -3582,6 +3671,7 @@ message LinkedExpectedSwitch {
 }
 
 message ExpectedRackGroup {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required external identifier, non-blank and at most 128 characters.
   optional common.RackGroupId rack_group_id = 1;
   // External group-level NVLink topology identifier, non-blank and at most 128 characters.
@@ -3599,6 +3689,7 @@ message ExpectedRackGroup {
 }
 
 message ExpectedRackGroupRack {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required non-blank external rack identifier.
   optional common.RackId rack_id = 1;
   // Ordered devices belonging to this rack; may be empty.
@@ -3606,6 +3697,7 @@ message ExpectedRackGroupRack {
 }
 
 message ExpectedRackGroupMember {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Core rack capability spelling: Compute, Switch, or PowerShelf (case-sensitive).
   string type = 1;
   // Non-blank external manufacturer name.
@@ -3624,6 +3716,7 @@ message ExpectedRackGroupRequest {
 }
 
 message ExpectedRackGroupList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ExpectedRackGroup expected_rack_groups = 1;
 }
 
@@ -3644,6 +3737,7 @@ message ExpectedRackGroupsByIdsRequest {
 }
 
 message ExpectedRack {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The rack identifier. Same rack_id referenced by expected machines, switches, and power shelves.
   optional common.RackId rack_id = 1;
   // Output: configured profile derived on creation from the matching group's topology and this rack's manufacturers.
@@ -3663,6 +3757,7 @@ message ExpectedRackRequest {
 }
 
 message ExpectedRackList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ExpectedRack expected_racks = 1;
 }
 
@@ -3695,6 +3790,7 @@ enum NetworkSegmentFlag {
 }
 
 message NetworkSegmentConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.VpcId vpc_id = 1;
 
   optional common.DomainId subdomain_id = 2;
@@ -3713,6 +3809,7 @@ message NetworkSegmentConfig {
 }
 
 message NetworkSegmentStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Derived from can_stretch; not accepted as user input.
   repeated NetworkSegmentFlag flags = 1;
 
@@ -3724,6 +3821,7 @@ message NetworkSegmentStatus {
 }
 
 message NetworkSegment {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.NetworkSegmentId id = 1;
 
   reserved 2;  // was: common.VpcId vpc_id, replaced with config.vpc_id
@@ -3775,9 +3873,9 @@ message NetworkSegmentCreationRequest {
 
   NetworkSegmentType segment_type = 7;
 
-  // Desired ID for this Network Segment. If the ID is not provided, NICo will generate
+  // Desired ID for this Network Segment. If the ID is not provided, Forge will generate
   // a random ID.
-  // The Network Segment ID must be unique within the NICo site.
+  // The Network Segment ID must be unique within the Forge site.
   optional common.NetworkSegmentId id = 8;
 
   // Allows NICo to infer modified EUI-64 SLAAC addresses for clients making
@@ -3793,6 +3891,7 @@ message NetworkSegmentDeletionRequest {
 }
 
 message AttachNetworkSegmentToVpcRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.NetworkSegmentId network_segment_id = 1;
   common.VpcId vpc_id = 2;
   bool allow_replace = 3;
@@ -3826,6 +3925,7 @@ message NetworkSegmentsByIdsRequest {
 }
 
 message NetworkPrefix {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.NetworkPrefixId id = 1;
   string prefix = 2;
   optional string gateway = 3;
@@ -3853,6 +3953,7 @@ message NetworkPrefix {
 }
 
 message MachineState {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string state = 1;
 }
 
@@ -3868,13 +3969,13 @@ message InstancePowerRequest {
   // Whether the `ipxe_script` script that had been provided during instance creation
   // should be executed again during the next reboot.
   //
-  // If the flag is set to `false` or not specified, NICo will only provide the
+  // If the flag is set to `false` or not specified, Forge will only provide the
   // `ipxe_script` script on the first boot attempt. For every subsequent boot,
   // the instance will use the default boot action - which is usually to boot from
   // the hard drive.
   //
   // If the `always_boot_with_ipxe` flag is set during instance creation,
-  // NICo will also provide the `ipxe_script` script on every reboot. Thereby the
+  // Forge will also provide the `ipxe_script` script on every reboot. Thereby the
   // `always_boot_with_ipxe` takes precedence over `boot_with_custom_ipxe`.
   bool boot_with_custom_ipxe = 3;
 
@@ -3925,15 +4026,21 @@ message InstancePowerResult {
 }
 
 message InstanceList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated Instance instances = 1;
 }
 
 message Label {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string key = 1;
   optional string value = 2;
 }
 
 message Metadata {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "Eq";
   string name = 1;
   string description = 2;
   repeated Label labels = 3;
@@ -3957,18 +4064,19 @@ message InstancesByIdsRequest {
 }
 
 message InstanceAllocationRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The Machine on top of which we create an Instance
   // If we go towards "we already have instances model", this would become more of a
   // AssignInstanceToTenant request, and the ID would be the instance_id
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
 
 
   // Desired configuration for the allocated instance
   InstanceConfig config = 2;
 
-  // Desired ID for this Instance. If the ID is not provided, NICo will generate
+  // Desired ID for this Instance. If the ID is not provided, Forge will generate
   // a random ID.
-  // The Instance ID must be unique within the NICo site.
+  // The Instance ID must be unique within the Forge site.
   optional common.InstanceId instance_id = 3;
 
   // The expected InstanceTypeId of the machine associated
@@ -4017,12 +4125,16 @@ message BatchInstanceAllocationResponse {
 // Can be used to replace variables in iPXE templates or add parameters to kernel command line
 // Some are "well known" like 'console', others can be custom defined by users
 message IpxeTemplateParameter {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;   // Name of the parameter (used as variable in template)
   string value = 2;  // Value of the parameter
 }
 
 // Artifact cache strategy
 enum IpxeTemplateArtifactCacheStrategy {
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   CACHE_AS_NEEDED = 0;   // Download and cache artifact locally if possible
   LOCAL_ONLY = 1;        // Artifact URL provided is only usable locally: site specific, no caching applicable.
   CACHED_ONLY = 2;       // Artifact URL must be cached locally or is unusable
@@ -4032,38 +4144,43 @@ enum IpxeTemplateArtifactCacheStrategy {
 // Remote artifact to be cached locally before booting
 // Examples: kernel, initrd, rootfs, qcow-imager.efi, OS image, ...
 message IpxeTemplateArtifact {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;                          // Name of the artifact (can be used as variable in template)
   string url = 2;                           // Original URL for the artifact
   optional string sha = 3;                  // Optional SHA256 checksum for the artifact
   optional string auth_type = 4;            // Auth type: "None", "Basic", "Bearer"
   optional string auth_token = 5;           // Optional auth token for the artifact
   IpxeTemplateArtifactCacheStrategy cache_strategy = 6; // How to handle caching for this artifact
-  optional string cached_url = 7;           // Local cached URL, set by nico-core on successful download. If present overrides 'url' at boot time.
+  optional string cached_url = 7;           // Local cached URL, set by carbide-core on successful download. If present overrides 'url' at boot time.
 }
 
 // Visibility for iPXE script templates.
 enum IpxeTemplateVisibility {
-  INTERNAL = 0;  // NICo-core usage only
+  INTERNAL = 0;  // Carbide-core usage only
   PUBLIC = 1;    // Usable by tenant
 }
 
 // Template management messages
 message IpxeTemplate {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;
   string template = 2;
   repeated string required_params = 3;  // Error if these params are not provided or empty
   string description = 4;
-  repeated string reserved_params = 5;  // Reserved for nico-core to provide at render time
+  repeated string reserved_params = 5;  // Reserved for carbide-core to provide at render time
   repeated string required_artifacts = 6;  // Error if these artifacts are not provided or empty
   reserved 7;  // formerly `IpxeTemplateScope scope`; renamed to `visibility` and moved to 9
   reserved "scope";  // old field name; do not reuse
   common.IpxeTemplateId id = 8;  // Stable UUID, hardcoded in templates.yaml; consistent across all sites
-  IpxeTemplateVisibility visibility = 9;  // INTERNAL = nico-core only, PUBLIC = tenant-usable
+  IpxeTemplateVisibility visibility = 9;  // INTERNAL = carbide-core only, PUBLIC = tenant-usable
 }
 
 // Tenant related configuration that is set once the instance is allocated
 // by a tenant
 message TenantConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Identifies the tenant that uses this instance
   string tenant_organization_id = 1;
 
@@ -4079,6 +4196,8 @@ message TenantConfig {
 }
 
 message InstanceOperatingSystemConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Contains the operating system definition based on the variant of operating system
   oneof variant {
     InlineIpxe ipxe = 1;
@@ -4103,7 +4222,7 @@ message InstanceOperatingSystemConfig {
   // instructions for installing on a local disk, the installation would be repeated
   // on the reboot.
   //
-  // If the flag is set to `false` or not specified, NICo will only provide
+  // If the flag is set to `false` or not specified, Forge will only provide
   // iPXE instructions that are defined by the OS definition on the first boot attempt.
   // For every subsequent boot, the instance will use the default boot action - which
   // is usually to boot from the hard drive.
@@ -4119,11 +4238,15 @@ message InstanceOperatingSystemConfig {
 
 // Boots from the boot URL of a tenant's DHCP option set.
 message ExternalBoot {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The set must belong to the instance's tenant and have a boot URL.
   common.DhcpOptionSetId dhcp_option_set_id = 1;
 }
 
 message InlineIpxe {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The iPXE script which is booted into
   string ipxe_script = 1;
   // Optional user-data that is associated with the iPXE script
@@ -4133,6 +4256,7 @@ message InlineIpxe {
 
 // Desired configuration for an instance
 message InstanceConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Tenant related configuration.
   // This field can be absent if the instance has not yet been allocated by
   // a tenant. On assignment, the config changes once. Due to the one-time
@@ -4178,6 +4302,7 @@ message InstanceConfig {
 
 // Desired network configuration for an instance
 message InstanceNetworkConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Configures how instance network interfaces are set up.
   // Mutually exclusive with `auto`: when `auto` is true, this
   // MUST be empty, When `auto` is false, this lists the explicit
@@ -4206,6 +4331,7 @@ message InstanceNetworkConfig {
 }
 
 message InstanceNetworkAutoConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // For Flat zero-DPU deployments, multiple VPCs may share the same
   // HostInband network segment, so VPC ownership is carried by the
   // instance address rather than by the segment.
@@ -4214,11 +4340,14 @@ message InstanceNetworkAutoConfig {
 
 // Desired infiniband configuration for an instance
 message InstanceInfinibandConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Configures how instance infiniband interfaces are set up
   repeated InstanceIBInterfaceConfig ib_interfaces = 1;
 }
 
 message InstanceDpuExtensionServiceConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string service_id = 1;
   string version = 2;
   // VPCs selected positionally for the service's registered interface requirements.
@@ -4239,6 +4368,7 @@ message InstanceDpuExtensionServiceConfig {
 
 // Extension services configuration for an instance
 message InstanceDpuExtensionServicesConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Removing an existing entry begins asynchronous termination. Re-adding the same
   // (`service_id`, `version`) returns `FAILED_PRECONDITION` while that attachment retains
   // service interfaces, even when `service_vpc_ids` is empty. Endpoint-free attachments,
@@ -4248,11 +4378,15 @@ message InstanceDpuExtensionServicesConfig {
 
 // Desired nvlink configuration for an instance
 message InstanceNVLinkConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Configures how instance nvlink gpus are set up
   repeated InstanceNVLinkGpuConfig gpu_configs = 1;
 }
 
 message InstanceSpxConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated InstanceSpxAttachment spx_attachments = 1;
 }
 
@@ -4265,15 +4399,21 @@ enum SpxAttachmentType {
 }
 
 message SpxAttachmentVf {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   uint32 vf_index = 1;
 }
 
 message SpxAttachmentOvs {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string bridge_name = 1;
   optional string ovn_network_name = 2;
 }
 
 message InstanceSpxAttachment {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string device = 1;
   uint32 device_instance = 2;
   common.SpxPartitionId spx_partition_id = 3;
@@ -4289,14 +4429,14 @@ message InstanceSpxAttachment {
 // to make sure the new settings are consistent and old interfaces that should not be
 // touched are listed here again.
 // A change in any entry of `InstanceNetworkConfig::interface_configs` can be interpreted by
-// NICo as deleting the old interface and replacing it with a new interface.
+// Forge as deleting the old interface and replacing it with a new interface.
 // Note: This is commented because we will not immediately implement the method
 // message InstanceNetworkConfigUpdateRequest {
 //   // The ID of the instance that should get an updated networking configuration
 //   common.InstanceId instance_id = 1;
 
 //   // If the field here is set, the update will only be applied if the version
-//   // is equivalent to the current network config version on the NICo Site.
+//   // is equivalent to the current network config version on the Forge Site.
 //   // If a concurrent update changed the site configuration, the API will return
 //   // a `ConcurrentModificationError`.
 //   optional string if_version_match = 2;
@@ -4311,7 +4451,7 @@ message InstanceOperatingSystemUpdateRequest {
   common.InstanceId instance_id = 1;
 
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current instance config version on the NICo Site.
+  // is equivalent to the current instance config version on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -4328,7 +4468,7 @@ message InstanceConfigUpdateRequest {
   common.InstanceId instance_id = 1;
 
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current instance config version on the NICo Site.
+  // is equivalent to the current instance config version on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -4348,12 +4488,13 @@ message InstanceConfigUpdateRequest {
 
 // Current status of an instance
 message InstanceStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Status that is related to the tenant of the instance.
   // In case no tenant has been assigned to this instance, the field would be absent.
   optional InstanceTenantStatus tenant = 1;
 
   // Note: There will be a separate state for the states
-  // that are only important for the site admin and nico team.
+  // that are only important for the site admin and forge team.
   // That state is at the moment defined on `message Machine`, but might
   // be carried over. It's outside of the scope of this change.
 
@@ -4382,11 +4523,13 @@ message InstanceStatus {
 }
 
 message InstanceSpxStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated InstanceSpxAttachmentStatus attachment_statuses = 1;
   SyncState configs_synced = 101;
 }
 
 message InstanceSpxAttachmentStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string mac_addr = 1;
   uint32 virtual_function_id = 2;
   optional string ip_address = 3;
@@ -4396,6 +4539,7 @@ message InstanceSpxAttachmentStatus {
 
 // State of the networking subsystem of an instance
 message InstanceNetworkStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Status for each configured interface
   //
   // For non-auto configs: each entry in this status array maps to its
@@ -4406,7 +4550,7 @@ message InstanceNetworkStatus {
   // For auto configs (`InstanceNetworkConfig.auto = true`): the config-side
   // `interfaces` is always empty on the wire (it's preserved verbatim from
   // the request), so this status array stands alone and describes the
-  // interfaces NICo resolved from the host's HostInband segments. There
+  // interfaces Carbide resolved from the host's HostInband segments. There
   // is no positional relationship to consult on the config side.
   repeated InstanceInterfaceStatus interfaces = 1;
 
@@ -4420,17 +4564,18 @@ message InstanceNetworkStatus {
   //   is exactly the same version as the version the user desires.
   //
   // Note for the implementation: We need to monitor all these config versions
-  // on the feedback path from DPU to nico in order to know whether the
+  // on the feedback path from DPU to carbide in order to know whether the
   // changes have indeed taken effect.
   // TODO: Do we also want to show all applied versions here, or just track them
   // internally? Probably not help for for tenants at all - but it could be helpful
-  // for the NICo operating team to debug settings that to do do not go in-sync
+  // for the Forge operating team to debug settings that to do do not go in-sync
   // without having to attach to the database.
   SyncState configs_synced = 101;
 }
 
 // State of the infiniband subsystem of an instance
 message InstanceInfinibandStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Status for each configured interface
   //
   // Each entry in this status array maps to its corresponding entry in the
@@ -4445,19 +4590,22 @@ message InstanceInfinibandStatus {
   //
   // TODO: Do we also want to show all applied versions here, or just track them
   // internally? Probably not help for for tenants at all - but it could be helpful
-  // for the NICo operating team to debug settings that to do do not go in-sync
+  // for the Forge operating team to debug settings that to do do not go in-sync
   // without having to attach to the database.
   SyncState configs_synced = 101;
 }
 
 message DpuExtensionServiceStatus {
-  common.MachineId dpu_machine_id = 1;
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  common.MachineId dpu_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   DpuExtensionServiceDeploymentStatus status = 2;
   optional string error_message = 3;
   repeated DpuExtensionServiceComponent components = 4;
 }
 
 message InstanceDpuExtensionServiceStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string service_id = 1;
   string version = 2;
   DpuExtensionServiceDeploymentStatus deployment_status = 3;
@@ -4472,11 +4620,13 @@ message InstanceDpuExtensionServiceStatus {
 
 // Status of extension services subsystem of an instance
 message InstanceDpuExtensionServicesStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated InstanceDpuExtensionServiceStatus dpu_extension_services = 1;
   SyncState configs_synced = 101;
 }
 
 message InstanceNVLinkStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated InstanceNVLinkGpuStatus gpu_statuses = 1;
   SyncState configs_synced = 101;
 }
@@ -4484,10 +4634,11 @@ message InstanceNVLinkStatus {
 // Contains all information about an actively running instance
 // This entails both the instance configuration, as well as the current state of the instance
 message Instance {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Instance ID
   common.InstanceId id = 1;
   // The ID of the host machine which is utilized for this Instance (host_machine_id)
-  common.MachineId machine_id = 2;
+  common.MachineId machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   Metadata metadata = 3;
 
   // The InstanceTypeId associated with the Instance.
@@ -4522,7 +4673,7 @@ message Instance {
   // updated in between.
   //
   // This version field versions all instance data except networking configurations.
-  // In a future version of NICo we might however remove the separate network
+  // In a future version of Forge we might however remove the separate network
   // configuration versioning.
   string config_version = 203;
   // todo: not sure if we need a storage specific config version or we can use
@@ -4538,6 +4689,7 @@ message Instance {
 }
 
 message InstanceUpdateStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   enum Module {
     Dpu = 0;
   }
@@ -4551,6 +4703,7 @@ message InstanceUpdateStatus {
 
 // The configuration that a customer desires for an instances network interface
 message InstanceInterfaceConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Whether the user wants to create a physical or virtual function
   InterfaceFunctionType function_type = 1;
 
@@ -4560,7 +4713,7 @@ message InstanceInterfaceConfig {
   // Cloud can send prefix id as well.
   oneof network_details {
     common.NetworkSegmentId segment_id = 5;
-    // In case of vpc_prefix_id, nico should allocate a network segment
+    // In case of vpc_prefix_id, carbide should allocate a network segment
     // and continue IP allocation. This field is address-family agnostic —
     // it can be an IPv4 or IPv6 VPC prefix.
     common.VpcPrefixId vpc_prefix_id = 6;
@@ -4586,7 +4739,7 @@ message InstanceInterfaceConfig {
   // Device Instance 0 represents the primary device
   // All non-primary devices are sorted by slot number
   //
-  // NICo will the above strategy to achieve deterministic device selection
+  // Forge will the above strategy to achieve deterministic device selection
   // via `device_instance`.
   uint32 device_instance = 8;
 
@@ -4611,6 +4764,7 @@ message InstanceInterfaceConfig {
 
 // Automatic VPC-backed network selection for one instance interface.
 message InstanceInterfaceVpcSelection {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The single logical VPC this interface belongs to.
   common.VpcId vpc_id = 1;
   // The address families Core must allocate. Unspecified is invalid.
@@ -4631,6 +4785,8 @@ enum InstanceInterfaceIpFamilyMode {
 
 // IPv6 configuration for a dual-stack instance interface.
 message InstanceInterfaceIpv6Config {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // The IPv6 VPC prefix to allocate from. The primary vpc_prefix_id creates
   // the segment, and this prefix is added to it.
   common.VpcPrefixId vpc_prefix_id = 1;
@@ -4640,6 +4796,7 @@ message InstanceInterfaceIpv6Config {
 
 // Routing-profile options API callers may narrow on an instance interface.
 message InstanceInterfaceRoutingProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // IP prefixes this interface is allowed to announce as anycast routes.
   // Every entry must be contained by an allowed_anycast_prefixes entry on the
   // owning VPC's routing profile.
@@ -4648,6 +4805,8 @@ message InstanceInterfaceRoutingProfile {
 
 // The configuration that a customer desires for an instances IB interface
 message InstanceIBInterfaceConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The name of the device that gets configured
   string device = 1;
 
@@ -4660,7 +4819,7 @@ message InstanceIBInterfaceConfig {
   // fabric - are available, this selects the device among these.
   // `device_instance == 1` selects the 2nd device of a certain type.
   //
-  // NICo will internally order devices of the same type by PCI slot in order
+  // Forge will internally order devices of the same type by PCI slot in order
   // to achieve deterministic device selection via `device_instance`.
   uint32 device_instance = 4;
 
@@ -4681,12 +4840,14 @@ message InstanceIBInterfaceConfig {
 
 // VPC prefixes Core resolved for an instance interface, keyed by family.
 message InstanceInterfaceResolvedVpcPrefixes {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional common.VpcPrefixId ipv4_vpc_prefix_id = 1;
   optional common.VpcPrefixId ipv6_vpc_prefix_id = 2;
 }
 
 // The actual status of a single network interface of an instance
 message InstanceInterfaceStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // If the interface is defined as a virtual function (associated
   // `InstanceInterfaceConfig.function_type == InterfaceFunctionType::VIRTUAL_FUNCTION`,
   // then this value is set and specifies the virtual function ID that is configured
@@ -4726,17 +4887,23 @@ message InstanceInterfaceStatus {
 
   // Prefixes resolved from explicit selections or automatic VPC intent.
   optional InstanceInterfaceResolvedVpcPrefixes resolved_vpc_prefixes = 9;
+
+  // The DPU that serves this interface, once NICo has resolved it from the
+  // interface's device locator (or the primary DPU when no device is set).
+  // Unset while the interface configuration is not yet synchronized.
+  optional common.MachineId dpu_machine_id = 10 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
 }
 
 // The actual status of a single IB interface of an instance
 message InstanceIBInterfaceStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The GUID of the hardware device that this interface is attached to
   optional string pf_guid = 1;
 
   // The GUID which has been assigned to this interface
   // In case the interface is a PF interface, the GUID will be equivalent to
   // `pf_guid` - which is the GUID that is stored on the hardware device.
-  // For a VF interface, this is a GUID that has been allocated by NICo in order
+  // For a VF interface, this is a GUID that has been allocated by Forge in order
   // be used for the VF.
   // Tenants have to configure the VF device on their instances to use this GUID.
   optional string guid = 2;
@@ -4747,12 +4914,13 @@ message InstanceIBInterfaceStatus {
   // The list of IP addresses that had been assigned to this interface,
   // based on the requested partition.
   // The list will be empty if interface configuration hasn't been completed or IPoIB disabled
-  // TODO: This is for future use - once once NICo supports IP over IB
+  // TODO: This is for future use - once once Forge supports IP over IB
   // repeated string addresses = 21;
 }
 
 // The actual status of a single gpu of an instance
 message InstanceNVLinkGpuStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   /// fabric guid of this GPU
   optional string gpu_guid = 1;
 
@@ -4766,6 +4934,8 @@ message InstanceNVLinkGpuStatus {
 
 // The configuration that a customer desires for an instances NVLink GPUs
 message InstanceNVLinkGpuConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   uint32 device_instance = 1;
 
   // logical partition gpu is part of
@@ -4773,10 +4943,12 @@ message InstanceNVLinkGpuConfig {
 }
 
 message InstancePhoneHomeLastContactRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.InstanceId instance_id = 1;
 }
 
 message InstancePhoneHomeLastContactResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   google.protobuf.Timestamp timestamp = 1;
 }
 
@@ -4971,6 +5143,7 @@ message TenantSearchFilter {
 }
 
 message TenantList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated Tenant tenants= 1;
 }
 
@@ -4979,10 +5152,12 @@ message TenantOrganizationIdList {
 }
 
 message InterfaceList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineInterface interfaces = 1;
 }
 
 message MachineList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated Machine machines = 1;
 }
 
@@ -5063,6 +5238,8 @@ enum MachineType {
 // BMC connection details and observed versions. Machine.bmc_info is deprecated
 // in favor of BmcEndpoint and BmcStatus.
 message BmcInfo {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   optional string ip = 1;
   optional string mac = 2;
   optional string version = 3;
@@ -5073,6 +5250,8 @@ message BmcInfo {
 
 // Connection details for a BMC. Unknown values are omitted.
 message BmcEndpoint {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // IPv4 or IPv6 address of the BMC.
   optional string ip = 1;
   // MAC address of the BMC network interface.
@@ -5085,6 +5264,8 @@ message BmcEndpoint {
 
 // Observed BMC versions. Unknown values are omitted.
 message BmcStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // BMC version reported during discovery.
   optional string version = 2;
   // BMC firmware version, which can change after a firmware update.
@@ -5092,12 +5273,14 @@ message BmcStatus {
 }
 
 message SwitchNvosInfo {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string ip = 1;
   optional string mac = 2;
   optional uint32 port = 3;
 }
 
 message MachineConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Maintenance annotation set by the operator.
   optional string maintenance_reference = 1;
   optional google.protobuf.Timestamp maintenance_start_time = 2;
@@ -5131,12 +5314,13 @@ message MachineConfig {
 }
 
 message MachineStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineInterface interfaces = 1;
   optional machine_discovery.DiscoveryInfo discovery_info = 2;
   google.protobuf.Timestamp last_reboot_time = 3;
   google.protobuf.Timestamp last_observation_time = 4;
-  optional common.MachineId associated_host_machine_id = 5;
-  repeated common.MachineId associated_dpu_machine_ids = 6;
+  optional common.MachineId associated_host_machine_id = 5 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
+  repeated common.MachineId associated_dpu_machine_ids = 6 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   optional google.protobuf.Timestamp last_reboot_requested_time = 7;
   optional string last_reboot_requested_mode = 8;
   optional string dpu_agent_version = 9;
@@ -5171,7 +5355,8 @@ message MachineStatus {
 }
 
 message Machine {
-  // Uniquely identifies a NICo machine.
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Uniquely identifies a Forge machine.
   // The value of this field is globally unique.
   common.MachineId id = 1;
 
@@ -5238,7 +5423,7 @@ message Machine {
   reserved 20; /* previously: optional common.MachineId associated_dpu_machine_id = 20; */
 
   // Hardware inventory (NIC firmware, etc.). Discovered at ingestion time; not operator-mutable.
-  optional MachineComponentInventory inventory = 21;
+  optional MachineInventory inventory = 21;
   reserved 22; // Was: google.protobuf.Timestamp last_reboot_requested_time = 22;
   reserved 23; // Was: optional string last_reboot_requested_mode = 23;
   reserved 24; // Was: optional string dpu_agent_version = 24;
@@ -5284,11 +5469,15 @@ message Machine {
 }
 
 message DpfMachineState {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   bool enabled = 1;
   bool used_for_ingestion = 2;
 }
 
 message InstanceNetworkRestrictions {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Describes how instances machine can connect to network segments. See [`NetworkSegmentMembershipType`] for details.
   InstanceNetworkSegmentMembershipType network_segment_membership_type = 1;
   // If network_segment_membership_type is `STATIC`, this spells out what network segment ID's are available on the
@@ -5302,7 +5491,7 @@ message InstanceNetworkRestrictions {
 //
 // - `TENANT_CONFIGURABLE` means tenants can specify what network segments they want to make available to instances on this host.
 // - `STATIC` means the machine's in-band network interfaces have direct access to their network segments, and cannot be
-// configured at changed by nico (ie. their VLAN membership is configured in a switch somewhere, etc.)
+// configured at changed by carbide (ie. their VLAN membership is configured in a switch somewhere, etc.)
 enum InstanceNetworkSegmentMembershipType {
   TENANT_CONFIGURABLE = 0;
   STATIC = 1;
@@ -5314,7 +5503,7 @@ message MachineMetadataUpdateRequest {
   common.MachineId machine_id = 1;
 
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current Machine `version` on the NICo Site.
+  // is equivalent to the current Machine `version` on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -5328,7 +5517,7 @@ message RackMetadataUpdateRequest {
   common.RackId rack_id = 1;
 
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current Rack `version` on the NICo Site.
+  // is equivalent to the current Rack `version` on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -5342,7 +5531,7 @@ message SwitchMetadataUpdateRequest {
   common.SwitchId switch_id = 1;
 
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current Switch `version` on the NICo Site.
+  // is equivalent to the current Switch `version` on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -5356,7 +5545,7 @@ message PowerShelfMetadataUpdateRequest {
   common.PowerShelfId power_shelf_id = 1;
 
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current PowerShelf `version` on the NICo Site.
+  // is equivalent to the current PowerShelf `version` on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional string if_version_match = 2;
@@ -5366,16 +5555,17 @@ message PowerShelfMetadataUpdateRequest {
 }
 
 message DpuAgentInventoryReport {
-  common.MachineId machine_id = 1;
-  MachineComponentInventory inventory = 2;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
+  MachineInventory inventory = 2;
 }
 
-// WARNING: This type conflicts with MachineInventory in inventory.proto and must be renamed to MachineComponentInventory
-message MachineComponentInventory {
+message MachineInventory {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineInventorySoftwareComponent components = 1;
 }
 
 message MachineInventorySoftwareComponent {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;
   string version = 2;
   string url = 3;
@@ -5385,6 +5575,7 @@ message MachineInventorySoftwareComponent {
 // snapshot from an unchanged one and from a machine that could not read its
 // neighbors at all.
 enum LldpReportResult {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   // Explicit zero value so an omitted result cannot read as a fresh snapshot.
   LLDP_REPORT_RESULT_UNSPECIFIED = 0;
   // `interfaces` holds a snapshot that differs from the last one nico-api
@@ -5401,6 +5592,7 @@ enum LldpReportResult {
 
 // One LLDP collection attempt on a machine.
 message LldpReport {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required. LLDP_REPORT_RESULT_UNSPECIFIED will be rejected, so a
   // default-constructed report cannot be mistaken for a fresh snapshot.
   LldpReportResult result = 1;
@@ -5421,6 +5613,7 @@ message LldpNeighborReport {
 }
 
 message InterfaceLldp {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Local NIC MAC address (the machine's own port).
   string mac_address = 1;
   machine_discovery.LldpSwitchData lldp = 2;
@@ -5428,12 +5621,16 @@ message InterfaceLldp {
 
 // Summary of a health report source: its mode and source identifier.
 message HealthSourceOrigin {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   HealthReportApplyMode mode = 1;
   string source = 2;
 }
 
 // Result of last state handler invocation
 message ControllerStateReason {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Return value of last state handler invocation
   ControllerStateOutcome outcome = 1;
   // Message associated with the return value of the last state handler invocation
@@ -5452,11 +5649,15 @@ enum ControllerStateOutcome {
 
 // Location in the Source Code that lead to the specific state handling outcome
 message ControllerStateSourceReference {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string file = 1;
   int32 line = 2;
 }
 
 message StateSla {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // The SLA for the current state
   // This field will be absent if there is no SLA defined for a field
   // A value of 0 (instead of absent) will indicate the `time_in_state` will always
@@ -5470,6 +5671,7 @@ message StateSla {
 
 // The most recent tenant related status
 message InstanceTenantStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The current state of the instance from the point of view of the assigned tenant
   TenantState state = 1;
   // An optional message which can contain details about the state
@@ -5484,11 +5686,13 @@ enum SyncState {
 }
 
 enum MachineArchitecture {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   ARM = 0;
   X86 = 1;
 }
 
 message MachineEvent {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   reserved 1; // previously int64 id = 1;
   reserved 2; // previously common.MachineId machine_id = 2;
 
@@ -5513,8 +5717,9 @@ enum InterfaceType {
 }
 
 message MachineInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineInterfaceId id = 1;
-  optional common.MachineId attached_dpu_machine_id = 2;
+  optional common.MachineId attached_dpu_machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   common.MachineId machine_id = 3;
   common.NetworkSegmentId segment_id = 4;
 
@@ -5541,6 +5746,7 @@ message MachineInterface {
 
 // Infiniband interface status description
 message InfinibandStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The actual/observed state of all InfiniBand interfaces in Machine
   repeated MachineIbInterface ib_interfaces = 1;
   // When the IB status was last observed
@@ -5548,15 +5754,16 @@ message InfinibandStatusObservation {
 }
 
 // Observed state of a single IB interface
-// This is the information that NICo collects from UFM
+// This is the information that Carbide collects from UFM
 message MachineIbInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The GUID of the hardware device that this interface is attached to
   optional string pf_guid = 1;
 
   // The GUID which has been assigned to this interface
   // In case the interface is a PF interface, the GUID will be equivalent to
   // `pf_guid` - which is the GUID that is stored on the hardware device.
-  // For a VF interface, this is a GUID that has been allocated by NICo in order
+  // For a VF interface, this is a GUID that has been allocated by Forge in order
   // be used for the VF.
   // Tenants have to configure the VF device on their instances to use this GUID.
   optional string guid = 2;
@@ -5585,6 +5792,8 @@ message MachineIbInterface {
 }
 
 message DhcpDiscovery {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   string relay_address = 2;
   optional string vendor_string = 3;
@@ -5681,7 +5890,7 @@ message DhcpRecord {
 
   optional string booturl = 11;
 
-  // The last time any underlay or admin DHCP record managed by NICo got invalidated
+  // The last time any underlay or admin DHCP record managed by Forge got invalidated
   optional google.protobuf.Timestamp last_invalidation_time = 12;
 
   // Per site NTP server IPs
@@ -5692,6 +5901,7 @@ message DhcpRecord {
 }
 
 message NetworkSegmentList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated NetworkSegment network_segments = 1;
 }
 
@@ -5701,6 +5911,8 @@ message SSHKeyValidationRequest {
 }
 
 enum UserRoles {
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   USER = 0;
   ADMINISTRATOR = 1;
   OPERATOR = 2;
@@ -5713,10 +5925,12 @@ message SSHKeyValidationResponse {
 }
 
 message GetBmcCredentialsRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_addr = 1;
 }
 
 message GetSwitchNvosCredentialsRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.SwitchId switch_id = 1;
 }
 
@@ -5830,10 +6044,11 @@ enum MachineHardwareInfoUpdateType {
 }
 
 message ManagedHostNetworkConfigRequest {
-  common.MachineId dpu_machine_id = 1;
+  common.MachineId dpu_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
 }
 
 message ManagedHostNetworkConfigResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   reserved 1; // previously is_production_mode
 
   // ASN and DHCP servers are not versioned, they are fixed on process start
@@ -5905,7 +6120,7 @@ message ManagedHostNetworkConfigResponse {
   bool stateful_acls_enabled = 21;
 
   // site-level configured NTP server IPs
-  // If empty, the agent may fall back to resolving nico-ntp.nico for compatibility.
+  // If empty, the agent may fall back to resolving carbide-ntp.forge for compatibility.
   repeated string ntp_servers = 22;
 
   // True when Core authoritatively applied its stored-peering activation
@@ -5935,7 +6150,7 @@ message ManagedHostNetworkConfigResponse {
   // Omission supplies no URL. Preserve configured strings, including empty values.
   optional string nico_pxe_service_url = 26;
 
-  // Enable nico DHCP on HBN.
+  // Enable forge DHCP on HBN.
   // Deprecated: It is always enabled now.
   bool enable_dhcp = 100;
 
@@ -5968,7 +6183,7 @@ message ManagedHostNetworkConfigResponse {
 
   // GNI will import a common route-target for internal
   // tenant routes, reducing the coordination needed
-  // between nico and GNI.  We'll double-tag our
+  // between forge and GNI.  We'll double-tag our
   // internal tenant routes with this tag.
   // This global target is always literal and has `vni_self` false.
   optional common.RouteTarget common_internal_route_target = 109;
@@ -6046,6 +6261,7 @@ message ManagedHostNetworkConfigResponse {
 
 // Resolved network state for one service interface on the receiving DPU.
 message ManagedHostServiceInterfaceConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Registered service whose workload uses this service interface.
   string service_id = 1;
   // Server-owned attachment associated with this service-interface record.
@@ -6090,12 +6306,14 @@ message ManagedHostServiceInterfaceConfig {
 
 // Complete fixed service-slot inventory for one DPU deployment.
 message ServiceVpcSlotInventory {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Every fixed slot, in ascending contiguous order starting at zero.
   repeated ServiceVpcSlot slots = 1;
 }
 
 // One fixed service slot provisioned on a DPU.
 message ServiceVpcSlot {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Zero-based slot index referenced by service interfaces.
   uint32 slot_index = 1;
   // Unique, nonempty HBN interface name before DHCP interface translation.
@@ -6103,6 +6321,7 @@ message ServiceVpcSlot {
 }
 
 message ManagedHostDpuExtensionServiceConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string service_id = 1;
   string version = 2;
   string name = 3;
@@ -6114,11 +6333,15 @@ message ManagedHostDpuExtensionServiceConfig {
 }
 
 message ManagedHostQuarantineState {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   ManagedHostQuarantineMode mode = 1;
   optional string reason = 2;
 }
 
 enum ManagedHostQuarantineMode {
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   BLOCK_ALL_TRAFFIC = 0;
   // other modes may come later
 }
@@ -6130,7 +6353,7 @@ enum VpcIsolationBehaviorType {
 }
 
 message GetManagedHostQuarantineStateRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 message GetManagedHostQuarantineStateResponse {
@@ -6138,7 +6361,7 @@ message GetManagedHostQuarantineStateResponse {
 }
 
 message SetManagedHostQuarantineStateRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   ManagedHostQuarantineState quarantine_state = 2;
 }
 
@@ -6147,15 +6370,16 @@ message SetManagedHostQuarantineStateResponse {
 }
 
 message ClearManagedHostQuarantineStateRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 message ClearManagedHostQuarantineStateResponse {
   optional ManagedHostQuarantineState prior_quarantine_state = 1;
 }
 
-// Network configuration for a managed host (host + DPU pair) managed by NICo
+// Network configuration for a managed host (host + DPU pair) managed by Forge
 message ManagedHostNetworkConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // DPU loopback IP
   string loopback_ip = 1;
   optional ManagedHostQuarantineState quarantine_state = 2;
@@ -6164,6 +6388,7 @@ message ManagedHostNetworkConfig {
 }
 
 message FlatInterfaceConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   InterfaceFunctionType function_type = 1;
   // aka circuit_id
   uint32 vlan_id = 2;
@@ -6210,7 +6435,7 @@ message FlatInterfaceConfig {
   // to a given interface.
   //
   // TODO(chet): This is going to eventually be refactored as part
-  // of changes related to NICo IP Prefix Management, where we
+  // of changes related to Carbide IP Prefix Management, where we
   // ultimately do want a DPU-specific prefix allocation to be its
   // own prefix entry in the `network_prefixes` table (or something
   // similar).
@@ -6296,12 +6521,14 @@ message FlatInterfaceConfig {
 }
 
 message FlatInterfaceRoutingProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated PrefixFilterPolicyEntry allowed_anycast_prefixes = 1;
 }
 
 // IPv6 configuration for an FNN interface that includes IPv6, sent from the
 // API to the DPU agent as part of FlatInterfaceConfig.
 message FlatInterfaceIpv6Config {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Host IPv6 address (e.g. "2001:db8::1"). Empty only when the owning VPC
   // has SLAAC enabled.
   string ip = 1;
@@ -6315,6 +6542,8 @@ message FlatInterfaceIpv6Config {
 }
 
 message FlatInterfaceNetworkSecurityGroupConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string id                                       = 1;
   string version                                  = 2;
   NetworkSecurityGroupSource source               = 3;
@@ -6359,6 +6588,7 @@ message DpuAgentUpgradePolicyResponse {
 }
 
 message AdminForceDeleteMachineRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Machine ID, IP address, MAC address, or hostname of either the host or DPU to force delete
   string host_query = 1;
 
@@ -6426,6 +6656,7 @@ message AdminForceDeleteMachineRequest {
 
 // A parked address reservation owned by its MAC with no active interface row.
 message ReservedAddress {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The reserved IP address.
   string ip_address = 1;
   // The MAC address that owns the reservation.
@@ -6437,6 +6668,7 @@ message ReservedAddress {
 // Filter for listing or releasing parked address reservations. An empty filter
 // matches every parked reservation; setting both narrows to a single row.
 message AdminFindReservedAddressesRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Restrict to reservations owned by this MAC address.
   optional string reserved_by_mac = 1;
   // Restrict to the reservation for this exact IP address.
@@ -6446,21 +6678,25 @@ message AdminFindReservedAddressesRequest {
 // The IP addresses of parked reservations matching a find filter. Each address
 // is an id for AdminFindReservedAddressesByIds.
 message AdminReservedAddressIdList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated string ip_addresses = 1;
 }
 
 // Fetch parked reservations by their IP-address ids, bounded by max_find_by_ids.
 message AdminReservedAddressesByIdsRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated string ip_addresses = 1;
 }
 
 message AdminFindReservedAddressesResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ReservedAddress reserved_addresses = 1;
 }
 
 // Release parked reservations matching the filter. At least one of the filter
 // fields must be set so a release cannot clear every reservation by accident.
 message AdminReleaseReservedAddressesRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Release reservations owned by this MAC address.
   optional string reserved_by_mac = 1;
   // Release the reservation for this exact IP address.
@@ -6468,12 +6704,13 @@ message AdminReleaseReservedAddressesRequest {
 }
 
 message AdminReleaseReservedAddressesResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The IP addresses that were released.
   repeated string released_ip_addresses = 1;
 }
 
 message DecommissionManagedHostRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
 }
 
 message DecommissionManagedHostResponse {
@@ -6482,6 +6719,7 @@ message DecommissionManagedHostResponse {
 // Response to AdminForceDeleteMachine call
 // Describes which resources have been released
 message AdminForceDeleteMachineResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // True when Core deletion has completed. False while default Service VPC
   // endpoint cleanup or a recorded DPU Admin-network acknowledgement is pending.
   // Host DPF cleanup also waits for DPUNode, DPUDevice, DPU, and NICo-owned BMC
@@ -6503,7 +6741,7 @@ message AdminForceDeleteMachineResponse {
   string managed_host_bmc_ip = 21;
   string dpu_bmc_ip = 22;
 
-  reserved 31, 32, 33, 34; // Had been related to the deprecated nico-vpc service
+  reserved 31, 32, 33, 34; // Had been related to the deprecated forge-vpc service
 
   // How many interfaces have been unregistered from UFM
   uint32 ufm_unregistrations = 35;
@@ -6631,6 +6869,8 @@ message IsInfiniteBootEnabledResponse {
 }
 
 enum BMCRequestType {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   IPMI = 0;
   REDFISH = 1;
 }
@@ -7013,6 +7253,8 @@ enum MachineDiscoveryReporter {
 }
 
 message MachineDiscoveryInfo {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineInterfaceId machine_interface_id = 1;
   oneof discovery_data {
     machine_discovery.DiscoveryInfo info = 2;
@@ -7100,14 +7342,14 @@ message ForgeScoutErrorReportResult {
 
 message PxeInstructionRequest {
   MachineArchitecture arch = 1;
-  // DEPRECATED: interface_id is no longer read by nico-core-api. The
+  // DEPRECATED: interface_id is no longer read by carbide-api. The
   // booting machine is now identified via client_ip (see below).
   // We could potentially just drop this entirely and mark it as
   // "reserved 2" in the future or similar.
   common.MachineInterfaceId interface_id = 2 [deprecated = true];
   optional string product = 3;
-  // client_ip is the IP nico-pxe observed for the booting machine
-  // -- read from X-Forwarded-For when nico-pxe is fronted by a
+  // client_ip is the IP carbide-pxe observed for the booting machine
+  // -- read from X-Forwarded-For when carbide-pxe is fronted by a
   // proxy, or the TCP socket peer when reached directly.
   optional string client_ip = 4;
 }
@@ -7115,13 +7357,13 @@ message PxeInstructionRequest {
 message PxeInstructions {
   string pxe_script = 1;
   // URL overrides for external clients (e.g. on the static-assignments
-  // segment). When set, nico-pxe uses these instead of its global
+  // segment). When set, carbide-pxe uses these instead of its global
   // env var URLs, allowing external hosts to reach services via an
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 2;
   // PXE service URL for boot script rendering. nico-api supplies an applicable
   // external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
-  // If this field is absent, nico-pxe uses its CARBIDE_PXE_URL fallback.
+  // If this field is absent, carbide-pxe uses its CARBIDE_PXE_URL fallback.
   optional string pxe_url_override = 3;
   // Static artifact URL override for external clients.
   // When present, this field takes precedence over CARBIDE_STATIC_PXE_URL and
@@ -7129,7 +7371,7 @@ message PxeInstructions {
   optional string static_pxe_url_override = 4;
 }
 
-// Selects how a booting DPU obtains the CA used to authenticate NICo.
+// Selects how a booting DPU obtains the CA used to authenticate Carbide.
 // LEGACY_DOWNLOAD preserves the historical unauthenticated PXE download for
 // rolling upgrades. EMBEDDED and MOUNTED require a CA to already be present.
 enum BootstrapCaSource {
@@ -7152,7 +7394,7 @@ message CloudInitDiscoveryInstructions {
            "vf_intercept_bridge_port", "host_intercept_bridge_port", "vf_intercept_bridge_sf";
 
   // Number of VFs to configure per DPU PF during BlueField provisioning.
-  // If absent, nico-pxe uses the legacy default of 16 for rolling upgrades.
+  // If absent, carbide-pxe uses the legacy default of 16 for rolling upgrades.
   optional uint32 num_of_vfs = 10;
 
   // The layout for any desired additional bridging between
@@ -7162,7 +7404,7 @@ message CloudInitDiscoveryInstructions {
   // Bridge that intercept patch ports attach to during BlueField provisioning.
   optional string hbn_bridge = 12;
 
-  // How the DPU obtains the CA used to authenticate NICo. The zero value
+  // How the DPU obtains the CA used to authenticate Carbide. The zero value
   // preserves the legacy download behavior for rolling upgrades.
   BootstrapCaSource bootstrap_ca_source = 13;
 
@@ -7188,32 +7430,32 @@ message CloudInitInstructions {
   optional CloudInitDiscoveryInstructions discovery_instructions = 2;
   optional CloudInitMetaData metadata = 3;
   // URL overrides for external clients (e.g. on the static-assignments
-  // segment). When set, nico-pxe uses these instead of its global
+  // segment). When set, carbide-pxe uses these instead of its global
   // env var URLs, allowing external hosts to reach services via an
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 4;
   // PXE service URL for generated cloud-init resource links. nico-api supplies
   // an applicable external_pxe_url or, when absent, a nonempty nico_pxe_service_url.
-  // If this field is absent, nico-pxe uses its CARBIDE_PXE_URL fallback.
+  // If this field is absent, carbide-pxe uses its CARBIDE_PXE_URL fallback.
   optional string pxe_url_override = 5;
   // MAC addresses of the host NICs behind the instance's physical
   // interfaces, in instance interface order, without duplicates. Virtual
-  // functions are excluded. Empty when the API sends none; nico-pxe
+  // functions are excluded. Empty when the API sends none; carbide-pxe
   // then serves its name-based default network-config.
   repeated string physical_interface_mac_addresses = 6;
 }
 
 // Specifies whether a network interface is physical network function (PF)
 // or a virtual network function
-// WARNING: This enum was changed in a non-backwards compatible way in nico_nico.proto to drop _FUNCTION suffix
 enum InterfaceFunctionType {
-  PHYSICAL_FUNCTION = 0;
-  VIRTUAL_FUNCTION = 1;
+  PHYSICAL = 0;
+  VIRTUAL = 1;
 }
 
-// What nico-dpu-agent reports. Will grow over time.
+// What forge-dpu-agent reports. Will grow over time.
 message DpuNetworkStatus {
-  common.MachineId dpu_machine_id = 1;
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.MachineId dpu_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   google.protobuf.Timestamp observed_at = 2;
   // Legacy mechanism to indicate DPU health.
   reserved 3; // Was NetworkHealth health = 3; - // Replaced by the `dpu_health` field
@@ -7227,7 +7469,7 @@ message DpuNetworkStatus {
   optional string dpu_agent_version = 9;
   optional int64 client_certificate_expiry_unix_epoch_secs = 10;
   health.HealthReport dpu_health = 11;
-  // The version of the instance configuration that had been applied by nico-network-config
+  // The version of the instance configuration that had been applied by forge-network-config
   // This version number tracks versioning OS details, tags, etc
   // It is different than instance_network_config_version, which only tracks networking details
   optional string instance_config_version = 12;
@@ -7264,6 +7506,7 @@ message DpuNetworkStatus {
 // Reports every distinct service interface in one successfully reconciled response.
 // Entries carry no host function type or VF ID because services are hidden from the tenant OS.
 message ServiceVpcNetworkStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Complete replacement of the reporting DPU's service-interface observations.
   repeated ServiceVpcInterfaceStatusObservation interfaces = 1;
   // Instance network generation fetched with these interfaces, including an empty removal set.
@@ -7277,6 +7520,7 @@ message ServiceVpcNetworkStatusObservation {
 
 // Identifies one applied service interface within the reporting DPU.
 message ServiceVpcInterfaceStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required stable service-interface UUID for correlation with persisted configuration, including its VPC and slot.
   common.UUID internal_uuid = 1;
   // Omitted when no NSG is attached. An attached empty NSG still reports its ID and
@@ -7285,12 +7529,15 @@ message ServiceVpcInterfaceStatusObservation {
 }
 
 message LastDhcpRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineInterfaceId host_interface_id = 1;
   string timestamp = 2;
 }
 
 // DPU extension service status
 message DpuExtensionServiceStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string service_id = 1;
   DpuExtensionServiceType service_type = 2;
   string service_name = 3;
@@ -7302,6 +7549,8 @@ message DpuExtensionServiceStatusObservation {
 }
 
 message DpuExtensionServiceComponent {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string name = 1;
   string version = 2;
   string url = 3;
@@ -7324,6 +7573,7 @@ enum HealthReportApplyMode {
 }
 
 message HealthReportEntry {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   health.HealthReport report = 1;
   HealthReportApplyMode mode = 2;
 }
@@ -7414,6 +7664,7 @@ message RemoveNVLinkDomainHealthReportRequest {
 
 // Observed status of a single network interface of an instance
 message InstanceInterfaceStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Whether the interface is a physical or virtual function
   // In the case of a virtual function the associated
   // `virtual_function_id` describes the ID of the interface
@@ -7461,6 +7712,7 @@ message InstanceInterfaceStatusObservation {
 // Describes observational data for a network interface associated with a
 // network fabric (e.g. a DPU's uplinks to the underlay network).
 message FabricInterfaceData {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string interface_name = 1;
 
   LinkData link_data = 2;
@@ -7468,6 +7720,7 @@ message FabricInterfaceData {
 
 // Link attributes from rtnetlink or equivalent.
 message LinkData {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string link_type = 1;
   optional string state = 2;
   optional bool carrier_up = 3;
@@ -7477,6 +7730,7 @@ message LinkData {
 }
 
 message Tenant {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string organization_id = 1;
   Metadata metadata = 2;
   // Complete concurrency token shared by tenant, identity-configuration and
@@ -7533,6 +7787,7 @@ message FindTenantResponse {
 }
 
 message TenantKeysetIdentifier {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // the organization_id of the associated tenant, required to be non-null and globally unique
   string organization_id = 1;
   // the id of the key, provided by the tenant.  Must be unique within the tenant's organization.
@@ -7541,15 +7796,18 @@ message TenantKeysetIdentifier {
 }
 
 message TenantPublicKey {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string public_key = 1;
   optional string comment = 2;
 }
 
 message TenantKeysetContent {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated TenantPublicKey public_keys = 1;
 }
 
 message TenantKeyset {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   TenantKeysetIdentifier keyset_identifier = 1;
   TenantKeysetContent keyset_content = 2;
   // this version will be used to determine if a client has the most updated "view" of a tenant when attempting to modify it
@@ -7560,7 +7818,7 @@ message CreateTenantKeysetRequest {
   TenantKeysetIdentifier keyset_identifier = 1;
   // it is allowed for the provided request to contain no keys, which will reserve the identifier as an empty set.
   TenantKeysetContent keyset_content = 2;
-  // The new version that should be stored for the keyset. The NICo site controller
+  // The new version that should be stored for the keyset. The Forge site controller
   // will store this version field as the new version for the data. It will not
   // assign a version on its own.
   string version = 3;
@@ -7570,6 +7828,7 @@ message CreateTenantKeysetResponse {
 }
 
 message TenantKeySetList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated TenantKeyset keyset = 1;
 }
 
@@ -7578,7 +7837,7 @@ message UpdateTenantKeysetRequest {
   TenantKeysetIdentifier keyset_identifier = 1;
   TenantKeysetContent keyset_content = 2;
 
-  // The new version that should be stored for the keyset. The NICo site controller
+  // The new version that should be stored for the keyset. The Forge site controller
   // will store this version field as the new version for the data. It will not
   // assign a version on its own.
   string version = 3;
@@ -7633,6 +7892,7 @@ message ResourcePools {
 }
 
 message ResourcePool {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;
   string min = 2;
   string max = 3;
@@ -7781,7 +8041,7 @@ message DpuReprovisioningListRequest {
 
 message DpuReprovisioningListResponse {
   message DpuReprovisioningListItem {
-    common.MachineId id = 1; // Dpu Machine ID
+    common.MachineId id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"]; // Dpu Machine ID
     string state = 2; // ManagedHost state
     string initiator = 3; // Who requested this reprovisioning.
     google.protobuf.Timestamp requested_at = 4; // When reprovisioning was requested.
@@ -7797,7 +8057,7 @@ message HostReprovisioningRequest {
     Set = 0;
     Clear = 1;
   }
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   Mode mode = 2;
   UpdateInitiator initiator = 3;
 }
@@ -7855,7 +8115,7 @@ message NicLockdownCredentialRotationRequest {
     Clear = 2;
   }
   Mode mode = 1;
-  common.MachineId machine_id = 2;
+  common.MachineId machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 message HostReprovisioningListRequest {
@@ -7863,7 +8123,7 @@ message HostReprovisioningListRequest {
 
 message HostReprovisioningListResponse {
   message HostReprovisioningListItem {
-    common.MachineId id = 1; // Machine ID
+    common.MachineId id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"]; // Machine ID
     string state = 2; // ManagedHost state
     string initiator = 3; // Who requested this reprovisioning.
     google.protobuf.Timestamp requested_at = 4; // When reprovisioning was requested.
@@ -7910,7 +8170,7 @@ message IpAddressMatch {
   string message = 3; // Display to end user. Usually has more details than just type/owner_id.
 }
 
-// The things `nico-admin-cli ip find` searches.
+// The things `forge-admin-cli ip find` searches.
 //
 // Why the IpType prefix on everything, you ask? Because:
 // > Note that enum values use C++ scoping rules, meaning that enum values are siblings of their
@@ -7929,12 +8189,12 @@ enum IpType {
   IpTypeNetworkSegment = 7;
   IpTypeExploredEndpoint = 8;
   // IpTypeRouteServerFromConfigFile are IPs from the route_servers
-  // table that have been synced via the nico-core-api config file
+  // table that have been synced via the carbide-api config file
   // at startup (see setup.rs and db_init.rs). Their DB records
   // specifically say their source type is `config_file`.
   IpTypeRouteServerFromConfigFile = 9;
   // IpTypeRouteServerFromAdminApi are IPs from the route_servers
-  // table that have been added via nico-admin-cli calls. Their
+  // table that have been added via forge-admin-cli calls. Their
   // DB records specifically say their source type is `admin`.
   IpTypeRouteServerFromAdminApi = 10;
   IpTypeDpaInterface = 11;
@@ -7947,6 +8207,7 @@ enum IpType {
 }
 
 message MachineBootOverride {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineInterfaceId machine_interface_id = 1;
   optional string custom_pxe = 2;
   optional string custom_user_data = 3;
@@ -7954,6 +8215,7 @@ message MachineBootOverride {
 
 // A connected device is described by DPU and local port.
 message ConnectedDevice {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineId id = 1;
   string local_port = 2;
   string remote_port = 3;
@@ -7988,6 +8250,7 @@ message MachineIdBmcIp {
 
 // NetworkDevice and Switch are used interchangeably.
 message NetworkDevice {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string id = 1;
   string name = 2;
   optional string description = 3;
@@ -8007,6 +8270,7 @@ message NetworkDeviceIdList {
 }
 
 message NetworkTopologyData {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated NetworkDevice network_devices = 1;
 }
 
@@ -8030,6 +8294,7 @@ message RouteServers {
 }
 
 message RouteServerEntries {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated RouteServer route_servers = 1;
 }
 
@@ -8037,6 +8302,7 @@ message RouteServerEntries {
 // code, which models a route_servers record
 // in the database.
 message RouteServer {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string address = 1;
   RouteServerSourceType source_type = 2;
 }
@@ -8073,7 +8339,7 @@ message ClearHostUefiPasswordResponse {
 
 message SetDpuUefiPasswordRequest {
   // The DPU machine to set the UEFI password on.
-  common.MachineId dpu_id = 1;
+  common.MachineId dpu_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   // UUID, IP address, hostname or MAC address resolving to the DPU machine
   // (preferred over dpu_id).
   optional string machine_query = 2;
@@ -8098,6 +8364,7 @@ enum OsImageStatus {
 }
 
 message OsImageAttributes {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // needs to be generated by the caller (cloud) during CreateOsImage call
   common.UUID id = 1;
   string source_url = 2;
@@ -8119,6 +8386,7 @@ message OsImageAttributes {
 }
 
 message OsImage {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   OsImageAttributes attributes = 1;
   OsImageStatus status = 2;
   optional string status_message = 3;
@@ -8128,14 +8396,17 @@ message OsImage {
 }
 
 message ListOsImageRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string tenantOrganizationId = 1; // protolint:disable:this FIELD_NAMES_LOWER_SNAKE_CASE
 }
 
 message ListOsImageResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated OsImage images = 1;
 }
 
 message DeleteOsImageRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.UUID id = 1;
   string tenantOrganizationId = 2; // protolint:disable:this FIELD_NAMES_LOWER_SNAKE_CASE
 }
@@ -8158,6 +8429,8 @@ message IpxeTemplateList {
 
 
 message ExpectedHostNic {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   optional string mac_address = 1;
   // Legacy free-form segment hint (bf3, onboard, oob, ...). Kept for backward
   // compatibility; declare `network_segment_type` instead, which wins.
@@ -8215,7 +8488,7 @@ message ExpectedHostNic {
   optional string logical_ifname = 11;
 }
 
-// NICo RPC representation of the per-host policy for how NICo treats DPU
+// Forge RPC representation of the per-host policy for how NICo treats DPU
 // hardware. The server translates this compatibility surface to the internal
 // `HostDpuPolicy` model at the RPC boundary.
 //
@@ -8231,6 +8504,8 @@ message ExpectedHostNic {
 // comes from `[site_explorer] dpu_policy` (and falls back to `Manage` when
 // that's unset).
 enum DpuMode {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   DPU_MODE_UNSPECIFIED = 0;
   DPU_MODE = 1;
   NIC_MODE = 2;
@@ -8253,6 +8528,8 @@ enum DpuMode {
 // replace-all, omission resets a legacy-only row to AUTO but preserves an
 // existing nested HostBmc policy that an older client cannot send.
 enum BmcIpAllocationType {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   BMC_IP_ALLOCATION_TYPE_UNSPECIFIED = 0;
   BMC_IP_ALLOCATION_TYPE_AUTO = 1;
   BMC_IP_ALLOCATION_TYPE_DYNAMIC = 2;
@@ -8264,6 +8541,8 @@ enum BmcIpAllocationType {
 // When the outer field is unset on ExpectedMachine, the server preserves the
 // existing DB value (patch semantics).
 message HostLifecycleProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // If true, do not lock down the server as part of host lifecycle management. If unset or false, preserve
   // the default behavior of locking down the server after configuring the BIOS.
   optional bool disable_lockdown = 1;
@@ -8276,6 +8555,7 @@ message HostLifecycleProfile {
 }
 
 message ExpectedMachine {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string bmc_mac_address = 1;
   string bmc_username = 2;
   string bmc_password = 3;
@@ -8306,7 +8586,7 @@ message ExpectedMachine {
   // When true, site-explorer skips BMC password rotation and stores the
   // factory-default credentials in Vault as-is.
   optional bool bmc_retain_credentials = 15;
-  // NICo RPC compatibility field for the per-host DPU policy. See `DpuMode`
+  // Forge RPC compatibility field for the per-host DPU policy. See `DpuMode`
   // above. Internal config and admin-CLI inputs call this `dpu_policy`; the RPC
   // boundary translates between those policy names and this stable field.
   optional DpuMode dpu_mode = 16;
@@ -8339,16 +8619,6 @@ message ExpectedMachine {
   // On patch, this flag applies only when host_nics is selected in the update mask.
   // 21-28 are used by the REST protobuf snapshot's additional inventory fields.
   bool replace_dpu_loopbacks = 29;
-
-  // WARNING: Following fields are not present in Core, but added directly in REST snapshot
-  optional string name = 21;
-  optional string manufacturer = 22;
-  optional string model = 23;
-  optional string description = 24;
-  optional string firmware_version = 25;
-  optional int32 slot_id = 26;
-  optional int32 tray_idx = 27;
-  optional int32 host_id = 28;
 }
 
 message ExpectedMachineRequest {
@@ -8359,6 +8629,7 @@ message ExpectedMachineRequest {
 }
 
 message ExpectedMachineList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ExpectedMachine expected_machines = 1;
 }
 
@@ -8416,7 +8687,7 @@ message MachineRebootCompletedRequest {
 }
 
 message ScoutFirmwareUpgradeStatusRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   bool success = 2;
   int32 exit_code = 3;
   string stdout = 4;
@@ -8443,6 +8714,7 @@ message MachineValidationCompletedResponse {
 }
 
 message MachineValidationResult {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;
   string description = 2;
   string command = 3;
@@ -8462,6 +8734,7 @@ message MachineValidationResultPostRequest {
 }
 
 message MachineValidationResultList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineValidationResult results = 1;
 }
 
@@ -8471,27 +8744,22 @@ message MachineValidationGetRequest {
   optional common.MachineValidationId validation_id = 3;
 }
 
-// WARNING: Core proto declares these enums inside `MachineValidationStatus`. This is not compilable to protobuf so we move the enums to the top level
-enum MachineValidationStarted {
-  Started = 0;
-}
-
-// WARNING: Core proto declares these enums inside `MachineValidationStatus`. This is not compilable to protobuf so we move the enums to the top level
-enum MachineValidationInProgress {
-  InProgress = 0;
-}
-
-// WARNING: Core proto declares these enums inside `MachineValidationStatus`. This is not compilable to protobuf so we move the enums to the top level
-enum MachineValidationCompleted {
-  Success = 0;
-  Failed = 1;
-  Skipped = 2;
-}
-
 message MachineValidationStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
 
+  enum MachineValidationStarted {
+    Started = 0;
+  }
 
+  enum MachineValidationInProgress {
+    InProgress = 0;
+  }
 
+  enum MachineValidationCompleted {
+    Success = 0;
+    Failed = 1;
+    Skipped = 2;
+  }
 
   oneof MachineValidationState {
     MachineValidationStarted started = 1;
@@ -8503,6 +8771,7 @@ message MachineValidationStatus {
   uint32 completed_tests = 5;
 }
 message MachineValidationRun {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineValidationId validation_id = 1;
   common.MachineId machine_id = 2;
   google.protobuf.Timestamp start_time = 3;
@@ -8533,6 +8802,7 @@ message GetMachineValidationExternalConfigRequest {
   string name = 1;
 }
 message MachineValidationExternalConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;
   optional string description = 2;
   bytes config = 3;
@@ -8718,6 +8988,7 @@ message GetRedfishJobStateResponse {
 }
 
 message MachineValidationRunList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineValidationRun runs = 1;
 }
 
@@ -8731,6 +9002,7 @@ message MachineValidationRunItemSearchFilter {
 }
 
 message MachineValidationRunItemIdList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.UUID run_item_ids = 1;
 }
 
@@ -8739,10 +9011,12 @@ message MachineValidationRunItemsByIdsRequest {
 }
 
 message MachineValidationRunItemList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineValidationRunItem run_items = 1;
 }
 
 message MachineValidationRunItem {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.UUID run_item_id = 1;
   common.MachineValidationId validation_id = 2;
   string test_id = 3;
@@ -8780,6 +9054,7 @@ message MachineValidationAttemptList {
 }
 
 message MachineValidationAttempt {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.UUID attempt_id = 1;
   common.UUID run_item_id = 2;
   uint32 attempt_number = 3;
@@ -8836,6 +9111,8 @@ message BmcCredentialStatusResponse {
   bool have_credentials = 1;
 }
 message MachineValidationTestsGetRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated string supported_platforms = 1;
   repeated string contexts = 2;
   optional string test_id = 3;
@@ -8846,6 +9123,8 @@ message MachineValidationTestsGetRequest {
   optional bool verified = 8;
 }
 message MachineValidationTestUpdateRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   message Payload {
     optional string name = 1;
     optional string description = 2;
@@ -8875,6 +9154,8 @@ message MachineValidationTestUpdateRequest {
 }
 
 message MachineValidationTestAddRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name = 1;
   optional string description = 2;
   repeated string contexts = 3;
@@ -8912,6 +9193,8 @@ message MachineValidationTestVerfiedResponse {
   string message = 1;
 }
 message MachineValidationTest {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string test_id = 1;
   string name = 2;
   optional string description = 3;
@@ -8944,6 +9227,8 @@ message MachineValidationTest {
 // A generic OCI plugin. The image is an immutable digest-pinned reference and
 // entrypoint arguments are passed directly to the container runtime.
 message MachineValidationPlugin {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string image = 1;
   // Command vector invoked without a shell. The standard contract appends it
   // to the image ENTRYPOINT (or uses it as the command when ENTRYPOINT is empty).
@@ -9010,6 +9295,7 @@ enum MachineCapabilityDeviceType {
 }
 
 message MachineCapabilityAttributesCpu {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name               = 1;
   uint32 count              = 2;
   optional string vendor    = 3;
@@ -9019,6 +9305,7 @@ message MachineCapabilityAttributesCpu {
 }
 
 message MachineCapabilityAttributesGpu {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name                     = 1;
   uint32 count                    = 2;
   optional string vendor          = 3;
@@ -9030,6 +9317,7 @@ message MachineCapabilityAttributesGpu {
 }
 
 message MachineCapabilityAttributesMemory {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name                       = 1;
   uint32 count                      = 2;
   optional string vendor            = 3;
@@ -9037,6 +9325,7 @@ message MachineCapabilityAttributesMemory {
 }
 
 message MachineCapabilityAttributesStorage {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name                       = 1;
   uint32 count                      = 2;
   optional string vendor            = 3;
@@ -9044,6 +9333,7 @@ message MachineCapabilityAttributesStorage {
 }
 
 message MachineCapabilityAttributesNetwork {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // For SPECTRUM_X, the exact value accepted by InstanceSpxAttachment.device.
   string name                                                   = 1;
   // For SPECTRUM_X, valid device_instance values are [0, count), resolved in PCI-name order.
@@ -9053,6 +9343,7 @@ message MachineCapabilityAttributesNetwork {
 }
 
 message MachineCapabilityAttributesInfiniband {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name                       = 1;
   uint32 count                      = 2;
   optional string vendor            = 3;
@@ -9067,12 +9358,14 @@ message MachineCapabilityAttributesInfiniband {
 }
 
 message MachineCapabilityAttributesDpu {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string name                       = 1;
   uint32 count                      = 2;
   optional string hardware_revision = 3;
 }
 
 message MachineCapabilitiesSet {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineCapabilityAttributesCpu cpu               = 1;
   repeated MachineCapabilityAttributesGpu gpu               = 2;
   repeated MachineCapabilityAttributesMemory memory         = 3;
@@ -9083,6 +9376,8 @@ message MachineCapabilitiesSet {
 }
 
 message InstanceTypeAttributes {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The minimum set of capabilities that a machine
   // must have before it can be link with the specified
   // instance type.
@@ -9095,6 +9390,8 @@ message InstanceTypeAttributes {
 // as a pool, and the desired capabilities of an InstanceType
 // define which machines are allowed in the pool.
 message InstanceType {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string id                                             = 1;
   InstanceTypeAttributes attributes                     = 2;
   string version                                        = 3;
@@ -9104,7 +9401,7 @@ message InstanceType {
 }
 
 // These match the current set of distinct
-// active types in NICo Cloud.
+// active types in Forge Cloud.
 enum MachineCapabilityType {
   CAP_TYPE_INVALID    = 0;
   CAP_TYPE_CPU        = 1;
@@ -9124,6 +9421,8 @@ enum MachineCapabilityType {
 // an InstanceType with that capability, the machine must also
 // have a capability that matches those properties.
 message InstanceTypeMachineCapabilityFilterAttributes {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   MachineCapabilityType capability_type                   = 1;
   optional string name                                    = 2; // Intel Xeon, Samsung SSD, etc.
   optional string frequency                               = 3; // E.g., 2.4GHz, 1024MHz, etc
@@ -9212,6 +9511,8 @@ message RedfishBrowseRequest {
 }
 
 message RedfishBrowseResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Response in JSON String
   string text = 1;
   map<string, string> headers = 2;
@@ -9295,6 +9596,8 @@ message UfmBrowseResponse {
 }
 
 message NetworkSecurityGroupAttributes {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated NetworkSecurityGroupRuleAttributes rules = 1;
 
   // Whether egress rules should be stateful.
@@ -9302,6 +9605,8 @@ message NetworkSecurityGroupAttributes {
 }
 
 message NetworkSecurityGroup {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string id                                 = 1;
   string tenant_organization_id             = 2;
   Metadata metadata                         = 3;
@@ -9362,6 +9667,8 @@ message DeleteNetworkSecurityGroupResponse {
 }
 
 enum NetworkSecurityGroupSource {
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   NSG_SOURCE_INVALID  = 0; // Should be rejected.  There is no default NSG source, and the reporter should be explicit about the source.
   NSG_SOURCE_NONE     = 1; // No NSG is applied: neither VPC, Instance, nor interface has an NSG configured.
   NSG_SOURCE_VPC      = 2; // NSG sourced from NSG configured on VPC.
@@ -9369,6 +9676,8 @@ enum NetworkSecurityGroupSource {
 }
 
 message NetworkSecurityGroupStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   NetworkSecurityGroupSource source = 1;
   string id                         = 2;
   string version                    = 3;
@@ -9383,6 +9692,8 @@ enum NetworkSecurityGroupPropagationStatus {
 }
 
 message NetworkSecurityGroupPropagationObjectStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The UUID of the VPC or instance.  If we decide to allow
   // per-interface NSG application later, this _could_ be used to
   // hold the interface index number, and an optional
@@ -9456,12 +9767,16 @@ message GetNetworkSecurityGroupPropagationStatusRequest {
 }
 
 enum NetworkSecurityGroupRuleDirection {
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   NSG_RULE_DIRECTION_INVALID = 0; // Must be rejected
   NSG_RULE_DIRECTION_INGRESS = 1;
   NSG_RULE_DIRECTION_EGRESS  = 2;
 }
 
 enum NetworkSecurityGroupRuleProtocol {
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   NSG_RULE_PROTO_INVALID = 0; // Must be rejected
   NSG_RULE_PROTO_ANY     = 1;
   NSG_RULE_PROTO_ICMP    = 2;
@@ -9471,12 +9786,16 @@ enum NetworkSecurityGroupRuleProtocol {
 }
 
 enum NetworkSecurityGroupRuleAction {
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   NSG_RULE_ACTION_INVALID = 0; // Must be rejected
   NSG_RULE_ACTION_DENY    = 1;
   NSG_RULE_ACTION_PERMIT  = 2;
 }
 
 message NetworkSecurityGroupRuleAttributes {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
 
   // Optionally sent in; otherwise, generated on creation.
   // Facilitates metrics/logging in the future.
@@ -9508,6 +9827,8 @@ message NetworkSecurityGroupRuleAttributes {
 // with that VPC.  This is the message that is
 // actually used by the DPU to generate its NVUE config.
 message ResolvedNetworkSecurityGroupRule {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   NetworkSecurityGroupRuleAttributes rule = 1;
   repeated string src_prefixes            = 2;
   repeated string dst_prefixes            = 3;
@@ -9520,6 +9841,8 @@ message GetNetworkSecurityGroupAttachmentsRequest {
 }
 
 message NetworkSecurityGroupAttachments {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string network_security_group_id = 1;
   repeated string vpc_ids          = 2;
   repeated string instance_ids     = 3;
@@ -9543,12 +9866,16 @@ message DesiredFirmwareVersionEntry {
 }
 
 message SkuComponentChassis {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string vendor = 1;
   string model = 2;
   string architecture = 3;
 }
 
 message SkuComponentCpu {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string vendor = 1;
   string model = 2;
   uint32 thread_count = 3;
@@ -9556,6 +9883,8 @@ message SkuComponentCpu {
 }
 
 message SkuComponentGpu {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string vendor = 1;
   string model = 2;
   uint32 count = 3;
@@ -9563,6 +9892,8 @@ message SkuComponentGpu {
 }
 
 message SkuComponentEthernetDevices {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string vendor = 1;
   string model = 2;
   bool is_connected = 3;
@@ -9570,6 +9901,8 @@ message SkuComponentEthernetDevices {
 }
 
 message SkuComponentInfinibandDevices {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // The Vendor of the InfiniBand device. E.g. `Mellanox`
   string vendor = 1;
   // The Device Name of the InfiniBand device. E.g. `MT2910 Family [ConnectX-7]`
@@ -9588,6 +9921,8 @@ message SkuComponentInfinibandDevices {
 }
 
 message SkuComponentStorage {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string vendor = 1;
   string model = 2;
   uint32 count = 3;
@@ -9604,17 +9939,23 @@ message SkuComponentStorageController {
 }
 
 message SkuComponentMemory {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string memory_type = 1;
   uint32 capacity_mb = 2;
   uint32 count = 3;
 }
 
 message SkuComponentTpm {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string vendor = 1;
   string version = 2;
 }
 
 message SkuComponents {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   SkuComponentChassis chassis = 1;
   repeated SkuComponentCpu cpus = 2;
   repeated SkuComponentGpu gpus = 3;
@@ -9626,6 +9967,8 @@ message SkuComponents {
 }
 
 message Sku {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string id = 1;
   optional string description = 2;
   optional google.protobuf.Timestamp created = 3;
@@ -9653,6 +9996,8 @@ message RemoveSkuRequest {
 }
 
 message SkuList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   repeated Sku skus = 1;
 }
 
@@ -9661,6 +10006,8 @@ message SkuIdList {
 }
 
 message SkuStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   optional google.protobuf.Timestamp verify_request_time = 1;
   optional google.protobuf.Timestamp last_match_attempt = 2;
   optional google.protobuf.Timestamp last_generate_attempt = 3;
@@ -9674,8 +10021,9 @@ message SkuSearchFilter {
 }
 
 message DpaInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.DpaInterfaceId id = 1;
-  common.MachineId machine_id = 2;
+  common.MachineId machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   string mac_addr = 3;
 
   google.protobuf.Timestamp created = 4;
@@ -9704,7 +10052,7 @@ message DpaInterface {
   // mlxconfig_profile is the optional profile of mlxconfig
   // parameters to sync to the device. This is specifically
   // the name of the profile to sync down. The actual config
-  // is defined in the NICo API site config. If this is
+  // is defined in the Carbide API site config. If this is
   // empty, no mlxconfig parameters will be synced during
   // [re]provisioning, and instead an mlxconfig parameter
   // reset will be performed, ensuring the device is reset
@@ -9725,7 +10073,7 @@ enum DpaInterfaceType {
 }
 
 message DpaInterfaceCreationRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   string mac_addr = 2;
   string device_type = 3;
   string pci_name = 4;
@@ -9743,6 +10091,7 @@ message DpaInterfacesByIdsRequest {
 }
 
 message DpaInterfaceList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated DpaInterface interfaces = 1;
 }
 
@@ -9764,7 +10113,7 @@ message SkuUpdateMetadataRequest {
 }
 
 message PowerOptionRequest {
-  repeated common.MachineId machine_id = 1;
+  repeated common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 enum PowerState {
@@ -9774,11 +10123,13 @@ enum PowerState {
 }
 
 message PowerOptionUpdateRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   PowerState power_state = 2;
 }
 
 message PowerOptions {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   PowerState desired_state = 1;
   google.protobuf.Timestamp desired_state_updated_at = 2;
   // PowerManagerDisabled when desired_state disables observation; otherwise the
@@ -9786,7 +10137,7 @@ message PowerOptions {
   PowerState actual_state = 3;
   // Last power-state fetch time, retained while the power manager is disabled.
   google.protobuf.Timestamp actual_state_updated_at = 4;
-  common.MachineId host_id = 5;
+  common.MachineId host_id = 5 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   string desired_power_state_version = 6;
   google.protobuf.Timestamp next_power_state_fetch_at = 7;
   int32 off_counter = 8;
@@ -9796,12 +10147,15 @@ message PowerOptions {
 }
 
 message PowerOptionResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated PowerOptions response = 1;
 }
 
 
 
 message ComputeAllocationAttributes {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string instance_type_id = 1; // The source of the compute resources
 
   // The number of instances for this requested instance type allocated
@@ -9815,6 +10169,7 @@ message ComputeAllocationAttributes {
 
 
 message ComputeAllocation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.ComputeAllocationId id          = 1;
   string tenant_organization_id          = 2;
   ComputeAllocationAttributes attributes = 3;
@@ -9889,6 +10244,8 @@ message DeleteComputeAllocationResponse {
 // to include allocation stats when requested in
 // FindInstanceTypesByIdsRequest
 message InstanceTypeAllocationStats {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The sum of all allocations for the instance type
   uint32 max_allocatable = 1;
 
@@ -9914,6 +10271,7 @@ message GetRackResponse {
 }
 
 message RackList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated Rack racks = 1;
 }
 
@@ -9933,6 +10291,7 @@ message RacksByIdsRequest {
 }
 
 message Rack {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.RackId id = 1;
   // deprecated: Use status.lifecycle field
   string rack_state = 2;
@@ -9956,10 +10315,13 @@ message Rack {
 }
 
 message RackConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
 
 }
 
 message RackStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   health.HealthReport health = 7;
   repeated HealthSourceOrigin health_sources = 8;
   // Lifecycle related status
@@ -10028,6 +10390,7 @@ enum RackHardwareClass {
 }
 
 message RackCapabilityCompute {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string name = 1;
   uint32 count = 2;
   optional string vendor = 3;
@@ -10035,6 +10398,7 @@ message RackCapabilityCompute {
 }
 
 message RackCapabilitySwitch {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string name = 1;
   uint32 count = 2;
   optional string vendor = 3;
@@ -10042,6 +10406,7 @@ message RackCapabilitySwitch {
 }
 
 message RackCapabilityPowerShelf {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string name = 1;
   uint32 count = 2;
   optional string vendor = 3;
@@ -10049,12 +10414,14 @@ message RackCapabilityPowerShelf {
 }
 
 message RackCapabilitiesSet {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   RackCapabilityCompute compute = 1;
   RackCapabilitySwitch switch = 2;
   RackCapabilityPowerShelf power_shelf = 3;
 }
 
 message RackProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.RackHardwareType rack_hardware_type = 1;
   RackHardwareTopology rack_hardware_topology = 2;
   RackHardwareClass rack_hardware_class = 3;
@@ -10067,17 +10434,20 @@ message GetRackProfileRequest {
 }
 
 message GetRackProfileResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.RackId rack_id = 1;
   common.RackProfileId rack_profile_id = 2;
   RackProfile profile = 3;
 }
 
 message ConfiguredRackProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.RackProfileId rack_profile_id = 1;
   RackProfile profile = 2;
 }
 
 message ListRackProfilesResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ConfiguredRackProfile rack_profiles = 1;
 }
 
@@ -10102,6 +10472,7 @@ message RackManagerForgeResponse {
   optional string json_result = 1;
 }
 message MachineNVLinkInfo {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.NVLinkDomainId domain_uuid = 1;
   repeated NVLinkGpu gpus = 2;
   string chassis_serial = 3;
@@ -10113,11 +10484,13 @@ message UpdateMachineNvLinkInfoRequest {
 }
 
 message MachineSpxStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineSpxAttachmentStatusObservation attachment_status = 1;
   optional google.protobuf.Timestamp observed_at = 2;
 }
 
 message MachineSpxAttachmentStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   optional common.SpxPartitionId partition_id = 2;
   optional SpxAttachmentType attachment_type = 3;
@@ -10126,6 +10499,7 @@ message MachineSpxAttachmentStatusObservation {
 }
 
 message AstraConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated AstraAttachment astra_attachments = 1;
   repeated AstraMultiplaneInterface multiplane_interfaces = 2;
   optional bool is_attachment_config_present = 3;
@@ -10133,6 +10507,7 @@ message AstraConfig {
 }
 
 message AstraMultiplaneInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string logical_ifname = 1;
   optional bool cfg_maintenance_mode = 2;
   optional string reference = 3;
@@ -10141,16 +10516,19 @@ message AstraMultiplaneInterface {
 
 // Used if attachment_type is Virtual
 message AstraAttachmentVf {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   uint32 vf_index = 1;
 }
 
 // Used if attachment_type is OVS
 message AstraAttachmentOvs {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string bridge_name = 1;
   optional string network_name = 2;
 }
 
 message AstraAttachment {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   uint32 vni = 2;
   string subnet_ipv4 = 3;
@@ -10168,6 +10546,7 @@ message AstraAttachment {
 }
 
 message AstraConfigStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated AstraAttachmentStatus astra_attachments_status = 1;
   repeated AstraMultiplaneInterfaceStatus multiplane_interfaces_status = 2;
   // False means attachment status is absent; preserve stored observations.
@@ -10180,6 +10559,7 @@ message AstraConfigStatus {
 
 // Readback from Xplane for the desired revision attempted on one logical port.
 message AstraMultiplaneInterfaceStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string logical_ifname = 1;
   // Absent when readback failed; explicit false means maintenance is off.
   optional bool maintenance_mode = 2;
@@ -10190,6 +10570,7 @@ message AstraMultiplaneInterfaceStatus {
 }
 
 message AstraAttachmentStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   int32 vni = 2;
   string subnet_ipv4 = 3;
@@ -10210,6 +10591,7 @@ message AstraAttachmentStatus {
 }
 
 enum AstraPhase {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   // PHASE_UNSPECIFIED represents an unspecified phase.
   PHASE_UNSPECIFIED = 0;
   // PHASE_PENDING means the requested configuration has not converged, including
@@ -10223,12 +10605,14 @@ enum AstraPhase {
   PHASE_ERROR = 4;
 }
 message AstraStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   AstraPhase phase = 1;
   string reason = 2;
   string message = 3;
 }
 
 message NVLinkGpu {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   reserved 1;
   reserved "nmx_m_id";
   int32 tray_index = 2;
@@ -10238,10 +10622,12 @@ message NVLinkGpu {
 }
 
 message MachineNVLinkStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated MachineNVLinkGpuStatusObservation gpu_status = 1;
 }
 
 message MachineNVLinkGpuStatusObservation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string gpu_id = 1;
   optional common.NVLinkPartitionId partition_id = 2;
   optional common.NVLinkLogicalPartitionId logical_partition_id = 3;
@@ -10286,6 +10672,7 @@ message NmxcBrowseResponse {
 
 // Describe an NVLink based Partition configuration and status
 message NVLinkPartition {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.NVLinkPartitionId id = 1;
   string name = 2;
   string nmx_m_id = 3;
@@ -10294,6 +10681,7 @@ message NVLinkPartition {
 }
 
 message NVLinkPartitionList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated NVLinkPartition partitions = 1;
 }
 
@@ -10325,6 +10713,7 @@ message NVLinkFabricSearchFilter {
 
 // Describe the desired configuration of an Logical Partition
 message NVLinkLogicalPartitionConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   Metadata metadata = 1;
   // The ID of tenant that NVLPartition belong to
   string tenant_organization_id = 2;
@@ -10337,12 +10726,14 @@ message NVLinkLogicalPartitionConfig {
 
 // Describe the status and applied configuration of an Logical Partition
 message NVLinkLogicalPartitionStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Provisioning state of this partition
   TenantState state = 1;
 }
 
 // Describe a Logical Partition configuration and status
 message NVLinkLogicalPartition {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.NVLinkLogicalPartitionId id = 1;
   NVLinkLogicalPartitionConfig config = 2;
 
@@ -10354,14 +10745,15 @@ message NVLinkLogicalPartition {
 }
 
 message NVLinkLogicalPartitionList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated NVLinkLogicalPartition partitions = 1;
 }
 
 message NVLinkLogicalPartitionCreationRequest {
   NVLinkLogicalPartitionConfig config = 1;
-  // Desired ID for this Partition. If the ID is not provided, NICo will generate
+  // Desired ID for this Partition. If the ID is not provided, Forge will generate
   // a random ID.
-  // The Partition ID must be unique within the NICo site.
+  // The Partition ID must be unique within the Forge site.
   optional common.NVLinkLogicalPartitionId id = 2;
 }
 
@@ -10601,15 +10993,21 @@ message TrimTableResponse{
 }
 
 message NvlinkNmxcEndpoint {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string chassis_serial = 1;
   string endpoint = 2;
 }
 
 message NvlinkNmxcEndpointList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   repeated NvlinkNmxcEndpoint entries = 1;
 }
 
 message DeleteNvlinkNmxcEndpointRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string chassis_serial = 1;
 }
 
@@ -10626,10 +11024,14 @@ message RemediationIdList {
   repeated common.RemediationId remediation_ids = 1;
 }
 message RemediationList {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated Remediation remediations = 1;
 }
 
 message Remediation {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.RemediationId id = 1;
   Metadata metadata = 2;
   google.protobuf.Timestamp creation_time = 3;
@@ -10657,30 +11059,36 @@ message DisableRemediationRequest {
 /// and the api server will give you back the other one(s).
 message FindAppliedRemediationIdsRequest {
   optional common.RemediationId remediation_id = 1;
-  optional common.MachineId dpu_machine_id = 2;
+  optional common.MachineId dpu_machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
 }
 message AppliedRemediationIdList {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.RemediationId remediation_ids = 1;
-  repeated common.MachineId dpu_machine_ids = 2;
+  repeated common.MachineId dpu_machine_ids = 2 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
 }
 message FindAppliedRemediationsRequest {
   common.RemediationId remediation_id = 1;
-  common.MachineId dpu_machine_id = 2;
+  common.MachineId dpu_machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
 }
 message AppliedRemediation {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.RemediationId remediation_id = 1;
-  common.MachineId dpu_machine_id = 2;
+  common.MachineId dpu_machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   int32 attempt = 3;
   bool succeeded = 4;
   google.protobuf.Timestamp applied_time = 5;
   Metadata metadata = 6; // only the labels will be populated.
 }
 message AppliedRemediationList {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated AppliedRemediation applied_remediations = 1;
 }
 
 message GetNextRemediationForMachineRequest {
-  common.MachineId dpu_machine_id = 1;
+  common.MachineId dpu_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
 }
 message GetNextRemediationForMachineResponse {
   optional common.RemediationId remediation_id = 1;
@@ -10688,7 +11096,7 @@ message GetNextRemediationForMachineResponse {
 }
 message RemediationAppliedRequest {
   common.RemediationId remediation_id = 1;
-  common.MachineId dpu_machine_id = 2;
+  common.MachineId dpu_machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   RemediationApplicationStatus status = 3;
 }
 message RemediationApplicationStatus {
@@ -10698,8 +11106,8 @@ message RemediationApplicationStatus {
 // end DPU remediation models
 
 message SetPrimaryDpuRequest {
-  common.MachineId host_machine_id = 1;
-  common.MachineId dpu_machine_id = 2;
+  common.MachineId host_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
+  common.MachineId dpu_machine_id = 2 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   // Deprecated compatibility alias for `force_reconcile`.
   bool reboot = 3 [deprecated = true];
   // Request another controller reconciliation even when the selected DPU is
@@ -10708,7 +11116,7 @@ message SetPrimaryDpuRequest {
 }
 
 message SetPrimaryInterfaceRequest {
-  common.MachineId host_machine_id = 1;
+  common.MachineId host_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.StableHostMachineId"];
   common.MachineInterfaceId interface_id = 2;
   // Deprecated compatibility alias for `force_reconcile`.
   bool reboot = 3 [deprecated = true];
@@ -10729,12 +11137,16 @@ enum DpuExtensionServiceDpuTarget {
 }
 
 enum DpuExtensionServiceType {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   KUBERNETES_POD = 0;
   DPF_HELM_CHART = 1;
 }
 
 // Immutable policy controlling when and where an extension service is deployed.
 enum DpuExtensionServiceDeploymentType {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   // Default: deploy through instance attachment.
   DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_DEMAND_DRIVEN = 0;
   // DPF Helm charts only: creation requests deployment to all DPUs managed by DPF.
@@ -10746,6 +11158,8 @@ enum DpuExtensionServiceDeploymentType {
 // This is distinct from DpuExtensionServiceDeploymentStatus, which describes
 // an individual service deployment on an instance.
 enum DpuExtensionServiceLifecycleState {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   DPU_EXTENSION_SERVICE_LIFECYCLE_STATE_CREATING = 0;
   DPU_EXTENSION_SERVICE_LIFECYCLE_STATE_READY = 1;
   DPU_EXTENSION_SERVICE_LIFECYCLE_STATE_UPDATING = 2;
@@ -10755,6 +11169,8 @@ enum DpuExtensionServiceLifecycleState {
 }
 
 message UsernamePassword {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string username = 1;
   string password = 2;
 }
@@ -10764,6 +11180,8 @@ message SessionToken {
 }
 
 message DpuExtensionServiceCredential {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string registry_url = 1;
 
   oneof type {
@@ -10773,6 +11191,8 @@ message DpuExtensionServiceCredential {
 }
 
 message DpuExtensionServiceVersionInfo {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string version = 1;
   string data = 2;
   bool has_credential = 3;
@@ -10781,6 +11201,8 @@ message DpuExtensionServiceVersionInfo {
 }
 
 message DpuExtensionService {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string service_id = 1;
 
   DpuExtensionServiceType service_type = 2;
@@ -10835,6 +11257,8 @@ enum ServiceVpcAddressFamily {
 
 // Network requirement for one service-facing interface.
 message ServiceVpcInterfaceRequirement {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // Required address family. Unspecified and unknown values are rejected.
   ServiceVpcAddressFamily address_family = 1;
 }
@@ -10894,7 +11318,7 @@ message UpdateDpuExtensionServiceRequest {
   string data = 4;
   optional DpuExtensionServiceCredential credential = 5;
   // If the field here is set, the update will only be applied if the version
-  // is equivalent to the current version on the NICo Site.
+  // is equivalent to the current version on the Forge Site.
   // If a concurrent update changed the site configuration, the API will return
   // a `ConcurrentModificationError`.
   optional int32 if_version_ctr_match = 6;
@@ -10933,6 +11357,8 @@ message DpuExtensionServiceSearchFilter {
 }
 
 message DpuExtensionServiceIdList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   repeated string service_ids = 1;
 }
 
@@ -10996,15 +11422,21 @@ message InstanceDpuExtensionServiceInfo {
 }
 
 message DpuExtensionServiceObservabilityConfigPrometheus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   uint32 scrape_interval_seconds = 1;
   string endpoint                = 2;
 }
 
 message DpuExtensionServiceObservabilityConfigLogging {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string path = 1;
 }
 
 message DpuExtensionServiceObservabilityConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   // The name of service being monitored OR the name of
   // the portion of the service being monitored.
   // This will default to the name of the service.
@@ -11018,11 +11450,13 @@ message DpuExtensionServiceObservabilityConfig {
 
 
 message DpuExtensionServiceObservability {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   repeated DpuExtensionServiceObservabilityConfig configs = 1;
 }
 
 // ScoutStreamApiBoundMessage is sent as part of scout initiating a new
-// streaming gRPC connection with nico-core-api. The agent will connect
+// streaming gRPC connection with carbide-api. The agent will connect
 // and sent an InitRequest, and then wait for control messages from
 // the API. For example, the API will send down a MlxDeviceLockdownStatusRequest,
 // and scout will populate an MlxDeviceLockdownStatusResponse and send
@@ -11036,8 +11470,8 @@ message ScoutStreamApiBoundMessage {
 
   oneof payload {
     // ScoutStreamInitRequest is sent as the first message to establish
-    // a connection between a scout agent and nico-core-api. After this,
-    // nico-core-api will populate a "request" within a ScoutStreamScoutBoundMessage,
+    // a connection between a scout agent and carbide-api. After this,
+    // carbide-api will populate a "request" within a ScoutStreamScoutBoundMessage,
     // send it to the scout agent, and expect the scout agent to respond
     // with a "response" from the oneof ScoutStreamApiBoundMessage options below.
     //
@@ -11059,7 +11493,7 @@ message ScoutStreamApiBoundMessage {
   }
 }
 
-// ScoutStreamScoutBoundMessage contains the requests from nico-core-api
+// ScoutStreamScoutBoundMessage contains the requests from carbide-api
 // that a connected scout agent should process and respond to,
 // populating a response from one of the ScoutStreamApiBoundMessages.
 message ScoutStreamScoutBoundMessage {
@@ -11089,7 +11523,7 @@ message ScoutStreamScoutBoundMessage {
 }
 
 // ScoutStreamInitRequest is sent by the scout agent to identify itself
-// and establish a connection to nico-core-api.
+// and establish a connection to carbide-api.
 message ScoutStreamInitRequest {
   common.MachineId machine_id = 1;
 }
@@ -11177,12 +11611,14 @@ enum ScoutStreamErrorStatus {
 // We can change that with additional fields on this struct
 // if necessary in the future.
 message PrefixFilterPolicyEntry {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string prefix = 1;
 }
 
 // A concrete per-VPC profile sent to the DPU. Every route target has a present
 // `vni` and `vni_self` false.
 message RoutingProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.RouteTarget route_target_imports             = 1;
   repeated common.RouteTarget route_targets_on_exports         = 2;
   bool leak_default_route_from_underlay                        = 3;
@@ -11249,8 +11685,7 @@ message DomainSearchQueryLegacy {
 message PxeDomain {
   oneof domain {
     dns.Domain new_domain = 1;
-    // WARNING: Updated to correct legacy type
-    DomainLegacy legacy_domain = 2;
+    Domain legacy_domain = 2;
   }
 }
 
@@ -11274,13 +11709,13 @@ message MachinePositionInfo {
 }
 
 message ModifyDPFStateRequest {
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   bool dpf_enabled = 2;
 }
 
 message DPFStateResponse {
   message DPFState {
-    common.MachineId machine_id = 1;
+    common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
     bool enabled = 2;
     bool used_for_ingestion = 3;
   }
@@ -11288,13 +11723,13 @@ message DPFStateResponse {
 }
 
 message GetDPFStateRequest {
-  repeated common.MachineId machine_ids = 1;
+  repeated common.MachineId machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 // --- DPF host snapshot ---
 
 message GetDPFHostSnapshotRequest {
-  common.MachineId host_machine_id = 1;
+  common.MachineId host_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 // Returns the snapshot as a JSON string. The server-side curates the field
@@ -11310,11 +11745,11 @@ message GetDPFServiceVersionsRequest {
 }
 
 message DPFServiceVersion {
-  // Service name (e.g. "dts", "doca-hbn", "nico-dpu-agent").
+  // Service name (e.g. "dts", "doca-hbn", "carbide-dpu-agent").
   string service = 1;
-  // Helm chart version from the nico config.
+  // Helm chart version from the carbide config.
   string config_helm_version = 2;
-  // Docker image tag from the nico config.
+  // Docker image tag from the carbide config.
   string config_docker_image_tag = 3;
   // Helm chart version observed on a live DPUServiceTemplate CR, if a
   // matching one exists. Empty if no template was found.
@@ -11343,7 +11778,7 @@ message ReleaseDPUServiceSyncHoldRequest {
     // rejected: the hold is per node, so accepting one would silently widen the
     // request from a single DPU to every DPU on its host. Assigned hosts are
     // declined -- name the instance instead.
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     // Release the hosts currently holding these instances, even though they are
     // assigned. Naming an instance is the acknowledgement that its tenant will
     // be disrupted, and each consent covers only the instance named: if a host
@@ -11377,7 +11812,7 @@ enum DPUServiceSyncReleaseStatus {
 
 message DPUServiceSyncReleaseResult {
   // The predicted or stable host acted on.
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   DPUServiceSyncReleaseStatus status = 2;
   // Names the DPU or instance responsible on the deferred statuses, and the
   // error on FAILED. Empty otherwise.
@@ -11396,23 +11831,23 @@ message FindPendingDPUServiceSyncIdsRequest {
 message FindPendingDPUServiceSyncsByIdsRequest {
   // Predicted and stable host IDs are accepted. Bounded by the server's
   // `max_find_by_ids`, like every other by-ids call.
-  repeated common.MachineId machine_ids = 1;
+  repeated common.MachineId machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 message ListDPUServiceSyncHistoryRequest {
   // The predicted or stable host whose history to return.
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
 }
 
 // One recorded DPU service sync. Completed entries appear only in the history
 // form.
 message PendingDPUServiceSync {
   // The predicted or stable host waiting for service sync.
-  common.MachineId machine_id = 1;
+  common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
   // First time DPF was seen waiting on this machine. Survives repeat requests,
   // so it measures the whole wait rather than the last observation.
   google.protobuf.Timestamp requested_at = 2;
-  // The host's managed state. NICo only releases on its own from Ready, so
+  // The host's managed state. Carbide only releases on its own from Ready, so
   // this is the field that says why a machine is still waiting.
   string state = 3;
   // Set when the host is currently allocated, so tenant impact is visible before
@@ -11471,7 +11906,7 @@ message MacAddressList {
 
 message GetComponentInventoryRequest {
   oneof target {
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     SwitchIdList switch_ids = 2;
     PowerShelfIdList power_shelf_ids = 3;
     MacAddressList compute_bmc_macs = 4;
@@ -11516,7 +11951,7 @@ message GetComponentPowerDetailsRequest {
   // Required homogeneous selection; exactly one target kind is accepted.
   oneof target {
     // Host machine IDs; DPU IDs are rejected by typed decoding.
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     // Managed NVLink switch IDs.
     SwitchIdList switch_ids = 2;
     // Managed power shelf IDs.
@@ -11724,7 +12159,7 @@ message GetComponentPowerDetailsResponse {
 
 message ComponentPowerControlRequest {
   oneof target {
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     SwitchIdList switch_ids = 2;
     PowerShelfIdList power_shelf_ids = 3;
     MacAddressList compute_bmc_macs = 6;
@@ -11785,7 +12220,7 @@ message ComponentResetRequest {
   // MAC-targeted BMC reset results echo
   // the requested MAC; ID-targeted results include the ID and resolved MAC.
   oneof target {
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     SwitchIdList switch_ids = 2;
     PowerShelfIdList power_shelf_ids = 3;
     MacAddressList compute_bmc_macs = 4;
@@ -11822,7 +12257,7 @@ message GetComponentResetStatusRequest {
   // Required, non-empty explicit targets, with the same selection and duplicate
   // rules as ComponentResetRequest. MAC status lookup requires no credentials.
   oneof target {
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     SwitchIdList switch_ids = 2;
     PowerShelfIdList power_shelf_ids = 3;
     MacAddressList compute_bmc_macs = 4;
@@ -11914,7 +12349,7 @@ message UpdateComputeTrayFirmwareTarget {
   // neither/both). machine_ids targets ingested trays; bmc_macs targets by BMC
   // MAC, including pre-ingestion. These are plain fields rather than a oneof so
   // field 1 stays wire-compatible with earlier releases that predate bmc_macs.
-  common.MachineIdList machine_ids = 1;
+  common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
   repeated ComputeTrayComponent components = 2;
   MacAddressList bmc_macs = 3;
 }
@@ -11982,7 +12417,7 @@ message UpdateComponentFirmwareResponse {
 
 message GetComponentFirmwareStatusRequest {
   oneof target {
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     SwitchIdList switch_ids = 2;
     PowerShelfIdList power_shelf_ids = 3;
     RackIdList rack_ids = 4;
@@ -12004,7 +12439,7 @@ message GetComponentFirmwareStatusResponse {
 
 message ListComponentFirmwareVersionsRequest {
   oneof target {
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     SwitchIdList switch_ids = 2;
     PowerShelfIdList power_shelf_ids = 3;
     RackIdList rack_ids = 4;
@@ -12047,6 +12482,7 @@ message SpxPartitionCreationRequest {
 }
 
 message SpxPartition {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   Metadata metadata = 1;
   common.SpxPartitionId id = 2;
   uint32 vni = 3;
@@ -12054,6 +12490,7 @@ message SpxPartition {
 }
 
 message SpxPartitionIdList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.SpxPartitionId spx_partition_ids = 1;
 }
 
@@ -12071,6 +12508,7 @@ message SpxPartitionSearchFilter {
 }
 
 message SpxPartitionList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated SpxPartition spx_partitions = 1;
 }
 
@@ -12122,6 +12560,8 @@ message AdminForceDeletePowerShelfResponse {
 // Operating system definition (CRUD resource, table operating_systems).
 // Type of Operating System variant
 enum OperatingSystemType {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.enum_derive) = "serde::Deserialize";
   OS_TYPE_UNSPECIFIED = 0;
   OS_TYPE_IPXE = 1;              // Raw inline iPXE script
   OS_TYPE_TEMPLATED_IPXE = 2; // iPXE OS using an iPXE template
@@ -12184,6 +12624,8 @@ enum ExpectedInterfaceIpAllocation {
 }
 
 message OperatingSystem {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   common.OperatingSystemId id = 1;
   string name = 2;
   optional string description = 3;
@@ -12280,6 +12722,8 @@ message OperatingSystemsByIdsRequest {
 }
 
 message OperatingSystemList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   repeated OperatingSystem operating_systems = 1;
 }
 
@@ -12343,6 +12787,7 @@ message GetMachineBootInterfacesRequest {
 // captured yet still reports its MAC (the model type requires both halves,
 // which the `TryFrom` conversion enforces).
 message MachineBootInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   optional string interface_id = 2;
 }
@@ -12351,6 +12796,7 @@ message MachineBootInterface {
 // owned machine. `primary_interface` is the designation `pick_boot_interface`
 // keys on.
 message MachineInterfaceBootInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   bool primary_interface = 2;
   // Vendor-named Redfish EthernetInterface.Id, absent until site-explorer has
@@ -12366,6 +12812,7 @@ message MachineInterfaceBootInterface {
 // A `predicted_machine_interfaces` row's boot interface: the candidate a host
 // offers in the window before its first DHCP lease creates an owned row.
 message PredictedBootInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   bool primary_interface = 2;
   optional string boot_interface_id = 3;
@@ -12376,6 +12823,7 @@ message PredictedBootInterface {
 // An `explored_endpoints` row's boot interface: site-explorer's per-cycle
 // automatic pick for a BMC endpoint, used only for endpoints no machine owns.
 message ExploredBootInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // BMC endpoint address this explored default was recorded against.
   string address = 1;
   optional string boot_interface_mac = 2;
@@ -12386,6 +12834,7 @@ message ExploredBootInterface {
 // interface deletion, keyed by MAC. `recorded_at` is included so the view can
 // show stale records (ones aged past the retention window).
 message RetainedBootInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string mac_address = 1;
   string boot_interface_id = 2;
   google.protobuf.Timestamp recorded_at = 3;
@@ -12417,6 +12866,7 @@ enum BootInterfaceSelectionSource {
 }
 
 message GetMachineBootInterfacesResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // The desired boot-interface generation, its latest persisted observation,
   // and any machine-controller work currently reconciling it.
   message Reconciliation {
@@ -12511,10 +12961,14 @@ message GetMachineBootInterfacesResponse {
 }
 
 message GetContainerRegistryCredentialRequest {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string registry = 1;
 }
 
 message GetContainerRegistryCredentialResponse {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
   string username = 1;
   string password = 2;
 }
@@ -12527,6 +12981,7 @@ message SetContainerRegistryCredentialRequest {
 
 // Identifies the lifecycle authority responsible for a site prefix.
 enum SitePrefixAuthority {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   option allow_alias = true;
 
   SITE_PREFIX_AUTHORITY_UNSPECIFIED = 0;
@@ -12537,12 +12992,14 @@ enum SitePrefixAuthority {
 
 // Describes where a site prefix may be routed.
 enum SitePrefixRoutingScope {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   SITE_PREFIX_ROUTING_SCOPE_UNSPECIFIED = 0;
   SITE_PREFIX_ROUTING_SCOPE_DATACENTER_ONLY = 1;
 }
 
 // Describes the current lifecycle state of a site prefix.
 enum SitePrefixLifecycleState {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
   SITE_PREFIX_LIFECYCLE_STATE_UNSPECIFIED = 0;
   // The tenant-managed prefix is not yet usable for new VpcPrefixes. Under
   // mutual isolation, readiness waits for every affected DPU to acknowledge
@@ -12557,6 +13014,7 @@ enum SitePrefixLifecycleState {
 
 // A site-level prefix that may contain VPC address space.
 message SitePrefix {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.SitePrefixId id = 1;
   SitePrefixConfig config = 2;
   SitePrefixStatus status = 3;
@@ -12567,6 +13025,7 @@ message SitePrefix {
 }
 
 message SitePrefixConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // IPv4 or IPv6 prefix in canonical CIDR notation.
   string prefix = 1;
   // Present only for tenant-managed site prefixes.
@@ -12575,6 +13034,7 @@ message SitePrefixConfig {
 }
 
 message SitePrefixStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   SitePrefixAuthority authority = 1;
   SitePrefixLifecycleState lifecycle_state = 2;
   // Tenant-wide point-in-time use for the owning tenant. Present only for
@@ -12584,6 +13044,7 @@ message SitePrefixStatus {
 }
 
 message SitePrefixQuotaUsage {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   uint32 used = 1;
   uint32 limit = 2;
 }
@@ -12643,15 +13104,18 @@ message SitePrefixesByIdsRequest {
 }
 
 message SitePrefixIdList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated common.SitePrefixId site_prefix_ids = 1;
 }
 
 message SitePrefixList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated SitePrefix site_prefixes = 1;
 }
 
 // Family-specific address configuration for a managed-host interface.
 message InterfaceAddressConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
 
   // Family shared by every address and prefix in this entry. Must be V4 or V6.
   AddressFamily address_family = 1;
@@ -12793,6 +13257,7 @@ message VpcRoutingStateRequest {
 // a site-global VNI override is not reflected here. Inspection must not silently
 // replace the version or VNI an operator approved for a mutation.
 message VpcRoutingState {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // VPC whose persisted state was read.
   common.VpcId id = 1;
   // VPC version observed with these allocations. Profile changes advance it;
@@ -12810,6 +13275,7 @@ message VpcRoutingState {
 
 // Allocation retained by the VPC in the pool other than its active allocation.
 message VpcRetainedVniAllocation {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Exact resource-pool name: vpc-vni or external-vpc-vni.
   string pool_name = 1;
   // Persisted nonnegative VNI. Distinct from the active VNI; inspection does
@@ -13069,12 +13535,14 @@ message MachineValidationAttemptLogList {
 // An IP address paired with its explicitly identified address family. The
 // family must be V4 or V6 and must match the address string.
 message IpAddress {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   AddressFamily address_family = 1;
   string address = 2;
 }
 
 // Address information for one physical NVOS management port.
 message SwitchNvosPortInfo {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string mac = 1;
   // Optional TCP service port used to reach NVOS on this management endpoint.
   optional uint32 service_port = 2;
@@ -13278,6 +13746,7 @@ message FindNicFirmwareSiteSelectionsByIdsResponse {
 // freshness or flash eligibility. The selector must match exactly one device when
 // assigned; absent or ambiguous matches return FAILED_PRECONDITION.
 message NicFirmwareCardSelector {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required identity. Omission or an invalid value returns INVALID_ARGUMENT.
   oneof identity {
     // Nonzero unicast MAC. Accepts twelve hexadecimal digits or six hexadecimal
@@ -13292,6 +13761,7 @@ message NicFirmwareCardSelector {
 
 // A live profile selected for one device, above machine, allocation and site settings.
 message NicFirmwareCardSelection {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required. Follows NicFirmwareCardSelector validation and matching rules.
   NicFirmwareCardSelector selector = 1;
   // Required live profile following NicFirmwareProfile.id. Invalid IDs return
@@ -13573,6 +14043,7 @@ enum SpdmAttesterSelectionStatus {
 }
 
 message SpdmMachineAttestationStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Always present: the machine whose status is reported.
   common.MachineId machine_id = 1;
   // Unfinished takes precedence over failed, waived, then all-passed.
@@ -13600,6 +14071,7 @@ message ListMachineAttestationStatusesResponse {
 // Administrator-managed desired inventory, separate from an NMX-C observed domain.
 // Membership and attributes are immutable; delete and recreate to change them.
 message NvLinkDomain {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Core-generated declaration UUID, not an NMX-C domain UUID.
   common.UUID id = 1;
   common.RackGroupId rack_group_id = 2;
@@ -13614,11 +14086,13 @@ message NvLinkDomain {
 }
 
 message NvLinkDomainStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // State JSON, state version and last controller outcome, as in RackStatus.
   LifecycleStatus lifecycle = 1;
 }
 
 message NvLinkDomainMember {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Required zero-based position in the rack group's racks array; zero is valid.
   optional uint32 rack_index = 1;
   // Required caller-supplied slot index; zero is valid.
@@ -13659,22 +14133,26 @@ message NvLinkDomainsByIdsRequest {
 }
 
 message NvLinkDomainList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated NvLinkDomain domains = 1;
 }
 
 // An IPv4 or IPv6 boot URL is required, and a family without one gets no boot URL. Boot URLs must
 // use http or https.
 message DhcpOptions {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   DhcpOptionsV4 v4 = 1;
   DhcpOptionsV6 v6 = 2;
 }
 
 message DhcpOptionsV4 {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string boot_url    = 1;
   repeated string dns_servers = 2;
 }
 
 message DhcpOptionsV6 {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string boot_url    = 1;
   repeated string dns_servers = 2;
 }
@@ -13749,6 +14227,7 @@ message InspectResourcePoolsResponse {
 
 // `ResourcePoolInspection` identifies a pool and reports the counts its backend can provide.
 message ResourcePoolInspection {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // NICo's logical pool name, e.g. vpc-vni.
   string name = 1;
   // Implementation selected for this pool; local inventory without a binding is Integrated.
@@ -13813,6 +14292,7 @@ enum ResourcePoolStatsStatus {
 // Used and free each equal the sum of their automatic and manual partitions.
 // For remote pools, only values within the accepted eligibility revision count.
 message ResourcePoolStats {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Allocated values, including allocations held by other bindings when eligible here.
   uint64 used = 1;
   // Values available for allocation; unavailable values are excluded from both totals.
@@ -13865,6 +14345,7 @@ message SpxMultiplaneRange {
 }
 
 message MachineSpxMultiplane {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   common.MachineId machine_id = 1;
   // Ordered by rail, then plane; at most 32 declared interfaces.
   repeated MachineSpxMultiplaneInterface interfaces = 2;
@@ -13874,6 +14355,7 @@ message MachineSpxMultiplane {
 }
 
 message MachineSpxMultiplaneInterface {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   string logical_ifname = 1;
   uint32 rail = 2;
   uint32 plane = 3;
@@ -13888,7 +14370,8 @@ message MachineSpxMultiplaneInterface {
 
 // Each DPU independently applies the host's desired interface configuration.
 message MachineSpxMultiplaneDpuStatus {
-  common.MachineId dpu_machine_id = 1;
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.MachineId dpu_machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   // One entry per declared interface, including entries without an observation.
   // The revision is the last attempted revision, not necessarily the current host revision.
   repeated AstraMultiplaneInterfaceStatus interfaces = 2;
@@ -13918,6 +14401,8 @@ message ReplaceSkuComponentsRequest {
 
 // Machine update manager settings, including the effective interval and configured caps.
 message MachineUpdatePolicy {
+  option (carbide.codegen.v1.message_derive) = "serde::Deserialize";
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Seconds between manager passes. 300 when not configured, an explicit 0 stays 0.
   uint64 effective_run_interval_seconds = 1;
   // firmware_global.requires_manual_upgrade.
@@ -13955,7 +14440,7 @@ message HostState {
   optional string instance_type_id = 7;
   optional string bmc_ip = 8;
   optional string bmc_mac = 9;
-  repeated common.MachineId dpu_ids = 10;
+  repeated common.MachineId dpu_ids = 10 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
   bool update_complete = 11;
   // The host's own flag. Unset means the global default applies.
   optional bool firmware_autoupdate = 12;
@@ -14065,6 +14550,7 @@ message RoutingProfilesByNamesRequest {
 
 // A configured base definition, before VPC overrides or effective defaults.
 message NamedRoutingProfile {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Exact key in fnn.routing_profiles; names are not an enumeration.
   string name = 1;
   // Always populated for a returned profile.
@@ -14074,6 +14560,7 @@ message NamedRoutingProfile {
 // Values from one fnn.routing_profiles entry. Optional properties preserve
 // unset versus explicit false/zero/empty; these are not resolved VPC policies.
 message NamedRoutingProfileConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Route targets imported by the DPU VRF.
   common.RouteTargets route_target_imports = 1;
   // Route targets applied to routes exported by the DPU.
@@ -14204,6 +14691,7 @@ message MachineStatesByIdsRequest {
 
 // One machine's lifecycle state.
 message MachineStateSummary {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Always present in FindMachineStatesByIds responses.
   common.MachineId id = 1;
   // The same string as Machine.state, using the machine's own controller state.
@@ -14212,6 +14700,7 @@ message MachineStateSummary {
 
 // Current lifecycle states for the requested machines.
 message MachineStateList {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Existing requested machines, sorted by ID, including DPUs without a host
   // or loopback IP. Missing IDs are omitted.
   repeated MachineStateSummary machines = 1;
@@ -14219,6 +14708,7 @@ message MachineStateList {
 
 // Last rack reprovisioning request skipped by a power shelf controller.
 message PowerShelfRackReprovisioningSkip {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   google.protobuf.Timestamp requested_at = 1;
   string reason = 2;
 }
@@ -14270,7 +14760,7 @@ message GetComponentFirmwareDetailsRequest {
   // Required homogeneous selection; never inferred from another identifier.
   oneof target {
     // Host IDs only; the typed Rust decoder rejects DPU IDs.
-    common.MachineIdList machine_ids = 1;
+    common.MachineIdList machine_ids = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineIdList"];
     // Managed NVLink switch IDs.
     SwitchIdList switch_ids = 2;
     // Managed power shelf IDs.
@@ -14689,6 +15179,7 @@ message CancelVpcCreationResponse {
 // Read-only evidence of the hardware reservation used to exclude conflicting NIC firmware work.
 // Core retains the last command after settlement until a new command replaces it.
 message NicFirmwareDispatchStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   // Always populated. Request identity assigned before dispatch.
   common.UUID token = 1;
   // Always populated. When Core recorded ownership, before transport delivery.
@@ -14724,7 +15215,7 @@ message NicFirmwareDispatchStatus {
 
   message InstanceReboot {
     // Always populated. Host selected for the reboot.
-    common.MachineId machine_id = 1;
+    common.MachineId machine_id = 1 [(carbide.codegen.v1.field_rust_type) = ".common.HostMachineId"];
     // Always populated. Allocation that authorized the request, even after release.
     common.InstanceId instance_id = 2;
     // Always populated from the BMC endpoint captured for this request. Unknown fields are unset.
