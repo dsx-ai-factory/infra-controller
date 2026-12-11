@@ -36,6 +36,7 @@ Show one test's result within a run (with history):
 ")]
 pub(crate) enum Args {
     #[clap(about = "Show results")]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Show(ShowResultsOptions),
 }
 

@@ -11,8 +11,8 @@ machines for a given bundle ID.
 
 ```text
 nico-admin-cli attestation measured-boot bundle list machines
-[--is-id] [--is-name] [--extended] [--sort-by]
-[-h|--help] <IDENTIFIER>
+[--is-id] [--is-name] [-h|--help]
+<IDENTIFIER>
 ```
 
 ## DESCRIPTION
@@ -28,24 +28,6 @@ Explicitly say the identifier is bundle ID.
 `--is-name`
 
 Explicitly say the identifier is a bundle name.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

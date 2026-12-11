@@ -10,8 +10,7 @@ nico-admin-cli-credential-add-bmc - Add BMC credentials
 
 ```text
 nico-admin-cli credential add-bmc <--kind> <--password>
-[--username] [--mac-address] [--extended]
-[--sort-by] [-h|--help]
+[--username] [--mac-address] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -43,24 +42,6 @@ The username of BMC
 `--mac-address <MAC_ADDRESS>`
 
 The MAC address of the BMC
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

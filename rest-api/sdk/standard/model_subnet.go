@@ -649,9 +649,21 @@ func (o Subnet) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *Subnet) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varSubnet := _Subnet{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varSubnet)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Subnet(varSubnet)
+
+	return err
+}
+
+func (o *Subnet) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -665,11 +677,12 @@ func (o *Subnet) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Subnet")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -709,17 +722,13 @@ func (o *Subnet) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varSubnet := _Subnet{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varSubnet)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSubnet)
 	if err != nil {
 		return err
 	}
 
 	*o = Subnet(varSubnet)
-
-	return err
+	return nil
 }
 
 type NullableSubnet struct {
