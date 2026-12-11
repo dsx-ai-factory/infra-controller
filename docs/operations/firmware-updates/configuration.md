@@ -35,7 +35,7 @@ A definition contains model-level settings and one or more component entries:
 | `type` | Component | Identifies the component as BMC, UEFI, CEC, NIC, CPLD, HGX BMC, GPU, CX7, a combined BMC and UEFI package, or the firmware of one drive model. In legacy TOML, the type is the key below `components`, and a drive is keyed `drive-<model>`. The API names a drive with type `Drive` and a separate `driveModel`. |
 | `current_version_reported_as` | Component | Regular expression used to find the component in the firmware inventory reported by the BMC. The API derives this matcher from the vendor, model, and component type; for a drive it is `^Drive_<driveModel>_`, with the model's regex characters escaped. |
 | `preingest_upgrade_when_below` | Component | Sets the threshold for pre-ingestion firmware work. A lower reported version triggers an update when global automatic updates are enabled. |
-| `version_format` | Component | Optional. Selects how NICo orders the component's version strings when it compares a reported version with `preingest_upgrade_when_below`. The only accepted value is `vbios`. When omitted, NICo uses the generic ordering. |
+| `version_format` | Component | Optional. Selects how NICo orders the component's version strings when it compares a reported version with `preingest_upgrade_when_below`. The only accepted value is `vbios`. When omitted, NICo uses the generic ordering. Can be set only in a legacy `metadata.toml` or in `host_models`; the API does not expose it. |
 | `known_firmware` | Component | Lists the versions NICo can install and the artifacts used to install them. |
 | `version` | Firmware version | Version string NICo expects the firmware inventory to report after installation. |
 | `default` | Firmware version | Marks the desired version used for drift detection after ingestion. |
@@ -70,6 +70,10 @@ version. NICo then requires both the reported version and
 hexadecimal digits each, and orders them field by field as bytes. Upper-case
 and lower-case digits are equal.
 
+Set the format in the component's legacy `metadata.toml` entry or in the
+static `host_models` configuration. The Host Firmware Config API does not
+expose this setting.
+
 ```toml
 [components.gpu]
 current_version_reported_as = "^ExpBoard_1$"
@@ -78,12 +82,21 @@ version_format = "vbios"
 ```
 
 - `version_format` is optional and has no default value. Any value other than
-  `vbios` is a configuration error.
-- NICo checks each component after it merges a `metadata.toml` into the
-  catalog. If a component then has a `preingest_upgrade_when_below` that does
-  not match its format, NICo logs an error and ignores the whole file.
-- If a reported version does not match the format, NICo logs a warning and
-  does not check that component against its minimum.
+  `vbios` is a configuration error: in `host_models`, `nico-api` does not
+  start, and NICo ignores a `metadata.toml` that contains it.
+- NICo rejects a `preingest_upgrade_when_below` that does not match the
+  component's format when it loads the configuration. In `host_models`,
+  `nico-api` does not start. For a `metadata.toml`, NICo checks each component
+  after it merges the file into the catalog; on a mismatch, it logs an error
+  and ignores the whole file.
+- NICo does not check a `preingest_upgrade_when_below` set through the Host
+  Firmware Config API against the format when it stores the value.
+- If the reported version or `preingest_upgrade_when_below` does not match
+  the format, NICo logs a warning and marks the component as unchecked. With
+  automatic updates enabled, the initial check waits for one refreshed
+  exploration report. If the component still cannot be checked and no other
+  checked component is below its minimum, firmware pre-ingestion completes
+  without enforcing this component's minimum.
 - The setting applies to the pre-ingestion threshold only. The machine
   controller ignores it: after ingestion, it starts an update when the
   reported version differs from the default version.
