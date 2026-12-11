@@ -65,6 +65,16 @@ impl NvosProber for TcpNvosProber {
     }
 }
 
+/// Treats every NVOS as reachable, for sites with reachability checks disabled.
+pub struct SkipNvosProbe;
+
+#[async_trait]
+impl NvosProber for SkipNvosProbe {
+    async fn probe(&self, _ip: IpAddr) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct SwitchStateHandlerServices {
     /// Event metric destination shared by the controller and credential rotation engine.
