@@ -329,6 +329,10 @@ an explicit site security decision.
 
 DHCPv6 for relay-facing physical networks is opt-in and uses a separate Kea6 workload and relay VIP. [Deploy DHCPv6](dhcpv6-deployment.md) describes network requirements, stable server identity, values, and deployment verification. IPv6-only FNN admin networks use the DPU-local DHCPv6 service described in [Initial Network Configuration](#initial-network-configuration).
 
+To use your own HTTP PXE endpoint, configure matching URLs in `nico-api` and `nico-dhcp` as
+described in [Configure the PXE Service URL](ipxe-script-variables.md#configure-the-pxe-service-url).
+Numeric `next-server` keeps the provisioning IPv4 address.
+
 ### 2.1 How `nico-dhcp` Works
 
 `nico-dhcp` is **not** a standalone DHCP daemon. It is a [Kea DHCP](https://www.isc.org/kea/) hooks library (`cdylib`) loaded into the upstream Kea v4 server inside the `nico-dhcp` container. Every DHCPDISCOVER/REQUEST is intercepted by the hooks library and forwarded to `nico-api` over mTLS gRPC (the `discover_dhcp` RPC). `nico-api` decides what address to lease based on:
@@ -623,7 +627,7 @@ NICo's DNS layer has two distinct pieces:
 | Piece | Backed by | Serves |
 |---|---|---|
 | `nico-dns` | A standalone DNS server (the `carbide-dns` binary) that answers every query from `nico-api` record data (see [section 3.1](#31-nico-dns-zones-and-what-they-serve)) | The site's authoritative zones — generated from machine, instance, and tenant records in the `nico-api` database |
-| `unbound` (recursive resolver) | Unbound | The resolver that managed machines (host BMCs, host OS, DPU OS, DPU BMCs) use for *all* DNS lookups |
+| Recursive resolver | Optional bundled Unbound or an existing site resolver | Resolves service, site, and external names for managed machines |
 
 These two roles are independent. Managed machines never query `nico-dns` directly — they query the recursive resolver, which forwards or recurses as needed.
 
@@ -648,7 +652,7 @@ To configure `nico-dns`:
 
 ### 3.2 `unbound` Recursive Resolver for Managed Machines
 
-Managed machines (host OS, DPU OS, host BMCs, DPU BMCs) need a recursive resolver that can resolve **both** the site-internal NICo service zone and external names. NICo deploys an `unbound` instance for this purpose.
+Managed machines (host OS, DPU OS, host BMCs, DPU BMCs) need a resolver for the required service, site, and external names. You can deploy the bundled Unbound instance or configure an existing site resolver. The following Unbound setup applies only when you use the bundled resolver.
 
 The resolver address is distributed to managed machines via **DHCP option 6**, set in the `nico-dhcp` Kea hook parameter `carbide-nameservers` (the `config.kea.hookParameters.nameservers` Helm value emits it). Managed machines have no compiled-in resolver address — changing the resolver is a DHCP configuration change, not a rebuild.
 
@@ -668,7 +672,7 @@ The Unbound Deployment declares a ConfigMap Reloader annotation. Where that cont
 
 ### 3.3 `.nico` DNS Service Endpoints
 
-A fixed set of NICo service hostnames are resolved by DPU agents, host PXE loaders, and other in-band management components at runtime. Some consumers use compiled hostnames and require DNS to redirect them. Scout's loader and update checker also accept boot URL overrides, as described below.
+DPU agents, host PXE loaders, and other in-band management components resolve service hostnames at runtime. Some consumers use compiled hostnames and require records for those exact names. PXE discovery can use your own resolvable DNS name. Scout's loader and update checker also accept boot URL overrides.
 
 Two TLD conventions exist:
 
@@ -682,7 +686,7 @@ Use the following records for the hostnames queried by your deployed components:
 | Hostname | Port | Resolves to | Purpose | Configurable at runtime? |
 |---|---|---|---|---|
 | `carbide-api.forge` (default) or `nico-api.nico` (rebranded image) | 443 | `nico-api` external LoadBalancer VIP | NICo gRPC API | Partly - there is no `NICO_API_URL` setting. Stock DPU agents use `carbide-api.forge` unless the interface is on the static-assignments segment and `external_api_url` is set; see [DNS Service Endpoints](../configuration/dns-service-endpoints.md) |
-| `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | `nico-pxe` LoadBalancer VIP | iPXE scripts, cloud-init, internal APT, and the legacy bootstrap-CA endpoint | The DNS record remains fixed for general consumers. Stock DPU agents resolve `carbide-pxe.forge` at startup and stop if it does not resolve. DPF can separately configure bootstrap CA acquisition through a complete URL override or mounted Secret or ConfigMap. Non-DPF boot instructions include `pxe_uri`. Other consumers retain the compatibility hostname. |
+| `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | `nico-pxe` LoadBalancer VIP | iPXE scripts, cloud-init, internal APT, and the legacy bootstrap-CA endpoint | Stock DPU agents still require `carbide-pxe.forge` at startup. Configure `nico_pxe_service_url` and the matching `nico-dhcp` setting for the boot/service endpoint; refer to [Configure the PXE Service URL](ipxe-script-variables.md#configure-the-pxe-service-url). DPF bootstrap CA overrides remain separate. |
 | `carbide-static-pxe.forge` (stock fallback) | 80 | `nico-pxe` VIP in the reference Helm deployment, or a site-specific asset server | Full Scout filesystem and update checks | **Yes, at boot.** Refer to [Scout Static Boot Asset Server](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) for full-image and update URL selection. |
 | `carbide-ntp.forge` | 123 | Reachable `nico-ntp` VIPs or site NTP servers (A for IPv4, AAAA for IPv6) | NTP fallback for DPU-local DHCP | Configure DNS records for the hostname compiled into the agent. An AAAA record enables DPU-local DHCPv6 to advertise NTP in option 56. Refer to [NTP Service](../configuration/dns-service-endpoints.md#carbide-ntpforge--nico-ntpnico---ntp-service). |
 | `unbound.nico` | 53 | `unbound` LoadBalancer VIP | Recursive DNS resolver | Yes — the resolver address itself is distributed via DHCP option 6 |
@@ -780,7 +784,9 @@ managed host's BMC web UI shell, or another client on its network), confirm the
 service zone resolves.
 
 The loop below assumes stock agents and that your deployment publishes the
-listed records. For an image rebuilt with the rebranded names, replace the
+listed records through Unbound. With another resolver, use its address in
+place of `<UNBOUND_VIP>` and omit the unused `unbound.nico` record. For an
+image rebuilt with the rebranded names, replace the
 complete `carbide-api.forge` and `carbide-pxe.forge` hostnames with
 `nico-api.nico` and `nico-pxe.nico` in the loop and the reachability checks.
 If `external_api_url` is set, also check its hostname from the
@@ -834,7 +840,7 @@ curl -sf --max-time 5 http://carbide-pxe.forge/metrics -o /dev/null && echo OK |
 dig +short +timeout=3 example.com @unbound.nico
 ```
 
-A successful external recursion via `unbound.nico` confirms both DHCP option 6 (clients learn the resolver) and `unbound`'s recursion policy are correct.
+A successful query to `unbound.nico` verifies that resolver's external resolution. Check the client's received DHCP option 6 and effective resolver configuration separately. For another resolver, perform the same check against its address.
 
 ### 3.5 IPv6 Connections from Core to Dependencies
 
@@ -919,10 +925,10 @@ expanding the rollout to the rest of the fleet:
       managed DPUs, configured with DHCP relay for each address family in use.
       DHCPv4 relays use `nico-dhcp-external`. DHCPv6 relays use the separate
       `nico-dhcp6-external` IPv6 VIP.
-- [ ] LoadBalancer VIPs assigned for `nico-api`, DHCPv4 (`nico-dhcp-external`), optional DHCPv6 (`nico-dhcp6-external`), `nico-pxe`, `nico-dns` (one per replica), `nico-ssh-console-rs`, and `unbound`.
-- [ ] `unbound`'s `local_data.conf` ConfigMap contains A records for
+- [ ] LoadBalancer VIPs assigned for `nico-api`, DHCPv4 (`nico-dhcp-external`), optional DHCPv6 (`nico-dhcp6-external`), `nico-pxe`, `nico-dns` (one per replica), `nico-ssh-console-rs`, and `unbound` when deployed.
+- [ ] The selected resolver resolves A records for
       `carbide-api.forge` and `carbide-pxe.forge` (`nico-api.nico` and
-      `nico-pxe.nico` for rebranded images), `unbound.nico`, and the OTel
+      `nico-pxe.nico` for rebranded images), `unbound.nico` when deployed, and the OTel
       receiver hostname set by `otlpSiteEndpoint` (default
       `otel-receiver.forge`).
       The resolver can also resolve each hostname used by Scout's effective
@@ -931,8 +937,9 @@ expanding the rollout to the rest of the fleet:
       NTP hostname queried by the deployed agent for its DPU-local DHCPv4
       fallback, and AAAA records for its DPU-local DHCPv6 option-56 fallback,
       for each address family in use (`carbide-ntp.forge` for stock agents).
-- [ ] `nico-dns` zone for `initial_domain_name` is delegated from upstream DNS, or `unbound` forwards the zone to the `nico-dns` VIPs.
-- [ ] `unbound.nico` resolves every NICo service hostname (verified with the `dig` loop in [section 3.4](#34-how-to-verify-dns-is-working)).
+- [ ] `nico-dns` zone for `initial_domain_name` is delegated from upstream DNS, or the selected resolver forwards the zone to the `nico-dns` VIPs.
+- [ ] The selected resolver resolves every required NICo service hostname (verified with the `dig` loop in [section 3.4](#34-how-to-verify-dns-is-working)).
+- [ ] If a PXE service URL is configured, `nico-api` and every serving `nico-dhcp` instance use the same service URL, and the URL is resolvable (refer to [Configure the PXE Service URL](ipxe-script-variables.md#configure-the-pxe-service-url)).
 - [ ] Select the bootstrap-CA mode intentionally.
 - [ ] For non-DPF `embedded`, deploy site-specific artifacts built with `BOOTSTRAP_CA_PATH`, verify their integrity, and enforce Secure Boot or an equivalent trusted boot chain.
 - [ ] For non-DPF `mounted`, verify that provisioning installs a valid bundle at `/opt/forge/forge_root.pem` on every DPU and that each DPU authenticates the NICo API without TLS errors.
