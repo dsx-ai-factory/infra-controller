@@ -38,12 +38,7 @@ async fn failed_workflow_occupies_its_host_until_state_departure(
     txn.commit().await?;
 
     let mut txn = pool.txn_begin().await?;
-    assert_eq!(
-        NicFirmwareUpdate
-            .get_updates_in_progress(txn.as_mut())
-            .await?,
-        HashSet::from([host]),
-    );
+    assert_eq!(in_progress(txn.as_mut()).await?, HashSet::from([host]));
     txn.commit().await?;
     sqlx::query("UPDATE machines SET controller_state = $2 WHERE id = $1")
         .bind(host)
@@ -51,12 +46,7 @@ async fn failed_workflow_occupies_its_host_until_state_departure(
         .execute(&pool)
         .await?;
     let mut txn = pool.txn_begin().await?;
-    assert!(
-        NicFirmwareUpdate
-            .get_updates_in_progress(txn.as_mut())
-            .await?
-            .is_empty()
-    );
+    assert!(in_progress(txn.as_mut()).await?.is_empty());
     txn.commit().await?;
     Ok(())
 }

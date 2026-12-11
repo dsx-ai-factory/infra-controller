@@ -6935,10 +6935,16 @@ message ForgeAgentControlResponse {
   }
 
   // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
+  // Used during initial preparation, when locating a selected card, and after activation.
   // The report has no correlation token. A confirmed empty inventory is accepted
-  // only if Scout collected it strictly after the current request's cutoff and
-  // Core is still requesting inventory. Core can advance the cutoff after
-  // activation when it needs another collection.
+  // only during an eligible firmware phase and if Scout collected it strictly
+  // after the applicable inventory cutoff. During missing-target recovery, Core
+  // infers eligibility from the phase, target absence and a recorded Scout contact
+  // (which need not be in the current phase);
+  // the state revision, reboot and settled hardware-command times bound freshness,
+  // not later heartbeats. It does not require a matching inventory request.
+  // Core can advance the cutoff
+  // after activation when it needs another collection.
   // Eligible collection times are compared at the database's
   // microsecond precision. An older report is acknowledged without replacing the
   // stored inventory; equal times may replace it.
@@ -6962,6 +6968,10 @@ message ForgeAgentControlResponse {
     MlxAction mlx_action = 11;
     FirmwareUpgrade firmware_upgrade = 12;
     MlxDeviceInfoReport mlx_device_info_report = 13;
+    // Repeat TPM preparation and host registration after a NIC firmware update.
+    // Skip the mlxconfig reset and link settings on all InfiniBand cards.
+    // A separate action keeps older Scouts from performing ordinary discovery.
+    Discovery rediscovery = 14;
   }
 }
 
