@@ -82,6 +82,9 @@ pub(super) mod generic_ami;
 /// Support of HPE ProLiant DL380a Gen11 servers (iLO 6).
 pub(super) mod hpe_proliant_dl380a_gen11;
 
+/// Support of Supermicro rack servers.
+pub(super) mod supermicro_server;
+
 /// Support of Dell PowerEdge R750 servers.
 pub(super) mod dell_poweredge_r750;
 
