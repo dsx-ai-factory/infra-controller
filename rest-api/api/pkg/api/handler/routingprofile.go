@@ -56,7 +56,7 @@ func NewGetTenantRoutingProfileHandler(dbSession *cdb.Session, scp *sc.ClientPoo
 // @Success 200 {object} model.APITenantRoutingProfile
 // @Router /v2/org/{org}/nico/tenant/{id}/routing-profile [get]
 // @Router /v2/org/{org}/nico/tenant/current/routing-profile [get]
-func (h GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
+func (gtrph GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("TenantRoutingProfile", "Get", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -65,12 +65,12 @@ func (h GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
-	provider, tenant, ownTenant, apiErr := resolveRoutingProfileTenant(ctx, logger, h.dbSession, org, dbUser, c.Param("id"), true)
+	provider, tenant, ownTenant, apiErr := resolveRoutingProfileTenant(ctx, logger, gtrph.dbSession, org, dbUser, c.Param("id"), true)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 	siteID := c.QueryParam("siteId")
-	site, err := common.GetSiteFromIDString(ctx, nil, siteID, h.dbSession)
+	site, err := common.GetSiteFromIDString(ctx, nil, siteID, gtrph.dbSession)
 	if err != nil {
 		switch {
 		case errors.Is(err, common.ErrInvalidID):
@@ -90,7 +90,7 @@ func (h GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		provider = nil
 	}
 	if provider == nil {
-		hasSiteAccess, err := common.TenantHasSiteAccess(ctx, nil, h.dbSession, tenant, site.ID)
+		hasSiteAccess, err := common.TenantHasSiteAccess(ctx, nil, gtrph.dbSession, tenant, site.ID)
 		if err != nil {
 			logger.Error().Err(err).Msg("error checking Tenant access to Site")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to determine Tenant access to Site, DB error", nil)
@@ -105,13 +105,13 @@ func (h GetTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	if site.Config == nil || !site.Config.NativeNetworking {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in query must have native networking enabled", nil)
 	}
-	stc, err := h.scp.GetClientByID(site.ID)
+	stc, err := gtrph.scp.GetClientByID(site.ID)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 	}
 
-	allowAlternatives, err := common.TenantHasTargetedInstanceCreation(ctx, nil, h.dbSession, tenant, &common.TenantPrivilegeScope{SiteID: &site.ID})
+	allowAlternatives, err := common.TenantHasTargetedInstanceCreation(ctx, nil, gtrph.dbSession, tenant, &common.TenantPrivilegeScope{SiteID: &site.ID})
 	if err != nil {
 		logger.Error().Err(err).Msg("error resolving TargetedInstanceCreation for Tenant/Site")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to verify privileges for Site", nil)
@@ -154,7 +154,7 @@ func NewUpdateTenantRoutingProfileHandler(dbSession *cdb.Session, scp *sc.Client
 // @Success 200 {object} model.APITenantRoutingProfile
 // @Router /v2/org/{org}/nico/tenant/{id}/routing-profile [patch]
 // @Router /v2/org/{org}/nico/tenant/current/routing-profile [patch]
-func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
+func (utrph UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, span := common.SetupHandler("TenantRoutingProfile", "Update", c)
 	if span != nil {
 		defer span.End()
@@ -167,7 +167,7 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
 
-	provider, tenant, ownTenant, apiErr := resolveRoutingProfileTenant(ctx, logger, h.dbSession, org, dbUser, c.Param("id"), false)
+	provider, tenant, ownTenant, apiErr := resolveRoutingProfileTenant(ctx, logger, utrph.dbSession, org, dbUser, c.Param("id"), false)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
@@ -181,7 +181,7 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid routing profile update request", err)
 	}
 
-	site, err := common.GetSiteFromIDString(ctx, nil, req.SiteID, h.dbSession)
+	site, err := common.GetSiteFromIDString(ctx, nil, req.SiteID, utrph.dbSession)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find Site specified in request", nil)
@@ -195,7 +195,7 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 		}
 		provider = nil
 	}
-	privileged, err := common.TenantHasTargetedInstanceCreation(ctx, nil, h.dbSession, tenant, &common.TenantPrivilegeScope{
+	privileged, err := common.TenantHasTargetedInstanceCreation(ctx, nil, utrph.dbSession, tenant, &common.TenantPrivilegeScope{
 		SiteID: &site.ID,
 	})
 	if err != nil {
@@ -208,7 +208,7 @@ func (h UpdateTenantRoutingProfileHandler) Handle(c echo.Context) error {
 	if site.Status != cdbm.SiteStatusRegistered || site.Config == nil || !site.Config.NativeNetworking {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site must be Registered with native networking enabled", nil)
 	}
-	stc, err := h.scp.GetClientByID(site.ID)
+	stc, err := utrph.scp.GetClientByID(site.ID)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
@@ -359,7 +359,7 @@ func NewGetVPCRoutingProfileHandler(dbSession *cdb.Session, scp *sc.ClientPool) 
 // @Param vpcId path string true "ID of VPC"
 // @Success 200 {object} model.APIVpcRoutingState
 // @Router /v2/org/{org}/nico/vpc/{vpcId}/routing-profile [get]
-func (h GetVPCRoutingProfileHandler) Handle(c echo.Context) error {
+func (gvrph GetVPCRoutingProfileHandler) Handle(c echo.Context) error {
 	org, user, ctx, logger, span := common.SetupHandler("VPCRoutingProfile", "Get", c)
 	if span != nil {
 		defer span.End()
@@ -368,7 +368,7 @@ func (h GetVPCRoutingProfileHandler) Handle(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
 
-	vpc, stc, apiErr := h.authorize(ctx, logger, org, user, c.Param("id"))
+	vpc, stc, apiErr := gvrph.authorize(ctx, logger, org, user, c.Param("id"))
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
@@ -404,7 +404,7 @@ func NewUpdateVPCRoutingProfileHandler(dbSession *cdb.Session, scp *sc.ClientPoo
 // @Param request body model.APIVpcRoutingProfileUpdateRequest true "Destination profile and optional VNI"
 // @Success 200 {object} model.APIVpcRoutingState
 // @Router /v2/org/{org}/nico/vpc/{vpcId}/routing-profile [patch]
-func (h UpdateVPCRoutingProfileHandler) Handle(c echo.Context) error {
+func (uvrph UpdateVPCRoutingProfileHandler) Handle(c echo.Context) error {
 	org, user, ctx, logger, span := common.SetupHandler("VPCRoutingProfile", "Update", c)
 	if span != nil {
 		defer span.End()
@@ -416,7 +416,7 @@ func (h UpdateVPCRoutingProfileHandler) Handle(c echo.Context) error {
 	defer cancel()
 
 	// First, authorize the provider administrator and resolve the VPC's site client.
-	vpc, stc, apiErr := h.authorize(ctx, logger, org, user, c.Param("id"))
+	vpc, stc, apiErr := uvrph.authorize(ctx, logger, org, user, c.Param("id"))
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
@@ -497,7 +497,7 @@ func NewReleaseVPCInactiveVniHandler(dbSession *cdb.Session, scp *sc.ClientPool)
 // @Param request body model.APIVpcInactiveVniReleaseRequest true "Originally observed version and inactive VNI"
 // @Success 200 {object} model.APIVpcInactiveVniReleaseResult
 // @Router /v2/org/{org}/nico/vpc/{vpcId}/routing-profile/release-inactive-vni [post]
-func (h ReleaseVPCInactiveVniHandler) Handle(c echo.Context) error {
+func (rvivh ReleaseVPCInactiveVniHandler) Handle(c echo.Context) error {
 	org, user, ctx, logger, span := common.SetupHandler("VPCRoutingProfile", "ReleaseInactiveVni", c)
 	if span != nil {
 		defer span.End()
@@ -507,7 +507,7 @@ func (h ReleaseVPCInactiveVniHandler) Handle(c echo.Context) error {
 	defer cancel()
 
 	// First, authorize the provider administrator and resolve the VPC's site client.
-	vpc, stc, apiErr := h.authorize(ctx, logger, org, user, c.Param("id"))
+	vpc, stc, apiErr := rvivh.authorize(ctx, logger, org, user, c.Param("id"))
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
@@ -562,15 +562,15 @@ func (h ReleaseVPCInactiveVniHandler) Handle(c echo.Context) error {
 // authorize requires a provider administrator and verifies that both the VPC and
 // its registered site belong to that provider. It returns the VPC and its site's
 // Temporal client for the Core calls that follow.
-func (h vpcRoutingProfileHandler) authorize(ctx context.Context, logger zerolog.Logger, org string, user *cdbm.User, vpcID string) (*cdbm.Vpc, tclient.Client, *cutil.APIError) {
+func (vrph vpcRoutingProfileHandler) authorize(ctx context.Context, logger zerolog.Logger, org string, user *cdbm.User, vpcID string) (*cdbm.Vpc, tclient.Client, *cutil.APIError) {
 	if user == nil {
 		return nil, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
-	provider, apiErr := common.IsProvider(ctx, logger, h.dbSession, org, user, false)
+	provider, apiErr := common.IsProvider(ctx, logger, vrph.dbSession, org, user, false)
 	if apiErr != nil {
 		return nil, nil, apiErr
 	}
-	vpc, err := common.GetVpcFromIDString(ctx, nil, vpcID, []string{cdbm.SiteRelationName}, h.dbSession)
+	vpc, err := common.GetVpcFromIDString(ctx, nil, vpcID, []string{cdbm.SiteRelationName}, vrph.dbSession)
 	if err != nil {
 		switch {
 		case errors.Is(err, common.ErrInvalidID):
@@ -594,7 +594,7 @@ func (h vpcRoutingProfileHandler) authorize(ctx context.Context, logger zerolog.
 	if vpc.Site.Status != cdbm.SiteStatusRegistered {
 		return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "VPC Site is not in Registered state", nil)
 	}
-	stc, err := h.scp.GetClientByID(vpc.SiteID)
+	stc, err := vrph.scp.GetClientByID(vpc.SiteID)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Temporal client for VPC Site")
 		return nil, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
@@ -673,7 +673,7 @@ func NewGetSiteRoutingProfileDefinitionHandler(dbSession *cdb.Session, scp *sc.C
 // @Param siteId query string true "ID of Site"
 // @Success 200 {object} model.APISiteRoutingProfileDefinition
 // @Router /v2/org/{org}/nico/site/routing-profile/{profileName} [get]
-func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
+func (gsrpdh GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 	org, user, ctx, logger, span := common.SetupHandler("SiteRoutingProfileDefinition", "Get", c)
 	if span != nil {
 		defer span.End()
@@ -686,20 +686,23 @@ func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
 
-	provider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, h.dbSession, org, user, true, nil)
+	provider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, gsrpdh.dbSession, org, user, true, nil)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 
-	req := model.APISiteRoutingProfileDefinitionGetAllRequest{
-		SiteID: c.QueryParam("siteId"),
-	}
-	err := common.ValidateKnownQueryParams(c.QueryParams(), struct {
-		SiteID string `query:"siteId"`
-	}{})
+	req := model.APISiteRoutingProfileDefinitionGetRequest{}
+	err := common.ValidateKnownQueryParams(c.QueryParams(), req)
 	if err != nil {
 		logger.Warn().Err(err).Msg("error validating known query params")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+
+	// Bind query parameters only: a GET body cannot replace the Site.
+	err = (&echo.DefaultBinder{}).BindQueryParams(c, &req)
+	if err != nil {
+		logger.Warn().Err(err).Msg("error binding routing profile query data into API model")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid routing profile query", nil)
 	}
 
 	err = req.Validate()
@@ -715,7 +718,7 @@ func (h GetSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid routing profile name", nil)
 	}
 
-	stc, minimumTier, providerOwnsSite, apiErr := h.authorizeProfileDefinition(ctx, logger, provider, tenant, req.SiteID)
+	stc, minimumTier, providerOwnsSite, apiErr := gsrpdh.authorizeProfileDefinition(ctx, logger, provider, tenant, req.SiteID)
 	if apiErr != nil {
 		logger.Warn().Err(apiErr).Msg("error authorizing profile definition")
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
@@ -764,7 +767,7 @@ func NewGetAllSiteRoutingProfileDefinitionHandler(dbSession *cdb.Session, scp *s
 // @Param orderBy query string false "Profile name ordering" Enums(NAME_ASC, NAME_DESC) default(NAME_ASC)
 // @Success 200 {array} model.APISiteRoutingProfileDefinition
 // @Router /v2/org/{org}/nico/site/routing-profile [get]
-func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
+func (gasrpdh GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error {
 	org, user, ctx, logger, span := common.SetupHandler("SiteRoutingProfileDefinition", "GetAll", c)
 	if span != nil {
 		defer span.End()
@@ -777,7 +780,7 @@ func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error 
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
 
-	provider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, h.dbSession, org, user, true, nil)
+	provider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, gasrpdh.dbSession, org, user, true, nil)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
@@ -820,7 +823,7 @@ func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error 
 	}
 
 	// Determine the organization's level of access to routing profiles on site
-	stc, minimumTier, providerOwnsSite, apiErr := h.authorizeProfileDefinition(ctx, logger, provider, tenant, req.SiteID)
+	stc, minimumTier, providerOwnsSite, apiErr := gasrpdh.authorizeProfileDefinition(ctx, logger, provider, tenant, req.SiteID)
 	if apiErr != nil {
 		logger.Warn().Err(apiErr).Msg("error authorizing profile definition")
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
@@ -890,8 +893,8 @@ func (h GetAllSiteRoutingProfileDefinitionHandler) Handle(c echo.Context) error 
 }
 
 // authorizeProfileDefinition returns whether the Provider owns the Site and, for Tenant access, the minimum tier.
-func (h siteRoutingProfileHandler) authorizeProfileDefinition(ctx context.Context, logger zerolog.Logger, provider *cdbm.InfrastructureProvider, tenant *cdbm.Tenant, siteID string) (tclient.Client, uint32, bool, *cutil.APIError) {
-	site, err := common.GetSiteFromIDString(ctx, nil, siteID, h.dbSession)
+func (srph siteRoutingProfileHandler) authorizeProfileDefinition(ctx context.Context, logger zerolog.Logger, provider *cdbm.InfrastructureProvider, tenant *cdbm.Tenant, siteID string) (tclient.Client, uint32, bool, *cutil.APIError) {
+	site, err := common.GetSiteFromIDString(ctx, nil, siteID, srph.dbSession)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
 			return nil, 0, false, cutil.NewAPIError(http.StatusBadRequest, "Could not find Site specified in request", nil)
@@ -908,7 +911,7 @@ func (h siteRoutingProfileHandler) authorizeProfileDefinition(ctx context.Contex
 
 	// handle validation for privileged tenant case
 	if !providerOwnsSite {
-		hasAccess, accessErr := common.TenantHasTargetedInstanceCreation(ctx, nil, h.dbSession, tenant, &common.TenantPrivilegeScope{SiteID: &site.ID})
+		hasAccess, accessErr := common.TenantHasTargetedInstanceCreation(ctx, nil, srph.dbSession, tenant, &common.TenantPrivilegeScope{SiteID: &site.ID})
 		if accessErr != nil {
 			logger.Error().Err(accessErr).Msg("error resolving TargetedInstanceCreation for Tenant/Site")
 			return nil, 0, false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to resolve Tenant capability for Site due to DB error", nil)
@@ -922,7 +925,7 @@ func (h siteRoutingProfileHandler) authorizeProfileDefinition(ctx context.Contex
 		return nil, 0, false, cutil.NewAPIError(http.StatusBadRequest, "Site must be Registered with native networking enabled", nil)
 	}
 
-	stc, err := h.scp.GetClientByID(site.ID)
+	stc, err := srph.scp.GetClientByID(site.ID)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
 		return nil, 0, false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)

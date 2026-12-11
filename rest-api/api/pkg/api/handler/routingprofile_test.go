@@ -1988,6 +1988,16 @@ func TestGetSiteRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			},
 		},
 		{
+			name:    "detail requires site",
+			tenant:  false,
+			status:  http.StatusBadRequest,
+			calls:   0,
+			message: "a value is required",
+			prepare: func(t *testing.T, f *profileQueryFixture) {
+				f.query.Del("siteId")
+			},
+		},
+		{
 			name:   "wrong role is rejected before query validation",
 			tenant: false,
 			status: http.StatusForbidden,

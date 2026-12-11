@@ -410,8 +410,6 @@ func (o *SiteRoutingProfileDefinitionConfig) UnmarshalJSON(data []byte) (err err
 	// by unmarshalling the object into a generic map with string keys and checking
 	// that every required field exists as a key in the generic map.
 	requiredProperties := []string{
-		"internal",
-		"accessTier",
 		"tenantPrefixOverlapEligible",
 	}
 
@@ -423,15 +421,16 @@ func (o *SiteRoutingProfileDefinitionConfig) UnmarshalJSON(data []byte) (err err
 		return err
 	}
 
-	nullableRequiredProperties := map[string]struct{}{
-		"internal":   {},
-		"accessTier": {},
-	}
 	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["internal"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "internal")
+	}
+	if _, exists := allProperties["accessTier"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "accessTier")
 	}
 
 	varSiteRoutingProfileDefinitionConfig := _SiteRoutingProfileDefinitionConfig{}

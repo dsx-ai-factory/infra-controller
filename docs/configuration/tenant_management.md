@@ -220,6 +220,8 @@ Error: API error 400: Tenant Account status is not Invited
 - Set `isRepairTenant: true` when releasing an instance, which is what the repair tenant workflow requires.
 - Read a set of otherwise provider-only resources, including machines, machine health, SKUs, racks, trays, and expected machines, at the sites of a provider it holds a `Ready` tenant account with, wherever the capability is effective. A site override that disables it also removes these reads at that site.
 - Receive alternative VPC routing profiles from `tenant/current/routing-profile`.
+- Change its own routing profile at a Site to any other profile with an access tier that is numerically at or above that of the tenant's current default routing profile. See [Using the REST API](../manuals/vpc/vpc_routing_profiles.md#using-the-rest-api) in VPC Routing Profiles.
+- Read Site routing profile definitions through `site/routing-profile` for any profile with an access tier that is numerically at or above that of the tenant's current default routing profile.
 
 Attaching interfaces to another tenant's VPC is a separate capability. See
 [Granting Cross-Tenant Interface Creation](#granting-cross-tenant-interface-creation).

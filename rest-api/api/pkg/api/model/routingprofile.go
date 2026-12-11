@@ -271,6 +271,21 @@ func (r *APISiteRoutingProfileDefinitionGetAllRequest) ToProto() *corev1.Routing
 	}
 }
 
+// APISiteRoutingProfileDefinitionGetRequest binds query parameters for GET /site/routing-profile/{profileName}.
+type APISiteRoutingProfileDefinitionGetRequest struct {
+	SiteID string `query:"siteId"`
+}
+
+// Validate checks the routing profile definition retrieval query shape.
+func (r *APISiteRoutingProfileDefinitionGetRequest) Validate() error {
+	return validation.ValidateStruct(r,
+		validation.Field(&r.SiteID,
+			validation.Required.Error(validationErrorValueRequired),
+			validationis.UUID.Error(validationErrorInvalidUUID),
+		),
+	)
+}
+
 // APISiteRoutingProfileDefinition is a named base definition, before VPC overrides.
 type APISiteRoutingProfileDefinition struct {
 	Name   string                                `json:"name"`
@@ -300,33 +315,21 @@ func (p *APISiteRoutingProfileDefinition) FromProto(raw *corev1.NamedRoutingProf
 	p.Config.LeakTenantHostRoutesToUnderlay = config.LeakTenantHostRoutesToUnderlay
 	p.Config.TenantLeakCommunitiesAccepted = config.TenantLeakCommunitiesAccepted
 	if config.RouteTargetImports != nil {
-		targets := make(APIVpcRouteTargets, 0, len(config.RouteTargetImports.Values))
-		for _, target := range config.RouteTargetImports.Values {
-			targets = append(targets, APIVpcRouteTarget{
-				ASN:     target.GetAsn(),
-				VNI:     target.Vni,
-				VniSelf: target.GetVniSelf(),
-			})
-		}
+		targets := APIVpcRouteTargets{}
+		targets.FromProto(config.RouteTargetImports.Values)
 		p.Config.RouteTargetImports = &targets
 	}
 	if config.RouteTargetsOnExports != nil {
-		targets := make(APIVpcRouteTargets, 0, len(config.RouteTargetsOnExports.Values))
-		for _, target := range config.RouteTargetsOnExports.Values {
-			targets = append(targets, APIVpcRouteTarget{
-				ASN:     target.GetAsn(),
-				VNI:     target.Vni,
-				VniSelf: target.GetVniSelf(),
-			})
-		}
+		targets := APIVpcRouteTargets{}
+		targets.FromProto(config.RouteTargetsOnExports.Values)
 		p.Config.RouteTargetsOnExports = &targets
 	}
 	if config.AcceptedLeaksFromUnderlay != nil {
-		prefix_policies := make([]string, 0, len(config.AcceptedLeaksFromUnderlay.Values))
-		for _, prefix_policy := range config.AcceptedLeaksFromUnderlay.Values {
-			prefix_policies = append(prefix_policies, prefix_policy.GetPrefix())
+		prefixPolicies := make([]string, 0, len(config.AcceptedLeaksFromUnderlay.Values))
+		for _, prefixPolicy := range config.AcceptedLeaksFromUnderlay.Values {
+			prefixPolicies = append(prefixPolicies, prefixPolicy.GetPrefix())
 		}
-		p.Config.AcceptedLeaksFromUnderlay = &prefix_policies
+		p.Config.AcceptedLeaksFromUnderlay = &prefixPolicies
 	}
 	if config.AllowedAnycastPrefixes != nil {
 		prefixes := make([]string, 0, len(config.AllowedAnycastPrefixes.Values))

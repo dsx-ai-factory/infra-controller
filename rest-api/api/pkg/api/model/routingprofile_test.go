@@ -491,6 +491,33 @@ func TestAPISiteRoutingProfileDefinitionGetAllRequest_ToProto(t *testing.T) {
 	}
 }
 
+func TestAPISiteRoutingProfileDefinitionGetRequest_Validate(t *testing.T) {
+	cases := []struct {
+		name   string
+		siteID string
+		valid  bool
+	}{
+		{
+			name: "missing Site",
+		},
+		{
+			name:   "malformed Site",
+			siteID: "invalid",
+		},
+		{
+			name:   "valid Site",
+			siteID: "61b92164-4314-448c-a6b5-53b036df0739",
+			valid:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := APISiteRoutingProfileDefinitionGetRequest{SiteID: tc.siteID}
+			assert.Equal(t, tc.valid, req.Validate() == nil)
+		})
+	}
+}
+
 func TestAPITenantRoutingProfile_FromProto(t *testing.T) {
 	coreResponse := &corev1.FindTenantResponse{
 		Tenant:                       &corev1.Tenant{RoutingProfileType: cutil.GetPtr("INTERNAL")},
