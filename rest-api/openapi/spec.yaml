@@ -10020,8 +10020,22 @@ paths:
                     data: null
                     retryable: true
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted, or the Site rejected the selected Machine because one of its DPUs has not acknowledged the current network configuration. In the second case the message includes `has not applied the current network configuration`. For a request with `machineId`, retry after every DPU of that Machine has acknowledged the current configuration.
-          $ref: '#/components/responses/GenericHttpError'
+          description: >-
+            A Site with `dpsPowerManagement` set to `false` rejects a non-empty power profile.
+            Core also rejects the selected Machine if any of its DPUs has yet to acknowledge the
+            current managed host network configuration. The response message in this case includes
+            `has not applied the current network configuration`. For a request with `machineId`,
+            retry after every DPU on the selected Machine has acknowledged the current version.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Example 1:
+                  value:
+                    source: nico
+                    message: Error handling API request
+                    data: null
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
         '500':
@@ -10292,8 +10306,21 @@ paths:
           description: Insufficient compatible Machines are available, or another resource conflict prevents batch creation.
           $ref: '#/components/responses/GenericHttpError'
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted, or the Site rejected a selected Machine because one of its DPUs has not acknowledged the current network configuration. In the second case the entire batch fails and the message includes `has not applied the current network configuration`.
-          $ref: '#/components/responses/GenericHttpError'
+          description: >-
+            A Site with `dpsPowerManagement` set to `false` rejects a non-empty power profile.
+            Core also rejects a selected Machine if any of its DPUs has yet to acknowledge the
+            current managed host network configuration. In this case the entire batch fails,
+            and the response message includes `has not applied the current network configuration`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Example 1:
+                  value:
+                    source: nico
+                    message: Error handling API request
+                    data: null
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
       description: |
