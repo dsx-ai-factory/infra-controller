@@ -2689,6 +2689,18 @@ async fn initialize_and_start_controllers<'a>(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
                 bmc_rotation_enabled: carbide_config.bmc_rotation_enabled,
+                // Probe only where the site enabled switch reachability checks.
+                nvos_prober: match carbide_config
+                    .nvlink_config
+                    .as_ref()
+                    .filter(|config| config.switch_reachability_enabled())
+                {
+                    Some(config) => Arc::new(carbide_switch_controller::context::TcpNvosProber {
+                        port: config.switch_reachability.nvos_port,
+                        timeout: config.switch_reachability.probe_timeout,
+                    }),
+                    None => Arc::new(carbide_switch_controller::context::SkipNvosProbe),
+                },
             }
             .into(),
         )
