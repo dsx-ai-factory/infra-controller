@@ -10,13 +10,11 @@ use bmc_platform::{
 use mac_address::MacAddress;
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::Bmc;
-use nv_redfish::schema::computer_system::BootUpdate;
 
-use crate::boot_order::nvidia::{boots, settings_override};
 use crate::boot_order::standard::StandardBootOrder;
 use crate::boot_order::support::{
-    RedfishBootOrderExt as _, boot_order, listed_options, matches_http_ipv4_device_path,
-    persistent_device, reference, uefi_device_path,
+    RedfishBootOrderExt as _, boot_order, listed_options, matches_http_ipv4_device_path, reference,
+    uefi_device_path,
 };
 
 /// LP30 uses enabled HTTP IPv4 boot options selected by NIC MAC.
@@ -42,7 +40,9 @@ impl<B: Bmc> BootOrder<B> for LpxBootOrder {
             .boot_interface_mac(selector)
             .await?
             .parse()
-            .map_err(|_| PlatformError::Unsupported)?;
+            .map_err(|_| PlatformError::InvalidResponse {
+                message: "LP30 boot interface reports an invalid MAC address".to_string(),
+            })?;
         let order = boot_order(cx.system().await?);
         let options = cx.boot_options().await?;
         let listed = listed_options(&order, &options)?;
@@ -64,32 +64,15 @@ impl<B: Bmc> BootOrder<B> for LpxBootOrder {
             .boot_interface_mac(selector)
             .await?
             .parse()
-            .map_err(|_| PlatformError::Unsupported)?;
+            .map_err(|_| PlatformError::InvalidResponse {
+                message: "LP30 boot interface reports an invalid MAC address".to_string(),
+            })?;
         let options = cx.boot_options().await?;
         let option = options
             .iter()
             .find(|option| is_http_option_for(option, mac))
             .ok_or_else(|| PlatformError::MissingBootOption {
                 description: format!("enabled UEFI HTTP IPv4 boot option for MAC {mac}"),
-            })?;
-        cx.stage_boot_option_first(boot_order(cx.system().await?), reference(option))
-            .await
-    }
-
-    async fn set_override(
-        &self,
-        cx: &OpCx<'_, B>,
-        setting: &BootUpdate,
-    ) -> Result<DriverOutcome, PlatformError> {
-        let Some(device) = persistent_device(setting) else {
-            return settings_override(cx, setting, false).await;
-        };
-        let options = cx.boot_options().await?;
-        let option = options
-            .iter()
-            .find(|option| option.enabled() != Some(false) && boots(option, device))
-            .ok_or_else(|| PlatformError::MissingBootOption {
-                description: format!("enabled {device:?} boot option"),
             })?;
         cx.stage_boot_option_first(boot_order(cx.system().await?), reference(option))
             .await
