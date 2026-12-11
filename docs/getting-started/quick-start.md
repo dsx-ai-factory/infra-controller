@@ -85,7 +85,7 @@ Review this entire step **before** running `setup.sh` and complete every item th
 Complete the [Control-Plane Network Requirements and Site Worksheet](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/control-plane-dpu/control-plane-network.md)
 with your network team before filling in the site values below.
 
-### Choose whether to install DPF
+### Choose Whether to Install DPF
 
 DOCA Platform Framework (DPF) provisions DPUs on managed hosts. The presence or
 absence of DPUs on the site controller nodes does not change the installer
