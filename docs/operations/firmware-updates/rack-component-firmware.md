@@ -350,8 +350,9 @@ not support the requested options. Power shelves also require an operation rule
 that includes their firmware step.
 
 Flow encrypts device overrides before persisting tasks or passing them through
-Temporal, and decrypts them inside firmware dispatch and status activities. Task
-reads and audit logs do not return the values. Core does not write overrides to
+Temporal. Firmware dispatch, firmware status polling and eligible same-tray
+power dispatch decrypt the overrides inside their activities. Task reads and
+audit logs do not return the values. Core does not write overrides to
 its credential store; backend registration can persist them in its own store.
 The same Flow encryption key must remain available through retries and restarts.
 
