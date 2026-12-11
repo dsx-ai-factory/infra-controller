@@ -66,7 +66,7 @@ NICo defines two named loopback pools in the `[pools.<name>]` section of `siteCo
 | Pool name | Allocation unit | Required | Purpose |
 |---|---|---|---|
 | `lo-ip` | One IP per managed DPU | Yes | DPU loopback advertised over BGP; VTEP address for the VXLAN underlay; BGP peer identifier |
-| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active service interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
+| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active Service VPC interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
 
 Define each pool with either a `prefix` or one or more `ranges`. Providing both, or neither, prevents the API server from starting.
 
@@ -346,6 +346,8 @@ DHCPv6 for relay-facing physical networks is opt-in and uses a separate Kea6 wor
   [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime)
   for the removal-history support boundary.
 - Vendor class (option 60) determines whether the client is a PXE/iPXE/BlueField boot client, which influences the boot options returned.
+
+This per-request `discover_dhcp` flow describes the site Kea service. The DPU-local DHCPv6 server that serves tenant hosts does not allocate through `discover_dhcp`. The agent receives the precomputed stateful binding or SLAAC prefix, interface fully qualified domain name (FQDN), DHCPv6 server preference, and any tenant DHCP Option Set values in `GetManagedHostNetworkConfig`. It combines them with startup-discovered DNS and NTP service addresses and fixed lifetimes (3,600-second preferred and 7,200-second valid, hardcoded in `crates/agent/src/dhcp.rs`) when configuring its local server. While Core includes a DHCP Option Set with IPv6 DNS servers in that response, those servers replace the startup-discovered list in option 23. Core omits the set in some instance states, including discovery-image boot and reprovisioning, even while the host uses tenant networking. Routed FNN tenant IPv6 addressing, router advertisement (RA) flags, DNS delivery, and exclusions are documented in [DPU Configuration](../dpu-management/dpu_configuration.md#tenant-ipv6-addressing-and-router-advertisements).
 
 The hook callouts (`lease4_select` and `lease4_renew`) overwrite the lease that Kea would have selected — `yiaddr`, valid lifetime, and DHCP options are replaced with the values `nico-api` produced, and the hook can return `SKIP` to cancel Kea's own lease assignment and database write. The result is written to Kea's memfile (`kea-leases4.csv`), but the authoritative record lives in `nico-api`. From an operator perspective this means:
 

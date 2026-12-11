@@ -47,6 +47,27 @@ sequenceDiagram
     end
 ```
 
+## Tenant IPv6 Addressing and Router Advertisements
+
+For an FNN tenant on a routed host-facing interface, Core supplies one authoritative IPv6 segment prefix. The agent uses the first address of that prefix as the DPU interface address and advertises the same prefix in the router advertisement (RA) Prefix Information Option (PIO). IPv6 configuration has no separate gateway value that could drift from the prefix. In a DPF deployment with [IPv6 metadata transport](dpu-lifecycle-management.md#ipv6-metadata-transport) enabled, the RA on the tenant physical-function interface also carries the NICo Metadata Service (FMDS) prefix as an off-link PIO with autoconfiguration disabled and zero lifetimes. DPU OS deployments do not add this PIO.
+
+The addressing mode determines the RA managed-address-configuration (M), other-configuration (O), and autonomous-address-configuration (A) flags. In both modes, the RA advertises a default-router lifetime of 1,800 seconds, hardcoded in `crates/agent/src/nvue.rs`.
+
+- **Stateful addressing:** For an IPv6 interface selected from a VPC prefix, Core allocates a `/127` link prefix. DHCPv6 assigns the second address of that prefix from the tenant's separately retained `/128` binding. The RA sets M=1, O=1, and A=0.
+- **Stateless address autoconfiguration (SLAAC):** SLAAC is selected per FNN VPC when the VPC is created and cannot be changed afterward. For an IPv6 interface selected from a VPC prefix, Core allocates a prefix-only `/64`. An explicitly selected segment-backed interface retains the segment's prefix. The DPU advertises a prefix only when it is exactly `/64` on a routed FNN interface. The tenant OS must use SLAAC. The RA sets M=0, O=1, and A=1, and DHCPv6 supplies options only.
+
+The agent selects the mode from the interface's IPv6 address entry. A concrete address selects stateful addressing, and a prefix without an address selects SLAAC. Other IPv6 data, such as VPC prefixes or routes, does not enable tenant RA.
+
+The DPU agent reads its DNS resolver list once at startup. On a DPU OS deployment, the agent reads the DPU's `/etc/resolv.conf`. To refresh the list, restart `forge-dpu-agent.service`. In a DPF deployment, the agent Pod's init container copies the resolvers from the DPU node's `/etc/resolv.conf`. To refresh the list, replace the agent Pod. Restarting only the agent process or main container retains the existing snapshot.
+
+RA Recursive DNS Server (RDNSS) options carry the IPv6 members of the agent's resolver list, with a finite 1,800-second lifetime that matches three default 600-second maximum RA intervals. DHCPv6 option 23 carries the same IPv6 members, except while Core applies a tenant DHCP Option Set with IPv6 DNS servers to an instance that boots from that set. Core applies the set only while the host is `Assigned` on tenant networking and outside the `HostPlatformConfiguration`, `WaitingForDpusToUp`, `BootingWithDiscoveryImage`, `DPUReprovision`, `HostReprovision`, and `Failed` substates. While Core applies the set, option 23 carries the DHCP Option Set's servers, and RDNSS still uses the agent's list. If the agent's list has no IPv6 address, the RA omits RDNSS, and DHCPv6 omits option 23 unless Core is applying a DHCP Option Set that supplies IPv6 DNS servers. Guest configuration decides which available DNS source to use. NICo does not select one source or define precedence between them.
+
+The agent renders RA and RDNSS settings as FRRouting (FRR) `ipv6 nd` interface commands inside the NVUE `system config snippet` for `frr.conf`, so they are part of the complete desired NVUE configuration. Replacing the allocated prefix without changing the addressing mode changes the advertised prefix but not the M, O, or A flags. Switching between stateful addressing and SLAAC changes the M and A flags, and O remains set. Removing the tenant IPv6 configuration removes these commands. Clients can keep cached RA information until its advertised lifetime expires, unless HBN sends an immediate withdrawal.
+
+This support is limited to FNN tenant routed interfaces with either a stateful `/127` link prefix and a separately retained `/128` tenant binding, or a SLAAC `/64` prefix. The SLAAC prefix can be allocated from a VPC prefix or retained from an explicitly selected segment. Tenant RA is not enabled on stretched L2 or switch virtual interface (SVI) interfaces, Flat or Ethernet Virtualizer (ETV) networks, or admin interfaces. FNN admin interfaces use a separate stateful admin RA. This support does not include prefix delegation or RA DNS Search List (DNSSL) options. DHCPv6 still supplies a domain search list derived from the interface fully qualified domain name (FQDN).
+
+Because NVUE passes the snippet through to FRR, a successful NVUE YAML parse does not prove that a deployed HBN version accepts these commands or sends the intended packets. On an authorized target, validate the accepted configuration, the M, O, and A flags, the default route, RDNSS and DHCPv6 DNS membership, resolver reachability, and withdrawal or expiry.
+
 ## DPU LLDP Collection
 
 The agent attaches LLDP reports to `RecordDpuNetworkStatus`. Core processes
@@ -66,7 +87,7 @@ NICo uses LLDP-MED data from each DPU to associate its physical uplinks with
 top-of-rack switch ports. The collection path depends on how `dpu-agent` is
 deployed:
 
-**A systemd-managed agent invokes `lldpcli` directly.** Provisioning renames   `/etc/lldpd.d/lldp-interfaces.conf` to `/etc/lldpd.d/lldp-interfaces.conf.disabled`, configures `DAEMON_ARGS="-M 1"`, and restarts `lldpd` so LLDP-MED inventory is available on all interfaces.
+**A systemd-managed agent invokes `lldpcli` directly.** Provisioning renames `/etc/lldpd.d/lldp-interfaces.conf` to `/etc/lldpd.d/lldp-interfaces.conf.disabled`, configures `DAEMON_ARGS="-M 1"`, and restarts `lldpd` so LLDP-MED inventory is available on all interfaces.
 
 **A DPF deployment runs `nico-lldp-sidecar`** from the same image as `dpu-agent`. The sidecar invokes the host's `lldpcli`, writes an atomic snapshot to the shared `/data/lldp` path, and the containerized agent reads that snapshot.
 

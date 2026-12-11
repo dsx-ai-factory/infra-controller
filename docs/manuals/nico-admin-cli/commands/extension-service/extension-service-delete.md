@@ -15,12 +15,16 @@ nico-admin-cli extension-service delete <-i|--id>
 
 ## DESCRIPTION
 
-Delete an extension service or selected KubernetesPod versions. For DPF
-Helm chart services, the initial request fails while an instance retains
-an active or terminating attachment. "Delete successful" confirms
-request acceptance. Cleanup continues asynchronously, and the service
-remains visible until cleanup completes. Use extension-service show to
-monitor deletion.
+Delete an extension service or selected Kubernetes Pod versions. The
+initial request fails while an instance retains an active or terminating
+attachment to the service or, for Kubernetes Pod services, to one of the
+selected versions. For a Kubernetes Pod service, Core commits the
+version or service deletion before the command returns, then attempts to
+delete stored registry credentials for the deleted versions. The command
+still succeeds if credential cleanup fails. For a DPF Helm chart
+service, "Delete successful" confirms that Core accepted the request.
+Cleanup continues asynchronously, and the service remains visible until
+cleanup completes. Use extension-service show to monitor deletion.
 
 ## OPTIONS
 
@@ -30,9 +34,11 @@ The extension service ID to delete
 
 `-v, --versions <VERSIONS>`
 
-Version strings to delete (omit to delete all versions). For DPF Helm
-chart services, supply at most one full V1-T`<timestamp>` string. Its
-timestamp is ignored
+Version strings to delete (omit to delete all versions). For a
+Kubernetes Pod service, a well-formed version string that does not
+exactly match an existing version deletes nothing, and the command still
+succeeds. For a DPF Helm chart service, supply at most one full
+`V1-T<timestamp>` string. Core ignores its timestamp.
 
 `-h, --help`
 
