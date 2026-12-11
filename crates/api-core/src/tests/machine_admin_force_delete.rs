@@ -4113,6 +4113,8 @@ mod machine_preparation {
 
     use super::*;
     use crate::tests::common::api_fixtures::TestManagedHost;
+    use crate::tests::common::api_fixtures::instance::single_interface_network_config;
+    use crate::tests::common::rpc_builder::InstanceConfigExt;
 
     const COMPLETION: Duration = Duration::from_secs(15);
     const STRONG_WAIT: &str = "SELECT id FROM machines WHERE id = $1 FOR UPDATE";
@@ -5554,9 +5556,64 @@ mod machine_preparation {
         {
             let already_terminating =
                 matches!(busy, Busy::TerminatingBmcPeer | Busy::TerminatingAttached);
-            let (host, instance_id) = assigned(&env, segment).await;
+            let host = create_managed_host(&env).await;
+            let instance_id = env
+                .api
+                .allocate_instance(
+                    rpc::forge::InstanceAllocationRequest::builder(false)
+                        .machine_id(host.id)
+                        .config(
+                            rpc::forge::InstanceConfig::default_tenant_and_os()
+                                .network(single_interface_network_config(segment)),
+                        )
+                        .tonic_request(),
+                )
+                .await
+                .expect("allocate the rollback scenario's Instance")
+                .into_inner()
+                .id
+                .expect("allocated Instance has an ID");
+
+            // Seed `Assigned/Ready` without provisioning the Instance. Tenant networking makes
+            // graceful removal lock the host's network-group peers before switching to Admin.
+            let mut setup = env.pool.begin().await.unwrap();
+            let (mut tenant, network_config_version) =
+                db::machine::get_network_config(setup.as_mut(), &host.id)
+                    .await
+                    .expect("load the allocated host's network configuration")
+                    .take();
+            tenant.use_admin_network = Some(false);
+            assert_eq!(
+                db::machine::try_update_network_config(
+                    setup.as_mut(),
+                    &host.id,
+                    network_config_version,
+                    &tenant,
+                )
+                .await
+                .expect("request Tenant networking"),
+                db::ConditionalWrite::Applied(()),
+            );
+            let ready = ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready,
+            };
+            db::machine::update_state(setup.as_mut(), &host.id, &ready)
+                .await
+                .expect("set the rollback scenario's starting state");
+            setup.commit().await.unwrap();
+            host.network_configured(&env).await;
+
             let mut setup = env.pool.begin().await.unwrap();
             let before = host.snapshot(setup.as_mut()).await;
+            assert_eq!(before.managed_state, ready);
+            assert!(!before.use_admin_network());
+            assert!(before.managed_host_network_config_version_synced());
+            let instance = before
+                .instance
+                .as_ref()
+                .expect("load the allocated Instance");
+            assert_eq!(instance.id, instance_id);
+            assert!(instance.deleted.is_none());
             let peer = if matches!(busy, Busy::Instance) {
                 None
             } else if matches!(busy, Busy::AttachedUpgrade | Busy::TerminatingAttached) {
