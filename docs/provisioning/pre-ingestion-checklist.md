@@ -45,9 +45,11 @@ password it has:
   default](../playbooks/stuck_objects/adding_new_machines.md#resetting-dpu-bmc-password-to-default---from-dpu-bmc).
 - To update the password NICo holds for one BMC, use
   [`nico-admin-cli credential add-bmc`](../manuals/nico-admin-cli/commands/credential/credential-add-bmc.md)
-  with `--kind=bmc-root`, the BMC's `--mac-address`, `--password`, and
-  optionally `--username`. Use `--kind=site-wide-root` only to change the
-  site-wide credential, which applies to all BMCs.
+  with `--kind=bmc-root`, the BMC's `--mac-address`, the BMC's actual
+  `--username`, and `--password`. Always pass `--username`: if you omit it,
+  NICo stores the credential under its own default username, not the BMC's.
+  Use `--kind=site-wide-root` only to change the site-wide credential, which
+  applies to all BMCs.
 
   <Note>
   The CLI accepts the password only as the `--password` argument, which can
@@ -71,10 +73,12 @@ same hardware:
 
 Before resetting any BMC on a rebuilt site, record the address and MAC of each
 BMC, confirm that no two devices share an address, and reserve each recorded
-address for its MAC or exclude it from the allocatable range. Put the
-reservations in place before the BMC's first DHCP or Static allocation on the
-new site. See the [DHCP Cutover
-Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist).
+address for its MAC or exclude it from the allocatable range. To reserve, add
+the Expected Machine entry with its Fixed addresses before the BMC's first
+DHCP or Static allocation on the new site and before you reset it. To exclude,
+remove the addresses from NICo's allocatable ranges instead. See the [DHCP
+Cutover Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist) and
+[Expected Machine Interfaces](expected-machine-interfaces.md).
 
 If a collision occurs, follow
 [DPU IP Conflicts](../playbooks/stuck_objects/host_ingestion_failures.md#dpu-ip-conflicts)
@@ -106,8 +110,19 @@ against the ID produced after upgrading before re-ingesting such a machine.
 </Note>
 
 Clearing the TPM does not change the host ID NICo has already recorded. On a
-release without the fix, recover by deleting the stale machine record and
-re-ingesting the host. See [Decommissioning Hosts](../decommissioning/hosts.md).
+release without the fix, deleting the stale machine record and re-ingesting
+captures the ID only as it is at that moment. It does not stabilize an ID that
+changes between boots, so also resolve the cause of the changing TPM data or
+host ID.
+
+To delete the record of a host that is stuck before `Ready`, use the
+[Destructive Recovery](../playbooks/stuck_objects/state_machine_debugging.md#destructive-recovery)
+steps, after you understand what is blocking it. The unflagged
+`machine force-delete` requires that no Instance is attached, may forcibly
+restart the host, and is followed by a reboot through the BMC or Redfish so
+discovery restarts. The [Decommissioning
+Hosts](../decommissioning/hosts.md) procedure applies only to a host that has
+reached `Ready`.
 
 If you also need to clear the TPM, use the host vendor's documented procedure.
 Many BMCs expose a staged BIOS attribute that clears the TPM at the next
@@ -131,5 +146,4 @@ Site](../playbooks/stuck_objects/adding_new_machines.md).
 A force-delete leaves the machine in roughly the state it had when it was
 deleted. Ingestion is expected to handle that state. If a re-ingested machine
 does not reach `Ready`, check the items on this page, then follow [Host
-Ingestion Failures](../playbooks/stuck_objects/host_ingestion_failures.md). See
-also [Decommissioning Hosts](../decommissioning/hosts.md).
+Ingestion Failures](../playbooks/stuck_objects/host_ingestion_failures.md).
