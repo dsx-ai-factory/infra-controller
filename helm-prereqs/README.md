@@ -213,7 +213,7 @@ The tables below summarize the keys that must be set per site.
 | `NICO_DPF_K8S_API_VIP` / `NICO_DPF_K8S_API_PORT` | No | Host-cluster API server address/port that DPUs must reach. Defaults are derived from the `kubernetes` Endpoints — override when the derived address is not routable from the DPUs. |
 | `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file, which `setup.sh` reads in every DPF run that does not set the override, including with `--skip-core`. Reading the file needs `python3` with PyYAML. CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. Unless `--skip-dpf`, preflight reports an error when neither source has a value. With `--ignore-preflight-errors`, `setup.sh` stops at the start of phase 5b when neither source has a value. |
 | `NICO_DPF_DPU_INTERFACE` | When DPF is enabled | Controller interface on which keepalived advertises the DPU cluster VIP. This interface need not be a DPU interface. |
-| `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled | Floating IP the DPUs use to reach their (Kamaji) control plane. |
+| `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled | Unused IPv4 address that managed-host DPUs use to reach their Kamaji control plane. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password used to seed `nico-system/nico-bmc-v0-credentials` after Core deployment is accepted and before Core starts. setup.sh stores username `admin`, mounts the Secret as the authoritative version-0 credential source, and unsets the variable before invoking child tools. A DPF-enabled rerun reuses the Secret and rejects a different value rather than changing a credential managed hardware may use. Declining Core deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. Using the variable with `--skip-core` or `--skip-dpf` is an error. Not needed when `siteCredentials` renders the credential file, and not usable with it: setup fails when the Core values already name a different `existingSecret`. Refer to [Site Credentials Secret](#site-credentials-secret). |
 | `NICO_DPF_METALLB_POOL` | No | MetalLB address pool used to advertise the DPU cluster VIP. When unset, the VIP LoadBalancer Service is skipped — the VIP must then be routable from the DPUs by other means. |
 | `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in KMIP KEK provider. When set, `setup.sh` creates or updates the `nico-system/nico-kmip-client` Secret from them before Phase 6 and refuses to overwrite a Secret it did not create. An error with `--skip-core`. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
@@ -1526,9 +1526,9 @@ Namespace, which also holds `nico-pg-cluster`.
 
 [DOCA Platform Framework](../docs/manuals/dpf.md) provisions managed-host DPUs
 and installs **by default**, independently of whether site controller nodes
-have DPUs. The DPU cluster VIP must be reachable from the managed-host DPUs.
-The site controller interface that carries it does not need to be a DPU
-interface.
+have DPUs. Use an unused IPv4 address for the DPU cluster VIP and make sure
+it is reachable from the managed-host DPUs. The site controller interface
+that carries it does not need to be a DPU interface.
 
 To opt out, pass `--skip-dpf` to `setup.sh` and standalone `preflight.sh`, or
 set `NICO_SKIP_DPF=true` or `NICO_INSTALL_DPF=false` for both commands.

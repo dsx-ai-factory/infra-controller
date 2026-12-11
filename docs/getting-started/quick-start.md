@@ -90,29 +90,34 @@ with your network team before filling in the site values below.
 DOCA Platform Framework (DPF) provisions DPUs on managed hosts. The presence or
 absence of DPUs on the site controller nodes does not change the installer
 default. If you use DPF, set `NICO_DPF_DPU_INTERFACE` to the site controller
-network interface that will carry the DPU cluster VIP, and set
-`NICO_DPF_DPU_CLUSTER_VIP` to a free IP reachable from the managed DPUs.
+interface on which keepalived advertises the DPU cluster VIP. Set
+`NICO_DPF_DPU_CLUSTER_VIP` to an unused IPv4 address reachable from the
+managed-host DPUs.
 
-If the deployment won't use DPF, pass `--skip-dpf` to both standalone
+If the deployment does not use DPF, pass `--skip-dpf` to both standalone
 `preflight.sh` and `setup.sh`, or set `NICO_SKIP_DPF=true` or
 `NICO_INSTALL_DPF=false` in the environment of both commands.
 `NICO_SKIP_DPF=true` overrides `NICO_INSTALL_DPF=true`. The flags
-`--skip-dpf` and `--install-dpf` override the environment; if you pass both,
+`--skip-dpf` and `--install-dpf` override the environment. If you pass both,
 the last one wins. Without an opt-out, DPF is enabled and preflight reports
 missing interface or VIP values as errors, even with `--skip-core --skip-rest`.
 Skipping DPF removes those requirements and skips the operator install. For a
 non-DPF deployment, make sure the effective Core configuration also disables
-DPF: setup respects an explicit `dpf.enabled` in supplied values and cannot
-inspect an externally managed site ConfigMap.
+DPF. Setup respects an explicit `dpf.enabled` setting in supplied values and
+cannot inspect an externally managed site ConfigMap. Refer to
+[Upload the Expected Machines Manifest](#upload-the-expected-machines-manifest)
+for the Helm-managed default.
 
 `NICO_DPF_BMC_ROOT_PASSWORD` is an optional setup input for a DPF-enabled Core
 deployment. Leave it unset when skipping DPF or Core. With the default
 `local_first` mode or with `backend` mode, Core can start without the
 credential, but provisioning that uses the shared password waits until it is
-available. You can [set the credential after installation](../manuals/dpf.md#36-set-the-site-wide-bmc-root-credential);
-Core retries publishing the shared Secret every 60 seconds. Authoritative
-`local` mode requires a local version-0 credential before Core starts when
-version 0 is current or Core cannot resolve the current target.
+available. You can
+[set the credential after installation](../manuals/dpf.md#36-set-the-site-wide-bmc-root-credential).
+Core retries publishing the `bmc-shared-password` Secret in the
+`dpf-operator-system` namespace every 60 seconds. Authoritative `local` mode
+requires a local version-0 credential before Core starts when version 0 is
+current or Core cannot resolve the current target.
 
 ### 3a. Set Deployment Environment Variables
 
@@ -165,7 +170,7 @@ For authenticated NGC pulls, obtain an API key at [ngc.nvidia.com](https://ngc.n
 | `NICO_CORE_IMAGE_TAG` | Unless `--skip-core` | NICo Core image tag (e.g. `v2.0.0`). |
 | `NICO_REST_IMAGE_TAG` | Unless `--skip-rest` | NICo REST image tag (e.g. `v2.0.0`). |
 | `KUBECONFIG` | No | Path to the target cluster kubeconfig. Omit when the current `kubectl` context is already correct. |
-| `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled (the default) | The controller network interface carrying the DPU cluster VIP and the free, DPU-routable VIP itself. See [Choose whether to install DPF](#choose-whether-to-install-dpf). |
+| `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled (the default) | The controller interface on which keepalived advertises the DPU cluster VIP and the unused IPv4 address for that VIP. The address must be reachable from the managed-host DPUs. Refer to [Choose Whether to Install DPF](#choose-whether-to-install-dpf). |
 | `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Before preflight on a DPF site, set this variable to resolver IP addresses separated by spaces or commas, or set `nico-dhcp.config.kea.hookParameters.nameservers` in the Core values file as a quoted string, for example `"192.0.2.53,192.0.2.54"`. Each resolver must be reachable from host-cluster CoreDNS and serve `.forge`. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password. After a DPF-enabled Core deployment is accepted, setup stores it in `nico-system/nico-bmc-v0-credentials` and makes that watched Secret the authoritative local version-0 source. When omitted on such a deployment, setup reuses its marked Secret or leaves version 0 backend-managed. Declining deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. A rerun rejects a different value, and using the variable with `--skip-core` or `--skip-dpf` is an error. |
 | `NICO_SITE_UUID` | No | Stable UUID for this site. If unset, `setup.sh` tries to reuse the UUID from a prior install (site-agent ConfigMap). If that fails, it adopts an existing REST site with the same name, or mints a UUID and seeds the site record itself. |
@@ -481,8 +486,10 @@ cd helm-prereqs/
 bash ./preflight.sh
 ```
 
-Use the [same DPF flags or environment](#choose-whether-to-install-dpf) for
-both commands. `setup.sh` also runs preflight automatically.
+Use the same [DPF settings](#choose-whether-to-install-dpf) for preflight and
+setup. If you pass `--core-values` or `--metallb-config` to `setup.sh`, pass
+the same options and paths to `preflight.sh`. Setup also runs preflight
+automatically.
 
 Failed prerequisite checks return exit code `1` and stop setup, including when
 `-y` is set. To continue despite ordinary errors reported in the preflight

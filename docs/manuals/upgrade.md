@@ -237,8 +237,9 @@ cd helm-prereqs/
 bash ./preflight.sh
 ```
 
-Use the [same DPF flags or environment](../getting-started/quick-start.md#choose-whether-to-install-dpf)
-as for `setup.sh`.
+Use the same [DPF settings](../getting-started/quick-start.md#choose-whether-to-install-dpf)
+for preflight and setup. If you pass `--core-values` or `--metallb-config` to
+`setup.sh`, pass the same options and paths to `preflight.sh`.
 
 Fix all errors before proceeding. On DPF sites, DPUDevice registration that
 uses the shared password requires `bmc-shared-password`. In `local_first` or

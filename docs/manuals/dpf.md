@@ -50,10 +50,9 @@ For clusters bootstrapped with `helm-prereqs/setup.sh`, DPF installs **by
 default** — the entire DPF installation **and** carbide-api enablement below is
 automated end-to-end. The DPF operator stack installs as **phase 5b** (before
 NICo Core); phase 6 deploys Core once with carbide-api DPF enabled.
-DPF provisions managed-host DPUs, not the site controllers' own DPUs.
-If you won't use DPF, opt out explicitly even on a site with no controller
-DPUs. See [Choose whether to install DPF](../getting-started/quick-start.md#choose-whether-to-install-dpf)
-for the flags, environment settings, and preflight requirements.
+DPF provisions managed-host DPUs. Setup enables DPF by default regardless of
+site controller hardware. For deployments that do not use DPF, follow the
+opt-out steps in [Choose Whether to Install DPF](../getting-started/quick-start.md#choose-whether-to-install-dpf).
 
 ```bash
 export NICO_DPF_DPU_INTERFACE=<controller-interface>   # keepalived interface for the DPU cluster VIP
