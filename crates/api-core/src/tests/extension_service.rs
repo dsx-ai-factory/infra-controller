@@ -100,16 +100,41 @@ const TEST_DPF_HELM_CHART_SERVICE_DATA_VERSION_2: &str = r#"{
     "updateStrategy": {"type": "OnDelete"}
   }
 }"#;
+const TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE: &str = r#"{
+  "repoURL": "oci://registry.example.com/charts",
+  "chartName": "tenant-service",
+  "chartVersion": "1.2.3",
+  "serviceID": "tenant-service-v1",
+  "namespace": "tenant-workloads",
+  "deployInCluster": false,
+  "security": {"privileged": false, "spiffe": {}},
+  "values": {"serviceDaemonSet": {"labels": {"chart-path": "preserved"}}},
+  "serviceDaemonSet": {
+    "labels": {"app.kubernetes.io/name": "tenant-service"},
+    "annotations": {"example.com/owner": "tenant"},
+    "resources": {"nvidia.com/bf_sf": 1},
+    "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1}}
+  }
+}"#;
+const TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE_VERSION_2: &str = r#"{
+  "repoURL": "oci://registry.example.com/charts",
+  "chartName": "tenant-service",
+  "chartVersion": "2.0.0",
+  "serviceID": "tenant-service-v1",
+  "namespace": "tenant-workloads",
+  "deployInCluster": false,
+  "security": {"privileged": true},
+  "values": {"replicas": 2, "serviceDaemonSet": {"labels": {"chart-path": "still-preserved"}}},
+  "serviceDaemonSet": {
+    "labels": {"app.kubernetes.io/name": "tenant-service-v2"},
+    "annotations": {},
+    "resources": {"nvidia.com/bf_sf": "2"},
+    "updateStrategy": {"type": "OnDelete"}
+  }
+}"#;
 const TEST_DPU_SERVICE_NAMESPACE: &str = "tenant-workloads";
 const CREDENTIAL_CLEANUP_FAILURE_METRIC: &str =
     "carbide_extension_service_credential_cleanup_failures_total";
-
-/// Adds a custom namespace to a valid test definition so lifecycle tests isolate placement.
-fn helm_data_in_custom_namespace(data: &str) -> String {
-    let mut data: serde_json::Value = serde_json::from_str(data).expect("valid Helm fixture");
-    data["namespace"] = serde_json::json!(TEST_DPU_SERVICE_NAMESPACE);
-    data.to_string()
-}
 
 fn create_credential() -> rpc::DpuExtensionServiceCredential {
     rpc::DpuExtensionServiceCredential {
@@ -4634,7 +4659,7 @@ async fn test_service_vpc_registration_rejects_invalid_shapes(
             service_vpc_interfaces: vec![rpc::ServiceVpcInterfaceRequirement {
                 address_family: rpc::ServiceVpcAddressFamily::Ipv4 as i32,
             }],
-            data: helm_data_in_custom_namespace(TEST_DPF_HELM_CHART_SERVICE_DATA),
+            data: TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE.to_string(),
             ..Default::default()
         }))
         .await
@@ -5172,19 +5197,16 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
     db_pool: sqlx::PgPool,
 ) -> Result<(), eyre::Report> {
     let service_id = ExtensionServiceId::new();
-    let initial_data_json = helm_data_in_custom_namespace(TEST_DPF_HELM_CHART_SERVICE_DATA);
-    let initial_data =
-        model::extension_service::DpfHelmChartServiceData::parse(&initial_data_json)?;
+    let initial_data_json = TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE;
+    let initial_data = model::extension_service::DpfHelmChartServiceData::parse(initial_data_json)?;
     let initial_projection = project_dpu_service(
         service_id,
         TEST_DPU_SERVICE_NAMESPACE,
         &initial_data,
         ExtensionServiceDeploymentType::DemandDriven,
     );
-    let updated_data_json =
-        helm_data_in_custom_namespace(TEST_DPF_HELM_CHART_SERVICE_DATA_VERSION_2);
-    let updated_data =
-        model::extension_service::DpfHelmChartServiceData::parse(&updated_data_json)?;
+    let updated_data_json = TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE_VERSION_2;
+    let updated_data = model::extension_service::DpfHelmChartServiceData::parse(updated_data_json)?;
     let updated_projection = project_dpu_service(
         service_id,
         TEST_DPU_SERVICE_NAMESPACE,
@@ -5234,7 +5256,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
             description: Some("before update".to_string()),
             tenant_organization_id: "best_org".to_string(),
             service_type: rpc::DpuExtensionServiceType::DpfHelmChart.into(),
-            data: initial_data_json.clone(),
+            data: initial_data_json.to_string(),
             credential: None,
             observability: None,
             deployment_type: 0,
@@ -5254,7 +5276,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
             service_id: service_id.to_string(),
             service_name: None,
             description: None,
-            data: updated_data_json.clone(),
+            data: updated_data_json.to_string(),
             credential: None,
             observability: None,
             if_version_ctr_match: Some(0),
@@ -5273,7 +5295,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
         ),
         // Preserving the namespace still forbids adding a Service VPC interface.
         (
-            updated_data_json.clone(),
+            updated_data_json.to_string(),
             Some(rpc::ServiceVpcInterfaceRequirements {
                 interfaces: vec![rpc::ServiceVpcInterfaceRequirement {
                     address_family: rpc::ServiceVpcAddressFamily::Ipv4 as i32,
@@ -5305,7 +5327,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
             service_id: service_id.to_string(),
             service_name: Some("updated-dpf-service".to_string()),
             description: Some("after update".to_string()),
-            data: updated_data_json.clone(),
+            data: updated_data_json.to_string(),
             credential: None,
             observability: None,
             if_version_ctr_match: Some(1),
@@ -5332,7 +5354,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
     );
     assert_eq!(
         latest_version.data,
-        model::extension_service::DpfHelmChartServiceData::parse(&updated_data_json)?
+        model::extension_service::DpfHelmChartServiceData::parse(updated_data_json)?
             .normalized_json()?
     );
 
@@ -5735,8 +5757,8 @@ async fn test_dpf_helm_chart_delete_waits_for_dpf_finalization(
     db_pool: sqlx::PgPool,
 ) -> Result<(), eyre::Report> {
     let service_id = ExtensionServiceId::new();
-    let data_json = helm_data_in_custom_namespace(TEST_DPF_HELM_CHART_SERVICE_DATA);
-    let data = model::extension_service::DpfHelmChartServiceData::parse(&data_json)?;
+    let data_json = TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE;
+    let data = model::extension_service::DpfHelmChartServiceData::parse(data_json)?;
     let projected = project_dpu_service(
         service_id,
         TEST_DPU_SERVICE_NAMESPACE,
@@ -5806,7 +5828,7 @@ async fn test_dpf_helm_chart_delete_waits_for_dpf_finalization(
             description: Some("delete controller test".to_string()),
             tenant_organization_id: "best_org".to_string(),
             service_type: rpc::DpuExtensionServiceType::DpfHelmChart.into(),
-            data: data_json,
+            data: data_json.to_string(),
             credential: None,
             observability: None,
             deployment_type: 0,
@@ -7249,7 +7271,7 @@ async fn test_dpf_helm_chart_create_retries_missing_namespace(
             tenant_organization_id: "best_org".to_string(),
             service_type: rpc::DpuExtensionServiceType::DpfHelmChart.into(),
             dpu_target: Some(rpc::DpuExtensionServiceDpuTarget::All as i32),
-            data: helm_data_in_custom_namespace(TEST_DPF_HELM_CHART_SERVICE_DATA),
+            data: TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE.to_string(),
             ..Default::default()
         }))
         .await?;

@@ -14,22 +14,14 @@ tests:
           content:
             apiGroups: ["svc.dpu.nvidia.com"]
             resources: ["dpuservicecredentialrequests"]
-            resourceNames:
-              [
-                nico-service-vpc-observer-19205ee90d2f8fe2,
-                nico-service-vpc-observer-8af3e43aeae637f1,
-              ]
+            resourceNames: [nico-service-vpc-observer-19205ee90d2f8fe2, nico-service-vpc-observer-8af3e43aeae637f1]
             verbs: ["get"]
       - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["secrets"]
-            resourceNames:
-              [
-                nico-service-vpc-observer-19205ee90d2f8fe2,
-                nico-service-vpc-observer-8af3e43aeae637f1,
-              ]
+            resourceNames: [nico-service-vpc-observer-19205ee90d2f8fe2, nico-service-vpc-observer-8af3e43aeae637f1]
             verbs: ["get"]
       - notContains:
           path: rules

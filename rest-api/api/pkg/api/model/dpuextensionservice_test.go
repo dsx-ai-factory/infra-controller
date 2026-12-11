@@ -51,6 +51,19 @@ func TestAPIDpuExtensionServiceObservabilityConfigPrometheus_Validate(t *testing
 // TestAPIDpuExtensionServiceCreateRequest_Validate verifies valid service definitions pass and invalid fields return validation errors so unsupported requests can be rejected.
 func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 	validUUID := uuid.New().String()
+	const invalidNamespaceError = "namespace must be at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit"
+
+	// helmChartRequest varies only the namespace so each case isolates that field.
+	helmChartRequest := func(namespaceJSON string) APIDpuExtensionServiceCreateRequest {
+		const helmData = `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":%s}`
+		return APIDpuExtensionServiceCreateRequest{
+			Name:        "test-service",
+			ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+			DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+			SiteID:      validUUID,
+			Data:        fmt.Sprintf(helmData, namespaceJSON),
+		}
+	}
 
 	// Keep the chart data valid so these cases isolate service type and deployment type.
 	for _, tc := range []struct {
@@ -285,6 +298,44 @@ func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 				Data:        `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":true,"security":{"privileged":false}}`,
 			},
 			expectErr: true,
+		},
+		// An explicit null lets the namespace default.
+		{
+			desc: "ok when DPF Helm chart namespace is null",
+			obj:  helmChartRequest(`null`),
+		},
+		// The longest valid label may start with a digit.
+		{
+			desc: "ok when DPF Helm chart namespace is a 63-character label starting with a digit",
+			obj:  helmChartRequest(fmt.Sprintf("%q", "1-"+strings.Repeat("a", 61))),
+		},
+		// A supplied namespace must contain at least one character.
+		{
+			desc:                    "error when DPF Helm chart namespace is empty",
+			obj:                     helmChartRequest(`""`),
+			expectErr:               true,
+			expectedValidationError: invalidNamespaceError,
+		},
+		// A DNS subdomain with a period is invalid as a namespace label.
+		{
+			desc:                    "error when DPF Helm chart namespace contains a period",
+			obj:                     helmChartRequest(`"tenant.workloads"`),
+			expectErr:               true,
+			expectedValidationError: invalidNamespaceError,
+		},
+		// The final character must be alphanumeric even though internal hyphens are allowed.
+		{
+			desc:                    "error when DPF Helm chart namespace ends with a hyphen",
+			obj:                     helmChartRequest(`"tenant-"`),
+			expectErr:               true,
+			expectedValidationError: invalidNamespaceError,
+		},
+		// An otherwise valid label must fit the namespace length limit.
+		{
+			desc:                    "error when DPF Helm chart namespace is a 64-character label",
+			obj:                     helmChartRequest(fmt.Sprintf("%q", strings.Repeat("a", 64))),
+			expectErr:               true,
+			expectedValidationError: invalidNamespaceError,
 		},
 		// A fully populated object proves REST accepts DPF's integer resource form alongside string quantities.
 		{
@@ -830,6 +881,8 @@ func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 				if tc.expectedValidationError != "" {
 					assert.EqualError(t, fieldErrors[tc.expectedValidationField], tc.expectedValidationError)
 				}
+			} else if tc.expectedValidationError != "" {
+				assert.EqualError(t, err, tc.expectedValidationError)
 			}
 			if err != nil {
 				fmt.Println(err.Error())

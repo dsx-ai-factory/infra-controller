@@ -702,7 +702,7 @@ pub enum DpfHelmChartServiceDataError {
     InvalidServiceIdNul,
     /// Rejects malformed namespace names before they can be used in Kubernetes requests.
     #[error(
-        "namespace must be a DNS label of at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit"
+        "namespace must be at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit"
     )]
     InvalidNamespace,
     #[error("repoURL must begin with oci:// or https://")]
@@ -729,6 +729,20 @@ impl DpfHelmChartServiceData {
             .map_err(|error| DpfHelmChartServiceDataError::Json(error.to_string()))?;
         parsed.validate()?;
         Ok(parsed)
+    }
+
+    /// Parses the DPUService namespace only for deletion
+    pub fn parse_namespace(data: &str) -> Result<Option<String>, DpfHelmChartServiceDataError> {
+        #[derive(Deserialize)]
+        struct Namespace {
+            namespace: Option<String>,
+        }
+
+        // Deserialize only the field needed to locate the Kubernetes resource.
+        let Namespace { namespace } = serde_json::from_str(data)
+            .map_err(|error| DpfHelmChartServiceDataError::Json(error.to_string()))?;
+        Self::validate_namespace(namespace.as_deref())?;
+        Ok(namespace)
     }
 
     /// Produces a stable, normalized encoding suitable for durable desired
@@ -764,18 +778,7 @@ impl DpfHelmChartServiceData {
         if self.service_id.as_ref().is_some_and(|id| id.contains('\0')) {
             return Err(DpfHelmChartServiceDataError::InvalidServiceIdNul);
         }
-        if let Some(namespace) = self.namespace.as_deref() {
-            let is_valid_namespace = !namespace.is_empty()
-                && namespace.len() <= 63
-                && namespace
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !namespace.starts_with('-')
-                && !namespace.ends_with('-');
-            if !is_valid_namespace {
-                return Err(DpfHelmChartServiceDataError::InvalidNamespace);
-            }
-        }
+        Self::validate_namespace(self.namespace.as_deref())?;
         // Currently only allow deploy_in_cluster to be false so extension service
         // only gets deployed in DPU clusters
         if self.deploy_in_cluster != Some(false) {
@@ -788,6 +791,27 @@ impl DpfHelmChartServiceData {
                 .is_some_and(|service_daemon_set| service_daemon_set.contains_key("nodeSelector"))
         }) {
             return Err(DpfHelmChartServiceDataError::ReservedNodeSelector);
+        }
+        Ok(())
+    }
+
+    /// Applies the same Kubernetes namespace validation during registration and cleanup
+    /// so both paths address the same resource.
+    fn validate_namespace(namespace: Option<&str>) -> Result<(), DpfHelmChartServiceDataError> {
+        let Some(namespace) = namespace else {
+            return Ok(());
+        };
+
+        // Validate the provided name before it becomes part of a Kubernetes request.
+        let is_valid_namespace = !namespace.is_empty()
+            && namespace.len() <= 63
+            && namespace
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !namespace.starts_with('-')
+            && !namespace.ends_with('-');
+        if !is_valid_namespace {
+            return Err(DpfHelmChartServiceDataError::InvalidNamespace);
         }
         Ok(())
     }

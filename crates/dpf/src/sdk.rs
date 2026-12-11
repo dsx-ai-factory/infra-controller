@@ -3146,7 +3146,7 @@ impl<R: DpuServiceChainRepository, L> DpfSdk<R, L> {
 }
 
 impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
-    /// Get any observed DPUService from the supplied management-cluster namespace.
+    /// Get any observed DPUService from the supplied namespace.
     pub async fn get_dpu_service(
         &self,
         service_name: &str,
@@ -3158,7 +3158,7 @@ impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
             .transpose()
     }
 
-    /// Create a direct, detached DPUService in the definition's management-cluster namespace.
+    /// Create a direct, detached DPUService in the definition's namespace.
     ///
     /// The caller decides how to handle an `AlreadyExists` response, because
     /// the object must be checked for its particular ownership contract.
@@ -3172,7 +3172,7 @@ impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
         dpu_service_from_resource(created)
     }
 
-    /// Apply an RFC 6902 JSON Patch in the supplied management-cluster namespace.
+    /// Apply an RFC 6902 JSON Patch in the target namespace.
     pub async fn patch_dpu_service(
         &self,
         service_name: &str,

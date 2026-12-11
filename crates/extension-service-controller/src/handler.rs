@@ -1562,14 +1562,13 @@ async fn reconcile_delete(
         ));
     };
 
-    // Recover the namespace recorded before the registration was soft-deleted.
     let version = db::extension_service::find_deleted_dpf_helm_chart_version(
         &ctx.services.db_pool,
         service_id,
     )
     .await?;
-    let stored_namespace = match DpfHelmChartServiceData::parse(&version.data) {
-        Ok(data) => data.namespace,
+    let stored_namespace = match DpfHelmChartServiceData::parse_namespace(&version.data) {
+        Ok(namespace) => namespace,
         Err(error) => {
             return Ok(permanent_failure(
                 service_id,

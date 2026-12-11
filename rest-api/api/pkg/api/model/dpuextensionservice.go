@@ -144,7 +144,7 @@ func ValidateDpfHelmChartData(jsonData []byte) error {
 	}
 
 	if chart.Namespace != nil && len(k8svalidation.IsDNS1123Label(*chart.Namespace)) > 0 {
-		return errors.New("namespace must be a DNS label of at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit")
+		return errors.New("namespace must be at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit")
 	}
 
 	if chart.DeployInCluster == nil || *chart.DeployInCluster {
