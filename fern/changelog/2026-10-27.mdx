@@ -6,10 +6,6 @@ tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "pro
 
 These notes cover changes available in builds that contain the linked pull requests. For shipped changes, refer to the numbered release notes.
 
-### Hardware Health TCP connect duration
-
-When TCP reachability collection is enabled, each successful probe also exports `tcp_port_connect_duration_seconds` with the configured metric prefix and the same endpoint and service labels as the reachability metric. Values retain fractional seconds. The duration uses the existing connection attempt, without extra probes or retries. Failed probes emit no duration sample and remove any retained Prometheus duration for that target. See [TCP reachability metrics](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/health/README.md#tcp-reachability-metrics).
-
 ### NVLink partitioning configuration defaults
 
 [PR #7336](https://github.com/dsx-ai-factory/infra-controller/pull/7336)
