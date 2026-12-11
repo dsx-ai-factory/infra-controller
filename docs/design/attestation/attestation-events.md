@@ -564,7 +564,7 @@ Only `Passed` releases a quarantine:
 | `Failed` | `null` | For each failed attester, use the action for its reason in §3.1. For a reason the consumer does not know, act on the category. For category `Unknown`, read the failure text |
 | `InProgress` | `null` | Wait for the job, and keep any quarantine. An earlier failure still blocks allocation |
 | `Waived` | `null` | Keep it away from work that requires a pass. Record it for audit, with the standing waiver or the job's operator request |
-| `SpdmDisabled` | `null` | Wait. Once SPDM is on, the next message says `NotAttested` |
+| `SpdmDisabled` | `null` | Wait. Once SPDM is on, the next message, or an API read, says `NotAttested` |
 | `NotAttested` | `MachineRemoved` | Drop the machine |
 | `NotAttested` | `NoResult` | Attest again (§6.4) |
 | `NotAttested` | `NoAttestersFound` | Check the hardware and BMC, then attest again |
@@ -572,7 +572,7 @@ Only `Passed` releases a quarantine:
 | `NotAttested` | `NoProfile`, `ClassNotRecorded` | Add a profile if the machine must be attested |
 | `NotAttested` | `NoDecision` | Attest it (§6.4) if the work requires a pass |
 | `NotAttested` | `AttestationDisabled` | None, unless the work requires a pass |
-| `Passed` | `null` | Release any quarantine, and allocate |
+| `Passed` | `null` | Release any quarantine, and allocate. When the scheduling decision has `attester_override` set, the pass covers only those attesters; if the work needs every attester the profile selects, attest again without an override before releasing |
 
 ### 6.2 Quarantine and release
 
@@ -621,7 +621,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 **Loss and repeats.** A message can be lost or sent twice, and close changes can go out as one message, so revisions can skip. On the managed-host republish interval, NICo sends each machine's last message again. `MachineRemoved` is not republished; its row is deleted once it is published.
 
-**Size.** When publishing, failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`, and `text_truncated` is set; the full text is in `GetMachineAttestationState` and `GetAttestation`. If a message is still larger than the MQTT client's packet limit, NICo drops it with a log.
+**Size.** When publishing, failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`. `text_truncated` is set on a cut failure text. The full texts are in `GetMachineAttestationState`; failure texts are also in `GetAttestation`. If a message is still larger than the MQTT client's packet limit, NICo drops it with a log.
 
 **Reading it back.** `GetMachineAttestationState` returns the machine's last message, from the database only. A machine with no message yet returns its state built from what is stored, with revision 0 and no `updated_at` or `what_changed`. An unknown machine returns `NotFound`. A consumer reads it at startup, and from time to time to catch up on lost messages.
 
