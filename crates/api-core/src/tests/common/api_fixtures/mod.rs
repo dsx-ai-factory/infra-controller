@@ -455,7 +455,8 @@ impl TestEnv {
                     model::machine::MachineState::SetBootOrder { .. } => machine_state,
                     model::machine::MachineState::UefiSetup { .. } => machine_state,
                     model::machine::MachineState::WaitingForDiscovery => machine_state,
-                    model::machine::MachineState::Discovered { .. } => machine_state,
+                    model::machine::MachineState::Discovered { .. }
+                    | model::machine::MachineState::CheckingNicFirmware { .. } => machine_state,
                     model::machine::MachineState::WaitingForLockdown { .. } => machine_state,
                     model::machine::MachineState::Measuring { .. } => machine_state,
                     model::machine::MachineState::SpdmMeasuring { .. } => machine_state,

@@ -18,11 +18,12 @@
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use db::{ConditionalWrite, TransactionVending as _};
 use libmlx::device::report::MlxDeviceReport;
-use model::machine::ManagedHostState;
 use model::machine::status::MlxDeviceObservation;
+use model::machine::{MachineState, ManagedHostState};
 use rpc::protos::mlx_device::MlxDeviceReport as MlxDeviceReportPb;
 use sqlx::PgPool;
 
+use super::nic_firmware_operation::initial;
 use crate::{CarbideError, CarbideResult};
 
 #[cfg(test)]
@@ -31,8 +32,10 @@ tokio::task_local! {
     pub(crate) static INVENTORY_LOCK_ORDER_TEST: ();
 }
 
-/// Publish an authenticated Scout inventory. An empty report requires a current
-/// Reobserving request and a collection made strictly after that request's cutoff.
+/// Publish authenticated whole-host inventory. Empty reports require an eligible
+/// firmware phase and a collection made strictly after its inventory cutoff.
+/// Missing-target recovery infers eligibility from the current target and Scout
+/// poll; reports are not correlated to an individual request.
 pub(super) async fn publish(
     pool: &PgPool,
     machine_id: MachineId,
@@ -60,13 +63,27 @@ pub(super) async fn publish(
         let state = db::machine::lock_managed_host_state(&mut txn, &host).await?;
         let not_before = match state {
             Some(ManagedHostState::NicFirmwareUpdating { operation }) => {
-                super::nic_firmware_operation::inventory_requested_after(&operation)
+                match super::nic_firmware_operation::inventory_requested_after(&operation) {
+                    Some(after) => Some(after),
+                    None => initial::refresh_requested_after(&mut txn, host, &operation).await?,
+                }
             }
+            Some(ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { preparation },
+            }) => db::machine::find_one(&mut txn, &host, Default::default())
+                .await?
+                .filter(|host| {
+                    matches!(
+                        initial::action(host, &preparation),
+                        rpc::forge_agent_control_response::Action::MlxDeviceInfoReport(_)
+                    )
+                })
+                .map(|host| preparation.inventory_not_before(&host.status)),
             _ => None,
         };
         if not_before.is_none_or(|boundary| observation.observed_at <= boundary) {
             return Err(CarbideError::InvalidArgument(
-                "empty MLX inventory requires a current firmware inventory request and collection after activation".into(),
+                "empty MLX inventory requires an eligible firmware phase and a collection after its inventory cutoff".into(),
             ));
         }
     }
@@ -93,9 +110,11 @@ pub(super) async fn retain_admin_snapshot(
         }
         if matches!(
             db::machine::lookup_managed_host_state(txn.as_mut(), machine_id).await?,
-            Some(ManagedHostState::NicFirmwareUpdating { .. })
-        ) {
-            tracing::debug!(%machine_id, "Keeping Scout inventory during a NIC firmware operation");
+            Some(ManagedHostState::NicFirmwareUpdating { .. } | ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { .. }
+            })
+        ) || initial::enrolled_stage(&mut txn, host).await?.is_some() {
+            tracing::debug!(%machine_id, "Keeping Scout inventory during NIC firmware verification");
             return Ok(());
         }
         store(txn, host, &observation).await

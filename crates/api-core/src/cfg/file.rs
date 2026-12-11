@@ -1574,6 +1574,17 @@ impl CarbideConfig {
         prefixes
     }
 
+    /// Pairs the legacy Scout selection can actually match at this site.
+    pub(crate) fn legacy_supernic_firmware_pairs(&self) -> Vec<(String, String)> {
+        if !self.is_ewethers_enabled() || !self.is_svpc_enabled() {
+            return Vec::new();
+        }
+        self.supernic_firmware_profiles
+            .iter()
+            .flat_map(|(part, profiles)| profiles.keys().map(|psid| (part.clone(), psid.clone())))
+            .collect()
+    }
+
     pub fn machine_state_handler_site_config(&self) -> MachineStateHandlerSiteConfig {
         MachineStateHandlerSiteConfig {
             pxe_public_base_url: self
@@ -1583,6 +1594,7 @@ impl CarbideConfig {
                 .unwrap_or(&self.pxe_public_base_url)
                 .clone(),
             firmware_global: self.firmware_global.clone(),
+            legacy_supernic_firmware_pairs: self.legacy_supernic_firmware_pairs(),
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
             rack_profiles: self.rack_profiles.clone(),
