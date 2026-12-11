@@ -2135,6 +2135,8 @@ mod tests {
 
     use carbide_test_support::Outcome::Yields;
     use carbide_test_support::{Check, check_values, scenarios, value_scenarios};
+    use nvue_client::config::NvueConfigWithHeader;
+    use nvue_client::validator::{ConfigValidator, NvueImplementation};
 
     use super::*;
 
@@ -3504,6 +3506,27 @@ type: ipv6
             conf,
             include_str!("../templates/tests/nvue_build_fnn_dual_stack.yaml.expected"),
         );
+    }
+
+    #[test]
+    fn test_fnn_dual_stack_fixture_validates_against_hbn_3_2_3() {
+        let startup = include_str!("../templates/tests/nvue_build_fnn_dual_stack.yaml.expected");
+        let config = NvueConfigWithHeader::from_yaml(startup)
+            .expect("the FNN dual-stack fixture should parse as NVUE startup YAML")
+            .into_nvue_config();
+        let payload = serde_json::to_value(config).expect("the NVUE config should serialize");
+
+        ConfigValidator::new(NvueImplementation::Hbn3_2_3)
+            .validate(&payload)
+            .unwrap_or_else(|error| {
+                let violations = error
+                    .violations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                panic!("HBN 3.2.3 should accept the FNN dual-stack config: {error}\n{violations}");
+            });
     }
 
     /// Verifies repeated discovered resolvers produce one stable FRR command,
