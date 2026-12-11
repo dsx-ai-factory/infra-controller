@@ -3543,7 +3543,7 @@ async fn provider_grant_rejects_admin_segment_before_external_preparation(
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
-    assert!(err.message().contains("requires its tenant VPC"), "{err}");
+    assert!(err.message().contains("overlaps a provider grant"), "{err}");
     assert_eq!(segment_rows(&fixture, segment_id).await?, 0);
     assert_eq!(fixture.provider.allocations.load(Ordering::SeqCst), 0);
     fixture.stop().await

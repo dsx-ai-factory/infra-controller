@@ -205,6 +205,17 @@ async fn provider_can_delegate_a_managed_grant_to_another_tenant(pool: PgPool) {
         .into_inner();
     assert_eq!(next.config.unwrap().prefix, "192.0.4.64/26");
 
+    // Both grants have the same CIDR and tenant. The relationship identifies
+    // which Allocation supplies the VPC Prefix.
+    let delegated = allocation(
+        child_tenant,
+        child.id.as_ref().unwrap(),
+        Value::PrefixLength(26),
+    );
+    let delegated_id = delegated.grants[0].id.clone().unwrap();
+    api.create_provider_ip_allocation(Request::new(delegated))
+        .await
+        .unwrap();
     let child_vpc = tenant_vpc(api, child_tenant, "child VPC").await;
     let prefix = api
         .create_vpc_prefix(Request::new(pb::VpcPrefixCreationRequest {
@@ -225,7 +236,7 @@ async fn provider_can_delegate_a_managed_grant_to_another_tenant(pool: PgPool) {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(bindings.ids, [child.id.unwrap()]);
+    assert_eq!(bindings.ids, [delegated_id]);
 }
 
 #[sqlx_test]
