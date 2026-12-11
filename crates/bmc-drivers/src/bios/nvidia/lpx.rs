@@ -5,8 +5,7 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
-    FixedBiosSettings, OpCx, PlatformError,
+    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
@@ -22,13 +21,6 @@ const UEFI_PASSWORD_NAME: &str = "AdminPassword";
 const MASK_LOW: &str = "OpRomRpDisMask_low";
 const MASK_HIGH: &str = "OpRomRpDisMask_high";
 const PE2_PORT_A: u32 = 1 << 16;
-
-fn reserved() -> FixedBiosSettings {
-    FixedBiosSettings::new([
-        BiosAttributePattern::Exact(MASK_LOW),
-        BiosAttributePattern::Exact(MASK_HIGH),
-    ])
-}
 
 fn expected_settings(
     current: &BiosSettings,
@@ -63,10 +55,10 @@ fn expected_settings(
                 .to_string(),
         });
     }
+    // The profile must not override the masks that enable the boot NIC.
     Ok(with_profile(
-        settings([(MASK_LOW, json!(low)), (MASK_HIGH, json!(high))]),
-        profile,
-        &reserved(),
+        profile.clone(),
+        &settings([(MASK_LOW, json!(low)), (MASK_HIGH, json!(high))]),
     ))
 }
 
@@ -77,10 +69,6 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
-    }
-
-    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
-        reserved()
     }
 
     async fn apply(
