@@ -32,7 +32,7 @@ type InstanceTypeAllocationStats struct {
 	Used int32 `json:"used"`
 	// Total number of allocated Machines of this Instance Type that is currently not being used by Tenants
 	Unused int32 `json:"unused"`
-	// Total number of allocated Machines of this Instance Type that is currently not in use but in Ready state, therefore can be provisioned by Tenant
+	// Number of unused Machines of this Instance Type whose status is `Ready`, capped at `unused`. A counted Machine can still be rejected when an Instance is created on it, for example while one of its DPUs has not acknowledged the current network configuration.
 	UnusedUsable int32 `json:"unusedUsable"`
 	// Maximum number of Machines of this Instance Type that can be allocated to a Tenant
 	MaxAllocatable *int32 `json:"maxAllocatable,omitempty"`

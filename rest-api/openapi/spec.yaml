@@ -10020,7 +10020,7 @@ paths:
                     data: null
                     retryable: true
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
+          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted, or the Site rejected the selected Machine because one of its DPUs has not acknowledged the current network configuration. In the second case the message includes `has not applied the current network configuration`. For a request with `machineId`, retry after every DPU of that Machine has acknowledged the current configuration.
           $ref: '#/components/responses/GenericHttpError'
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
@@ -10292,7 +10292,7 @@ paths:
           description: Insufficient compatible Machines are available, or another resource conflict prevents batch creation.
           $ref: '#/components/responses/GenericHttpError'
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
+          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted, or the Site rejected a selected Machine because one of its DPUs has not acknowledged the current network configuration. In the second case the entire batch fails and the message includes `has not applied the current network configuration`.
           $ref: '#/components/responses/GenericHttpError'
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
@@ -28133,7 +28133,7 @@ components:
           description: Total number of allocated Machines of this Instance Type that is currently not being used by Tenants
         unusedUsable:
           type: integer
-          description: 'Total number of allocated Machines of this Instance Type that is currently not in use but in Ready state, therefore can be provisioned by Tenant'
+          description: 'Number of unused Machines of this Instance Type whose status is `Ready`, capped at `unused`. A counted Machine can still be rejected when an Instance is created on it, for example while one of its DPUs has not acknowledged the current network configuration.'
         maxAllocatable:
           type: integer
           description: Maximum number of Machines of this Instance Type that can be allocated to a Tenant
