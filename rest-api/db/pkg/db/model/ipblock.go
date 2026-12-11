@@ -79,6 +79,12 @@ var (
 	}
 )
 
+// TenantIPBlockLockID coordinates prefix creation, inventory recovery, and
+// grant removal for one tenant IP Block. Callers choose how to acquire the lock.
+func TenantIPBlockLockID(tenantID, ipBlockID uuid.UUID) uint64 {
+	return db.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenantID, ipBlockID))
+}
+
 // SitePrefixIPBlockLockID coordinates a tenant mutation with inventory for one
 // globally unique Core prefix. Inventory takes this guard before any Site-wide or row locks.
 func SitePrefixIPBlockLockID(prefixID uuid.UUID) uint64 {

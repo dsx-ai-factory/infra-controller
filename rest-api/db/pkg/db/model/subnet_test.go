@@ -1685,9 +1685,11 @@ func TestSubnetSQLDAO_Clear(t *testing.T) {
 			}
 		})
 	}
+	t.Run("deleted", testSubnetClearDeleted)
 }
 
-func TestSubnetSQLDAO_ClearDeleted(t *testing.T) {
+// testSubnetClearDeleted covers unconditional restore and rejection of stale deletion observations.
+func testSubnetClearDeleted(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testSubnetInitDB(t)
 	defer dbSession.Close()
@@ -1747,6 +1749,74 @@ func TestSubnetSQLDAO_ClearDeleted(t *testing.T) {
 		})
 		assert.ErrorIs(t, clearErr, db.ErrDoesNotExist)
 	})
+
+	// Use a database observation so matching exercises timestamp serialization too.
+	_, err = dbSession.DB.NewUpdate().Model((*Subnet)(nil)).
+		Set("deleted = ?", time.Now().UTC().Add(-time.Hour)).Where("id = ?", subnet.ID).WhereAllWithDeleted().Exec(ctx)
+	require.NoError(t, err)
+	observedRows, _, err := subnetDAO.GetAll(ctx, nil, SubnetFilterInput{
+		SubnetIDs: []uuid.UUID{subnet.ID}, IncludeDeleted: true,
+	}, paginator.PageInput{}, nil)
+	require.NoError(t, err)
+	require.Len(t, observedRows, 1)
+	require.NotNil(t, observedRows[0].Deleted)
+	observed := *observedRows[0].Deleted
+	newer := observed.Add(time.Minute)
+	older := observed.Add(-time.Minute)
+	description := "Preserve this unless the deletion matches"
+	cases := []struct {
+		name            string
+		deletedAt       *time.Time
+		clearDeleted    bool
+		wantError       error
+		wantDeleted     *time.Time
+		wantDescription *string
+	}{
+		// A matching observation can restore its own deletion.
+		{name: "restores the matching deletion", deletedAt: &observed, clearDeleted: true},
+		// Inventory from an earlier lifetime must leave the newer deletion intact.
+		{name: "keeps a newer deletion", deletedAt: &newer, clearDeleted: true, wantError: db.ErrDoesNotExist, wantDeleted: &newer, wantDescription: &description},
+		// Exact equality also rejects an older value, rather than accepting every earlier deletion.
+		{name: "keeps an older deletion", deletedAt: &older, clearDeleted: true, wantError: db.ErrDoesNotExist, wantDeleted: &older, wantDescription: &description},
+		// A competing restore must not be mistaken for this conditional write succeeding.
+		{name: "rejects an already restored row", clearDeleted: true, wantError: db.ErrDoesNotExist, wantDescription: &description},
+		// A timestamp without an undelete request must not silently allow another field to clear.
+		{name: "rejects a timestamp without Deleted", wantError: db.ErrInvalidParams, wantDescription: &description},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Reset both fields so each case proves the predicate guards the whole update.
+			_, err := dbSession.DB.NewUpdate().Model((*Subnet)(nil)).
+				Set("deleted = ?", tc.deletedAt).Set("description = ?", description).
+				Where("id = ?", subnet.ID).WhereAllWithDeleted().Exec(ctx)
+			require.NoError(t, err)
+
+			cleared, err := subnetDAO.Clear(ctx, nil, SubnetClearInput{
+				SubnetId: subnet.ID, Description: true, Deleted: tc.clearDeleted, IfDeletedAt: &observed,
+			})
+			if tc.wantError != nil {
+				require.ErrorIs(t, err, tc.wantError)
+				assert.Nil(t, cleared)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, cleared)
+				assert.Nil(t, cleared.Deleted)
+			}
+
+			rows, _, err := subnetDAO.GetAll(ctx, nil, SubnetFilterInput{
+				SubnetIDs: []uuid.UUID{subnet.ID}, IncludeDeleted: true,
+			}, paginator.PageInput{}, nil)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			if tc.wantDeleted != nil {
+				require.NotNil(t, rows[0].Deleted)
+				assert.True(t, tc.wantDeleted.Equal(*rows[0].Deleted))
+			} else {
+				assert.Nil(t, rows[0].Deleted)
+			}
+			assert.Equal(t, tc.wantDescription, rows[0].Description)
+		})
+	}
 }
 
 func TestSubnetSQLDAO_Delete(t *testing.T) {

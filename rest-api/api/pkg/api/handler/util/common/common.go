@@ -39,6 +39,7 @@ import (
 	auth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 
 	temporalEnums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 
 	cam "github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -1250,26 +1251,47 @@ func TerminateWorkflowOnTimeOut(echoCtx echo.Context, logger zerolog.Logger, tem
 // An optional runID targets the observed execution; omission retains cleanup
 // of the current execution for existing callers.
 func TerminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclient.Client, workflowID string, originalError error, objectType string, workflowName string, runID ...string) *cutil.APIError {
+	targetRunID := ""
+	if len(runID) > 0 {
+		targetRunID = runID[0]
+	}
+	return terminateWorkflowOnTimeOutError(logger, temporalClient, workflowID, targetRunID, false, originalError, objectType, workflowName)
+}
+
+// TerminateWorkflowRunOnTimeOutError confines timeout cleanup to the execution
+// identified by workflowID and runID. An empty runID fails without termination;
+// an already terminal run preserves the original timeout response. Cleanup uses
+// an independent five-second context, with objectType and workflowName naming
+// the operation in diagnostics. The caller sends the returned HTTP 500 error.
+func TerminateWorkflowRunOnTimeOutError(logger zerolog.Logger, temporalClient tclient.Client, workflowID, runID string, originalError error, objectType, workflowName string) *cutil.APIError {
+	if runID == "" {
+		logger.Error().Err(originalError).Str("Workflow ID", workflowID).Msg("cannot terminate timed-out workflow without its original run ID")
+		return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to terminate synchronous %s %s workflow after timeout: missing workflow run ID", objectType, workflowName), nil)
+	}
+	return terminateWorkflowOnTimeOutError(logger, temporalClient, workflowID, runID, true, originalError, objectType, workflowName)
+}
+
+// terminateWorkflowOnTimeOutError shares timeout reporting. ignoreClosedRun is
+// reserved for exact-run cleanup so existing callers retain their error responses.
+func terminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclient.Client, workflowID, runID string, ignoreClosedRun bool, originalError error, objectType, workflowName string) *cutil.APIError {
 	logger.Error().Err(originalError).Msgf("failed to perform %s for %s - timeout occurred executing workflow on Site.", workflowName, objectType)
 
 	// Create a new context deadline
 	newctx, newcancel := context.WithTimeout(context.Background(), cutil.WorkflowContextNewAfterTimeout)
 	defer newcancel()
 
-	// Preserve current-execution cleanup for existing callers that omit a run ID.
-	targetRunID := ""
-	if len(runID) > 0 {
-		targetRunID = runID[0]
-	}
-
 	// Initiate termination workflow
-	serr := temporalClient.TerminateWorkflow(newctx, workflowID, targetRunID, fmt.Sprintf("timeout occurred executing %s workflow for %s", workflowName, objectType))
+	serr := temporalClient.TerminateWorkflow(newctx, workflowID, runID, fmt.Sprintf("timeout occurred executing %s workflow for %s", workflowName, objectType))
 	if serr != nil {
-		logger.Error().Err(serr).Msgf("failed to execute terminate Temporal workflow for %s %s workflow", objectType, workflowName)
-		return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to terminate synchronous %s %s workflow after timeout, Cloud and Site data may be de-synced: %s", objectType, workflowName, serr), nil)
+		var notFound *serviceerror.NotFound
+		if !ignoreClosedRun || !errors.As(serr, &notFound) {
+			logger.Error().Err(serr).Msgf("failed to execute terminate Temporal workflow for %s %s workflow", objectType, workflowName)
+			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to terminate synchronous %s %s workflow after timeout, Cloud and Site data may be de-synced: %s", objectType, workflowName, serr), nil)
+		}
+		logger.Info().Str("Workflow ID", workflowID).Str("Run ID", runID).Msg("workflow run no longer running during timeout cleanup")
+	} else {
+		logger.Info().Str("Workflow ID", workflowID).Str("Run ID", runID).Msgf("initiated terminate synchronous %s workflow for %s successfully", workflowName, objectType)
 	}
-
-	logger.Info().Str("Workflow ID", workflowID).Msgf("initiated terminate synchronous %s workflow for %s successfully", workflowName, objectType)
 
 	return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to perform %s %s - timeout occurred executing workflow on Site: %s", objectType, workflowName, originalError), nil)
 }
