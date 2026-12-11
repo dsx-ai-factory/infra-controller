@@ -180,29 +180,6 @@ func (o SiteExplorerEndpointActionRequest) ToMap() (map[string]interface{}, erro
 }
 
 func (o *SiteExplorerEndpointActionRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"action",
-		"target",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varSiteExplorerEndpointActionRequest := _SiteExplorerEndpointActionRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -215,6 +192,38 @@ func (o *SiteExplorerEndpointActionRequest) UnmarshalJSON(data []byte) (err erro
 	*o = SiteExplorerEndpointActionRequest(varSiteExplorerEndpointActionRequest)
 
 	return err
+}
+
+func (o *SiteExplorerEndpointActionRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"action",
+		"target",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into SiteExplorerEndpointActionRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varSiteExplorerEndpointActionRequest := _SiteExplorerEndpointActionRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteExplorerEndpointActionRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = SiteExplorerEndpointActionRequest(varSiteExplorerEndpointActionRequest)
+	return nil
 }
 
 type NullableSiteExplorerEndpointActionRequest struct {

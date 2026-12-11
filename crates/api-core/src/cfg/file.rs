@@ -697,7 +697,8 @@ pub struct CarbideConfig {
 
     /// Maximum number of IDs accepted by `find_*_by_ids` APIs,
     /// routing profile names accepted by `FindRoutingProfilesByNames`, and
-    /// card selections accepted by `SetMachineNicFirmwareConfig`.
+    /// card selections accepted by `SetMachineNicFirmwareConfig`. Also caps the
+    /// number of records in an explicitly paged `FindRackHealthHistories` reply.
     /// Default is 100.
     #[serde(default = "default_max_find_by_ids")]
     pub max_find_by_ids: u32,

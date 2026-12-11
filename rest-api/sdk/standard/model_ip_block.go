@@ -38,7 +38,7 @@ type IpBlock struct {
 	// ID of the Tenant
 	TenantId NullableString `json:"tenantId"`
 	// Always present. True for Site fabric/root/overlay blocks and blocks allocated to a Tenant by the Infrastructure Provider; false for blocks created by a Tenant. This classification is independent of the Tenant assignment and cannot be changed by clients.
-	Managed bool `json:"managed"`
+	Managed *bool `json:"managed,omitempty"`
 	// RoutingType of the IP Block
 	RoutingType string `json:"routingType"`
 	// Either IPv4 or IPv6 address
@@ -65,7 +65,7 @@ type _IpBlock IpBlock
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewIpBlock(id string, name string, description NullableString, siteId string, infrastructureProviderId string, tenantId NullableString, managed bool, routingType string, prefix string, prefixLength int32, protocolVersion string, status IpBlockStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *IpBlock {
+func NewIpBlock(id string, name string, description NullableString, siteId string, infrastructureProviderId string, tenantId NullableString, routingType string, prefix string, prefixLength int32, protocolVersion string, status IpBlockStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *IpBlock {
 	this := IpBlock{}
 	this.Id = id
 	this.Name = name
@@ -73,7 +73,6 @@ func NewIpBlock(id string, name string, description NullableString, siteId strin
 	this.SiteId = siteId
 	this.InfrastructureProviderId = infrastructureProviderId
 	this.TenantId = tenantId
-	this.Managed = managed
 	this.RoutingType = routingType
 	this.Prefix = prefix
 	this.PrefixLength = prefixLength
@@ -241,28 +240,36 @@ func (o *IpBlock) SetTenantId(v string) {
 	o.TenantId.Set(&v)
 }
 
-// GetManaged returns the Managed field value
+// GetManaged returns the Managed field value if set, zero value otherwise.
 func (o *IpBlock) GetManaged() bool {
-	if o == nil {
+	if o == nil || IsNil(o.Managed) {
 		var ret bool
 		return ret
 	}
-
-	return o.Managed
+	return *o.Managed
 }
 
-// GetManagedOk returns a tuple with the Managed field value
+// GetManagedOk returns a tuple with the Managed field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *IpBlock) GetManagedOk() (*bool, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Managed) {
 		return nil, false
 	}
-	return &o.Managed, true
+	return o.Managed, true
 }
 
-// SetManaged sets field value
+// HasManaged returns a boolean if a field has been set.
+func (o *IpBlock) HasManaged() bool {
+	if o != nil && !IsNil(o.Managed) {
+		return true
+	}
+
+	return false
+}
+
+// SetManaged gets a reference to the given bool and assigns it to the Managed field.
 func (o *IpBlock) SetManaged(v bool) {
-	o.Managed = v
+	o.Managed = &v
 }
 
 // GetRoutingType returns the RoutingType field value
@@ -505,7 +512,9 @@ func (o IpBlock) ToMap() (map[string]interface{}, error) {
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["infrastructureProviderId"] = o.InfrastructureProviderId
 	toSerialize["tenantId"] = o.TenantId.Get()
-	toSerialize["managed"] = o.Managed
+	if !IsNil(o.Managed) {
+		toSerialize["managed"] = o.Managed
+	}
 	toSerialize["routingType"] = o.RoutingType
 	toSerialize["prefix"] = o.Prefix
 	toSerialize["prefixLength"] = o.PrefixLength
@@ -521,15 +530,26 @@ func (o IpBlock) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *IpBlock) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varIpBlock := _IpBlock{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varIpBlock)
+
+	if err != nil {
+		return err
+	}
+
+	*o = IpBlock(varIpBlock)
+
+	return err
+}
+
+func (o *IpBlock) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
 		"siteId",
 		"infrastructureProviderId",
-		"managed",
 		"routingType",
 		"prefix",
 		"prefixLength",
@@ -541,11 +561,12 @@ func (o *IpBlock) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into IpBlock")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -561,17 +582,13 @@ func (o *IpBlock) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varIpBlock := _IpBlock{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varIpBlock)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varIpBlock)
 	if err != nil {
 		return err
 	}
 
 	*o = IpBlock(varIpBlock)
-
-	return err
+	return nil
 }
 
 type NullableIpBlock struct {

@@ -740,22 +740,62 @@ impl ApiClient {
 
     pub(crate) async fn get_rack_health_history(
         &self,
-        rack_id: RackId,
+        rack_id: &RackId,
+        page_size: usize,
+        read_timeout: Duration,
     ) -> CarbideCliResult<Vec<rpc::HealthHistoryRecord>> {
-        let mut result = self
-            .0
-            .find_rack_health_histories(rpc::RackHealthHistoriesRequest {
+        let mut page_size =
+            u32::try_from(page_size).context("encode the rack health history page size")?;
+        let mut records = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let request = rpc::RackHealthHistoriesRequest {
                 rack_ids: vec![rack_id.clone()],
-                start_time: None,
-                end_time: None,
-            })
-            .await?;
-
-        Ok(result
-            .histories
-            .remove(rack_id.as_str())
-            .map(|h| h.records)
-            .unwrap_or_default())
+                page_size,
+                page_token: page_token.clone(),
+                ..Default::default()
+            };
+            let result =
+                tokio::time::timeout(read_timeout, self.0.find_rack_health_histories(request))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "read a health history page for rack {rack_id} within {read_timeout:?}"
+                        )
+                    })?;
+            let mut response = match result {
+                Err(status)
+                    if status.code() == tonic::Code::OutOfRange
+                        && status
+                            .message()
+                            .starts_with("Error, decoded message length too large:") =>
+                {
+                    if page_size <= 1 {
+                        return Err(status)
+                            .context("read rack health history at page size 1 (increase TONIC_MAX_DECODING_MESSAGE_SIZE to fit the reply)")
+                            .map_err(Into::into);
+                    }
+                    page_size /= 2;
+                    continue;
+                }
+                result => {
+                    result.wrap_err_with(|| format!("fetch health history for rack {rack_id}"))?
+                }
+            };
+            let page = response
+                .histories
+                .remove(rack_id.as_str())
+                .unwrap_or_default();
+            let Some(next_page_token) = response.next_page_token else {
+                // A legacy full reply replaces any prefix collected before a rollout.
+                return Ok(page.records);
+            };
+            records.extend(page.records);
+            if next_page_token.is_empty() {
+                return Ok(records);
+            }
+            page_token = next_page_token;
+        }
     }
 
     pub(crate) async fn get_machine_health_history(

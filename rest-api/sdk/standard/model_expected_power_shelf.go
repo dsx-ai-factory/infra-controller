@@ -459,6 +459,7 @@ func (o *ExpectedPowerShelf) SetHostId(v int32) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *ExpectedPowerShelf) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -469,9 +470,9 @@ func (o *ExpectedPowerShelf) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExpectedPowerShelf) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -563,25 +564,37 @@ func (o ExpectedPowerShelf) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedPowerShelf) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varExpectedPowerShelf := _ExpectedPowerShelf{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExpectedPowerShelf)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedPowerShelf(varExpectedPowerShelf)
+
+	return err
+}
+
+func (o *ExpectedPowerShelf) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"siteId",
 		"bmcMacAddress",
 		"shelfSerialNumber",
-		"labels",
 		"created",
 		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedPowerShelf")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -616,19 +629,18 @@ func (o *ExpectedPowerShelf) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["hostId"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "hostId")
 	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
 
 	varExpectedPowerShelf := _ExpectedPowerShelf{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExpectedPowerShelf)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedPowerShelf)
 	if err != nil {
 		return err
 	}
 
 	*o = ExpectedPowerShelf(varExpectedPowerShelf)
-
-	return err
+	return nil
 }
 
 type NullableExpectedPowerShelf struct {

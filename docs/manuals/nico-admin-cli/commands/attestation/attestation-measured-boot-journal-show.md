@@ -11,33 +11,20 @@ entry by ID, or all.
 
 ```text
 nico-admin-cli attestation measured-boot journal show
-[--extended] [--sort-by] [-h|--help]
-[JOURNAL_ID]
+[--extended] [-h|--help] [JOURNAL_ID]
 ```
 
 ## DESCRIPTION
 
-Show a journal entry by ID, or all.
+Show one or all journal entries. In JSON, YAML, and table output,
+--extended adds profile_id and bundle_id to each journal entry. When
+showing one entry by ID, --extended also adds report_id to its table.
 
 ## OPTIONS
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

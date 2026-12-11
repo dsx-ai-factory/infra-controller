@@ -311,9 +311,21 @@ func (o OperationRule) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *OperationRule) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varOperationRule := _OperationRule{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varOperationRule)
+
+	if err != nil {
+		return err
+	}
+
+	*o = OperationRule(varOperationRule)
+
+	return err
+}
+
+func (o *OperationRule) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -327,11 +339,12 @@ func (o *OperationRule) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into OperationRule")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -341,17 +354,13 @@ func (o *OperationRule) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varOperationRule := _OperationRule{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varOperationRule)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varOperationRule)
 	if err != nil {
 		return err
 	}
 
 	*o = OperationRule(varOperationRule)
-
-	return err
+	return nil
 }
 
 type NullableOperationRule struct {

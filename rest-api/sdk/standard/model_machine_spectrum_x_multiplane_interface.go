@@ -231,9 +231,21 @@ func (o MachineSpectrumXMultiplaneInterface) ToMap() (map[string]interface{}, er
 }
 
 func (o *MachineSpectrumXMultiplaneInterface) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varMachineSpectrumXMultiplaneInterface := _MachineSpectrumXMultiplaneInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineSpectrumXMultiplaneInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineSpectrumXMultiplaneInterface(varMachineSpectrumXMultiplaneInterface)
+
+	return err
+}
+
+func (o *MachineSpectrumXMultiplaneInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"logicalName",
 		"rail",
@@ -242,11 +254,12 @@ func (o *MachineSpectrumXMultiplaneInterface) UnmarshalJSON(data []byte) (err er
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineSpectrumXMultiplaneInterface")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -262,17 +275,13 @@ func (o *MachineSpectrumXMultiplaneInterface) UnmarshalJSON(data []byte) (err er
 	}
 
 	varMachineSpectrumXMultiplaneInterface := _MachineSpectrumXMultiplaneInterface{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varMachineSpectrumXMultiplaneInterface)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSpectrumXMultiplaneInterface)
 	if err != nil {
 		return err
 	}
 
 	*o = MachineSpectrumXMultiplaneInterface(varMachineSpectrumXMultiplaneInterface)
-
-	return err
+	return nil
 }
 
 type NullableMachineSpectrumXMultiplaneInterface struct {
