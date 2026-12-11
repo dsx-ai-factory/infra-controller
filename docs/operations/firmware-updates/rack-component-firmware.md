@@ -16,7 +16,8 @@ For desired-state updates on a conventional managed host, use
 ## How the request runs
 
 The REST response confirms that the task was created; it does not mean that
-the firmware update has completed.
+the firmware update has completed. The diagram shows `Strict`, the default
+execution mode.
 
 ```mermaid
 flowchart TD
@@ -49,16 +50,29 @@ substitute for confirming the maintenance scope and tenant impact.
 
 ## Compute restart after NVOS updates
 
-When a Flow firmware task includes NVOS on a selected NVSwitch tray, Flow
-restarts all compute trays in that rack after every firmware stage succeeds.
+A Flow firmware task that updates NVOS on a selected NVSwitch tray includes
+a graceful restart of compute trays in that rack.
 This includes tray requests with `targets: ["nvos"]` and whole-bundle updates
 with omitted or empty `targets`. A layered `version` that excludes NVSwitch,
 a non-NVOS subset such as `targets: ["bmc"]`, or a custom rule without an
 NVSwitch firmware action does not trigger this restart.
 
+In `Strict` mode, a failed preceding firmware stage prevents the restart.
+`BestEffort` retains the restart steps: failed or unknown compute targets are
+excluded while healthy peers can continue. NVSwitch failures block dependent
+compute restarts. These failures still leave the task `Failed`.
+
+Before admission, Flow validates every compute tray reserved for restart,
+including trays outside the firmware selection. An unaddressable restart target
+rejects the request in either execution mode; `BestEffort` does not drop it from
+the restart scope.
+
 Flow saves the compute membership when it admits the task and includes those
-compute trays in conflict checks. A queued task keeps that membership: later
-arrivals are not restarted, and a missing reserved component fails execution.
+compute trays in conflict checks. A queued task keeps that membership; compute
+trays added later are excluded. Before dispatch, Flow checks for missing reserved
+components if the resolved rule still requires the restart. A missing component
+then fails the task before firmware dispatch. If the resolved rule no longer
+includes the NVOS update, the automatic restart is omitted.
 Only the original firmware selection receives firmware; adding compute to the
 restart scope does not add a compute firmware update.
 If a queued task's rule changes to require a restart that was not reserved at
@@ -106,7 +120,7 @@ The request supports these controls in addition to `siteId`:
 | Field | Purpose |
 |---|---|
 | `version` | Optional firmware input. Flow extracts component-specific values from layered JSON. A non-layered value that contains at least one non-whitespace character is forwarded unchanged. For a rack-scale RMS component with an omitted, null, empty, or whitespace-only value, Core fetches the owning rack profile's `firmware_object.url`. See [Choose the firmware object format](#choose-the-firmware-object-format). |
-| `targets` | Optional component subset for tray requests. Rack handlers do not forward this field, so do not send it with a rack request. |
+| `targets` | Optional firmware sub-parts for rack and tray requests. Flow routes each name only to applicable tray types within the selected rule, inventory, and version scope. See [Select firmware sub-parts](#select-firmware-sub-parts). |
 | `ruleId` | Pins the task to a custom Flow operation rule. When omitted, Flow resolves a rule and falls back to its built-in firmware rule. |
 | `executionMode` | `Strict` (default when omitted) rejects selected targets without a usable device ID or supported management MAC and stops after a stage failure. `BestEffort` skips those targets and lets healthy peers continue after individual failures; failed or unknown targets leave later work. Later component types remain blocked by failed earlier types. Every selected rack must retain executable work. Exclusions and failures remain in the report and leave the final task `Failed`. |
 | `overrideReadinessCheck` | Bypasses Flow's readiness gate and tells Core to bypass its state controller where supported. Use only during supervised maintenance after tenant impact has been accepted. |
@@ -137,6 +151,37 @@ or a failed fetch, empty response, or invalid JSON response, fails the Core
 firmware activity and the Flow task.
 
 Non-RMS compute updates retain their existing empty-version behavior.
+
+### Select firmware sub-parts
+
+Both rack firmware endpoints forward `targets` to Flow. In each selected rack,
+each requested name must match a firmware action in the selected rule, resolved
+inventory, and per-tray version scope. Flow checks every rack before creating
+tasks. The REST API returns HTTP 412 if any selected rack has an unmatched name.
+
+Flow gives each tray type only its applicable subset. A type with no matching
+sub-parts skips every rule step, including power actions. For example,
+`targets: ["bios"]` selects Compute and NVSwitch BIOS and skips PowerShelf
+steps. `targets: ["nvos"]` selects only NVSwitch.
+See the [per-tray target lists](#component-behavior) for supported names.
+
+Unknown names or names with no matching firmware action in that scope are
+rejected before dispatch. Managers that implement pre-dispatch option validation
+can also reject unsupported options at that point. Other restrictions are
+checked during the firmware activity, after the step's `pre_operation` actions.
+
+For example, the NICo compute manager requires ingested machine IDs for `dpu`
+reprovisioning and rejects MAC-address targets during the firmware activity.
+A custom rule's preceding `pre_operation` actions, including power actions,
+can already have taken effect when that request fails. Backend restrictions
+fail the operation rather than silently skip a selected device; failures after
+dispatch can leave partial completion.
+
+Omitted or empty `targets` retains the selected rule's backend defaults and
+does not opt into DPU reprovisioning. Request `dpu` explicitly for that path.
+The selected rule still determines which tray types participate; adding a
+PowerShelf target does not add a PowerShelf firmware step to a rule that
+has none.
 
 ### Choose the firmware object format
 
@@ -461,13 +506,18 @@ downgrade, and keep the ingestion target consistent with the recovery plan.
 
 When no site-specific rule or `ruleId` applies, Flow uses this built-in rule:
 
-| Stage | Component type | Status polling | Attempts |
+| Stage | Component type | Status polling | Maximum activity attempts |
 |---|---|---|---|
-| 1 | Compute | Every 2 minutes, for up to 45 minutes | 2 |
-| 2 | NVSwitch | Every 2 minutes, for up to 45 minutes | 2 |
+| 1 | Compute | Every 2 minutes, with a 2-hour polling budget | 5 |
+| 2 | NVSwitch | Every 2 minutes, with a 2-hour polling budget | 5 |
 
-The stages run in order. A failed or timed-out stage fails the task. A stage
-that has no matching components is reported as skipped.
+The polling budget applies to each firmware action batch and starts after its
+update submission succeeds. Activity retries do not restart that clock. This is
+not a total task deadline: readiness waits, submission, additional batches, and
+compute restart add separate time.
+
+The stages run in order. In `Strict` mode, a failed or timed-out stage fails the
+task. A stage that has no matching components is reported as skipped.
 
 NVOS updates append the [compute restart sequence](#compute-restart-after-nvos-updates)
 after the firmware stages: graceful shutdown, confirm off, power on, and confirm
@@ -526,6 +576,21 @@ tray request needs an operation rule that contains a `PowerShelf` firmware
 step. For RMS updates, Core resolves an omitted version from the owning rack
 profile before state-controller or direct-backend dispatch.
 
+With state-controller dispatch, a firmware request posts shelf reprovisioning
+requests only when its rack maintenance also targets at least one compute tray
+or switch, as full-rack maintenance does. A shelf-only request skips the rack
+firmware stage before any shelf request is posted, so it neither updates the
+shelf nor records a skip, regardless of the flag below. Direct-backend dispatch
+does not use rack reprovisioning requests.
+
+When the rack controller posts a shelf request, the shelf acts on it only when
+`power_shelf_state_controller.rack_firmware_reprovisioning_enabled` is `true`
+(Helm value `powerShelfStateController.rackFirmwareReprovisioningEnabled`).
+The default is `false`: the shelf skips the rack request, and `FindPowerShelves`
+reports the skip in `status.rack_firmware_reprovisioning_skip`. Refer to the
+[rack state machine](../../architecture/state_machines/rackstatemachine.md) for
+how the skip is recorded and cleared.
+
 ## Monitor and cancel tasks
 
 Use [Retrieve a Task](api:GET/v2/org/{org}/nico/task/{id})
@@ -572,6 +637,28 @@ assume that every component remained on its previous version.
 The `component-manager` commands call NICo Core directly. Use them to inspect
 the backend's view of a running REST task or for platform-specific recovery.
 They do not create a Flow task or apply its operation rule.
+
+For a direct RMS switch update that stages a firmware-object phase after NVOS,
+status polling can submit that next phase. Poll by BMC MAC against the
+`nico-api` instance that submitted the update.
+An empty job list or a completed job alone does not establish whole-update or
+installed-firmware completion. See
+[RMS switch update polling](../../architecture/backends/rms.md#switch-update-polling)
+for instance, restart, and concurrency limits.
+
+Before running the
+[switch status command](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-get-firmware-update-status-switch.md),
+configure `API_URL` to use your site's endpoint for the `nico-api` instance
+that submitted the update. A load-balanced service address can route the poll
+to a different instance. Use the BMC MAC to select the switch in the following
+command:
+
+```sh
+nico-admin-cli component-manager get-firmware-update-status switch \
+  --mac-address 00:11:22:33:44:55
+```
+
+For ingested devices, the commands also accept their inventory identifiers:
 
 ```sh
 nico-admin-cli component-manager get-firmware-update-status rack \
@@ -625,10 +712,10 @@ lower-level execution details.
 |---|---|
 | No work starts after the REST response | Read the returned task. It may be waiting at the readiness gate or for an earlier rule stage. |
 | Task fails after about 30 minutes | Inspect the error for component IDs blocked by the readiness gate. Confirm tenant state and the persisted component operation status. |
-| Stage times out | Check Core and backend status. The built-in firmware rule polls for 45 minutes per attempt; a backend job can still be running when Flow times out. |
+| Stage times out | Check Core and backend status. The built-in firmware rule has a 2-hour polling budget per firmware action batch, starting after update submission succeeds. Activity retries do not reset it. A task whose workflow started before an upgrade keeps the budget recorded with it, and a custom rule uses its own `poll_timeout`. A backend job can still be running when Flow times out. |
 | Rack-scale update fails before dispatch with an omitted or empty `version` | Confirm that the failed Core firmware request targets one rack. Verify that the rack profile has a configured, reachable `firmware_object.url` that returns a JSON object. |
 | Rack-scale update rejects an explicit `version` | Confirm that `version` contains a valid SOT JSON object, serialized as a string, and that the selected firmware-download credential can access the referenced artifacts. |
-| Power-shelf request succeeds without updating a shelf | Confirm that the resolved operation rule contains a `PowerShelf` step. The built-in rule excludes power shelves. |
+| Power-shelf request succeeds without updating a shelf | Confirm that the resolved operation rule contains a `PowerShelf` step. The built-in rule excludes power shelves. A shelf-only request through the state controller does not update shelves. If `FindPowerShelves` reports `status.rack_firmware_reprovisioning_skip`, enable `rack_firmware_reprovisioning_enabled`. Before submitting a new rack request, inspect the backend job and component inventory; a retry can resubmit compute or switch firmware work. |
 | Firmware was flashed but is not active | Determine whether the platform requires an AC cycle. The built-in firmware rule does not include one. |
 | Retry begins from an uncertain state | Inspect per-component status and inventory first. A Flow task failure or cancellation does not roll hardware back. |
 

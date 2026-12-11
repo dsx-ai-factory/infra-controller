@@ -1,0 +1,32 @@
+== version
+ping from iputils 20240117
+== reply (size 1000, mtu 1028)
+PING 172.17.0.1 (172.17.0.1) 972(1000) bytes of data.
+980 bytes from 172.17.0.1: icmp_seq=1 ttl=64 time=0.054 ms
+
+--- 172.17.0.1 ping statistics ---
+1 packets transmitted, 1 received, 0% packet loss, time 0ms
+rtt min/avg/max/mdev = 0.054/0.054/0.054/0.000 ms
+status=0
+== local too long (mtu 1500 on a 1400 link)
+PING 172.17.0.1 (172.17.0.1) 1472(1500) bytes of data.
+ping: local error: message too long, mtu=1400
+
+--- 172.17.0.1 ping statistics ---
+1 packets transmitted, 0 received, +1 errors, 100% packet loss, time 0ms
+
+status=1
+== no reply (unrouted-but-reachable address)
+PING 10.254.254.254 (10.254.254.254) 56(84) bytes of data.
+64 bytes from 10.254.254.254: icmp_seq=1 ttl=63 time=0.256 ms
+
+--- 10.254.254.254 ping statistics ---
+1 packets transmitted, 1 received, 0% packet loss, time 0ms
+rtt min/avg/max/mdev = 0.256/0.256/0.256/0.000 ms
+status=0
+== bad name
+ping: nonexistent.invalid: Name does not resolve
+status=2
+== v6 unreachable
+ping: connect: Network unreachable
+status=2

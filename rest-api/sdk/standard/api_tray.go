@@ -228,10 +228,12 @@ The component type is derived from its Core ID: `fm100` identifies a
 400; an absent component returns 404.
 
 You must be a Provider Admin in the Org that owns the Site, and the Site
-must be Registered. Core requires the component to be `Ready`.
-For `Compute`, the host must not be assigned to an Instance, and every attached DPU must
-support BFB installation through Redfish. For `NVSwitch` and `PowerShelf`,
-no managed host in the component's rack may be assigned to an instance.
+must be Registered.
+For a `Compute` tray, the host must have no attached Instance and must
+be outside Core's `ForceDeletion` state. Every attached DPU must support
+BFB installation through Redfish. An `NVSwitch` or `PowerShelf` must be
+in `Ready`, and no managed host in the component's rack may be assigned
+to an instance.
 `NVSwitch` also requires Core's RMS component-manager backend.
 Failed preconditions return 412.
 
@@ -240,14 +242,29 @@ factory-resets their BMCs, and deletes managed credentials. For `NVSwitch`, it f
 the managed NVOS and BMC credentials. For `PowerShelf`, it factory-resets
 the BMC and deletes its managed BMC credentials.
 
+For a `Compute` tray, after releasing an instance, wait for the host to
+return to `Ready` so tenant cleanup can finish. If you decommission
+earlier, tenant data can remain on disk even after the host reaches
+`Decommissioned`. Complete and verify required sanitization before
+removing host records, transferring the hardware, or reusing it.
+
+For `Compute`, earlier hardware operations can continue or retry
+after takeover. If a host UEFI password change was in progress,
+confirm that the BMC job has finished and verify directly on the host
+that the password is clear before removing host records, transferring
+the hardware, or reusing it.
+
 A 202 response confirms acceptance, not completion. For `Compute`, use
 Machine status to observe workflow progress. For `NVSwitch` and
 `PowerShelf`, inspect the Core controller state; the terminal success
 state is `decommissioning` with substate `decommissioned`. This endpoint
 returns no Flow Task or component progress.
 Requests are not retried automatically. After a timeout, the result is
-unknown; Core can still be processing the request. Repeating the request
-after Core leaves `Ready` returns 412.
+unknown because Core can still be processing the request. A repeated `Compute`
+request preserves the current step while the host is in Core's `Decommissioning`
+state. A new request from `Failed` starts again at `SuppressingSiteExplorer`.
+For `NVSwitch` and `PowerShelf`, repeating the request after the component
+leaves `Ready` returns 412.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -638,7 +655,7 @@ Restores factory defaults on a switch tray. Only Provider Admins can call this e
 - `nvos` clears the NVOS configuration and reboots the switch.
 - `sdn` restores the SDN configuration to factory defaults.
 
-Only an ingested switch can be reset. The request returns `409` if a conflicting task is Pending or Running on the switch's rack. The reset task fails without resetting the switch if a host in that rack does not become ready for a disruptive operation, for example because a Tenant is using it. This check cannot be overridden.
+Only an ingested switch can be reset. The request returns `409` if a conflicting task is Pending or Running on the switch's rack. Flow checks rack readiness before submitting the reset. The reset task fails without resetting the switch if a host in that rack does not become ready for a disruptive operation, for example because a Tenant is using it. This check cannot be overridden. After submission, Flow polls the reset outcome without rechecking rack readiness.
 
 The reset runs in the background. A `202` response returns the reset task ID in `taskIds`; it means the task was created, not that the switch accepted or completed the reset. Use the Task APIs to see whether the task completed, failed, or was terminated. If the task fails before any reset is submitted, read the task message for the reason. When available, the task report provides additional details. A completed task means the Site reported the reset as finished, not that the switch is back in service. NICo does not restore the switch configuration or re-ingest the switch afterwards.
 
@@ -863,6 +880,8 @@ FirmwareUpdateTray Firmware update a Tray
 
 Update firmware on a Tray identified by its component ID or component MAC address.
 
+Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
+
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -1029,6 +1048,8 @@ Update firmware on Trays with optional filters. If no filter is specified, targe
 **Filter constraints:**
 - `rackId` and `rackName` are mutually exclusive
 - `rackId`/`rackName` cannot be combined with `ids` (rack-level vs component-level targeting)
+
+Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 

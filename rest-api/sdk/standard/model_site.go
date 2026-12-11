@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,61 +26,85 @@ var _ MappedNullable = &Site{}
 // Site Site is a datacenter that is running NVIDIA Infra Controller (NICo) services
 type Site struct {
 	// Unique UUID v4 identifier for the Site in NICo Cloud
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// Name of the Site
-	Name *string `json:"name,omitempty"`
+	Name string `json:"name"`
 	// Optional description for the Site
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// NGC organization ID of the Infrastructure Provider that owns the Site
-	Org *string `json:"org,omitempty"`
+	Org string `json:"org"`
 	// ID of the Infrastructure Provider that owns the Site
-	InfrastructureProviderId *string `json:"infrastructureProviderId,omitempty"`
+	InfrastructureProviderId string `json:"infrastructureProviderId"`
 	// Version of the Site Controller software
-	SiteControllerVersion NullableString `json:"siteControllerVersion,omitempty"`
+	SiteControllerVersion NullableString `json:"siteControllerVersion"`
 	// Version of the Site Agent software
-	SiteAgentVersion NullableString `json:"siteAgentVersion,omitempty"`
+	SiteAgentVersion NullableString `json:"siteAgentVersion"`
 	// Token that can be used to register a Site. Value only exposed to Provider
-	RegistrationToken NullableString `json:"registrationToken,omitempty"`
+	RegistrationToken NullableString `json:"registrationToken"`
 	// Date/time when registration token expires. Value only exposed to Provider
-	RegistrationTokenExpiration NullableTime `json:"registrationTokenExpiration,omitempty"`
+	RegistrationTokenExpiration NullableTime `json:"registrationTokenExpiration"`
 	// Serial console hostname of the site controller
-	SerialConsoleHostname NullableString `json:"serialConsoleHostname,omitempty"`
+	SerialConsoleHostname NullableString `json:"serialConsoleHostname"`
 	// Indicates if Serial Console is enabled for the Site by the Provider
-	IsSerialConsoleEnabled *bool `json:"isSerialConsoleEnabled,omitempty"`
+	IsSerialConsoleEnabled bool `json:"isSerialConsoleEnabled"`
 	// Maximum idle time in seconds before Serial Console is disconnected
-	SerialConsoleIdleTimeout NullableInt32 `json:"serialConsoleIdleTimeout,omitempty"`
+	SerialConsoleIdleTimeout NullableInt32 `json:"serialConsoleIdleTimeout"`
 	// Maximum length of Serial Console session in seconds
-	SerialConsoleMaxSessionLength NullableInt32 `json:"serialConsoleMaxSessionLength,omitempty"`
+	SerialConsoleMaxSessionLength NullableInt32 `json:"serialConsoleMaxSessionLength"`
 	// Only visible to Tenant retrieving the Site. Indicates if Serial Console access using SSH Keys is enabled by Tenant
 	IsSerialConsoleSSHKeysEnabled *bool `json:"isSerialConsoleSSHKeysEnabled,omitempty"`
 	// Indicates if the Site is currently reachable from Cloud
-	IsOnline *bool `json:"isOnline,omitempty"`
+	IsOnline bool `json:"isOnline"`
 	// Status of the Site
-	Status *SiteStatus `json:"status,omitempty"`
+	Status SiteStatus `json:"status"`
 	// Chronological status history for the Site
-	StatusHistory []StatusDetail `json:"statusHistory,omitempty"`
+	StatusHistory []StatusDetail `json:"statusHistory"`
 	// Date/time when the Site was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when the Site was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 	// Site location information. Null when unset
-	Location NullableSiteLocation `json:"location,omitempty"`
+	Location NullableSiteLocation `json:"location"`
 	// Site contact information. Null when unset
-	Contact NullableSiteContact `json:"contact,omitempty"`
+	Contact NullableSiteContact `json:"contact"`
 	// Site capabilities used for feature availability and configuration
-	Capabilities *SiteCapabilities `json:"capabilities,omitempty"`
+	Capabilities SiteCapabilities `json:"capabilities"`
 	// Machine counts by status for the Site. Populated on Site list requests when includeMachineStats is true; null otherwise. Sites with no Machines or Allocations return zeroed statistics when requested
-	MachineStats NullableSiteMachineStats `json:"machineStats,omitempty"`
+	MachineStats NullableSiteMachineStats `json:"machineStats"`
 	// GPU counts grouped by GPU type for the Site. Populated on Site list requests when includeGpuStats is true; null otherwise. Sites without GPUs return an empty array when requested
 	GpuStats []MachineGPUStats `json:"gpuStats,omitempty"`
 }
+
+type _Site Site
 
 // NewSite instantiates a new Site object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSite() *Site {
+func NewSite(id string, name string, description NullableString, org string, infrastructureProviderId string, siteControllerVersion NullableString, siteAgentVersion NullableString, registrationToken NullableString, registrationTokenExpiration NullableTime, serialConsoleHostname NullableString, isSerialConsoleEnabled bool, serialConsoleIdleTimeout NullableInt32, serialConsoleMaxSessionLength NullableInt32, isOnline bool, status SiteStatus, statusHistory []StatusDetail, created time.Time, updated time.Time, location NullableSiteLocation, contact NullableSiteContact, capabilities SiteCapabilities, machineStats NullableSiteMachineStats) *Site {
 	this := Site{}
+	this.Id = id
+	this.Name = name
+	this.Description = description
+	this.Org = org
+	this.InfrastructureProviderId = infrastructureProviderId
+	this.SiteControllerVersion = siteControllerVersion
+	this.SiteAgentVersion = siteAgentVersion
+	this.RegistrationToken = registrationToken
+	this.RegistrationTokenExpiration = registrationTokenExpiration
+	this.SerialConsoleHostname = serialConsoleHostname
+	this.IsSerialConsoleEnabled = isSerialConsoleEnabled
+	this.SerialConsoleIdleTimeout = serialConsoleIdleTimeout
+	this.SerialConsoleMaxSessionLength = serialConsoleMaxSessionLength
+	this.IsOnline = isOnline
+	this.Status = status
+	this.StatusHistory = statusHistory
+	this.Created = created
+	this.Updated = updated
+	this.Location = location
+	this.Contact = contact
+	this.Capabilities = capabilities
+	this.MachineStats = machineStats
 	return &this
 }
 
@@ -90,80 +116,66 @@ func NewSiteWithDefaults() *Site {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *Site) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *Site) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *Site) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetName returns the Name field value if set, zero value otherwise.
+// GetName returns the Name field value
 func (o *Site) GetName() string {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Name
+
+	return o.Name
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetNameOk() (*string, bool) {
-	if o == nil || IsNil(o.Name) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Name, true
+	return &o.Name, true
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *Site) HasName() bool {
-	if o != nil && !IsNil(o.Name) {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given string and assigns it to the Name field.
+// SetName sets field value
 func (o *Site) SetName(v string) {
-	o.Name = &v
+	o.Name = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Site) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetDescriptionOk() (*string, bool) {
@@ -173,104 +185,71 @@ func (o *Site) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *Site) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *Site) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *Site) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *Site) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetOrg returns the Org field value if set, zero value otherwise.
+// GetOrg returns the Org field value
 func (o *Site) GetOrg() string {
-	if o == nil || IsNil(o.Org) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Org
+
+	return o.Org
 }
 
-// GetOrgOk returns a tuple with the Org field value if set, nil otherwise
+// GetOrgOk returns a tuple with the Org field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetOrgOk() (*string, bool) {
-	if o == nil || IsNil(o.Org) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Org, true
+	return &o.Org, true
 }
 
-// HasOrg returns a boolean if a field has been set.
-func (o *Site) HasOrg() bool {
-	if o != nil && !IsNil(o.Org) {
-		return true
-	}
-
-	return false
-}
-
-// SetOrg gets a reference to the given string and assigns it to the Org field.
+// SetOrg sets field value
 func (o *Site) SetOrg(v string) {
-	o.Org = &v
+	o.Org = v
 }
 
-// GetInfrastructureProviderId returns the InfrastructureProviderId field value if set, zero value otherwise.
+// GetInfrastructureProviderId returns the InfrastructureProviderId field value
 func (o *Site) GetInfrastructureProviderId() string {
-	if o == nil || IsNil(o.InfrastructureProviderId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.InfrastructureProviderId
+
+	return o.InfrastructureProviderId
 }
 
-// GetInfrastructureProviderIdOk returns a tuple with the InfrastructureProviderId field value if set, nil otherwise
+// GetInfrastructureProviderIdOk returns a tuple with the InfrastructureProviderId field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetInfrastructureProviderIdOk() (*string, bool) {
-	if o == nil || IsNil(o.InfrastructureProviderId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.InfrastructureProviderId, true
+	return &o.InfrastructureProviderId, true
 }
 
-// HasInfrastructureProviderId returns a boolean if a field has been set.
-func (o *Site) HasInfrastructureProviderId() bool {
-	if o != nil && !IsNil(o.InfrastructureProviderId) {
-		return true
-	}
-
-	return false
-}
-
-// SetInfrastructureProviderId gets a reference to the given string and assigns it to the InfrastructureProviderId field.
+// SetInfrastructureProviderId sets field value
 func (o *Site) SetInfrastructureProviderId(v string) {
-	o.InfrastructureProviderId = &v
+	o.InfrastructureProviderId = v
 }
 
-// GetSiteControllerVersion returns the SiteControllerVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSiteControllerVersion returns the SiteControllerVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Site) GetSiteControllerVersion() string {
-	if o == nil || IsNil(o.SiteControllerVersion.Get()) {
+	if o == nil || o.SiteControllerVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SiteControllerVersion.Get()
 }
 
-// GetSiteControllerVersionOk returns a tuple with the SiteControllerVersion field value if set, nil otherwise
+// GetSiteControllerVersionOk returns a tuple with the SiteControllerVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetSiteControllerVersionOk() (*string, bool) {
@@ -280,40 +259,23 @@ func (o *Site) GetSiteControllerVersionOk() (*string, bool) {
 	return o.SiteControllerVersion.Get(), o.SiteControllerVersion.IsSet()
 }
 
-// HasSiteControllerVersion returns a boolean if a field has been set.
-func (o *Site) HasSiteControllerVersion() bool {
-	if o != nil && o.SiteControllerVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteControllerVersion gets a reference to the given NullableString and assigns it to the SiteControllerVersion field.
+// SetSiteControllerVersion sets field value
 func (o *Site) SetSiteControllerVersion(v string) {
 	o.SiteControllerVersion.Set(&v)
 }
 
-// SetSiteControllerVersionNil sets the value for SiteControllerVersion to be an explicit nil
-func (o *Site) SetSiteControllerVersionNil() {
-	o.SiteControllerVersion.Set(nil)
-}
-
-// UnsetSiteControllerVersion ensures that no value is present for SiteControllerVersion, not even an explicit nil
-func (o *Site) UnsetSiteControllerVersion() {
-	o.SiteControllerVersion.Unset()
-}
-
-// GetSiteAgentVersion returns the SiteAgentVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSiteAgentVersion returns the SiteAgentVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Site) GetSiteAgentVersion() string {
-	if o == nil || IsNil(o.SiteAgentVersion.Get()) {
+	if o == nil || o.SiteAgentVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SiteAgentVersion.Get()
 }
 
-// GetSiteAgentVersionOk returns a tuple with the SiteAgentVersion field value if set, nil otherwise
+// GetSiteAgentVersionOk returns a tuple with the SiteAgentVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetSiteAgentVersionOk() (*string, bool) {
@@ -323,40 +285,23 @@ func (o *Site) GetSiteAgentVersionOk() (*string, bool) {
 	return o.SiteAgentVersion.Get(), o.SiteAgentVersion.IsSet()
 }
 
-// HasSiteAgentVersion returns a boolean if a field has been set.
-func (o *Site) HasSiteAgentVersion() bool {
-	if o != nil && o.SiteAgentVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSiteAgentVersion gets a reference to the given NullableString and assigns it to the SiteAgentVersion field.
+// SetSiteAgentVersion sets field value
 func (o *Site) SetSiteAgentVersion(v string) {
 	o.SiteAgentVersion.Set(&v)
 }
 
-// SetSiteAgentVersionNil sets the value for SiteAgentVersion to be an explicit nil
-func (o *Site) SetSiteAgentVersionNil() {
-	o.SiteAgentVersion.Set(nil)
-}
-
-// UnsetSiteAgentVersion ensures that no value is present for SiteAgentVersion, not even an explicit nil
-func (o *Site) UnsetSiteAgentVersion() {
-	o.SiteAgentVersion.Unset()
-}
-
-// GetRegistrationToken returns the RegistrationToken field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRegistrationToken returns the RegistrationToken field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Site) GetRegistrationToken() string {
-	if o == nil || IsNil(o.RegistrationToken.Get()) {
+	if o == nil || o.RegistrationToken.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.RegistrationToken.Get()
 }
 
-// GetRegistrationTokenOk returns a tuple with the RegistrationToken field value if set, nil otherwise
+// GetRegistrationTokenOk returns a tuple with the RegistrationToken field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetRegistrationTokenOk() (*string, bool) {
@@ -366,40 +311,23 @@ func (o *Site) GetRegistrationTokenOk() (*string, bool) {
 	return o.RegistrationToken.Get(), o.RegistrationToken.IsSet()
 }
 
-// HasRegistrationToken returns a boolean if a field has been set.
-func (o *Site) HasRegistrationToken() bool {
-	if o != nil && o.RegistrationToken.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRegistrationToken gets a reference to the given NullableString and assigns it to the RegistrationToken field.
+// SetRegistrationToken sets field value
 func (o *Site) SetRegistrationToken(v string) {
 	o.RegistrationToken.Set(&v)
 }
 
-// SetRegistrationTokenNil sets the value for RegistrationToken to be an explicit nil
-func (o *Site) SetRegistrationTokenNil() {
-	o.RegistrationToken.Set(nil)
-}
-
-// UnsetRegistrationToken ensures that no value is present for RegistrationToken, not even an explicit nil
-func (o *Site) UnsetRegistrationToken() {
-	o.RegistrationToken.Unset()
-}
-
-// GetRegistrationTokenExpiration returns the RegistrationTokenExpiration field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRegistrationTokenExpiration returns the RegistrationTokenExpiration field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *Site) GetRegistrationTokenExpiration() time.Time {
-	if o == nil || IsNil(o.RegistrationTokenExpiration.Get()) {
+	if o == nil || o.RegistrationTokenExpiration.Get() == nil {
 		var ret time.Time
 		return ret
 	}
+
 	return *o.RegistrationTokenExpiration.Get()
 }
 
-// GetRegistrationTokenExpirationOk returns a tuple with the RegistrationTokenExpiration field value if set, nil otherwise
+// GetRegistrationTokenExpirationOk returns a tuple with the RegistrationTokenExpiration field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetRegistrationTokenExpirationOk() (*time.Time, bool) {
@@ -409,40 +337,23 @@ func (o *Site) GetRegistrationTokenExpirationOk() (*time.Time, bool) {
 	return o.RegistrationTokenExpiration.Get(), o.RegistrationTokenExpiration.IsSet()
 }
 
-// HasRegistrationTokenExpiration returns a boolean if a field has been set.
-func (o *Site) HasRegistrationTokenExpiration() bool {
-	if o != nil && o.RegistrationTokenExpiration.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRegistrationTokenExpiration gets a reference to the given NullableTime and assigns it to the RegistrationTokenExpiration field.
+// SetRegistrationTokenExpiration sets field value
 func (o *Site) SetRegistrationTokenExpiration(v time.Time) {
 	o.RegistrationTokenExpiration.Set(&v)
 }
 
-// SetRegistrationTokenExpirationNil sets the value for RegistrationTokenExpiration to be an explicit nil
-func (o *Site) SetRegistrationTokenExpirationNil() {
-	o.RegistrationTokenExpiration.Set(nil)
-}
-
-// UnsetRegistrationTokenExpiration ensures that no value is present for RegistrationTokenExpiration, not even an explicit nil
-func (o *Site) UnsetRegistrationTokenExpiration() {
-	o.RegistrationTokenExpiration.Unset()
-}
-
-// GetSerialConsoleHostname returns the SerialConsoleHostname field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerialConsoleHostname returns the SerialConsoleHostname field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *Site) GetSerialConsoleHostname() string {
-	if o == nil || IsNil(o.SerialConsoleHostname.Get()) {
+	if o == nil || o.SerialConsoleHostname.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SerialConsoleHostname.Get()
 }
 
-// GetSerialConsoleHostnameOk returns a tuple with the SerialConsoleHostname field value if set, nil otherwise
+// GetSerialConsoleHostnameOk returns a tuple with the SerialConsoleHostname field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetSerialConsoleHostnameOk() (*string, bool) {
@@ -452,72 +363,47 @@ func (o *Site) GetSerialConsoleHostnameOk() (*string, bool) {
 	return o.SerialConsoleHostname.Get(), o.SerialConsoleHostname.IsSet()
 }
 
-// HasSerialConsoleHostname returns a boolean if a field has been set.
-func (o *Site) HasSerialConsoleHostname() bool {
-	if o != nil && o.SerialConsoleHostname.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerialConsoleHostname gets a reference to the given NullableString and assigns it to the SerialConsoleHostname field.
+// SetSerialConsoleHostname sets field value
 func (o *Site) SetSerialConsoleHostname(v string) {
 	o.SerialConsoleHostname.Set(&v)
 }
 
-// SetSerialConsoleHostnameNil sets the value for SerialConsoleHostname to be an explicit nil
-func (o *Site) SetSerialConsoleHostnameNil() {
-	o.SerialConsoleHostname.Set(nil)
-}
-
-// UnsetSerialConsoleHostname ensures that no value is present for SerialConsoleHostname, not even an explicit nil
-func (o *Site) UnsetSerialConsoleHostname() {
-	o.SerialConsoleHostname.Unset()
-}
-
-// GetIsSerialConsoleEnabled returns the IsSerialConsoleEnabled field value if set, zero value otherwise.
+// GetIsSerialConsoleEnabled returns the IsSerialConsoleEnabled field value
 func (o *Site) GetIsSerialConsoleEnabled() bool {
-	if o == nil || IsNil(o.IsSerialConsoleEnabled) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.IsSerialConsoleEnabled
+
+	return o.IsSerialConsoleEnabled
 }
 
-// GetIsSerialConsoleEnabledOk returns a tuple with the IsSerialConsoleEnabled field value if set, nil otherwise
+// GetIsSerialConsoleEnabledOk returns a tuple with the IsSerialConsoleEnabled field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetIsSerialConsoleEnabledOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsSerialConsoleEnabled) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsSerialConsoleEnabled, true
+	return &o.IsSerialConsoleEnabled, true
 }
 
-// HasIsSerialConsoleEnabled returns a boolean if a field has been set.
-func (o *Site) HasIsSerialConsoleEnabled() bool {
-	if o != nil && !IsNil(o.IsSerialConsoleEnabled) {
-		return true
-	}
-
-	return false
-}
-
-// SetIsSerialConsoleEnabled gets a reference to the given bool and assigns it to the IsSerialConsoleEnabled field.
+// SetIsSerialConsoleEnabled sets field value
 func (o *Site) SetIsSerialConsoleEnabled(v bool) {
-	o.IsSerialConsoleEnabled = &v
+	o.IsSerialConsoleEnabled = v
 }
 
-// GetSerialConsoleIdleTimeout returns the SerialConsoleIdleTimeout field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerialConsoleIdleTimeout returns the SerialConsoleIdleTimeout field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *Site) GetSerialConsoleIdleTimeout() int32 {
-	if o == nil || IsNil(o.SerialConsoleIdleTimeout.Get()) {
+	if o == nil || o.SerialConsoleIdleTimeout.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.SerialConsoleIdleTimeout.Get()
 }
 
-// GetSerialConsoleIdleTimeoutOk returns a tuple with the SerialConsoleIdleTimeout field value if set, nil otherwise
+// GetSerialConsoleIdleTimeoutOk returns a tuple with the SerialConsoleIdleTimeout field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetSerialConsoleIdleTimeoutOk() (*int32, bool) {
@@ -527,40 +413,23 @@ func (o *Site) GetSerialConsoleIdleTimeoutOk() (*int32, bool) {
 	return o.SerialConsoleIdleTimeout.Get(), o.SerialConsoleIdleTimeout.IsSet()
 }
 
-// HasSerialConsoleIdleTimeout returns a boolean if a field has been set.
-func (o *Site) HasSerialConsoleIdleTimeout() bool {
-	if o != nil && o.SerialConsoleIdleTimeout.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerialConsoleIdleTimeout gets a reference to the given NullableInt32 and assigns it to the SerialConsoleIdleTimeout field.
+// SetSerialConsoleIdleTimeout sets field value
 func (o *Site) SetSerialConsoleIdleTimeout(v int32) {
 	o.SerialConsoleIdleTimeout.Set(&v)
 }
 
-// SetSerialConsoleIdleTimeoutNil sets the value for SerialConsoleIdleTimeout to be an explicit nil
-func (o *Site) SetSerialConsoleIdleTimeoutNil() {
-	o.SerialConsoleIdleTimeout.Set(nil)
-}
-
-// UnsetSerialConsoleIdleTimeout ensures that no value is present for SerialConsoleIdleTimeout, not even an explicit nil
-func (o *Site) UnsetSerialConsoleIdleTimeout() {
-	o.SerialConsoleIdleTimeout.Unset()
-}
-
-// GetSerialConsoleMaxSessionLength returns the SerialConsoleMaxSessionLength field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerialConsoleMaxSessionLength returns the SerialConsoleMaxSessionLength field value
+// If the value is explicit nil, the zero value for int32 will be returned
 func (o *Site) GetSerialConsoleMaxSessionLength() int32 {
-	if o == nil || IsNil(o.SerialConsoleMaxSessionLength.Get()) {
+	if o == nil || o.SerialConsoleMaxSessionLength.Get() == nil {
 		var ret int32
 		return ret
 	}
+
 	return *o.SerialConsoleMaxSessionLength.Get()
 }
 
-// GetSerialConsoleMaxSessionLengthOk returns a tuple with the SerialConsoleMaxSessionLength field value if set, nil otherwise
+// GetSerialConsoleMaxSessionLengthOk returns a tuple with the SerialConsoleMaxSessionLength field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetSerialConsoleMaxSessionLengthOk() (*int32, bool) {
@@ -570,28 +439,9 @@ func (o *Site) GetSerialConsoleMaxSessionLengthOk() (*int32, bool) {
 	return o.SerialConsoleMaxSessionLength.Get(), o.SerialConsoleMaxSessionLength.IsSet()
 }
 
-// HasSerialConsoleMaxSessionLength returns a boolean if a field has been set.
-func (o *Site) HasSerialConsoleMaxSessionLength() bool {
-	if o != nil && o.SerialConsoleMaxSessionLength.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerialConsoleMaxSessionLength gets a reference to the given NullableInt32 and assigns it to the SerialConsoleMaxSessionLength field.
+// SetSerialConsoleMaxSessionLength sets field value
 func (o *Site) SetSerialConsoleMaxSessionLength(v int32) {
 	o.SerialConsoleMaxSessionLength.Set(&v)
-}
-
-// SetSerialConsoleMaxSessionLengthNil sets the value for SerialConsoleMaxSessionLength to be an explicit nil
-func (o *Site) SetSerialConsoleMaxSessionLengthNil() {
-	o.SerialConsoleMaxSessionLength.Set(nil)
-}
-
-// UnsetSerialConsoleMaxSessionLength ensures that no value is present for SerialConsoleMaxSessionLength, not even an explicit nil
-func (o *Site) UnsetSerialConsoleMaxSessionLength() {
-	o.SerialConsoleMaxSessionLength.Unset()
 }
 
 // GetIsSerialConsoleSSHKeysEnabled returns the IsSerialConsoleSSHKeysEnabled field value if set, zero value otherwise.
@@ -626,176 +476,138 @@ func (o *Site) SetIsSerialConsoleSSHKeysEnabled(v bool) {
 	o.IsSerialConsoleSSHKeysEnabled = &v
 }
 
-// GetIsOnline returns the IsOnline field value if set, zero value otherwise.
+// GetIsOnline returns the IsOnline field value
 func (o *Site) GetIsOnline() bool {
-	if o == nil || IsNil(o.IsOnline) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.IsOnline
+
+	return o.IsOnline
 }
 
-// GetIsOnlineOk returns a tuple with the IsOnline field value if set, nil otherwise
+// GetIsOnlineOk returns a tuple with the IsOnline field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetIsOnlineOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsOnline) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsOnline, true
+	return &o.IsOnline, true
 }
 
-// HasIsOnline returns a boolean if a field has been set.
-func (o *Site) HasIsOnline() bool {
-	if o != nil && !IsNil(o.IsOnline) {
-		return true
-	}
-
-	return false
-}
-
-// SetIsOnline gets a reference to the given bool and assigns it to the IsOnline field.
+// SetIsOnline sets field value
 func (o *Site) SetIsOnline(v bool) {
-	o.IsOnline = &v
+	o.IsOnline = v
 }
 
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
 func (o *Site) GetStatus() SiteStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		var ret SiteStatus
 		return ret
 	}
-	return *o.Status
+
+	return o.Status
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetStatusOk() (*SiteStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return &o.Status, true
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *Site) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given SiteStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *Site) SetStatus(v SiteStatus) {
-	o.Status = &v
+	o.Status = v
 }
 
-// GetStatusHistory returns the StatusHistory field value if set, zero value otherwise.
+// GetStatusHistory returns the StatusHistory field value
 func (o *Site) GetStatusHistory() []StatusDetail {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		var ret []StatusDetail
 		return ret
 	}
+
 	return o.StatusHistory
 }
 
-// GetStatusHistoryOk returns a tuple with the StatusHistory field value if set, nil otherwise
+// GetStatusHistoryOk returns a tuple with the StatusHistory field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetStatusHistoryOk() ([]StatusDetail, bool) {
-	if o == nil || IsNil(o.StatusHistory) {
+	if o == nil {
 		return nil, false
 	}
 	return o.StatusHistory, true
 }
 
-// HasStatusHistory returns a boolean if a field has been set.
-func (o *Site) HasStatusHistory() bool {
-	if o != nil && !IsNil(o.StatusHistory) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatusHistory gets a reference to the given []StatusDetail and assigns it to the StatusHistory field.
+// SetStatusHistory sets field value
 func (o *Site) SetStatusHistory(v []StatusDetail) {
 	o.StatusHistory = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *Site) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *Site) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *Site) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *Site) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *Site) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *Site) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
-// GetLocation returns the Location field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetLocation returns the Location field value
+// If the value is explicit nil, the zero value for SiteLocation will be returned
 func (o *Site) GetLocation() SiteLocation {
-	if o == nil || IsNil(o.Location.Get()) {
+	if o == nil || o.Location.Get() == nil {
 		var ret SiteLocation
 		return ret
 	}
+
 	return *o.Location.Get()
 }
 
-// GetLocationOk returns a tuple with the Location field value if set, nil otherwise
+// GetLocationOk returns a tuple with the Location field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetLocationOk() (*SiteLocation, bool) {
@@ -805,40 +617,23 @@ func (o *Site) GetLocationOk() (*SiteLocation, bool) {
 	return o.Location.Get(), o.Location.IsSet()
 }
 
-// HasLocation returns a boolean if a field has been set.
-func (o *Site) HasLocation() bool {
-	if o != nil && o.Location.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetLocation gets a reference to the given NullableSiteLocation and assigns it to the Location field.
+// SetLocation sets field value
 func (o *Site) SetLocation(v SiteLocation) {
 	o.Location.Set(&v)
 }
 
-// SetLocationNil sets the value for Location to be an explicit nil
-func (o *Site) SetLocationNil() {
-	o.Location.Set(nil)
-}
-
-// UnsetLocation ensures that no value is present for Location, not even an explicit nil
-func (o *Site) UnsetLocation() {
-	o.Location.Unset()
-}
-
-// GetContact returns the Contact field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetContact returns the Contact field value
+// If the value is explicit nil, the zero value for SiteContact will be returned
 func (o *Site) GetContact() SiteContact {
-	if o == nil || IsNil(o.Contact.Get()) {
+	if o == nil || o.Contact.Get() == nil {
 		var ret SiteContact
 		return ret
 	}
+
 	return *o.Contact.Get()
 }
 
-// GetContactOk returns a tuple with the Contact field value if set, nil otherwise
+// GetContactOk returns a tuple with the Contact field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetContactOk() (*SiteContact, bool) {
@@ -848,72 +643,47 @@ func (o *Site) GetContactOk() (*SiteContact, bool) {
 	return o.Contact.Get(), o.Contact.IsSet()
 }
 
-// HasContact returns a boolean if a field has been set.
-func (o *Site) HasContact() bool {
-	if o != nil && o.Contact.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetContact gets a reference to the given NullableSiteContact and assigns it to the Contact field.
+// SetContact sets field value
 func (o *Site) SetContact(v SiteContact) {
 	o.Contact.Set(&v)
 }
 
-// SetContactNil sets the value for Contact to be an explicit nil
-func (o *Site) SetContactNil() {
-	o.Contact.Set(nil)
-}
-
-// UnsetContact ensures that no value is present for Contact, not even an explicit nil
-func (o *Site) UnsetContact() {
-	o.Contact.Unset()
-}
-
-// GetCapabilities returns the Capabilities field value if set, zero value otherwise.
+// GetCapabilities returns the Capabilities field value
 func (o *Site) GetCapabilities() SiteCapabilities {
-	if o == nil || IsNil(o.Capabilities) {
+	if o == nil {
 		var ret SiteCapabilities
 		return ret
 	}
-	return *o.Capabilities
+
+	return o.Capabilities
 }
 
-// GetCapabilitiesOk returns a tuple with the Capabilities field value if set, nil otherwise
+// GetCapabilitiesOk returns a tuple with the Capabilities field value
 // and a boolean to check if the value has been set.
 func (o *Site) GetCapabilitiesOk() (*SiteCapabilities, bool) {
-	if o == nil || IsNil(o.Capabilities) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Capabilities, true
+	return &o.Capabilities, true
 }
 
-// HasCapabilities returns a boolean if a field has been set.
-func (o *Site) HasCapabilities() bool {
-	if o != nil && !IsNil(o.Capabilities) {
-		return true
-	}
-
-	return false
-}
-
-// SetCapabilities gets a reference to the given SiteCapabilities and assigns it to the Capabilities field.
+// SetCapabilities sets field value
 func (o *Site) SetCapabilities(v SiteCapabilities) {
-	o.Capabilities = &v
+	o.Capabilities = v
 }
 
-// GetMachineStats returns the MachineStats field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMachineStats returns the MachineStats field value
+// If the value is explicit nil, the zero value for SiteMachineStats will be returned
 func (o *Site) GetMachineStats() SiteMachineStats {
-	if o == nil || IsNil(o.MachineStats.Get()) {
+	if o == nil || o.MachineStats.Get() == nil {
 		var ret SiteMachineStats
 		return ret
 	}
+
 	return *o.MachineStats.Get()
 }
 
-// GetMachineStatsOk returns a tuple with the MachineStats field value if set, nil otherwise
+// GetMachineStatsOk returns a tuple with the MachineStats field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Site) GetMachineStatsOk() (*SiteMachineStats, bool) {
@@ -923,28 +693,9 @@ func (o *Site) GetMachineStatsOk() (*SiteMachineStats, bool) {
 	return o.MachineStats.Get(), o.MachineStats.IsSet()
 }
 
-// HasMachineStats returns a boolean if a field has been set.
-func (o *Site) HasMachineStats() bool {
-	if o != nil && o.MachineStats.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMachineStats gets a reference to the given NullableSiteMachineStats and assigns it to the MachineStats field.
+// SetMachineStats sets field value
 func (o *Site) SetMachineStats(v SiteMachineStats) {
 	o.MachineStats.Set(&v)
-}
-
-// SetMachineStatsNil sets the value for MachineStats to be an explicit nil
-func (o *Site) SetMachineStatsNil() {
-	o.MachineStats.Set(nil)
-}
-
-// UnsetMachineStats ensures that no value is present for MachineStats, not even an explicit nil
-func (o *Site) UnsetMachineStats() {
-	o.MachineStats.Unset()
 }
 
 // GetGpuStats returns the GpuStats field value if set, zero value otherwise (both if not set or set to explicit null).
@@ -989,79 +740,123 @@ func (o Site) MarshalJSON() ([]byte, error) {
 
 func (o Site) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.Name) {
-		toSerialize["name"] = o.Name
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if !IsNil(o.Org) {
-		toSerialize["org"] = o.Org
-	}
-	if !IsNil(o.InfrastructureProviderId) {
-		toSerialize["infrastructureProviderId"] = o.InfrastructureProviderId
-	}
-	if o.SiteControllerVersion.IsSet() {
-		toSerialize["siteControllerVersion"] = o.SiteControllerVersion.Get()
-	}
-	if o.SiteAgentVersion.IsSet() {
-		toSerialize["siteAgentVersion"] = o.SiteAgentVersion.Get()
-	}
-	if o.RegistrationToken.IsSet() {
-		toSerialize["registrationToken"] = o.RegistrationToken.Get()
-	}
-	if o.RegistrationTokenExpiration.IsSet() {
-		toSerialize["registrationTokenExpiration"] = o.RegistrationTokenExpiration.Get()
-	}
-	if o.SerialConsoleHostname.IsSet() {
-		toSerialize["serialConsoleHostname"] = o.SerialConsoleHostname.Get()
-	}
-	if !IsNil(o.IsSerialConsoleEnabled) {
-		toSerialize["isSerialConsoleEnabled"] = o.IsSerialConsoleEnabled
-	}
-	if o.SerialConsoleIdleTimeout.IsSet() {
-		toSerialize["serialConsoleIdleTimeout"] = o.SerialConsoleIdleTimeout.Get()
-	}
-	if o.SerialConsoleMaxSessionLength.IsSet() {
-		toSerialize["serialConsoleMaxSessionLength"] = o.SerialConsoleMaxSessionLength.Get()
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["name"] = o.Name
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["org"] = o.Org
+	toSerialize["infrastructureProviderId"] = o.InfrastructureProviderId
+	toSerialize["siteControllerVersion"] = o.SiteControllerVersion.Get()
+	toSerialize["siteAgentVersion"] = o.SiteAgentVersion.Get()
+	toSerialize["registrationToken"] = o.RegistrationToken.Get()
+	toSerialize["registrationTokenExpiration"] = o.RegistrationTokenExpiration.Get()
+	toSerialize["serialConsoleHostname"] = o.SerialConsoleHostname.Get()
+	toSerialize["isSerialConsoleEnabled"] = o.IsSerialConsoleEnabled
+	toSerialize["serialConsoleIdleTimeout"] = o.SerialConsoleIdleTimeout.Get()
+	toSerialize["serialConsoleMaxSessionLength"] = o.SerialConsoleMaxSessionLength.Get()
 	if !IsNil(o.IsSerialConsoleSSHKeysEnabled) {
 		toSerialize["isSerialConsoleSSHKeysEnabled"] = o.IsSerialConsoleSSHKeysEnabled
 	}
-	if !IsNil(o.IsOnline) {
-		toSerialize["isOnline"] = o.IsOnline
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
-	if !IsNil(o.StatusHistory) {
-		toSerialize["statusHistory"] = o.StatusHistory
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
-	if o.Location.IsSet() {
-		toSerialize["location"] = o.Location.Get()
-	}
-	if o.Contact.IsSet() {
-		toSerialize["contact"] = o.Contact.Get()
-	}
-	if !IsNil(o.Capabilities) {
-		toSerialize["capabilities"] = o.Capabilities
-	}
-	if o.MachineStats.IsSet() {
-		toSerialize["machineStats"] = o.MachineStats.Get()
-	}
+	toSerialize["isOnline"] = o.IsOnline
+	toSerialize["status"] = o.Status
+	toSerialize["statusHistory"] = o.StatusHistory
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
+	toSerialize["location"] = o.Location.Get()
+	toSerialize["contact"] = o.Contact.Get()
+	toSerialize["capabilities"] = o.Capabilities
+	toSerialize["machineStats"] = o.MachineStats.Get()
 	if o.GpuStats != nil {
 		toSerialize["gpuStats"] = o.GpuStats
 	}
 	return toSerialize, nil
+}
+
+func (o *Site) UnmarshalJSON(data []byte) (err error) {
+	varSite := _Site{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varSite)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Site(varSite)
+
+	return err
+}
+
+func (o *Site) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"org",
+		"infrastructureProviderId",
+		"isSerialConsoleEnabled",
+		"isOnline",
+		"status",
+		"statusHistory",
+		"created",
+		"updated",
+		"capabilities",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Site")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["siteControllerVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "siteControllerVersion")
+	}
+	if _, exists := allProperties["siteAgentVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "siteAgentVersion")
+	}
+	if _, exists := allProperties["registrationToken"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "registrationToken")
+	}
+	if _, exists := allProperties["registrationTokenExpiration"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "registrationTokenExpiration")
+	}
+	if _, exists := allProperties["serialConsoleHostname"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serialConsoleHostname")
+	}
+	if _, exists := allProperties["serialConsoleIdleTimeout"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serialConsoleIdleTimeout")
+	}
+	if _, exists := allProperties["serialConsoleMaxSessionLength"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serialConsoleMaxSessionLength")
+	}
+	if _, exists := allProperties["location"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "location")
+	}
+	if _, exists := allProperties["contact"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "contact")
+	}
+	if _, exists := allProperties["machineStats"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "machineStats")
+	}
+
+	varSite := _Site{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSite)
+	if err != nil {
+		return err
+	}
+
+	*o = Site(varSite)
+	return nil
 }
 
 type NullableSite struct {

@@ -595,9 +595,15 @@ pub(crate) async fn is_infinite_boot_enabled(
     let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &bmc_endpoint_request).await?;
     let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
 
+    let report = db::explored_endpoints::find_by_ips(&api.database_connection, vec![bmc_addr.ip()])
+        .await?
+        .into_iter()
+        .next()
+        .map(|explored| explored.report);
+
     let is_enabled = api
         .bmc_client
-        .is_infinite_boot_enabled(bmc_addr, &machine_interface)
+        .is_infinite_boot_enabled(bmc_addr, &machine_interface, report.as_ref())
         .await
         .map_err(|e| CarbideError::internal(e.to_string()))?;
 
@@ -868,7 +874,7 @@ pub(crate) async fn admin_power_control(
 
     let machine_selector = machine_id.filter(|_| req.bmc_endpoint_request.is_none());
     let mut txn = api.txn_begin().await?;
-    db::set_read_only_snapshot(txn.as_mut()).await?;
+    db::set_read_only_snapshot(&mut txn).await?;
     let target = resolve_bmc_endpoint(txn.as_mut(), req.bmc_endpoint_request, machine_id).await?;
     let host = target.owning_host(txn.as_mut()).await?;
     txn.commit().await?;
@@ -941,7 +947,7 @@ pub(crate) async fn admin_power_control(
     // host could have started conflicting work. This snapshot authorizes invocation
     // of the prepared backend, without reserving later hardware or proxy operations.
     let mut txn = api.txn_begin().await?;
-    db::set_read_only_snapshot(txn.as_mut()).await?;
+    db::set_read_only_snapshot(&mut txn).await?;
     let changed = || {
         CarbideError::FailedPrecondition(format!(
             "administrator power target {address} changed during client preparation"

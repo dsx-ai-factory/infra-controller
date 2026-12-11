@@ -1681,7 +1681,9 @@ type MlxDeviceReport struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// hostname is the system hostname where the report was generated.
 	Hostname string `protobuf:"bytes,1,opt,name=hostname,proto3" json:"hostname,omitempty"`
-	// timestamp is when the report was generated.
+	// timestamp identifies this inventory snapshot. For PublishMlxDeviceReport,
+	// set it before collection starts and preserve it when retrying publication
+	// of the same report.
 	Timestamp *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
 	// devices contains the discovered devices matching any applied filters.
 	Devices []*MlxDeviceInfo `protobuf:"bytes,3,rep,name=devices,proto3" json:"devices,omitempty"`
@@ -2190,14 +2192,30 @@ func (x *ProfileTargetConstraints) GetFwVersions() []string {
 	return nil
 }
 
-// PublishMlxDeviceReportRequest is sent by scout or the agent
-// into nico-core-api so that we can both observe the current
-// state of the Mellanox devices (DPAs and DPUs), and potentially
-// decide to take action on them (instruct scout to update
-// firmware, configuration, etc).
+// Publish NIC information. An authenticated host can replace its inventory with
+// a complete, timestamped report under the rules below. Partial reports only
+// update individual S-VPC devices when that feature is enabled.
+// If report.machine_id is set it must match that host. An authenticated host can
+// omit it for host-inventory storage, but S-VPC interface updates require it.
+// report.filters must be
+// absent or contain no filters. Every nonempty set is rejected, including
+// match-all filters. Core accepts an empty inventory only in an eligible
+// firmware phase, with collection strictly after its inventory cutoff. During
+// missing-target recovery, eligibility requires a missing target and a recorded
+// Scout contact, which need not be in the current phase. Core does not require
+// proof that it sent an inventory request. The state revision, reboot and settled
+// hardware-command times bound freshness in that recovery path. Core can advance
+// the cutoff after activation when it needs another collection. The report has
+// no request ID.
 type PublishMlxDeviceReportRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Report        *MlxDeviceReport       `protobuf:"bytes,1,opt,name=report,proto3" json:"report,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Omitting report is acknowledged without changing inventory. Legacy callers
+	// without an authenticated host retain their existing S-VPC processing only.
+	Report *MlxDeviceReport `protobuf:"bytes,1,opt,name=report,proto3" json:"report,omitempty"`
+	// True when the query returned usable rows but could not confirm completeness.
+	// Core validates the report's source but does not replace host inventory.
+	// False (the default) follows the whole-host inventory rules above.
+	IsPartial     bool `protobuf:"varint,2,opt,name=is_partial,json=isPartial,proto3" json:"is_partial,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2239,11 +2257,17 @@ func (x *PublishMlxDeviceReportRequest) GetReport() *MlxDeviceReport {
 	return nil
 }
 
-// PublishMlxDeviceReportResponse is returned by nico-core-api
-// in response to a PublishMlxDeviceReportRequest. It currently
-// is actually just a placeholder response, but there's a good
-// chance it will soon contain actions to take based on the
-// observations made in the parent request.
+func (x *PublishMlxDeviceReportRequest) GetIsPartial() bool {
+	if x != nil {
+		return x.IsPartial
+	}
+	return false
+}
+
+// Acknowledges the report. Collection times are compared at the database's
+// microsecond precision. An older eligible report leaves newer inventory in
+// place; equal times may replace it. An acknowledgement need not mean that host
+// inventory changed, including for partial, legacy, and omitted reports.
 type PublishMlxDeviceReportResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -8806,9 +8830,11 @@ const file_mlx_device_nico_proto_rawDesc = "" +
 	"\fdevice_types\x18\x01 \x03(\tR\vdeviceTypes\x12!\n" +
 	"\fpart_numbers\x18\x02 \x03(\tR\vpartNumbers\x12\x1f\n" +
 	"\vfw_versions\x18\x03 \x03(\tR\n" +
-	"fwVersions\"T\n" +
+	"fwVersions\"s\n" +
 	"\x1dPublishMlxDeviceReportRequest\x123\n" +
-	"\x06report\x18\x01 \x01(\v2\x1b.mlx_device.MlxDeviceReportR\x06report\" \n" +
+	"\x06report\x18\x01 \x01(\v2\x1b.mlx_device.MlxDeviceReportR\x06report\x12\x1d\n" +
+	"\n" +
+	"is_partial\x18\x02 \x01(\bR\tisPartial\" \n" +
 	"\x1ePublishMlxDeviceReportResponse\"\x97\x02\n" +
 	"\x1cSerializableMlxConfigProfile\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +

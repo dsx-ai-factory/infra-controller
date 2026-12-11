@@ -35,6 +35,7 @@ pub(crate) enum Cmd {
     Create(create::Args),
 
     #[clap(about = "Show one or more compute allocations", visible_alias = "s")]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Show(show::Args),
 
     #[clap(about = "Delete a compute allocation", visible_alias = "d")]

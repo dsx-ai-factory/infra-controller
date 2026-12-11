@@ -11,6 +11,9 @@ use carbide_dpf::{
     DpuDevicePlacementObservation, ServiceVpcChainIntent, ServiceVpcChainRequest,
     ServiceVpcChainRequestContext, ServiceVpcChainState, ServiceVpcNodeIdentity,
 };
+use carbide_resource_pool::{
+    ResourcePoolBackendError, ResourcePoolRegistry, ResourcePoolRegistryError,
+};
 use carbide_uuid::extension_service::ExtensionServiceId;
 use carbide_uuid::machine::DpuMachineId;
 use chrono::{DateTime, Utc};
@@ -45,10 +48,12 @@ use crate::dpf::DpfOperations;
 /// these allocations are scheduling policy, not cleanup evidence. Database commits remain subject
 /// to the enclosing controller deadline rather than local I/O cancellation.
 pub(in crate::handler) async fn reconcile(
+    instrumentation: &carbide_instrument::Instrumentation,
     host: &mut ManagedHostStateSnapshot,
     pool: &sqlx::PgPool,
     sdk: Option<&dyn DpfOperations>,
     common_pools: Option<&CommonPools>,
+    registry: &ResourcePoolRegistry,
     deadline: Instant,
 ) -> Result<bool, StateHandlerError> {
     let Some(instance) = host
@@ -177,7 +182,14 @@ pub(in crate::handler) async fn reconcile(
         return Ok(true);
     }
 
-    reclaim_retired_attachment(&reconciliation, host, common_pools).await
+    reclaim_retired_attachment(
+        instrumentation,
+        &reconciliation,
+        host,
+        common_pools,
+        registry,
+    )
+    .await
 }
 
 /// Supplies the saved Instance and DPF inputs to each phase so they reconcile the same
@@ -1076,9 +1088,11 @@ async fn publish_observations(
 /// memberships. Keeps address-first locking through commit and returns true after reclamation or a
 /// stale snapshot requires reload.
 async fn reclaim_retired_attachment(
+    instrumentation: &carbide_instrument::Instrumentation,
     reconciliation: &Reconciliation<'_>,
     host: &ManagedHostStateSnapshot,
     common_pools: Option<&CommonPools>,
+    registry: &ResourcePoolRegistry,
 ) -> Result<bool, StateHandlerError> {
     let Reconciliation {
         instance,
@@ -1212,15 +1226,27 @@ async fn reclaim_retired_attachment(
             instance.extension_services_config_version,
             instance.network_config_version,
             &endpoints,
-            common_pools.map(
-                |common_pools| db::instance::ServiceVpcLoopbackReleaseContext {
-                    common_pools,
-                    retained_host_memberships: &retained_host_memberships,
-                },
-            ),
+            common_pools.map(|_| &retained_host_memberships),
         )
         .await?;
-        if matches!(outcome, ConditionalWrite::Applied(())) {
+        if let ConditionalWrite::Applied(removed) = outcome {
+            if let Some(common_pools) = common_pools {
+                super::super::release_removed_vpc_dpu_loopbacks(
+                    instrumentation,
+                    registry,
+                    common_pools,
+                    &mut txn,
+                    removed,
+                )
+                .await
+                .map_err(|error| match error {
+                    ResourcePoolBackendError::Database(error)
+                    | ResourcePoolBackendError::Registry(ResourcePoolRegistryError::Database(
+                        error,
+                    )) => StateHandlerError::from(error),
+                    error => super::super::loopback_cleanup_error(error),
+                })?;
+            }
             txn.commit()
                 .await
                 .map_err(StateHandlerError::from_transaction)?;

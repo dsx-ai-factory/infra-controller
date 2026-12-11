@@ -95,7 +95,7 @@ where
 /// Display string (crates/api-model/src/machine/mod.rs) and its label. The
 /// table is pinned: a new top-level state shows up as `other` and counts
 /// `unknown_states_total` until it is added here.
-pub(crate) const HOST_STATE_CATEGORIES: [(&str, &str); 26] = [
+pub(crate) const HOST_STATE_CATEGORIES: [(&str, &str); 27] = [
     ("ConfigureAstra", "ConfigureAstra"),
     ("DPUDiscovering", "DPUDiscovering"),
     ("DPUInitializing", "DPUInitializing"),
@@ -113,6 +113,7 @@ pub(crate) const HOST_STATE_CATEGORIES: [(&str, &str); 26] = [
     // DPU reprovisioning.
     ("Reprovisioning", "Reprovisioning"),
     ("HostReprovisioning", "HostReprovisioning"),
+    ("NicFirmwareUpdating", "NicFirmwareUpdating"),
     ("RotatingBmc", "RotatingBmc"),
     ("RotatingHostUefi", "RotatingHostUefi"),
     ("RotatingDpuUefi", "RotatingDpuUefi"),
@@ -145,7 +146,7 @@ pub(crate) fn host_category(display: &str) -> Option<&'static str> {
 }
 
 /// Host categories in which an attached DPU has finished its own setup.
-const DPU_DONE_UNDER: [&str; 19] = [
+const DPU_DONE_UNDER: [&str; 20] = [
     "HostInitializing",
     "Validation",
     "BomValidating",
@@ -155,6 +156,7 @@ const DPU_DONE_UNDER: [&str; 19] = [
     "BootConfiguring",
     "Maintenance",
     "HostReprovisioning",
+    "NicFirmwareUpdating",
     "Reprovisioning",
     "RotatingBmc",
     "RotatingHostUefi",
@@ -331,6 +333,10 @@ mod tests {
                 (
                     "HostReprovisioning/CheckingFirmware",
                     Some("HostReprovisioning"),
+                ),
+                (
+                    "NicFirmwareUpdating/UpdatingFirmware",
+                    Some("NicFirmwareUpdating"),
                 ),
                 ("RotatingBmc", Some("RotatingBmc")),
                 ("RotatingHostUefi/Start", Some("RotatingHostUefi")),

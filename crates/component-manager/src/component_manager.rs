@@ -1689,7 +1689,7 @@ mod tests {
                 Some(db.clone()),
                 Some(redfish.clone()),
                 None,
-                carbide_instrument::Instrumentation::global(),
+                carbide_instrument::Instrumentation::noop(),
             )
             .await
             .unwrap();

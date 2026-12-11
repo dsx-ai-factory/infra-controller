@@ -45,15 +45,8 @@ func (v *DpuExtensionServiceDeploymentStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := DpuExtensionServiceDeploymentStatus(value)
-	for _, existing := range AllowedDpuExtensionServiceDeploymentStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid DpuExtensionServiceDeploymentStatus", value)
+	*v = DpuExtensionServiceDeploymentStatus(value)
+	return nil
 }
 
 // NewDpuExtensionServiceDeploymentStatusFromValue returns a pointer to a valid DpuExtensionServiceDeploymentStatus

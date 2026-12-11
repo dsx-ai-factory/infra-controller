@@ -236,32 +236,6 @@ func (o MachineSpectrumXMultiplaneObservation) ToMap() (map[string]interface{}, 
 }
 
 func (o *MachineSpectrumXMultiplaneObservation) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"logicalName",
-		"maintenanceMode",
-		"revision",
-		"netdev",
-		"error",
-		"observed",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineSpectrumXMultiplaneObservation := _MachineSpectrumXMultiplaneObservation{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -274,6 +248,49 @@ func (o *MachineSpectrumXMultiplaneObservation) UnmarshalJSON(data []byte) (err 
 	*o = MachineSpectrumXMultiplaneObservation(varMachineSpectrumXMultiplaneObservation)
 
 	return err
+}
+
+func (o *MachineSpectrumXMultiplaneObservation) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"logicalName",
+		"revision",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineSpectrumXMultiplaneObservation")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["maintenanceMode"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "maintenanceMode")
+	}
+	if _, exists := allProperties["netdev"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "netdev")
+	}
+	if _, exists := allProperties["error"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "error")
+	}
+	if _, exists := allProperties["observed"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observed")
+	}
+
+	varMachineSpectrumXMultiplaneObservation := _MachineSpectrumXMultiplaneObservation{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSpectrumXMultiplaneObservation)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineSpectrumXMultiplaneObservation(varMachineSpectrumXMultiplaneObservation)
+	return nil
 }
 
 type NullableMachineSpectrumXMultiplaneObservation struct {

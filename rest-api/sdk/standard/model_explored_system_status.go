@@ -24,8 +24,8 @@ var _ MappedNullable = &ExploredSystemStatus{}
 
 // ExploredSystemStatus Redfish health and state status.
 type ExploredSystemStatus struct {
-	Health       NullableString `json:"health,omitempty"`
-	HealthRollup NullableString `json:"healthRollup,omitempty"`
+	Health       NullableString `json:"health"`
+	HealthRollup NullableString `json:"healthRollup"`
 	State        string         `json:"state"`
 }
 
@@ -35,8 +35,10 @@ type _ExploredSystemStatus ExploredSystemStatus
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredSystemStatus(state string) *ExploredSystemStatus {
+func NewExploredSystemStatus(health NullableString, healthRollup NullableString, state string) *ExploredSystemStatus {
 	this := ExploredSystemStatus{}
+	this.Health = health
+	this.HealthRollup = healthRollup
 	this.State = state
 	return &this
 }
@@ -49,16 +51,18 @@ func NewExploredSystemStatusWithDefaults() *ExploredSystemStatus {
 	return &this
 }
 
-// GetHealth returns the Health field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetHealth returns the Health field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredSystemStatus) GetHealth() string {
-	if o == nil || IsNil(o.Health.Get()) {
+	if o == nil || o.Health.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Health.Get()
 }
 
-// GetHealthOk returns a tuple with the Health field value if set, nil otherwise
+// GetHealthOk returns a tuple with the Health field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredSystemStatus) GetHealthOk() (*string, bool) {
@@ -68,40 +72,23 @@ func (o *ExploredSystemStatus) GetHealthOk() (*string, bool) {
 	return o.Health.Get(), o.Health.IsSet()
 }
 
-// HasHealth returns a boolean if a field has been set.
-func (o *ExploredSystemStatus) HasHealth() bool {
-	if o != nil && o.Health.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetHealth gets a reference to the given NullableString and assigns it to the Health field.
+// SetHealth sets field value
 func (o *ExploredSystemStatus) SetHealth(v string) {
 	o.Health.Set(&v)
 }
 
-// SetHealthNil sets the value for Health to be an explicit nil
-func (o *ExploredSystemStatus) SetHealthNil() {
-	o.Health.Set(nil)
-}
-
-// UnsetHealth ensures that no value is present for Health, not even an explicit nil
-func (o *ExploredSystemStatus) UnsetHealth() {
-	o.Health.Unset()
-}
-
-// GetHealthRollup returns the HealthRollup field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetHealthRollup returns the HealthRollup field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredSystemStatus) GetHealthRollup() string {
-	if o == nil || IsNil(o.HealthRollup.Get()) {
+	if o == nil || o.HealthRollup.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.HealthRollup.Get()
 }
 
-// GetHealthRollupOk returns a tuple with the HealthRollup field value if set, nil otherwise
+// GetHealthRollupOk returns a tuple with the HealthRollup field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredSystemStatus) GetHealthRollupOk() (*string, bool) {
@@ -111,28 +98,9 @@ func (o *ExploredSystemStatus) GetHealthRollupOk() (*string, bool) {
 	return o.HealthRollup.Get(), o.HealthRollup.IsSet()
 }
 
-// HasHealthRollup returns a boolean if a field has been set.
-func (o *ExploredSystemStatus) HasHealthRollup() bool {
-	if o != nil && o.HealthRollup.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetHealthRollup gets a reference to the given NullableString and assigns it to the HealthRollup field.
+// SetHealthRollup sets field value
 func (o *ExploredSystemStatus) SetHealthRollup(v string) {
 	o.HealthRollup.Set(&v)
-}
-
-// SetHealthRollupNil sets the value for HealthRollup to be an explicit nil
-func (o *ExploredSystemStatus) SetHealthRollupNil() {
-	o.HealthRollup.Set(nil)
-}
-
-// UnsetHealthRollup ensures that no value is present for HealthRollup, not even an explicit nil
-func (o *ExploredSystemStatus) UnsetHealthRollup() {
-	o.HealthRollup.Unset()
 }
 
 // GetState returns the State field value
@@ -169,38 +137,13 @@ func (o ExploredSystemStatus) MarshalJSON() ([]byte, error) {
 
 func (o ExploredSystemStatus) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.Health.IsSet() {
-		toSerialize["health"] = o.Health.Get()
-	}
-	if o.HealthRollup.IsSet() {
-		toSerialize["healthRollup"] = o.HealthRollup.Get()
-	}
+	toSerialize["health"] = o.Health.Get()
+	toSerialize["healthRollup"] = o.HealthRollup.Get()
 	toSerialize["state"] = o.State
 	return toSerialize, nil
 }
 
 func (o *ExploredSystemStatus) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"state",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExploredSystemStatus := _ExploredSystemStatus{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -213,6 +156,42 @@ func (o *ExploredSystemStatus) UnmarshalJSON(data []byte) (err error) {
 	*o = ExploredSystemStatus(varExploredSystemStatus)
 
 	return err
+}
+
+func (o *ExploredSystemStatus) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"state",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredSystemStatus")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["health"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "health")
+	}
+	if _, exists := allProperties["healthRollup"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "healthRollup")
+	}
+
+	varExploredSystemStatus := _ExploredSystemStatus{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredSystemStatus)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredSystemStatus(varExploredSystemStatus)
+	return nil
 }
 
 type NullableExploredSystemStatus struct {

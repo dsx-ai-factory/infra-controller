@@ -30,7 +30,7 @@ type MachineLifecycleState struct {
 	// Whether the Machine has been in the current state longer than the defined SLA
 	IsAboveSLA bool `json:"isAboveSLA"`
 	// Date/time when the lifecycle state was updated to the current value
-	Updated NullableTime `json:"updated,omitempty"`
+	Updated NullableTime `json:"updated"`
 	// Defined SLA for the current lifecycle state in seconds
 	SlaSeconds int64 `json:"slaSeconds"`
 }
@@ -41,10 +41,11 @@ type _MachineLifecycleState MachineLifecycleState
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineLifecycleState(value string, isAboveSLA bool, slaSeconds int64) *MachineLifecycleState {
+func NewMachineLifecycleState(value string, isAboveSLA bool, updated NullableTime, slaSeconds int64) *MachineLifecycleState {
 	this := MachineLifecycleState{}
 	this.Value = value
 	this.IsAboveSLA = isAboveSLA
+	this.Updated = updated
 	this.SlaSeconds = slaSeconds
 	return &this
 }
@@ -105,16 +106,18 @@ func (o *MachineLifecycleState) SetIsAboveSLA(v bool) {
 	o.IsAboveSLA = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetUpdated returns the Updated field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *MachineLifecycleState) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated.Get()) {
+	if o == nil || o.Updated.Get() == nil {
 		var ret time.Time
 		return ret
 	}
+
 	return *o.Updated.Get()
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineLifecycleState) GetUpdatedOk() (*time.Time, bool) {
@@ -124,28 +127,9 @@ func (o *MachineLifecycleState) GetUpdatedOk() (*time.Time, bool) {
 	return o.Updated.Get(), o.Updated.IsSet()
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *MachineLifecycleState) HasUpdated() bool {
-	if o != nil && o.Updated.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given NullableTime and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *MachineLifecycleState) SetUpdated(v time.Time) {
 	o.Updated.Set(&v)
-}
-
-// SetUpdatedNil sets the value for Updated to be an explicit nil
-func (o *MachineLifecycleState) SetUpdatedNil() {
-	o.Updated.Set(nil)
-}
-
-// UnsetUpdated ensures that no value is present for Updated, not even an explicit nil
-func (o *MachineLifecycleState) UnsetUpdated() {
-	o.Updated.Unset()
 }
 
 // GetSlaSeconds returns the SlaSeconds field value
@@ -184,37 +168,12 @@ func (o MachineLifecycleState) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["value"] = o.Value
 	toSerialize["isAboveSLA"] = o.IsAboveSLA
-	if o.Updated.IsSet() {
-		toSerialize["updated"] = o.Updated.Get()
-	}
+	toSerialize["updated"] = o.Updated.Get()
 	toSerialize["slaSeconds"] = o.SlaSeconds
 	return toSerialize, nil
 }
 
 func (o *MachineLifecycleState) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"value",
-		"isAboveSLA",
-		"slaSeconds",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineLifecycleState := _MachineLifecycleState{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -227,6 +186,41 @@ func (o *MachineLifecycleState) UnmarshalJSON(data []byte) (err error) {
 	*o = MachineLifecycleState(varMachineLifecycleState)
 
 	return err
+}
+
+func (o *MachineLifecycleState) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"value",
+		"isAboveSLA",
+		"slaSeconds",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineLifecycleState")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["updated"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "updated")
+	}
+
+	varMachineLifecycleState := _MachineLifecycleState{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineLifecycleState)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineLifecycleState(varMachineLifecycleState)
+	return nil
 }
 
 type NullableMachineLifecycleState struct {

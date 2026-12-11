@@ -109,7 +109,7 @@ impl StateControllerIO for MachineStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
@@ -178,6 +178,7 @@ impl StateControllerIO for MachineStateControllerIO {
                 MachineState::UefiSetup { .. } => "uefisetup",
                 MachineState::WaitingForDiscovery => "waitingfordiscovery",
                 MachineState::Discovered { .. } => "discovered",
+                MachineState::CheckingNicFirmware { .. } => "checkingnicfirmware",
                 MachineState::WaitingForLockdown { .. } => "waitingforlockdown",
                 MachineState::EnableIpmiOverLan => "enableipmioverlan",
                 MachineState::DisableOnboardNics { .. } => "disableonboardnics",

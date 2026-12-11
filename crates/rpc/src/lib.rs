@@ -1090,6 +1090,7 @@ impl forge_agent_control_response::Action {
             Self::Noop(_) => "NOOP",
             Self::Reset(_) => "RESET",
             Self::Discovery(_) => "DISCOVERY",
+            Self::Rediscovery(_) => "REDISCOVERY",
             Self::Rebuild(_) => "REBUILD",
             Self::Retry(_) => "RETRY",
             Self::Measure(_) => "MEASURE",

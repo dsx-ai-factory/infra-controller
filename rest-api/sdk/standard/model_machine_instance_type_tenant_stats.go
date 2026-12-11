@@ -33,7 +33,7 @@ type MachineInstanceTypeTenantStats struct {
 	// Usage status of Machines for this Tenant and Instance Type
 	UsedMachineStats MachineStatusBreakdown `json:"usedMachineStats"`
 	// Individual Allocations for this Tenant and Instance Type
-	Allocations []MachineInstanceTypeTenantAllocationStats `json:"allocations,omitempty"`
+	Allocations []MachineInstanceTypeTenantAllocationStats `json:"allocations"`
 }
 
 type _MachineInstanceTypeTenantStats MachineInstanceTypeTenantStats
@@ -42,12 +42,13 @@ type _MachineInstanceTypeTenantStats MachineInstanceTypeTenantStats
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineInstanceTypeTenantStats(id string, name string, allocated int32, usedMachineStats MachineStatusBreakdown) *MachineInstanceTypeTenantStats {
+func NewMachineInstanceTypeTenantStats(id string, name string, allocated int32, usedMachineStats MachineStatusBreakdown, allocations []MachineInstanceTypeTenantAllocationStats) *MachineInstanceTypeTenantStats {
 	this := MachineInstanceTypeTenantStats{}
 	this.Id = id
 	this.Name = name
 	this.Allocated = allocated
 	this.UsedMachineStats = usedMachineStats
+	this.Allocations = allocations
 	return &this
 }
 
@@ -155,34 +156,26 @@ func (o *MachineInstanceTypeTenantStats) SetUsedMachineStats(v MachineStatusBrea
 	o.UsedMachineStats = v
 }
 
-// GetAllocations returns the Allocations field value if set, zero value otherwise.
+// GetAllocations returns the Allocations field value
 func (o *MachineInstanceTypeTenantStats) GetAllocations() []MachineInstanceTypeTenantAllocationStats {
-	if o == nil || IsNil(o.Allocations) {
+	if o == nil {
 		var ret []MachineInstanceTypeTenantAllocationStats
 		return ret
 	}
+
 	return o.Allocations
 }
 
-// GetAllocationsOk returns a tuple with the Allocations field value if set, nil otherwise
+// GetAllocationsOk returns a tuple with the Allocations field value
 // and a boolean to check if the value has been set.
 func (o *MachineInstanceTypeTenantStats) GetAllocationsOk() ([]MachineInstanceTypeTenantAllocationStats, bool) {
-	if o == nil || IsNil(o.Allocations) {
+	if o == nil {
 		return nil, false
 	}
 	return o.Allocations, true
 }
 
-// HasAllocations returns a boolean if a field has been set.
-func (o *MachineInstanceTypeTenantStats) HasAllocations() bool {
-	if o != nil && !IsNil(o.Allocations) {
-		return true
-	}
-
-	return false
-}
-
-// SetAllocations gets a reference to the given []MachineInstanceTypeTenantAllocationStats and assigns it to the Allocations field.
+// SetAllocations sets field value
 func (o *MachineInstanceTypeTenantStats) SetAllocations(v []MachineInstanceTypeTenantAllocationStats) {
 	o.Allocations = v
 }
@@ -201,37 +194,11 @@ func (o MachineInstanceTypeTenantStats) ToMap() (map[string]interface{}, error) 
 	toSerialize["name"] = o.Name
 	toSerialize["allocated"] = o.Allocated
 	toSerialize["usedMachineStats"] = o.UsedMachineStats
-	if !IsNil(o.Allocations) {
-		toSerialize["allocations"] = o.Allocations
-	}
+	toSerialize["allocations"] = o.Allocations
 	return toSerialize, nil
 }
 
 func (o *MachineInstanceTypeTenantStats) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"allocated",
-		"usedMachineStats",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineInstanceTypeTenantStats := _MachineInstanceTypeTenantStats{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -244,6 +211,40 @@ func (o *MachineInstanceTypeTenantStats) UnmarshalJSON(data []byte) (err error) 
 	*o = MachineInstanceTypeTenantStats(varMachineInstanceTypeTenantStats)
 
 	return err
+}
+
+func (o *MachineInstanceTypeTenantStats) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"allocated",
+		"usedMachineStats",
+		"allocations",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineInstanceTypeTenantStats")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMachineInstanceTypeTenantStats := _MachineInstanceTypeTenantStats{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineInstanceTypeTenantStats)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineInstanceTypeTenantStats(varMachineInstanceTypeTenantStats)
+	return nil
 }
 
 type NullableMachineInstanceTypeTenantStats struct {

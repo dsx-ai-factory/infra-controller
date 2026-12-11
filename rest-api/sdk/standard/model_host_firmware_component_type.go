@@ -18,8 +18,9 @@ import (
 	"fmt"
 )
 
-// HostFirmwareComponentType Host firmware component type exposed by the REST API. `Drive` is the
-// firmware of one drive model, named by a separate `driveModel`.
+// HostFirmwareComponentType Host firmware component type used in configurations, expected firmware,
+// and recorded action targets. `Drive` names one drive model through `driveModel`. `Cx8` is
+// read-only; configuration requests reject it with HTTP 400.
 type HostFirmwareComponentType string
 
 // List of HostFirmwareComponentType
@@ -34,6 +35,7 @@ const (
 	HOSTFIRMWARECOMPONENTTYPE_COMBINED_BMC_UEFI HostFirmwareComponentType = "CombinedBmcUefi"
 	HOSTFIRMWARECOMPONENTTYPE_GPU               HostFirmwareComponentType = "GPU"
 	HOSTFIRMWARECOMPONENTTYPE_CX7               HostFirmwareComponentType = "Cx7"
+	HOSTFIRMWARECOMPONENTTYPE_CX8               HostFirmwareComponentType = "Cx8"
 	HOSTFIRMWARECOMPONENTTYPE_DRIVE             HostFirmwareComponentType = "Drive"
 )
 
@@ -49,6 +51,7 @@ var AllowedHostFirmwareComponentTypeEnumValues = []HostFirmwareComponentType{
 	"CombinedBmcUefi",
 	"GPU",
 	"Cx7",
+	"Cx8",
 	"Drive",
 }
 
@@ -58,15 +61,8 @@ func (v *HostFirmwareComponentType) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := HostFirmwareComponentType(value)
-	for _, existing := range AllowedHostFirmwareComponentTypeEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid HostFirmwareComponentType", value)
+	*v = HostFirmwareComponentType(value)
+	return nil
 }
 
 // NewHostFirmwareComponentTypeFromValue returns a pointer to a valid HostFirmwareComponentType

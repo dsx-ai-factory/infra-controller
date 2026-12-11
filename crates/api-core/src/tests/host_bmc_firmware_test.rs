@@ -17,11 +17,14 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 
 use carbide_firmware::test_support::script_setup;
 use carbide_machine_controller::config::TimePeriod;
-use carbide_machine_controller::handler::MAX_NEW_FIRMWARE_REPORTED_RESET_RETRIES;
+use carbide_machine_controller::handler::{
+    MAX_NEW_FIRMWARE_REPORTED_RESET_RETRIES, MachineStateHandlerBuilder,
+};
 use carbide_uuid::machine::StableHostMachineId;
 use common::api_fixtures::instance::TestInstance;
 use common::api_fixtures::{
@@ -42,6 +45,7 @@ use regex::Regex;
 use rpc::forge::forge_server::Forge;
 use rpc::model::instance::snapshot::instance_snapshot_derive_status;
 use temp_dir::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use tonic::Request;
 
@@ -153,7 +157,26 @@ async fn run_until_firmware_upgrade_started(
 async fn test_postingestion_bmc_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Keep the large nested futures on the heap so the test stays within libtest's thread stack.
     // Create an environment with one managed host in the ready state.
-    let env = Box::pin(create_test_env(pool.clone())).await;
+    let mut config = get_config();
+    let component = config
+        .host_models
+        .get_mut("1")
+        .unwrap()
+        .components
+        .get_mut(&FirmwareComponentType::Bmc)
+        .unwrap();
+    let firmware = component
+        .known_firmware
+        .iter_mut()
+        .find(|entry| entry.default)
+        .unwrap();
+    // This chain uploads local filenames. Its configured URL must still stay out of queue and chain logs.
+    firmware.url = Some("https://firmware.invalid/?sig=private-chain".into());
+    let env = Box::pin(create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config),
+    ))
+    .await;
 
     let mh = Box::pin(common::api_fixtures::create_managed_host(&env)).await;
     env.redfish_sim.set_firmware_upload_delay(Duration::ZERO);
@@ -319,9 +342,52 @@ async fn test_postingestion_bmc_upgrade_bmc(
     assert_eq!(firmware_type, &FirmwareComponentType::Bmc);
     assert_eq!(firmware_number, &Some(0));
 
-    // WaitingForFirmwareUpgrade -> CheckingFirmware (firmware_number: 1)
+    // The next artifact is selected but a full queue must defer its upload.
+    let (guard, read_logs) = carbide_instrument::testing::capture_logs_on_current_thread();
     env.run_machine_state_controller_iteration_no_requeue()
         .await;
+    let busy = MachineStateHandlerBuilder::builder(env.api.instrumentation.clone())
+        .hardware_models(env.config.get_firmware_config())
+        .upload_limiter(Arc::new(tokio::sync::Semaphore::new(0)))
+        .build();
+    let previous = std::mem::replace(&mut *env.machine_state_handler.inner.lock().await, busy);
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    env.override_machine_state_controller_handler(previous)
+        .await;
+    drop(guard);
+    let logs = read_logs();
+    for log in &logs {
+        assert!(!format!("{log:?}").contains("private-"), "{log:?}");
+    }
+    for message in [
+        "Moving firmware chain step to CheckingFirmware",
+        "Deferring installation, too many uploads already active",
+    ] {
+        let event = logs
+            .iter()
+            .find(|log| log.message == message)
+            .unwrap_or_else(|| panic!("missing {message}"));
+        assert_eq!(event.field("machine_id"), Some(mh.id.to_string().as_str()));
+        assert_eq!(event.field("firmware_type"), Some("BMC"));
+        assert_eq!(event.field("final_version"), Some("6.00.30.00"));
+        assert_eq!(event.field("firmware_number"), Some("1"));
+        assert_eq!(
+            event.field("bmc_ip_address"),
+            Some(host.status.bmc_info.ip_addr().unwrap().to_string().as_str())
+        );
+    }
+    let deferred = mh.host().db_machine(&env.pool).await;
+    assert!(matches!(
+        deferred.current_state(),
+        ManagedHostState::HostReprovision {
+            reprovision_state: HostReprovisionState::CheckingFirmwareV2 {
+                firmware_type: Some(FirmwareComponentType::Bmc),
+                firmware_number: Some(1)
+            },
+            ..
+        }
+    ));
 
     // CheckingFirmware -> WaitingForUpload (firmware_number: 1)
     env.run_machine_state_controller_iteration_no_requeue()
@@ -614,7 +680,7 @@ known_firmware = [
     // And a directory that has no metadata, just to make sure we don't panic
     let mut dir = tmpdir.path().to_path_buf();
     dir.push("bad");
-    fs::create_dir_all(dir.clone())?;
+    fs::create_dir_all(dir)?;
 
     let mut cfg = api_fixtures::get_config();
     cfg.firmware_global.firmware_directory = tmpdir.path().to_path_buf();
@@ -667,8 +733,8 @@ fn test_merge_firmware_configs_write(
 ) -> Result<(), eyre::Report> {
     let mut dir = tmpdir.path().to_path_buf();
     dir.push(name);
-    fs::create_dir_all(dir.clone())?;
-    let mut file = dir.clone();
+    fs::create_dir_all(&dir)?;
+    let mut file = dir;
     file.push("metadata.toml");
     fs::write(file, contents)?;
 
@@ -1416,7 +1482,7 @@ async fn test_instance_upgrading_actual_part_3(
 
 #[crate::sqlx_test]
 async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
-    let (_tmpdir, host_models) = script_setup();
+    let (script, host_models) = script_setup();
     let mut config = get_config();
     config.host_models = host_models;
 
@@ -1443,7 +1509,6 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     // Now we want a tick of the state machine
     env.run_machine_state_controller_iteration().await;
 
-    // It should have started the script
     let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
@@ -1456,6 +1521,21 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
+
+    let mut script_connection = script
+        .wait_until_started()
+        .await
+        .expect("wait for firmware script to validate its BMC IP and connect");
+
+    // A fresh DoNothing proves the pending branch ran, rather than a skipped pass.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
 
     // The script shouldn't have completed yet, so the state machine running shouldn't change anything
     env.run_machine_state_controller_iteration().await;
@@ -1471,10 +1551,21 @@ async fn test_script_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let HostReprovisionState::WaitingForScript { .. } = reprovision_state else {
         panic!("Not in WaitingForScript");
     };
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
 
-    // Wait a few seconds for the sleep, now the script should complete and we go to CheckingFirmwareRetry
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    env.run_machine_state_controller_iteration().await;
+    tokio::time::timeout(Duration::from_secs(30), script_connection.write_all(b"\n"))
+        .await
+        .expect("firmware script release timed out")
+        .expect("release firmware script");
+    run_until_reprovision_state(&env, &mh, "CheckingFirmwareRepeatV2", |state| match state {
+        HostReprovisionState::WaitingForScript { .. } => false,
+        HostReprovisionState::CheckingFirmwareRepeatV2 { .. } => true,
+        _ => panic!("unexpected state while waiting for script completion: {state:?}"),
+    })
+    .await;
     let host = mh.host().db_machine(&env.pool).await;
 
     assert!(host.host_reprovision_requested.is_some());
@@ -1688,8 +1779,11 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
 #[crate::sqlx_test]
 async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> CarbideResult<()> {
     let cache_dir = TempDir::with_prefix("test_artifact_download_failure").unwrap();
-    let missing_url = format!("file://{}", cache_dir.path().join("missing.bin").display());
+    let file_url = format!("file://{}", cache_dir.path().join("missing.bin").display());
+    let missing_url = format!("{file_url}?sig=private-file-query#private-file-fragment");
     let mut entry = FirmwareEntry::standard("99.99.99.99");
+    // Both URLs appear in the input catalog. Only the files[] URL is selected for download.
+    entry.url = Some("https://private-user:private-password@firmware.invalid/fw.bin?sig=private-query#private-fragment".into());
     entry.files = vec![FirmwareFileArtifact {
         filename: None,
         url: Some(missing_url),
@@ -1726,10 +1820,12 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
         None,
         env.api.instrumentation.clone(),
     );
+    // Capture both the catalog decision and the controller's download through failure.
+    let (guard, read_logs) = carbide_instrument::testing::capture_logs_on_current_thread();
     update_manager.run_single_iteration().await.unwrap();
-
-    // The first pass starts the download and waits for it without dropping the request.
     env.run_machine_state_controller_iteration().await;
+
+    // The request remains on the host while the download runs.
     let host = mh.host().db_machine(&env.pool).await;
     assert_eq!(host.current_state(), &ManagedHostState::Ready);
     assert!(host.host_reprovision_requested.is_some());
@@ -1740,7 +1836,10 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
             host.controller_state_outcome
         );
     };
-    assert!(reason.contains("missing.bin"), "{reason}");
+    assert!(
+        reason.contains("missing.bin") && !reason.contains("private-"),
+        "{reason}"
+    );
 
     // The background download fails within milliseconds, but keep running passes until one
     // records it so a slow runner cannot fail the test; the limit keeps it from hanging.
@@ -1773,7 +1872,9 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
     };
     assert_eq!(firmware_type, &FirmwareComponentType::Bmc);
     assert!(
-        reason.contains("could not be downloaded") && reason.contains("missing.bin"),
+        reason.contains("could not be downloaded")
+            && reason.contains("missing.bin")
+            && !reason.contains("private-"),
         "{reason}"
     );
     assert!(
@@ -1781,6 +1882,32 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
             .merges
             .contains_key(HOST_FW_UPDATE_HEALTH_REPORT_SOURCE)
     );
+
+    drop(guard);
+    let logs = read_logs();
+    let install = logs
+        .iter()
+        .find(|log| log.message == "Installing firmware")
+        .expect("the first pass should report the selected firmware");
+    assert_eq!(
+        install.field("machine_id"),
+        Some(mh.id.to_string().as_str())
+    );
+    assert_eq!(install.field("final_version"), Some("99.99.99.99"));
+    assert_eq!(install.field("firmware_number"), Some("0"));
+    assert_eq!(install.field("firmware_type"), Some("BMC"));
+    let address = host.status.bmc_info.ip_addr().unwrap().to_string();
+    assert_eq!(install.field("bmc_ip_address"), Some(address.as_str()));
+    // The absence check below must cover both the catalog and the worker that fetched the file.
+    assert!(logs.iter().any(|log| log.message == "Firmware config now"));
+    let completed = logs
+        .iter()
+        .find(|log| log.metadata_name == "firmware_download_finished")
+        .expect("the failed download should emit its completion event");
+    assert_eq!(completed.field("url"), Some(file_url.as_str()));
+    for log in &logs {
+        assert!(!format!("{log:?}").contains("private-"), "{log:?}");
+    }
 
     Ok(())
 }
@@ -2182,7 +2309,8 @@ async fn put_in_waiting_for_scout_upgrade(
             started_at: chrono::Utc::now(),
             deadline,
             delivered_at: Some(chrono::Utc::now()),
-            task_json: String::new(),
+            task_json:
+                r#"{"script":{"url":"https://images.example/private-script?signature=scout-test-only"}}"#.into(),
             result: result.map(Box::new),
         },
         retry_count: 0,
@@ -2302,7 +2430,8 @@ async fn test_waiting_for_scout_upgrade_success_transitions_to_reset_for_new_fir
             exit_code: 0,
             stdout: "ok".to_string(),
             stderr: String::new(),
-            error: String::new(),
+            // A staging cleanup diagnostic still describes a successful script.
+            error: "could not remove staged inputs".into(),
         }),
     )
     .await;
@@ -2463,6 +2592,26 @@ async fn test_waiting_for_scout_upgrade_before_deadline_waits(
     )
     .await;
 
+    // An unchanged pending state also survives a failed or skipped iteration.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
+
+    // Capture the same state field operators see on the machine handler's span.
+    let log = tempfile::NamedTempFile::new().unwrap();
+    carbide_instrument::testing::keep_callsites_enabled();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("carbide_machine_controller::handler=info")
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     env.run_machine_state_controller_iteration().await;
 
     let host = mh.host().db_machine(&env.pool).await;
@@ -2472,13 +2621,27 @@ async fn test_waiting_for_scout_upgrade_before_deadline_waits(
     else {
         panic!("Not in HostReprovision");
     };
-    assert!(
-        matches!(
-            reprovision_state,
-            HostReprovisionState::WaitingForScoutUpgrade { result: None, .. }
-        ),
-        "expected to remain in WaitingForScoutUpgrade, got {reprovision_state:?}",
-    );
+    let HostReprovisionState::WaitingForScoutUpgrade {
+        task_json,
+        result: None,
+        ..
+    } = reprovision_state
+    else {
+        panic!("expected Scout task to remain pending, got {reprovision_state:?}");
+    };
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
+    assert!(task_json.contains("private-script?signature=scout-test-only"));
 
+    let spans = fs::read_to_string(log.path()).unwrap();
+    let waiting = spans
+        .lines()
+        .find(|line| line.contains("handle_object_state") && line.contains("scout-upgrade-task-id"))
+        .expect("machine handler span with the queued Scout task ID");
+    assert!(waiting.contains("WaitingForScoutUpgrade"));
+    assert!(!waiting.contains("private-script"));
+    assert!(!waiting.contains("scout-test-only"));
     Ok(())
 }

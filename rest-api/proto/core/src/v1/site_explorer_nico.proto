@@ -164,12 +164,15 @@ message ExploredEndpointList {
 }
 
 message ExploredManagedHostSearchFilter {
-    // empty now, but maybe in the future we add a way to filter
+  // Include the compact host/DPU associations with the IDs.
+  bool include_managed_hosts = 1;
 }
 
 message ExploredManagedHostIdList {
   // host bmc IP address is used as an ID
   repeated string host_ids = 1;
+  // Present when include_managed_hosts was requested, including for an empty result.
+  optional ExploredManagedHostList managed_host_list = 2;
 }
 
 message ExploredManagedHostsByIdsRequest {
@@ -306,6 +309,8 @@ message Chassis {
   optional string model = 3;
   optional string part_number = 4;
   optional string serial_number = 5;
+  // Redfish `SKU` of the chassis, as reported. Absent when the BMC does not report it.
+  optional string sku = 7;
 }
 
 // `NetworkAdapter` definition. Matches redfish definition

@@ -32,7 +32,7 @@ type TenantIdentitySigningKey struct {
 	// True when this key is the active signer for new JWT-SVIDs. Exactly one entry per response is `true`.
 	CurrentSigner bool `json:"currentSigner"`
 	// Set on the inactive (previous) key during the JWKS overlap window; the Core gRPC API deletes the inactive slot once `now >= expireAt`. Null on the current signer.
-	ExpireAt NullableTime `json:"expireAt,omitempty"`
+	ExpireAt NullableTime `json:"expireAt"`
 }
 
 type _TenantIdentitySigningKey TenantIdentitySigningKey
@@ -41,11 +41,12 @@ type _TenantIdentitySigningKey TenantIdentitySigningKey
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTenantIdentitySigningKey(kid string, alg string, currentSigner bool) *TenantIdentitySigningKey {
+func NewTenantIdentitySigningKey(kid string, alg string, currentSigner bool, expireAt NullableTime) *TenantIdentitySigningKey {
 	this := TenantIdentitySigningKey{}
 	this.Kid = kid
 	this.Alg = alg
 	this.CurrentSigner = currentSigner
+	this.ExpireAt = expireAt
 	return &this
 }
 
@@ -129,16 +130,18 @@ func (o *TenantIdentitySigningKey) SetCurrentSigner(v bool) {
 	o.CurrentSigner = v
 }
 
-// GetExpireAt returns the ExpireAt field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetExpireAt returns the ExpireAt field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *TenantIdentitySigningKey) GetExpireAt() time.Time {
-	if o == nil || IsNil(o.ExpireAt.Get()) {
+	if o == nil || o.ExpireAt.Get() == nil {
 		var ret time.Time
 		return ret
 	}
+
 	return *o.ExpireAt.Get()
 }
 
-// GetExpireAtOk returns a tuple with the ExpireAt field value if set, nil otherwise
+// GetExpireAtOk returns a tuple with the ExpireAt field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *TenantIdentitySigningKey) GetExpireAtOk() (*time.Time, bool) {
@@ -148,28 +151,9 @@ func (o *TenantIdentitySigningKey) GetExpireAtOk() (*time.Time, bool) {
 	return o.ExpireAt.Get(), o.ExpireAt.IsSet()
 }
 
-// HasExpireAt returns a boolean if a field has been set.
-func (o *TenantIdentitySigningKey) HasExpireAt() bool {
-	if o != nil && o.ExpireAt.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetExpireAt gets a reference to the given NullableTime and assigns it to the ExpireAt field.
+// SetExpireAt sets field value
 func (o *TenantIdentitySigningKey) SetExpireAt(v time.Time) {
 	o.ExpireAt.Set(&v)
-}
-
-// SetExpireAtNil sets the value for ExpireAt to be an explicit nil
-func (o *TenantIdentitySigningKey) SetExpireAtNil() {
-	o.ExpireAt.Set(nil)
-}
-
-// UnsetExpireAt ensures that no value is present for ExpireAt, not even an explicit nil
-func (o *TenantIdentitySigningKey) UnsetExpireAt() {
-	o.ExpireAt.Unset()
 }
 
 func (o TenantIdentitySigningKey) MarshalJSON() ([]byte, error) {
@@ -185,36 +169,11 @@ func (o TenantIdentitySigningKey) ToMap() (map[string]interface{}, error) {
 	toSerialize["kid"] = o.Kid
 	toSerialize["alg"] = o.Alg
 	toSerialize["currentSigner"] = o.CurrentSigner
-	if o.ExpireAt.IsSet() {
-		toSerialize["expireAt"] = o.ExpireAt.Get()
-	}
+	toSerialize["expireAt"] = o.ExpireAt.Get()
 	return toSerialize, nil
 }
 
 func (o *TenantIdentitySigningKey) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"kid",
-		"alg",
-		"currentSigner",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTenantIdentitySigningKey := _TenantIdentitySigningKey{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -227,6 +186,41 @@ func (o *TenantIdentitySigningKey) UnmarshalJSON(data []byte) (err error) {
 	*o = TenantIdentitySigningKey(varTenantIdentitySigningKey)
 
 	return err
+}
+
+func (o *TenantIdentitySigningKey) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"kid",
+		"alg",
+		"currentSigner",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TenantIdentitySigningKey")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["expireAt"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "expireAt")
+	}
+
+	varTenantIdentitySigningKey := _TenantIdentitySigningKey{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantIdentitySigningKey)
+	if err != nil {
+		return err
+	}
+
+	*o = TenantIdentitySigningKey(varTenantIdentitySigningKey)
+	return nil
 }
 
 type NullableTenantIdentitySigningKey struct {

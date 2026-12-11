@@ -6,18 +6,19 @@
 //! Delivery and receipt ingestion for the machine controller's frozen NIC work.
 //! This module cannot admit an operation or select a new firmware target.
 
-use carbide_libmlx_model::device::identity::MlxDeviceSelector;
+use carbide_libmlx_model::device::identity::{MlxDeviceSelector, normalize_pci_address};
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_libmlx_model::firmware::operation::FirmwareOperation;
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use db::ConditionalWrite;
-use model::machine::ManagedHostState;
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::nic_firmware::{
     NicFirmwareActivation, NicFirmwareDeliveryErrorCode, NicFirmwareExecutionOptions,
     NicFirmwareLockdownResult, NicFirmwareLockdownStatus, NicFirmwareLockdownStep,
     NicFirmwareOperation, NicFirmwarePhase, NicFirmwareTarget,
 };
+use model::machine::{MachineState, ManagedHostState};
 use rpc::forge_agent_control_response as fac;
 use rpc::protos::mlx_device as pb;
 use rpc::protos::mlx_device::mlx_device_update_firmware_result::Result as WireResult;
@@ -25,6 +26,19 @@ use rpc::protos::mlx_device::mlx_device_update_firmware_result::Result as WireRe
 use super::utils::{StateHandlerWakeupFailed, WakeupTrigger};
 use crate::api::Api;
 use crate::{CarbideError, CarbideResult};
+
+pub(super) mod initial;
+
+/// A control poll requests whole-host inventory in the same phase that may
+/// accept a device-free response on Scout's separate publication RPC.
+pub(super) fn inventory_requested_after(
+    operation: &NicFirmwareOperation,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match operation.phase {
+        NicFirmwarePhase::Reobserving { not_before } => Some(not_before),
+        _ => None,
+    }
+}
 
 /// Build only the command authorized by the already committed machine state.
 /// Once a receipt is known, polling cannot submit even if the helper disappears.
@@ -42,11 +56,12 @@ pub(super) async fn control_action(
     operation: &NicFirmwareOperation,
     submission_permitted: bool,
     site_cache_supported: bool,
+    previous_contact: Option<chrono::DateTime<chrono::Utc>>,
 ) -> CarbideResult<fac::Action> {
     operation.validate().map_err(|error| {
         CarbideError::internal(format!("invalid persisted NIC firmware operation: {error}"))
     })?;
-    if matches!(operation.phase, NicFirmwarePhase::Reobserving { .. }) {
+    if inventory_requested_after(operation).is_some() {
         return Ok(fac::Action::MlxDeviceInfoReport(
             fac::MlxDeviceInfoReport {},
         ));
@@ -67,6 +82,9 @@ pub(super) async fn control_action(
             "scout does not support the saved NIC firmware SiteCache delivery mode; upgrade scout before continuing".into(),
         ));
     }
+    let observe = || {
+        fac::mlx_device_action::Command::ObserveFirmwareUpdate(observe_request(operation, target))
+    };
     let command = match operation.phase {
         NicFirmwarePhase::Unlocking { .. } | NicFirmwarePhase::RestoringLockdown { .. } => {
             if operation.lockdown.result.is_some()
@@ -131,46 +149,136 @@ pub(super) async fn control_action(
             };
             fac::mlx_device_action::Command::Lockdown(request)
         }
-        NicFirmwarePhase::ObservingSupervisor { .. } => {
-            fac::mlx_device_action::Command::ObserveFirmwareUpdate(observe_request(
-                operation, target,
-            ))
-        }
-        NicFirmwarePhase::UpdatingFirmware { .. } => {
+        NicFirmwarePhase::ObservingSupervisor { .. } => observe(),
+        NicFirmwarePhase::UpdatingFirmware { .. }
             if target.receipt.is_some()
                 || !submission_permitted
                 || target
                     .delivery_error_code
-                    .is_some_and(NicFirmwareDeliveryErrorCode::requires_intervention)
-            {
-                fac::mlx_device_action::Command::ObserveFirmwareUpdate(observe_request(
-                    operation, target,
-                ))
-            } else {
-                let instance = target.supervisor_instance_id.as_ref().ok_or_else(|| {
-                    CarbideError::FailedPrecondition(
-                        "NIC firmware submission has no saved supervisor instance".into(),
-                    )
-                })?;
-                fac::mlx_device_action::Command::UpdateFirmware(fac::MlxDeviceUpdateFirmware {
-                    operation_id: operation.operation_id.clone(),
-                    phase_id: operation.operation_id.clone(),
-                    supervisor_instance_id: Some(instance.clone()),
-                    profile: Some(frozen_profile(&operation.options, target)),
-                    expected_digests: Some(frozen_digests(target)),
-                    expected_device: Some(target.selector.clone().into()),
-                    delivery_mode: pb::FirmwareDeliveryMode::from(operation.delivery_mode).into(),
-                })
-            }
+                    .is_some_and(NicFirmwareDeliveryErrorCode::requires_intervention) =>
+        {
+            observe()
+        }
+        NicFirmwarePhase::UpdatingFirmware { .. } => {
+            let instance = target.supervisor_instance_id.as_ref().ok_or_else(|| {
+                CarbideError::FailedPrecondition(
+                    "NIC firmware submission has no saved supervisor instance".into(),
+                )
+            })?;
+            fac::mlx_device_action::Command::UpdateFirmware(fac::MlxDeviceUpdateFirmware {
+                operation_id: operation.operation_id.clone(),
+                phase_id: operation.operation_id.clone(),
+                supervisor_instance_id: Some(instance.clone()),
+                profile: Some(frozen_profile(&operation.options, target)),
+                expected_digests: Some(frozen_digests(target)),
+                expected_device: Some(target.selector.clone().into()),
+                delivery_mode: pb::FirmwareDeliveryMode::from(operation.delivery_mode).into(),
+            })
         }
         _ => return Ok(fac::Action::noop()),
     };
-    Ok(fac::Action::MlxAction(fac::MlxAction {
+    let submit = matches!(command, fac::mlx_device_action::Command::UpdateFirmware(_));
+    let initial_mutation = initial::may_request_target_inventory(operation)
+        && (submit || matches!(command, fac::mlx_device_action::Command::Lockdown(_)));
+    if submit || initial_mutation {
+        let mut txn = api.txn_begin().await?;
+        db::limit_scout_lock_wait(&mut txn).await?;
+        // Submission and initial lockdown changes lock Instance, then History,
+        // then Machine to recheck ownership. Restoration locks only History and
+        // Machine so a failed owner cannot block relocking. Read-only lockdown
+        // status requests skip this mutation transaction.
+        let restoring = matches!(operation.phase, NicFirmwarePhase::RestoringLockdown { .. });
+        let prepared = if restoring {
+            db::machine::lock_controller_state(&mut txn, &host, version).await
+        } else {
+            db::machine::prepare_nic_firmware_completion(
+                &mut txn,
+                &host,
+                version,
+                &operation.purpose,
+            )
+            .await
+        };
+        let permitted = matches!(prepared, Ok(ConditionalWrite::Applied(())));
+        // Rejection releases the locks. Recheck the revision before returning
+        // a read-only action for the originally selected card.
+        let locked = match prepared {
+            Ok(ConditionalWrite::NotApplied(_)) => {
+                db::machine::lock_controller_state(&mut txn, &host, version).await
+            }
+            other => other,
+        };
+        match locked {
+            Ok(ConditionalWrite::Applied(())) => {}
+            Ok(ConditionalWrite::NotApplied(_)) => {
+                return Err(CarbideError::FailedPrecondition(
+                    "NIC firmware operation changed before delivery".into(),
+                ));
+            }
+            Err(error) if error.is_lock_not_available() => {
+                txn.rollback().await?;
+                return Ok(fac::Action::noop());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if db::hardware_dispatch::has_pending(&mut txn, host).await? {
+            return Ok(fac::Action::noop());
+        }
+        if !permitted && !restoring {
+            return Ok(if submit {
+                device_action(&target.pci_name, observe())
+            } else {
+                fac::Action::noop()
+            });
+        }
+        if initial_mutation
+            && let Some(wait) =
+                initial::defer_mutation(&mut txn, host, operation, target, previous_contact).await?
+        {
+            return Ok(wait);
+        }
+        if submit {
+            db::nic_firmware::baseline::update_with_inventory(
+                &mut txn,
+                host,
+                |baseline, observation| {
+                    let devices = observation.map_or(&[][..], |obs| obs.devices.as_slice());
+                    // Scout guards both the PCI function and selector. Preserve
+                    // submission evidence only for inventory at this target.
+                    let at_target = target.selector.device_index(devices).is_ok_and(|i| {
+                        normalize_pci_address(&devices[i].pci_name)
+                            == normalize_pci_address(&target.pci_name)
+                    });
+                    baseline.record_submission(
+                        &operation.operation_id,
+                        &target.selector,
+                        &target.resolution.entry.firmware,
+                        if at_target { devices } else { &[] },
+                    );
+                    // A legacy write may have erased the sole-submitter attribution
+                    // above. Retain this handout separately before replying to Scout.
+                    if let Some(InitialNicFirmwareStage::Requalifying { submitted, .. }) =
+                        &mut baseline.initial_preparation
+                        && !submitted.contains(&target.selector)
+                    {
+                        submitted.push(target.selector.clone());
+                    }
+                },
+            )
+            .await?;
+        }
+        txn.commit().await?;
+    }
+    Ok(device_action(&target.pci_name, command))
+}
+
+fn device_action(pci_name: &str, command: fac::mlx_device_action::Command) -> fac::Action {
+    fac::Action::MlxAction(fac::MlxAction {
         device_actions: vec![fac::MlxDeviceAction {
-            pci_name: target.pci_name.clone(),
+            pci_name: pci_name.to_owned(),
             command: Some(command),
         }],
-    }))
+    })
 }
 
 /// Observation repeats the same immutable inputs as submission. The
@@ -267,6 +375,7 @@ struct FirmwareLockdown {
     pci_name: String,
     expected_device: MlxDeviceSelector,
     device_info: Option<MlxDeviceInfo>,
+    status_report: bool,
     result: NicFirmwareLockdownResult,
 }
 
@@ -352,11 +461,11 @@ impl TryFrom<&pb::MlxObservation> for FirmwareLockdown {
                 ));
             }
         };
-        if (!matches!(result, NicFirmwareLockdownResult::Error { .. })
-            || matches!(
-                lockdown.result.as_ref(),
-                Some(AccessResult::StatusReport(_))
-            ))
+        let status_report = matches!(
+            lockdown.result.as_ref(),
+            Some(AccessResult::StatusReport(_))
+        );
+        if (!matches!(result, NicFirmwareLockdownResult::Error { .. }) || status_report)
             && device_info.is_none()
         {
             return Err(CarbideError::InvalidArgument(
@@ -368,9 +477,20 @@ impl TryFrom<&pb::MlxObservation> for FirmwareLockdown {
             pci_name: lockdown.pci_name.clone(),
             expected_device,
             device_info,
+            status_report,
             result,
         })
     }
+}
+
+/// Single-card MFT discovery can omit the zero PCI domain in independently
+/// observed device facts. The echoed action locator remains exact.
+fn observed_card_matches(
+    device: &MlxDeviceInfo,
+    pci_name: &str,
+    selector: &MlxDeviceSelector,
+) -> bool {
+    normalize_pci_address(&device.pci_name).as_deref() == Some(pci_name) && selector.matches(device)
 }
 
 impl FirmwareLockdown {
@@ -378,7 +498,7 @@ impl FirmwareLockdown {
     /// has consumed or superseded older evidence.
     /// Ignore it without overwriting the result awaiting the current iteration.
     fn apply(
-        self,
+        &self,
         operation: &mut NicFirmwareOperation,
         version: config_version::ConfigVersion,
     ) -> CarbideResult<bool> {
@@ -395,27 +515,29 @@ impl FirmwareLockdown {
             return Ok(false);
         }
         if self.device_info.as_ref().is_some_and(|device| {
-            device.pci_name != target.pci_name || !target.selector.matches(device)
+            !observed_card_matches(device, &target.pci_name, &target.selector)
         }) {
             return Err(CarbideError::InvalidArgument(
                 "NIC firmware lockdown result device identity contradicts its frozen target".into(),
             ));
         }
-        if !matches!(
-            (&self.result, operation.lockdown.step),
-            (
-                NicFirmwareLockdownResult::Status(_),
-                NicFirmwareLockdownStep::Observe
-            ) | (
-                NicFirmwareLockdownResult::Changed,
-                NicFirmwareLockdownStep::Change
-            ) | (NicFirmwareLockdownResult::Error { .. }, _)
-        ) {
+        if self.status_report && operation.lockdown.step != NicFirmwareLockdownStep::Observe
+            || !matches!(
+                (&self.result, operation.lockdown.step),
+                (
+                    NicFirmwareLockdownResult::Status(_),
+                    NicFirmwareLockdownStep::Observe
+                ) | (
+                    NicFirmwareLockdownResult::Changed,
+                    NicFirmwareLockdownStep::Change
+                ) | (NicFirmwareLockdownResult::Error { .. }, _)
+            )
+        {
             return Err(CarbideError::InvalidArgument(
                 "NIC firmware lockdown result does not match the requested step".into(),
             ));
         }
-        operation.lockdown.result = Some(self.result);
+        operation.lockdown.result = Some(self.result.clone());
         Ok(true)
     }
 }
@@ -565,14 +687,32 @@ pub(super) async fn persist(
                 kind: "machine",
                 id: host_id.to_string(),
             })?;
+        if let ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        } = machine.current_state() {
+            // Preflight has no accepted firmware operation to update. Only the
+            // requested lockdown status can apply; firmware receipts cannot
+            // complete this read-only check.
+            return initial::persist_status(api, &machine, preparation, &access_results).await;
+        }
         let ManagedHostState::NicFirmwareUpdating { mut operation } =
             machine.current_state().clone()
         else {
             return Ok(false);
         };
         let mut changed = false;
-        for result in access_results {
-            changed |= result.apply(&mut operation, machine.current_version())?;
+        let mut restored = None;
+        let mut receipt_changed = false;
+        for result in &access_results {
+            if result.apply(&mut operation, machine.current_version())? {
+                changed = true;
+                if matches!(operation.phase, NicFirmwarePhase::RestoringLockdown { .. })
+                    && !matches!(&result.result, NicFirmwareLockdownResult::Error { .. })
+                    && let Some(device) = &result.device_info
+                {
+                    restored = Some((&result.expected_device, device));
+                }
+            }
         }
         for update in updates {
             if let Some(target) = operation.current_target()
@@ -580,19 +720,23 @@ pub(super) async fn persist(
                 && update.phase_id == operation.operation_id
                 && update.pci_name == target.pci_name
                 && let Some(device) = &update.device_info
-                && (!target.selector.matches(device) || device.pci_name != target.pci_name)
+                && !observed_card_matches(device, &target.pci_name, &target.selector)
             {
                 return Err(CarbideError::InvalidArgument(
                     "firmware result device identity contradicts its frozen target".into(),
                 ));
             }
             changed |= match update.result {
-                FirmwareUpdateResult::Receipt(receipt) => operation.accept_receipt(
-                    &update.operation_id,
-                    &update.phase_id,
-                    &update.pci_name,
-                    receipt,
-                ),
+                FirmwareUpdateResult::Receipt(receipt) => {
+                    let accepted = operation.accept_receipt(
+                        &update.operation_id,
+                        &update.phase_id,
+                        &update.pci_name,
+                        receipt,
+                    );
+                    receipt_changed |= accepted;
+                    accepted
+                }
                 FirmwareUpdateResult::MissingReceipt(instance_id) => operation
                     .accept_missing_receipt(
                         &update.operation_id,
@@ -613,8 +757,55 @@ pub(super) async fn persist(
             return Ok(false);
         }
         let version = machine.current_version();
-        let state = ManagedHostState::NicFirmwareUpdating { operation };
+        let update_write = operation.current_target().and_then(|target| {
+            let receipt = target.receipt.as_ref()?;
+            let no_write = receipt.state
+                != carbide_libmlx_model::firmware::operation::FirmwareOperationState::Complete
+                && target.can_restore_lockdown(&operation.operation_id);
+            // A missing-receipt diagnostic can retain an older receipt. Only
+            // a newly accepted receipt changes the outstanding writes.
+            receipt_changed.then(|| {
+                (
+                    operation.operation_id.clone(),
+                    target.selector.clone(),
+                    target.resolution.entry.firmware.clone(),
+                    no_write,
+                )
+            })
+        });
         let mut txn = api.txn_begin().await?;
+        if let Some((selector, device)) = restored {
+            // Check the lockdown reply against the inventory that verified firmware.
+            // The frozen MAC alone can match another model at the same PCI slot.
+            if matches!(
+                db::machine::lock_controller_state(&mut txn, &host_id, version).await?,
+                ConditionalWrite::NotApplied(_)
+            ) {
+                return Err(CarbideError::FailedPrecondition(
+                    "machine changed before the firmware report could be stored".into(),
+                ));
+            }
+            if let Err(expected) = db::nic_firmware::baseline::update_with_inventory(
+                &mut txn,
+                host_id,
+                |baseline, inventory| {
+                    baseline.record_lockdown_identity(
+                        &operation.operation_id,
+                        selector,
+                        operation.lockdown.step,
+                        device,
+                        inventory.map_or(&[][..], |obs| obs.devices.as_slice()),
+                    )
+                },
+            )
+            .await?
+            {
+                operation.lockdown.result = Some(NicFirmwareLockdownResult::Error {
+                    diagnostic: format!("waiting for lockdown readback from {expected}, the card verified by post-flash inventory"),
+                });
+            }
+        }
+        let state = ManagedHostState::NicFirmwareUpdating { operation };
         match db::machine::try_update_controller_state(
             &mut txn,
             &host_id,
@@ -624,7 +815,19 @@ pub(super) async fn persist(
         )
         .await?
         {
-            ConditionalWrite::Applied(()) => txn.commit().await?,
+            ConditionalWrite::Applied(()) => {
+                if let Some((id, selector, firmware, no_write)) = update_write {
+                    db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+                        if no_write {
+                            baseline.confirm_no_write(&id, &selector);
+                        } else {
+                            baseline.record_receipt(&id, &selector, &firmware);
+                        }
+                    })
+                    .await?;
+                }
+                txn.commit().await?;
+            }
             ConditionalWrite::NotApplied(_) => {
                 return Err(CarbideError::FailedPrecondition(
                     "machine changed before the firmware report could be stored".into(),
@@ -800,6 +1003,29 @@ mod tests {
         );
     }
 
+    /// Scout can fail to read status. That status reply cannot answer a command to change the lock.
+    #[test]
+    fn unknown_status_cannot_answer_a_lock_change() {
+        let mut operation = model::test_support::nic_firmware::operation();
+        operation.phase = NicFirmwarePhase::Unlocking { target_index: 0 };
+        operation.lockdown.step = NicFirmwareLockdownStep::Change;
+        let mut result = access_observation(|_| {});
+        let Some(AccessResult::StatusReport(status)) =
+            &mut result.lockdown_result.as_mut().unwrap().result
+        else {
+            unreachable!()
+        };
+        status.status = pb::LockStatus::Unknown.into();
+        let mut result = FirmwareLockdown::try_from(&result).unwrap();
+        let version = config_version::ConfigVersion::initial();
+        result.version = version.to_string();
+        assert!(matches!(
+            result.apply(&mut operation, version),
+            Err(CarbideError::InvalidArgument(_))
+        ));
+        assert!(operation.lockdown.result.is_none());
+    }
+
     // These guards belong to applying current evidence, after decoding. A
     // stale locator or selector is ignored; contradictory identity or a reply
     // to another step is malformed and must leave the operation untouched.
@@ -825,8 +1051,8 @@ mod tests {
                 }
                 applied
             };
-            "matching evidence is accepted" {
-                (|_: &mut FirmwareLockdown| {}) as Edit => Yields(true),
+            "MFT may publish the zero PCI domain implicitly" {
+                (|result: &mut FirmwareLockdown| result.device_info.as_mut().unwrap().pci_name = "01:00.0".into()) as Edit => Yields(true),
             }
             "a current revision cannot correlate another locator or selector" {
                 (|result: &mut FirmwareLockdown| result.pci_name = "0000:02:00.0".into()) as Edit => Yields(false),

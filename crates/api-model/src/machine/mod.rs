@@ -494,6 +494,37 @@ impl ManagedHostStateSnapshot {
             .unwrap_or(true)
     }
 
+    /// Returns `true` if the instance boots from its DHCP option set in the current state.
+    pub fn instance_uses_tenant_dhcp_options(&self) -> bool {
+        // Reprovisioning runs on the tenant network and boots NICo's discovery image, so those
+        // states keep NICo's values.
+        self.instance.as_ref().is_some_and(|instance| {
+            instance.deleted.is_none()
+                && matches!(
+                    instance.config.os.variant,
+                    crate::os::OperatingSystemVariant::External(_)
+                )
+        }) && matches!(
+            &self.managed_state,
+            ManagedHostState::Assigned { instance_state } if !matches!(
+                instance_state,
+                InstanceState::HostPlatformConfiguration { .. }
+                    | InstanceState::WaitingForDpusToUp
+                    | InstanceState::BootingWithDiscoveryImage { .. }
+                    | InstanceState::DPUReprovision { .. }
+                    | InstanceState::HostReprovision { .. }
+                    | InstanceState::Failed { .. }
+            )
+        )
+    }
+
+    /// Returns `true` if the host's DPUs serve the instance's DHCP option set values.
+    pub fn use_tenant_dhcp_options(&self) -> bool {
+        // Tenant values ship in the same network config version that moves the host to the tenant
+        // network, so the DPU acknowledgment the controller waits for before rebooting covers them.
+        self.instance_uses_tenant_dhcp_options() && !self.use_admin_network()
+    }
+
     /// Returns the MAC address the host should boot from, if one can be
     /// determined from this snapshot.
     ///
@@ -1084,7 +1115,7 @@ pub struct Machine<ID: MachineIdSubtypeTrait> {
     /// Desired Astra plane maintenance keyed by logical interface name; absent on non-Astra machines.
     pub spx_multiplane: Option<MachineSpxMultiplane>,
 
-    /// When set by the API, the state controller transitions a Ready managed host into the
+    /// When set by the API, the state controller transitions an unassigned managed host into the
     /// decommissioning workflow and clears the marker in the same transaction.
     pub decommission_requested: bool,
 
@@ -2160,6 +2191,17 @@ impl ManagedHostState {
                 if *retry_count >= MAX_FIRMWARE_UPGRADE_RETRIES
         )
     }
+
+    /// Returns true if the current state of this managed host is such that it should be serving
+    /// tenant cloud-init instructions
+    pub fn should_serve_tenant_cloud_init(&self) -> bool {
+        matches!(
+            self,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready | InstanceState::WaitingForRebootToReady,
+            }
+        )
+    }
 }
 
 // Since order is derived, Enum members must be in initial to last state sequence.
@@ -2316,7 +2358,7 @@ pub enum NetworkConfigUpdateState {
     ReleaseOldResources,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum HostReprovisionState {
     // deprecated, kept for backwards compatibility with existing database entries: FORGE-7975
@@ -2389,19 +2431,24 @@ pub enum HostReprovisionState {
         /// Scout contact used to infer delivery; absent until delivery is recorded.
         #[serde(default)]
         delivered_at: Option<DateTime<Utc>>,
-        /// Serialized FirmwareUpgradeTask JSON for the scout
+        /// Serialized ScoutFirmwareUpgradeTask delivered to Scout. Its URLs may carry credentials.
+        #[debug(skip)]
         task_json: String,
         #[serde(default)]
         result: Option<Box<ScoutUpgradeResult>>,
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+/// Completion report saved by Core. Debug shows the exit status and omits free-form report text.
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ScoutUpgradeResult {
     pub success: bool,
     pub exit_code: i32,
+    #[debug(skip)]
     pub stdout: String,
+    #[debug(skip)]
     pub stderr: String,
+    #[debug(skip)]
     pub error: String,
 }
 
@@ -2672,6 +2719,13 @@ pub enum MachineState {
     Discovered {
         #[serde(default)]
         skip_reboot_wait: bool,
+    },
+    /// Check selected NIC firmware during initial host ingestion. Satisfied checks
+    /// continue to `Ready` or `BootConfiguring`; required updates wait for the
+    /// update manager to start `NicFirmwareUpdating`.
+    CheckingNicFirmware {
+        /// Selected cards and read-only observations retained while the check waits.
+        preparation: nic_firmware::initial::NicFirmwarePreparation,
     },
     /// Lockdown handling.
     WaitingForLockdown {
@@ -3175,7 +3229,11 @@ impl Display for DpuInitState {
 
 impl Display for MachineState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            // Keep the state label stable while diagnostics and selected targets change.
+            Self::CheckingNicFirmware { .. } => f.write_str("CheckingNicFirmware"),
+            _ => std::fmt::Debug::fmt(self, f),
+        }
     }
 }
 
@@ -3262,7 +3320,12 @@ impl Display for FailureCause {
 
 impl Display for FailureDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.source, self.cause)
+        write!(f, "{}/{}", self.source, self.cause)?;
+        // Failure details carry the explanation; lifecycle labels use the cause alone.
+        if let FailureCause::SpdmAttestationFailed { err } = &self.cause {
+            write!(f, ": {err}")?;
+        }
+        Ok(())
     }
 }
 
@@ -3685,6 +3748,14 @@ pub fn state_sla(
         }
         ManagedHostState::HostInit { machine_state } => match machine_state {
             MachineState::Init => StateSla::no_sla(),
+            MachineState::CheckingNicFirmware { preparation } => {
+                // A new inventory report or wait diagnostic still belongs to the original check.
+                let age = Utc::now()
+                    .signed_duration_since(preparation.requested_at)
+                    .to_std()
+                    .unwrap_or_default();
+                StateSla::with_sla(slas::HOST_INIT, age)
+            }
             _ => StateSla::with_sla(slas::HOST_INIT, time_in_state),
         },
         ManagedHostState::Ready => StateSla::no_sla(),
@@ -4228,6 +4299,59 @@ mod tests {
     use crate::test_support::machine_snapshot::{
         dpu_machine, dpu_machine_id, host_machine, managed_host_state_snapshot,
     };
+
+    /// Assigned hosts show the firmware target and reported outcome while Scout keeps its original task.
+    #[test]
+    fn queued_scout_state_identifies_the_task_and_outcome() {
+        let now = Utc::now();
+        let queued = HostReprovisionState::WaitingForScoutUpgrade {
+            upgrade_task_id: "task-17".into(),
+            firmware_type: FirmwareComponentType::Bmc,
+            final_version: "1.2.3".into(),
+            power_drains_needed: None,
+            started_at: now,
+            deadline: now + chrono::TimeDelta::hours(1),
+            delivered_at: Some(now),
+            task_json:
+                r#"{"script":{"url":"https://example.test/private-script?signature=secret"}}"#
+                    .into(),
+            result: Some(Box::new(ScoutUpgradeResult {
+                success: false,
+                exit_code: 17,
+                stdout: "stdout-marker".into(),
+                stderr: "stderr-marker".into(),
+                error: "error-marker".into(),
+            })),
+        };
+        let state = ManagedHostState::Assigned {
+            instance_state: InstanceState::HostReprovision {
+                reprovision_state: queued,
+            },
+        };
+
+        for rendered in [format!("{state:?}"), state.to_string()] {
+            for visible in ["task-17", "Bmc", "1.2.3", "success: false", "exit_code: 17"] {
+                assert!(
+                    rendered.contains(visible),
+                    "missing {visible} in {rendered}"
+                );
+            }
+            for hidden in [
+                "private-script",
+                "signature",
+                "stdout-marker",
+                "stderr-marker",
+                "error-marker",
+            ] {
+                assert!(!rendered.contains(hidden), "queued state printed {hidden}");
+            }
+        }
+
+        // The stored state must still deliver the task and preserve the original report.
+        let stored = serde_json::to_string(&state).unwrap();
+        let reopened: ManagedHostState = serde_json::from_str(&stored).unwrap();
+        assert_eq!(reopened, state);
+    }
 
     #[test]
     fn scout_upgrade_state_without_delivery_timestamp_remains_readable() {
@@ -6477,6 +6601,52 @@ mod tests {
         );
     }
 
+    /// A refreshed preparation keeps its discovery age and exposes only its phase in the label.
+    #[test]
+    fn checking_nic_firmware_reloads_under_host_init() {
+        let wire = serde_json::json!({
+            "state": "hostinit",
+            "machine_state": {
+                "state": "checkingnicfirmware",
+                "preparation": {
+                    "requested_at": "2020-01-01T00:00:00Z",
+                    "diagnostic": "waiting for fresh inventory", "targets": [], "observed_dispatch": null
+                }
+            }
+        });
+        let mut state: ManagedHostState = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), wire);
+        assert_eq!(state.to_string(), "HostInitializing/CheckingNicFirmware");
+
+        // A new state version cannot hide a check that is already past the host initialization SLA.
+        let sla = state_sla(
+            &crate::test_support::machine_snapshot::host_machine_id().into(),
+            &state,
+            &ConfigVersion::initial(),
+            &health_report_with_alerts(vec![]),
+            &slas::MachineSlaConfig::default(),
+        );
+        assert_eq!(sla.sla, Some(slas::HOST_INIT));
+        assert!(sla.time_in_state_above_sla);
+
+        // A newly requested check is not overdue merely because it uses this state.
+        let ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        } = &mut state
+        else {
+            panic!("decoded initial firmware check");
+        };
+        preparation.requested_at = chrono::Utc::now();
+        let fresh = state_sla(
+            &crate::test_support::machine_snapshot::host_machine_id().into(),
+            &state,
+            &ConfigVersion::initial(),
+            &health_report_with_alerts(vec![]),
+            &slas::MachineSlaConfig::default(),
+        );
+        assert!(!fresh.time_in_state_above_sla);
+    }
+
     /// Pin populated persisted progress and the labels consumed outside Rust.
     /// Active workflow age has no SLA; restored terminal failure breaches
     /// immediately. Individual calls have their own deadlines.
@@ -6933,23 +7103,45 @@ mod tests {
     }
 
     #[test]
-    fn dpf_error_deserialization() {
+    fn failure_details_preserve_lifecycle_labels() {
         let machine_id =
             MachineId::from_str("fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng")
                 .unwrap();
-        let state = ManagedHostState::Failed {
-            details: FailureDetails {
-                cause: FailureCause::DpfProvisioning {
-                    err: "This should be in display".to_string(),
-                },
-                failed_at: chrono::Utc::now(),
-                source: FailureSource::NoError,
-            },
-            machine_id,
-            retry_count: 1,
-        };
 
-        let output = state.to_string();
-        assert!(output.contains("This should be in display"));
+        // Detailed errors can expand without changing the labels used to identify states.
+        value_scenarios!(
+            run = |cause| {
+                let details = FailureDetails {
+                    cause,
+                    failed_at: Utc::now(),
+                    source: FailureSource::StateMachine,
+                };
+                let description = details.to_string();
+                let state = ManagedHostState::Failed {
+                    details,
+                    machine_id,
+                    retry_count: 1,
+                };
+                (description, state.to_string())
+            };
+            "DPF keeps its existing detailed state label" {
+                FailureCause::DpfProvisioning { err: "provisioning failed".into() } => (
+                    "StateMachine/DpfProvisioning provisioning failed".to_string(),
+                    "Failed/DpfProvisioning provisioning failed".to_string(),
+                ),
+            }
+            "SPDM details include the explanation while its state label stays short" {
+                FailureCause::SpdmAttestationFailed { err: "NRAS measurement mismatch".into() } => (
+                    "StateMachine/SpdmAttestationFailed: NRAS measurement mismatch".to_string(),
+                    "Failed/SpdmAttestationFailed".to_string(),
+                ),
+            }
+            "other failures keep their existing formatting" {
+                FailureCause::Discovery { err: "discovery failed".into() } => (
+                    "StateMachine/Discovery".to_string(),
+                    "Failed/Discovery".to_string(),
+                ),
+            }
+        );
     }
 }

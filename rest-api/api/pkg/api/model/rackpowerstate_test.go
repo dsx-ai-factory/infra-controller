@@ -295,7 +295,7 @@ func TestAPIRackPowerState_FromProto(t *testing.T) {
 		},
 	}
 
-	schema := testRackPowerSchema(t, "RackPowerState")
+	schema := testComponentSchema(t, "RackPowerState")
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			input := tc.input()
@@ -387,7 +387,7 @@ func TestAPIRackPowerSummary_FromProto(t *testing.T) {
 // TestAPIRackPowerSummaryState_FromProto checks each public spelling against
 // the published state schema, including the rack-only `Mixed` value.
 func TestAPIRackPowerSummaryState_FromProto(t *testing.T) {
-	schema := testRackPowerSchema(t, "RackPowerSummary/properties/state")
+	schema := testComponentSchema(t, "RackPowerSummary/properties/state")
 	cases := []struct {
 		name  string
 		input flowv1.RackPowerState
@@ -415,9 +415,10 @@ func TestAPIRackPowerSummaryState_FromProto(t *testing.T) {
 	}
 }
 
-// TestRackPowerState_UnmarshalJSON keeps required keys distinct from nullable values
-// at the generated SDK boundary, using one valid DTO as the positive control.
+// TestRackPowerState_UnmarshalJSON verifies that the OpenAPI schema still
+// requires nullable keys while lenient SDK decoding keeps omitted keys unset.
 func TestRackPowerState_UnmarshalJSON(t *testing.T) {
+	schema := testComponentSchema(t, "RackPowerState")
 	component := testTrayPowerState()
 	details := APIRackPowerState{}
 	details.FromProto(&flowv1.RackPowerDetails{
@@ -432,56 +433,95 @@ func TestRackPowerState_UnmarshalJSON(t *testing.T) {
 	})
 	encoded, err := json.Marshal(details)
 	require.NoError(t, err)
+	var validPayload map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &validPayload))
+	require.NoError(t, schema.Validate(validPayload))
 	var valid standard.RackPowerState
 	require.NoError(t, valid.UnmarshalJSON(encoded))
 	require.Len(t, valid.Components, 1)
+	_, idSet := valid.GetIdOk()
+	require.True(t, idSet)
+	_, tasksErrSet := valid.Operations.GetTasksErrorOk()
+	require.True(t, tasksErrSet)
+	_, actionsErrSet := valid.Components[0].Operations.GetActionsErrorOk()
+	require.True(t, actionsErrSet)
 
 	for _, tc := range []struct {
 		name   string
 		mutate func(map[string]any)
-		field  string
+		check  func(*testing.T, standard.RackPowerState)
 	}{
-		// A nullable root identity still needs its key to advertise API support.
-		{name: "missing nullable root identity", field: "id", mutate: func(fields map[string]any) { delete(fields, "id") }},
-		// Nested read errors also require an explicit null on successful reads.
-		{name: "missing nullable nested read error", field: "tasksError", mutate: func(fields map[string]any) {
-			delete(fields["operations"].(map[string]any), "tasksError")
-		}},
-		// Renamed component models must also require an explicit action-error key.
-		{name: "missing nullable component action error", field: "actionsError", mutate: func(fields map[string]any) {
-			member := fields["components"].([]any)[0].(map[string]any)
-			delete(member["operations"].(map[string]any), "actionsError")
-		}},
-		// A present null cannot stand in for the nonnullable member array.
-		{name: "null member array", field: "components", mutate: func(fields map[string]any) { fields["components"] = nil }},
+		// A nullable root identity still needs its key in OpenAPI; omitting it leaves the SDK wrapper unset.
+		{
+			name:   "missing nullable root identity",
+			mutate: func(fields map[string]any) { delete(fields, "id") },
+			check: func(t *testing.T, got standard.RackPowerState) {
+				_, set := got.GetIdOk()
+				assert.False(t, set)
+			},
+		},
+		// Nested read errors require an explicit null in OpenAPI; omitting the key leaves TasksError unset.
+		{
+			name: "missing nullable nested read error",
+			mutate: func(fields map[string]any) {
+				delete(fields["operations"].(map[string]any), "tasksError")
+			},
+			check: func(t *testing.T, got standard.RackPowerState) {
+				_, set := got.Operations.GetTasksErrorOk()
+				assert.False(t, set)
+			},
+		},
+		// Component operations require an explicit action-error key in OpenAPI; omitting it leaves ActionsError unset.
+		{
+			name: "missing nullable component action error",
+			mutate: func(fields map[string]any) {
+				member := fields["components"].([]any)[0].(map[string]any)
+				delete(member["operations"].(map[string]any), "actionsError")
+			},
+			check: func(t *testing.T, got standard.RackPowerState) {
+				require.Len(t, got.Components, 1)
+				_, set := got.Components[0].Operations.GetActionsErrorOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI rejects null for the non-nullable member array while lenient SDK decoding yields nil.
+		{
+			name:   "null member array",
+			mutate: func(fields map[string]any) { fields["components"] = nil },
+			check: func(t *testing.T, got standard.RackPowerState) {
+				assert.Nil(t, got.Components)
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var fields map[string]any
 			require.NoError(t, json.Unmarshal(encoded, &fields))
 			tc.mutate(fields)
+			require.Error(t, schema.Validate(fields))
 			invalid, err := json.Marshal(fields)
 			require.NoError(t, err)
 			var decoded standard.RackPowerState
 
 			err = decoded.UnmarshalJSON(invalid)
 
-			assert.ErrorContains(t, err, "required property "+tc.field)
+			require.NoError(t, err)
+			tc.check(t, decoded)
 		})
 	}
 }
 
-// testRackPowerSchema compiles the published contract once per conversion table,
-// so model expectations cannot silently drift from the OpenAPI state spellings.
-func testRackPowerSchema(t *testing.T, path string) *jsonschema.Schema {
+// testComponentSchema compiles the published contract once per conversion table,
+// so model expectations cannot silently drift from the OpenAPI component schemas.
+func testComponentSchema(t *testing.T, path string) *jsonschema.Schema {
 	t.Helper()
 	var document map[string]any
 	require.NoError(t, yaml.Unmarshal(openapi.Spec, &document))
 	compiler := jsonschema.NewCompiler()
 	compiler.DefaultDraft(jsonschema.Draft2020)
 	compiler.AssertFormat()
-	require.NoError(t, compiler.AddResource("rack-power-state.json", document))
+	require.NoError(t, compiler.AddResource("component.json", document))
 
-	schema, err := compiler.Compile("rack-power-state.json#/components/schemas/" + path)
+	schema, err := compiler.Compile("component.json#/components/schemas/" + path)
 
 	require.NoError(t, err)
 	return schema

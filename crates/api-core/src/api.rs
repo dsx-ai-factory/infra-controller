@@ -30,7 +30,7 @@ use ::rpc::protos::dns::{
 };
 use ::rpc::protos::{measured_boot as measured_boot_pb, mlx_device as mlx_device_pb};
 use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
-use bmc_runtime::{ConnectedBmc, DriverConnector};
+use bmc_runtime::{ConnectedBmc, DriverConnector, ExploredConnectError};
 use carbide_ib_fabric::ib::IBFabricManager;
 use carbide_machine_controller::dpf::DpfOperations;
 use carbide_machine_controller::io::MachineStateControllerIO;
@@ -78,7 +78,8 @@ use crate::{CarbideError, CarbideResult};
 pub(crate) struct RequestReceivedAt(pub(crate) tokio::time::Instant);
 
 /// Records request arrival before authorization and business admission. The
-/// listener installs this outermost; firmware reads consume the extension.
+/// listener installs this outermost; firmware reads and force-delete preparation
+/// consume the extension.
 fn record_grpc_receipt<B>(mut request: axum::extract::Request<B>) -> axum::extract::Request<B> {
     request
         .extensions_mut()
@@ -87,7 +88,7 @@ fn record_grpc_receipt<B>(mut request: axum::extract::Request<B>) -> axum::extra
 }
 
 /// Builds the listener's receipt layer independently of admission configuration.
-/// Firmware reads consume its stamp even when admission is disabled.
+/// Opted-in handlers consume its stamp even when admission is disabled.
 pub(crate) fn grpc_receipt_layer<B>() -> tower::util::MapRequestLayer<
     impl Fn(axum::extract::Request<B>) -> axum::extract::Request<B> + Clone,
 > {
@@ -4600,8 +4601,15 @@ impl Api {
             .await
             .map_err(|error| match error {
                 BmcConnectError::Report(error) => error,
-                BmcConnectError::Libredfish(error) => CarbideError::internal(error.to_string()),
-                BmcConnectError::Drivers(error) => CarbideError::internal(error.to_string()),
+                BmcConnectError::Drivers(ExploredConnectError::Reference(error)) => {
+                    CarbideError::internal(error.to_string())
+                }
+                BmcConnectError::Libredfish(error) => {
+                    CarbideError::BmcConnection(error.to_string())
+                }
+                BmcConnectError::Drivers(ExploredConnectError::Connect(error)) => {
+                    CarbideError::BmcConnection(error.to_string())
+                }
             })
     }
 

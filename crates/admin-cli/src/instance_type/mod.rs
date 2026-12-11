@@ -33,7 +33,12 @@ pub(crate) enum Cmd {
     #[clap(about = "Create an instance type", visible_alias = "c")]
     Create(create::Args),
 
-    #[clap(about = "Show one or more instance types", visible_alias = "s")]
+    #[clap(
+        about = "Show one or more instance types",
+        long_about = "Show one or more instance types. In table output, --extended adds the Filters column when listing multiple instance types. A single result always includes Filters.",
+        visible_alias = "s"
+    )]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Show(show::Args),
 
     #[clap(about = "Delete an instance type", visible_alias = "d")]

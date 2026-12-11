@@ -11,8 +11,7 @@ nico-admin-cli-dpu-remediation-create - Create a remediation
 ```text
 nico-admin-cli dpu-remediation create <--script-filename>
 [--retries] [--meta-name] [--meta-description]
-[--label] [--extended] [--sort-by]
-[-h|--help]
+[--label] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -45,24 +44,6 @@ created Remediations. Completely optional.
 A label that will be added as metadata for the newly created
 Remediation. The labels key and value must be separated by a :
 character. E.g. DATACENTER:XYZ. Completely optional.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

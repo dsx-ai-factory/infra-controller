@@ -66,7 +66,7 @@ helm-prereqs/
 │   ├── nico-core-20k-hosts.yaml   # NICo Core values for the 1,112-rack (20,016-host) machine-a-tron fleet
 │   ├── machine-a-tron*.yaml     # machine-a-tron chart values: Override Mode and the scale profiles
 │   ├── nico-rest.yaml           # NICo REST deployment values (Keycloak config)
-│   ├── nico-site-agent.yaml     # Site-agent deployment values (DB config, gRPC settings)
+│   ├── nico-site-agent.yaml     # Site Agent deployment values (gRPC, Temporal, and bootstrap)
 │   └── metallb-config.yaml     # MetalLB IP pools, BGP peers, and advertisements
 ├── templates/                  # nico-prereqs Helm chart templates (PKI, ESO, PostgreSQL)
 ├── operators/                  # Raw manifests and operator values (local-path, MetalLB, Contour/Envoy, cert-manager, Vault, ESO)
@@ -82,9 +82,10 @@ config it edits.
 
 1. **Pick your IP plan.** Carve out two CIDR blocks reachable from the
    provisioning network: an *external* pool for `nico-api` and an *internal*
-   pool for `nico-dhcp`, `nico-dns`, `nico-pxe`, `nico-ntp`, `nico-ssh-console-rs`.
-   Reserve specific VIPs from those blocks for each service plus one per
-   `nico-ntp` / `nico-dns` replica.
+   pool for `nico-dhcp`, `nico-dns`, `nico-pxe`, and `nico-ssh-console-rs`.
+   Reserve VIPs for enabled external Services, including each `nico-dns` replica.
+   Reserve NTP VIPs only when using the bundled external NTP Services, with
+   addresses for each configured replica and address family.
    → `values/metallb-config.yaml` IPAddressPool blocks.
 2. **Wire MetalLB to your network.** Set per-node `BGPPeer` ASNs / addresses
    (BGP mode), or switch to `L2Advertisement` for non-BGP environments.
@@ -93,18 +94,29 @@ config it edits.
    `nico-api.siteConfig.nicoApiSiteConfig`: sitename, initial_domain_name,
    site_fabric_prefixes, deny_prefixes, pools, networks.
    → `values.yaml` and `values/nico-core.yaml`.
-4. **Pin per-service VIPs into nico-core.** Each chart's
-   `externalService.annotations.metallb.universe.tf/loadBalancerIPs` (or
-   `perPodAnnotations` for `nico-ntp` / `nico-dns`) must match a VIP from the
-   pools you carved out in step 1.
+4. **Pin per-service VIPs into nico-core.** For enabled external Services,
+   each chart's `externalService.annotations.metallb.universe.tf/loadBalancerIPs`
+   (or `perPodAnnotations` for `nico-ntp` / `nico-dns`) must use VIPs from the
+   pools in step 1. Assign NTP VIPs only when using the bundled external NTP
+   Services. Site NTP server addresses do not need MetalLB reservations.
    → `values/nico-core.yaml`.
 5. **Set the DHCP hook parameters.** Under `nico-dhcp.config.kea.hookParameters`,
    set `nameservers` to the VIP of Unbound or another recursive resolver that
    resolves site, infrastructure, and external names. Do not use a `nico-dns`
-   VIP; it serves authoritative zones only. Set `ntpServer` and
-   `provisioningServer` to their corresponding NTP and PXE Service VIPs from
-   step 4. Replace the chart placeholders with addresses reachable from the
-   DPU network.
+   VIP; it serves authoritative zones only. For the Kea DHCPv4 NTP fallback,
+   set `ntpServer` to comma-separated reachable IPv4 site NTP addresses or
+   the bundled NTP Service's IPv4 VIPs from step 4. Kea uses this list for
+   option 42 when `siteConfig.ntp_servers` is empty. If you use only site NTP
+   servers, set `nico-ntp.externalService.enabled: false` to skip the bundled
+   LoadBalancer Services, or set `nico-ntp.enabled: false` to skip the chart.
+   Reserve and assign NTP VIPs only when using the bundled external Services.
+   In step 6, point `carbide-ntp.forge` at reachable site NTP addresses or the
+   assigned bundled VIPs for each DPU-local DHCP fallback family you use:
+   A records for IPv4 and AAAA records for IPv6.
+   Set `provisioningServer` to the PXE Service VIP from step 4. Replace the
+   chart placeholders with addresses reachable from the DPU network.
+   Refer to [Configure NTP for DHCP Clients](../docs/provisioning/ip-and-network-configuration.md#configure-ntp-for-dhcp-clients)
+   for the separate Kea DHCPv6 and DPU-local DHCP settings.
    → `values/nico-core.yaml`.
 6. **Decide how the `.forge` compatibility zone is served.** Built-in unbound
    (enable in `values/nico-core.yaml`) or your external DNS. Required for
@@ -232,7 +244,7 @@ The tables below summarize the keys that must be set per site.
 |-----|---------|-------------|-------------|
 | `siteName` | `"TMP_SITE"` | **Yes** | Site identifier, injected into postgres pods as `TMP_SITE` |
 | `imagePullSecrets.ngcNicoPull` | `""` | No (auto) | Pull secret for NICo Core images. Set automatically by `setup.sh` from `REGISTRY_PULL_SECRET` when provided. |
-| `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR`, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
+| `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
 | `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates and, with `--skip-vault`, the Core, RMS, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` must exist before the Core release. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
 | `vault.nicoCliClientRole.enabled` | `true` | No | Create the Vault PKI role for short-lived NICo CLI client certificates. This only defines the certificate profile; issuance access must be granted separately. |
 | `vault.nicoCliClientRole.name` | `"nico-cli-client"` | No | Vault role name, and the certificate `SubjectOU` when `ou` is empty. |
@@ -351,9 +363,9 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 | `siteConfig.[networks.<underlay>]` | `[networks.RNO1-M04-D04-IPMITOR-01]` | **Yes** | One block per underlay data-plane L3 segment to create at startup, with `type = "underlay"` and the same field requirements. Rename the block to match your site segment name. Add additional blocks for each underlay segment. |
 | `nico-api / nico-dhcp / nico-pxe / nico-ssh-console-rs .externalService.annotations.metallb.universe.tf/loadBalancerIPs` | example IPs | **Yes** | Single MetalLB VIP per service. Must be inside the matching IPAddressPool from `metallb-config.yaml` (external pool for `nico-api`, internal pool for the rest). |
 | `nico-dns.externalService.perPodAnnotations` | 2-element example list | **Yes** | Each list entry supplies annotations for one replica's UDP and TCP Services. Use VIPs from matching MetalLB pools. Refer to [`nico-dns` External Services](../docs/configuration/dns.md#nico-dns-external-services) for IPv6-only and dual-stack values, defaults, and primary-family restrictions. |
-| `nico-ntp.externalService.perPodAnnotations` | 3-element example list | **Yes** | `nico-ntp` is a StatefulSet — one MetalLB VIP per replica (3 by default). List entry `[0]` goes on the LB Service for pod `nico-ntp-0`, `[1]` on `nico-ntp-1`, etc. These VIPs are what DPUs sync clocks against. |
+| `nico-ntp.externalService.perPodAnnotations` | 3-element example list | When using bundled external NTP Services | Assign MetalLB VIPs to each configured replica (three by default). List entry `[0]` applies to the LoadBalancer Service for pod `nico-ntp-0`. For IPv6-only or dual-stack Services, refer to `ipFamilyPolicy` and `ipFamilies` in the [NTP chart values](../helm/charts/nico-ntp/values.yaml). On an IPv4-default cluster, the default Service has an IPv4 VIP; dual-stack Services can have one VIP in each family. |
 | `nico-dhcp.config.kea.hookParameters.nameservers` | `"REPLACE_WITH_NICO_DNS_VIP"` (chart default) | **Yes** | Comma-separated IPv4 addresses advertised to DHCP clients as DNS resolvers in option 6. The placeholder name and chart comment refer to `nico-dns`, but this setting requires a recursive resolver. Set it to the VIP of Unbound or another recursive resolver that can resolve site, infrastructure, and external names. Do not use a `nico-dns` VIP, which serves authoritative zones only. |
-| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | **Yes** | Comma-separated IPs advertised to DHCP clients as their NTP servers. Must include one `nico-ntp.externalService.perPodAnnotations` VIP per configured replica. |
+| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | When Kea serves DHCPv4 and `siteConfig.ntp_servers` is empty | Comma-separated reachable IPv4 NTP addresses for option 42. Use site NTP servers or one assigned IPv4 VIP per bundled external replica. Clients must be able to reach the addresses on UDP port 123. When `siteConfig.ntp_servers` supplies IPv4 NTP addresses, you can set `ntpServer: ""`. |
 | `nico-dhcp.config.kea.hookParameters.provisioningServer` | `"REPLACE_WITH_NICO_PXE_VIP"` (chart default) | **Yes** | IP advertised as the PXE / provisioning server. Must be the `nico-pxe` VIP. |
 | `nico-api.extraVolumes` / `nico-api.extraVolumeMounts` | omitted | No | Extra Pod volumes and `nico-api` container mounts, such as the Secret holding the KMIP client TLS material. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
 
@@ -367,14 +379,14 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 
 ### `values/nico-site-agent.yaml`
 
+The Site Agent requires no direct PostgreSQL connection or database credentials.
+
 | Key | Default | Must change? | Description |
 |-----|---------|-------------|-------------|
-| `envConfig.DB_ADDR` | `"nico-pg-cluster.postgres.svc.cluster.local"` | For prod | PostgreSQL host address |
-| `envConfig.DB_DATABASE` | `"nico_rest"` | For prod | Database name |
 | `envConfig.DEV_MODE` | `"true"` | For prod | Set to `"false"` in production |
-| `envConfig.NICO_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
-| `CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
-| `TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
+| `envConfig.CORE_GRPC_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
+| `envConfig.CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
+| `envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
 
 ### `values/metallb-config.yaml`
 
@@ -645,16 +657,23 @@ With `--skip-vault`:
   `vault` namespace; without that Secret it prints
   `nico-vault-token is absent, so the sync reads vaultroottoken in the vault namespace`
   and reads it. A
-  consumer is a Deployment in `nico-system` whose environment has `VAULT_ADDR`
+  consumer is a Deployment in `nico-system` that references Vault
   (a renamed Core such as `nico-api.nameOverride: carbide-api` counts too), or
   a cert-manager `Certificate` in any namespace whose `issuerRef.name` is
   `vault-nico-issuer`, whether it belongs to Core, RMS, Flow, the site-agent,
-  or anything else; an absent Certificate CRD counts as no Certificates. Setup
+  or anything else; an absent Certificate CRD counts as no Certificates. A
+  Deployment references Vault when a container or init container has an
+  environment variable named `VAULT_ADDR`, or when its pod references the
+  `nico-vault-token` or `nico-vault-approle-tokens` Secret or the
+  `vault-cluster-info` ConfigMap through `env[].valueFrom`, `envFrom`, or a
+  `secret`, `configMap`, or `projected` volume. Setup
   prints `These still reference Vault:`, the consumers as
-  `deployment/nico-system/<name> (VAULT_ADDR)` and
+  `deployment/nico-system/<name> (VAULT_ADDR)`, or, for a Deployment without
+  `VAULT_ADDR`, with the Secrets and ConfigMap it references, as in
+  `deployment/nico-system/<name> (secret/nico-vault-token)`, and
   `certificate/<namespace>/<name> (vault-nico-issuer)` lines, and
   `Keeping the Vault resources in nico-prereqs (the Vault ConfigMap and token Secrets, and the cert-manager Vault-auth ServiceAccount and token that vault-nico-issuer renews through) until no consumer references Vault.`
-  A `kubectl` failure during that probe stops setup before phase 5 with
+  A `kubectl` failure during that probe, or a missing `jq`, stops setup before phase 5 with
   `Error: could not inspect the Vault consumers (Deployments in nico-system and cert-manager Certificates) to decide whether the Vault resources can go; fix cluster access and rerun`
   instead of being read as "no consumers". Whether the resources are removed
   is decided at the end of the run; refer to the last bullet below and to
@@ -874,10 +893,10 @@ under the default `nico-api.credentials.bmcSiteWideRootSource: local_first`.
 Set each password to the value in use, or leave `siteCredentials` disabled and
 keep the credentials where they are.
 
-The DPF bootstrap is unchanged: `NICO_DPF_BMC_ROOT_PASSWORD` still seeds the
-watched version-0 Secret, with the same rules as on a Vault site. Refer to
-[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147) for the
-status of DPF credential rotation support.
+On a Vault-free site, `NICO_DPF_BMC_ROOT_PASSWORD` seeds the watched version-0
+Secret using the same rules as on a Vault-backed site. See
+[DPF BMC credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+for per-DPU Secrets and shared credential retention.
 
 ### Admin CLI credential without Vault
 
@@ -910,14 +929,16 @@ The health check detects the NICo namespace from the
 - **Is NICo integrated with Vault?** Yes when any Deployment in the NICo
   namespace references `VAULT_ADDR` in its environment, which the nico-api
   chart renders only while `nico-api.vault.enabled` is `true`, under whatever
-  name the Core Deployment has, or when any cert-manager `Certificate` in any
+  name the Core Deployment has, or references the Vault Secrets or ConfigMap
+  as described for the installer, or when any cert-manager `Certificate` in any
   namespace is issued by `vault-nico-issuer`, the same consumer rule the
   installer applies. The check looks at Deployments first, then Certificates,
   and consults the `vault-cluster-info` ConfigMap, which `nico-prereqs`
   renders only while `vault.enabled` is `true`, only when no Deployment exists
   or the Deployment list failed, as before Core is installed. When the
-  Deployments cannot be listed, it warns
-  `could not list the Deployments in <namespace>; Vault integration is decided from Certificates and vault-cluster-info alone`;
+  Deployments cannot be inspected, because `kubectl` failed or `jq` is not
+  installed, it warns
+  `could not inspect the Deployments in <namespace> (kubectl failed or jq is not installed); Vault integration is decided from Certificates and vault-cluster-info alone`;
   when the Certificates cannot be listed, it warns
   `could not list cert-manager Certificates; Vault integration is decided without them`,
   while a missing Certificate CRD counts as no Certificates. When NICo is
@@ -945,7 +966,9 @@ while Flow or site-agent Certificates are still issued by `vault-nico-issuer`,
 stays integrated and gets no such warning. A site that is integrated but has
 lost its StatefulSet fails with
 `statefulset/vault: not found, but NICo is configured to use Vault (<evidence>)`,
-where the evidence is `deployment/<name> references VAULT_ADDR` for the first
+where the evidence is `deployment/<name> references VAULT_ADDR`, or
+`deployment/<name> references secret/nico-vault-token` with the Secrets and
+ConfigMap it references, for the first
 Deployment found, `certificate/<namespace>/<name> is issued by vault-nico-issuer`
 for the first such Certificate, or, when no Deployment exists or the
 Deployment list failed, `vault-cluster-info exists in <namespace>`.
@@ -1029,7 +1052,8 @@ Three things differ from a fresh install:
 
 - Phase 5 keeps the release's Vault resources while any consumer still
   references Vault: a Deployment in `nico-system` whose environment has
-  `VAULT_ADDR`, or a cert-manager `Certificate` in any namespace issued by
+  `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a
+  cert-manager `Certificate` in any namespace issued by
   `vault-nico-issuer`, which covers Core, RMS, Flow, and the site-agent. Those
   consumers keep working during the run, and their certificates keep renewing
   while Vault stays unsealed.
@@ -1088,10 +1112,9 @@ Three things differ from a fresh install:
   that message covers live rows only, and restoring a Postgres backup taken
   before the re-wrap still needs the Transit key. Third,
   nothing outside the installer's releases may still use this Vault. The
-  consumer probe sees only Deployments in `nico-system` whose container
-  environment names `VAULT_ADDR`, as the chart renders it, and cert-manager
-  Certificates; a workload that consumes the Vault Secrets through `envFrom`
-  or a volume mount is invisible to it; a REST `powershelf-manager` or
+  consumer probe sees only Deployments in `nico-system` and cert-manager
+  Certificates; a StatefulSet, DaemonSet, Job, or CronJob that consumes the
+  Vault Secrets or ConfigMap is invisible to it; a REST `powershelf-manager` or
   `nvswitch-manager` deployed
   outside the installer with its persistent credential store on this Vault
   (`VAULT_ADDR` and `VAULT_TOKEN`), or any other client, loses access to its
@@ -1248,7 +1271,7 @@ NICo Core                  (../helm - nico-core.yaml values)
   ├── nico-bmc-proxy        (Deployment - authenticating Redfish proxy)
   ├── nico-dhcp             (Deployment - Kea DHCP, advertises hook params to DPUs)
   ├── nico-dns              (StatefulSet - authoritative DNS, per-pod LB VIPs)
-  ├── nico-hardware-health  (Deployment - hardware health collector)
+  ├── nico-hardware-health  (Deployment, or StatefulSet with shards - hardware health collector)
   ├── nico-ntp              (StatefulSet - chrony, per-pod LB VIPs, on by default)
   ├── nico-pxe              (Deployment - HTTP PXE boot)
   ├── nico-ssh-console-rs   (Deployment - SSH console proxy)
@@ -1666,17 +1689,9 @@ higher precedence, `bmc_site_wide_root` is authoritative over the same
 unversioned entry in Vault or Postgres. API add/delete operations for version 0
 are rejected in this mode, and a Vault import excludes that path. Use
 coordinated BMC rotation to advance to version 1 or later in the persistent
-backend. Do not stage that rotation while DPF manages any DPU. New DPUDevices
-use per-DPU credential Secrets, while existing DPUDevices can retain a
-reference to the shared `bmc-shared-password` Secret. Devices that still use
-the shared Secret can lose BMC access if that Secret changes before their
-passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support. NICo creates the shared Secret only when it is
-absent and does not change an existing one. During a rolling update, a Core
-replica older than NICo 2.5
-([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
-still overwrite the Secret with a newly staged target password.
+backend. On DPF sites, follow the
+[shared credential rotation procedure](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,
 for this credential. See
 [Credential Sources](../docs/configuration/credential-sources.md) for precedence
@@ -1689,7 +1704,8 @@ Registration that uses the shared password waits for
 `dpf-operator-system/bmc-shared-password`. On a transient rotation-target read
 failure, a present local v0 permits startup and retry. NICo creates the shared
 Secret once and keeps its value. If the local v0 entry is lost, restore the
-original value.
+original value. For rotation, follow the
+[DPF shared credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret).
 
 Each `setup.sh` run removes the obsolete `dpf-set-bmc-root` Job and its
 `dpf-bmc-root-pw` and `dpf-admincli-cert` Secrets before installing DPF. This
@@ -1698,6 +1714,10 @@ before its exit handler ran.
 
 Teardown is part of `clean.sh` (step 1b); `health-check.sh` gains a DPF
 section automatically when the stack is present.
+
+With `--skip-dpf`, setup preserves an explicit `dpf.enabled` value in the Core site or custom base configuration. When neither sets the value, setup adds `enabled = false` to the Helm-managed site configuration or, if the site ConfigMap is external, to a nonempty custom base. It retains other DPF settings. Preflight validates the rendering before the deployment phases. It requires Python 3.11 or later, or the `tomli` package, in the Python environment that provides PyYAML.
+
+With `siteConfig.enabled: false`, you [manage the mounted site ConfigMap externally](../docs/configuration/secrets-storage.md). The mounted site TOML takes precedence over the base. With an external ConfigMap and no custom base, setup leaves the values as supplied, and Core defaults to `true` if the site TOML omits `dpf.enabled`. On a site without DPF, verify that the effective `dpf.enabled` is `false`.
 
 ### DPF images and registries
 
@@ -1857,8 +1877,8 @@ handful of legacy hostnames in the `.forge` zone:
 |---|---|---|---|
 | `carbide-api.forge` | 443 | DPU agents, CLI, PXE, DHCP — gRPC/TLS to NICo API | `nico-api` external VIP |
 | `carbide-pxe.forge` | 80 | DPU agents (hardcoded in agent binary) — HTTP boot artifacts | `nico-pxe` VIP |
-| `carbide-static-pxe.forge` | 80 | Host PXE loader (hardcoded in boot images) | `nico-pxe` VIP |
-| `carbide-ntp.forge` | 123 | DPU agents (hardcoded in agent binary) — NTP/UDP | `nico-ntp` VIPs (one per replica) |
+| `carbide-static-pxe.forge` | 80 | Scout loader and update checker fallback; refer to [Static Boot Asset Server](../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) | `nico-pxe` VIP |
+| `carbide-ntp.forge` | 123 | DPU-local DHCP NTP fallback | Reachable site NTP addresses or assigned bundled NTP VIPs: A records for IPv4 and AAAA records for IPv6, for each fallback family in use |
 | `unbound.forge` | 53 | DPUs (distributed via DHCP option 6) — DNS | unbound VIP |
 | `otel-receiver.forge` | 443 | otel-collector sidecars — gRPC/TLS | otel receiver VIP |
 | `socks.forge` | 1888 | DPU extension services (hardcoded in agent binary) | socks VIP |
@@ -1872,9 +1892,12 @@ responsible for resolving them. Two ways to do that:
 
 1. In `values/nico-core.yaml`, enable the `unbound` block and uncomment the
    `localData:` example. Each entry takes a `name` and an `addresses` list —
-   fill the addresses with the VIPs you've already assigned to the
-   corresponding service above (those live in the same file under each
-   chart's `externalService.annotations.metallb.universe.tf/loadBalancerIPs`).
+   use the assigned bundled service VIPs for those services. For
+   `carbide-ntp.forge`, use reachable site NTP addresses or assigned bundled
+   NTP VIPs for each DPU-local fallback family in use. IPv4 addresses render
+   as A records and IPv6 addresses as AAAA records. Bundled service VIPs
+   must match their `loadBalancerIPs` annotations; site NTP addresses need
+   not match an annotation.
 2. Assign an IPv4 MetalLB VIP to unbound itself and advertise it through
    DHCP option 6. Add it as another `externalService` entry the same way.
    IPv6 resolver addresses use DHCPv6 option 23 instead. For IPv6-only or
@@ -1889,12 +1912,17 @@ responsible for resolving them. Two ways to do that:
 ### Option B — external DNS
 
 If your site already has DNS infrastructure for the OOB management network,
-serve the `.forge` zone there. Point each hostname at the corresponding
-MetalLB VIP in `values/nico-core.yaml`. The cluster has no opinion on which
-DNS server provides the records; only that the DPUs can resolve them.
+serve the `.forge` zone there. Point service hostnames at their assigned
+bundled VIPs in `values/nico-core.yaml`. For `carbide-ntp.forge`, use reachable
+site NTP addresses or assigned bundled NTP VIPs: A records for the DPU-local
+IPv4 fallback and AAAA records for the DPU-local IPv6 fallback, for each
+family in use. The cluster has no opinion on which DNS server provides the
+records; only that the DPUs can resolve them.
 
-Without one of these in place, DPU bring-up will hang on PXE / NTP / API
-lookups even though every cluster-side helm chart shows healthy.
+The stock DPU agent resolves `carbide-pxe.forge` at startup. Its default API
+hostname is `carbide-api.forge`. If the `carbide-ntp.forge` lookup fails,
+the agent logs the error and continues startup. Its local DHCP server then has no NTP
+addresses from DNS. It can still advertise IPv4 addresses from `siteConfig.ntp_servers`.
 
 ### TLS cert SAN coverage (paired with the DNS records above)
 

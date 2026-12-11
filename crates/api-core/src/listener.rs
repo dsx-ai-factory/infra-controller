@@ -540,20 +540,12 @@ pub(crate) async fn start(
         tracing::info!("API admission control disabled");
     }
 
-    let grpc_router = axum::Router::new().route_service(
-        ::rpc::service_path!("{*rpc}"),
-        rpc::forge_server::ForgeServer::from_arc(api_service.clone()),
-    );
-    let grpc_router = match admission_control.as_ref() {
-        Some(control) => grpc_router.layer(axum::middleware::from_fn_with_state(
-            Arc::clone(control),
-            enforce_grpc,
-        )),
-        None => grpc_router,
-    };
     let router = axum::Router::new()
         .route("/", axum::routing::get(root_url))
-        .merge(grpc_router)
+        .merge(forge_router(
+            api_service.clone(),
+            admission_control.as_ref(),
+        ))
         .merge(crate::handlers::nic_firmware_artifact::router(
             api_service.database_connection.clone(),
             firmware_artifact_cache,
@@ -855,6 +847,26 @@ async fn root_url() -> &'static str {
     ROOT_CONTENTS
 }
 
+fn forge_router(
+    api_service: Arc<Api>,
+    admission_control: Option<&Arc<ApiAdmissionControl>>,
+) -> axum::Router {
+    let grpc_router = axum::Router::new().route_service(
+        ::rpc::service_path!("{*rpc}"),
+        rpc::forge_server::ForgeServer::from_arc(api_service),
+    );
+    let grpc_router = match admission_control {
+        Some(control) => grpc_router.layer(axum::middleware::from_fn_with_state(
+            Arc::clone(control),
+            enforce_grpc,
+        )),
+        None => grpc_router,
+    };
+    grpc_router.layer(tower::util::MapResponseLayer::new(
+        crate::errors::limit_operator_text,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -873,6 +885,86 @@ mod tests {
         ApiTlsConfig, ConnectionFailReason, Instrumentation, TcpAcceptFailed, TlsAcceptError,
         TlsCertsRefreshed, accept_tls_connection, get_tls_acceptor,
     };
+
+    /// The generated Forge dispatcher runs on Core's worker stack. Keep both
+    /// router tests on that same stack while SQLx creates their isolated databases.
+    fn run_router_test<F: std::future::Future<Output = ()> + Send + 'static>(
+        name: &'static str,
+        test: fn(sqlx::PgPool) -> F,
+    ) {
+        let args = sqlx::testing::TestArgs::new(name);
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || sqlx_testing::TestFn::run_test(test, args))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn forge_router_preserves_the_status_when_operator_text_does_not_fit() {
+        run_router_test(
+            concat!(
+                module_path!(),
+                "::forge_router_preserves_the_status_when_operator_text_does_not_fit"
+            ),
+            check_operator_text_on_forge_router,
+        );
+    }
+
+    async fn check_operator_text_on_forge_router(pool: sqlx::PgPool) {
+        use ::rpc::forge::GetTenantNicFirmwareConfigRequest;
+        use ::rpc::forge::forge_client::ForgeClient;
+
+        let env = crate::tests::create_test_env(pool).await;
+        let mut client = ForgeClient::new(super::forge_router(env.api.clone(), None));
+        for (organization_id, expect_text) in [("é".repeat(600), true), ("é".repeat(700), false)]
+        {
+            let status = client
+                .get_tenant_nic_firmware_config(GetTenantNicFirmwareConfigRequest {
+                    tenant_organization_id: organization_id.clone(),
+                })
+                .await
+                .unwrap_err();
+            let message = format!("ID {organization_id} is not a valid tenant organization ID");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+            assert!(status.metadata().contains_key("nico-error-code"));
+            if expect_text {
+                assert_eq!(
+                    status.metadata().get("nico-error-text-encoding").unwrap(),
+                    "json"
+                );
+                let text = status
+                    .metadata()
+                    .get("nico-error-text")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<String>(text).unwrap(),
+                    format!("argument is invalid: {message}")
+                );
+            } else {
+                assert!(!status.metadata().contains_key("nico-error-text"));
+                assert!(!status.metadata().contains_key("nico-error-text-encoding"));
+            }
+        }
+    }
+
+    #[test]
+    fn force_delete_admission_timeout_preserves_the_commit_boundary() {
+        async fn check(pool: sqlx::PgPool) {
+            crate::tests::check_force_delete_admission_timeout(pool, super::forge_router).await;
+        }
+        run_router_test(
+            concat!(
+                module_path!(),
+                "::force_delete_admission_timeout_preserves_the_commit_boundary"
+            ),
+            check,
+        );
+    }
 
     const FAILURE_METRIC: &str = "carbide_api_tls_connection_fail_total";
     const TLS_CERT_REFRESH_METRIC: &str = "carbide_api_tls_cert_refreshes_total";

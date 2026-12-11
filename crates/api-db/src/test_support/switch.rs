@@ -105,7 +105,7 @@ async fn ensure_network_segments(txn: &mut PgConnection) -> Result<(), DatabaseE
 /// Reusing the same seed in the same database or transaction will collide with
 /// the deterministic BMC and NVOS MAC addresses and switch ID.
 pub async fn create_seeded_discovered(
-    txn: &mut PgConnection,
+    txn: &mut crate::Transaction<'_>,
     seed: u8,
     name: &str,
 ) -> Result<Switch, DatabaseError> {

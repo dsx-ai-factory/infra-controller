@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the InfiniBandInterfaceCreateRequest type satisfies the MappedNullable interface at compile time
@@ -23,25 +25,30 @@ var _ MappedNullable = &InfiniBandInterfaceCreateRequest{}
 // InfiniBandInterfaceCreateRequest Request data to create an InfiniBand Interface for an Instance by associating it with an InfiniBand Partition
 type InfiniBandInterfaceCreateRequest struct {
 	// ID of the Partition the Interface should attach to
-	PartitionId *string `json:"partitionId,omitempty"`
+	PartitionId string `json:"partitionId"`
 	// Name of the InfiniBand device to use
-	Device *string `json:"device,omitempty"`
+	Device string `json:"device"`
 	// Name of the InfiniBand device vendor, optional
 	Vendor NullableString `json:"vendor,omitempty"`
 	// Index of the device, used to identify which interface card to attache the Partition to
 	DeviceInstance *int32 `json:"deviceInstance,omitempty"`
 	// Specifies whether this Partition should be attached to the Instance over physical interface
-	IsPhysical *bool `json:"isPhysical,omitempty"`
+	IsPhysical bool `json:"isPhysical"`
 	// Must be specified if isPhysical is false
 	VirtualFunctionId NullableInt32 `json:"virtualFunctionId,omitempty"`
 }
+
+type _InfiniBandInterfaceCreateRequest InfiniBandInterfaceCreateRequest
 
 // NewInfiniBandInterfaceCreateRequest instantiates a new InfiniBandInterfaceCreateRequest object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewInfiniBandInterfaceCreateRequest() *InfiniBandInterfaceCreateRequest {
+func NewInfiniBandInterfaceCreateRequest(partitionId string, device string, isPhysical bool) *InfiniBandInterfaceCreateRequest {
 	this := InfiniBandInterfaceCreateRequest{}
+	this.PartitionId = partitionId
+	this.Device = device
+	this.IsPhysical = isPhysical
 	return &this
 }
 
@@ -53,68 +60,52 @@ func NewInfiniBandInterfaceCreateRequestWithDefaults() *InfiniBandInterfaceCreat
 	return &this
 }
 
-// GetPartitionId returns the PartitionId field value if set, zero value otherwise.
+// GetPartitionId returns the PartitionId field value
 func (o *InfiniBandInterfaceCreateRequest) GetPartitionId() string {
-	if o == nil || IsNil(o.PartitionId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.PartitionId
+
+	return o.PartitionId
 }
 
-// GetPartitionIdOk returns a tuple with the PartitionId field value if set, nil otherwise
+// GetPartitionIdOk returns a tuple with the PartitionId field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandInterfaceCreateRequest) GetPartitionIdOk() (*string, bool) {
-	if o == nil || IsNil(o.PartitionId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.PartitionId, true
+	return &o.PartitionId, true
 }
 
-// HasPartitionId returns a boolean if a field has been set.
-func (o *InfiniBandInterfaceCreateRequest) HasPartitionId() bool {
-	if o != nil && !IsNil(o.PartitionId) {
-		return true
-	}
-
-	return false
-}
-
-// SetPartitionId gets a reference to the given string and assigns it to the PartitionId field.
+// SetPartitionId sets field value
 func (o *InfiniBandInterfaceCreateRequest) SetPartitionId(v string) {
-	o.PartitionId = &v
+	o.PartitionId = v
 }
 
-// GetDevice returns the Device field value if set, zero value otherwise.
+// GetDevice returns the Device field value
 func (o *InfiniBandInterfaceCreateRequest) GetDevice() string {
-	if o == nil || IsNil(o.Device) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Device
+
+	return o.Device
 }
 
-// GetDeviceOk returns a tuple with the Device field value if set, nil otherwise
+// GetDeviceOk returns a tuple with the Device field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandInterfaceCreateRequest) GetDeviceOk() (*string, bool) {
-	if o == nil || IsNil(o.Device) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Device, true
+	return &o.Device, true
 }
 
-// HasDevice returns a boolean if a field has been set.
-func (o *InfiniBandInterfaceCreateRequest) HasDevice() bool {
-	if o != nil && !IsNil(o.Device) {
-		return true
-	}
-
-	return false
-}
-
-// SetDevice gets a reference to the given string and assigns it to the Device field.
+// SetDevice sets field value
 func (o *InfiniBandInterfaceCreateRequest) SetDevice(v string) {
-	o.Device = &v
+	o.Device = v
 }
 
 // GetVendor returns the Vendor field value if set, zero value otherwise (both if not set or set to explicit null).
@@ -192,36 +183,28 @@ func (o *InfiniBandInterfaceCreateRequest) SetDeviceInstance(v int32) {
 	o.DeviceInstance = &v
 }
 
-// GetIsPhysical returns the IsPhysical field value if set, zero value otherwise.
+// GetIsPhysical returns the IsPhysical field value
 func (o *InfiniBandInterfaceCreateRequest) GetIsPhysical() bool {
-	if o == nil || IsNil(o.IsPhysical) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.IsPhysical
+
+	return o.IsPhysical
 }
 
-// GetIsPhysicalOk returns a tuple with the IsPhysical field value if set, nil otherwise
+// GetIsPhysicalOk returns a tuple with the IsPhysical field value
 // and a boolean to check if the value has been set.
 func (o *InfiniBandInterfaceCreateRequest) GetIsPhysicalOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsPhysical) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsPhysical, true
+	return &o.IsPhysical, true
 }
 
-// HasIsPhysical returns a boolean if a field has been set.
-func (o *InfiniBandInterfaceCreateRequest) HasIsPhysical() bool {
-	if o != nil && !IsNil(o.IsPhysical) {
-		return true
-	}
-
-	return false
-}
-
-// SetIsPhysical gets a reference to the given bool and assigns it to the IsPhysical field.
+// SetIsPhysical sets field value
 func (o *InfiniBandInterfaceCreateRequest) SetIsPhysical(v bool) {
-	o.IsPhysical = &v
+	o.IsPhysical = v
 }
 
 // GetVirtualFunctionId returns the VirtualFunctionId field value if set, zero value otherwise (both if not set or set to explicit null).
@@ -277,25 +260,66 @@ func (o InfiniBandInterfaceCreateRequest) MarshalJSON() ([]byte, error) {
 
 func (o InfiniBandInterfaceCreateRequest) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.PartitionId) {
-		toSerialize["partitionId"] = o.PartitionId
-	}
-	if !IsNil(o.Device) {
-		toSerialize["device"] = o.Device
-	}
+	toSerialize["partitionId"] = o.PartitionId
+	toSerialize["device"] = o.Device
 	if o.Vendor.IsSet() {
 		toSerialize["vendor"] = o.Vendor.Get()
 	}
 	if !IsNil(o.DeviceInstance) {
 		toSerialize["deviceInstance"] = o.DeviceInstance
 	}
-	if !IsNil(o.IsPhysical) {
-		toSerialize["isPhysical"] = o.IsPhysical
-	}
+	toSerialize["isPhysical"] = o.IsPhysical
 	if o.VirtualFunctionId.IsSet() {
 		toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
 	}
 	return toSerialize, nil
+}
+
+func (o *InfiniBandInterfaceCreateRequest) UnmarshalJSON(data []byte) (err error) {
+	varInfiniBandInterfaceCreateRequest := _InfiniBandInterfaceCreateRequest{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varInfiniBandInterfaceCreateRequest)
+
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandInterfaceCreateRequest(varInfiniBandInterfaceCreateRequest)
+
+	return err
+}
+
+func (o *InfiniBandInterfaceCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"partitionId",
+		"device",
+		"isPhysical",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InfiniBandInterfaceCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varInfiniBandInterfaceCreateRequest := _InfiniBandInterfaceCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfiniBandInterfaceCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandInterfaceCreateRequest(varInfiniBandInterfaceCreateRequest)
+	return nil
 }
 
 type NullableInfiniBandInterfaceCreateRequest struct {

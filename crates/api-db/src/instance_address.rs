@@ -65,6 +65,17 @@ pub async fn lock_table_for_allocation(txn: &mut PgConnection) -> Result<(), Dat
     Ok(())
 }
 
+/// Take the read lock needed by final deletion without waiting behind an address allocator.
+/// On lock contention the controller rolls back, freeing the routing lock for other readers.
+pub async fn lock_for_segment_deletion(txn: &mut PgConnection) -> DatabaseResult<()> {
+    let query = "LOCK TABLE instance_addresses IN ACCESS SHARE MODE NOWAIT";
+    sqlx::query(query)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
+}
+
 /// `find_all_by_address` returns every overlay allocation using `address`.
 /// An address is only unique inside its VPC, so callers without that context
 /// must handle every row rather than letting PostgreSQL pick one.
@@ -172,18 +183,13 @@ pub(super) async fn lock_addresses_for_instance(
 pub async fn delete(txn: &mut PgConnection, instance_id: InstanceId) -> Result<(), DatabaseError> {
     lock_addresses_for_instance(txn, instance_id).await?;
 
-    // The deleted rows name the segments whose subdomains lose records.
-    let query = "DELETE FROM instance_addresses WHERE instance_id=$1 RETURNING segment_id";
-    let segment_ids: Vec<NetworkSegmentId> = sqlx::query_scalar(query)
+    let query = "DELETE FROM instance_addresses WHERE instance_id=$1";
+    sqlx::query(query)
         .bind(instance_id)
-        .fetch_all(&mut *txn)
+        .execute(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    crate::dns::domain::bump_serial_for_segments(
-        txn,
-        &segment_ids.into_iter().unique().collect_vec(),
-    )
-    .await
+    Ok(())
 }
 
 /// `delete_addresses_for_instance` releases exact segment/address pairs from
@@ -209,26 +215,19 @@ pub async fn delete_addresses_for_instance(
         .iter()
         .map(|(_, address)| *address)
         .collect::<Vec<_>>();
-    // The deleted rows name the segments whose subdomains lose records; a
-    // retried release that matches nothing bumps nothing.
     let query = "DELETE FROM instance_addresses stored
         USING UNNEST($2::uuid[], $3::inet[]) AS released(segment_id, address)
         WHERE stored.instance_id = $1
           AND stored.segment_id = released.segment_id
-          AND stored.address = released.address
-        RETURNING stored.segment_id";
-    let released_segments: Vec<NetworkSegmentId> = sqlx::query_scalar(query)
+          AND stored.address = released.address";
+    sqlx::query(query)
         .bind(instance_id)
         .bind(segment_ids)
         .bind(released_addresses)
-        .fetch_all(&mut *txn)
+        .execute(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    crate::dns::domain::bump_serial_for_segments(
-        txn,
-        &released_segments.into_iter().unique().collect_vec(),
-    )
-    .await
+    Ok(())
 }
 
 fn interface_vpc_id(iface: &InstanceInterfaceConfig, segments: &[NetworkSegment]) -> Option<VpcId> {
@@ -457,7 +456,6 @@ pub async fn insert_service_address(
         }],
     )
     .await?;
-    crate::dns::domain::bump_serial_for_segments(txn, &[segment_id]).await?;
     Ok(address)
 }
 
@@ -717,9 +715,6 @@ pub async fn allocate(
 
     // Persist every accumulated address with one INSERT, still under the lock.
     insert_instance_addresses(inner_txn.as_pgconn(), &rows).await?;
-    // New names appeared in the segments' subdomains.
-    let segment_ids = rows.iter().map(|row| row.segment_id).unique().collect_vec();
-    crate::dns::domain::bump_serial_for_segments(inner_txn.as_pgconn(), &segment_ids).await?;
 
     inner_txn.commit().await?;
 
@@ -953,15 +948,30 @@ impl AssignIpsFrom<OverlayAddressAllocation> for InstanceInterfaceConfig {
     }
 }
 
+/// Select an SVI without overlapping the segment's stored instance prefixes.
+/// HostInband uses this allocator but shares the physical address namespace,
+/// so it must also skip parked physical addresses. Tenant VPCs remain independent.
 pub async fn allocate_svi_ip(
     // Note: This is a crate::Transaction, not a PgConnection, because we will be doing table locking,
     // which must happen in a transaction.
     txn: &mut crate::Transaction<'_>,
     segment: &NetworkSegment,
 ) -> DatabaseResult<(NetworkPrefixId, IpAddr)> {
+    let mut busy_ips = Vec::new();
+    if segment.config.segment_type == NetworkSegmentType::HostInband {
+        for prefix in &segment.prefixes {
+            busy_ips.extend(
+                crate::machine_interface_address::parked_addresses_in_prefix(
+                    txn.as_mut(),
+                    prefix.prefix,
+                )
+                .await?,
+            );
+        }
+    }
     let dhcp_handler = UsedOverlayNetworkIpResolver {
         segment_id: segment.id,
-        busy_ips: vec![],
+        busy_ips,
     };
 
     // If either requested addresses are auto-generated, we lock the entire table.
@@ -1204,6 +1214,66 @@ mod tests {
                 "192.0.2.3/32".parse().unwrap(),
                 "2001:db8::3/128".parse().unwrap(),
             ])
+        );
+    }
+
+    /// HostInband must exclude both parked IPs and whole instance prefixes.
+    /// Replacing its resolver with the physical allocator would lose the latter.
+    #[crate::sqlx_test]
+    async fn host_inband_svi_preserves_instance_prefix_exclusions(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let (instance_id, _, vpc_id) = seed_fk_fixtures(txn.as_mut(), "host-inband-svi").await;
+        let mut definition = crate::test_support::network_segment::admin_segment(
+            "host-inband-svi",
+            "192.0.2.0/28",
+            "192.0.2.1",
+            2,
+        );
+        definition.segment_type = NetworkSegmentType::HostInband;
+        definition.vpc_id = Some(vpc_id);
+        let segment = crate::network_segment::persist(
+            definition,
+            &mut txn,
+            model::network_segment::NetworkSegmentControllerState::Ready,
+        )
+        .await
+        .unwrap();
+
+        // The instance owns the whole first /30, not just its visible .3 address.
+        insert_instance_addresses(
+            txn.as_mut(),
+            &[InstanceAddress {
+                instance_id,
+                segment_id: segment.id,
+                vpc_id,
+                address: "192.0.2.3".parse().unwrap(),
+                prefix: "192.0.2.0/30".parse().unwrap(),
+                hostname: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let parked = "192.0.2.4".parse().unwrap();
+        crate::machine_interface_address::insert_reserved(
+            txn.as_mut(),
+            "02:00:00:00:99:71".parse().unwrap(),
+            parked,
+            model::allocation_type::AllocationType::Static,
+        )
+        .await
+        .unwrap();
+        let reservations =
+            crate::machine_interface_address::find_reserved(txn.as_mut(), None, Some(parked))
+                .await
+                .unwrap();
+
+        let (_, address) = allocate_svi_ip(&mut txn, &segment).await.unwrap();
+        assert_eq!(address, "192.0.2.5".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            crate::machine_interface_address::find_reserved(txn.as_mut(), None, Some(parked),)
+                .await
+                .unwrap(),
+            reservations
         );
     }
 

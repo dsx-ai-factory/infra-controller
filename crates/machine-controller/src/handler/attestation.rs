@@ -16,15 +16,17 @@
  */
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
+use bmc_backend::BackendBmc;
+use bmc_platform::PlatformError;
+use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, SubsecRound, Utc};
 use config_version::ConfigVersion;
 use db::TransactionVending as _;
 use db::db_read::PgPoolReader;
 use itertools::Itertools;
-use libredfish::model::component_integrity::{ComponentIntegrities, ComponentIntegrity};
 use model::attestation::profile::{
     AttesterSelectionMode, ProfileResolution, SelectionOutcome, UnsatisfiedRequirement,
 };
@@ -38,6 +40,8 @@ use model::machine::{
     CleanupContext, CleanupState, FailureCause, FailureDetails, FailureSource, MachineState,
     ManagedHostState, ManagedHostStateSnapshot, StateMachineArea,
 };
+use nv_redfish::component_integrity::ComponentIntegrityType;
+use nv_redfish::schema::component_integrity::ComponentIntegrity;
 use regex::Regex;
 use sqlx::PgPool;
 use state_controller::state_handler::{
@@ -141,7 +145,7 @@ pub struct MachineAttesterSelection {
     /// for every lifecycle attempt.
     is_override: bool,
     /// Eligible components selected by the resolved profile or attester override.
-    pub attesters: Vec<ComponentIntegrity>,
+    pub attesters: Vec<Arc<ComponentIntegrity>>,
 }
 
 impl MachineAttesterSelection {
@@ -209,7 +213,7 @@ struct AttestationScheduled {
 pub async fn trigger_attestation(
     db_pool: &PgPool,
     instrumentation: &carbide_instrument::Instrumentation,
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     bmc_info: &BmcInfo,
     machine_id: &MachineId,
     redfish_timeout_duration: std::time::Duration,
@@ -380,12 +384,12 @@ fn parse_spdm_version(version: &str) -> Option<[u32; 3]> {
 /// an older version does not. A version that does not parse is admitted, since
 /// real BMCs report `unknown` here and dropping those would stop attesting
 /// hardware that works. The version is not persisted.
-fn eligible_attesters(integrities: &ComponentIntegrities) -> Vec<&ComponentIntegrity> {
-    integrities
-        .members
+fn eligible_attesters(components: &[Arc<ComponentIntegrity>]) -> Vec<&Arc<ComponentIntegrity>> {
+    components
         .iter()
         .filter(|component| {
-            component.component_integrity_enabled && component.component_integrity_type == "SPDM"
+            component.component_integrity_enabled == Some(true)
+                && component.component_integrity_type == ComponentIntegrityType::Spdm
         })
         .filter(|component| {
             let version = &component.component_integrity_type_version;
@@ -413,7 +417,7 @@ fn eligible_attesters(integrities: &ComponentIntegrities) -> Vec<&ComponentInteg
 }
 
 fn from_component_integrity(
-    integrity: ComponentIntegrity,
+    integrity: Arc<ComponentIntegrity>,
     machine_id: &MachineId,
     time_now: &DateTime<Utc>,
     bmc_info: &BmcInfo,
@@ -421,20 +425,30 @@ fn from_component_integrity(
 ) -> SpdmDeviceAttestation {
     let ca_certificate_link = integrity
         .spdm
-        .map(|x| x.identity_authentication)
-        .and_then(|x| x.responder_authentication.component_certificate)
-        .map(|x| x.odata_id);
+        .as_ref()
+        .and_then(|spdm| {
+            spdm.identity_authentication
+                .as_ref()
+                .and_then(Option::as_ref)
+        })
+        .and_then(|identity| {
+            identity
+                .responder_authentication
+                .as_ref()
+                .and_then(Option::as_ref)
+        })
+        .and_then(|responder| responder.component_certificate.as_ref())
+        .map(|certificate| certificate.id().to_string());
 
-    let evidence_target =
-        if let Some(Some(data)) = integrity.actions.map(|x| x.get_signed_measurements) {
-            Some(data.target)
-        } else {
-            None
-        };
+    let evidence_target = integrity
+        .actions
+        .as_ref()
+        .and_then(|actions| actions.spdm_get_signed_measurements.as_ref())
+        .map(|action| action.target.as_str().to_string());
 
     SpdmDeviceAttestation {
         machine_id: *machine_id,
-        device_id: integrity.id,
+        device_id: integrity.id.clone(),
         nonce: uuid::Uuid::new_v4(),
         bmc_info: bmc_info.clone(),
         state: SpdmAttestationState::FetchMetadata,
@@ -458,6 +472,8 @@ fn from_component_integrity(
 /// Continue past SPDM when selected attesters have passed or been cancelled, or
 /// attestation is disabled or selects no work. The destination follows
 /// [`FailureDetails::source`] without scheduling another attestation.
+/// While waiting, fill an empty machine failure record from the lifecycle failure.
+/// Accepted recovery clears the stored SPDM failure and preserves other failures.
 pub(crate) async fn handle_spdm_attestation_failed_recovery(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     host_machine_id: &MachineId,
@@ -473,7 +489,7 @@ pub(crate) async fn handle_spdm_attestation_failed_recovery(
         selection
             .attesters
             .into_iter()
-            .map(|attester| attester.id)
+            .map(|attester| attester.id.clone())
             .collect_vec()
     };
 
@@ -490,6 +506,19 @@ pub(crate) async fn handle_spdm_attestation_failed_recovery(
         &selected_device_ids,
     )
     .await?;
+
+    // Recovery and backfilling must use the current lifecycle and failure record.
+    // Lock history first to match lifecycle persistence; Scout may have reported
+    // a different failure while attester selection contacted the BMC.
+    db::machine::lock_machine_state_history(&mut txn, host_machine_id).await?;
+    db::machine::lock_by_id_for_update(&mut txn, host_machine_id).await?;
+    let machine = db::machine::find_one(&mut txn, host_machine_id, Default::default())
+        .await?
+        .filter(|machine| machine.state.version == mh_snapshot.host_snapshot.state.version)
+        .ok_or(StateHandlerError::IterationInvalidated {
+            source_ref: std::panic::Location::caller(),
+        })?;
+
     // Cancellation waives attestation; a pass satisfies it. Neither needs a new job.
     // Disabled attestation and an empty selection follow scheduling's skip path.
     let should_advance = selected_device_ids.is_empty()
@@ -503,7 +532,11 @@ pub(crate) async fn handle_spdm_attestation_failed_recovery(
             SpdmAttestationStatus::Passed | SpdmAttestationStatus::Waived
         );
     if !should_advance {
-        return Ok(StateHandlerOutcome::do_nothing());
+        // Keep already-failed hosts visible through the same machine API field.
+        if machine.status.failure_details.cause == FailureCause::NoError {
+            db::machine::update_failure_details(&machine, &mut txn, details.clone()).await?;
+        }
+        return Ok(StateHandlerOutcome::do_nothing().with_txn(txn));
     }
 
     // Use the same destinations as successful polling in the original lifecycle stage.
@@ -519,6 +552,14 @@ pub(crate) async fn handle_spdm_attestation_failed_recovery(
         }
         _ => return Ok(StateHandlerOutcome::do_nothing()),
     };
+    // Otherwise the generic failure check would park the recovered host again.
+    // Preserve any different failure reported since this SPDM failure was recorded.
+    if matches!(
+        machine.status.failure_details.cause,
+        FailureCause::SpdmAttestationFailed { .. }
+    ) {
+        db::machine::clear_failure_details(host_machine_id, &mut txn).await?;
+    }
     Ok(StateHandlerOutcome::transition(next_state).with_txn(txn))
 }
 
@@ -643,22 +684,33 @@ pub(crate) async fn handle_spdm_poll_state(
                 &job_device_ids,
             )
             .await?;
-            // here, move to failed state with full details
-            Ok(StateHandlerOutcome::transition(ManagedHostState::Failed {
-                details: FailureDetails {
-                    cause: FailureCause::SpdmAttestationFailed {
-                        err: attestation_states
-                            .iter()
-                            .filter_map(SpdmDeviceAttestationDetails::get_failure_cause)
-                            .fold(String::new(), |mut accum, cause| {
-                                accum.push_str(&cause);
-                                accum.push_str(". ");
-                                accum
-                            }),
-                    },
-                    failed_at: Utc::now(),
-                    source: failure_source,
+            let details = FailureDetails {
+                cause: FailureCause::SpdmAttestationFailed {
+                    err: attestation_states
+                        .iter()
+                        .filter_map(SpdmDeviceAttestationDetails::get_failure_cause)
+                        .fold(String::new(), |mut accum, cause| {
+                            accum.push_str(&cause);
+                            accum.push_str(". ");
+                            accum
+                        }),
                 },
+                failed_at: Utc::now(),
+                source: failure_source,
+            };
+            // A Scout report during BMC selection does not change the lifecycle version.
+            // Preserve that failure for the next snapshot, keeping the history-first lock order.
+            db::machine::lock_machine_state_history(&mut txn, host_machine_id).await?;
+            db::machine::lock_by_id_for_update(&mut txn, host_machine_id).await?;
+            let machine = db::machine::find_one(&mut txn, host_machine_id, Default::default())
+                .await?
+                .filter(|machine| machine.status.failure_details.cause == FailureCause::NoError)
+                .ok_or(StateHandlerError::IterationInvalidated {
+                    source_ref: std::panic::Location::caller(),
+                })?;
+            db::machine::update_failure_details(&machine, &mut txn, details.clone()).await?;
+            Ok(StateHandlerOutcome::transition(ManagedHostState::Failed {
+                details,
                 retry_count: 0,
                 machine_id: *host_machine_id,
             })
@@ -684,11 +736,7 @@ async fn select_managed_host_attesters(
         timeout,
         select_machine_attesters(
             &services.db_pool,
-            async || {
-                services
-                    .create_redfish_client_from_machine(&mh_snapshot.host_snapshot)
-                    .await
-            },
+            async || services.connect_bmc(&mh_snapshot.host_snapshot).await,
             &mh_snapshot.host_snapshot.status.bmc_info,
             host_machine_id,
             timeout,
@@ -707,7 +755,7 @@ async fn select_managed_host_attesters(
 /// read by `redfish_timeout_duration`, and propagates database or BMC errors.
 pub async fn select_machine_attesters(
     db_pool: &PgPool,
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     bmc_info: &BmcInfo,
     machine_id: &MachineId,
     redfish_timeout_duration: std::time::Duration,
@@ -830,7 +878,7 @@ pub async fn select_machine_attesters(
 
 async fn select_attesters_by_override(
     db_pool: &PgPool,
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     bmc_info: &BmcInfo,
     redfish_timeout_duration: std::time::Duration,
     regexes: &[Regex],
@@ -873,37 +921,20 @@ async fn select_attesters_by_override(
 }
 
 async fn discover_component_integrities(
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     redfish_timeout_duration: std::time::Duration,
-) -> Result<Option<ComponentIntegrities>, StateHandlerError> {
+) -> Result<Option<Vec<Arc<ComponentIntegrity>>>, StateHandlerError> {
     // Share inventory discovery so attester overrides retain the same Redfish deadlines.
-    let redfish_client = connect().await?;
-    let service_root =
-        match tokio::time::timeout(redfish_timeout_duration, redfish_client.get_service_root())
-            .await
-        {
-            Ok(result) => result.map_err(|error| redfish_error("get service root", error))?,
-            Err(_) => {
-                return Err(StateHandlerError::GenericError(eyre::eyre!(
-                    "redfish service_root could not finish in {} seconds",
-                    redfish_timeout_duration.as_secs()
-                )));
-            }
-        };
-
-    // Preserve the distinction between an absent collection and an empty collection.
-    if service_root.component_integrity.is_none() {
-        return Ok(None);
-    }
-    match tokio::time::timeout(
-        redfish_timeout_duration,
-        redfish_client.get_component_integrities(),
-    )
-    .await
-    {
-        Ok(result) => result
-            .map(Some)
-            .map_err(|error| redfish_error("get component integrities", error)),
+    let bmc = connect().await?;
+    let attestation = match bmc.attestation().map_err(PlatformError::from) {
+        Ok(attestation) => attestation,
+        Err(PlatformError::Unsupported) => return Ok(None),
+        Err(error) => return Err(platform_error("get component integrities", error)),
+    };
+    match tokio::time::timeout(redfish_timeout_duration, attestation.components()).await {
+        Ok(Ok(components)) => Ok(Some(components)),
+        Ok(Err(PlatformError::Unsupported)) => Ok(None),
+        Ok(Err(error)) => Err(platform_error("get component integrities", error)),
         Err(_) => Err(StateHandlerError::GenericError(eyre::eyre!(
             "redfish get_component_integrities could not finish in {} seconds",
             redfish_timeout_duration.as_secs()
@@ -914,22 +945,22 @@ async fn discover_component_integrities(
 #[cfg(test)]
 mod test {
     use carbide_test_support::value_scenarios;
-    use libredfish::model::component_integrity::{ComponentIntegrities, ComponentIntegrity};
 
     use super::*;
 
-    fn attester(id: &str, version: &str) -> ComponentIntegrity {
-        ComponentIntegrity {
-            component_integrity_enabled: true,
-            component_integrity_type: "SPDM".to_string(),
-            component_integrity_type_version: version.to_string(),
-            id: id.to_string(),
-            name: id.to_string(),
-            target_component_uri: None,
-            spdm: None,
-            actions: None,
-            links: None,
-        }
+    fn attester(id: &str, version: &str) -> Arc<ComponentIntegrity> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "@odata.id": format!("/redfish/v1/ComponentIntegrity/{id}"),
+                "Id": id,
+                "Name": id,
+                "ComponentIntegrityEnabled": true,
+                "ComponentIntegrityType": "SPDM",
+                "ComponentIntegrityTypeVersion": version,
+                "TargetComponentURI": "",
+            }))
+            .expect("valid ComponentIntegrity"),
+        )
     }
 
     /// The version gate decides whether a root of trust is attested at all, so
@@ -941,12 +972,8 @@ mod test {
     fn the_version_gate_rejects_older_spdm_but_admits_an_unreadable_version() {
         value_scenarios!(
             run = |version: &str| {
-                let integrities = ComponentIntegrities {
-                    members: vec![attester("HGX_ERoT_GPU_0", version)],
-                    name: "ComponentIntegrityCollection".to_string(),
-                    count: 1,
-                };
-                !eligible_attesters(&integrities).is_empty()
+                let components = vec![attester("HGX_ERoT_GPU_0", version)];
+                !eligible_attesters(&components).is_empty()
             };
 
             "the minimum this build attests is admitted" {

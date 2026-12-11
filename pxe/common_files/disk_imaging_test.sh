@@ -17,6 +17,7 @@
 #
 set -u
 
+# The Ubuntu imager tests also use util-linux findmnt and dpkg-realpath.
 # Requires GNU bash 4.3 or newer: the script under test uses `local -n`
 # namerefs, which Apple's default /bin/bash 3.2 does not support.
 
@@ -68,6 +69,51 @@ assert_log_contains() {
 		fail "log does not contain [$expected]"
 	fi
 }
+
+echo "serial port probes only write to character devices"
+run_serial_port_tests() (
+	local original_function serial_port_function serial_dir scenario port
+	local working_serial_ports=
+	original_function=$(declare -f get_serial_port)
+	# Called by get_serial_port after rebinding its paths below.
+	# shellcheck disable=SC2329
+	uname() { echo x86_64; }
+	for scenario in missing regular console; do
+		serial_dir="$temp_dir/serial-$scenario"
+		mkdir -p "$serial_dir"
+		printf '%s\n' Supermicro >"$serial_dir/vendor"
+		ln -s /dev/null "$serial_dir/console"
+		if [ "$scenario" != console ]; then
+			ln -s /dev/null "$serial_dir/ttyS0"
+		fi
+		if [ "$scenario" == regular ]; then
+			printf '%s\n' 'keep this file' >"$serial_dir/ttyS1"
+		fi
+		# Rebind device and vendor paths without changing /dev/null redirects.
+		serial_port_function=${original_function//\/dev\/\$test_port/$serial_dir/\$test_port}
+		serial_port_function=${serial_port_function//\/dev\/\$serial_port/$serial_dir/\$serial_port}
+		serial_port_function=${serial_port_function//\/sys\/class\/dmi\/id\/sys_vendor/$serial_dir/vendor}
+		eval "$serial_port_function"
+		get_serial_port >"$serial_dir/output" || exit 1
+		if [ "$scenario" == console ]; then
+			assert_eq "$scenario working ports" "" "$working_serial_ports"
+			assert_eq "$scenario selected port" console "$serial_port"
+		else
+			assert_eq "$scenario working ports" ttyS0 "$working_serial_ports"
+			assert_eq "$scenario selected port" ttyS0 "$serial_port"
+		fi
+		for port in ttyS0 ttyS1 ttyAMA0; do
+			if [ "$scenario" == regular ] && [ "$port" == ttyS1 ]; then
+				assert_eq "regular file is unchanged" 'keep this file' "$(cat "$serial_dir/$port")"
+			elif [ "$scenario" == console ] || [ "$port" != ttyS0 ]; then
+				if [ -e "$serial_dir/$port" ] || [ -L "$serial_dir/$port" ]; then
+					fail "$scenario created $port"
+				fi
+			fi
+		done
+	done
+)
+run_serial_port_tests || exit $?
 
 set_blkid_result() {
 	mock_blkid_status=$1
@@ -228,6 +274,11 @@ assert_parsed_argument \
 	'ds=nocloud-net;s=https://cloud.example/data?token=c=d' \
 	cloud_init_url \
 	'https://cloud.example/data?token=c=d'
+for argument in \
+	'ds=nocloud;s=https://cloud.example/seed/?token=a=b;h=qa-node;i=qa-instance' \
+	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;'; do
+	assert_parsed_argument "$argument" cloud_init_url 'https://cloud.example/seed/?token=a=b'
+done
 
 forge_test_user=
 forge_test_pass=
@@ -618,23 +669,39 @@ run_tls_policy_tests() (
 )
 run_tls_policy_tests || exit $?
 
-# Exercise main's cloud-init failure branch with all disk operations replaced.
-# Keep the real cloud-init downloader and its curl/tee status handling.
-echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
-run_cloud_init_failure_tests() (
+echo "cloud-init document URLs accept seed URLs with or without a trailing slash"
+run_cloud_init_url_tests() (
 	local cloud_init_function
 	cloud_init_function=$(declare -f add_cloud_init)
-	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-url-root}"
+	curl_download() {
+		printf '%s\n' "$1" >>"$temp_dir/cloud-url-requests"
+	}
+	local seed_url expected_requests
+	expected_requests=$(printf '%s\n' \
+		https://cloud.example/seed/user-data \
+		https://cloud.example/seed/meta-data \
+		https://cloud.example/seed/network-config)
+	for seed_url in https://cloud.example/seed https://cloud.example/seed/; do
+		cloud_init_url=$seed_url
+		: >"$temp_dir/cloud-url-requests"
+		add_cloud_init >/dev/null || exit 1
+		assert_eq "$seed_url document requests" "$expected_requests" \
+			"$(cat "$temp_dir/cloud-url-requests")"
+	done
+)
+run_cloud_init_url_tests || exit $?
+
+# Replaces the host, disk, and mount operations that main uses so a test
+# subshell can drive main's control flow. Callers define read() to supply the
+# kernel arguments.
+stub_main_host_operations() {
 	function [() {
 		if [[ "$1" == -b ]]; then return 0; fi
 		if [[ "$1" == '!' && "${2-}" == -b ]]; then return 1; fi
 		builtin [ "$@"
 	}
 	get_serial_port() { :; }
-	read() {
-		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
-			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
-	}
 	readlink() { printf '%s\n' /dev/test; }
 	lsblk() { printf '%s\n' disk; }
 	precheck_image_identifiers() { :; }
@@ -650,6 +717,20 @@ run_cloud_init_failure_tests() (
 	mount() { :; }
 	umount() { printf '%s\n' "$*" >>"$temp_dir/unmounts"; }
 	add_testing_user() { touch "$temp_dir/provisioning-continued"; }
+}
+
+# Exercise main's cloud-init failure branch with all disk operations replaced.
+# Keep the real cloud-init downloader and its curl/tee status handling.
+echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
+run_cloud_init_failure_tests() (
+	local cloud_init_function
+	cloud_init_function=$(declare -f add_cloud_init)
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
+	}
 	expand_root_fs() { :; }
 	curl() {
 		local request output_path
@@ -738,6 +819,51 @@ if find_devices_by_identifier DEVNAME boot devices >/dev/null 2>&1; then
 fi
 assert_log_contains "Unsupported block device identifier type: DEVNAME"
 
+echo "partition table failures stop imaging before partition discovery"
+run_partition_table_tests() (
+	local row scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic result
+	local calls="$temp_dir/partition-table-calls"
+	local gpt="write,sgdisk -epv /dev/test"
+	local refresh="$gpt,partprobe /dev/test"
+	local gpt_error="Failed to update GPT on /dev/test"
+	local refresh_error="Failed to refresh partition table on /dev/test"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
+			update_grub_template=no update_grub_cfg=no)
+	}
+	write_image_to_disk() { echo write >>"$calls"; }
+	sgdisk() { echo "sgdisk $*" >>"$calls"; return "$sgdisk_status"; }
+	partprobe() { echo "partprobe $*" >>"$calls"; return "$partprobe_status"; }
+	pvscan() { echo pvscan >>"$calls"; }
+	get_root_dev() { echo lookup >>"$calls"; root_dev=/dev/test1; }
+	mount() { echo "mount $*" >>"$calls"; }
+	systemctl() { echo "systemctl $*" >>"$calls"; }
+	expand_root_fs() { :; }
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	for row in \
+		"gpt-read-error|2|0|1|$gpt|$gpt_error (sgdisk exited 2)" \
+		"gpt-write-error|4|0|1|$gpt|$gpt_error (sgdisk exited 4)" \
+		"refresh-error|0|1|1|$refresh|$refresh_error (partprobe exited 1)" \
+		"mbr-refresh-error|3|1|1|$refresh|$refresh_error (partprobe exited 1)" \
+		"mbr|3|0|0|$refresh,pvscan,lookup,mount /dev/test1 /mnt|"; do
+		IFS='|' builtin read -r scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic <<<"$row"
+		: >"$log_output"
+		: >"$calls"
+		(main) >/dev/null 2>&1
+		result=$?
+		assert_eq "$scenario main status" "$expected_status" "$result"
+		assert_eq "$scenario provisioning steps" "$expected_calls" "$(paste -sd, "$calls")"
+		if [[ -n "$diagnostic" ]]; then
+			assert_log_contains "$diagnostic"
+		fi
+	done
+)
+run_partition_table_tests || exit $?
+
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"
 image_disk=/dev/target
@@ -780,6 +906,7 @@ set_blkid_result 0 "/dev/targetp16" ""
 resolved=$(resolve_fstab_mount_device /boot /dev/target "$fstab") ||
 	fail "PARTLABEL /boot entry was not resolved"
 assert_eq "PARTLABEL /boot device" "/dev/targetp16" "$resolved"
+grep -Fxq -- 'PARTLABEL=boot fs' "$temp_dir/blkid-args" || fail "escaped PARTLABEL changed"
 
 echo "fstab: Ubuntu /boot UUID device path"
 boot_uuid=12345678-1234-5678-9abc-123456789abc
@@ -815,6 +942,7 @@ resolve_boot_partition "$fstab" >/dev/null ||
 assert_eq "merged /boot partition" "" "$boot_part"
 assert_eq "merged /boot source" "" "$boot_part_source"
 assert_log_contains "$fstab has no /boot entry"
+
 
 echo "fstab: device path source"
 printf '%s\n' '/dev/sda2	/boot	ext4	defaults	0 2' >"$fstab"
@@ -866,7 +994,338 @@ assert_eq "override source" "override" "$boot_part_source"
 assert_log_contains "Resolved /boot from bootfs_uuid=boot-override to /dev/targetp2"
 bootfs_uuid=
 
-echo "modify_grub_template: preserves ordinary and exported kernel assignments"
+echo "update-grub: mount the selected boot filesystem over a stale root directory"
+(
+	root="$temp_dir/update-grub-root"
+	boot="$temp_dir/selected-boot"
+	covered="$temp_dir/covered-boot"
+	actions="$temp_dir/grub-actions"
+	boot_mount_status=0
+	injected_umount_status=0
+	esp_status=0
+	mkdir -p "$root/boot/grub" "$root/etc" "$boot/grub"
+	cd "$root" || fail "enter fixture root"
+	root=$(pwd -P)
+	echo stale >boot/grub/grub.cfg
+	ln -s guest-fstab etc/fstab
+	functions=$(declare -f modify_grub_cfg select_update_grub_boot guest_realpath guest_boot_target mount_boot_for_update_grub check_update_grub_menu_mount)
+	eval "${functions//\/mnt/.}"
+	(
+		guest_fstab=./etc/fstab efifs_uuid= efi_dev=
+		chroot() { echo "$*" >>"$actions"; }
+		: >"$actions"
+		ln -s grub boot/efi
+		if mount_efi >/dev/null 2>"$stderr_file"; then fail "mounted EFI over the GRUB menu"; fi
+		assert_stderr_contains 'would cover the GRUB menu'
+		[[ ! -s "$actions" ]] || fail "mounted an ESP that would hide the menu"
+		ln -sfn grub/esp boot/efi
+		mount_efi >/dev/null || fail "rejected an ESP that leaves the menu visible"
+		assert_eq "resolved ESP used for shim lookup and cleanup" '/mnt/boot/grub/esp' "$efi_mountpoint"
+		assert_eq "mount a nested ESP" '/mnt /bin/sh -c mount /boot/efi' "$(<"$actions")"
+		# The mount command can fail after attaching another layer at
+		# the same path. Only the new layer belongs to this attempt.
+		mkdir -p boot/grub/esp
+		esp_function=$(declare -f mount_efi)
+		eval "${esp_function//\/mnt/.}"
+		findmnt() { cat esp-id; }
+		mountpoint() { return 0; }
+		chroot() {
+			[[ "$attachment" != new ]] || echo 101 >esp-id
+			return 9
+		}
+		umount() { echo "$1" >>"$actions"; }
+		for attachment in old new; do
+			echo 100 >esp-id
+			: >"$actions"
+			mount_efi >/dev/null
+			assert_eq "ESP mount error with $attachment attachment" 9 "$?"
+			expected=
+			[[ "$attachment" != new ]] || expected=./boot/grub/esp
+			assert_eq "ESP released with $attachment attachment" "$expected" "$(<"$actions")"
+		done
+		rm boot/efi
+	) || exit $?
+	mountpoint() {
+		[[ "${!#}" == ./boot ]] || return 1
+		[[ -d "$covered" ]] || return 32
+		return "${post_mountpoint_status:-0}"
+	}
+	mount() { :; }
+	umount() {
+		if [[ "$1" == "$efi_mountpoint" ]]; then
+			echo detach-esp >>"$actions"
+			return "${injected_esp_umount_status:-0}"
+		fi
+	}
+	mount_efi() { echo esp >>"$actions"; return "$esp_status"; }
+	create_efi_boot_entry() { echo firmware >>"$actions"; }
+	set_boot_order() { echo order >>"$actions"; }
+	chroot() {
+		[[ "$1" == . ]] || return 1
+		shift
+		case "$1" in
+			test) [[ "$2" == -d && -d ".$3" ]] ;;
+			mkdir) [[ "$*" == 'mkdir -p /boot' ]] && mkdir -p boot ;;
+			mount)
+				echo "$*" >>"$actions"
+				[[ "$boot_mount_status" != nofail ]] || return 0
+				[[ "$boot_mount_status" == 0 || "$boot_mount_status" == partial ]] || return "$boot_mount_status"
+				# Model mounting a second filesystem over the stale root directory.
+				mv boot "$covered" && mv "$boot" boot || return 1
+				[[ "$boot_mount_status" != partial ]] ;;
+			findmnt)
+				[[ "$*" == 'findmnt --kernel --mountpoint /boot --source /dev/targetp16 --noheadings' && -d "$covered" ]] ;;
+			umount)
+				echo "$*" >>"$actions"
+				[[ -d "$covered" ]] || return 32
+				[[ "$2" == /boot && "$injected_umount_status" == 0 ]] || return 32
+				mv boot "$boot" && mv "$covered" boot ;;
+			/bin/sh)
+				[[ "$3" != 'command -v update-grub' ]] || return 0
+				[[ "$3" == update-grub ]] || return 1
+				echo update-grub >>"$actions"
+				[[ "${generator_status:-0}" == 0 ]] || return "$generator_status"
+				echo generated >boot/grub/grub.cfg ;;
+			*) return 1 ;;
+		esac
+	}
+	(
+		select_update_grub_boot() { fail "guest without update-grub reached Ubuntu boot selection"; }
+		mount_efi() { return 1; }
+		chroot() { echo "$*" >>"$actions"; return 1; }
+		mkdir -p usr/sbin
+		touch usr/sbin/grub2-mkconfig
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		[[ ! -s "$actions" ]] || fail "GRUB2 guest reached Ubuntu generator discovery"
+		rm usr/sbin/grub2-mkconfig
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "guest without update-grub" '. /bin/sh -c command -v update-grub' "$(<"$actions")"
+	) || exit $?
+
+	# A scoped tag lookup must receive the exact token and override device.
+	blkid() {
+		case "$*" in
+			'-c /dev/null -t LABEL=BOOT -o device'|'-c /dev/null -t UUID=separate-boot -o device'|\
+			'-c /dev/null -t UUID=separate-boot -o device /dev/targetp16')
+				[[ "$mock_blkid_status" == 0 ]] || return "$mock_blkid_status"
+				echo /dev/targetp16 ;;
+			'-c /dev/null -t LABEL=OTHER -o device /dev/targetp16') return 2 ;;
+			'-c /dev/null -t LABEL=OTHER -o device') echo /dev/targetp2 ;;
+			*) return 4 ;;
+		esac
+	}
+	ln -s /boot boot-alias
+	ln -s efi boot/efi
+	ln -s /boot/efi esp-alias
+	ln -s data-loop data-loop
+	mkdir -p srv/deep srv/boot
+	ln -s /srv/deep links
+	ln -s /boot srv/boot/alias
+	mkdir retired
+	ln -s ../retired boot/old
+	ln -s ../boot retired/efi
+	for scenario in fstab alias duplicate explicit-default matching-override displaced-entry dangling-fstab; do
+		bootfs_uuid=separate-boot
+		expected_mount='mount -t ext4 -o noatime -- /dev/targetp16 /boot'
+		case "$scenario" in
+			fstab) bootfs_uuid=; echo 'LABEL=BOOT //boot/ ext4 noatime 0 2' >etc/guest-fstab ;;
+			alias)
+				bootfs_uuid=
+				printf '%s\n' 'LABEL=BOOT /links/../boot/alias ext4 noatime 0 2' \
+					'LABEL=OTHER /boot/old/efi vfat ro 0 2' \
+					'LABEL=EFI /esp-alias vfat defaults 0 2' \
+					'LABEL=DATA /data-loop ext4 nofail 0 2' \
+					'LABEL=FONTS /boot/grub/fonts ext4 defaults 0 2' \
+					'LABEL=EFI /boot/efi/loader vfat defaults 0 2' >etc/guest-fstab ;;
+			duplicate)
+				bootfs_uuid=
+				mv boot/grub boot/old-grub
+				expected_mount='mount -t ext4 -o nodev,noatime,errors=remount-ro -- /dev/targetp16 /boot'
+				printf '%s\n' 'LABEL=BOOT /boot-alias ext4 nodev,noatime,errors=remount-ro 0 2' \
+					'UUID=separate-boot /boot ext4 noatime,nodev,errors=remount-ro 0 2' >etc/guest-fstab ;;
+
+			explicit-default)
+				bootfs_uuid=
+				expected_mount='mount -t ext4 -o defaults -- /dev/targetp16 /boot'
+				printf '%s\n' 'LABEL=BOOT /boot ext4 defaults' \
+					'LABEL=BOOT /boot-alias ext4 defaults,suid' >etc/guest-fstab ;;
+			matching-override)
+				printf '%s\n' 'LABEL=OTHER /boot ext4 ro 0 2' \
+					'/dev/disk/by-uuid/separate-boot /boot-alias ext4 noatime 0 2' >etc/guest-fstab ;;
+			displaced-entry)
+				echo 'LABEL=OTHER /boot ext4 ro 0 2' >etc/guest-fstab
+				expected_mount='mount -- /dev/targetp16 /boot' ;;
+			dangling-fstab)
+				rm etc/fstab
+				ln -s missing/guest-fstab etc/fstab
+				expected_mount='mount -- /dev/targetp16 /boot' ;;
+		esac
+		set_blkid_result 0 /dev/targetp16 ""
+		echo original >"$boot/grub/grub.cfg"
+		: >"$actions"
+		modify_grub_cfg >/dev/null || fail "could not regenerate via $scenario"
+		assert_eq "actions via $scenario" \
+			"$expected_mount"$'\nesp\nupdate-grub\nfirmware\norder\ndetach-esp\numount /boot' "$(<"$actions")"
+		assert_eq "selected /boot via $scenario" generated "$(<"$boot/grub/grub.cfg")"
+		if [[ "$scenario" == duplicate ]]; then
+			[[ ! -e boot/grub ]] || fail "created a menu on the covered root filesystem"
+			mv boot/old-grub boot/grub
+		fi
+		assert_eq "root underlay via $scenario" stale "$(<boot/grub/grub.cfg)"
+	done
+	rm etc/fstab
+	ln -s guest-fstab etc/fstab
+	(
+		bootfs_uuid=
+		mkdir "$boot/retired"
+		ln -s grub "$boot/menu-dir"
+		for layout in separate root; do
+			: >"$actions"
+			if [[ "$layout" == separate ]]; then
+				printf '%s\n' 'LABEL=BOOT /boot ext4 noatime' 'LABEL=MENU /boot/retired/../menu-dir ext4 defaults' >etc/guest-fstab
+				expected_actions=$'mount -t ext4 -o noatime -- /dev/targetp16 /boot\numount /boot'
+			else
+				mv boot/grub boot/underlay
+				echo 'LABEL=MENU /boot/grub ext4 defaults' >etc/guest-fstab
+				expected_actions=
+			fi
+			if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "accepted a separate menu on $layout boot"; fi
+			assert_stderr_contains 'Guest fstab declares a separate /boot/grub mount'
+			assert_eq "separate menu stops before ESP, GRUB and firmware on $layout boot" "$expected_actions" "$(<"$actions")"
+		done
+		mv boot/underlay boot/grub
+	) || exit $?
+	# A failed fstab read must stop imaging before any mount or firmware update.
+	echo '/dev/disk/by-uuid/separate-boot /boot ext4 noatime 0 2' >etc/guest-fstab
+	: >"$actions"
+	(
+		findmnt() { return 1; }
+		if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "ignored unreadable fstab"; fi
+		assert_stderr_contains "Cannot read boot mount declarations"
+		[[ ! -s "$actions" ]] || fail "unreadable options reached mount, GRUB or firmware"
+	) || exit $?
+
+	# The same device with two different mount options has no single guest /boot.
+	printf '%s\n' 'UUID=separate-boot /boot ext4 ro 0 2' \
+		'UUID=separate-boot /boot-alias ext4 noatime 0 2' >etc/guest-fstab
+	for bootfs_uuid in '' separate-boot; do
+		: >"$actions"
+		if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "accepted conflicting /boot options"; fi
+		assert_stderr_contains 'Conflicting guest /boot declarations'
+		[[ ! -s "$actions" ]] || fail "conflicting declarations reached mount, GRUB or firmware"
+	done
+
+	bootfs_uuid=
+	for row in 'LABEL=OTHER /boot-alias ext4 noatime' 'LABEL=BOOT /boot-alias xfs noatime' \
+		'LABEL=BOOT /boot-alias ext4 noatime,errors=continue'; do
+		printf '%s\n' 'LABEL=BOOT /boot ext4 noatime' "$row" >etc/guest-fstab
+		: >"$actions"
+		if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "accepted conflicting row: $row"; fi
+		assert_stderr_contains 'Conflicting guest /boot declarations'
+		[[ ! -s "$actions" ]] || fail "conflicting row reached mount, GRUB or firmware: $row"
+	done
+
+	printf '%s\n' 'LABEL=BOOT /boot ext4 shared,private' \
+		'LABEL=BOOT /boot-alias ext4 private,shared' >etc/guest-fstab
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "ignored mount propagation order"; fi
+	assert_stderr_contains 'Conflicting guest /boot declarations'
+	[[ ! -s "$actions" ]] || fail "conflicting propagation flags reached mount or firmware"
+
+	printf '%s\n' 'LABEL=ROOT / ext4 defaults' 'LABEL=BOOT /boot' >etc/guest-fstab
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "ignored a malformed boot declaration"; fi
+	assert_stderr_contains 'Cannot read boot mount declarations'
+	[[ ! -s "$actions" ]] || fail "malformed row reached mount, GRUB or firmware"
+
+	bootfs_uuid=
+	echo 'LABEL=BOOT /boot-alias ext4 rw,noatime,ro 0 2' >etc/guest-fstab
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "accepted read-only /boot"; fi
+	assert_stderr_contains 'Guest /boot is read-only'
+	[[ ! -s "$actions" ]] || fail "read-only /boot reached mount, GRUB or firmware"
+
+	bootfs_uuid=separate-boot
+	echo '/dev/disk/by-id/imager-test-missing /boot ext4 ro' >etc/guest-fstab
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "ignored an unidentified guest boot device"; fi
+	assert_stderr_contains 'Cannot tell whether guest /boot source'
+	[[ ! -s "$actions" ]] || fail "unidentified boot device reached mount, GRUB or firmware"
+
+	bootfs_uuid=
+	printf '%s\n' 'LABEL=ROOT / ext4 defaults' 'LABEL=EFI /boot/efi vfat umask=0077' \
+		'LABEL=OLD /boot/retired/../grub ext4 nofail' >etc/guest-fstab
+	: >"$actions"
+	modify_grub_cfg >/dev/null || fail "root-backed update-grub failed"
+	assert_eq "root-backed actions" $'esp\nupdate-grub\nfirmware\norder\ndetach-esp' "$(<"$actions")"
+	assert_eq "active root-backed menu" generated "$(<boot/grub/grub.cfg)"
+
+	bootfs_uuid=separate-boot
+	expected_mount='mount -- /dev/targetp16 /boot'
+	set_blkid_result 2 "" ""
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>&1; then fail "ignored unresolved boot UUID"; fi
+	[[ ! -s "$actions" ]] || fail "unresolved boot UUID reached mount, GRUB or firmware"
+	set_blkid_result 0 /dev/targetp16 ""
+	boot_mount_status=32
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>&1; then fail "ignored failed boot mount"; fi
+	assert_eq "failed boot mount actions" "$expected_mount" "$(<"$actions")"
+	boot_mount_status=partial
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>&1; then fail "ignored a mount failure after attachment"; fi
+	assert_eq "partially successful mount is released" "$expected_mount"$'\numount /boot' "$(<"$actions")"
+
+	(
+		bootfs_uuid=
+		echo 'LABEL=BOOT /boot ext4 nofail 0 2' >etc/guest-fstab
+		boot_mount_status=nofail
+		: >"$actions"
+		if modify_grub_cfg >/dev/null 2>&1; then fail "nofail allowed an absent boot mount"; fi
+		assert_eq "absent mount stops before ESP and GRUB" \
+			'mount -t ext4 -o nofail -- /dev/targetp16 /boot' "$(<"$actions")"
+	) || exit $?
+	: >etc/guest-fstab
+	boot_mount_status=0
+	esp_status=32
+	echo unchanged >"$boot/grub/grub.cfg"
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>&1; then fail "ignored failed ESP mount"; fi
+	assert_eq "failed ESP mount actions" "$expected_mount"$'\nesp\numount /boot' "$(<"$actions")"
+	assert_eq "ESP failure restored root" generated "$(<boot/grub/grub.cfg)"
+	assert_eq "ESP failure preserved active menu" unchanged "$(<"$boot/grub/grub.cfg")"
+
+	esp_status=0
+	(
+		generator_status=23
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "update-grub failure status" 23 "$?"
+		assert_eq "failed generator releases its mounts before returning" \
+			"$expected_mount"$'\nesp\nupdate-grub\ndetach-esp\numount /boot' "$(<"$actions")"
+	) || exit $?
+	(
+		# The ESP can live outside /boot, so a successful boot detach does
+		# not tell us whether we released the ESP.
+		mount_efi() { efi_mountpoint=./esp; echo esp >>"$actions"; }
+		injected_esp_umount_status=32
+		post_mountpoint_status=1
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "busy ESP stops imaging" 32 "$?"
+		assert_eq "busy ESP still releases the verified boot mount" \
+			"$expected_mount"$'\nesp\nupdate-grub\nfirmware\norder\ndetach-esp\numount /boot' "$(<"$actions")"
+		[[ ! -d "$covered" ]] || fail "left the boot filesystem mounted"
+	) || exit $?
+	injected_umount_status=32
+	: >"$actions"
+	modify_grub_cfg >/dev/null 2>&1
+	assert_eq "failed boot unmount" 32 "$?"
+	assert_eq "last cleanup action" 'umount /boot' "$(tail -1 "$actions")"
+) || exit $?
+
+echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
 (
 	grub_root="$temp_dir/grub-root"
 	mkdir -p "$grub_root/etc/default"
@@ -874,16 +1333,31 @@ echo "modify_grub_template: preserves ordinary and exported kernel assignments"
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
-	for assignment_prefix in '' 'export '; do
+	grub_marker="$grub_root/substitution-executed"
+	while IFS='|' read -r assignment expected_args; do
 		grub_file="$grub_root/etc/default/grub"
-		printf '%s\n' "${assignment_prefix}GRUB_CMDLINE_LINUX=\"loglevel=3\"" >"$grub_file"
+		printf '%s\n' "$assignment" >"$grub_file"
 		bash -n "$grub_file" || fail "GRUB input is not valid shell"
 		modify_grub_template
-		bash -n "$grub_file" || fail "rewritten ${assignment_prefix}assignment is not valid shell"
-		assert_eq "${assignment_prefix}kernel assignment" \
-			'GRUB_CMDLINE_LINUX="loglevel=3 console=tty0 console=ttyS0,115200"' \
+		bash -n "$grub_file" || fail "rewritten [$assignment] is not valid shell"
+		assert_eq "rewrite of [$assignment]" \
+			"GRUB_CMDLINE_LINUX=\"$expected_args console=tty0 console=ttyS0,115200\"" \
 			"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
-	done
+	done <<-'CASES'
+	GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
+	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
+	GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet"|some_option=\" #suffix\" quiet
+	export GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet" # discard this comment|some_option=\" #suffix\" quiet
+	GRUB_CMDLINE_LINUX="some_option=value\\" # discard this comment|some_option=value\\
+	GRUB_CMDLINE_LINUX="$(printf " #tag") quiet"|$(printf " #tag") quiet
+	export GRUB_CMDLINE_LINUX="$(printf "%s" "$(printf " #tag")") quiet" # discard "this" comment|$(printf "%s" "$(printf " #tag")") quiet
+	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
+	CASES
+	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
@@ -896,10 +1370,77 @@ for digest_tool in sha1sum sha256sum sha384sum sha512sum; do
 		fail "verify_sha rejected a matching $digest_tool digest"
 done
 
+echo "verify_sha: sha256-prefixed image digest"
+probe_sha1=$(sha1sum "$probe_file")
+for invalid_digest in "${probe_sha1%% *}" "$(printf '%064d' 0 | tr 0 z)"; do
+	: >"$log_output"
+	if verify_sha "sha256:$invalid_digest" >/dev/null 2>&1; then
+		fail "verify_sha accepted an invalid SHA-256 digest"
+	fi
+	assert_log_contains "Invalid SHA-256 digest"
+done
+
 echo "verify_sha: mismatching checksum"
 if verify_sha "$(printf '%064d' 0)" >/dev/null 2>&1; then
 	fail "mismatching sha verification succeeded unexpectedly"
 fi
+
+echo "main: verify direct and distro image checksums before disk selection"
+(
+	source "$script_under_test"
+	cd "$temp_dir" || exit 1
+	log_output="$temp_dir/main-digest.log"
+	probe_sha=$(sha256sum "$probe_file")
+	matching_digest=${probe_sha%% *}
+	wrong_digest=$(printf '%064d' 0)
+	direct_url=https://images.example/image.qcow2
+	release_url=https://cloud-images.ubuntu.com/releases/noble/release
+	distro_file=ubuntu-24.04-server-cloudimg-amd64.img
+	uname() { echo x86_64; }
+	get_serial_port() { :; }
+	read() { kernel_arguments=("${boot_args[@]}"); }
+	curl_download() {
+		local request=$1
+		shift
+		while [[ $# -gt 1 && $1 != --output ]]; do shift; done
+		[[ $# -ge 2 && $1 == --output ]] || return 1
+		local destination=$2
+		case "$request" in
+			"$release_url/SHA256SUMS")
+				[[ $destination == shafile ]] || return 1
+				printf '%s  %s\n' "$digest" "$distro_file" >"$destination" ;;
+			"$direct_url"|"$release_url/$distro_file")
+				[[ $destination == "${request##*/}" ]] || return 1
+				cp "$probe_file" "$destination" ;;
+			*) return 1 ;;
+		esac
+	}
+	find_bootdisk() {
+		touch "$temp_dir/disk-probed"
+		image_disk="$temp_dir/missing-disk"
+	}
+	for scenario in direct-match direct-mismatch distro-match distro-mismatch; do
+		digest=$matching_digest
+		if [[ $scenario == *-mismatch ]]; then digest=$wrong_digest; fi
+		if [[ $scenario == distro-* ]]; then
+			boot_args=(image_distro_name=ubuntu image_distro_version=24.04)
+		else
+			boot_args=("image_url=$direct_url" "image_sha=sha256:$digest")
+		fi
+		rm -f "$temp_dir/disk-probed"
+		output=$(main 2>&1)
+		assert_eq "$scenario main status" 1 "$?"
+		if [[ $scenario == *-match ]]; then
+			[[ -f "$temp_dir/disk-probed" ]] || fail "matching checksum stopped before disk selection"
+			[[ $output == *"Image disk $temp_dir/missing-disk does not exist"* ]] ||
+				fail "$scenario did not reach the missing test disk"
+		else
+			[[ ! -e "$temp_dir/disk-probed" ]] || fail "$scenario reached disk selection"
+			[[ $output == *"Image checksum validation failed"* ]] ||
+				fail "$scenario did not report a checksum failure"
+		fi
+	done
+) || exit $?
 
 echo "verify_sha: unknown digest length"
 if verify_sha "short" >/dev/null 2>&1; then
@@ -972,6 +1513,54 @@ if get_distro_image >/dev/null 2>&1; then
 fi
 assert_log_contains "not found in"
 
+for distro_name in ubuntu debian; do
+	case "$distro_name" in
+		ubuntu)
+			distro_version=22.04
+			image_name="ubuntu-22.04-server-cloudimg-$distro_arch.img"
+			digest_tool=sha256sum
+			;;
+		debian)
+			distro_version=12
+			image_name="debian-12-generic-$distro_arch-daily.qcow2"
+			digest_tool=sha512sum
+			;;
+	esac
+	printf 'target image\n' >"$image_name"
+	printf 'old image\n' >"$image_name.old"
+	good_digest=$("$digest_tool" "$image_name")
+	good_digest=${good_digest%% *}
+	bad_digest=$("$digest_tool" "$image_name.old")
+	bad_digest=${bad_digest%% *}
+	for manifest_case in neighbour text binary missing; do
+		echo "get_distro_image: $distro_name checksum $manifest_case"
+		marker='*'
+		if [ "$manifest_case" == text ]; then
+			marker=' '
+		fi
+		curl() {
+			: >shafile
+			if [ "$manifest_case" == neighbour ] || [ "$manifest_case" == missing ]; then
+				printf '%s *%s.old\n' "$bad_digest" "$image_name" >>shafile
+			fi
+			if [ "$manifest_case" != missing ]; then
+				printf '%s %s%s\n' "$good_digest" "$marker" "$image_name" >>shafile
+			fi
+		}
+		if [ "$manifest_case" == missing ]; then
+			if get_distro_image >/dev/null 2>&1; then
+				fail "$distro_name accepted a neighbouring filename without an exact entry"
+			fi
+			assert_eq "$distro_name missing checksum" "" "$image_sha"
+			assert_log_contains "Checksum for $image_name not found in"
+		else
+			get_distro_image >/dev/null 2>&1 || fail "$distro_name checksum lookup failed"
+			assert_eq "$distro_name $manifest_case digest" "$good_digest" "$image_sha"
+			verify_sha "$image_sha" >/dev/null 2>&1 || fail "$distro_name image verification failed"
+		fi
+	done
+done
+
 popd >/dev/null || fail "cannot leave $distro_workdir"
 unset -f curl
 distro_name=
@@ -990,7 +1579,7 @@ chmod +x "$entrypoint_test_script"
 entrypoint_output=$("${BASH:-bash}" "$entrypoint_test_script" 2>&1)
 entrypoint_status=$?
 assert_eq "entrypoint failure status" 1 "$entrypoint_status"
-if [[ "$entrypoint_output" =~ "Rebooting" ]]; then
+if [[ "$entrypoint_output" == *Rebooting* || "$entrypoint_output" == *"unexpected systemctl call"* ]]; then
 	fail "entrypoint attempted reboot after main failed: $entrypoint_output"
 fi
 if [[ ! "$entrypoint_output" =~ "Imaging failed; reboot suppressed" ]]; then

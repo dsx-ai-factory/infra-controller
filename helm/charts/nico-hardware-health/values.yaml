@@ -25,12 +25,40 @@ global:
 ## Override the release namespace (defaults to helm install -n <namespace>)
 namespaceOverride: ""
 
+## Replicas above 1 start identical pods that each poll every BMC, so use
+## `shards` to spread the BMCs over several pods.
 replicas: 1
+
+## Number of pods the BMC endpoints are spread over. The default 1, null, or an
+## absent key renders the Deployment. A whole number above 1 renders a
+## StatefulSet with that many pods in its place, and `replicas` must stay 1.
+## In sharded mode the chart owns POD_NAME and both prefixes' SHARD and SHARDS_COUNT
+## settings (NICO_HEALTH__ and CARBIDE_HEALTH__). Rendering fails if env sets POD_NAME
+## or uses any letter case for one of those four application settings.
+## Valid shard counts range from 1 through 2147483647, the StatefulSet replica limit.
+## Changing the number restarts every pod and moves racks between pods. Do not
+## use `kubectl scale` on the StatefulSet, change this value instead.
+shards: 1
 
 ## Must exceed hardware-health's `shutdown_timeout` (default 20s) so the pod
 ## exits on its own; 30s leaves 10s of headroom. Rendering fails when it does not
 ## exceed CARBIDE_HEALTH__SHUTDOWN_TIMEOUT (whole seconds only) or the 20s default.
 terminationGracePeriodSeconds: 30
+
+## Container-level security context, rendered after the always-applied
+## `allowPrivilegeEscalation: false` baseline (chart-managed; an
+## allowPrivilegeEscalation key set here is ignored). The chart default adds SYS_PTRACE.
+## OpenShift's restricted Security Context Constraints (SCC) do not permit it.
+## Drop it with a non-null empty list — list replacement is stable under
+## Helm's value coalescing, unlike a top-level null:
+##   containerSecurityContext:
+##     capabilities:
+##       add: []
+## See helm-prereqs/values/nico-core-openshift.yaml for a full working example.
+containerSecurityContext:
+  capabilities:
+    add:
+      - SYS_PTRACE
 
 ## Container resource requests and limits. Empty by default.
 resources: {}

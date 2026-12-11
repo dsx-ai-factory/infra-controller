@@ -14,6 +14,7 @@ import json
 import os
 import re
 import textwrap
+import tomllib
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -130,6 +131,7 @@ def _build_result_context(
     pull_request: bool = True,
     skipped_jobs: set[str] | frozenset[str] = frozenset(),
     upstream: bool = True,
+    ansible_ci: bool = True,
 ) -> tuple[dict[str, object], dict[str, str]]:
     """Build the job results and GitHub variables for one test run."""
 
@@ -141,7 +143,10 @@ def _build_result_context(
         for job in _read_gate_dependencies(workflow_name)
     }
     run_output = "run_core_ci" if workflow_name == "core" else "run_rest_ci"
-    job_results["changes"]["outputs"] = {run_output: str(run_ci).lower()}
+    changes_outputs = {run_output: str(run_ci).lower()}
+    if workflow_name == "rest":
+        changes_outputs["run_ansible_ci"] = str(ansible_ci).lower()
+    job_results["changes"]["outputs"] = changes_outputs
     if workflow_name == "core":
         job_results["prepare"]["outputs"] = dict.fromkeys(
             CORE_JOBS_BY_PREPARE_OUTPUT, "true"
@@ -234,20 +239,66 @@ class InventoryTests(unittest.TestCase):
                     ["github.event_name == 'workflow_dispatch'"],
                 )
 
-    def test_ci_workflow_edits_select_lint_police(self) -> None:
-        # A `ci.yaml` change must select lint through `source_files`. A match
-        # elsewhere, such as `machine_lifecycle`, does not protect this path.
+    def test_source_and_lint_edits_select_lint_police(self) -> None:
+        # Lint changes must run `lint-police` without selecting the image
+        # builds and Go tests that share `source_files`.
         prepare = _read_job_yaml("core", "prepare")
-        source_filter = re.search(
-            r"^            source_files:\n(?P<paths>(?: {14}[^\n]*\n)+)",
-            prepare,
-            re.MULTILINE,
+        filters = dict(
+            re.findall(
+                r"^            (source_files|lint_sources):\n((?: {14}[^\n]*\n)+)",
+                prepare,
+                re.MULTILINE,
+            )
         )
-        self.assertIsNotNone(source_filter)
+        for filter_name, path in (
+            ("source_files", "crates/**"),
+            ("source_files", ".github/workflows/ci.yaml"),
+            ("lint_sources", "lints/**"),
+        ):
+            with self.subTest(filter=filter_name, path=path):
+                self.assertIn(filter_name, filters)
+                self.assertIn(
+                    f"              - '{path}'",
+                    filters[filter_name].splitlines(),
+                )
+        self.assertNotIn("'lints/**'", filters["source_files"])
         self.assertIn(
-            "              - '.github/workflows/ci.yaml'",
-            source_filter.group("paths").splitlines(),
+            "          SOURCE_FILES_CHANGED: ${{ "
+            "steps.build-container-changes.outputs.source_files }}",
+            prepare.splitlines(),
         )
+        # Keep ordinary source changes eligible too, even if no lint file changed.
+        self.assertIn(
+            "      lint_sources_changed: ${{ "
+            "steps.base-container-gate.outputs.source_files_changed == 'true' || "
+            "steps.build-container-changes.outputs.lint_sources == 'true' }}",
+            prepare.splitlines(),
+        )
+        self.assertEqual(
+            CORE_JOBS_BY_PREPARE_OUTPUT["lint_sources_changed"], {"lint-police"}
+        )
+        self.assertEqual(
+            _read_job_condition("core", "lint-police"),
+            "${{ !failure() && !cancelled() && "
+            "needs.prepare.outputs.lint_sources_changed == 'true' && "
+            "(contains(github.ref, 'pull-request/') || "
+            "github.event_name == 'merge_group') }}",
+        )
+
+    def test_lint_police_runs_the_diagnostic_fixture(self) -> None:
+        job = _read_job_yaml("core", "lint-police")
+        step = job.split("      - name: Test carbide lint diagnostics\n", 1)[1]
+        self.assertEqual(
+            step.split("\n      - ", 1)[0].strip(),
+            "run: cargo make test-carbide-lints",
+        )
+        tasks = tomllib.loads((ROOT / "Makefile.toml").read_text(encoding="utf-8"))["tasks"]
+        for aggregate in (
+            "pre-commit-verify-workspace",
+            "pre-commit-verify-workspace-docker",
+        ):
+            with self.subTest(aggregate=aggregate):
+                self.assertIn("test-carbide-lints", tasks[aggregate]["dependencies"])
 
     def test_inventory_classification(self) -> None:
         cases = (
@@ -479,6 +530,7 @@ class ResultTests(unittest.TestCase):
         pull_request: bool = True,
         skipped_jobs: set[str] | frozenset[str] = frozenset(),
         upstream: bool = True,
+        ansible_ci: bool = True,
     ) -> None:
         job_results, environment = _build_result_context(
             workflow_name,
@@ -486,6 +538,7 @@ class ResultTests(unittest.TestCase):
             pull_request=pull_request,
             skipped_jobs=skipped_jobs,
             upstream=upstream,
+            ansible_ci=ansible_ci,
         )
         self.assertEqual(
             result_errors(job_results, workflow_name, environment=environment), []
@@ -536,18 +589,35 @@ class ResultTests(unittest.TestCase):
                 "run_ci": False,
                 "pull_request": True,
                 "skipped_jobs": rest_jobs - {"changes"},
+                "ansible_ci": False,
             },
             {
                 "name": "REST PR",
                 "run_ci": True,
                 "pull_request": True,
                 "skipped_jobs": {"build-and-push"},
+                "ansible_ci": True,
             },
             {
                 "name": "REST main",
                 "run_ci": True,
                 "pull_request": False,
                 "skipped_jobs": {"build-and-push-pr"},
+                "ansible_ci": True,
+            },
+            {
+                "name": "Ansible-only PR",
+                "run_ci": False,
+                "pull_request": True,
+                "skipped_jobs": rest_jobs - {"changes", "ansible"},
+                "ansible_ci": True,
+            },
+            {
+                "name": "REST PR without Ansible changes",
+                "run_ci": True,
+                "pull_request": True,
+                "skipped_jobs": {"build-and-push", "ansible"},
+                "ansible_ci": False,
             },
         )
         for case in cases:
@@ -557,7 +627,51 @@ class ResultTests(unittest.TestCase):
                     run_ci=case["run_ci"],
                     pull_request=case["pull_request"],
                     skipped_jobs=case["skipped_jobs"],
+                    ansible_ci=case["ansible_ci"],
                 )
+
+    def test_ansible_suite_must_run_when_requested(self) -> None:
+        """A skipped Ansible suite fails the gate when its filter matched."""
+
+        rest_jobs = set(_read_gate_dependencies("rest"))
+        with self.subTest("Ansible-only PR with the suite skipped"):
+            job_results, environment = _build_result_context(
+                "rest",
+                run_ci=False,
+                pull_request=True,
+                skipped_jobs=rest_jobs - {"changes"},
+                ansible_ci=True,
+            )
+            self.assertIn(
+                "`ansible` was unexpectedly skipped",
+                result_errors(job_results, "rest", environment=environment)[0],
+            )
+        with self.subTest("REST main with the suite skipped"):
+            job_results, environment = _build_result_context(
+                "rest",
+                run_ci=True,
+                pull_request=False,
+                skipped_jobs={"build-and-push-pr", "ansible"},
+                ansible_ci=True,
+            )
+            self.assertIn(
+                "`ansible` was unexpectedly skipped",
+                result_errors(job_results, "rest", environment=environment)[0],
+            )
+
+    def test_ansible_gate_cannot_be_disabled_outside_a_pull_request(self) -> None:
+        """A false Ansible gate on a non-PR ref is malformed, not a skip."""
+
+        job_results, environment = _build_result_context(
+            "rest",
+            run_ci=True,
+            pull_request=False,
+            skipped_jobs=frozenset(),
+            ansible_ci=False,
+        )
+        errors = result_errors(job_results, "rest", environment=environment)
+        self.assertTrue(errors)
+        self.assertIn("run_ansible_ci", errors[0])
 
     def test_merge_group_expects_pr_build(self) -> None:
         job_results, environment = _build_result_context(

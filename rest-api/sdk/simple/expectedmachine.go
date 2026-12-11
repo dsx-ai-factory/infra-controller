@@ -185,6 +185,9 @@ func NewExpectedMachineManager(client *Client) ExpectedMachineManager {
 
 func expectedMachineFromStandard(api standard.ExpectedMachine) ExpectedMachine {
 	em := ExpectedMachine{
+		ID:                       api.Id,
+		BmcMacAddress:            api.BmcMacAddress,
+		ChassisSerialNumber:      api.ChassisSerialNumber,
 		FallbackDPUSerialNumbers: api.FallbackDPUSerialNumbers,
 		Interfaces:               expectedMachineInterfacesFromStandard(api.Interfaces),
 		Labels:                   api.Labels,
@@ -192,27 +195,14 @@ func expectedMachineFromStandard(api standard.ExpectedMachine) ExpectedMachine {
 		Machine:                  api.Machine,
 		DpuPolicy:                api.GetDpuPolicy(),
 		RetainBmcCredentials:     api.GetRetainBmcCredentials(),
-	}
-	if api.Id != nil {
-		em.ID = *api.Id
-	}
-	if api.BmcMacAddress != nil {
-		em.BmcMacAddress = *api.BmcMacAddress
-	}
-	if api.ChassisSerialNumber != nil {
-		em.ChassisSerialNumber = *api.ChassisSerialNumber
+		Created:                  api.Created,
+		Updated:                  api.Updated,
 	}
 	if api.SkuId.IsSet() {
 		em.SkuID = api.SkuId.Get()
 	}
 	if api.MachineId.IsSet() {
 		em.MachineID = api.MachineId.Get()
-	}
-	if api.Created != nil {
-		em.Created = *api.Created
-	}
-	if api.Updated != nil {
-		em.Updated = *api.Updated
 	}
 	return em
 }
@@ -232,11 +222,11 @@ func toStandardExpectedMachineCreateRequest(request ExpectedMachineCreateRequest
 	if request.BmcPassword != nil {
 		apiReq.DefaultBmcPassword.Set(request.BmcPassword)
 	}
-	if request.DpuPolicy != nil {
-		apiReq.DpuPolicy.Set(request.DpuPolicy)
-	}
 	if request.RetainBmcCredentials != nil {
 		apiReq.RetainBmcCredentials.Set(request.RetainBmcCredentials)
+	}
+	if request.DpuPolicy != nil {
+		apiReq.DpuPolicy.Set(request.DpuPolicy)
 	}
 	return apiReq
 }
@@ -265,12 +255,12 @@ func toStandardExpectedMachineUpdateRequest(request ExpectedMachineUpdateRequest
 	if request.SkuID != nil {
 		apiReq.SkuId.Set(request.SkuID)
 	}
+	if request.RetainBmcCredentials != nil {
+		apiReq.RetainBmcCredentials.Set(request.RetainBmcCredentials)
+	}
 	// Omitted stays unset so PATCH preserves the stored policy.
 	if request.DpuPolicy != nil {
 		apiReq.DpuPolicy.Set(request.DpuPolicy)
-	}
-	if request.RetainBmcCredentials != nil {
-		apiReq.RetainBmcCredentials.Set(request.RetainBmcCredentials)
 	}
 	return apiReq
 }
