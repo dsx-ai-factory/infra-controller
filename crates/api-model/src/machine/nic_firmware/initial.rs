@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read-only NIC firmware checks during initial host preparation.
+//! NIC firmware checks before a discovered or released host becomes available.
 
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
 use chrono::{DateTime, Utc};
@@ -15,25 +15,26 @@ use crate::nic_firmware::{NicFirmwareCardSelector, NicFirmwareResolution};
 /// Progress retained with the card approvals while the host follows its ordinary lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitialNicFirmwareStage {
-    /// Initial discovery still needs to check the selected cards.
+    /// Ingestion still needs to check the selected cards.
     Discovery,
-    /// Follow these physical cards through platform preparation and fresh discovery after a flash.
+    /// Cards still requiring qualification before allocation, including earlier writes.
+    /// Release enrolls this stage before cleanup, even before a possible write.
     Requalifying {
-        /// Cards whose firmware must remain qualified through platform setup and rediscovery.
+        /// Physical cards that remain readiness obligations through setup and rediscovery.
         cards: Vec<NicFirmwareCardSelector>,
-        /// Targets handed to Scout by this initial operation. Historical writes
-        /// still require restoration, but do not establish a pending submission.
+        /// Targets this preparation has handed to Scout. Earlier writes alone
+        /// do not populate this list or establish a pending submission.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         submitted: Vec<NicFirmwareCardSelector>,
     },
-    /// Recheck the approvals for these cards when the host enters Ready.
+    /// Recheck these approvals before the host becomes available for allocation.
     Checked {
-        /// Qualified cards that must pass the final inventory check before Ready.
+        /// Qualified cards that must pass the final inventory check before allocation.
         cards: Vec<NicFirmwareCardSelector>,
     },
 }
 
-/// Merge freshly verified identities into the cards still due before Ready.
+/// Merge freshly verified identities into the cards still due before allocation.
 /// The caller must have validated each report's identities against its whole
 /// inventory. A GUID replaces its earlier MAC selector only when the same current
 /// row uniquely reports both. Historical MACs cannot remove another card's
@@ -86,7 +87,7 @@ pub struct NicFirmwarePreparation {
 }
 
 impl NicFirmwarePreparation {
-    /// The latest event after which Scout must collect this initial inventory.
+    /// The latest event after which Scout must collect this preparation's inventory.
     pub fn inventory_not_before(&self, status: &MachineStatus) -> DateTime<Utc> {
         let dispatch_time = status
             .hardware_dispatch

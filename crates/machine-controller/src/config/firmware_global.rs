@@ -36,10 +36,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareGlobal {
-    /// Check selected NIC firmware for hosts entering `HostInit` after enablement.
-    /// Defaults to false. Changes require a Core restart; disabling new updates
-    /// still allows saved work to finish and does not make older Core compatible
-    /// with its persisted state.
+    /// Check selected NIC firmware during ingestion and ordinary instance release.
+    /// Defaults to false; changes require a Core restart. Already-admitted
+    /// operations continue while disabled. Release retains unresolved writes
+    /// and waits if resolving them needs a new flash while updates are disabled
+    /// or no profile is selected. Disabling does not make older Core compatible
+    /// with the persisted state.
     #[serde(default)]
     pub nic_firmware_updates_enabled: bool,
     /// Qualified host and NIC combinations for new flashes. An empty list

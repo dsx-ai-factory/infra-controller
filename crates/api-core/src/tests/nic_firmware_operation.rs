@@ -80,6 +80,7 @@ use crate::tests::mlx_device_report::{
 };
 
 mod initial_preparation;
+mod release;
 
 fn authenticated<T>(message: T, machine_id: MachineId) -> Request<T> {
     let mut request = Request::new(message);
@@ -3620,6 +3621,165 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     ));
     assert_eq!(restoring.targets, burned.targets);
     assert_eq!(restoring.purpose, burned.purpose);
+}
+
+// Decommission must retain accepted firmware work until its receipt settles and
+// lockdown is independently observed, then consume the same pending request.
+#[crate::sqlx_test]
+async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let mut admitted = fixtures::operation();
+    admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
+    admitted.targets[0].supervisor_instance_id = Some("decommission-helper".into());
+    admitted.targets[0].receipt = Some(FirmwareOperation {
+        operation_id: admitted.operation_id.clone(),
+        state: FirmwareOperationState::Running,
+        phase: Some(FirmwareOperationPhase::Prepare),
+        report: FirmwareFlashReport::default(),
+        diagnostic: None,
+    });
+    seed(&env, host_id, admitted.clone()).await;
+    let state_version = machine(&env, host_id).await.state.version;
+    env.api
+        .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
+            machine_id: Some(host.id),
+        }))
+        .await
+        .unwrap();
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let waiting = machine(&env, host_id).await;
+    assert_eq!(operation(&env, host_id).await, admitted);
+    assert_eq!(waiting.state.version, state_version);
+    assert!(waiting.decommission_requested);
+    assert!(matches!(
+        waiting.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+            if reason.contains("decommission requested")
+                && reason.contains("waiting for already authorized NIC firmware effects to settle")
+    ));
+
+    // A settled preparation failure permits lockdown readback, but cannot skip it.
+    let failed = FirmwareOperation {
+        operation_id: admitted.operation_id.clone(),
+        state: FirmwareOperationState::Failed,
+        phase: Some(FirmwareOperationPhase::Prepare),
+        report: FirmwareFlashReport::default(),
+        diagnostic: Some("image unavailable before mutation".into()),
+    };
+    let target = &admitted.targets[0];
+    publish(
+        &env,
+        host_id,
+        observation(
+            &admitted,
+            target,
+            FirmwareResult::Receipt(failed.clone().into()),
+        ),
+    )
+    .await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let restoring = operation(&env, host_id).await;
+    assert!(matches!(
+        &restoring.phase,
+        NicFirmwarePhase::RestoringLockdown {
+            failure: Some(reason),
+            ..
+        } if reason.contains("decommission requested")
+    ));
+    assert_eq!(restoring.targets[0].receipt, Some(failed.clone()));
+    assert!(machine(&env, host_id).await.decommission_requested);
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert_eq!(operation(&env, host_id).await, restoring);
+    assert!(machine(&env, host_id).await.decommission_requested);
+
+    report_lockdown(&env, host_id, target, status(target, false)).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let settled = operation(&env, host_id).await;
+    assert!(matches!(settled.phase, NicFirmwarePhase::Failed { .. }));
+    assert_eq!(settled.targets[0].receipt, Some(failed));
+    assert!(machine(&env, host_id).await.decommission_requested);
+
+    // Safe failure must not strand the request in the firmware intervention state.
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let decommissioning = machine(&env, host_id).await;
+    assert_eq!(
+        decommissioning.state.value,
+        ManagedHostState::Decommissioning {
+            decommissioning_state: model::machine::DecommissioningState::SuppressingSiteExplorer,
+        }
+    );
+    assert!(!decommissioning.decommission_requested);
+}
+
+// An operation that has never submitted must not wait for a supervisor to
+// appear before decommission. It still needs independent lockdown readback.
+#[crate::sqlx_test]
+async fn decommission_stops_before_nic_firmware_submission(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    let admitted = fixtures::operation();
+    seed(&env, host_id, admitted.clone()).await;
+    env.api
+        .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
+            machine_id: Some(host.id),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(operation(&env, host_id).await, admitted);
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let restoring = operation(&env, host_id).await;
+    assert!(matches!(
+        &restoring.phase,
+        NicFirmwarePhase::RestoringLockdown {
+            target_index: 0,
+            failure: Some(reason),
+        } if reason.contains("decommission requested")
+    ));
+    assert_eq!(restoring.targets, admitted.targets);
+    assert_eq!(restoring.purpose, admitted.purpose);
+    assert_eq!(restoring.lockdown.step, NicFirmwareLockdownStep::Observe);
+    assert!(machine(&env, host_id).await.decommission_requested);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
+
+    // The original unlocked policy is already correct, so status is the only
+    // card command required. No firmware or lockdown mutation is authorized.
+    let target = &admitted.targets[0];
+    let request = report_lockdown(&env, host_id, target, status(target, false)).await;
+    assert!(matches!(request.request, Some(LockdownRequest::Status(_))));
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let settled = operation(&env, host_id).await;
+    assert!(matches!(
+        &settled.phase,
+        NicFirmwarePhase::Failed { reason } if reason.contains("decommission requested")
+    ));
+    assert_eq!(settled.targets, admitted.targets);
+    assert_eq!(settled.purpose, admitted.purpose);
+    assert!(machine(&env, host_id).await.decommission_requested);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let decommissioning = machine(&env, host_id).await;
+    assert_eq!(
+        decommissioning.state.value,
+        ManagedHostState::Decommissioning {
+            decommissioning_state: model::machine::DecommissioningState::SuppressingSiteExplorer,
+        }
+    );
+    assert!(!decommissioning.decommission_requested);
+    assert!(saved_baseline(&env, host_id).await.writes.is_empty());
 }
 
 // Each lifecycle resumes its persisted continuation after independent

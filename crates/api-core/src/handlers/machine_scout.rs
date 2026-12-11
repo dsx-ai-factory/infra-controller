@@ -24,8 +24,8 @@ use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::{
     BomValidating, CleanupContext, CleanupState, DecommissioningState, DeconfiguringHostState,
     FailureCause, FailureDetails, FailureSource, HostMachine, HostReprovisionState, InstanceState,
-    MachineState, MachineValidatingState, ManagedHostState, MeasuringState, StateMachineArea,
-    ValidationState,
+    MachineState, MachineValidatingState, MachineValidationContext, ManagedHostState,
+    MeasuringState, StateMachineArea, ValidationState,
 };
 use tonic::{Request, Response, Status};
 
@@ -773,6 +773,17 @@ async fn host_discovery_action(
         // Keep the contact update and ask for a fresh poll. `Noop` would withdraw
         // discovery and discard Scout's preparation while a fresh quote is pending.
         return Ok(fac::Action::retry());
+    }
+    // Release saves NIC obligations before cleanup. Its BOM inventory still
+    // uses ordinary discovery; no firmware update has run in this lifecycle.
+    // Post-flash discovery uses the Discovery validation context instead.
+    if matches!(
+        host.current_state(),
+        ManagedHostState::BomValidating {
+            bom_validating_state: BomValidating::UpdatingInventory(context),
+        } if context.machine_validation_context == Some(MachineValidationContext::Cleanup)
+    ) {
+        return Ok(fac::Action::discovery());
     }
     let stage = super::nic_firmware_operation::initial::enrolled_stage(txn, host.id).await?;
     Ok(

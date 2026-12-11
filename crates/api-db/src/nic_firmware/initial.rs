@@ -415,6 +415,203 @@ mod tests {
         Ok(())
     }
 
+    /// A completed update must not flash repeatedly because an older
+    /// legacy write still prevents retiring its historical approval.
+    #[crate::sqlx_test]
+    async fn initial_assessment_waits_after_verified_update_with_unresolved_write(
+        pool: sqlx::PgPool,
+    ) -> DatabaseResult<()> {
+        use model::machine::nic_firmware::NicFirmwareLockdownStatus;
+        use model::machine::nic_firmware::baseline::{
+            NicFirmwareVerification, VerifiedNicFirmware,
+        };
+        use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+        use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
+
+        use crate::TransactionVending as _;
+
+        for (scenario, guid) in [
+            // The card can remain MAC-only throughout the completed update.
+            ("MAC-only report", None),
+            // A GUID first reported at verification must still use the original
+            // MAC command's submission evidence, without settling the older write.
+            ("GUID appears after handout", Some("reported-guid")),
+        ] {
+            let mut txn = pool.txn_begin().await?;
+            let mut host: HostMachine = crate::machine::create(
+                &mut txn,
+                None,
+                &machine_snapshot::host_machine_id().into(),
+                ManagedHostState::Ready,
+                None,
+                CURRENT_STATE_MODEL_VERSION,
+            )
+            .await?
+            .try_into_subtype()
+            .unwrap();
+            let mut profile = site_catalog().profiles.remove(0);
+            profile.config.entries[0].firmware.version = "2.0.0".into();
+            profile.config.entries[0].image.sha256 = "cd".repeat(32);
+            crate::nic_firmware::create(&mut txn, &profile.id, &profile.config).await?;
+            host.config.nic_firmware_profile_id = Some(profile.id);
+
+            let now = chrono::Utc::now();
+            let mut device = card(1);
+            device.base_guid = None;
+            device.device_type = "ConnectX-7".into();
+            device.fw_version_current = Some("1.0.0".into());
+            device.fw_version_running = device.fw_version_current.clone();
+            let selector = NicFirmwareCardSelector::Mac(device.base_mac.unwrap());
+            let mut prior = fixtures::verified_card("unused", "ConnectX-7");
+            prior.identity = selector.clone();
+            prior.selector = selector.clone();
+            prior.base_mac = device.base_mac;
+            prior.firmware.version = "1.0.0".into();
+            prior.observed_at = now;
+            prior.received_at = now;
+            crate::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                baseline.remember_current([prior.clone()]);
+                baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+                    cards: Vec::new(),
+                    submitted: Vec::new(),
+                });
+                // A resumed legacy handout invalidates the saved image before the
+                // generic release update gets its first opportunity to restore it.
+                baseline.record_cx7_write();
+            })
+            .await?;
+            host.status.mlx_device_observation = Some(MlxDeviceObservation {
+                observed_at: now,
+                received_at: Some(now),
+                devices: vec![device.clone()],
+            });
+            let mut pending = preparation(now - chrono::Duration::seconds(1));
+            assert!(
+                matches!(
+                    assess(
+                        &mut txn,
+                        &host,
+                        &mut pending,
+                        FirmwareDeliveryMode::Direct,
+                        |_, _| Ok(Some(fixtures::operation().options)),
+                    )
+                    .await?,
+                    Check::Waiting
+                ),
+                "{scenario}"
+            );
+            assert_eq!(pending.targets.len(), 1, "{scenario}");
+            pending.targets[0].lockdown = Some(NicFirmwareLockdownStatus::Unlocked);
+            let Check::Update { operation, .. } = assess(
+                &mut txn,
+                &host,
+                &mut pending,
+                FirmwareDeliveryMode::Direct,
+                |_, _| Ok(Some(fixtures::operation().options)),
+            )
+            .await?
+            else {
+                panic!(
+                    "{scenario}: the legacy write must allow the first remediation after preflight"
+                )
+            };
+            let target = &operation.targets[0];
+            assert_eq!(target.selector, selector, "{scenario}");
+            assert_eq!(
+                target.resolution.entry.firmware.version, "2.0.0",
+                "{scenario}"
+            );
+            crate::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                baseline.record_submission(
+                    &operation.operation_id,
+                    &target.selector,
+                    &target.resolution.entry.firmware,
+                    std::slice::from_ref(&device),
+                );
+                // The real handout records this separately when a legacy writer
+                // prevents assigning the outstanding write to just this operation.
+                let Some(InitialNicFirmwareStage::Requalifying { submitted, .. }) =
+                    &mut baseline.initial_preparation
+                else {
+                    panic!("{scenario}: release must retain its preparation stage")
+                };
+                submitted.push(target.selector.clone());
+            })
+            .await?;
+
+            // Successful firmware and lockdown verification retains the independent
+            // legacy marker; the assessment must respect that settlement decision.
+            let verified_at = now + chrono::Duration::seconds(1);
+            device.fw_version_current = Some("2.0.0".into());
+            device.fw_version_running = device.fw_version_current.clone();
+            device.base_guid = guid.map(str::to_owned);
+            let verified_identity = match guid {
+                Some(guid) => NicFirmwareCardSelector::Guid(guid.into()),
+                None => selector,
+            };
+            let verified = VerifiedNicFirmware::from_inventory(
+                target,
+                verified_identity,
+                &device,
+                verified_at,
+                verified_at,
+            );
+            let completed = crate::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                baseline.restoring = Some(NicFirmwareVerification {
+                    operation_id: operation.operation_id.clone(),
+                    cards: vec![verified.clone()],
+                    ambiguous_macs: Vec::new(),
+                });
+                assert!(
+                    baseline.finish(&operation.operation_id, 1, std::slice::from_ref(&device)),
+                    "{scenario}"
+                );
+                baseline.clone()
+            })
+            .await?;
+            assert_eq!(completed.writes.len(), 1, "{scenario}");
+            assert_eq!(completed.writes[0].identity, prior.identity, "{scenario}");
+            assert_eq!(completed.cards, [prior, verified], "{scenario}");
+            host.status.mlx_device_observation = Some(MlxDeviceObservation {
+                observed_at: verified_at,
+                received_at: Some(verified_at),
+                devices: vec![device],
+            });
+            // Keep the preflight receipt current so the diagnostic wait itself,
+            // rather than inventory replacement, must discard the repeat candidate.
+            pending.preflight_inventory_received_at = Some(verified_at);
+            assert!(!pending.targets.is_empty(), "{scenario}");
+            assert!(
+                matches!(
+                    assess(
+                        &mut txn,
+                        &host,
+                        &mut pending,
+                        FirmwareDeliveryMode::Direct,
+                        |_, _| Ok(Some(fixtures::operation().options)),
+                    )
+                    .await?,
+                    Check::Waiting
+                ),
+                "{scenario}"
+            );
+            assert!(pending.targets.is_empty(), "{scenario}");
+            assert!(
+                pending.diagnostic.as_deref().is_some_and(|reason| {
+                    reason.contains("verified NIC firmware still has unresolved write evidence")
+                }),
+                "{scenario}"
+            );
+            assert_eq!(
+                crate::nic_firmware::baseline::find(&mut txn, host.id).await?,
+                Some(completed),
+                "{scenario}: waiting must preserve the write, approvals and submitted release target"
+            );
+            txn.rollback().await?;
+        }
+        Ok(())
+    }
+
     /// MAC fallback must not bypass a retained GUID still present in inventory.
     /// If that GUID is absent, the existing MAC-only matching rule still applies.
     #[crate::sqlx_test]
