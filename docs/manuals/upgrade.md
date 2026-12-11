@@ -524,13 +524,13 @@ During your API maintenance window:
 1. Record the namespace, Deployment name, and desired replica count for every
    `nico-api` Deployment serving the site. Pause any automation that would
    restore the old replicas during the maintenance window.
-2. Scale those Deployments to zero. Wait for all old API pods and any API
+1. Scale those Deployments to zero. Wait for all old API pods and any API
    processes outside those Deployments to exit and their requests to drain.
-3. Run the normal upgrade with the new image and desired replica count. With
+1. Run the normal upgrade with the new image and desired replica count. With
    `setup.sh`, set `nico-api.replicas` in the Core values file to that count.
    Phase 6 runs the Core migration Job and starts the new API pods. Keep the
    old processes stopped.
-4. Check the API pods in each namespace before restoring automation:
+1. Check the API pods in each namespace before restoring automation:
 
    ```bash
    kubectl get pods -n <namespace> -l app.kubernetes.io/name=nico-api \
@@ -624,12 +624,12 @@ After the upgrade:
    one year after `notBefore`, and `renewalTime` is about eight months after
    `notBefore`. The line ends with `renewBefore=` and no value.
 
-   If the command prints `vault-nico-issuer`, the site's copy of
-   `helm-prereqs/values/rms.yaml` still names that issuer. On a Vault site,
-   `setup.sh` takes the RMS issuer from that file. Set
-   `certificates.issuerRef.name` to `site-issuer` and
-   `certificates.renewBefore` to `""`, as in the shipped file, and then rerun
-   `setup.sh`.
+   If the command prints `vault-nico-issuer`, update the site's copy of
+   `helm-prereqs/values/rms.yaml`. On a Vault site, `setup.sh` takes the RMS
+   issuer from that file. Copy the full `certificates.issuerRef` from the
+   shipped file (`name: site-issuer`, `kind: ClusterIssuer`, and
+   `group: cert-manager.io`), set `certificates.renewBefore` to `""`, and
+   rerun `setup.sh`.
 
    If the renewal time differs from the expected time, check whether the live
    Certificate still sets `spec.renewBefore`. A Helm 4 upgrade can preserve
@@ -641,7 +641,7 @@ After the upgrade:
      --type=merge -p '{"spec":{"renewBefore":null}}'
    ```
 
-2. Restart RMS, which reads its TLS material only at startup:
+1. Restart RMS, which reads its TLS material only at startup:
 
    ```bash
    kubectl -n rack-manager rollout restart deployment/rms-api-server
@@ -650,10 +650,15 @@ After the upgrade:
 
    Restart RMS even if you did not observe the loop. The running process
    serves the previous certificate until it restarts. Restart before that
-   certificate's `notAfter` time. `vault-nico-issuer` issued it for 720 hours,
-   so it expires no later than 30 days after the process started.
+   certificate's `notAfter` time.
 
-3. Delete the old `CertificateRequest` resources of the RMS Certificate. This
+   After the rollout, verify that `nico-api` can make an authenticated
+   request to RMS. For example, run
+   [`nico-admin-cli backend rms status`](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/backend/backend-rms-status.md),
+   which sends a request to RMS through `nico-api`. The status must be
+   `connected`.
+
+1. Delete the old `CertificateRequest` resources of the RMS Certificate. This
    program needs `jq`, which `setup.sh` already requires. It reads the
    requests in the namespace 500 at a time. It deletes, by name, only the
    requests that the Certificate owns, matched by its unique identifier (UID),
@@ -688,7 +693,7 @@ After the upgrade:
          xargs kubectl -n "${ns}" delete certificaterequests.cert-manager.io --ignore-not-found --wait=false \
            <<< "${names}" > /dev/null || fail "a delete failed."
          deleted=$((deleted + $(grep -c . <<< "${names}")))
-         echo "Deleted ${deleted} CertificateRequest resources so far."
+         echo "Requested deletion of ${deleted} CertificateRequest resources so far."
          token=""
        elif [ -z "${token}" ]; then
          break
@@ -697,15 +702,16 @@ After the upgrade:
      if [ "${deleted}" -eq 0 ]; then
        echo "Nothing to delete: no CertificateRequest of ${cert} is older than revision ${revision}."
      else
-       echo "Done: deleted ${deleted} CertificateRequest resources older than revision ${revision}."
+       echo "Done: requested deletion of ${deleted} CertificateRequest resources older than revision ${revision}."
      fi
    )
    ```
 
-   A successful run ends with a line that starts with `Done:`, or with
-   `Nothing to delete:` when no request is eligible. A failed read or delete
-   prints a line that starts with `Error:`, and the subshell ends with a
-   non-zero status. Fix the cause, and then run the program again.
+   A successful run ends with a line that starts with `Done:` or, if no
+   request is eligible, `Nothing to delete:`. The count records deletion
+   requests. Resources with finalizers can remain until those finalizers are
+   removed. A failed read or delete prints a line that starts with `Error:`
+   and exits nonzero. Fix the cause, then rerun the program.
 
    A site that ran the loop for several days holds hundreds of thousands of
    these resources, so the cleanup can take a long time. A `continue` token
@@ -893,7 +899,7 @@ Downgrades are **not a supported version move**. The [release policy](../../RELE
 `setup.sh` does not have a built-in rollback mechanism. Rollback consists of:
 
 1. Checking out the prior release branch or tag.
-2. Re-running `setup.sh` with the prior image tags.
+1. Re-running `setup.sh` with the prior image tags.
 
 For NICo Core and REST, the Helm release is rolled back in-place, and the database migration Jobs for the prior version run on startup. NICo's database migrations are designed to be forward-compatible; rolling back does not guarantee schema compatibility if the new version added non-nullable columns. This is why a pre-upgrade database backup is essential.
 

@@ -6,8 +6,8 @@
 ## Vault nor the vault-pki-config Job. Three consumers:
 ##   - the Vault TLS bootstrap Certificates in vault-tls-certs.yaml
 ##     (nicoca-vault-client, vault-raft-tls), which must exist before Vault starts
-##   - the RMS API server certificate on every site (values/rms.yaml), because
-##     the Vault PKI role cannot grant its 1 year lifetime
+##   - the RMS API server certificate, with or without Vault (values/rms.yaml),
+##     because the Vault PKI role cannot grant its 1 year lifetime
 ##   - every other NICo certificate on a site installed with `setup.sh --skip-vault`,
 ##     where setup.sh points the Core, Flow, and site-agent releases at
 ##     site-issuer (ClusterIssuer, cert-manager.io) instead of vault-nico-issuer.

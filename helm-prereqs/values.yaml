@@ -181,8 +181,8 @@ certManager:
     create: true
   ## site-issuer: CA ClusterIssuer that signs with the site-root Secret. It
   ## issues the Vault TLS bootstrap certificates and the RMS certificate
-  ## (values/rms.yaml, on every site), and is the NICo certificate issuer on a
-  ## site installed without Vault
+  ## (values/rms.yaml, with or without Vault), and is the NICo certificate
+  ## issuer on a site installed without Vault
   ## (global.certificate.issuerRef.name=site-issuer on the Core release).
   ## Rendered when true and, on a Vault site (vault.enabled), only while
   ## vault.tls.create is also true: a Vault site that disables the TLS
