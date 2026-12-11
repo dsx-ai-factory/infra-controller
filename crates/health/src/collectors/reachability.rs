@@ -175,7 +175,7 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for ReachabilityCollector {
 }
 
 impl ReachabilityCollector {
-    /// Emits a metric and any log selected by the stateless policy.
+    /// Emits reachability, successful connect duration, and policy-selected logs.
     fn emit_result(&self, target: &ReachabilityTarget, outcome: &ProbeOutcome) {
         self.sink.handle_event(
             &self.event_context,
@@ -198,6 +198,37 @@ impl ReachabilityCollector {
                 context: None,
             })),
         );
+
+        if outcome.reachable {
+            self.sink.handle_event(
+                &self.event_context,
+                &CollectorEvent::Metric(Box::new(MetricSample {
+                    semantics: crate::sink::MetricSemantics::Gauge,
+                    key: target.identity(),
+                    name: METRIC_NAME.to_string(),
+                    metric_type: "connect_duration".to_string(),
+                    unit: "milliseconds".to_string(),
+                    value: outcome.duration.as_secs_f64() * 1_000.0,
+                    labels: vec![
+                        (
+                            Cow::Borrowed("service"),
+                            target.service.as_str().to_string(),
+                        ),
+                        (Cow::Borrowed("target_ip"), target.address.ip().to_string()),
+                        (Cow::Borrowed("port"), target.address.port().to_string()),
+                    ],
+                    context: None,
+                })),
+            );
+        } else {
+            // Retained gauges must not present an earlier success as current latency.
+            self.sink.prune_metric_key(
+                &self.event_context,
+                &target.identity(),
+                "connect_duration",
+                "milliseconds",
+            );
+        }
 
         let emit_log = match self.log_mode {
             Some(ReachabilityLogMode::All) => true,
@@ -347,7 +378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iteration_emits_one_metric_for_each_target() {
+    async fn iteration_emits_reachability_and_duration_for_a_successful_probe() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("test listener should bind");
@@ -372,7 +403,11 @@ mod tests {
 
         let events = sink.0.lock().expect("sink mutex");
 
-        assert!(matches!(events.as_slice(), [CollectorEvent::Metric(_)]));
+        assert!(
+            matches!(events.as_slice(), [CollectorEvent::Metric(state), CollectorEvent::Metric(duration)]
+            if state.metric_type == "reachable" && state.value == 1.0
+                && duration.metric_type == "connect_duration" && duration.value >= 0.0)
+        );
     }
 
     #[test]
@@ -392,6 +427,7 @@ mod tests {
                 false,
                 1,
             ),
+            ("no log sink success", None, true, 0),
             ("no log sink", None, false, 0),
         ];
 
@@ -403,7 +439,7 @@ mod tests {
                 &target(),
                 &ProbeOutcome {
                     reachable,
-                    duration: Duration::from_millis(2),
+                    duration: Duration::from_micros(250),
                     error: (!reachable).then(|| "probe failed".to_string()),
                 },
             );
@@ -423,9 +459,36 @@ mod tests {
                     .iter()
                     .filter(|event| matches!(event, CollectorEvent::Metric(metric) if metric.context.is_none()))
                     .count(),
-                1,
+                1 + usize::from(reachable),
                 "{name}",
             );
+
+            let duration = events.iter().find_map(|event| match event {
+                CollectorEvent::Metric(metric) if metric.metric_type == "connect_duration" => {
+                    Some(metric)
+                }
+                _ => None,
+            });
+
+            if reachable {
+                let duration = duration.expect("successful probe should emit connect duration");
+                assert_eq!(duration.value, 0.25, "{name}");
+                assert_eq!(duration.unit, "milliseconds", "{name}");
+                assert!(matches!(
+                    duration.semantics,
+                    crate::sink::MetricSemantics::Gauge
+                ));
+                let CollectorEvent::Metric(state) = &events[0] else {
+                    panic!("first event should be the reachability metric");
+                };
+                assert_eq!(duration.key, state.key, "{name}");
+                assert_eq!(duration.labels, state.labels, "{name}");
+            } else {
+                assert!(
+                    duration.is_none(),
+                    "{name}: failed probe must not emit latency"
+                );
+            }
 
             assert_eq!(logs.len(), expected_logs, "{name}");
 
@@ -438,7 +501,7 @@ mod tests {
                     ("reachability.address", "127.0.0.1"),
                     ("reachability.port", "443"),
                     ("reachability.state", "unreachable"),
-                    ("reachability.probe_duration_seconds", "0.002"),
+                    ("reachability.probe_duration_seconds", "0.00025"),
                     ("reachability.error", "probe failed"),
                 ] {
                     assert!(
@@ -474,6 +537,7 @@ mod tests {
         let exposition = manager.export_telemetry().expect("telemetry exposition");
         for expected in [
             "test_tcp_port_reachable_state".to_string(),
+            "test_tcp_port_connect_duration_milliseconds".to_string(),
             "collector_type=\"reachability\"".to_string(),
             "endpoint_key=\"00:11:22:33:44:55\"".to_string(),
             "endpoint_ip=\"10.0.0.1\"".to_string(),
@@ -485,14 +549,44 @@ mod tests {
             assert!(exposition.contains(&expected), "missing {expected}");
         }
 
+        collector.emit_result(
+            &target(),
+            &ProbeOutcome {
+                reachable: false,
+                duration: Duration::from_secs(3),
+                error: Some("timed out".to_string()),
+            },
+        );
+
+        let exposition = manager.export_telemetry().expect("telemetry after failure");
+        assert!(!exposition.contains("test_tcp_port_connect_duration_milliseconds"));
+        assert!(exposition.lines().any(|line| {
+            line.starts_with("test_tcp_port_reachable_state{") && line.ends_with(" 0")
+        }));
+
+        collector.emit_result(
+            &target(),
+            &ProbeOutcome {
+                reachable: true,
+                duration: Duration::from_millis(4),
+                error: None,
+            },
+        );
+
+        let exposition = manager
+            .export_telemetry()
+            .expect("telemetry after recovery");
+        assert!(exposition.lines().any(|line| {
+            line.starts_with("test_tcp_port_connect_duration_milliseconds{") && line.ends_with(" 4")
+        }));
+
         sink.handle_event(&collector.event_context, &CollectorEvent::CollectorRemoved);
 
-        assert!(
-            !manager
-                .export_telemetry()
-                .expect("telemetry exposition after collector removal")
-                .contains("test_tcp_port_reachable_state")
-        );
+        let exposition = manager
+            .export_telemetry()
+            .expect("telemetry exposition after collector removal");
+        assert!(!exposition.contains("test_tcp_port_reachable_state"));
+        assert!(!exposition.contains("test_tcp_port_connect_duration_milliseconds"));
     }
 
     #[test]
@@ -521,6 +615,9 @@ mod tests {
 
         let events = captured.0.lock().expect("sink mutex");
 
-        assert!(matches!(events.as_slice(), [CollectorEvent::Metric(_)]));
+        assert!(matches!(
+            events.as_slice(),
+            [CollectorEvent::Metric(_), CollectorEvent::Metric(_)]
+        ));
     }
 }
