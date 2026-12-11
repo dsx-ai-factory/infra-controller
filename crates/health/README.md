@@ -62,32 +62,6 @@ Profile/override changes need no restart. Removed overrides restore profile valu
 removing a selected profile or the last username causes lookup errors. Main
 configuration changes, including targets and profile selections, require restart.
 
-## TCP reachability metrics
-
-Enable `[collectors.reachability]` in the configuration to probe the direct TCP
-ports used by eligible enabled collectors. Reachability collection is disabled
-by default. The default interval is 30 seconds and the per-attempt timeout is
-3 seconds; see [the example configuration](example/config.example.toml).
-
-Each probe emits `tcp_port_reachable_state` (`1` for success, `0` for failure).
-Successful probes also emit the `tcp_port_connect_duration_seconds` gauge using
-the elapsed time of that same connection attempt, without extra connections or
-retries. Both metrics use the configured sink prefix and carry `service`,
-`target_ip`, and `port` labels along with the endpoint labels.
-
-Duration values retain fractional seconds: a 250-microsecond connection is
-reported as `0.00025`, matching the existing `reachability.probe_duration_seconds`
-log attribute and Prometheus base-unit conventions.
-
-Failed probes emit no duration sample and remove any retained Prometheus duration
-for that target. A zero duration is not used to represent failure. Metric sinks
-receive observations independently of the configured log policy.
-
-Connect duration excludes TLS, authentication, and application processing. Probes
-bypass configured BMC proxies; transparent network interception can still make
-the measurement reflect the interceptor rather than the target. These metrics
-do not generate health reports.
-
 ## Prerequisites
 
 - Run every command from the repository root.
