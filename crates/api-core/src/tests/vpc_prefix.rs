@@ -3528,7 +3528,7 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
         &mut txn,
         grant,
         provider_vpc,
-        PrefixSelection::Length(26),
+        db::provider_ip_block::GrantPrefixSelection::Prefix(PrefixSelection::Length(26)),
     )
     .await?;
     assert_eq!(free, "10.123.0.128/26".parse::<IpNetwork>()?);
