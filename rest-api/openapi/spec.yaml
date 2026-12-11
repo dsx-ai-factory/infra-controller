@@ -9735,7 +9735,7 @@ paths:
           in: query
           name: infrastructureProviderId
           deprecated: true
-          description: "Filter by Infrastructure Provider ID. Deprecated: Instances will no longer be filtered by Infrastructure Provider; results are scoped to the org's Tenant. Use the siteId parameter to scope results to a specific Infrastructure Provider's Sites."
+          description: "Filter by Infrastructure Provider ID. Deprecated: its removal was scheduled for October 10th, 2026 0:00 UTC; that date has passed and the parameter still filters by Infrastructure Provider. Use the siteId parameter to scope results to a specific Infrastructure Provider's Sites."
         - schema:
             type: array
             items:

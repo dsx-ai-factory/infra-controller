@@ -5220,7 +5220,7 @@ func NewGetAllInstanceHandler(dbSession *cdb.Session, tc temporalClient.Client, 
 // @Produce json
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
-// @Param infrastructureProviderId query string false "Deprecated: Instances will no longer be filtered by Infrastructure Provider; results are scoped to the org's Tenant. Use siteId to scope results to a specific Infrastructure Provider's Sites."
+// @Param infrastructureProviderId query string false "Deprecated: its removal was scheduled for October 10th, 2026 0:00 UTC; that date has passed and the parameter still filters by Infrastructure Provider. Use siteId to scope results to a specific Infrastructure Provider's Sites."
 // @Param siteId query []string false "ID of Site" collectionFormat(multi)
 // @Param vpcId query []string false "ID of Vpc" collectionFormat(multi)
 // @Param instanceTypeId query []string false "ID of Instance Type" collectionFormat(multi)
