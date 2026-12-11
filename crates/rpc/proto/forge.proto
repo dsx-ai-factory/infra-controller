@@ -5316,6 +5316,10 @@ message MachineStatus {
   // Read the host's status for that reservation. Without a saved record this protobuf field
   // is unset and the Rust machine JSON renders it as null.
   optional NicFirmwareDispatchStatus nic_firmware_dispatch = 27;
+  // Distinct SKU IDs, sorted, that the host BMC reports as Redfish `SKU` on its GPU
+  // chassis (`HGX_GPU_*` with a `Model`), exactly as reported, for example `0x6C070000`.
+  // A blank SKU or `NA` is not reported. Empty when the GPU SKUs are unknown, and on DPUs.
+  repeated string gpu_skus = 28;
 }
 
 message Machine {

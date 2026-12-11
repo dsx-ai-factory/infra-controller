@@ -12892,6 +12892,7 @@ paths:
                           pciBusId: '00000000:17:00.0'
                           deviceId: '0x2331'
                           sku: null
+                      gpuSkus: []
                       disks: []
                       networkInterfaces:
                         - macAddress: 'c8:4b:d6:7b:ac:a8'
@@ -36033,6 +36034,7 @@ components:
               pciBusId: '00000000:17:00.0'
               deviceId: '0x2331'
               sku: null
+          gpuSkus: []
           disks:
             - type: nvme
               model: Dell BOSS-N1
@@ -36093,6 +36095,16 @@ components:
           items:
             $ref: '#/components/schemas/MachineGPUInfo'
           description: 'GPU inventory reported for the Machine'
+        gpuSkus:
+          type: array
+          items:
+            type: string
+          examples:
+            - ['0x6C070000', '0x6D070000']
+          description: |-
+            Distinct SKU IDs of the Machine's GPUs, sorted, exactly as the host BMC reports them on its Redfish GPU chassis, for example `0x6C070000`. A GPU chassis has an ID that starts with `HGX_GPU_` and a model; chassis without a model are not GPUs. A blank SKU or `NA` is not listed.
+            Lists SKUs without attributing them to GPUs, so it reports GB200 and GB300 boards, whose two GPUs share a serial number but report different SKUs. A GPU whose chassis reports no SKU adds no value, so a non-empty list does not show that every GPU reported one.
+            Empty when the GPU SKUs are unknown: the host BMC has not been explored, or none of its GPU chassis reports a SKU.
         disks:
           type: array
           items:
@@ -36473,8 +36485,8 @@ components:
             - string
             - 'null'
           description: |-
-            SKU ID of the Machine's GPU, exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with `HGX_GPU_` and whose serial number matches the GPU's serial number, for example `0x6C070000`.
-            Null when the host BMC does not report a SKU, when no such GPU chassis matches the GPU's serial number, or when the matching GPU chassis report different SKUs.
+            SKU ID of the Machine's GPU, exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with `HGX_GPU_`, that has a model, and whose serial number matches the GPU's serial number, for example `0x6C070000`.
+            Null unless every GPU chassis that matches the GPU's serial number reports the same SKU, so it is also null when no GPU chassis matches, when a matching chassis reports no SKU, a blank SKU or `NA`, or when matching chassis report different SKUs. GB200 and GB300 boards report different SKUs for the two GPUs that share a serial number, so their GPUs report null; use `gpuSkus` for the Machine's GPU SKUs.
     AggregateHealth:
       title: AggregateHealth
       type: object

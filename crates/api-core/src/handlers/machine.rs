@@ -2198,14 +2198,14 @@ fn snapshot_map_to_rpc_machines(
             snapshot.into_rpc_machine_state(dpu_machine_id.as_ref(), sla_config)
         {
             if let Some(gpu_chassis_skus) = gpu_chassis_skus
-                && let Some(discovery_info) = rpc_machine
-                    .status
-                    .as_mut()
-                    .and_then(|status| status.discovery_info.as_mut())
+                && let Some(status) = rpc_machine.status.as_mut()
             {
-                for gpu in &mut discovery_info.gpus {
-                    gpu.sku = GpuChassisSku::sku_for_gpu_serial(gpu_chassis_skus, &gpu.serial)
-                        .map(str::to_owned);
+                status.gpu_skus = GpuChassisSku::distinct_skus(gpu_chassis_skus);
+                if let Some(discovery_info) = status.discovery_info.as_mut() {
+                    for gpu in &mut discovery_info.gpus {
+                        gpu.sku = GpuChassisSku::sku_for_gpu_serial(gpu_chassis_skus, &gpu.serial)
+                            .map(str::to_owned);
+                    }
                 }
             }
             if let Some(spectrum_x_capabilities) = spectrum_x_capabilities

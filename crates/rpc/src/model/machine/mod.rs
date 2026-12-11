@@ -413,6 +413,7 @@ impl<ID: MachineIdSubtypeTrait> From<model::machine::Machine<ID>> for rpc::forge
             instance_network_restrictions,
             bmc_status: Some((&machine.status.bmc_info).into()),
             nic_firmware_dispatch: machine.status.hardware_dispatch.map(Into::into),
+            gpu_skus: Vec::new(), // Filled by FindMachinesByIds from the host BMC's exploration report
             lifecycle: Some(rpc::forge::LifecycleStatus {
                 state: rpc_state.clone(),
                 version: rpc_state_version.clone(),
