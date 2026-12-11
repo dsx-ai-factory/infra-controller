@@ -16219,6 +16219,13 @@ paths:
                 type: string
                 example: '{"pageNumber":1,"pageSize":20,"total":30,"orderBy":"NAME_ASC"}'
               description: Pagination result in JSON format
+        '400':
+          description: >-
+            The Org's Infrastructure Provider could not be retrieved, or siteId is missing,
+            malformed, or names a site that does not exist. Unknown query parameters,
+            invalid or conflicting filters, and invalid pagination or sort parameters
+            also return this response.
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '504':
@@ -17893,6 +17900,12 @@ paths:
                       observedAt: '2026-11-05T14:30:00Z'
                       successes: []
                       alerts: []
+        '400':
+          description: >-
+            The Org's Infrastructure Provider could not be retrieved, or siteId is missing,
+            malformed, or names a site that does not exist. Invalid URL encoding in the
+            tray identifier also returns this response.
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '404':
