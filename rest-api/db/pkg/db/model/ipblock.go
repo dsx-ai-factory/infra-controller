@@ -463,6 +463,9 @@ func (ipbsd IPBlockSQLDAO) GetOne(ctx context.Context, tx *db.Tx, id uuid.UUID, 
 	filter.IPBlockIDs = []uuid.UUID{id}
 	ipb := &IPBlock{}
 	query := db.GetIDB(tx, ipbsd.dbSession).NewSelect().Model(ipb)
+	if filter.IncludeDeleted {
+		query = query.WhereAllWithDeleted()
+	}
 	query, err := ipbsd.setQueryWithFilter(query, filter, ipblockDAOSpan)
 	if err != nil {
 		return nil, err

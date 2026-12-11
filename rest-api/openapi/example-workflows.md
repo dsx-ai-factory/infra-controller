@@ -133,7 +133,11 @@ Site. An IPv4 Subnet requires that block to be `Ready`. VPC Prefixes configure
     <Code src="snippets/output/poll_subnet_status.json" title="Example Response" />
   </Accordion>
   <Accordion title="Add a VPC Prefix">
-    Add a VPC Prefix to the Ready `FNN` VPC created above at a Registered Site. Use a Ready IP Block granted to the Tenant through an Allocation (`managed: true`) at that Site; the block determines the VPC Prefix's address family. Specify `prefixLength` to allocate any available CIDR of that length, or specify `prefix` to reserve an exact network-aligned CIDR from the block.
+    Add a VPC Prefix to the Ready `FNN` VPC created above at a Registered Site. Set `ipBlockId` to a Ready IP Block that belongs to the Tenant at that Site.
+
+    For a block granted through an Allocation (`managed: true`), specify `prefixLength` to allocate an available CIDR of that length, or `prefix` to reserve an exact network-aligned CIDR from the block.
+
+    For a tenant-created block (`managed: false`), the Tenant needs Site access and the Site must enable `tenantSitePrefix`. In the explicit CIDR example, replace `ipBlockId` with the ID of your tenant-created block and set `prefix` to a network-aligned RFC1918 IPv4 CIDR within that block, with a prefix length from `/8` through `/31`.
     <Code src="snippets/input/create_vpc_prefix.sh" title="Automatic Allocation" />
     <Code src="snippets/output/create_vpc_prefix.json" title="Automatic Allocation Response" />
     <Code src="snippets/input/create_vpc_prefix_explicit.sh" title="Explicit CIDR Allocation" />

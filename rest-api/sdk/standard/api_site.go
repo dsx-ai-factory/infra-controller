@@ -223,7 +223,7 @@ DeleteSite Delete Site
 
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
-Delete all Allocations before deleting the Site. A conflicting mutation returns 409 before deletion starts. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
+Delete all Allocations before deleting the Site. Deletion returns 409 while another request changes the tenantSitePrefix capability, deletes the Site, modifies a tenant-created IP Block, or creates a VPC Prefix from one. Retry when the conflicting operations finish. Sustained activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site. After deletion, inventory can no longer recover a block or VPC Prefix there.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -1126,7 +1126,7 @@ UpdateSite Update Site
 
 # Update a specific Site
 
-Setting `capabilities.tenantSitePrefix` can return 409 during another Site capability change, Site deletion, or tenant IP Block mutation. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
+Setting `capabilities.tenantSitePrefix` can return 409 while another request changes the capability, deletes the Site, modifies a tenant-created IP Block, or creates a VPC Prefix from one. Retry when the conflicting operations finish. Sustained activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks and their VPC Prefixes. A block or VPC Prefix created before the change may still become visible if its create response was lost.
 
 User must have authorization role with `PROVIDER_ADMIN` suffix.
 

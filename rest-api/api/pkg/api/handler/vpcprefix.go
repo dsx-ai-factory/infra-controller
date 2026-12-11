@@ -5,6 +5,7 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 
 	"github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
 
 	"go.opentelemetry.io/otel/attribute"
 	temporalClient "go.temporal.io/sdk/client"
@@ -43,6 +45,23 @@ import (
 )
 
 // ~~~~~ Create Handler ~~~~~ //
+
+const readyVpcPrefixIPBlockNotFound = "Could not find a Ready tenant IP Block specified by ipBlockId"
+
+func checkVpcPrefixName(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, tenantID, siteID uuid.UUID, name, duplicateMessage string) error {
+	conflict, err := cdbm.LockVpcPrefixName(ctx, tx, tenantID, siteID, name)
+	if errors.Is(err, cdb.ErrXactAdvisoryLockFailed) {
+		return cutil.NewAPIError(http.StatusConflict, "VPC Prefix name is being modified; retry the request", nil)
+	}
+	if err != nil {
+		logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant VPC prefix")
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create VPC prefix due to DB error", nil)
+	}
+	if conflict != nil {
+		return cutil.NewAPIError(http.StatusConflict, duplicateMessage, validation.Errors{"id": errors.New(conflict.String())})
+	}
+	return nil
+}
 
 // CreateVpcPrefixHandler is the API Handler for creating new VPC prefix
 type CreateVpcPrefixHandler struct {
@@ -190,30 +209,63 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 	// the DB tx unwinds before we make the second remote call. nil means
 	// no timeout occurred and the normal flow continues.
 	var timeoutResp func() error
-	err = cdb.WithTx(ctx, csh.dbSession, func(tx *cdb.Tx) error {
-		// acquire an advisory lock on the parent IP block ID on which there could be contention
-		// this lock is released when the transaction commits or rollsback
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant.ID, ipBlockID)), nil)
-		if derr != nil {
-			// TODO add a retry here
-			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Error creating VPC prefix, detected multiple parallel request on IP Block by Tenant", nil)
+	// A provider grant may have been retired while waiting for its allocation lock.
+	err = cdb.WithTxOpts(ctx, csh.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
+		// Tenant roots use the SitePrefix lifecycle lock below. Provider allocations
+		// must read FullGrant under the same allocation lock as cloud IPAM writers.
+		ipBlockFilter := cdbm.IPBlockFilterInput{
+			TenantIDs: []uuid.UUID{tenant.ID}, Statuses: []string{cdbm.IPBlockStatusReady}, Managed: new(false),
 		}
-
-		// Load and validate the authoritative block state only after acquiring
-		// the allocation lock. A full grant does not create an IPAM child row,
-		// so using a block read before this lock could allow an overlapping
-		// allocation from stale FullGrant state.
-		ipBlockFilter := cdbm.IPBlockFilterInput{Statuses: []string{cdbm.IPBlockStatusReady}}
-		ipBlockFilter.TenantAllocated(tenant.ID)
-		ipBlock, derr := common.GetIPBlockFromIDString(ctx, tx, ipBlockID.String(), ipBlockFilter, csh.dbSession)
-		if derr != nil {
-			logger.Warn().Err(derr).Msg("error getting IP Block in request")
-			return cutil.NewAPIError(http.StatusBadRequest, "Could not find a Ready tenant IP Block specified by ipBlockId", nil)
+		ipBlocks := cdbm.NewIPBlockDAO(csh.dbSession)
+		ipBlock, derr := ipBlocks.GetOne(ctx, tx, ipBlockID, ipBlockFilter, nil)
+		if errors.Is(derr, cdb.ErrDoesNotExist) {
+			lockID := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant.ID, ipBlockID))
+			err := tx.TryAcquireAdvisoryLock(ctx, lockID, nil)
+			if err != nil {
+				logger.Error().Err(err).Msg("Failed to acquire advisory lock on ipblock")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Error creating VPC prefix, detected multiple parallel request on IP Block by Tenant", nil)
+			}
+			ipBlockFilter.TenantAllocated(tenant.ID)
+			ipBlock, derr = ipBlocks.GetOne(ctx, tx, ipBlockID, ipBlockFilter, nil)
+			if derr != nil {
+				logger.Warn().Err(derr).Msg("error getting IP Block in request")
+				return cutil.NewAPIError(http.StatusBadRequest, readyVpcPrefixIPBlockNotFound, nil)
+			}
+		} else if derr != nil {
+			logger.Error().Err(derr).Msg("failed to determine IP Block management")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve IP Block", nil).WithCause(derr)
 		}
 		if vpc.SiteID != ipBlock.SiteID {
 			logger.Warn().Msg("IP Block specified in request and VPC do not belong to the same Site")
 			return cutil.NewAPIError(http.StatusBadRequest, "IP Block specified in request and VPC do not belong to the same Site", nil)
+		}
+
+		if !ipBlock.Managed {
+			if ipBlock.SitePrefixID == nil {
+				return cutil.NewAPIError(http.StatusBadRequest, "Tenant IP Block has no linked SitePrefix", nil)
+			}
+			lockedSite, err := getTenantIPBlockSite(ctx, logger, csh.dbSession, tx, site.ID, tenant, true)
+			if err != nil {
+				return err
+			}
+			if lockedSite.Config == nil || !lockedSite.Config.TenantSitePrefix {
+				return cutil.NewAPIError(http.StatusPreconditionFailed, "Tenant-created IP Blocks are disabled for this Site", nil)
+			}
+			ipBlock, err = lockTenantIPBlock(ctx, csh.dbSession, tx, ipBlock, tenant.ID)
+			if err != nil {
+				var apiErr *cutil.APIError
+				if errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound {
+					return cutil.NewAPIError(http.StatusBadRequest, readyVpcPrefixIPBlockNotFound, nil)
+				}
+				return err
+			}
+			if ipBlock.Status != cdbm.IPBlockStatusReady || ipBlock.SiteID != vpc.SiteID {
+				return cutil.NewAPIError(http.StatusBadRequest, "Tenant IP Block must be Ready at the VPC's Site", nil)
+			}
+			if !requestedPrefix.IsValid() || !requestedPrefix.Addr().Is4() || cdbm.GetSiteFabricIPBlockRoutingType(requestedPrefix) != cdbm.IPBlockRoutingTypeDatacenterOnly {
+				return cutil.NewAPIError(http.StatusBadRequest, "Tenant-created IP Blocks require an explicit RFC1918 IPv4 prefix", nil)
+			}
+			apiRequest.SitePrefixID = ipBlock.SitePrefixID
 		}
 
 		family := vpcprefix.IPFamily(ipBlock.ProtocolVersion)
@@ -242,51 +294,45 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		// Check for name uniqueness for the tenant, ie, Tenant cannot have another VPC prefix with same name at the Site
-		// TODO consider doing this with an advisory lock for correctness
-		vps, tot, derr := vpcPrefixDAO.GetAll(ctx, tx, cdbm.VpcPrefixFilterInput{Names: []string{apiRequest.Name}, SiteIDs: []uuid.UUID{vpc.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, cdbp.PageInput{}, nil)
+		derr = checkVpcPrefixName(ctx, logger, tx, tenant.ID, vpc.SiteID, apiRequest.Name, "A VPC prefix with specified name already exists for Tenant at this Site")
 		if derr != nil {
-			logger.Error().Err(derr).Msg("db error checking for name uniqueness of tenant VPC prefix")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create VPC prefix due to DB error", nil)
-		}
-		if tot > 0 {
-			logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("VPC prefix with same name already exists for tenant")
-			return cutil.NewAPIError(http.StatusConflict, "A VPC prefix with specified name already exists for Tenant at this Site", validation.Errors{
-				"id": errors.New(vps[0].ID.String()),
-			})
+			return derr
 		}
 
-		// create an IPAM allocation for the VPC prefix
-		ipamStorage := ipam.NewIpamStorage(csh.dbSession.DB, tx.GetBunTx())
-		var childPrefix *cip.Prefix
-		if apiRequest.PrefixLength != nil {
-			childPrefix, derr = ipam.CreateChildIpamEntryForIPBlock(ctx, tx, csh.dbSession, ipamStorage, ipBlock, requestedPrefixLength)
-		} else {
-			parentPrefix, perr := netip.ParsePrefix(ipam.GetCidrForIPBlock(ctx, ipBlock.Prefix, ipBlock.PrefixLength))
-			if perr != nil {
-				logger.Error().Err(perr).Str("ipBlockId", ipBlock.ID.String()).Msg("failed to parse parent IP Block prefix")
-				return cutil.NewAPIError(http.StatusInternalServerError, "Could not parse selected IP Block prefix", nil)
-			}
-			if requestedPrefix == parentPrefix {
+		cidr := requestedPrefix.String()
+		if ipBlock.Managed {
+			ipamStorage := ipam.NewIpamStorage(csh.dbSession.DB, tx.GetBunTx())
+			var childPrefix *cip.Prefix
+			if apiRequest.PrefixLength != nil {
 				childPrefix, derr = ipam.CreateChildIpamEntryForIPBlock(ctx, tx, csh.dbSession, ipamStorage, ipBlock, requestedPrefixLength)
 			} else {
-				childPrefix, derr = ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, tx, csh.dbSession, ipamStorage, ipBlock, requestedPrefix.String())
+				parentPrefix, perr := netip.ParsePrefix(ipam.GetCidrForIPBlock(ctx, ipBlock.Prefix, ipBlock.PrefixLength))
+				if perr != nil {
+					logger.Error().Err(perr).Str("ipBlockId", ipBlock.ID.String()).Msg("failed to parse parent IP Block prefix")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Could not parse selected IP Block prefix", nil)
+				}
+				if requestedPrefix == parentPrefix {
+					childPrefix, derr = ipam.CreateChildIpamEntryForIPBlock(ctx, tx, csh.dbSession, ipamStorage, ipBlock, requestedPrefixLength)
+				} else {
+					childPrefix, derr = ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, tx, csh.dbSession, ipamStorage, ipBlock, requestedPrefix.String())
+				}
 			}
-		}
-		if derr != nil {
-			// printing parent prefix usage to debug the child prefix failure
-			parentPrefix, serr := ipamStorage.ReadPrefix(ctx, ipBlock.Prefix, ipam.GetIpamNamespaceForIPBlock(ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String()))
-			if serr == nil {
-				logger.Info().Str("IP Block ID", ipBlock.ID.String()).Str("IP Block Prefix", ipBlock.Prefix).Msgf("%+v\n", parentPrefix.Usage())
-			}
+			if derr != nil {
+				// printing parent prefix usage to debug the child prefix failure
+				parentPrefix, serr := ipamStorage.ReadPrefix(ctx, ipBlock.Prefix, ipam.GetIpamNamespaceForIPBlock(ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String()))
+				if serr == nil {
+					logger.Info().Str("IP Block ID", ipBlock.ID.String()).Str("IP Block Prefix", ipBlock.Prefix).Msgf("%+v\n", parentPrefix.Usage())
+				}
 
-			logger.Warn().Err(derr).Msg("failed to create IPAM entry for VPC prefix")
-			if apiRequest.Prefix != nil {
-				return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Could not reserve requested prefix %s", requestedPrefix.String()), nil)
+				logger.Warn().Err(derr).Msg("failed to create IPAM entry for VPC prefix")
+				if apiRequest.Prefix != nil {
+					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Could not reserve requested prefix %s", requestedPrefix.String()), nil)
+				}
+				return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Could not create IPAM entry for VPC prefix. Details: %s", derr.Error()), nil)
 			}
-			return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Could not create IPAM entry for VPC prefix. Details: %s", derr.Error()), nil)
+			logger.Info().Str("childCidr", childPrefix.Cidr).Msg("created child cidr for VPC prefix")
+			cidr = childPrefix.Cidr
 		}
-		logger.Info().Str("childCidr", childPrefix.Cidr).Msg("created child cidr for VPC prefix")
 
 		// Create VPC prefix in DB with the initial Core lifecycle state.
 		status := cdbm.VpcPrefixStatusProvisioning
@@ -299,7 +345,7 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 			TenantID:     tenant.ID,
 			IpBlockID:    &ipBlock.ID,
 			Labels:       apiRequest.Labels,
-			Prefix:       childPrefix.Cidr,
+			Prefix:       cidr,
 			PrefixLength: requestedPrefixLength,
 			Status:       status,
 			CreatedBy:    dbUser.ID,
@@ -380,6 +426,9 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 	if err != nil {
 		var apiErr *cutil.APIError
 		if !errors.As(err, &apiErr) || timeoutResp == nil {
+			if errors.Is(err, cdb.ErrXactAdvisoryLockFailed) {
+				return cutil.NewAPIErrorResponse(c, http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
+			}
 			return common.HandleTxError(c, logger, err, "Failed to create VPC Prefix, DB transaction error")
 		}
 	}
@@ -572,8 +621,8 @@ func (gash GetAllVpcPrefixHandler) Handle(c echo.Context) error {
 		vpcPrefixesForUsage := make([]*cdbm.VpcPrefix, 0, len(vpcPrefixes))
 		for i := range vpcPrefixes {
 			vp := &vpcPrefixes[i]
-			if vp.IPBlock == nil {
-				logger.Error().Str("vpcPrefixId", vp.ID.String()).Msg("VPC prefix missing IP Block relation for usage stats")
+			if vp.IPBlockID == nil {
+				logger.Error().Str("vpcPrefixId", vp.ID.String()).Msg("VPC prefix missing parent IP Block ID for usage stats")
 				continue
 			}
 			vpcPrefixesForUsage = append(vpcPrefixesForUsage, vp)
@@ -761,8 +810,8 @@ func (gsh GetVpcPrefixHandler) Handle(c echo.Context) error {
 
 	var vpusage *cip.Usage
 	if includeUsageStats {
-		if vpcPrefix.IPBlock == nil {
-			logger.Error().Str("vpcPrefixId", vpcPrefix.ID.String()).Msg("VPC prefix missing IP Block relation for usage stats")
+		if vpcPrefix.IPBlockID == nil {
+			logger.Error().Str("vpcPrefixId", vpcPrefix.ID.String()).Msg("VPC prefix missing parent IP Block ID for usage stats")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Usage Stats for VPC prefix", nil)
 		}
 		prefixUsageMap, err := vpDAO.GetPrefixUsage(ctx, nil, vpcPrefix)
@@ -770,13 +819,14 @@ func (gsh GetVpcPrefixHandler) Handle(c echo.Context) error {
 			logger.Error().Err(err).Msg("error retrieving usage stats for VPC prefix")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Usage Stats for VPC prefix", nil)
 		}
-		var ok bool
-		vpusage, ok = prefixUsageMap[vpcPrefix.ID]
-		// REST usage stats model IPv4 Interface allocations. IPv6 prefixes
-		// intentionally have no usage entry and remain valid responses.
-		if !ok && vpcPrefix.IPBlock.ProtocolVersion != cdbm.IPBlockProtocolVersionV6 {
-			logger.Error().Str("vpcPrefixId", vpcPrefix.ID.String()).Msg("IPv4 VPC prefix missing usage stats")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Usage Stats for VPC prefix", nil)
+		vpusage = prefixUsageMap[vpcPrefix.ID]
+		if vpusage == nil {
+			// The DAO omits IPv6 usage. The child's CIDR remains available after parent removal.
+			prefix, err := vpcPrefix.GetCIDR()
+			if err != nil || !prefix.Addr().Is6() {
+				logger.Error().Str("vpcPrefixId", vpcPrefix.ID.String()).Msg("VPC prefix missing usage stats")
+				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Usage Stats for VPC prefix", nil)
+			}
 		}
 	}
 
@@ -897,19 +947,6 @@ func (ush UpdateVpcPrefixHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Tenant for VPC prefix in request does not match tenant in org", nil)
 	}
 
-	if apiRequest.Name != nil && *apiRequest.Name != vpcPrefix.Name {
-		vps, tot, serr := vpDAO.GetAll(ctx, nil, cdbm.VpcPrefixFilterInput{Names: []string{*apiRequest.Name}, SiteIDs: []uuid.UUID{vpcPrefix.SiteID}, TenantIDs: []uuid.UUID{vpcPrefix.TenantID}}, cdbp.PageInput{}, nil)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("db error checking for name uniqueness of tenant VPC prefix")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create VPC prefix due to DB error", nil)
-		}
-		if tot > 0 {
-			return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Another VPC prefix with specified name already exists for Tenant", validation.Errors{
-				"id": fmt.Errorf("%v", vps[0].ID),
-			})
-		}
-	}
-
 	sdDAO := cdbm.NewStatusDetailDAO(ush.dbSession)
 
 	var ssds []cdbm.StatusDetail
@@ -919,7 +956,7 @@ func (ush UpdateVpcPrefixHandler) Handle(c echo.Context) error {
 	// the DB tx unwinds before we make the second remote call. nil means
 	// no timeout occurred and the normal flow continues.
 	var timeoutResp func() error
-	err = cdb.WithTx(ctx, ush.dbSession, func(tx *cdb.Tx) error {
+	err = cdb.WithTxOpts(ctx, ush.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
 		derr := tx.TryAcquireAdvisoryLock(
 			ctx,
 			cdb.GetAdvisoryLockIDFromString(vpcPrefix.ID.String()),
@@ -928,6 +965,19 @@ func (ush UpdateVpcPrefixHandler) Handle(c echo.Context) error {
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to acquire VPC Prefix update lock")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update VPC prefix, could not acquire data store lock", nil)
+		}
+
+		if apiRequest.Name != nil {
+			current, err := vpDAO.GetByID(ctx, tx, vpcPrefix.ID, nil)
+			if err != nil {
+				return err
+			}
+			if *apiRequest.Name != current.Name {
+				derr = checkVpcPrefixName(ctx, logger, tx, current.TenantID, current.SiteID, *apiRequest.Name, "Another VPC prefix with specified name already exists for Tenant")
+				if derr != nil {
+					return derr
+				}
+			}
 		}
 
 		updated, derr := vpDAO.Update(ctx, tx, cdbm.VpcPrefixUpdateInput{
@@ -1091,7 +1141,7 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 
 	// Check that VPC prefix exists
 	vpDAO := cdbm.NewVpcPrefixDAO(dsh.dbSession)
-	vpcPrefix, err := vpDAO.GetByID(ctx, nil, sID, []string{cdbm.IPBlockRelationName, cdbm.TenantRelationName, cdbm.SiteRelationName})
+	vpcPrefix, err := vpDAO.GetByID(ctx, nil, sID, []string{cdbm.TenantRelationName, cdbm.SiteRelationName})
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			logger.Warn().Err(err).Msg("VPC prefix not found")
@@ -1139,6 +1189,10 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "VPC Prefix is being used by one or more Instances and cannot be deleted", nil)
 	}
 
+	if vpcPrefix.IPBlockID == nil {
+		logger.Error().Msg("VPC Prefix has no parent IP Block ID")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to identify parent IP Block for VPC Prefix deletion", nil)
+	}
 	sdDAO := cdbm.NewStatusDetailDAO(dsh.dbSession)
 
 	// timeoutResp lets the closure signal a post-rollback handler — the
@@ -1150,8 +1204,17 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 		// acquire an advisory lock on the parent IP block ID on which there could be contention
 		// this lock is released when the transaction commits or rollsback
 		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(vpcPrefix.IPBlockID.String()), nil)
+		if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
+			// SitePrefix inventory can retire the parent before the last child disappears.
+			parent, readErr := cdbm.NewIPBlockDAO(dsh.dbSession).GetOne(ctx, tx, *vpcPrefix.IPBlockID, cdbm.IPBlockFilterInput{IncludeDeleted: true}, nil)
+			if readErr != nil {
+				return fmt.Errorf("identify parent of VPC Prefix %s after lock contention: %w", vpcPrefix.ID, readErr)
+			}
+			if !parent.Managed {
+				return cutil.NewAPIError(http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
+			}
+		}
 		if derr != nil {
-			// TODO: Add a retry here
 			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete VPC Prefix, DB lock error", nil)
 		}

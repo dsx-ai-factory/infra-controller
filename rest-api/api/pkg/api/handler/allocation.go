@@ -5,6 +5,7 @@ package handler
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1205,8 +1206,8 @@ func (dah DeleteAllocationHandler) Handle(c echo.Context) error {
 
 	aDAO := cdbm.NewAllocationDAO(dah.dbSession)
 
-	// start a database transaction
-	err = cdb.WithTx(ctx, dah.dbSession, func(tx *cdb.Tx) error {
+	// Dependency counts must see child admissions that committed while waiting for the grant lock.
+	err = cdb.WithTxOpts(ctx, dah.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
 		// Check that Allocation exists
 		a, derr := aDAO.GetByID(ctx, tx, aID, []string{"InfrastructureProvider", "Site", "Tenant"})
 		if derr != nil {
@@ -1342,6 +1343,17 @@ func (dah DeleteAllocationHandler) Handle(c echo.Context) error {
 			case cdbm.AllocationResourceTypeIPBlock:
 				// check if the tenant has subnets or VpcPrefixes using this ipblock
 				if ac.DerivedResourceID != nil {
+					// VPC Prefix admission and inventory recovery read the grant under this lock.
+					// Hold it from the dependency check through retirement of the derived block.
+					lockID := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", a.TenantID, *ac.DerivedResourceID))
+					derr = tx.TryAcquireAdvisoryLock(ctx, lockID, nil)
+					if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
+						return cutil.NewAPIError(http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
+					}
+					if derr != nil {
+						logger.Error().Err(derr).Str("IP Block ID", ac.DerivedResourceID.String()).Msg("unable to lock Tenant IP Block for Allocation deletion")
+						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete Allocation, unable to acquire lock", nil)
+					}
 					parentIPBlock, serr := ipbDAO.GetByID(ctx, tx, ac.ResourceTypeID, nil)
 					if serr != nil {
 						if serr == cdb.ErrDoesNotExist {

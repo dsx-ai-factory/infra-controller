@@ -11,6 +11,7 @@ import (
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
+	"github.com/google/uuid"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model/util"
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/vpcprefix"
@@ -31,9 +32,11 @@ type APIVpcPrefixCreateRequest struct {
 	Labels map[string]string `json:"labels"`
 	// VpcID is the ID of the vpc containing the VpcPrefix
 	VpcID string `json:"vpcId"`
-	// IPBlockID is the derived ipBlockId for the tenant from an allocation
+	// IPBlockID identifies the tenant-owned block at the VPC's Site.
 	IPBlockID *string `json:"ipBlockId"`
-	// Prefix is the exact CIDR to reserve from the IP Block
+	// SitePrefixID is resolved from a tenant-created block by the handler.
+	SitePrefixID *uuid.UUID `json:"-"`
+	// Prefix is the exact CIDR requested from the IP Block.
 	Prefix *string `json:"prefix"`
 	// PrefixLength is the length of the prefix
 	PrefixLength *int `json:"prefixLength"`
@@ -173,12 +176,16 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 // parent VPC.
 func (vpcr *APIVpcPrefixCreateRequest) ToProto(vp *cdbm.VpcPrefix, vpc *cdbm.Vpc) *corev1.VpcPrefixCreationRequest {
 	vpProto := vp.ToProto(vpc)
-	return &corev1.VpcPrefixCreationRequest{
+	request := &corev1.VpcPrefixCreationRequest{
 		Id:       vpProto.Id,
 		VpcId:    vpProto.VpcId,
 		Config:   vpProto.Config,
 		Metadata: vpProto.Metadata,
 	}
+	if vpcr.SitePrefixID != nil {
+		request.SitePrefixId = &corev1.SitePrefixId{Value: vpcr.SitePrefixID.String()}
+	}
+	return request
 }
 
 // APIVpcPrefixUpdateRequest is the data structure to capture user request to update a VpcPrefix
@@ -187,7 +194,7 @@ type APIVpcPrefixUpdateRequest struct {
 	Name *string `json:"name"`
 	// Labels replaces the VpcPrefix's user-defined key-value pairs when supplied
 	Labels map[string]string `json:"labels"`
-	// IPBlockID is the derived ipBlockId for the tenant from an allocation
+	// IPBlockID identifies the parent IP Block.
 	IPBlockID *string `json:"ipBlockId"`
 	// Prefix is the immutable CIDR allocated to the VpcPrefix
 	Prefix *string `json:"prefix"`
@@ -253,7 +260,7 @@ type APIVpcPrefix struct {
 	VpcID string `json:"vpcId"`
 	// Vpc is the summary of the VPC
 	Vpc *APIVpcSummary `json:"vpc,omitempty"`
-	// IPBlockID is the derived IPBlockId for the tenant from an allocation
+	// IPBlockID identifies the parent IP Block.
 	IPBlockID *string `json:"ipBlockId"`
 	// IPBlock is the summary of the IPBlock
 	IPBlock *APIIPBlockSummary `json:"ipBlock,omitempty"`

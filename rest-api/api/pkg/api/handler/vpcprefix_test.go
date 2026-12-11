@@ -32,6 +32,7 @@ import (
 	cipam "github.com/NVIDIA/infra-controller/rest-api/ipam"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
+	inventory "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/vpcprefix"
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
@@ -42,6 +43,8 @@ import (
 	"go.temporal.io/api/enums/v1"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go4.org/netipx"
 )
@@ -274,6 +277,19 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	tsc1 := &tmocks.Client{}
 	scp.IDClientMap[site4.ID.String()] = tsc1
 
+	const missingParentPrefix = "10.98.2.0/24"
+	var missingParentRequest *corev1.VpcPrefixCreationRequest
+	missingParentRun := &tmocks.WorkflowRun{}
+	missingParentRun.On("GetID").Return("missing-parent")
+	missingParentRun.On("Get", mock.Anything, mock.Anything).Return(swe.WrapErr(status.Error(codes.NotFound, "site prefix not found")))
+	tsc1.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "CreateVpcPrefix",
+		mock.MatchedBy(func(req *corev1.VpcPrefixCreationRequest) bool {
+			return req.GetConfig().GetPrefix() == missingParentPrefix
+		}),
+	).Run(func(args mock.Arguments) {
+		missingParentRequest = args.Get(3).(*corev1.VpcPrefixCreationRequest)
+	}).Return(missingParentRun, nil).Once()
+
 	wruntimeout := &tmocks.WorkflowRun{}
 	wruntimeout.On("GetID").Return("test-workflow-timeout-id")
 
@@ -429,6 +445,33 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	explicitFamilyMismatchBody, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "explicit-family-mismatch", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipbV6.ID.String()), Prefix: cutil.GetPtr("10.40.0.0/24")})
 	require.NoError(t, err)
 
+	tenantRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "tenant-root", site, ip, tenant1, "10.96.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+	pendingRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "pending-tenant-root", site, ip, tenant1, "10.95.0.0", 16, cdbm.IPBlockStatusPending, tnu)
+	operatorRoot := testIPBlockBuildIPBlock(t, dbSession, "operator-root", site, ip, nil, cdbm.IPBlockRoutingTypeDatacenterOnly, "10.94.0.0", 16, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
+	_, err = cdbm.NewIPBlockDAO(dbSession).LinkSitePrefix(ctx, nil, operatorRoot.ID, uuid.New())
+	require.NoError(t, err)
+	smallRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "small-tenant-root", site, ip, tenant1, "10.97.0.0", 31, cdbm.IPBlockStatusReady, tnu)
+	disabledRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "disabled-tenant-root", site2, ip2, tenant1, "10.96.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+	unlinked, err := cdbm.NewIPBlockDAO(dbSession).Create(ctx, nil, cdbm.IPBlockCreateInput{
+		Name: "unlinked", SiteID: site.ID, InfrastructureProviderID: ip.ID, TenantID: &tenant1.ID, Managed: cutil.GetPtr(false),
+		RoutingType: tenantRoot.RoutingType, ProtocolVersion: tenantRoot.ProtocolVersion, Prefix: "10.99.0.0", PrefixLength: 16,
+		Status: cdbm.IPBlockStatusReady, CreatedBy: &tnu.ID,
+	})
+	require.NoError(t, err)
+	uncertainRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "unknown-create", site4, ip2, tenant2, "10.98.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+	testIPBlockBuildAllocation(t, dbSession, site4, tenant2, "site-access", ipu)
+	_, err = cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{SiteID: site4.ID, Config: &cdbm.SiteConfigUpdateInput{TenantSitePrefix: cutil.GetPtr(true)}})
+	require.NoError(t, err)
+	testIPBlockBuildAllocation(t, dbSession, site, tenant1, "site-access", ipu)
+	testIPBlockBuildAllocation(t, dbSession, site2, tenant1, "site-access", ipu)
+	_, err = cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{SiteID: site.ID, Config: &cdbm.SiteConfigUpdateInput{TenantSitePrefix: cutil.GetPtr(true)}})
+	require.NoError(t, err)
+	tenantRequest := func(name string, vpc *cdbm.Vpc, root *cdbm.IPBlock, prefix string) []byte {
+		body, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: name, VpcID: vpc.ID.String(), IPBlockID: cutil.GetPtr(root.ID.String()), Prefix: &prefix})
+		require.NoError(t, err)
+		return body
+	}
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -444,6 +487,13 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		expectedPrefix     string
 		expectedLabels     map[string]string
 		unexpectedPrefix   string
+		reuseVpc           *cdbm.Vpc
+		failParentLookup   bool
+		check              func(*testing.T)
+		holdRootLock       bool
+		recoverTimeout     bool
+		site4Calls         []string
+		expectedTenantRoot *cdbm.IPBlock
 		expectedFullGrant  *cdbm.IPBlock
 		verifyChildSpanner bool
 	}{
@@ -536,13 +586,22 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
-			name:           "Tenant SitePrefix cannot be the source IP Block for a VPC Prefix",
+			name:           "concurrent tenant root creates return a retryable conflict",
+			reqOrgName:     tnOrg1,
+			reqBody:        tenantRequest("locked-root", vpc1, tenantRoot, "10.96.5.0/24"),
+			user:           tnu,
+			holdRootLock:   true,
+			expectedErr:    true,
+			expectedStatus: http.StatusConflict,
+		},
+		{
+			name:           "tenant root requires an explicit CIDR",
 			reqOrgName:     tnOrg1,
 			reqBody:        errBodyTenantSitePrefixID,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
-			expectedErrMsg: "Could not find a Ready tenant IP Block specified by ipBlockId",
+			expectedErrMsg: "Tenant-created IP Blocks require an explicit RFC1918 IPv4 prefix",
 		},
 		{
 			name:           "error when IP Block is not Ready",
@@ -624,6 +683,104 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedErr:    false,
 			expectedStatus: http.StatusCreated,
 			expectedPrefix: "2001:db8:100::/64",
+		},
+		{
+			name:           "tenant exact create recovered after timeout",
+			reqOrgName:     tnOrg2,
+			user:           tnu,
+			reqBody:        tenantRequest("uncertain", vpc7, uncertainRoot, "10.98.1.0/24"),
+			expectedStatus: http.StatusInternalServerError,
+			expectedErr:    true,
+			recoverTimeout: true,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
+		},
+		{
+			name:           "Site cannot find the selected tenant parent",
+			reqOrgName:     tnOrg2,
+			user:           tnu,
+			reqBody:        tenantRequest("missing-parent", vpc7, uncertainRoot, missingParentPrefix),
+			site4Calls:     []string{"ExecuteWorkflow"},
+			expectedStatus: http.StatusNotFound,
+			expectedErr:    true,
+			expectedErrMsg: "site prefix not found",
+			check: func(t *testing.T) {
+				require.NotNil(t, missingParentRequest)
+				missingParentRun.AssertExpectations(t)
+				require.Equal(t, uncertainRoot.SitePrefixID.String(), missingParentRequest.GetSitePrefixId().GetValue())
+				_, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(missingParentRequest.GetId().GetValue()), nil)
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			},
+		},
+		{
+			name:           "tenant exact child from another owner's root",
+			reqOrgName:     tnOrg2,
+			user:           tnu,
+			reqBody:        tenantRequest("wrong-owner", vpc6, tenantRoot, "10.96.2.0/24"),
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    true,
+		},
+		{
+			name: "exact child requires a Ready tenant root", reqOrgName: tnOrg1, user: tnu,
+			reqBody:     tenantRequest("pending-root", vpc1, pendingRoot, "10.95.2.0/24"),
+			expectedErr: true, expectedStatus: http.StatusBadRequest, expectedErrMsg: readyVpcPrefixIPBlockNotFound,
+		},
+		{
+			name: "linked operator root is not a tenant allocation", reqOrgName: tnOrg1, user: tnu,
+			reqBody:     tenantRequest("operator-root", vpc1, operatorRoot, "10.94.2.0/24"),
+			expectedErr: true, expectedStatus: http.StatusBadRequest, expectedErrMsg: readyVpcPrefixIPBlockNotFound,
+		},
+		{
+			name:           "tenant exact child from another Site",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			reqBody:        tenantRequest("wrong-site", vpc1, disabledRoot, "10.96.2.0/24"),
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    true,
+		},
+		{
+			name:           "tenant exact child requires a linked root",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			reqBody:        tenantRequest("unlinked", vpc1, unlinked, "10.99.1.0/24"),
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    true,
+		},
+		{
+			name:             "tenant IP Block lookup failure returns a server error",
+			reqOrgName:       tnOrg1,
+			user:             tnu,
+			reqBody:          tenantRequest("parent-lookup-error", vpc1, tenantRoot, "10.96.3.0/24"),
+			failParentLookup: true,
+			expectedErr:      true,
+			expectedStatus:   http.StatusInternalServerError,
+			expectedErrMsg:   "Failed to retrieve IP Block",
+		},
+		{
+			name:               "tenant exact reuse across VPCs",
+			reqOrgName:         tnOrg1,
+			user:               tnu,
+			reqBody:            tenantRequest("first tenant exact child", vpc1, tenantRoot, "10.96.2.0/24"),
+			expectedStatus:     http.StatusCreated,
+			expectedPrefix:     "10.96.2.0/24",
+			expectedTenantRoot: tenantRoot,
+			reuseVpc:           vpcMixedAllocation,
+		},
+		{
+			name:               "tenant exact whole slash 31",
+			reqOrgName:         tnOrg1,
+			user:               tnu,
+			reqBody:            tenantRequest("tenant exact whole slash 31", vpc1, smallRoot, "10.97.0.0/31"),
+			expectedStatus:     http.StatusCreated,
+			expectedPrefix:     "10.97.0.0/31",
+			expectedTenantRoot: smallRoot,
+		},
+		{
+			name:           "tenant exact disabled at Site",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			reqBody:        tenantRequest("tenant exact disabled at Site", vpc2, disabledRoot, "10.96.2.0/24"),
+			expectedStatus: http.StatusPreconditionFailed,
+			expectedErr:    true,
 		},
 		{
 			name:           "success with explicit CIDR",
@@ -760,6 +917,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			name:           "vpcprefix creation fails, sync workflow timeout",
 			reqOrgName:     tnOrg2,
 			reqBody:        okBodyTimeout,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -768,44 +926,109 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			name:           "explicit full grant rolls back on workflow timeout",
 			reqOrgName:     tnOrg2,
 			reqBody:        fullGrantTimeoutBody,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
 		},
 	}
 
-	tscCallCount := 0
-
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
-			// Setup echo server/context
-			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
-			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-			rec := httptest.NewRecorder()
-
-			ec := e.NewContext(req, rec)
-			ec.SetParamNames("orgName")
-			ec.SetParamValues(tc.reqOrgName)
-			if tc.user != nil {
-				ec.Set("user", tc.user)
-			}
-
-			ec.SetRequest(ec.Request().WithContext(ctx))
-
 			cipbh := CreateVpcPrefixHandler{
 				dbSession: dbSession,
 				tc:        tempClient,
 				cfg:       cfg,
 				scp:       scp,
 			}
-			err := cipbh.Handle(ec)
-			assert.Nil(t, err)
+			if tc.failParentLookup {
+				session := testMachineInitDB(t)
+				t.Cleanup(session.Close)
+				failed := false
+				session.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+					if event.Operation() != "SELECT" || !strings.Contains(event.Query, `FROM "ip_block" AS "ipb"`) {
+						return ctx
+					}
+					failed = true
+					queryCtx, cancel := context.WithCancel(ctx)
+					cancel()
+					return queryCtx
+				}))
+				cipbh.dbSession = session
+				t.Cleanup(func() { assert.True(t, failed, "expected the parent lookup to run") })
+			}
+			if tc.holdRootLock {
+				lock, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, lock.Rollback()) }()
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant1.ID, tenantRoot.ID)), false))
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(*tenantRoot.SitePrefixID), false))
+			}
+			post := func(body []byte) (echo.Context, *httptest.ResponseRecorder) {
+				e := echo.New()
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				rec := httptest.NewRecorder()
+
+				ec := e.NewContext(req, rec)
+				ec.SetParamNames("orgName")
+				ec.SetParamValues(tc.reqOrgName)
+				if tc.user != nil {
+					ec.Set("user", tc.user)
+				}
+
+				ec.SetRequest(ec.Request().WithContext(ctx))
+				require.NoError(t, cipbh.Handle(ec))
+				return ec, rec
+			}
+			tscCallCount := len(tsc.Calls)
+			site4CallCount := len(tsc1.Calls)
+			ec, rec := post(tc.reqBody)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusCreated)
 			require.Equal(t, tc.expectedStatus, rec.Code, rec.Body.String())
 
+			if tc.check != nil {
+				tc.check(t)
+			}
+			if tc.recoverTimeout {
+				// Core committed the request while REST observed a workflow timeout.
+				call := tsc1.Calls[len(tsc1.Calls)-2]
+				require.Equal(t, "CreateVpcPrefix", call.Arguments.Get(2))
+				sent := call.Arguments.Get(3).(*corev1.VpcPrefixCreationRequest)
+				require.Equal(t, uncertainRoot.SitePrefixID.String(), sent.GetSitePrefixId().GetValue())
+				id := uuid.MustParse(sent.GetId().GetValue())
+				dao := cdbm.NewVpcPrefixDAO(dbSession)
+				_, err := dao.GetByID(ctx, nil, id, nil)
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				manager := inventory.NewManageVpcPrefix(dbSession, nil)
+				err = manager.UpdateVpcPrefixesInDB(ctx, site4.ID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{{
+					Id: sent.Id, VpcId: sent.VpcId, Config: sent.Config, Metadata: sent.Metadata, SitePrefixId: sent.SitePrefixId,
+					Status: &corev1.VpcPrefixStatus{TenantState: corev1.TenantState_PROVISIONING},
+				}}})
+				require.NoError(t, err)
+				child, err := dao.GetByID(ctx, nil, id, nil)
+				require.NoError(t, err)
+				assert.Equal(t, vpc7.ID, child.VpcID)
+				assert.Equal(t, &uncertainRoot.ID, child.IPBlockID)
+				assert.Equal(t, "10.98.1.0/24", child.Prefix)
+				assert.Equal(t, cdbm.VpcPrefixStatusProvisioning, child.Status)
+				details, _, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{id.String()}}, paginator.PageInput{})
+				require.NoError(t, err)
+				require.Len(t, details, 1)
+				assert.Equal(t, child.Status, details[0].Status)
+
+			}
 			if tc.expectedErr {
+				assert.Len(t, tsc.Calls, tscCallCount)
+				calls := tsc1.Calls[site4CallCount:]
+				require.Len(t, calls, len(tc.site4Calls))
+				for i, method := range tc.site4Calls {
+					require.Equal(t, method, calls[i].Method)
+					if method == "ExecuteWorkflow" {
+						assert.Equal(t, "CreateVpcPrefix", calls[i].Arguments.Get(2))
+					}
+				}
 				if tc.expectedErrMsg != "" {
 					assert.Contains(t, rec.Body.String(), tc.expectedErrMsg)
 				}
@@ -814,7 +1037,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			}
 
 			resp := &model.APIVpcPrefix{}
-			err = json.Unmarshal(rec.Body.Bytes(), resp)
+			err := json.Unmarshal(rec.Body.Bytes(), resp)
 			assert.Nil(t, err)
 			// Validate response fields
 			assert.Equal(t, len(resp.StatusHistory), 1)
@@ -863,13 +1086,27 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			}
 
 			require.Equal(t, tscCallCount+1, len(tsc.Calls))
-			tscCallCount++
 			require.Equal(t, "ExecuteWorkflow", tsc.Calls[len(tsc.Calls)-1].Method)
 			require.Equal(t, 4, len(tsc.Calls[len(tsc.Calls)-1].Arguments))
 
 			// Check Temporal workflow call arguments
 			temporalReq, ok := tsc.Calls[len(tsc.Calls)-1].Arguments[3].(*corev1.VpcPrefixCreationRequest)
 			require.True(t, ok)
+			assert.Equal(t, resp.ID, temporalReq.GetId().GetValue())
+			root := tc.expectedTenantRoot
+			if root != nil {
+				assert.Equal(t, root.SitePrefixID.String(), temporalReq.GetSitePrefixId().GetValue())
+				assert.Equal(t, &root.ID, persistedVpcPrefix.IPBlockID)
+				assert.Equal(t, cutil.GetPtr(root.ID.String()), resp.IPBlockID)
+				stored, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, root.ID, nil)
+				require.NoError(t, err)
+				assert.False(t, stored.FullGrant)
+				ipamer := cipam.NewWithStorage(ipamStorage)
+				ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, root.RoutingType, root.InfrastructureProviderID.String(), root.SiteID.String()))
+				assert.Nil(t, ipamer.PrefixFrom(ctx, actualPrefix))
+			} else {
+				assert.Nil(t, temporalReq.GetSitePrefixId())
+			}
 			assert.Equal(t, resp.Name, temporalReq.Metadata.Name)
 			assert.Equal(t, *resp.Prefix, temporalReq.Config.Prefix)
 			if tc.expectedLabels != nil {
@@ -878,12 +1115,85 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 				assert.Equal(t, "networking", temporalReq.Metadata.Labels[0].GetValue())
 			}
 
+			if tc.reuseVpc != nil {
+				_, secondResponse := post(tenantRequest("second tenant exact child", tc.reuseVpc, root, actualPrefix))
+				require.Equal(t, http.StatusCreated, secondResponse.Code, secondResponse.Body.String())
+				secondCall := tsc.Calls[len(tsc.Calls)-1]
+				require.Equal(t, "CreateVpcPrefix", secondCall.Arguments.Get(2))
+				secondRequest := secondCall.Arguments.Get(3).(*corev1.VpcPrefixCreationRequest)
+				assert.Equal(t, tc.reuseVpc.GetSiteID().String(), secondRequest.GetVpcId().GetValue())
+				var second model.APIVpcPrefix
+				require.NoError(t, json.Unmarshal(secondResponse.Body.Bytes(), &second))
+				require.NotEqual(t, resp.ID, second.ID)
+				rows, _, err := cdbm.NewVpcPrefixDAO(dbSession).GetAll(ctx, nil, cdbm.VpcPrefixFilterInput{
+					IpBlockIDs: []uuid.UUID{root.ID}, Prefixes: []string{actualPrefix},
+				}, paginator.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Len(t, rows, 2)
+				idsByVpc := make(map[uuid.UUID]string)
+				for _, row := range rows {
+					idsByVpc[row.VpcID] = row.ID.String()
+				}
+				assert.Equal(t, map[uuid.UUID]string{vpc1.ID: resp.ID, tc.reuseVpc.ID: second.ID}, idsByVpc)
+			}
+
 			if tc.verifyChildSpanner {
 				span := oteltrace.SpanFromContext(ec.Request().Context())
 				assert.True(t, span.SpanContext().IsValid())
 			}
 		})
 	}
+
+	t.Run("concurrent creates under different roots share the tenant and Site name", func(t *testing.T) {
+		otherRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "other-name-test-root", site, ip, tenant1, "10.88.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+		siteClient := &tmocks.Client{}
+		pool := sc.NewClientPool(tcfg)
+		pool.IDClientMap[site.ID.String()] = siteClient
+		handler := NewCreateVpcPrefixHandler(dbSession, tempClient, pool, cfg)
+		request := func(method, id string, body []byte, handle echo.HandlerFunc) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, "/", bytes.NewReader(body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			ec := echo.New().NewContext(req, rec)
+			ec.SetParamNames("orgName", "id")
+			ec.SetParamValues(tnOrg1, id)
+			ec.Set("user", tnu)
+			require.NoError(t, handle(ec))
+			return rec
+		}
+		post := func(name string, root *cdbm.IPBlock, cidr string) *httptest.ResponseRecorder {
+			return request(http.MethodPost, "", tenantRequest(name, vpc1, root, cidr), handler.Handle)
+		}
+		const name = "concurrent-prefix"
+		const firstCIDR = "10.96.200.0/24"
+		// The first request has inserted its row and is waiting for the Site.
+		// Run the competing requests while that transaction is still open.
+		siteClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateVpcPrefix", mock.Anything).
+			Run(func(args mock.Arguments) {
+				if args.Get(3).(*corev1.VpcPrefixCreationRequest).GetConfig().GetPrefix() == firstCIDR {
+					duplicate := post(name, otherRoot, "10.88.1.0/24")
+					assert.Equal(t, http.StatusConflict, duplicate.Code, duplicate.Body.String())
+					distinct := post("other-concurrent-prefix", otherRoot, "10.88.2.0/24")
+					require.Equal(t, http.StatusCreated, distinct.Code, distinct.Body.String())
+					var child model.APIVpcPrefix
+					require.NoError(t, json.Unmarshal(distinct.Body.Bytes(), &child))
+					renameBody, err := json.Marshal(model.APIVpcPrefixUpdateRequest{Name: cutil.GetPtr(name)})
+					require.NoError(t, err)
+					update := NewUpdateVpcPrefixHandler(dbSession, tempClient, pool, cfg)
+					rename := request(http.MethodPatch, child.ID, renameBody, update.Handle)
+					assert.Equal(t, http.StatusConflict, rename.Code, rename.Body.String())
+				}
+			}).Return(wrun, nil)
+		first := post(name, tenantRoot, firstCIDR)
+		require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
+		require.Len(t, siteClient.Calls, 2)
+		rows, _, err := cdbm.NewVpcPrefixDAO(dbSession).GetAll(ctx, nil, cdbm.VpcPrefixFilterInput{
+			Names: []string{name}, SiteIDs: []uuid.UUID{site.ID}, TenantIDs: []uuid.UUID{tenant1.ID},
+		}, paginator.PageInput{}, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, firstCIDR, rows[0].Prefix)
+	})
 
 	t.Run("workflow failures roll back reservations for reuse", func(t *testing.T) {
 		ipamer := cipam.NewWithStorage(ipamStorage)
@@ -935,7 +1245,8 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 
 		lockAttempted := make(chan struct{})
 		releaseHandler := make(chan struct{})
-		dbSession.DB.AddQueryHook(&testVpcPrefixLockAttemptHook{
+		reader := testProviderGrantRepeatableReadSession(t)
+		reader.DB.AddQueryHook(&testVpcPrefixLockAttemptHook{
 			attempted: lockAttempted,
 			release:   releaseHandler,
 		})
@@ -960,7 +1271,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		handlerDone := make(chan error, 1)
 		go func() {
 			handlerDone <- (CreateVpcPrefixHandler{
-				dbSession: dbSession,
+				dbSession: reader,
 				tc:        tempClient,
 				cfg:       cfg,
 				scp:       scp,
@@ -1000,6 +1311,17 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, concurrentIPBlock.RoutingType, concurrentIPBlock.InfrastructureProviderID.String(), concurrentIPBlock.SiteID.String()))
 		assert.Nil(t, ipamer.PrefixFrom(ctx, "10.50.0.0/24"))
 	})
+}
+
+func testProviderGrantRepeatableReadSession(t *testing.T) *cdb.Session {
+	t.Helper()
+	t.Setenv("PGOPTIONS", `-c default_transaction_isolation=repeatable\ read`)
+	session := testMachineInitDB(t)
+	t.Cleanup(session.Close)
+	var isolation string
+	require.NoError(t, session.DB.NewRaw("SHOW default_transaction_isolation").Scan(context.Background(), &isolation))
+	require.Equal(t, "repeatable read", isolation)
+	return session
 }
 
 func testCreateVpcPrefix(t *testing.T, dbSession *cdb.Session, scp *sc.ClientPool, ipamStorage cipam.Storage, user *cdbm.User, reqOrgName string, reqBody []byte) *model.APIVpcPrefix {
@@ -1053,6 +1375,19 @@ func testCreateVpcPrefix(t *testing.T, dbSession *cdb.Session, scp *sc.ClientPoo
 	err = json.Unmarshal(rec.Body.Bytes(), rsp)
 	assert.Nil(t, err)
 	return rsp
+}
+
+func testVpcPrefixBuildTenantChild(t *testing.T, session *cdb.Session, site *cdbm.Site, ip *cdbm.InfrastructureProvider, tenant *cdbm.Tenant, vpc *cdbm.Vpc, user *cdbm.User, name, status string) *cdbm.VpcPrefix {
+	t.Helper()
+	ctx := context.Background()
+	root := testIPBlockBuildTenantSitePrefix(t, session, name+"-root", site, ip, tenant, "10.96.0.0", 16, cdbm.IPBlockStatusReady, user)
+	child, err := cdbm.NewVpcPrefixDAO(session).Create(ctx, nil, cdbm.VpcPrefixCreateInput{
+		Name: name, TenantOrg: tenant.Org, TenantID: tenant.ID, VpcID: vpc.ID, SiteID: site.ID, IpBlockID: &root.ID,
+		Prefix: "10.96.1.0/24", PrefixLength: 24, Status: status, CreatedBy: user.ID,
+	})
+	require.NoError(t, err)
+	common.TestBuildStatusDetail(t, session, child.ID.String(), status, nil)
+	return child
 }
 
 func TestVpcPrefixHandler_GetAll(t *testing.T) {
@@ -1183,6 +1518,7 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 		expectedVpcName        *string
 		expectetIPv4Name       *string
 		expectedIPv6Name       *string
+		retiredParentUsage     bool
 		verifyChildSpanner     bool
 	}{
 		{
@@ -1382,6 +1718,10 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			expectedCnt:    paginator.DefaultLimit,
 			expectedTotal:  &totalCount,
 		},
+		{
+			name: "reports usage after tenant parent retirement", reqOrgName: tnOrg1, user: tnu,
+			querySearch: cutil.GetPtr("retired-parent-child"), expectedStatus: http.StatusOK, expectedCnt: 1, retiredParentUsage: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1392,6 +1732,11 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			q := url.Values{}
 			if tc.querySiteID != nil {
 				q.Add("siteId", *tc.querySiteID)
+			}
+			if tc.retiredParentUsage {
+				child := testVpcPrefixBuildTenantChild(t, dbSession, site, ip, tenant1, vpc1, tnu, *tc.querySearch, cdbm.VpcPrefixStatusDeleting)
+				require.NoError(t, cdbm.NewIPBlockDAO(dbSession).Delete(ctx, nil, *child.IPBlockID))
+				q.Set("includeUsageStats", "true")
 			}
 			if tc.queryVpcID != nil {
 				q.Add("vpcId", *tc.queryVpcID)
@@ -1457,7 +1802,14 @@ func TestVpcPrefixHandler_GetAll(t *testing.T) {
 			resp := []model.APIVpcPrefix{}
 			err = json.Unmarshal(rec.Body.Bytes(), &resp)
 			assert.Nil(t, err)
-			assert.Equal(t, tc.expectedCnt, len(resp))
+			require.Len(t, resp, tc.expectedCnt)
+			if tc.retiredParentUsage {
+				assert.Equal(t, *tc.querySearch, resp[0].Name)
+				assert.Equal(t, cdbm.VpcPrefixStatusDeleting, resp[0].Status)
+				require.NotNil(t, resp[0].UsageStats)
+				assert.Zero(t, resp[0].UsageStats.AcquiredIPs)
+				return
+			}
 
 			ph := rec.Header().Get(pagination.ResponseHeaderName)
 			assert.NotEmpty(t, ph)
@@ -1608,6 +1960,8 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	tenantChild := testVpcPrefixBuildTenantChild(t, dbSession, site, ip, tenant1, vpc1, tnu, "tenant-child", cdbm.VpcPrefixStatusReady)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -1624,6 +1978,7 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 		queryIncludeUsageStats          *string
 		expectedVpcName                 *string
 		expectetIPName                  *string
+		retireParent                    bool
 		expectUsageStatsNonNil          bool
 		expectUsageStatsNil             bool
 		verifyUsageAcquisitionFromIface bool
@@ -1746,6 +2101,14 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 			queryIncludeUsageStats: cutil.GetPtr("true"),
 			expectUsageStatsNil:    true,
 		},
+		{
+			name: "returns tenant child usage with creation disabled", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedStatus: http.StatusOK, queryIncludeUsageStats: cutil.GetPtr("true"), expectUsageStatsNonNil: true,
+		},
+		{
+			name: "returns tenant child usage after parent retirement", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedStatus: http.StatusOK, queryIncludeUsageStats: cutil.GetPtr("true"), expectUsageStatsNonNil: true, retireParent: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1753,6 +2116,11 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 			// Setup echo server/context
 			e := echo.New()
 
+			if tc.retireParent {
+				_, err := cdbm.NewVpcPrefixDAO(dbSession).Update(ctx, nil, cdbm.VpcPrefixUpdateInput{VpcPrefixID: tenantChild.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusDeleting)})
+				require.NoError(t, err)
+				require.NoError(t, cdbm.NewIPBlockDAO(dbSession).Delete(ctx, nil, *tenantChild.IPBlockID))
+			}
 			q := url.Values{}
 			if tc.queryIncludeUsageStats != nil {
 				q.Set("includeUsageStats", *tc.queryIncludeUsageStats)
@@ -1809,8 +2177,17 @@ func TestVpcPrefixHandler_Get(t *testing.T) {
 						assert.Equal(t, *tc.expectetIPName, rsp.IPBlock.Name)
 					}
 					if tc.expectUsageStatsNonNil {
-						require.NotNil(t, rsp.IPBlock)
+						if tc.retireParent {
+							assert.Nil(t, rsp.IPBlock)
+							assert.Equal(t, cdbm.VpcPrefixStatusDeleting, rsp.Status)
+						} else {
+							require.NotNil(t, rsp.IPBlock)
+						}
 						require.NotNil(t, rsp.UsageStats)
+					}
+					if tc.id == tenantChild.ID.String() {
+						require.NotNil(t, rsp.UsageStats)
+						assert.Zero(t, rsp.UsageStats.AcquiredIPs)
 					}
 					if tc.expectUsageStatsNil {
 						require.NotNil(t, rsp.IPBlock)
@@ -2423,6 +2800,8 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	tenantChild := testVpcPrefixBuildTenantChild(t, dbSession, site, ip, tn1, vpc1, tnu, "tenant-child", cdbm.VpcPrefixStatusReady)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -2437,6 +2816,7 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 		expectedErrorMsg   *string
 		deleteInstanceID   *uuid.UUID
 		deleteVpcPrefixID  *uuid.UUID
+		holdParentLock     bool
 		verifyChildSpanner bool
 		tClient            *tmocks.Client
 		clientPool         *sc.ClientPool
@@ -2546,6 +2926,14 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 			expectedErr:    false,
 			expectedStatus: http.StatusAccepted,
 		},
+		{
+			name: "sibling deletion holds the tenant root lock", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedErr: true, expectedStatus: http.StatusConflict, expectedErrorMsg: cutil.GetPtr(tenantIPBlockLockConflictMessage), holdParentLock: true,
+		},
+		{
+			name: "deletes tenant child with creation disabled after lock release", reqOrgName: tnOrg1, user: tnu, id: tenantChild.ID.String(),
+			expectedStatus: http.StatusAccepted,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2582,6 +2970,12 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 				tc:        tClient,
 				scp:       clientPool,
 				cfg:       cfg,
+			}
+			if tc.holdParentLock {
+				lock, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, lock.Rollback()) })
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(tenantChild.IPBlockID.String()), false))
 			}
 			err := dsh.Handle(ec)
 			assert.Nil(t, err)

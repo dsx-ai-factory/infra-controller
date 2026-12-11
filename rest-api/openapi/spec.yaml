@@ -173,9 +173,9 @@ tags:
   - name: VPC Prefix
     x-displayName: VPC Prefix
     description: |-
-      VPC Prefix is a network prefix belonging to an IP Block allocated to a Tenant. Tenant can use VPC Prefixes to enable network connectivity between their Instances.
+      Tenants use VPC Prefixes to connect Instances in an FNN VPC.
 
-      VPC Prefixes configure FNN VPCs and use IPv4 or IPv6 IP Blocks granted to the Tenant through an Allocation (`managed: true`). Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. VPCs whose `networkVirtualizationType` is `ETHERNET_VIRTUALIZER` use IPv4 Subnets instead.
+      VPC Prefixes use provider-allocated IPv4 or IPv6 IP Blocks or an exact private IPv4 range from a tenant-created IP Block. VPCs whose `networkVirtualizationType` is `ETHERNET_VIRTUALIZER` use IPv4 Subnets instead.
   - name: Subnet
     description: |-
       Subnet is a network prefix belonging to an IP Block allocated to a Tenant. Tenant can use Subnets to enable network connectivity between their Instances.
@@ -1264,7 +1264,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '409':
-          description: Another Site owned by this provider already has the requested name, or a concurrent Site change or tenant IP Block mutation prevents the capability update.
+          description: Another Site owned by this provider already has the requested name, or a concurrent operation prevents the capability update. Conflicting operations include a Site capability change, Site deletion, modification of a tenant-created IP Block, and creation of a VPC Prefix from such a block.
           content:
             application/json:
               schema:
@@ -1288,7 +1288,7 @@ paths:
       description: |-
         Update a specific Site
 
-        Setting `capabilities.tenantSitePrefix` can return 409 during another Site capability change, Site deletion, or tenant IP Block mutation. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
+        Setting `capabilities.tenantSitePrefix` can return 409 while another request changes the capability, deletes the Site, modifies a tenant-created IP Block, or creates a VPC Prefix from one. Retry when the conflicting operations finish. Sustained activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks and their VPC Prefixes. A block or VPC Prefix created before the change may still become visible if its create response was lost.
 
         User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -1357,7 +1357,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '409':
-          description: A concurrent capability update, Site deletion, or tenant IP Block mutation prevents deletion.
+          description: Another request is changing the tenantSitePrefix capability, deleting the Site, modifying a tenant-created IP Block, or creating a VPC Prefix from one.
           content:
             application/json:
               schema:
@@ -1383,7 +1383,7 @@ paths:
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
-        Delete all Allocations before deleting the Site. A conflicting mutation returns 409 before deletion starts. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
+        Delete all Allocations before deleting the Site. Deletion returns 409 while another request changes the tenantSitePrefix capability, deletes the Site, modifies a tenant-created IP Block, or creates a VPC Prefix from one. Retry when the conflicting operations finish. Sustained activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site. After deletion, inventory can no longer recover a block or VPC Prefix there.
       parameters:
         - schema:
             type: boolean
@@ -2462,6 +2462,9 @@ paths:
                     message: Deletion request was accepted
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another operation holds the lock on an IP Block granted by this Allocation. Retry deletion after that operation finishes.
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Delete an Allocation by ID.
 
@@ -2914,7 +2917,7 @@ paths:
 
         A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. Concurrent creation can return 503 until setup completes. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
 
-        Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
+        Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. Tenant-created blocks support exact VPC Prefix creation. Subnet creation requires an allocated block.
       requestBody:
         content:
           application/json:
@@ -3131,7 +3134,7 @@ paths:
 
         Allocated tenant blocks remain managed through Allocations.
 
-        A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. The block remains Deleting until a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
+        A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. Delete every VPC Prefix attached to the block. Core keeps the block in Deleting until it physically removes the last child. REST removes the block after a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
 
         Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot delete tenant-created blocks unless they also have the owning tenant's admin role.
       tags:
@@ -4790,20 +4793,31 @@ paths:
               schema:
                 $ref: '#/components/schemas/VpcPrefix'
         '400':
+          description: The request is invalid. This includes an ipBlockId for which REST cannot find a Ready block owned by the Tenant at the VPC's Site.
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: REST resolved the request, but the Site could not find the VPC identified by vpcId or the parent network identified by ipBlockId.
+          $ref: '#/components/responses/NotFoundError'
         '409':
-          description: A VPC Prefix with the requested name already exists for the Tenant at the Site.
+          description: A VPC Prefix with the requested name already exists for the Tenant at the Site, or another request holds the lock for that name, the Site, or the tenant-created IP Block. Retry lock conflicts after the other request finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: Tenant-created IP Blocks are disabled at the Site, or the Site rejected the request because a precondition failed, such as the parent network no longer being Ready.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       description: |-
         Create a VPC Prefix for the org.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-        The VPC must be Ready and use FNN, and its Site must be Registered. `ipBlockId` must identify a Ready IP Block granted to the Tenant through an Allocation (`managed: true`) at the VPC's Site. Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. The selected IP Block determines whether the VPC Prefix uses IPv4 or IPv6.
+        The VPC must be Ready and use FNN, and its Site must be Registered. The selected IP Block must be Ready and belong to the Tenant at the VPC's Site.
 
-        Specify exactly one allocation selector. `prefixLength` lets NICo IPAM choose an available CIDR. `prefix` requests an exact, network-aligned CIDR contained by the selected IP Block. Both modes share the same allocation state; an unavailable explicit CIDR is rejected rather than replaced. A prefix equal to its IP Block reserves the whole block.
+        For a provider-allocated block (`managed: true`), supply either `prefixLength` for automatic allocation or `prefix` to reserve an exact, available CIDR. A prefix equal to the block reserves the whole block.
+
+        For a tenant-created block (`managed: false`), supply an exact, network-aligned RFC1918 IPv4 `prefix` contained by the block. The Tenant needs Site access and the Site must enable `tenantSitePrefix`. Identical CIDRs can be reused across distinct, isolated FNN VPCs when the Site enables overlap and both routing profiles permit it. The request returns 400 if routing or peerings make reuse unsafe, or if prefixes overlap within one VPC or nest. Tenant-created prefixes use per-VPC accounting outside cloud IPAM.
       requestBody:
         content:
           application/json:
@@ -4877,6 +4891,9 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Another operation holds the tenant-created parent IP Block lock. Retry deletion after that operation finishes.
+          $ref: '#/components/responses/ConflictError'
         '412':
           description: The Site rejected deletion because a precondition was not satisfied. The VPC Prefix's REST status is unchanged. Retry the request; contact support if it continues to fail.
           content:
@@ -4887,6 +4904,10 @@ paths:
         Delete a specific VPC Prefix by ID.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
+
+        If the provider has already retired the parent IP Block, inventory finishes deletion when the Site stops reporting the VPC Prefix. A remaining IPAM reservation under the same parent CIDR could belong to a later allocation. REST retains it for operator reconciliation.
+
+        Operators can search REST workflow logs for `IPAM reservation needs operator reconciliation`. The warning includes the VPC Prefix ID, retired IP Block ID, CIDR, and IPAM namespace. For the database lookup and instructions for checking ownership and contacting support, see [Deleting an Allocation](https://docs.nvidia.com/infra-controller/documentation/configuration-day-1/tenant-management#deleting-an-allocation).
       tags:
         - VPC Prefix
     patch:
@@ -4904,7 +4925,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: Another VPC Prefix with the requested name already exists for the Tenant at the Site.
+          description: Another VPC Prefix uses the requested name for the Tenant at the Site, or a concurrent operation holds the lock for that name. Retry lock conflicts after the other operation finishes.
           $ref: '#/components/responses/ConflictError'
       tags:
         - VPC Prefix
@@ -26206,7 +26227,7 @@ components:
           vpcId: 0b1c53a0-a27e-4714-98d7-0cd3bc579db2
           ipBlockId: 20d7dd4f-ae43-4245-a9d9-d093296009c4
           prefix: 10.217.98.0/25
-      description: Specify exactly one non-null allocation selector. Use `prefixLength` for automatic allocation or `prefix` to reserve an exact CIDR. The allocated prefix is immutable.
+      description: Specify exactly one non-null allocation selector. Tenant-created blocks require an exact `prefix`. Provider-allocated blocks also accept `prefixLength` for automatic allocation. The allocated prefix is immutable.
       properties:
         name:
           type: string
@@ -26227,12 +26248,12 @@ components:
         prefix:
           type: [string, 'null']
           minLength: 1
-          description: Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise. The CIDR must be contained by the selected IP Block, match its address family, and not overlap an existing reservation. An IPv4-mapped IPv6 CIDR is not accepted. Mutually exclusive with `prefixLength`.
+          description: Exact network-aligned CIDR. Tenant-created blocks require RFC1918 IPv4. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise. The CIDR must fit the selected block. Provider allocations must be available in IPAM. Tenant-created blocks permit identical CIDRs across eligible VPCs. An IPv4-mapped IPv6 CIDR is not accepted. Mutually exclusive with `prefixLength`.
         prefixLength:
           type: [integer, 'null']
           minimum: 8
           maximum: 126
-          description: Prefix length for automatic allocation. IPv4 accepts 8 through 31. IPv6 accepts 8 through 63 when the FNN VPC has `slaacEnabled=true`, or 8 through 126 otherwise. The selected IP Block must contain a prefix of the requested length. Mutually exclusive with `prefix`.
+          description: Prefix length for automatic allocation from a provider-allocated block. IPv4 accepts 8 through 31. IPv6 accepts 8 through 63 when the FNN VPC has `slaacEnabled=true`, or 8 through 126 otherwise. The selected IP Block must contain a prefix of the requested length. Mutually exclusive with `prefix`.
       oneOf:
         - title: VpcPrefixAutomaticCreateRequest
           required:
@@ -26285,7 +26306,7 @@ components:
             prefix:
               type: string
               minLength: 1
-              description: Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
+              description: Exact network-aligned CIDR. Tenant-created blocks require RFC1918 IPv4. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
           not:
             required:
               - prefixLength

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/ipam"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
@@ -21,12 +22,18 @@ import (
 	cipam "github.com/NVIDIA/infra-controller/rest-api/ipam"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	sc "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/client/site"
+	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 	cwu "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/util"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
+	"go.temporal.io/sdk/client"
+	tmocks "go.temporal.io/sdk/mocks"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/uuid"
@@ -86,6 +93,8 @@ func testVPCPrefixSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create Status Details table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.StatusDetail)(nil))
 	assert.Nil(t, err)
+	require.NoError(t, dbSession.DB.ResetModel(context.Background(),
+		(*cdbm.NVLinkLogicalPartition)(nil), (*cdbm.NetworkSecurityGroup)(nil), (*cdbm.IPBlock)(nil)))
 	// create VPC table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Vpc)(nil))
 	assert.Nil(t, err)
@@ -280,7 +289,7 @@ func TestManageVpcPrefix_UpdateVpcPrefixesInDB(t *testing.T) {
 
 	vpc1 := testVPCBuildVPC(t, dbSession, "test-vpc-1", ip, tn, st, cutil.GetPtr(uuid.New()), nil, tnu, cdbm.VpcStatusReady)
 
-	ipb1 := testVPCPrefixBuildIPBlock(t, dbSession, "testipb", st, ip, &st.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "192.168.0.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, tnu)
+	ipb1 := testVPCPrefixBuildIPBlock(t, dbSession, "testipb", st, ip, &tn.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "192.168.0.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, tnu)
 	assert.NotNil(t, ipb1)
 
 	_, err := ipam.CreateIpamEntryForIPBlock(ctx, ipamStorage, ipb1.Prefix, ipb1.PrefixLength, ipb1.RoutingType, ipb1.InfrastructureProviderID.String(), ipb1.SiteID.String())
@@ -632,12 +641,396 @@ func TestManageVpcPrefix_UpdateVpcPrefixesInDB(t *testing.T) {
 			run:  testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores,
 		},
 		{
+			name: "retries a mixed-parent page and recovers each child under its own root",
+			run:  testMixedParentVpcPrefixRecovery,
+		},
+		{
+			name: "reports conflicting live inventory status and accepts a fresh observation",
+			run:  testConcurrentVpcPrefixStatus,
+		},
+		{
+			name: "updates tenant child status while a sibling deletion holds the parent lock",
+			run:  testTenantVpcPrefixSiblingStatus,
+		},
+		{
+			name: "preserves tenant child deletion and provider IPAM after root retirement",
+			run:  testTenantVpcPrefixRetirement,
+		},
+		{
+			name: "skips provider recovery when its grant retires after candidate selection",
+			run:  testProviderVpcPrefixRecoveryAfterRetirement,
+		},
+		{
+			name: "cleans up children of retired provider allocations",
+			run:  testRetiredProviderVpcPrefixCleanup,
+		},
+		{
 			name: "updates VPC Prefix name and labels from Site",
 			run:  testManageVpcPrefixUpdateVpcPrefixesInDBUpdatesMetadataFromSite,
 		},
 	}
 	for _, test := range regressionTests {
 		t.Run(test.name, test.run)
+	}
+}
+
+type tenantVpcPrefixFixture struct {
+	session   *cdb.Session
+	vpc       *cdbm.Vpc
+	allocated *cdbm.IPBlock
+	ipamer    cipam.Ipamer
+	rootID    uuid.UUID
+	childID   uuid.UUID
+	child     *corev1.VpcPrefix
+}
+
+func newTenantVpcPrefixFixture(t *testing.T) tenantVpcPrefixFixture {
+	t.Helper()
+	ctx := context.Background()
+	session := testVpcPrefixInitDB(t)
+	t.Cleanup(session.Close)
+	testVPCPrefixSetupSchema(t, session)
+	user := testVPCBuildUser(t, session, uuid.NewString(), "provider", []string{"FORGE_PROVIDER_ADMIN"})
+	provider := testVPCSiteBuildInfrastructureProvider(t, session, "provider", "provider", user)
+	site := testVPCBuildSite(t, session, provider, "site", user)
+	tenant := testVPCBuildTenant(t, session, "tenant", "tenant", user)
+	controllerVpcID := uuid.New()
+	vpc := testVPCBuildVPC(t, session, "vpc", provider, tenant, site, &controllerVpcID, nil, user, cdbm.VpcStatusReady)
+	allocated := testVPCPrefixBuildIPBlock(t, session, "allocated", site, provider, &tenant.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "10.20.0.0", 16, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, user)
+	storage := ipam.NewIpamStorage(session.DB, nil)
+	_, err := ipam.CreateIpamEntryForIPBlock(ctx, storage, allocated.Prefix, allocated.PrefixLength, allocated.RoutingType, provider.ID.String(), site.ID.String())
+	require.NoError(t, err)
+	namespace := ipam.GetIpamNamespaceForIPBlock(ctx, allocated.RoutingType, provider.ID.String(), site.ID.String())
+	ipamer := cipam.NewWithStorage(storage)
+	ipamer.SetNamespace(namespace)
+
+	rootID, childID := uuid.New(), uuid.New()
+	child := &corev1.VpcPrefix{
+		Id: &corev1.VpcPrefixId{Value: childID.String()}, VpcId: &corev1.VpcId{Value: controllerVpcID.String()},
+		SitePrefixId: &corev1.SitePrefixId{Value: rootID.String()},
+		Config:       &corev1.VpcPrefixConfig{Prefix: "10.20.1.0/24"}, Status: &corev1.VpcPrefixStatus{TenantState: corev1.TenantState_READY},
+	}
+	return tenantVpcPrefixFixture{
+		session: session, vpc: vpc, allocated: allocated, ipamer: ipamer,
+		rootID: rootID, childID: childID, child: child,
+	}
+}
+
+func (f tenantVpcPrefixFixture) publishRetiringRoot(t *testing.T) *cdbm.IPBlock {
+	t.Helper()
+	root, err := cdbm.NewIPBlockDAO(f.session).Create(context.Background(), nil, cdbm.IPBlockCreateInput{
+		Name: "tenant-root", SiteID: f.vpc.SiteID, InfrastructureProviderID: f.vpc.InfrastructureProviderID, TenantID: &f.vpc.TenantID,
+		SitePrefixID: &f.rootID, Managed: cutil.GetPtr(false), RoutingType: f.allocated.RoutingType,
+		ProtocolVersion: f.allocated.ProtocolVersion, Prefix: "10.0.0.0", PrefixLength: 8, Status: cdbm.IPBlockStatusDeleting, CreatedBy: &f.vpc.CreatedBy,
+	})
+	require.NoError(t, err)
+	return root
+}
+
+func testMixedParentVpcPrefixRecovery(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	child := f.child
+	operatorID, providerChildID := uuid.New(), uuid.New()
+	providerChild := &corev1.VpcPrefix{
+		Id: &corev1.VpcPrefixId{Value: providerChildID.String()}, VpcId: child.VpcId,
+		SitePrefixId: &corev1.SitePrefixId{Value: operatorID.String()},
+		Config:       &corev1.VpcPrefixConfig{Prefix: "10.20.2.0/24"}, Status: child.Status,
+	}
+	outsideChild := &corev1.VpcPrefix{
+		Id: &corev1.VpcPrefixId{Value: uuid.NewString()}, VpcId: child.VpcId, SitePrefixId: providerChild.SitePrefixId,
+		Config: &corev1.VpcPrefixConfig{Prefix: "10.20.128.0/24"}, Status: child.Status,
+	}
+	inventory := &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{child, providerChild, outsideChild}}
+	tc := &tmocks.Client{}
+	pool := testTemporalSiteClientPool(t)
+	pool.IDClientMap[f.vpc.SiteID.String()] = tc
+	manager := NewManageVpcPrefix(f.session, pool)
+	dao := cdbm.NewVpcPrefixDAO(f.session)
+
+	lookup := mock.MatchedBy(func(req grpcproxy.Request) bool {
+		var ids corev1.SitePrefixesByIdsRequest
+		if req.FullMethod != corev1.Forge_FindSitePrefixesByIds_FullMethodName || protojson.Unmarshal(req.RequestJSON, &ids) != nil {
+			return false
+		}
+		if len(ids.SitePrefixIds) != 2 {
+			return false
+		}
+		first, second := ids.SitePrefixIds[0].GetValue(), ids.SitePrefixIds[1].GetValue()
+		return (first == f.rootID.String() && second == operatorID.String()) || (first == operatorID.String() && second == f.rootID.String())
+	})
+	options := mock.MatchedBy(func(opts client.StartWorkflowOptions) bool {
+		return opts.TaskQueue == queue.SiteTaskQueue && opts.WorkflowExecutionTimeout > 0 && opts.WorkflowExecutionTimeout <= 5*time.Second
+	})
+	tc.On("ExecuteWorkflow", mock.Anything, options, grpcproxy.Core.WorkflowName, lookup).Return(nil, context.DeadlineExceeded).Once()
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, inventory))
+	for _, entry := range inventory.VpcPrefixes {
+		_, err := dao.GetByID(ctx, nil, uuid.MustParse(entry.Id.Value), nil)
+		require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+		require.Nil(t, f.ipamer.PrefixFrom(ctx, entry.Config.Prefix))
+	}
+	response, err := protojson.Marshal(&corev1.SitePrefixList{SitePrefixes: []*corev1.SitePrefix{
+		{Id: child.SitePrefixId, Config: &corev1.SitePrefixConfig{Prefix: "10.0.0.0/8", TenantOrganizationId: &f.vpc.Org},
+			Status: &corev1.SitePrefixStatus{Authority: corev1.SitePrefixAuthority_SITE_PREFIX_AUTHORITY_TENANT_MANAGED}},
+		{Id: providerChild.SitePrefixId, Config: &corev1.SitePrefixConfig{Prefix: "10.20.0.0/17"},
+			Status: &corev1.SitePrefixStatus{Authority: corev1.SitePrefixAuthority_SITE_PREFIX_AUTHORITY_OPERATOR_MANAGED}},
+	}})
+	require.NoError(t, err)
+	run := &tmocks.WorkflowRun{}
+	run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		args.Get(1).(*grpcproxy.Response).ResponseJSON = response
+	}).Return(nil).Once()
+	tc.On("ExecuteWorkflow", mock.Anything, options, grpcproxy.Core.WorkflowName, lookup).Return(run, nil).Once()
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, inventory))
+	recovered, err := dao.GetByID(ctx, nil, providerChildID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, &f.allocated.ID, recovered.IPBlockID)
+	assert.Equal(t, f.vpc.ID, recovered.VpcID)
+	assert.Equal(t, providerChild.Config.Prefix, recovered.Prefix)
+	require.NotNil(t, f.ipamer.PrefixFrom(ctx, providerChild.Config.Prefix))
+	require.Nil(t, f.ipamer.PrefixFrom(ctx, child.Config.Prefix))
+	tc.AssertExpectations(t)
+	run.AssertExpectations(t)
+	_, err = dao.GetByID(ctx, nil, uuid.MustParse(outsideChild.Id.Value), nil)
+	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+	require.Nil(t, f.ipamer.PrefixFrom(ctx, outsideChild.Config.Prefix))
+	inventory.VpcPrefixes = []*corev1.VpcPrefix{child, providerChild}
+	_, err = dao.GetByID(ctx, nil, f.childID, nil)
+	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+
+	root := f.publishRetiringRoot(t)
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, inventory))
+	stored, err := dao.GetByID(ctx, nil, f.childID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, &root.ID, stored.IPBlockID)
+	assert.Equal(t, f.vpc.ID, stored.VpcID)
+	assert.Equal(t, f.vpc.TenantID, stored.TenantID)
+	assert.Equal(t, child.Config.Prefix, stored.Prefix)
+	assert.Nil(t, f.ipamer.PrefixFrom(ctx, stored.Prefix))
+}
+
+// Seed the already-observed child independently of the mixed-page recovery scenario.
+func (f tenantVpcPrefixFixture) createObservedChild(t *testing.T, root *cdbm.IPBlock, status string) *cdbm.VpcPrefix {
+	t.Helper()
+	child, err := cdbm.NewVpcPrefixDAO(f.session).Create(context.Background(), nil, cdbm.VpcPrefixCreateInput{
+		VpcPrefixID: &f.childID, VpcID: f.vpc.ID, SiteID: f.vpc.SiteID, TenantID: f.vpc.TenantID, TenantOrg: f.vpc.Org,
+		IpBlockID: &root.ID, Name: "tenant-child", Prefix: f.child.GetConfig().GetPrefix(), PrefixLength: 24,
+		Status: status, CreatedBy: f.vpc.CreatedBy,
+	})
+	require.NoError(t, err)
+	return child
+}
+
+func testConcurrentVpcPrefixStatus(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	child := f.createObservedChild(t, f.publishRetiringRoot(t), cdbm.VpcPrefixStatusProvisioning)
+	manager := NewManageVpcPrefix(f.session, nil)
+	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusReady, "ready"))
+	err := manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusError, "failed")
+	require.ErrorContains(t, err, cdbm.VpcPrefixStatusReady)
+	dao := cdbm.NewVpcPrefixDAO(f.session)
+	current, err := dao.GetByID(ctx, nil, child.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, cdbm.VpcPrefixStatusReady, current.Status)
+	details, _, err := cdbm.NewStatusDetailDAO(f.session).GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{child.ID.String()}}, cdbp.PageInput{})
+	require.NoError(t, err)
+	for _, detail := range details {
+		require.NotEqual(t, cdbm.VpcPrefixStatusError, detail.Status)
+	}
+	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, current, cdbm.VpcPrefixStatusError, "failed"))
+	current, err = dao.GetByID(ctx, nil, child.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, cdbm.VpcPrefixStatusError, current.Status)
+	require.NoError(t, dao.Delete(ctx, nil, child.ID))
+	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusReady, "late observation"))
+}
+
+func testTenantVpcPrefixSiblingStatus(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	root := f.publishRetiringRoot(t)
+	child := f.createObservedChild(t, root, cdbm.VpcPrefixStatusReady)
+
+	lock, err := cdb.BeginTx(ctx, f.session, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, lock.Rollback()) })
+	require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(root.ID.String()), false))
+	f.child.Status.TenantState = corev1.TenantState_CONFIGURING
+	manager := NewManageVpcPrefix(f.session, nil)
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{f.child}}))
+	stored, err := cdbm.NewVpcPrefixDAO(f.session).GetByID(ctx, nil, child.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, cdbm.VpcPrefixStatusProvisioning, stored.Status)
+}
+
+type providerGrantQueryHook func(context.Context, *bun.QueryEvent)
+
+func (hook providerGrantQueryHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	hook(ctx, event)
+	return ctx
+}
+
+func (providerGrantQueryHook) AfterQuery(context.Context, *bun.QueryEvent) {}
+
+func testProviderVpcPrefixRecoveryAfterRetirement(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	f.child.SitePrefixId = nil
+	t.Setenv("PGOPTIONS", `-c default_transaction_isolation=repeatable\ read`)
+	reader := testVpcPrefixInitDB(t)
+	t.Cleanup(reader.Close)
+	var isolation string
+	require.NoError(t, reader.DB.NewRaw("SHOW default_transaction_isolation").Scan(ctx, &isolation))
+	require.Equal(t, "repeatable read", isolation)
+
+	key := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", f.vpc.TenantID, f.allocated.ID))
+	lockQuery := fmt.Sprintf("SELECT pg_try_advisory_xact_lock(%d)", key)
+	retired := false
+	reader.DB.AddQueryHook(providerGrantQueryHook(func(ctx context.Context, event *bun.QueryEvent) {
+		if event.Query != lockQuery || retired {
+			return
+		}
+		err := cdb.WithTx(ctx, f.session, func(tx *cdb.Tx) error {
+			err := tx.AcquireAdvisoryLock(ctx, key, false)
+			if err != nil {
+				return err
+			}
+			return cdbm.NewIPBlockDAO(f.session).Delete(ctx, tx, f.allocated.ID)
+		})
+		require.NoError(t, err)
+		retired = true
+	}))
+	manager := NewManageVpcPrefix(reader, nil)
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{f.child}}))
+	require.True(t, retired)
+	_, err := cdbm.NewVpcPrefixDAO(f.session).GetByID(ctx, nil, f.childID, nil)
+	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+	require.Nil(t, f.ipamer.PrefixFrom(ctx, f.child.GetConfig().GetPrefix()))
+}
+
+func testRetiredProviderVpcPrefixCleanup(t *testing.T) {
+	tests := []struct {
+		name               string
+		childCIDR          string
+		reservationParent  string
+		wantReconciliation bool
+	}{
+		{name: "full grant", childCIDR: "10.20.0.0/16"},
+		{name: "released child", childCIDR: "10.20.1.0/24"},
+		{name: "ambiguous reservation requires operator reconciliation", childCIDR: "10.20.1.0/24", reservationParent: "10.20.0.0/16", wantReconciliation: true},
+		{name: "reallocated under another parent", childCIDR: "10.20.1.0/24", reservationParent: "10.20.0.0/17"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newTenantVpcPrefixFixture(t)
+			block := f.allocated
+			blockCIDR := ipam.GetCidrForIPBlock(ctx, block.Prefix, block.PrefixLength)
+			storage := ipam.NewIpamStorage(f.session.DB, nil)
+			_, bits, err := ipam.ParseCidrIntoPrefixAndBlockSize(tc.childCIDR)
+			require.NoError(t, err)
+			if tc.childCIDR == blockCIDR {
+				_, err = ipam.CreateChildIpamEntryForIPBlock(ctx, nil, f.session, storage, block, bits)
+				require.NoError(t, err)
+			}
+			dao := cdbm.NewVpcPrefixDAO(f.session)
+			child, err := dao.Create(ctx, nil, cdbm.VpcPrefixCreateInput{
+				Name: "provider-child", VpcID: f.vpc.ID, SiteID: f.vpc.SiteID, TenantID: f.vpc.TenantID,
+				TenantOrg: f.vpc.Org, IpBlockID: &block.ID, Prefix: tc.childCIDR, PrefixLength: bits,
+				Status: cdbm.VpcPrefixStatusDeleting, CreatedBy: f.vpc.CreatedBy,
+			})
+			require.NoError(t, err)
+			require.NoError(t, cdbm.NewIPBlockDAO(f.session).Delete(ctx, nil, block.ID))
+			if tc.reservationParent != "" && tc.reservationParent != blockCIDR {
+				_, err = f.ipamer.AcquireSpecificChildPrefix(ctx, blockCIDR, tc.reservationParent)
+				require.NoError(t, err)
+			}
+			if tc.reservationParent != "" {
+				_, err = f.ipamer.AcquireSpecificChildPrefix(ctx, tc.reservationParent, tc.childCIDR)
+				require.NoError(t, err)
+			}
+			manager := NewManageVpcPrefix(f.session, nil)
+			require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, child.SiteID, &corev1.VpcPrefixInventory{}))
+			_, err = dao.GetByID(ctx, nil, child.ID, nil)
+			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			require.NotNil(t, f.ipamer.PrefixFrom(ctx, blockCIDR))
+			if tc.reservationParent != "" {
+				retained := f.ipamer.PrefixFrom(ctx, tc.childCIDR)
+				require.NotNil(t, retained)
+				assert.Equal(t, tc.reservationParent, retained.ParentCidr)
+			}
+			require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, child.SiteID, &corev1.VpcPrefixInventory{}))
+			details, _, err := cdbm.NewStatusDetailDAO(f.session).GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{child.ID.String()}}, cdbp.PageInput{})
+			require.NoError(t, err)
+			if tc.wantReconciliation {
+				require.Len(t, details, 1)
+				assert.Equal(t, cdbm.VpcPrefixStatusDeleted, details[0].Status)
+				require.NotNil(t, details[0].Message)
+				// The operator guide uses this pattern to find reservations after workflow logs expire.
+				assert.Regexp(t, "^IPAM reservation .* was retained after provider IP Block ", *details[0].Message)
+				assert.Contains(t, *details[0].Message, child.Prefix)
+				assert.Contains(t, *details[0].Message, block.ID.String())
+				assert.Contains(t, *details[0].Message, ipam.GetIpamNamespaceForIPBlock(ctx, block.RoutingType, block.InfrastructureProviderID.String(), block.SiteID.String()))
+			} else {
+				assert.Empty(t, details)
+			}
+		})
+	}
+}
+
+func testTenantVpcPrefixRetirement(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	root := f.publishRetiringRoot(t)
+	child := f.createObservedChild(t, root, cdbm.VpcPrefixStatusProvisioning)
+	manager := NewManageVpcPrefix(f.session, nil)
+	dao := cdbm.NewVpcPrefixDAO(f.session)
+
+	// A provider allocation may independently reserve the same range.
+	_, err := f.ipamer.AcquireSpecificChildPrefix(ctx, "10.20.0.0/16", child.Prefix)
+	require.NoError(t, err)
+	_, err = dao.Update(ctx, nil, cdbm.VpcPrefixUpdateInput{VpcPrefixID: child.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusDeleting)})
+	require.NoError(t, err)
+	// Inventory may already have read the child when DELETE commits.
+	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusReady, "stale Ready inventory"))
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{f.child}}))
+	stored, err := dao.GetByID(ctx, nil, child.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, cdbm.VpcPrefixStatusDeleting, stored.Status)
+
+	require.NoError(t, cdbm.NewIPBlockDAO(f.session).Delete(ctx, nil, root.ID))
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, &corev1.VpcPrefixInventory{}))
+	_, err = dao.GetByID(ctx, nil, child.ID, nil)
+	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+	assert.NotNil(t, f.ipamer.PrefixFrom(ctx, child.Prefix))
+}
+
+func TestVerifiedOperatorRoots(t *testing.T) {
+	id := uuid.New()
+	operator := corev1.SitePrefixAuthority_SITE_PREFIX_AUTHORITY_OPERATOR_MANAGED
+	newRoot := func(id uuid.UUID, cidr string, authority corev1.SitePrefixAuthority, owner *string) *corev1.SitePrefix {
+		return &corev1.SitePrefix{
+			Id: &corev1.SitePrefixId{Value: id.String()}, Status: &corev1.SitePrefixStatus{Authority: authority},
+			Config: &corev1.SitePrefixConfig{Prefix: cidr, TenantOrganizationId: owner},
+		}
+	}
+	valid := newRoot(id, "10.0.0.0/8", operator, nil)
+	tenant := newRoot(id, "10.0.0.0/8", corev1.SitePrefixAuthority_SITE_PREFIX_AUTHORITY_TENANT_MANAGED, cutil.GetPtr("tenant"))
+	tests := []struct {
+		name    string
+		parents []*corev1.SitePrefix
+	}{
+		{"conflicting records", []*corev1.SitePrefix{valid, tenant}},
+		{"operator with tenant owner", []*corev1.SitePrefix{newRoot(id, "10.0.0.0/8", operator, cutil.GetPtr("tenant"))}},
+		{"misaligned operator range", []*corev1.SitePrefix{newRoot(id, "10.1.0.0/8", operator, nil)}},
+		{"unspecified authority", []*corev1.SitePrefix{newRoot(id, "10.0.0.0/8", corev1.SitePrefixAuthority_SITE_PREFIX_AUTHORITY_UNSPECIFIED, nil)}},
+		{"unrequested parent", []*corev1.SitePrefix{newRoot(uuid.New(), "10.0.0.0/8", operator, nil)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Empty(t, verifiedOperatorRoots(map[uuid.UUID]bool{id: true}, tc.parents))
+		})
 	}
 }
 
@@ -953,6 +1346,10 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 			Exec(ctx)
 		require.NoError(t, err)
 
+		// Both names were claimed while the original row was soft-deleted.
+		fallback := existing[0].Name + "-recovered-" + controllerVpcPrefixID.String()[:8]
+		testVPCBuildVPCPrefix(t, dbSession, existing[0].Name, site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.91.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
+		testVPCBuildVPCPrefix(t, dbSession, fallback, site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.92.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
 		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, inventory)
 		require.NoError(t, err)
 		assert.Contains(t, logOutput.String(), "created or undeleted VPC Prefix from Site inventory")
@@ -960,6 +1357,7 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		restored, err := vpcPrefixDAO.GetByID(ctx, nil, controllerVpcPrefixID, nil)
 		require.NoError(t, err)
 		assert.Nil(t, restored.Deleted)
+		assert.Equal(t, fallback+"-2", restored.Name)
 		assert.Empty(t, restored.Labels)
 		assert.False(t, restored.IsMissingOnSite)
 		assert.Equal(t, cdbm.VpcPrefixStatusReady, restored.Status)
@@ -1220,6 +1618,22 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
+	operatorID := uuid.New()
+	blocks := cdbm.NewIPBlockDAO(dbSession)
+	operator, err := blocks.Create(ctx, nil, cdbm.IPBlockCreateInput{
+		Name: "operator-root", SiteID: site.ID, InfrastructureProviderID: provider.ID,
+		RoutingType: ipBlock.RoutingType, ProtocolVersion: ipBlock.ProtocolVersion, Prefix: "10.0.0.0", PrefixLength: 8,
+		Status: cdbm.IPBlockStatusReady, CreatedBy: &providerUser.ID,
+	})
+	require.NoError(t, err)
+	foreignTenant := testVPCBuildTenant(t, dbSession, "other", "other", providerUser)
+	foreignID := uuid.New()
+	_, err = cdbm.NewIPBlockDAO(dbSession).Create(ctx, nil, cdbm.IPBlockCreateInput{
+		Name: "other-tenant-root", SiteID: site.ID, InfrastructureProviderID: provider.ID, TenantID: &foreignTenant.ID,
+		SitePrefixID: &foreignID, Managed: cutil.GetPtr(false), RoutingType: ipBlock.RoutingType, ProtocolVersion: ipBlock.ProtocolVersion,
+		Prefix: "10.0.0.0", PrefixLength: 8, Status: cdbm.IPBlockStatusReady, CreatedBy: &providerUser.ID,
+	})
+	require.NoError(t, err)
 	ipamer := cipam.NewWithStorage(ipamStorage)
 	ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
 		ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
@@ -1239,6 +1653,7 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 		wantVpcPrefix       bool
 		wantName            string
 		wantNamePref        string
+		linkOperatorRoot    bool
 		parentPending       bool
 		wantLabels          cdbm.Labels
 	}{
@@ -1364,6 +1779,22 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 			wantLabels:    cdbm.Labels{"owner": "networking"},
 		},
 		{
+			name:             "reported operator root recovers through the tenant's provider allocation once linked",
+			linkOperatorRoot: true,
+			controllerVpcPrefix: &corev1.VpcPrefix{
+				Id: &corev1.VpcPrefixId{Value: uuid.NewString()}, VpcId: &corev1.VpcId{Value: controllerVpcID.String()},
+				SitePrefixId: &corev1.SitePrefixId{Value: operatorID.String()}, Config: &corev1.VpcPrefixConfig{Prefix: "10.7.1.0/24"},
+			},
+			wantVpcPrefix: true,
+		},
+		{
+			name: "another tenant's exact root cannot fall back to a provider allocation",
+			controllerVpcPrefix: &corev1.VpcPrefix{
+				Id: &corev1.VpcPrefixId{Value: uuid.NewString()}, VpcId: &corev1.VpcId{Value: controllerVpcID.String()},
+				SitePrefixId: &corev1.SitePrefixId{Value: foreignID.String()}, Config: &corev1.VpcPrefixConfig{Prefix: "10.7.2.0/24"},
+			},
+		},
+		{
 			name: "ignores a more-specific TenantManaged SitePrefix without legacy IPAM",
 			controllerVpcPrefix: &corev1.VpcPrefix{
 				Id:    &corev1.VpcPrefixId{Value: uuid.NewString()},
@@ -1389,7 +1820,13 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 					assert.NoError(t, err)
 				})
 			}
-			vpcPrefix := manager.createOrUpdateVpcPrefixFromSite(ctx, site, tt.controllerVpcPrefix)
+			if tt.linkOperatorRoot {
+				require.Nil(t, manager.createOrUpdateVpcPrefixFromSite(ctx, site, nil, tt.controllerVpcPrefix))
+				require.Nil(t, ipamer.PrefixFrom(ctx, tt.controllerVpcPrefix.Config.Prefix))
+				_, err := blocks.LinkSitePrefix(ctx, nil, operator.ID, operatorID)
+				require.NoError(t, err)
+			}
+			vpcPrefix := manager.createOrUpdateVpcPrefixFromSite(ctx, site, nil, tt.controllerVpcPrefix)
 			if tt.parentPending {
 				// A skipped parent must leave neither a child row nor an IPAM reservation.
 				_, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.controllerVpcPrefix.Id.Value), nil)
@@ -1398,7 +1835,7 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 				// Reuse exactly this inventory after confirmation to rule out invalid input.
 				_, err = cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: parentVpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusReady)})
 				require.NoError(t, err)
-				require.NotNil(t, manager.createOrUpdateVpcPrefixFromSite(ctx, site, tt.controllerVpcPrefix))
+				require.NotNil(t, manager.createOrUpdateVpcPrefixFromSite(ctx, site, nil, tt.controllerVpcPrefix))
 				assert.NotNil(t, ipamer.PrefixFrom(ctx, tt.controllerVpcPrefix.Config.Prefix))
 			}
 			if tt.wantVpcPrefix {
@@ -1524,7 +1961,7 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 			}
 
 			testManager := ManageVpcPrefix{dbSession: testDBSession}
-			restored := testManager.createOrUpdateVpcPrefixFromSite(testCtx, testSite, controllerVpcPrefix)
+			restored := testManager.createOrUpdateVpcPrefixFromSite(testCtx, testSite, nil, controllerVpcPrefix)
 			if !test.expectedRestore {
 				assert.Nil(t, restored)
 				deleted, _, getErr := testVpcPrefixDAO.GetAll(
@@ -1615,7 +2052,7 @@ func testCreateOrUpdateVpcPrefixRejectsHostBitsEqualLengthCIDR(t *testing.T) {
 
 	hostBitsVpcPrefixID := uuid.New()
 	manager := ManageVpcPrefix{dbSession: dbSession}
-	created := manager.createOrUpdateVpcPrefixFromSite(ctx, site, &corev1.VpcPrefix{
+	created := manager.createOrUpdateVpcPrefixFromSite(ctx, site, nil, &corev1.VpcPrefix{
 		Id:    &corev1.VpcPrefixId{Value: hostBitsVpcPrefixID.String()},
 		VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
 		Config: &corev1.VpcPrefixConfig{
@@ -1690,7 +2127,7 @@ func testCreateOrUpdateVpcPrefixSkipsFullGrantIPBlock(t *testing.T) {
 
 	childVpcPrefixID := uuid.New()
 	manager := ManageVpcPrefix{dbSession: dbSession}
-	created := manager.createOrUpdateVpcPrefixFromSite(ctx, site, &corev1.VpcPrefix{
+	created := manager.createOrUpdateVpcPrefixFromSite(ctx, site, nil, &corev1.VpcPrefix{
 		Id:    &corev1.VpcPrefixId{Value: childVpcPrefixID.String()},
 		VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
 		Config: &corev1.VpcPrefixConfig{
@@ -1780,7 +2217,7 @@ func testCreateOrUpdateVpcPrefixSkipsRestoreWhenPrefixDiffers(t *testing.T) {
 	deletedAt := *deleted[0].Deleted
 
 	manager := ManageVpcPrefix{dbSession: dbSession}
-	created := manager.createOrUpdateVpcPrefixFromSite(ctx, site, &corev1.VpcPrefix{
+	created := manager.createOrUpdateVpcPrefixFromSite(ctx, site, nil, &corev1.VpcPrefix{
 		Id:    &corev1.VpcPrefixId{Value: vpcPrefixID.String()},
 		VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
 		Config: &corev1.VpcPrefixConfig{
@@ -1817,17 +2254,17 @@ func testCreateOrUpdateVpcPrefixSkipsRestoreWhenPrefixDiffers(t *testing.T) {
 
 func TestManageVpcPrefix_DeleteVpcPrefixFromDB(t *testing.T) {
 	tests := []struct {
-		name          string
-		clearRelation bool
-		expectedError bool
+		name            string
+		missingParentID bool
+		expectedError   bool
 	}{
 		{
-			name: "deletes with a loaded IP Block relation",
+			name: "deletes using the persisted parent ID",
 		},
 		{
-			name:          "rejects a missing IP Block relation",
-			clearRelation: true,
-			expectedError: true,
+			name:            "rejects a missing parent ID",
+			missingParentID: true,
+			expectedError:   true,
 		},
 	}
 
@@ -1879,8 +2316,8 @@ func TestManageVpcPrefix_DeleteVpcPrefixFromDB(t *testing.T) {
 			require.NotNil(t, vpcPrefix.IPBlock)
 			require.NotNil(t, vpcPrefix.IPBlockID)
 
-			if test.clearRelation {
-				vpcPrefix.IPBlock = nil
+			if test.missingParentID {
+				vpcPrefix.IPBlockID = nil
 			}
 
 			manager := ManageVpcPrefix{dbSession: dbSession}
@@ -1902,7 +2339,18 @@ func TestManageVpcPrefix_DeleteVpcPrefixFromDB(t *testing.T) {
 				ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
 					ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
 				))
-				assert.Nil(t, ipamer.PrefixFrom(ctx, prefix))
+				require.Nil(t, ipamer.PrefixFrom(ctx, prefix))
+
+				// A delayed absence snapshot must not release the next owner's reservation.
+				_, err = ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, ipBlock, prefix)
+				require.NoError(t, err)
+				testVPCBuildVPCPrefix(t, dbSession, "replacement", site, tenant, parentVpc.ID, &ipBlock.ID,
+					&prefix, &prefixLength, cdbm.VpcPrefixStatusReady, tenantUser)
+				err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					return manager.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, zerolog.Nop())
+				})
+				require.NoError(t, err)
+				assert.NotNil(t, ipamer.PrefixFrom(ctx, prefix))
 			}
 		})
 	}
@@ -1965,7 +2413,7 @@ func testCreateOrUpdateVpcPrefixSkipsIDOwnedByDifferentSite(t *testing.T) {
 	require.Equal(t, siteA.ID, existing.SiteID)
 
 	manager := ManageVpcPrefix{dbSession: dbSession}
-	created := manager.createOrUpdateVpcPrefixFromSite(ctx, siteB, &corev1.VpcPrefix{
+	created := manager.createOrUpdateVpcPrefixFromSite(ctx, siteB, nil, &corev1.VpcPrefix{
 		Id:    &corev1.VpcPrefixId{Value: sharedVpcPrefixID.String()},
 		VpcId: &corev1.VpcId{Value: vpcB.ID.String()},
 		Config: &corev1.VpcPrefixConfig{
