@@ -530,6 +530,11 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
         .map_err(|error| eyre::eyre!(error).wrap_err("invalid configuration"))?;
     }
 
+    config
+        .domain_profiles
+        .validate()
+        .map_err(|error| eyre::eyre!(error).wrap_err("invalid configuration"))?;
+
     model::tenant::validate_trust_domain_allowlist_patterns(
         &config.machine_identity.trust_domain_allowlist,
     )
@@ -856,6 +861,54 @@ attributes = { attribute1 = "site", additional_attribute3 = "site" }
                 ),
             ])
         );
+        Ok(())
+    }
+
+    /// Domain profiles load from the global config and a site override changes one
+    /// member count without restating the rest of the profile.
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn domain_profiles_load_and_merge_site_overrides() -> Result<(), figment::Error> {
+        let global_config = format!(
+            r#"{}
+
+[domain_profiles.NVL72]
+topology = "gb200_nvl72r1_c2g4_topology"
+product_family = "gb200"
+
+[domain_profiles.NVL72.members.compute]
+name = "GB200"
+count = 18
+
+[domain_profiles.NVL72.members.switch]
+count = 9
+"#,
+            include_str!("test_data/min_config.toml"),
+        );
+        let site_config = r#"
+[domain_profiles.NVL72.members.compute]
+count = 16
+"#;
+        let config = merge_carbide_config_providers(
+            Toml::string(&global_config),
+            Some(Toml::string(site_config)),
+            (
+                "rack_profiles",
+                "{}".parse::<Value>()
+                    .expect("empty environment value parses"),
+            ),
+        )
+        .extract::<CarbideConfig>()?;
+
+        let profile = config.domain_profiles.get("NVL72").unwrap();
+        assert_eq!(
+            profile.topology,
+            model::domain_profile::DomainTopology::Gb200Nvl72
+        );
+        assert_eq!(profile.members.compute.count, 16);
+        assert_eq!(profile.members.compute.name.as_deref(), Some("GB200"));
+        assert_eq!(profile.members.switch.count, 9);
+        config.domain_profiles.validate().unwrap();
         Ok(())
     }
 

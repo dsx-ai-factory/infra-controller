@@ -901,6 +901,13 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub rack_profiles: model::rack_type::RackProfileConfig,
 
+    /// domain_profiles contains the NVLink Domain profile definitions, keyed by
+    /// DomainProfileId. A Domain profile configures topology and member
+    /// requirements for a Domain independently of the Rack profiles that
+    /// describe physical inventory.
+    #[serde(default)]
+    pub domain_profiles: model::domain_profile::DomainProfileConfig,
+
     /// SPDM (Security Protocol and Data Model) configuration for hardware attestation.
     #[serde(default)]
     pub spdm: SpdmConfig,
