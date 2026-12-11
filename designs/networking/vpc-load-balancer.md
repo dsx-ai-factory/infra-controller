@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -49,7 +49,8 @@ Out of scope for v1: internal VIPs (host BGP anycast), UDP listeners (open quest
 
 - The public IP design: pools, `PublicIp`, `PublicIpBinding`, the internet link, the EVPN exclusion and the reuse invariant.
 - HBN one-to-one translation with port rewrite, stateless and offloaded. HBN does not undo a destination translation from connection state, so each listener needs an explicit reply rule. When the backend also has an egress binding, HBN's port translation puts the link in dynamic mode, and whether listener flows then take connection-tracking entries is check V4 of the public IP design.
-- The leaf's internet VRF does ECMP across tray ports with enough paths for the largest backend set, and has resilient hashing configured at commissioning (section 3.7).
+- For the optional NAT gateway only: the interconnect design's `edge_import_vnis` field and its observation, which take the gateway's route target to the VPC's DPUs.
+- The leaf's internet VRF does ECMP across tray ports with enough paths for the largest backend set, and has resilient hashing configured at commissioning (section 3.4).
 
 ## 2. System Architecture
 
@@ -168,7 +169,7 @@ POST /v2/org/acme/nico/public-ip-binding
 }
 ```
 
-A `healthCheck` makes the binding `whileHealthy`. Without one, the DPU announces the VIP for as long as the binding exists. Every listener binding of one public IP must carry the same ports, so a client hashed to any backend finds the same listeners. Core refuses a binding whose ports differ from the others. Core also refuses a listener whose private address, protocol and target port are already the target of another public IP's listener, because the two reply rules would match the same packets. Up to eight listeners per binding.
+A `healthCheck` makes the binding `whileHealthy`. Without one, the DPU announces the VIP for as long as the binding exists. Every listener binding of one public IP must carry the same ports, so a client hashed to any backend finds the same listeners. Core refuses a binding whose ports differ from the others. Within one binding, each protocol and port appears once, and so does each protocol and target port, because two inbound rules or two reply rules would match the same packets. Core also refuses a listener whose private address, protocol and target port are already the target of another public IP's listener, because the two reply rules would match the same packets. Up to eight listeners per binding.
 
 ### 3.2 Translation on Each Backend's DPU
 
@@ -324,7 +325,7 @@ Core reserves the VIP, fills in the health-check defaults (5-second interval and
 }
 ```
 
-The load balancer is `Ready` while at least one backend is healthy and announced. The object adds no datapath and no rendering of its own. It is bookkeeping over bindings, and it can be added later, or never, without changing anything else in this design.
+The load balancer's state follows its bindings. It is `Ready` when every binding is `Ready`, and as in the public IP design, health doesn't change readiness. Health and announcement are shown per backend, so a load balancer with no healthy backend is `Ready` with nothing announced. The object adds no datapath and no rendering of its own. It is bookkeeping over bindings, and it can be added later, or never, without changing anything else in this design.
 
 ### 3.7 Constraints
 
@@ -359,7 +360,7 @@ POST /v2/org/acme/nico/nat-gateway
 { "name": "acme-egress", "vpcId": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10" }
 ```
 
-Core reserves a public IP for the gateway from the public pool, visible to the tenant like any other, renders the gateway on both edges of an edge pair, and sets the VPC's `internetEgress` to `Gateway`. Hosts without a binding then get no egress binding and leave through the gateway. A host with any binding in the VPC has an internet link, and the link's default, at local preference 200, beats the gateway's default learned over EVPN. So Core gives that host's addresses without a one-to-one binding a source-translation binding from the egress pool, and the host leaves as its own addresses. The gateway serves the hosts without bindings. A tenant who allow-lists the gateway address gives hosts with bindings a `sourceTranslation` binding of a public IP it reserved, and adds that address to the list too.
+Core refuses a gateway on a VPC that couldn't hold bindings (public IP design, section 3.3). Otherwise it reserves a public IP for the gateway from the public pool, visible to the tenant like any other, renders the gateway on both edges of an edge pair, and sets the VPC's `internetEgress` to `Gateway`. Hosts without a binding then get no egress binding and leave through the gateway. A host with any binding in the VPC has an internet link, and the link's default, at local preference 200, beats the gateway's default learned over EVPN. So Core gives that host's addresses without a one-to-one binding a source-translation binding from the egress pool, and the host leaves as its own addresses. The gateway serves the hosts without bindings. A tenant who allow-lists the gateway address gives hosts with bindings a `sourceTranslation` binding of a public IP it reserved, and adds that address to the list too.
 
 ### 3.10 On the Edges
 
@@ -384,8 +385,10 @@ flowchart TB
 Each edge DPU carries, per VPC with a gateway:
 
 - A VRF joined to the VPC. It imports the VPC's native route target, so it learns the return routes to the VPC's instances.
-- A default route exported under a gateway route target, `<datacenter_asn>:<gateway_vni>`, with the VNI from a `nat-gateway-vni` pool. Only the VPC imports it, the way it imports an interconnect attachment's target. Exporting under the VPC's native route target would hand the default to every peered VPC too. Core refuses to start if this pool overlaps a VPC VNI pool or, where configured, the interconnect pool, and releases a gateway VNI the way the interconnect design releases an attachment VNI: only after both edges and every DPU of the VPC report the import gone.
+- A default route exported under a gateway route target, `<datacenter_asn>:<gateway_vni>`, with the VNI from a `nat-gateway-vni` pool. Only the VPC imports it, through the interconnect design's `edge_import_vnis` field, and its DPUs report the import in the same observation. Exporting under the VPC's native route target would hand the default to every peered VPC too. Core refuses to start if this pool overlaps a VPC VNI pool or, where configured, the interconnect pool, and applies the interconnect design's check on literal route targets to it. It releases a gateway VNI the way the interconnect design releases an attachment VNI: only after both edges and every DPU of the VPC report the import gone.
 - An internet link from the public IP design, with port translation onto the gateway address and an announcement of its /32.
+
+This is the one place where an internet default enters a VPC's EVPN routes. The public IP design keeps the leaf's default out of EVPN so that no host's link ends up carrying another host's traffic. The gateway's default is meant to carry the VPC's traffic, it comes from the edges and not from a tenant host, and only this VPC imports its target, so peered VPCs never learn it.
 
 Edge 1 is active. Edge 2 renders the same configuration and prepends its AS path on the default it exports into EVPN and on the /32 it announces to the leaf. The VPC's DPUs and the leaf both prefer edge 1, so outbound traffic and its replies meet the same connection table. The VPC's VRFs render `multipath aspath-ignore`, which governs ECMP, so check V7 confirms that the prepend still selects edge 1 on the VPC's DPUs. If edge 1 fails, its routes disappear in both directions and edge 2's take over. No controller is in that path. Core only picks which edge is active and changes it when an edge is replaced.
 
@@ -399,7 +402,7 @@ Flows reset on failover, because NVIDIA documents no NAT state synchronization b
 
 ### 3.11 API Surface
 
-- Load balancing uses the `PublicIp` and `PublicIpBinding` RPCs and REST resources from the public IP design. This design adds the `listeners` kind and the `health_check` field to the binding:
+- Load balancing uses the `PublicIp` and `PublicIpBinding` RPCs and REST resources from the public IP design. The public IP design reserves the binding's `listeners` kind and `health_check` field, and this design defines them:
 
 ```protobuf
 message ListenerRules {
@@ -453,13 +456,13 @@ Each step is its own pull request, touches at most two of the review domains in 
 3. Agent: listener and reply rules. Checks V1, V2.
 4. Agent and Core: `whileHealthy` health checks, announcement and withdrawal, health in the binding's status. Checks V3, V4, V5, V6.
 5. The optional `LoadBalancer` object, then its REST.
-6. Edge designation and the optional `NatGateway`, split the same way. Check V7.
+6. Edge designation and the optional `NatGateway`, split the same way, after the interconnect design's milestones 6 and 7. Check V7.
 
 ## 4. Technical Considerations
 
 ### 4.1 Security
 
-- **A failing or hostile backend keeps attracting traffic.** The DPU announces the VIP and the host does not. Core refuses to start if a public pool overlaps any routing profile's allowed anycast prefixes (public IP design, section 3.1), so no host can announce a VIP. A host that hangs while its DPU runs fails its check and is withdrawn.
+- **A failing or hostile backend keeps attracting traffic.** The DPU announces the VIP and the host does not. Core refuses a public pool that overlaps any routing profile's allowed anycast prefixes, the site's anycast prefixes or a VPC override's (public IP design, section 3.1), so no host can announce a VIP. A host that hangs while its DPU runs fails its check and is withdrawn.
 - **A tenant adds another tenant's instance as a backend.** Core checks the organization of the public IP and the instance on every binding.
 - **The health check as a probe.** It targets only the bound private address and port, from a fixed source the tenant can see and allow.
 - **A flood against a VIP.** It is spread across the announcing backends, and listener rules are stateless. If a backend also has an egress binding and check V4 of the public IP design shows that listener flows then take connection-tracking entries, a flood can fill that backend DPU's table. The connection-tracking budget in the public IP design covers that case.
@@ -504,7 +507,7 @@ Per binding: health, last check result and latency, and whether the VIP is annou
 
 - **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue. This document covers its load-balancer and NAT-gateway items.
 - **VPC public IPs and internet egress.** Defines the binding primitive, the internet link and the reuse invariant this design builds on.
-- **VPC interconnect.** Independent. Where both are configured, the gateway VNI pool must not overlap the interconnect pool, and gateway VNIs are released by the same rule (section 3.10).
+- **VPC interconnect.** Load balancing doesn't depend on it. The optional NAT gateway uses its `edge_import_vnis` field and observation for the gateway's route target, and releases gateway VNIs by its rule. Where both are configured, the gateway VNI pool must not overlap the interconnect pool (section 3.10).
 - **BGP peering from hosts.** Unchanged, and still the way to build internal VIPs.
 - **Network security groups.** Applied after translation, unchanged.
 
