@@ -268,7 +268,7 @@ impl StateHandler for SitePrefixReadiness {
                 .await?
                 {
                     return Ok(StateHandlerOutcome::wait(
-                        "waiting for retained VPC prefixes or direct network prefixes without ready operator coverage".to_string(),
+                        "waiting for provider IP grants, retained VPC prefixes, or direct network prefixes without ready operator coverage".to_string(),
                     )
                     .with_txn(txn));
                 }

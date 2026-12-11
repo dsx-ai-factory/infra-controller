@@ -710,7 +710,7 @@ pub async fn find_operator_managed_prefixes_with_retained_vpc_prefixes(
     find_retained_operator_prefixes(db, None).await
 }
 
-/// Checks one operator root using the same child-retention rules as routing.
+/// Checks whether a provider IP grant or a routed child still needs this exact root.
 ///
 /// Missing roots and roots outside Ready or Deleting return false. A caller
 /// deciding final removal holds the routing and root row locks through deletion.
@@ -745,9 +745,18 @@ async fn find_retained_operator_prefixes(
     if let Some(id) = site_prefix_id {
         query.push(" AND site_prefix.id = ").push_bind(id);
     }
+    query.push(" AND (");
+    if site_prefix_id.is_some() {
+        // A grant keeps its source alive even before the tenant creates routes.
+        // Only the retirement query needs this check.
+        query.push(
+            "EXISTS (SELECT 1 FROM provider_ip_blocks source
+                     JOIN provider_ip_blocks child ON child.parent_id = source.id
+                     WHERE source.site_prefix_id = site_prefix.id) OR ",
+        );
+    }
     query.push(
         r#"
-        AND (
               EXISTS (
                   SELECT 1
                   FROM network_vpc_prefixes AS vpc_prefix
@@ -2134,6 +2143,79 @@ mod tests {
             }]
         );
 
+        txn.commit().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn provider_ip_grant_retains_its_operator_root_until_release(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        create_tenant(&pool, "grant-tenant").await?;
+        let root: IpNetwork = "192.0.2.0/24".parse()?;
+        let mut txn = pool.txn_begin().await?;
+        reconcile_configured(&mut txn, &[root]).await?;
+        let root_id: SitePrefixId =
+            sqlx::query_scalar("SELECT id FROM site_prefixes WHERE prefix = $1")
+                .bind(root)
+                .fetch_one(&mut *txn)
+                .await?;
+        let source: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO provider_ip_blocks (id, routing_type, prefix, site_prefix_id)
+             VALUES (gen_random_uuid(), 'datacenter_only', $1, $2) RETURNING id",
+        )
+        .bind(root)
+        .bind(root_id)
+        .fetch_one(&mut *txn)
+        .await?;
+        let grant_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO provider_ip_blocks
+             (id, allocation_id, allocation_constraint_id, parent_id, parent_prefix, tenant_organization_id, prefix)
+             VALUES ($1, gen_random_uuid(), gen_random_uuid(), $2, $3, 'grant-tenant', $3)",
+        )
+        .bind(grant_id)
+        .bind(source)
+        .bind(root)
+        .execute(&mut *txn)
+        .await?;
+        txn.commit().await?;
+
+        let mut txn = pool.txn_begin().await?;
+        reconcile_configured(&mut txn, &[]).await?;
+        assert!(operator_managed_prefix_has_retained_children(&mut *txn, root_id).await?);
+        assert!(
+            find_operator_managed_prefixes_with_retained_vpc_prefixes(&mut *txn)
+                .await?
+                .is_empty()
+        );
+
+        txn.commit().await?;
+
+        // An older controller can still try to delete the root during rollout.
+        let error = sqlx::query("DELETE FROM site_prefixes WHERE id = $1")
+            .bind(root_id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("23503")
+        );
+
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query("DELETE FROM provider_ip_blocks WHERE id = $1")
+            .bind(grant_id)
+            .execute(&mut *txn)
+            .await?;
+        assert!(!operator_managed_prefix_has_retained_children(&mut *txn, root_id).await?);
+        assert_eq!(final_delete(root_id, &mut txn).await?, root_id);
+        let retained: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM provider_ip_blocks WHERE id = $1)")
+                .bind(source)
+                .fetch_one(&mut *txn)
+                .await?;
+        assert!(!retained);
         txn.commit().await?;
         Ok(())
     }
