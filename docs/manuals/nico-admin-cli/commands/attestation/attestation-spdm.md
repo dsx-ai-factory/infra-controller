@@ -9,8 +9,8 @@ nico-admin-cli-attestation-spdm - Perform SPDM attestation
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm [--sort-by]
-[-h|--help] <subcommands>
+nico-admin-cli attestation spdm [-h|--help]
+<subcommands>
 ```
 
 ## DESCRIPTION
@@ -19,19 +19,9 @@ Perform SPDM attestation
 
 ## OPTIONS
 
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with '-h')
+Print help
 
 ## Subcommands
 

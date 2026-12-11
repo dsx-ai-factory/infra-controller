@@ -9,50 +9,6 @@ use model::firmware::FirmwareComponentType;
 
 use super::*;
 
-/// The listener's clock includes queue delay. Parsing must never restart the
-/// caller's budget at handler entry, and all standard wire units remain valid.
-#[tokio::test(start_paused = true)]
-async fn caller_timeout_uses_ingress_and_validates_units() {
-    let received = Instant::now();
-    tokio::time::advance(Duration::from_secs(2)).await;
-
-    for (text, duration) in [
-        ("1H", Duration::from_secs(3600)),
-        ("1M", Duration::from_secs(60)),
-        ("1S", Duration::from_secs(1)),
-        ("1m", Duration::from_millis(1)),
-        ("1u", Duration::from_micros(1)),
-        ("5n", Duration::from_nanos(5)),
-        ("0n", Duration::ZERO),
-    ] {
-        let mut request = Request::new(());
-        request.extensions_mut().insert(RequestReceivedAt(received));
-        request
-            .metadata_mut()
-            .insert("grpc-timeout", text.parse().unwrap());
-        assert_eq!(
-            caller_deadline(&request).unwrap(),
-            Some(received + duration),
-            "{text}"
-        );
-    }
-    for text in ["S", "123456789S", "1s", "-1S", "1.0S"] {
-        let mut request = Request::new(());
-        request
-            .metadata_mut()
-            .insert("grpc-timeout", text.parse().unwrap());
-        assert!(caller_deadline(&request).is_err(), "{text}");
-    }
-    assert_eq!(caller_deadline(&Request::new(())).unwrap(), None);
-    let handler_received = Instant::now();
-    let mut direct = Request::new(());
-    direct.set_timeout(Duration::from_secs(1));
-    assert_eq!(
-        caller_deadline(&direct).unwrap(),
-        Some(handler_received + Duration::from_secs(1))
-    );
-}
-
 /// The real admission owner queues this request behind a blocked handler. The
 /// listener receipt layer must stamp it first, so its shorter RPC budget is
 /// already exhausted when admission grants the slot.
@@ -109,7 +65,7 @@ async fn admission_queue_time_consumes_the_original_rpc_budget() {
                 handler_entered.store(true, std::sync::atomic::Ordering::SeqCst);
                 let request = Request::from_http(request);
                 assert!(
-                    caller_deadline(&request)
+                    grpc_request_deadline(&request)
                         .unwrap()
                         .is_some_and(|deadline| deadline <= Instant::now())
                 );

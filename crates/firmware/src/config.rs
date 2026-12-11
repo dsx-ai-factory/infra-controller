@@ -178,7 +178,7 @@ impl FirmwareConfig {
             return None;
         }
 
-        let metadata = std::fs::metadata(self.firmware_directory.clone()).ok()?;
+        let metadata = std::fs::metadata(&self.firmware_directory).ok()?;
 
         metadata.modified().ok()
     }
@@ -204,7 +204,7 @@ impl FirmwareConfig {
                 continue;
             }
             let metadata_path = dir.path().join("metadata.toml");
-            let metadata = match fs::read_to_string(metadata_path.clone()) {
+            let metadata = match fs::read_to_string(&metadata_path) {
                 Ok(str) => str,
                 Err(e) => {
                     tracing::error!(

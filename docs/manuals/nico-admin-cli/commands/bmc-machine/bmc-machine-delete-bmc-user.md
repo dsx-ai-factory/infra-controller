@@ -11,8 +11,8 @@ nico-admin-cli-bmc-machine-delete-bmc-user
 ```text
 nico-admin-cli bmc-machine delete-bmc-user
 [-i|--ip-address] [--mac-address]
-[-m|--machine] <-u|--username> [--extended]
-[--sort-by] [-h|--help]
+[-m|--machine] <-u|--username>
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -34,24 +34,6 @@ ID of the machine where we want to delete a user
 `-u, --username <USERNAME>`
 
 Username of BMC account to delete
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

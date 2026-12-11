@@ -13,13 +13,13 @@ nico-admin-cli expected-machine add
 <-a|--bmc-mac-address> <-u|--bmc-username>
 [-p|--bmc-password] <-s|--chassis-serial-number>
 [-d|--fallback-dpu-serial-number] [--meta-name]
-[--meta-description] [--label] [--sku-id]
-[--extended] [--id] [--interfaces] [--rack_id]
+[--meta-description] [--label] [--sku-id] [--id]
+[--interfaces] [--rack_id]
 [--default_pause_ingestion_and_poweron] [--dpf-enabled]
 [--bmc-ip-address] [--bmc-retain-credentials]
 [--dpu-policy] [--bmc-ip-allocation]
 [--disable-lockdown] [--retain-hbn-config-on-boot]
-[--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -71,14 +71,6 @@ DATACENTER:XYZ
 `--sku-id <SKU_ID>`
 
 A SKU ID that will be added for the newly created Machine.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
 
 `--id <UUID>`
 
@@ -212,16 +204,6 @@ in order to boot.
 > - true
 >
 > - false
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

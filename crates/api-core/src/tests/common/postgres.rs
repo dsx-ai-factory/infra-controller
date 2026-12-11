@@ -45,3 +45,18 @@ pub(crate) async fn wait_for_blocked_queries(
     )
     .await
 }
+
+/// Poll a request until PostgreSQL reports its exact lock wait. Do not use an
+/// elapsed delay as evidence that a concurrent operation reached its checkpoint.
+pub(crate) async fn pending_at<F: std::future::Future>(
+    mut work: std::pin::Pin<&mut F>,
+    pool: &sqlx::PgPool,
+    blocker: i32,
+    query: &str,
+) -> i32 {
+    tokio::select! {
+        _ = work.as_mut() => panic!("work completed before waiting on {query}"),
+        pid = tokio::time::timeout(std::time::Duration::from_secs(15), wait_for_blocked_query(pool, blocker, query)) =>
+            pid.expect("expected statement entered its lock wait"),
+    }
+}

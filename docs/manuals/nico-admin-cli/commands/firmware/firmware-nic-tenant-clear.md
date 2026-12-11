@@ -10,7 +10,7 @@ selection at an observed tenant version
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic tenant clear [OPTIONS] --tenant-org-id <ID> --if-version-match <VERSION>
+nico-admin-cli firmware nic tenant clear --tenant-org-id <ID> --if-version-match <VERSION>
 ```
 
 ## DESCRIPTION
@@ -39,7 +39,6 @@ tenant_org_id, a null profile_id, and the new config_version. Table/CSV
 returns Tenant Org ID, Tenant Version, and Profile ID, with an empty
 profile cell. Output defaults to stdout. --output requires a path that
 does not exist and creates it before the clear, even if the clear fails.
---sort-by and --extended have no effect.
 
 ## OPTIONS
 
@@ -52,24 +51,6 @@ underscores, or hyphens
 
 Complete observed tenant version, such as V2-T1789080000000001; keep
 unchanged when repeating this request
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

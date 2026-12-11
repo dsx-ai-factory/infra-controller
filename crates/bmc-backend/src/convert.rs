@@ -15,9 +15,14 @@
  * limitations under the License.
  */
 
+use std::sync::Arc;
+
 use bmc_platform::{AuthError, PlatformError, ServiceRootIdentity, UnreachableCause};
 use libredfish::RedfishError;
 use libredfish::model::service_root::{RedfishVendor, ServiceRoot};
+use libredfish::model::software_inventory::SoftwareInventory as LibredfishSoftwareInventory;
+use nv_redfish::schema::software_inventory::SoftwareInventory;
+use serde_json::json;
 
 /// Classifies a libredfish failure as the drivers classify theirs, keeping
 /// libredfish's message wherever the platform error can carry one. Callers
@@ -94,6 +99,31 @@ pub fn redfish_vendor(root: &ServiceRootIdentity) -> Result<RedfishVendor, Optio
     }
 }
 
+/// `inventory` as the drivers report it, keeping its id and version.
+pub(crate) fn software_inventory_from_libredfish(
+    inventory: LibredfishSoftwareInventory,
+) -> Result<Arc<SoftwareInventory>, PlatformError> {
+    let odata_id = if inventory.odata.odata_id.is_empty() {
+        format!(
+            "/redfish/v1/UpdateService/FirmwareInventory/{}",
+            inventory.id
+        )
+    } else {
+        inventory.odata.odata_id
+    };
+    let value = json!({
+        "@odata.id": odata_id,
+        "Id": inventory.id,
+        "Name": inventory.id,
+        "Version": inventory.version,
+    });
+    serde_json::from_value::<SoftwareInventory>(value)
+        .map(Arc::new)
+        .map_err(|error| PlatformError::InvalidResponse {
+            message: format!("failed to convert libredfish SoftwareInventory: {error}"),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use carbide_test_support::value_scenarios;
@@ -151,6 +181,24 @@ mod tests {
                     message: RedfishError::GenericError { error: "BMC busy".to_string() }.to_string(),
                 },
             }
+        );
+    }
+
+    #[test]
+    fn converts_libredfish_software_inventory() {
+        let inventory: LibredfishSoftwareInventory = serde_json::from_value(json!({
+            "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_GPU_0",
+            "@odata.type": "#SoftwareInventory.v1_4_0.SoftwareInventory",
+            "Id": "HGX_FW_GPU_0",
+            "Version": "96.00.89.00.01",
+        }))
+        .expect("libredfish SoftwareInventory");
+
+        let converted = software_inventory_from_libredfish(inventory).expect("converted");
+        assert_eq!(converted.id, "HGX_FW_GPU_0");
+        assert_eq!(
+            converted.version.as_ref().and_then(Option::as_deref),
+            Some("96.00.89.00.01")
         );
     }
 }

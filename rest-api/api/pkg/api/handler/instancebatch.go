@@ -562,8 +562,10 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	// crossTenantInterfaceCreation
 	// at the Site. Check it before validating the selectors, so the errors can't reveal another
 	// Tenant's VPC state.
+	hasCrossTenantInterfaceCreation := false
 	if model.HasCrossTenantInterface(apiRequest.Interfaces, tenant.ID, interfaceVpcIDMap, vpcPrefixIDMap) {
-		hasCrossTenantInterfaceCreation, capErr := cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, bcih.dbSession, tenant, site.ID)
+		var capErr error
+		hasCrossTenantInterfaceCreation, capErr = cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, bcih.dbSession, tenant, site.ID)
 		if capErr != nil {
 			logger.Error().Err(capErr).Msg("failed to resolve crossTenantInterfaceCreation capability")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to resolve crossTenantInterfaceCreation capability, DB error", nil)
@@ -931,6 +933,11 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 
 			desIDMap[desID.String()] = des
 		}
+	}
+
+	serviceVpcErr := validateDpuExtensionServiceVpcs(ctx, &logger, bcih.dbSession, nil, apiRequest.DpuExtensionServiceDeployments, site.ID, tenant, nil, hasCrossTenantInterfaceCreation)
+	if serviceVpcErr != nil {
+		return cutil.NewAPIErrorResponse(c, serviceVpcErr.Code, serviceVpcErr.Message, nil)
 	}
 
 	logger.Info().Int("dpuExtensionServiceCount", len(apiRequest.DpuExtensionServiceDeployments)).
@@ -1672,6 +1679,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 						InstanceID:            inst.ID,
 						DpuExtensionServiceID: desdID,
 						Version:               apiRequest.DpuExtensionServiceDeployments[j].Version,
+						ServiceVpcIDs:         apiRequest.DpuExtensionServiceDeployments[j].ServiceVpcIDs,
 						Status:                cdbm.DpuExtensionServiceDeploymentStatusPending,
 						CreatedBy:             dbUser.ID,
 					})
@@ -1837,8 +1845,9 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 
 			// Build temporal workflow config
 			desdConfig := &corev1.InstanceDpuExtensionServiceConfig{
-				ServiceId: desd.DpuExtensionServiceID.String(),
-				Version:   desd.Version,
+				ServiceId:     desd.DpuExtensionServiceID.String(),
+				Version:       desd.Version,
+				ServiceVpcIds: desd.ServiceVpcIDs.ToProto(),
 			}
 			createdInstancesData[idx].desdConfigs = append(createdInstancesData[idx].desdConfigs, desdConfig)
 		}

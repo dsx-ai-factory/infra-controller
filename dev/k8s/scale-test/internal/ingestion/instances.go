@@ -641,8 +641,7 @@ func (in *instanceRun) calibrate(until time.Time) (err error) {
 	for {
 		next, err := readInstanceSnapshot(ctx, in.t.p, until, in.t.s, last)
 		if err != nil {
-			var pending *probe.Error
-			if in.fixture != nil && last == nil && errors.As(err, &pending) && pending.Kind == probe.NoCompleteSweep {
+			if isPending(err) {
 				waited := waitInstance(ctx, in.t.cfg.Probe.PollSeconds)
 				if waited == nil {
 					continue
@@ -897,11 +896,28 @@ func (in *instanceRun) write(call writer.Call, attempt func(context.Context) wri
 	return out, err
 }
 
+// refresh waits out a failed sweep until the run or caller deadline.
 func (in *instanceRun) refresh(until ...time.Time) error {
 	end := in.end
 	if len(until) > 0 {
 		end = minTime(end, until[0])
 	}
+	ctx, cancel := context.WithDeadline(in.ctx, end)
+	defer cancel()
+	for {
+		err := in.refreshOnce(end)
+		if !isPending(err) {
+			return err
+		}
+		if waited := waitInstance(ctx, in.t.cfg.Probe.PollSeconds, in.healthStop); waited != nil {
+			return errors.Join(waited, err)
+		}
+	}
+}
+
+// refreshOnce is one read. Error paths use it so a failed sweep cannot delay
+// the error they already hold.
+func (in *instanceRun) refreshOnce(end time.Time) error {
 	ctx, cancel := context.WithDeadline(in.ctx, end)
 	defer cancel()
 	next, err := readInstanceSnapshot(ctx, in.t.p, end, in.t.s, in.latest)
@@ -1015,7 +1031,7 @@ func (in *instanceRun) burst(burst int) error {
 			out, err := in.send("delete", http.MethodDelete, "instance/"+h.InstanceID, nil, 0, h.ID)
 			record(out)
 			if err != nil {
-				err = errors.Join(err, in.refresh())
+				err = errors.Join(err, in.refreshOnce(in.end))
 				return err
 			}
 		}
@@ -1034,7 +1050,7 @@ func (in *instanceRun) burst(burst int) error {
 				in.created[id] = burst
 			}
 			if err != nil {
-				err = errors.Join(err, in.refresh())
+				err = errors.Join(err, in.refreshOnce(in.end))
 				return err
 			}
 		}

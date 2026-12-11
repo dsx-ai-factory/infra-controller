@@ -718,16 +718,13 @@ impl RedfishClient {
         &self,
         bmc_ip_address: SocketAddr,
         bmc: EstablishedBmc,
+        report: Option<&EndpointExplorationReport>,
     ) -> Result<Option<bool>, EndpointExplorationError> {
-        let client = self
-            .create_established_redfish_client(bmc_ip_address, bmc, None)
+        self.connect_established(bmc_ip_address, bmc, identifying(report))
+            .await?
+            .infinite_boot_enabled()
             .await
-            .map_err(map_redfish_client_creation_error)?;
-
-        client
-            .is_infinite_boot_enabled()
-            .await
-            .map_err(map_redfish_error)
+            .map_err(map_platform_error)
     }
 
     pub(super) async fn machine_setup(
@@ -1393,7 +1390,8 @@ mod tests {
     use mac_address::MacAddress;
     use model::machine_boot_interface::{MachineBootInterface, MachineBootInterfaceTarget};
     use model::site_explorer::{
-        ComputerSystem as ExploredSystem, Manager as ExploredManager, ServiceRoot,
+        Chassis as ExploredChassis, ComputerSystem as ExploredSystem, Manager as ExploredManager,
+        ServiceRoot,
     };
     use serde_json::{Value, json};
 
@@ -2327,6 +2325,77 @@ mod tests {
                 None => assert!(resets.is_empty(), "{scenario}: {resets:?}"),
             }
         }
+    }
+
+    /// Under the drivers backend, the infinite-boot read goes through the BIOS
+    /// driver an identifying report selects, a platform whose drivers mark
+    /// BIOS unsupported has no setting, and a BMC without an identifying
+    /// report cannot be read. The libredfish simulator behind the client
+    /// answers `None`, so `Some` shows the drivers read the BMC.
+    #[tokio::test]
+    async fn drivers_backend_reads_infinite_boot_through_the_bios_driver() {
+        let dell = drivers_bmc(dell_router());
+        let delta = drivers_bmc(delta_powershelf_router());
+        let mac: MacAddress = "02:00:00:00:00:0f".parse().unwrap();
+        let dell_report = EndpointExplorationReport {
+            service_root: Some(ServiceRoot {
+                vendor: Some("Dell".to_string()),
+                ..Default::default()
+            }),
+            systems: vec![ExploredSystem {
+                id: "System.Embedded.1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let delta_report = EndpointExplorationReport {
+            service_root: Some(ServiceRoot::default()),
+            chassis: vec![ExploredChassis {
+                manufacturer: Some("Delta".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let failed =
+            EndpointExplorationReport::new_with_error(EndpointExplorationError::Unreachable {
+                details: None,
+            });
+
+        check_cases_async(
+            [
+                Case {
+                    scenario: "a Dell reads its BootSeqRetry attribute",
+                    input: (&dell, Some(&dell_report)),
+                    expect: Yields(Some(false)),
+                },
+                Case {
+                    scenario: "a power shelf has no BIOS",
+                    input: (&delta, Some(&delta_report)),
+                    expect: Yields(None),
+                },
+                Case {
+                    scenario: "a failed exploration selects no drivers",
+                    input: (&dell, Some(&failed)),
+                    expect: Fails,
+                },
+                Case {
+                    scenario: "a BMC never explored selects no drivers",
+                    input: (&dell, None),
+                    expect: Fails,
+                },
+            ],
+            |(bmc, report)| async move {
+                bmc.client
+                    .is_infinite_boot_enabled(
+                        bmc.address,
+                        established(mac, bmc.credentials.clone()),
+                        report,
+                    )
+                    .await
+                    .map_err(drop)
+            },
+        )
+        .await;
     }
 
     /// Among several managers, the plain reset targets the one exploration

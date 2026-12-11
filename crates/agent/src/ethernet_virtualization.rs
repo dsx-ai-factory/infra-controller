@@ -1007,9 +1007,12 @@ pub(super) async fn update_nvue(
             // Write the extra ACL config
             let path_acl = FPath(hbn_root.join(nvue::PATH_ACL));
             path_acl.cleanup();
-            let mut rules = NVUED_BLOCK_RULE.to_string();
-            rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
-            match write(rules, &path_acl, "NVUE ACL", MAX_DHCP_ACL_SIZE, false) {
+            let acl_write = {
+                let mut rules = NVUED_BLOCK_RULE.to_string();
+                rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
+                write(&rules, &path_acl, "NVUE ACL", MAX_DHCP_ACL_SIZE, false)
+            };
+            match acl_write {
                 Ok(true) => {
                     if !skip_post {
                         let cmd = acl_rules::RELOAD_CMD;
@@ -1045,8 +1048,9 @@ pub(super) async fn update_nvue(
             // Write the config we're going to apply
             let path = FPath(startup_path);
             path.cleanup();
-            let file_changed = write(next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
+            let file_changed = write(&next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
                 .wrap_err_with(|| format!("NVUE config at {path}"))?;
+            drop(next_contents);
 
             if !skip_post {
                 // The agent can restart after saving the file but before
@@ -1997,7 +2001,7 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
     let mut post_actions = vec![];
     let dhcp_relay_path = FPath(hbn_root.join(dhcp::RELAY_PATH));
     match write(
-        dhcp::blank(),
+        &dhcp::blank(),
         &dhcp_relay_path,
         "DHCP relay",
         MAX_DHCP_ACL_SIZE,
@@ -2011,7 +2015,7 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
     }
     let dhcp_server_path = FPath(hbn_root.join(dhcp::SERVER_PATH));
     match write(
-        dhcp::blank(),
+        &dhcp::blank(),
         &dhcp_server_path,
         "DHCP server",
         MAX_DHCP_ACL_SIZE,
@@ -2236,7 +2240,7 @@ impl DhcpFileUpdate {
         match contents {
             Some(contents) => {
                 write(
-                    contents.to_owned(),
+                    contents,
                     &self.path,
                     "DHCP configuration",
                     MAX_DHCP_ACL_SIZE,
@@ -2259,7 +2263,7 @@ impl DhcpFileUpdate {
 // Returns true if the file has changes, false otherwise.
 fn write(
     // What to write into the file
-    next_contents: String,
+    next_contents: &str,
     // The file to write to
     path: &FPath,
     // Human readable description of the file, for error messages
@@ -2269,7 +2273,7 @@ fn write(
     force: bool,
 ) -> eyre::Result<bool> {
     let path_tmp = path.temp();
-    fs::write(&path_tmp, next_contents.clone())
+    fs::write(&path_tmp, next_contents)
         .wrap_err_with(|| format!("fs::write {}", path_tmp.display()))?;
 
     if !force {

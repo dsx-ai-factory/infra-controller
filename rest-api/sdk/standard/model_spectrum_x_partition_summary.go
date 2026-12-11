@@ -201,33 +201,6 @@ func (o SpectrumXPartitionSummary) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *SpectrumXPartitionSummary) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"siteId",
-		"status",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["vni"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "vni")
-	}
-
 	varSpectrumXPartitionSummary := _SpectrumXPartitionSummary{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -240,6 +213,42 @@ func (o *SpectrumXPartitionSummary) UnmarshalJSON(data []byte) (err error) {
 	*o = SpectrumXPartitionSummary(varSpectrumXPartitionSummary)
 
 	return err
+}
+
+func (o *SpectrumXPartitionSummary) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"siteId",
+		"status",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into SpectrumXPartitionSummary")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["vni"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vni")
+	}
+
+	varSpectrumXPartitionSummary := _SpectrumXPartitionSummary{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSpectrumXPartitionSummary)
+	if err != nil {
+		return err
+	}
+
+	*o = SpectrumXPartitionSummary(varSpectrumXPartitionSummary)
+	return nil
 }
 
 type NullableSpectrumXPartitionSummary struct {

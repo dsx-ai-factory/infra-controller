@@ -42,10 +42,12 @@ func TestHostFirmwareComponent_UnmarshalJSON(t *testing.T) {
 		})
 	}
 
-	t.Run("rejects missing driveModel", func(t *testing.T) {
+	t.Run("accepts omitted driveModel from older servers", func(t *testing.T) {
 		var component HostFirmwareComponent
 		err := json.Unmarshal([]byte(`{"type":"BMC","firmware":[]}`), &component)
-		require.ErrorContains(t, err, "required property driveModel")
+		require.NoError(t, err)
+		require.False(t, component.DriveModel.IsSet())
+		require.Nil(t, component.DriveModel.Get())
 	})
 }
 

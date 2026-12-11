@@ -1718,3 +1718,30 @@ func TestFixtureFinalHealthContention(t *testing.T) {
 		})
 	}
 }
+
+func TestPollMachinesWaitsOutFailedSweep(t *testing.T) {
+	for _, tc := range []string{"recovers", "deadline"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, s, _ := fixtureRig(t)
+				f.end, f.epoch = time.Now().Add(2*time.Minute+5*time.Second), s.process
+				s.instanceSite.mode = "sweep-failed"
+				if tc == "recovers" {
+					time.AfterFunc(45*time.Second, func() {
+						s.mu.Lock()
+						s.instanceSite.mode = ""
+						s.mu.Unlock()
+					})
+				}
+				start := time.Now()
+				rows, err := f.pollMachines(start.Add(-time.Hour), func(map[string]probeapi.Unit, probeapi.SweepInfo) (bool, error) { return true, nil })
+				switch {
+				case tc == "recovers" && (err != nil || len(rows) == 0 || time.Since(start) < 45*time.Second):
+					t.Fatalf("machine poll did not wait for recovery: %v after %s", err, time.Since(start))
+				case tc == "deadline" && (err == nil || !strings.Contains(err.Error(), "total changed during paging") || time.Now().After(f.end.Add(time.Second))):
+					t.Fatalf("deadline lost the probe error: %v", err)
+				}
+			})
+		})
+	}
+}

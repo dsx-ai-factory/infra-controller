@@ -740,22 +740,62 @@ impl ApiClient {
 
     pub(crate) async fn get_rack_health_history(
         &self,
-        rack_id: RackId,
+        rack_id: &RackId,
+        page_size: usize,
+        read_timeout: Duration,
     ) -> CarbideCliResult<Vec<rpc::HealthHistoryRecord>> {
-        let mut result = self
-            .0
-            .find_rack_health_histories(rpc::RackHealthHistoriesRequest {
+        let mut page_size =
+            u32::try_from(page_size).context("encode the rack health history page size")?;
+        let mut records = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let request = rpc::RackHealthHistoriesRequest {
                 rack_ids: vec![rack_id.clone()],
-                start_time: None,
-                end_time: None,
-            })
-            .await?;
-
-        Ok(result
-            .histories
-            .remove(rack_id.as_str())
-            .map(|h| h.records)
-            .unwrap_or_default())
+                page_size,
+                page_token: page_token.clone(),
+                ..Default::default()
+            };
+            let result =
+                tokio::time::timeout(read_timeout, self.0.find_rack_health_histories(request))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "read a health history page for rack {rack_id} within {read_timeout:?}"
+                        )
+                    })?;
+            let mut response = match result {
+                Err(status)
+                    if status.code() == tonic::Code::OutOfRange
+                        && status
+                            .message()
+                            .starts_with("Error, decoded message length too large:") =>
+                {
+                    if page_size <= 1 {
+                        return Err(status)
+                            .context("read rack health history at page size 1 (increase TONIC_MAX_DECODING_MESSAGE_SIZE to fit the reply)")
+                            .map_err(Into::into);
+                    }
+                    page_size /= 2;
+                    continue;
+                }
+                result => {
+                    result.wrap_err_with(|| format!("fetch health history for rack {rack_id}"))?
+                }
+            };
+            let page = response
+                .histories
+                .remove(rack_id.as_str())
+                .unwrap_or_default();
+            let Some(next_page_token) = response.next_page_token else {
+                // A legacy full reply replaces any prefix collected before a rollout.
+                return Ok(page.records);
+            };
+            records.extend(page.records);
+            if next_page_token.is_empty() {
+                return Ok(records);
+            }
+            page_token = next_page_token;
+        }
     }
 
     pub(crate) async fn get_machine_health_history(
@@ -1022,14 +1062,29 @@ impl ApiClient {
         &self,
         page_size: usize,
     ) -> CarbideCliResult<Vec<::rpc::site_explorer::ExploredManagedHost>> {
-        let host_ids = match self.0.find_explored_managed_host_ids().await {
+        let host_ids = match self.0.find_explored_managed_host_ids(true).await {
             Ok(host_ids) => host_ids,
             Err(status) if maybe_unimplemented(&status) => {
                 let hosts = self.0.get_site_exploration_report().await?.managed_hosts;
                 return Ok(hosts);
             }
+            // Tonic rejects an oversized response before prost decodes it.
+            Err(status)
+                if status.code() == tonic::Code::OutOfRange
+                    && (status
+                        .message()
+                        .starts_with("Error, decoded message length too large:")
+                        || status
+                            .message()
+                            .starts_with("Error, encoded message length too large:")) =>
+            {
+                self.0.find_explored_managed_host_ids(false).await?
+            }
             Err(e) => return Err(e.into()),
         };
+        if let Some(report) = host_ids.managed_host_list {
+            return Ok(report.managed_hosts);
+        }
         let mut all_hosts = ::rpc::site_explorer::ExploredManagedHostList {
             managed_hosts: Vec::with_capacity(host_ids.host_ids.len()),
         };

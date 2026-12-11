@@ -11,8 +11,8 @@ profile for a hardware class
 
 ```text
 nico-admin-cli attestation spdm profile delete
-[--if-version-match] [--force] [--sort-by]
-[-h|--help] <HARDWARE_CLASS>
+[--if-version-match] [--force] [-h|--help]
+<HARDWARE_CLASS>
 ```
 
 ## DESCRIPTION
@@ -30,16 +30,6 @@ whatever is stored now
 
 Required to remove the 'any' fallback, which leaves every class without
 a profile of its own attesting nothing
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

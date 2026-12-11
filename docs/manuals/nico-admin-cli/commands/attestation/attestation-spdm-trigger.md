@@ -12,7 +12,7 @@ given machine with id
 ```text
 nico-admin-cli attestation spdm trigger
 <--redfish-timeout-secs> [--attester-id-regex]
-[--sort-by] [-h|--help] <MACHINE_ID>
+[-h|--help] <MACHINE_ID>
 ```
 
 ## DESCRIPTION
@@ -35,16 +35,6 @@ unless anchored with ^ and \$. Device eligibility checks and site-wide
 SPDM enablement still apply. Empty or invalid patterns are rejected. If
 no eligible attester matches, no job is created. Omit this option to use
 the profile for this machine.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

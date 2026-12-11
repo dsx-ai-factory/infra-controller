@@ -17,7 +17,8 @@
 # Container for building PXE boot artifacts without polluting the host.
 # Must be run with --privileged so mkosi can use Linux user namespaces.
 #
-# Ubuntu 24.04 matches the mkosi ToolsTreeRelease=noble used by the PXE profiles.
+# The host release need not match the images: mkosi builds its own
+# Ubuntu 26.04 (resolute) tools tree.
 #
 # Build: cargo make build-pxe-build-container
 # Use:   cargo make pxe-docker-x86

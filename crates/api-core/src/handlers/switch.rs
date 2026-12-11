@@ -449,6 +449,7 @@ pub(crate) async fn find_switch_health_histories(
         db::health_history::HealthHistoryTableId::Switch,
         request.start_time,
         request.end_time,
+        None,
     )
     .await
 }

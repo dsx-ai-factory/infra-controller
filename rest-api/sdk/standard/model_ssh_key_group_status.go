@@ -43,15 +43,8 @@ func (v *SshKeyGroupStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := SshKeyGroupStatus(value)
-	for _, existing := range AllowedSshKeyGroupStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid SshKeyGroupStatus", value)
+	*v = SshKeyGroupStatus(value)
+	return nil
 }
 
 // NewSshKeyGroupStatusFromValue returns a pointer to a valid SshKeyGroupStatus

@@ -509,7 +509,7 @@ async fn machine_states_bounds_response_bodies() {
             exchanges,
             CommandOptions {
                 request_timeout_secs: Some(1),
-                pending_body_method: Some(method),
+                pending_final_body_method: Some(method),
                 ..Default::default()
             },
         )

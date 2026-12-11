@@ -39,7 +39,8 @@ permissions:
 
 concurrency:
   group: fern-publish
-  cancel-in-progress: true
+  # Finish each publish before starting the next pending run.
+  queue: max
 
 jobs:
   publish:
