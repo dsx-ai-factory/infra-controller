@@ -5301,11 +5301,13 @@ mod machine_preparation {
                         "UPDATE machines SET controller_state_version",
                     )
                     .await;
+                    // Association locks the interface before updating it. Observe
+                    // that first wait while deletion still holds the interface.
                     pending_at(
                         discovery.as_mut(),
                         &env.pool,
                         deleting,
-                        "UPDATE machine_interfaces SET attached_dpu_machine_id",
+                        "FROM machine_interfaces WHERE id = $1 FOR NO KEY UPDATE",
                     )
                     .await;
                     gate.rollback().await.unwrap();

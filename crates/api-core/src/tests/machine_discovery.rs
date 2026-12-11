@@ -85,6 +85,103 @@ fn secure_api_for(env: &common::api_fixtures::TestEnv) -> crate::api::Api {
     .build()
 }
 
+/// A controller transition during a Scout contact write must defer the stale
+/// discovery action while retaining the contact for ordinary, unenrolled hosts.
+#[crate::sqlx_test]
+async fn test_discovery_poll_commits_contact_after_state_changes(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::machine::MachineState;
+    use rpc::forge_agent_control_response::Action;
+
+    let env = create_test_env(pool).await;
+    let host = create_managed_host(&env).await;
+    let host_id = *host.id;
+    assert!(
+        host.host()
+            .db_machine(&env.pool)
+            .await
+            .status
+            .last_cleanup_time
+            .is_some()
+    );
+    let mut setup = env.pool.txn_begin().await?;
+    db::machine::update_state(
+        &mut setup,
+        &host_id,
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForDiscovery,
+        },
+    )
+    .await?;
+    sqlx::query("UPDATE machines SET last_scout_contact_time = NULL WHERE id = $1")
+        .bind(host_id)
+        .execute(setup.as_mut())
+        .await?;
+    setup.commit().await?;
+    let request = || {
+        let mut request = Request::new(rpc::forge::ForgeAgentControlRequest {
+            machine_id: Some(host_id.into()),
+            nic_firmware_site_cache_supported: false,
+        });
+        request.extensions_mut().insert(crate::auth::AuthContext {
+            principals: vec![
+                carbide_authn::middleware::Principal::SpiffeMachineIdentifier(host_id.to_string()),
+            ],
+            ..Default::default()
+        });
+        request
+    };
+
+    let mut gate = env.pool.txn_begin().await?;
+    db::machine::lock_machine_state_history(&mut gate, &host_id.into()).await?;
+    db::machine::lock_by_id_for_update(&mut gate, &host_id.into()).await?;
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(gate.as_mut())
+        .await?;
+    let poll = env.api.forge_agent_control(request());
+    tokio::pin!(poll);
+    let next_state = ManagedHostState::Ready;
+    let next_version = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut poll => panic!("Scout bypassed the held contact row: {result:?}"),
+            _ = wait_for_blocked_query(
+                &env.pool,
+                gate_pid,
+                "UPDATE machines SET last_scout_contact_time",
+            ) => {},
+        }
+        db::machine::update_state(&mut gate, &host_id, &next_state).await?;
+        let next_version = host
+            .host()
+            .db_machine(gate.as_mut())
+            .await
+            .current_version();
+        gate.commit().await?;
+        assert_eq!(poll.await?.into_inner().action, Some(Action::retry()));
+        Ok::<_, Box<dyn std::error::Error>>(next_version)
+    })
+    .await??;
+
+    let stored = host.host().db_machine(&env.pool).await;
+    assert_eq!(stored.current_state(), &next_state);
+    assert_eq!(stored.current_version(), next_version);
+    assert!(
+        stored.status.last_scout_contact_time.is_some(),
+        "the retry must commit Scout's contact"
+    );
+    assert_eq!(
+        env.api
+            .forge_agent_control(request())
+            .await?
+            .into_inner()
+            .action,
+        Some(Action::noop()),
+        "the next poll must use the new state",
+    );
+    Ok(())
+}
+
 fn discovery_request_from(
     hardware_info: &HardwareInfo,
     interface_id: Option<MachineInterfaceId>,
@@ -1897,7 +1994,7 @@ async fn test_dpu_rediscovery_locks_the_host_link_row_before_the_machines_rows(
         _ = wait_for_blocked_query(
             &env.pool,
             blocker_pid,
-            "UPDATE machine_interfaces SET attached_dpu_machine_id",
+            "FROM machine_interfaces WHERE id = $1 FOR NO KEY UPDATE",
         ) => {}
     }
     for machine_id in [host_machine_id, dpu_machine_id] {
@@ -2905,7 +3002,7 @@ async fn test_first_host_discovery_repairs_what_an_overlapping_dpu_discovery_mis
         _ = wait_for_blocked_query(
             &env.pool,
             host_discovery_pid,
-            "UPDATE machine_interfaces SET attached_dpu_machine_id",
+            "FROM machine_interfaces WHERE id = $1 FOR NO KEY UPDATE",
         ) => {}
     }
 
