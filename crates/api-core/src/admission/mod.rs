@@ -391,12 +391,15 @@ impl ApiAdmissionControl {
         &self,
         transport: RequestTransport,
         rejection: AdmissionRejection,
+        route: &str,
+        client: ClientKeyRef<'_>,
     ) -> Response<Body> {
         let AdmissionRejection { reason, retry } = rejection;
         self.instrumentation.emit(RequestRejected {
             reason: reason.into(),
             scope: reason.scope().into(),
         });
+        // The route and client logged are a sample: one rejected request per interval.
         if self.rejection_log_limiter.should_log(
             &(reason, transport),
             "API request rejected by admission control",
@@ -407,6 +410,9 @@ impl ApiAdmissionControl {
                 retry_pressure_scope = ?retry.pressure_scope(),
                 retry_delay_seconds = retry.delay_seconds(),
                 request_transport = ?transport,
+                route,
+                client_kind = ClientKindLabel::from(client).label_value().as_str(),
+                client_identifier = client_identifier(client).as_str(),
                 "API request rejected by admission control"
             );
         }
@@ -597,7 +603,9 @@ async fn enforce_transport(
     let arrived = tokio::time::Instant::now();
     let permit = match control.engine.acquire(client_key, client_limits).await {
         Ok(permit) => permit,
-        Err(rejection) => return control.rejection_response(transport, rejection),
+        Err(rejection) => {
+            return control.rejection_response(transport, rejection, &route, client_key);
+        }
     };
     let deadline = execution_deadline(&request, transport, client_limits, arrived.elapsed());
     let in_flight =
@@ -630,7 +638,7 @@ mod tests {
     use axum::http::Request;
     use axum::routing::get;
     use carbide_authn::middleware::Principal;
-    use carbide_instrument::testing::MetricsCapture;
+    use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
     use futures::poll;
     use prost::Message;
     use prost_types::FileDescriptorSet;
@@ -828,7 +836,12 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(5)).await;
         let timeout_rejection = pending.await.expect_err("pending work must time out");
-        let response = control.rejection_response(RequestTransport::Grpc, timeout_rejection);
+        let response = control.rejection_response(
+            RequestTransport::Grpc,
+            timeout_rejection,
+            ::rpc::service_path!("Test"),
+            client_key,
+        );
         assert_eq!(response.headers().get("grpc-status").unwrap(), "8");
         drop(executing);
 
@@ -858,7 +871,12 @@ mod tests {
             (RejectionReason::ShuttingDown, "shutting_down", "other"),
         ];
         for (reason, label, scope) in cases {
-            let response = control.rejection_response(RequestTransport::Http, rejection(reason, 3));
+            let response = control.rejection_response(
+                RequestTransport::Http,
+                rejection(reason, 3),
+                "/admin/machine",
+                client_key,
+            );
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(
                 metrics.counter_delta(
@@ -1329,6 +1347,41 @@ mod tests {
         assert_eq!(recovered.status(), StatusCode::OK);
         assert_eq!(grpc_status(&recovered), None);
         assert_eq!(in_flight_total(&controller), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_warning_names_the_route_and_client() {
+        let _serial = ADMISSION_TEST_SERIAL.lock().await;
+        let (control, _join_set, _test_meter) =
+            controller(1, 1, Duration::from_secs(5), CancellationToken::new());
+        let stuck_started = Arc::new(Notify::new());
+        let router = stuck_and_ready_router(&control, Arc::clone(&stuck_started));
+
+        let _stuck = tokio::spawn(router.clone().oneshot(grpc_request(
+            ::rpc::service_path!("Stuck"),
+            Some("service-a"),
+        )));
+        stuck_started.notified().await;
+        // Queues behind the stuck handler and is rejected when it times out.
+        let (rejected, logs) = capture_logs_async(router.oneshot(grpc_request(
+            ::rpc::service_path!("Ready"),
+            Some("service-a"),
+        )))
+        .await;
+        assert_eq!(grpc_status(&rejected.unwrap()), Some("8"));
+
+        let warning = logs
+            .iter()
+            .find(|log| log.message == "API request rejected by admission control")
+            .expect("the rejection is logged");
+        assert_eq!(warning.level, tracing::Level::WARN);
+        for (field, value) in [
+            ("route", ::rpc::service_path!("Ready")),
+            ("client_kind", "service"),
+            ("client_identifier", "service-a"),
+        ] {
+            assert_eq!(warning.field(field), Some(value), "log field {field}");
+        }
     }
 
     #[test]
