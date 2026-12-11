@@ -92,20 +92,21 @@ flowchart TB
 ### 2.2 Why the DPU
 
 ```mermaid
-flowchart LR
-    subgraph proposed["With this design: each host's own DPU"]
-        p1["Host 1"] --> d1["DPU 1<br/>host 1's state only"]
-        p2["Host N"] --> d2["DPU N<br/>host N's state only"]
-        d1 -->|"VLAN sub-interface"| pl["Leaf internet VRF"]
-        d2 -->|"VLAN sub-interface"| pl
-        pl --> p4(("Internet"))
-    end
+flowchart TB
     subgraph today["Today: a gateway the site builds"]
-        t1["Host 1"] --> tl["Leaf"]
-        t2["Host N"] --> tl
+        t2["Host N"] --> tl["Leaf"]
+        t1["Host 1"] --> tl
         tl -->|"EVPN default from<br/>the routing profile"| t3["Gateway VRF and NAT appliance<br/>state for every flow of every host"]
         t3 --> t4(("Internet"))
     end
+    subgraph proposed["With this design: each host's own DPU"]
+        p2["Host N"] --> d2["DPU N<br/>host N's state only"]
+        p1["Host 1"] --> d1["DPU 1<br/>host 1's state only"]
+        d2 -->|"VLAN sub-interface"| pl["Leaf internet VRF"]
+        d1 -->|"VLAN sub-interface"| pl
+        pl --> p4(("Internet"))
+    end
+    today ~~~ proposed
 ```
 
 The same function, placed on a central appliance compared with placed on the host's DPU:
