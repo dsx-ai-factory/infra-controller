@@ -258,6 +258,29 @@ If the tenant still has active FNN VPCs, the command will fail. In this case, th
 
 This means the tenant routing profile should be treated as a planning decision rather than a casual runtime toggle. It is possible to change while non-FNN VPCs remain active, but only when the tenant has no active FNN VPCs.
 
+## Conditional Export Route Targets
+
+Use `route_targets_on_exports_by_prefix` to add targets to selected routes already eligible for export from an FNN VPC. For example, tag only the IPv4 default route for a receiving gateway VRF:
+
+```toml
+[fnn.routing_profiles.EXTERNAL]
+route_targets_on_exports_by_prefix = [
+    { prefix = "0.0.0.0/0", match_type = "exact", route_targets = [{ asn = 64512, vni = 50000 }] },
+]
+```
+
+The native VPC target, unconditional `route_targets_on_exports`, and any common internal target remain part of the export policy. Every matching rule adds its targets cumulatively. Nonmatching routes keep their existing export attributes, and existing outbound suppression remains in effect. Configure receiving VRFs separately.
+
+The matching default is `ge`, so omitting `match_type` on `0.0.0.0/0` selects every eligible IPv4 prefix. Use `exact` to select only the default route. Both families support `le` with an optional inclusive `max_prefix_length`. Matches remain contained in the configured prefix and never include covering supernets. Each rule requires a nonempty `route_targets` array. Each effective profile accepts at most 256 prefix and route-target pairs across both families. Repeated configured pairs also count. Refer to the [complete configuration contract](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#conditional-export-targets) for validation, normalization, matching limits, final DPU size checks, and symbolic `vni_self` resolution.
+
+Site TOML and stored override JSON use arrays for this property. Core gRPC per-VPC overrides use an optional `PrefixRouteTargets` message: omission inherits, a present message replaces the inherited list with its `values`, and a present empty message clears it. In ProtoJSON, the clearing value is `{}` or `{"values": []}`. Conditional export targets do not authorize host announcements or originate missing routes. Existing host-announcement admission still applies, including the IPv4 `anycast_site_prefixes` fallback when the effective VPC profile has no IPv4 `allowed_anycast_prefixes`. The fallback takes precedence over an interface profile. IPv6 has no site-prefix fallback. Matching fallback-admitted routes can receive conditional export targets. A profile with nonempty rules cannot take part in exact tenant `VpcPrefix` reuse between VPCs, as described in [tenant prefix overlap checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#tenant-prefix-overlap-checks).
+
+Conditional rules add to the NVUE configuration that the DPU agent renders. On DPU OS deployments, the agent writes the NVUE startup file (the default `--hbn-config-mode=container-exec`), and the complete NVUE YAML, after supplemental merging, must fit within 10 MiB (10,485,760 bytes). Individually valid profiles can exceed this limit when combined with other VPCs or configuration. The agent rejects an oversized document with the error "NVUE configuration exceeds maximum size" before it changes any NVUE file, so any previously active NVUE configuration remains in place. One exception applies while the DPU uses the admin network (for example, after an instance is released). If the existing startup file is larger than 1 MiB (1,048,576 bytes), the agent replaces it without size checks or comparison with the old file, and the replacement can exceed 10 MiB. A tenant update does not use this exception and reads the existing startup file for comparison under the same 10 MiB limit. After a replacement larger than 10 MiB, tenant NVUE updates fail even when the proposed YAML fits within the limit, and the oversized admin startup file remains in place. DPF deployments submit configuration through the NVUE REST API (`--hbn-config-mode=nvue-rest`) and do not apply this byte-size check. In every deployment, the 256-pair limit per effective profile still applies, and NVUE can still reject a submitted configuration.
+
+Restart Core after changing site configuration. VPC override changes use normal DPU reconciliation. Upgrade Core and every affected DPU agent before enabling the property, because older binaries can ignore added protobuf fields. The REST API does not expose this property. A REST update that sends a `routingProfileOverrides` object, including `{}`, replaces the VPC's complete override definition without this property, so a conditional export override set through Core gRPC is removed and the VPC inherits the named profile's rules. Before downgrading, remove this property from configured profiles and replace persisted override definitions with the property omitted, preserving other needed overrides. Setting it to `[]` clears rules but retains the JSON field. Removing tags can withdraw the receiving VRF's reachability.
+
+Behavior depends on the Host-Based Networking (HBN), NVUE, and FRRouting (FRR) versions deployed on your DPUs. Before relying on this property, verify both families, cumulative overlapping and multiple targets, native and unconditional RT preservation, nonmatching exports, VPC scoping, rule changes and removal, and retained suppression against received advertisements. Record the tested HBN, NVUE, and FRR versions.
+
 ## Troubleshooting Example: External Routing Profile Not Found
 
 Consider the following example error returned during VPC creation:
@@ -348,7 +371,7 @@ There are several common causes, and distinguishing between them requires compar
 
 ### How to Resolve This Issue
 
-Contact the team that manages the network infrastructure. Provide the VPC's effective `route_target_imports` and `route_targets_on_exports`, including per-VPC overrides, its native RT, and `fnn.common_internal_route_target` when configured. See the [full export policy](vpc_network_virtualization.md#export-route-targets-and-return-path-reachability). Compare these values against the expected network deployment:
+Contact the team that manages the network infrastructure. Provide the VPC's effective `route_target_imports`, `route_targets_on_exports`, and `route_targets_on_exports_by_prefix`, including per-VPC overrides, its native RT, and `fnn.common_internal_route_target` when configured. The [full export policy](vpc_network_virtualization.md#export-route-targets-and-return-path-reachability) lists every route-target a VPC exports. Compare these values against the expected network deployment:
 
 - Is this profile expected to import a specific route-target that carries a default route? If so, is that entry present and correct?
 - Is this deployment relying on network injection via the VPC's native route-target? If so, is the network advertising the expected route?

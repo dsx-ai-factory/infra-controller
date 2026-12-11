@@ -72,7 +72,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 | DPU BGP ASN | `fnn-asn` pool | Per-DPU ASN allocated from the pool; used in BGP session setup and route-target construction |
 | Site BGP ASN | `asn` in the API server config | Ethernet-virtualization ASN; still present in the config but superseded by per-DPU ASNs |
 | Datacenter ASN | `datacenter_asn` in the API server config | The ASN component used when forming route-targets from VNIs: `<datacenter_asn>:<vni>` |
-| Routing profile | `fnn.routing_profiles` in the API server config | Defines `route_target_imports`, `route_targets_on_exports`, and leak behavior for a VPC's VRF |
+| Routing profile | `fnn.routing_profiles` in the API server config | Defines `route_target_imports`, `route_targets_on_exports`, `route_targets_on_exports_by_prefix`, and leak behavior for a VPC's VRF |
 | Common export RT | `fnn.common_internal_route_target` | Optional site-wide tag added to tenant VRF exports independently of the routing profile |
 | Additional RT imports | `fnn.additional_route_target_imports` | Extra route-targets imported into every VPC VRF site-wide |
 | Deny-prefix ACL | `deny_prefixes` in the API server config | Prefixes tenant instances are not permitted to reach |
@@ -349,6 +349,7 @@ When the DPU advertises routes from a VPC into the fabric, it tags them with:
 
 1. The VPC's native route-target: `<datacenter_asn>:<vpc_vni>`
 1. Any route-targets listed in `route_targets_on_exports` for the VPC's effective routing profile, including per-VPC overrides
+1. Targets from every matching `route_targets_on_exports_by_prefix` rule in that profile. These conditional targets apply only to already eligible type-5 exports. Refer to [conditional export route targets](vpc_routing_profiles.md#conditional-export-route-targets) for per-profile limits and final DPU configuration size checks.
 1. The optional site-wide `fnn.common_internal_route_target`, when configured
 
 The profile's export RTs can be shared by many VPCs. For example, an internal profile can tag all its tenant routes with `:50200`, while an external profile uses `:50500`. A storage or gateway VRF can import those common RTs to learn return routes without tracking each VPC's native RT. Exporting a common RT does not make tenant VPCs import it. Imports are configured separately.
@@ -359,7 +360,7 @@ The network device VRFs must import the route-targets present on VPC routes to s
 
 This is the most common cause of one-way connectivity: the instance can send packets out, but responses are dropped because the network cannot route back.
 
-**Diagnostic question to ask the network team**: Does the network VRF import at least one RT carried by the VPC's routes? Check the VPC's native RT, `route_targets_on_exports` from its effective profile (including per-VPC overrides), and `fnn.common_internal_route_target` when configured.
+**Diagnostic question to ask the network team**: Does the network VRF import at least one RT carried by the VPC's routes? Check the VPC's native RT, `route_targets_on_exports` from its effective profile (including per-VPC overrides), targets from matching `route_targets_on_exports_by_prefix` rules, and `fnn.common_internal_route_target` when configured.
 
 See [VPC Routing Profiles — Troubleshooting: No Internet Access](vpc_routing_profiles.md#troubleshooting-example-no-internet-access-in-a-vpc) for the full troubleshooting procedure.
 

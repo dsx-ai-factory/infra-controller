@@ -963,8 +963,8 @@ stateDiagram-v2
 
     A_SwitchToAdminNetwork --> A_WaitingForNetworkReconfig : Update network config
 
-    A_WaitingForNetworkReconfig --> A_WaitingForNetworkReconfig : Network not synced
-    A_WaitingForNetworkReconfig --> a_release_instance : Delete instance & clean network config
+    A_WaitingForNetworkReconfig --> A_WaitingForNetworkReconfig : Cleanup pending OR force deletion pending OR ForceRestart request fails
+    A_WaitingForNetworkReconfig --> a_release_instance : Cleanup complete AND no force deletion pending; ForceRestart
     a_release_instance --> PostAssignedMeasuring_M_WaitingForMeasurements : attenstation enabled
     a_release_instance --> WaitingForCleanup_C_Init : attenstation disabled
 
@@ -1007,6 +1007,8 @@ stateDiagram-v2
     A_Failed --> A_Failed : Wait (stuck, manual action needed)
     A_Failed --> A_HPC_SBO_SetBootOrder : BiosSetupFailed AND is_bios_setup ok
 ```
+
+In `Assigned/WaitingForNetworkReconfig`, cleanup is complete when every DPU acknowledges the Admin network configuration, no Service VPC interfaces remain, and the extension-service, DPA, host-health, and InfiniBand checks pass. For some unobservable InfiniBand ports, the controller instead sets an `IbCleanupPending` health alert and releases the Instance while `IbFabricMonitor` removes the UFM memberships, as described in [Force-Delete and Cleanup](../../manuals/networking/infiniband_partitioning.md#force-delete-and-cleanup). While a force deletion is pending, the host waits until a later `AdminForceDeleteMachine` request moves it to `ForceDeletion`. After cleanup completes and no force deletion is pending, the controller requests a host `ForceRestart` through the BMC (a power-on if the host is Off) and deletes the Instance. If the BMC is unreachable or the request fails, the Instance remains and the controller retries on a later iteration.
 
 ### Network Readiness Gates
 
@@ -1107,6 +1109,7 @@ stateDiagram-v2
     state "CheckingFirmwareRepeat" as HR_CheckingFirmwareRepeat
     state "InitialReset" as HR_InitialReset {
         state "Start" as HR_IR_Start
+        state "PowerOffObserved" as HR_IR_PowerOffObserved
         state "BMCWasReset" as HR_IR_BMCWasReset
         state "WaitBoot" as HR_IR_WaitBoot
     }
@@ -1125,6 +1128,8 @@ stateDiagram-v2
     Assigned_A_BootingWithDiscoveryImage --> HR_CheckingFirmware : Host reprovision request
 
     HR_CheckingFirmware --> HR_IR_Start : Firmware needs pre-update reset
+    HR_IR_Start --> HR_IR_PowerOffObserved : Force-delete pending AND host observed Off
+    HR_IR_PowerOffObserved --> HR_IR_PowerOffObserved : Wait power-down grace OR recover owed On OR wait for force-delete polling
     HR_IR_Start --> HR_IR_BMCWasReset : Power Off
     HR_IR_BMCWasReset --> HR_IR_WaitBoot : Power On
     HR_IR_WaitBoot --> HR_IR_WaitBoot : Wait 20 min
@@ -1154,6 +1159,8 @@ stateDiagram-v2
     hr_completed --> Assigned_A_Ready : if Assigned state
     hr_completed --> Ready : if source is Ready state
 ```
+
+The controller enters `InitialReset/PowerOffObserved` only while a force deletion is pending. On entry, it records the time it observed the host Off, which starts the power-down grace period (`power_down_wait` in `[machine_state_controller]`, default `2m`). If the host is still Off after that period and Core has not recorded an accepted power-on request since the recorded Off time, the controller requests only a power-on. Observing the host On without a Core-recorded power-on request leaves the recovery owed. A recorded accepted Core power-on consumes the recovery while `PowerOffObserved` remains saved, so a later Off that Core did not request does not trigger another power-on. The same recovery applies when a pending force deletion finds the host in `InitialReset/BMCWasReset`, using its saved reset time. The controller keeps the firmware state while it waits for a later `AdminForceDeleteMachine` request to enter `ForceDeletion` after Service VPC interface reclamation. A request with explicit orphan consent can enter `ForceDeletion` before reclamation, as described in [Default Service VPC Cleanup](../../playbooks/force_delete.md#default-service-vpc-cleanup).
 
 ## DPU Reprovision State Details (DpuReprovisionState)
 

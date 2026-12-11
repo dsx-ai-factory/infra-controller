@@ -21,7 +21,7 @@ use config_version::ConfigVersion;
 
 #[derive(Parser, Debug)]
 #[command(
-    long_about = "Show the selected service VPC and attachment ID for each matching instance. Without a version filter the active attachment is preferred. If only terminating attachments remain, Core can return any retained version. Removing indicates asynchronous cleanup."
+    long_about = "Show the selected service VPC and attachment ID for each instance that uses the service. Without a version filter, the active attachment is preferred. If only terminating attachments remain, Core can return any retained version. A Config Status of Removing indicates asynchronous cleanup."
 )]
 #[command(after_long_help = "\
 EXAMPLES:
@@ -41,7 +41,7 @@ pub(crate) struct Args {
     #[clap(
         short = 'v',
         long,
-        help = "Exact service version (V<number>-T<timestamp>)"
+        help = "Exact service version, in the form `V<number>-T<timestamp>`"
     )]
     version: Option<ConfigVersion>,
 }

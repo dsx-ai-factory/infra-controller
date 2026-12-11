@@ -22,12 +22,14 @@ Request a reset of a managed host.
 If the host still has an Instance, including one already terminating,
 Reset requests Admin networking. The Instance can lose tenant
 connectivity while Reset waits for every attached DPU to acknowledge the
-change. Reset retains the Instance and its network resources until Admin
-networking is acknowledged and cleanup of any retained Service VPC
-endpoints is confirmed. Endpoint cleanup requires placement withdrawal,
-required network acknowledgements, and DPF chain isolation. An
-unreachable DPU or unavailable DPF observer can keep Reset waiting
-indefinitely. Hosts without an Instance skip this network wait.
+change. Reset retains the Instance and its other network resources until
+Admin networking is acknowledged and cleanup of any retained Service VPC
+interfaces is confirmed. Interface cleanup requires placement
+withdrawal, required network acknowledgements, and DPF chain isolation.
+Service VPC interface allocations can be released before every DPU
+acknowledges Admin networking. An unreachable DPU or unavailable DPF
+observer can keep Reset waiting indefinitely. Hosts without an Instance
+skip this network wait.
 
 After Reset starts, it cannot be canceled with managed-host reset clear,
 including while waiting for the DPUs.
@@ -43,13 +45,13 @@ Managed host machine ID to reset.
 Acknowledge destruction of the live Instance. Host cleanup also deletes
 its data unless --ignore-cleanup is set. Required for a live Instance;
 does not bypass the Admin network acknowledgement or Service VPC
-endpoint cleanup.
+interface cleanup.
 
 `--ignore-cleanup`
 
 Skip host cleanup after the Instance is deleted. Data from the previous
 tenant stays on the host. Requires --allow-reset-with-instance and does
-not bypass the Admin network acknowledgement or Service VPC endpoint
+not bypass the Admin network acknowledgement or Service VPC interface
 cleanup.
 
 `--update-message <UPDATE_MESSAGE>`
