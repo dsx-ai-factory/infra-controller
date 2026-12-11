@@ -24,7 +24,7 @@ use model::tenant::{
 use sqlx::PgConnection;
 
 use super::ObjectFilter;
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
 
 type OrganizationID = String;
@@ -252,14 +252,19 @@ pub async fn find_tenant_organization_ids(
     Ok(tenant_organization_ids)
 }
 
-pub async fn validate_public_key<DB>(
+/// Validate a key against the instance's selected keysets within its tenant.
+///
+/// A missing instance returns `NotFoundError`; an unmatched key returns
+/// `TenantError::PublickeyValidationFailed`. Database errors propagate.
+/// `request.public_key` is the stored key blob, not a full SSH public-key line.
+///
+/// Both queries borrow the supplied [`AsDbReader`]; no transaction is started
+/// here. A shared snapshot depends on the caller's handle and isolation level.
+pub async fn validate_public_key<DB: AsDbReader>(
     request: &TenantPublicKeyValidationRequest,
     conn: &mut DB,
-) -> Result<(), DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let instance = crate::instance::find_by_id(&mut *conn, request.instance_id)
+) -> Result<(), DatabaseError> {
+    let instance = crate::instance::find_by_id(conn.as_db_reader(), request.instance_id)
         .await?
         .ok_or_else(|| DatabaseError::NotFoundError {
             kind: "instance",
@@ -270,7 +275,7 @@ where
         Some(&instance.config.tenant.tenant_organization_id),
         ObjectFilter::List(&instance.config.tenant.tenant_keyset_ids),
         true,
-        conn,
+        conn.as_db_reader(),
     )
     .await?;
 
