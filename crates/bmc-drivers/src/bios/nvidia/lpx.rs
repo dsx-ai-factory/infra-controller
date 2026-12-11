@@ -38,7 +38,9 @@ fn expected_settings(
         let value = current
             .attributes
             .get(name)
-            .ok_or(PlatformError::Unsupported)?;
+            .ok_or_else(|| PlatformError::InvalidResponse {
+                message: format!("LP30 BIOS is missing required attribute {name}"),
+            })?;
         value
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
@@ -56,7 +58,10 @@ fn expected_settings(
     let low = low & !PE2_PORT_A;
     // Do not fall back to the firmware default and disable the boot NIC again.
     if low == 0 && high == 0 {
-        return Err(PlatformError::Unsupported);
+        return Err(PlatformError::InvalidResponse {
+            message: "LP30 BIOS option-ROM masks would both be zero; cannot enable the boot NIC"
+                .to_string(),
+        });
     }
     Ok(with_profile(
         settings([(MASK_LOW, json!(low)), (MASK_HIGH, json!(high))]),
