@@ -82,6 +82,8 @@ async fn check_site_prefix(
     admission: Admission,
 ) -> DatabaseResult<()> {
     if let Some(id) = id {
+        // Reconciliation takes the namespace lock before updating operator roots.
+        crate::site_prefix::lock_operator_managed_site_prefix_attachments(conn).await?;
         let root = crate::site_prefix::find_by_id_for_vpc_prefix_attachment(conn, id)
             .await?
             .ok_or_else(|| DatabaseError::NotFoundError {
