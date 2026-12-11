@@ -267,7 +267,7 @@ where
         })?;
 
     let keysets = crate::tenant_keyset::find(
-        Some(instance.config.tenant.tenant_organization_id.to_string()),
+        Some(&instance.config.tenant.tenant_organization_id),
         ObjectFilter::List(&instance.config.tenant.tenant_keyset_ids),
         true,
         conn,
