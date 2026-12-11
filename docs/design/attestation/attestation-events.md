@@ -149,7 +149,7 @@ Clearing it restores `PreventAllocations` on current failures. It does not evict
 
 With SPDM off, the SPDM controller does not run. `TriggerMachineAttestation`, `WaiveAttestation`, `FailAttestation`, and standing waiver changes are refused.
 
-At startup with SPDM off, NICo sends each machine's final event message (`SpdmDisabled`, §5.3), then deletes all attestation results, finished or not, and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
+At startup with SPDM off, NICo stores each machine's final event message (`SpdmDisabled`, §5.3), then deletes all attestation results, finished or not, and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
 
 A machine gets a final message if it has something to clear, or its last message is not `SpdmDisabled`. A later startup with SPDM off sends nothing.
 
@@ -601,7 +601,7 @@ Many machines fail at once, with failures in category `Verifier`. The consumer d
 A consumer can attest a machine at any time, in any machine state:
 
 1. Call `TriggerMachineAttestation` and keep the job ID. A response without a job ID scheduled nothing; its outcome says why. With SPDM off, the call is refused.
-2. Wait for the `JobFinished` message with that job ID, or `OperatorFailed` or `JobWaived` if an admin ended the job. Stop waiting on `SpdmDisabled` or `MachineRemoved`.
+2. Wait for the `JobFinished` message with that job ID, or `OperatorFailed` or `JobWaived` if an admin ended the job. Close changes can go out as one message (§7), so also accept any message whose scheduling decision names that job and whose status is not `InProgress`. Stop waiting on `SpdmDisabled` or `MachineRemoved`.
 3. If a later message shows a different job in the scheduling decision, a newer job replaced yours, from another trigger or the machine's lifecycle. Follow the newer job.
 4. Act on the status.
 
@@ -632,7 +632,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 | Starts | Subscribes first, then reads the API for each machine it tracks, then applies only messages newer than what the API returned |
 | Missed a message, or sees a revision gap | Applies the next message; it holds the full state |
 | Older or repeated message | Ignores it |
-| `MachineRemoved`, or `NotFound` from the API | Drops the machine |
+| `MachineRemoved`, or `NotFound` from the API | Drops the machine. After `MachineRemoved`, keeps its machine created at and revision, to ignore older messages for it |
 | Newer machine created at, with the revision starting over | Replaces what it held |
 
 ## 8 Contract and publishing
