@@ -129,15 +129,17 @@ host re-enters the available pool. Host and platform sanitization covers:
 Network cleanup runs in the same transition and returns the host to a
 tenant-free state before any reuse:
 
-- **Tenant configuration removed.** NICo removes the prior tenant's
-  configuration from the DPU data path and detaches every host interface from
-  the tenant VPC/overlay. NICo returns the DPU and any DPA/Spectrum-X interfaces
-  to the admin overlay. This fail-closed default prevents the host from carrying
-  tenant traffic.
-- **Routes withdrawn and addresses reclaimed.** When NICo tears down the tenant
+- **Tenant configuration removed.** Managed DPUs remove the host's tenant
+  attachments. Only the primary DPU configures a host-facing admin port.
+  A secondary DPU can keep service ports in their VRFs. With East-West Ethernet
+  and Astra enabled, the [Astra configuration][astra-admin] requests VNI `0`
+  with no tenant attachment for a released Astra interface. On SVPC, the
+  [DPA manager][svpc-release] sends `SetVNI` with VNI `0` when it needs to
+  clear an old attachment.
+  On Flat networks, the operator controls isolation on the fabric.
+- **Routes withdrawn.** When a released host interface leaves its routed FNN
   VRF, the DPU stops advertising its BGP EVPN routes. The fabric withdraws the
-  routes, and NICo returns tenant IP, VNI, and DPU-loopback allocations to their
-  pools.
+  released interface's type-5 prefixes.
 - **DHCP and metadata redirected.** NICo reconfigures the DPU-side DHCP and
   metadata services for the post-tenant phase. The released host then boots
   the discovery image and cannot access the prior tenant's metadata.
@@ -148,6 +150,9 @@ tenant-free state before any reuse:
 
 For the step-by-step operator view, refer to
 [Tenant Lifecycle Cleanup](../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
+
+[astra-admin]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/api-core/src/handlers/astra.rs#L234-L246
+[svpc-release]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/dpa-manager/src/card_handler/svpc.rs#L230-L256
 
 ### Hardware Decommissioning
 
