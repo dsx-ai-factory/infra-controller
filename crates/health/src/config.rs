@@ -1246,7 +1246,7 @@ pub enum ReachabilityLogMode {
 /// remains the source of truth for whether its target and port exist. Each
 /// completed probe is sent to configured metric sinks; configured log sinks
 /// receive policy-selected records.
-/// Successful probes also emit TCP connect duration in milliseconds using the same
+/// Successful probes also emit TCP connect duration in seconds using the same
 /// connection attempt. Failed probes emit no duration sample.
 /// Results never create health reports. It is disabled by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]

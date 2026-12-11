@@ -207,8 +207,8 @@ impl ReachabilityCollector {
                     key: target.identity(),
                     name: METRIC_NAME.to_string(),
                     metric_type: "connect_duration".to_string(),
-                    unit: "milliseconds".to_string(),
-                    value: outcome.duration.as_secs_f64() * 1_000.0,
+                    unit: "seconds".to_string(),
+                    value: outcome.duration.as_secs_f64(),
                     labels: vec![
                         (
                             Cow::Borrowed("service"),
@@ -226,7 +226,7 @@ impl ReachabilityCollector {
                 &self.event_context,
                 &target.identity(),
                 "connect_duration",
-                "milliseconds",
+                "seconds",
             );
         }
 
@@ -472,8 +472,8 @@ mod tests {
 
             if reachable {
                 let duration = duration.expect("successful probe should emit connect duration");
-                assert_eq!(duration.value, 0.25, "{name}");
-                assert_eq!(duration.unit, "milliseconds", "{name}");
+                assert_eq!(duration.value, 0.00025, "{name}");
+                assert_eq!(duration.unit, "seconds", "{name}");
                 assert!(matches!(
                     duration.semantics,
                     crate::sink::MetricSemantics::Gauge
@@ -537,7 +537,7 @@ mod tests {
         let exposition = manager.export_telemetry().expect("telemetry exposition");
         for expected in [
             "test_tcp_port_reachable_state".to_string(),
-            "test_tcp_port_connect_duration_milliseconds".to_string(),
+            "test_tcp_port_connect_duration_seconds".to_string(),
             "collector_type=\"reachability\"".to_string(),
             "endpoint_key=\"00:11:22:33:44:55\"".to_string(),
             "endpoint_ip=\"10.0.0.1\"".to_string(),
@@ -559,7 +559,7 @@ mod tests {
         );
 
         let exposition = manager.export_telemetry().expect("telemetry after failure");
-        assert!(!exposition.contains("test_tcp_port_connect_duration_milliseconds"));
+        assert!(!exposition.contains("test_tcp_port_connect_duration_seconds"));
         assert!(exposition.lines().any(|line| {
             line.starts_with("test_tcp_port_reachable_state{") && line.ends_with(" 0")
         }));
@@ -577,7 +577,7 @@ mod tests {
             .export_telemetry()
             .expect("telemetry after recovery");
         assert!(exposition.lines().any(|line| {
-            line.starts_with("test_tcp_port_connect_duration_milliseconds{") && line.ends_with(" 4")
+            line.starts_with("test_tcp_port_connect_duration_seconds{") && line.ends_with(" 0.004")
         }));
 
         sink.handle_event(&collector.event_context, &CollectorEvent::CollectorRemoved);
@@ -586,7 +586,7 @@ mod tests {
             .export_telemetry()
             .expect("telemetry exposition after collector removal");
         assert!(!exposition.contains("test_tcp_port_reachable_state"));
-        assert!(!exposition.contains("test_tcp_port_connect_duration_milliseconds"));
+        assert!(!exposition.contains("test_tcp_port_connect_duration_seconds"));
     }
 
     #[test]
