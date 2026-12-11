@@ -368,7 +368,8 @@ pub(crate) async fn find_machine_health_histories(
         db::health_history::HealthHistoryTableId::Machine,
         request.start_time,
         request.end_time,
-        None,
+        request.page_size,
+        &request.page_token,
     )
     .await
 }

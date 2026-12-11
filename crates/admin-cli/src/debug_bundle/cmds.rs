@@ -1030,6 +1030,7 @@ async fn get_health_alerts(
         machine_ids: vec![machine_id],
         start_time: Some(start_time_proto),
         end_time: Some(end_time_proto),
+        ..Default::default()
     };
 
     // Call unified API with time filtering

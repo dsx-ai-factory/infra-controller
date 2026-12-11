@@ -103,7 +103,7 @@ compatibility parsing does not restore their former behavior.
 | `host_models` | `HashMap<String, Firmware>` | `{}` | `machines` | Maps host model identifiers to firmware definitions. |
 | `firmware_global` | `FirmwareGlobal` | *(see below)* | `machines` | Global firmware update settings (see [FirmwareGlobal](#firmwareglobal)). |
 | `machine_updater` | `MachineUpdater` | *(see below)* | `machines` | Machine update policies (see [MachineUpdater](#machineupdater)). |
-| `max_find_by_ids` | `u32` | `100` | `server` | Maximum number of IDs accepted by `find_*_by_ids` APIs and card selections accepted by `SetMachineNicFirmwareConfig`. Also caps the record count for paged `FindRackHealthHistories` requests. |
+| `max_find_by_ids` | `u32` | `100` | `server` | Maximum number of IDs accepted by `find_*_by_ids` APIs and card selections accepted by `SetMachineNicFirmwareConfig`. Also caps the record count for paged `Find*HealthHistories` requests. |
 | `network_security_group` | `NetworkSecurityGroupConfig` | *(see below)* | `networking` | NSG settings (see [NetworkSecurityGroupConfig](#networksecuritygroupconfig)). |
 | `min_dpu_functioning_links` | `Option<u32>` | unset (effective value `2`) | `machines` | Controls DPU ToR BGP health checks. Refer to [DPU ToR Uplink Health](../../../../docs/dpu-management/dpu_configuration.md#dpu-tor-uplink-health) for values and lifecycle effects. |
 | `host_health` | `HostHealthConfig` | *(default)* | `machines` | Host health monitoring thresholds for hardware health and DPU agent compliance. |
