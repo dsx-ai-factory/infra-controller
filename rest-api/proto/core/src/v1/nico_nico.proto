@@ -4915,11 +4915,14 @@ message MachineHealthHistoriesRequest {
 }
 
 message HealthHistories {
-  // The Health History for each Machine
+  // Health history keyed by the requested resource ID.
   map<string, HealthHistoryRecords> histories = 1;
+  // Present for paged rack history replies. Empty marks the last page.
+  // Absent for full-history replies, including those from older servers.
+  optional string next_page_token = 2;
 }
 
-// A list of health history records, starting by the oldest
+// Health history records in descending record ID order.
 message HealthHistoryRecords {
   repeated HealthHistoryRecord records = 1;
 }
@@ -6932,10 +6935,16 @@ message ForgeAgentControlResponse {
   }
 
   // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
+  // Used during initial preparation, when locating a selected card, and after activation.
   // The report has no correlation token. A confirmed empty inventory is accepted
-  // only if Scout collected it strictly after the current request's cutoff and
-  // Core is still requesting inventory. Core can advance the cutoff after
-  // activation when it needs another collection.
+  // only during an eligible firmware phase and if Scout collected it strictly
+  // after the applicable inventory cutoff. During missing-target recovery, Core
+  // infers eligibility from the phase, target absence and a recorded Scout contact
+  // (which need not be in the current phase);
+  // the state revision, reboot and settled hardware-command times bound freshness,
+  // not later heartbeats. It does not require a matching inventory request.
+  // Core can advance the cutoff
+  // after activation when it needs another collection.
   // Eligible collection times are compared at the database's
   // microsecond precision. An older report is acknowledged without replacing the
   // stored inventory; equal times may replace it.
@@ -6959,6 +6968,10 @@ message ForgeAgentControlResponse {
     MlxAction mlx_action = 11;
     FirmwareUpgrade firmware_upgrade = 12;
     MlxDeviceInfoReport mlx_device_info_report = 13;
+    // Repeat TPM preparation and host registration after a NIC firmware update.
+    // Skip the mlxconfig reset and link settings on all InfiniBand cards.
+    // A separate action keeps older Scouts from performing ordinary discovery.
+    Discovery rediscovery = 14;
   }
 }
 
@@ -9923,6 +9936,15 @@ message RackHealthHistoriesRequest {
   google.protobuf.Timestamp start_time = 2;
   // Optional: End time of the range (inclusive) for filtering health history
   google.protobuf.Timestamp end_time = 3;
+  // Zero or omitted returns all matching records. A positive value limits the
+  // total records per page across racks, capped at RuntimeConfig.max_find_by_ids.
+  // Pages are separate reads in descending history record ID order. Retention
+  // may remove older records between requests.
+  uint32 page_size = 4;
+  // Empty on the first page. Copy the preceding next_page_token and keep the
+  // rack IDs and time bounds unchanged. Invalid tokens or a token without a
+  // positive page_size return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
 message DeleteRackRequest {

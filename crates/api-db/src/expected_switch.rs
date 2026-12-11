@@ -24,7 +24,7 @@ use model::expected_switch::{ExpectedSwitch, ExpectedSwitchRequest, LinkedExpect
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult, Transaction};
 
 mod nvos_interface;
@@ -69,19 +69,20 @@ pub async fn find_by_bmc_mac_address(
 /// `expected_switch_nvos_interfaces`, so we resolve the owning BMC MAC there and
 /// then load the switch. Returns at most one row because the discover hook
 /// expects a 1:1 lookup.
-pub async fn find_by_nvos_mac_address<DB>(
+///
+/// Both queries borrow the supplied [`AsDbReader`]; no transaction is started
+/// here. A shared snapshot depends on the caller's handle and isolation level.
+/// Returns `None` if either lookup misses, and propagates database errors.
+pub async fn find_by_nvos_mac_address<DB: AsDbReader>(
     conn: &mut DB,
     nvos_mac_address: MacAddress,
-) -> Result<Option<ExpectedSwitch>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Option<ExpectedSwitch>, DatabaseError> {
     let Some(bmc_mac_address) =
-        nvos_interface::find_switch_bmc_by_nvos_mac(&mut *conn, nvos_mac_address).await?
+        nvos_interface::find_switch_bmc_by_nvos_mac(conn.as_db_reader(), nvos_mac_address).await?
     else {
         return Ok(None);
     };
-    find_by_bmc_mac_address(conn, bmc_mac_address).await
+    find_by_bmc_mac_address(conn.as_db_reader(), bmc_mac_address).await
 }
 
 /// Serialize expected-switch writes on a transaction-scoped advisory lock so

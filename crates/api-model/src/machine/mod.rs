@@ -2720,6 +2720,13 @@ pub enum MachineState {
         #[serde(default)]
         skip_reboot_wait: bool,
     },
+    /// Check selected NIC firmware during initial host ingestion. Satisfied checks
+    /// continue to `Ready` or `BootConfiguring`; required updates wait for the
+    /// update manager to start `NicFirmwareUpdating`.
+    CheckingNicFirmware {
+        /// Selected cards and read-only observations retained while the check waits.
+        preparation: nic_firmware::initial::NicFirmwarePreparation,
+    },
     /// Lockdown handling.
     WaitingForLockdown {
         lockdown_info: LockdownInfo,
@@ -3222,7 +3229,11 @@ impl Display for DpuInitState {
 
 impl Display for MachineState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            // Keep the state label stable while diagnostics and selected targets change.
+            Self::CheckingNicFirmware { .. } => f.write_str("CheckingNicFirmware"),
+            _ => std::fmt::Debug::fmt(self, f),
+        }
     }
 }
 
@@ -3737,6 +3748,14 @@ pub fn state_sla(
         }
         ManagedHostState::HostInit { machine_state } => match machine_state {
             MachineState::Init => StateSla::no_sla(),
+            MachineState::CheckingNicFirmware { preparation } => {
+                // A new inventory report or wait diagnostic still belongs to the original check.
+                let age = Utc::now()
+                    .signed_duration_since(preparation.requested_at)
+                    .to_std()
+                    .unwrap_or_default();
+                StateSla::with_sla(slas::HOST_INIT, age)
+            }
             _ => StateSla::with_sla(slas::HOST_INIT, time_in_state),
         },
         ManagedHostState::Ready => StateSla::no_sla(),
@@ -6580,6 +6599,52 @@ mod tests {
             !sla.time_in_state_above_sla,
             "a freshly entered RotatingNicLockdown state is within its SLA"
         );
+    }
+
+    /// A refreshed preparation keeps its discovery age and exposes only its phase in the label.
+    #[test]
+    fn checking_nic_firmware_reloads_under_host_init() {
+        let wire = serde_json::json!({
+            "state": "hostinit",
+            "machine_state": {
+                "state": "checkingnicfirmware",
+                "preparation": {
+                    "requested_at": "2020-01-01T00:00:00Z",
+                    "diagnostic": "waiting for fresh inventory", "targets": [], "observed_dispatch": null
+                }
+            }
+        });
+        let mut state: ManagedHostState = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), wire);
+        assert_eq!(state.to_string(), "HostInitializing/CheckingNicFirmware");
+
+        // A new state version cannot hide a check that is already past the host initialization SLA.
+        let sla = state_sla(
+            &crate::test_support::machine_snapshot::host_machine_id().into(),
+            &state,
+            &ConfigVersion::initial(),
+            &health_report_with_alerts(vec![]),
+            &slas::MachineSlaConfig::default(),
+        );
+        assert_eq!(sla.sla, Some(slas::HOST_INIT));
+        assert!(sla.time_in_state_above_sla);
+
+        // A newly requested check is not overdue merely because it uses this state.
+        let ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        } = &mut state
+        else {
+            panic!("decoded initial firmware check");
+        };
+        preparation.requested_at = chrono::Utc::now();
+        let fresh = state_sla(
+            &crate::test_support::machine_snapshot::host_machine_id().into(),
+            &state,
+            &ConfigVersion::initial(),
+            &health_report_with_alerts(vec![]),
+            &slas::MachineSlaConfig::default(),
+        );
+        assert!(!fresh.time_in_state_above_sla);
     }
 
     /// Pin populated persisted progress and the labels consumed outside Rust.

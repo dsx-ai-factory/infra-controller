@@ -3497,6 +3497,41 @@ async fn handle_restart_verification(
                 mh_snapshot.host_snapshot.id,
                 verification_attempts
             );
+            if let ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { preparation },
+            } = &mh_snapshot.managed_state
+            {
+                let mut txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
+                // Lock history before the host row so the processor's queued
+                // reboot write cannot reverse the state transition's lock order.
+                db::machine::lock_controller_state(
+                    &mut txn,
+                    &mh_snapshot.host_snapshot.id,
+                    mh_snapshot.host_snapshot.state.version,
+                )
+                .await?
+                .check_applied()?;
+                // The inventory collected before this restart cannot establish
+                // the running firmware afterward. Ask Scout for another report.
+                let mut preparation = preparation.clone();
+                preparation.retry_inventory_after =
+                    Some(db::machine::database_now(txn.as_mut()).await?);
+                preparation.preflight_inventory_received_at = None;
+                preparation.targets.clear();
+                preparation.observed_dispatch = None;
+                preparation.diagnostic = None;
+                return Ok(Some(
+                    StateHandlerOutcome::transition(ManagedHostState::HostInit {
+                        machine_state: MachineState::CheckingNicFirmware { preparation },
+                    })
+                    .with_txn(txn),
+                ));
+            }
             return Ok(None);
         }
 
@@ -4160,6 +4195,10 @@ impl StateHandler for MachineStateHandler {
                 msg.unwrap_or_default()
             )))
         };
+
+        if let Ok(outcome) = result {
+            result = nic_firmware::initial::lifecycle_transition(mh_snapshot, outcome, ctx).await;
+        }
 
         if was_ready && let Ok(outcome) = result {
             if matches!(&outcome, StateHandlerOutcome::Transition { .. }) {
@@ -9834,6 +9873,9 @@ impl StateHandler for HostMachineStateHandler {
                             }
                         }
                     }
+                }
+                MachineState::CheckingNicFirmware { preparation } => {
+                    nic_firmware::initial::check(mh_snapshot, preparation, ctx).await
                 }
                 MachineState::Discovered {
                     skip_reboot_wait: skip_reboot,

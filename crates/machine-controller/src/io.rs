@@ -178,6 +178,7 @@ impl StateControllerIO for MachineStateControllerIO {
                 MachineState::UefiSetup { .. } => "uefisetup",
                 MachineState::WaitingForDiscovery => "waitingfordiscovery",
                 MachineState::Discovered { .. } => "discovered",
+                MachineState::CheckingNicFirmware { .. } => "checkingnicfirmware",
                 MachineState::WaitingForLockdown { .. } => "waitingforlockdown",
                 MachineState::EnableIpmiOverLan => "enableipmioverlan",
                 MachineState::DisableOnboardNics { .. } => "disableonboardnics",
