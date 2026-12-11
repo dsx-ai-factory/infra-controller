@@ -142,6 +142,113 @@ async fn provider_ip_allocation_recovers_identity_and_retries_atomically(pool: s
 }
 
 #[sqlx_test]
+async fn provider_can_delegate_a_managed_grant_to_another_tenant(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    let parent_tenant = "source-owner";
+    let child_tenant = "delegated-owner";
+    tenant(api, parent_tenant).await;
+    tenant(api, child_tenant).await;
+    let root = source(api, "192.0.4.0/24").await;
+    let parent = api
+        .create_provider_ip_allocation(Request::new(allocation(
+            parent_tenant,
+            &root,
+            Value::PrefixLength(25),
+        )))
+        .await
+        .unwrap()
+        .into_inner()
+        .blocks
+        .remove(0);
+    let parent_id = parent.id.unwrap();
+    let child = api
+        .create_provider_ip_allocation(Request::new(allocation(
+            child_tenant,
+            &parent_id,
+            Value::PrefixLength(26),
+        )))
+        .await
+        .unwrap()
+        .into_inner()
+        .blocks
+        .remove(0);
+    assert_eq!(child.parent_id, Some(parent_id.clone()));
+    assert_eq!(child.tenant_organization_id.as_deref(), Some(child_tenant));
+    assert_eq!(child.prefix, "192.0.4.0/26");
+
+    let vpc = tenant_vpc(api, parent_tenant, "parent VPC").await;
+    let next = api
+        .create_vpc_prefix_from_ip_block(Request::new(pb::CreateVpcPrefixFromIpBlockRequest {
+            vpc_prefix: Some(pb::VpcPrefixCreationRequest {
+                vpc_id: Some(vpc),
+                ..Default::default()
+            }),
+            grant_id: Some(parent_id),
+            selection: Some(pb::ProviderPrefixSelection {
+                value: Some(Value::PrefixLength(26)),
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(next.config.unwrap().prefix, "192.0.4.64/26");
+}
+
+#[sqlx_test]
+async fn unattached_underlay_cannot_append_a_provider_grant(pool: PgPool) {
+    let harness = TestHarness::builder(pool).build().await;
+    let api = harness.api();
+    let owner = "grant-owner";
+    tenant(api, owner).await;
+    let cidr = "2001:db8:1234::/64";
+    let root = source(api, cidr).await;
+    api.create_provider_ip_allocation(Request::new(allocation(
+        owner,
+        &root,
+        Value::PrefixLength(64),
+    )))
+    .await
+    .unwrap();
+    let underlay = harness
+        .network_controller()
+        .create_underlay_segment(&harness.test_domain().await)
+        .await;
+    let request = pb::AddNetworkSegmentPrefixRequest {
+        network_segment_id: Some(underlay.id),
+        prefix: cidr.into(),
+        ..Default::default()
+    };
+    let error = api
+        .add_network_segment_prefix(Request::new(request.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
+    assert!(
+        error.message().contains("requires its tenant VPC"),
+        "{error}"
+    );
+    let updated = api
+        .add_network_segment_prefix(Request::new(pb::AddNetworkSegmentPrefixRequest {
+            prefix: "2001:db8:1235::/64".into(),
+            ..request
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(updated.config.unwrap().prefixes.len(), 2);
+    let bindings = api
+        .find_provider_ip_block_ids(Request::new(pb::ProviderIpBlockSearchFilter {
+            network_segment_id: Some(underlay.id),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(bindings.ids.is_empty());
+}
+
+#[sqlx_test]
 async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool: PgPool) {
     let pools = ResourcePoolBuilder::default()
         .with_vlan_ids(1, 10)
@@ -170,16 +277,29 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
             ..Default::default()
         }),
         grant_id: grant.clone(),
-        prefix_length: Some(26),
+        prefix_length: Some(30),
         reserve_first: 2,
     };
+    for length in [7, 31, 32] {
+        let err = api
+            .create_network_segment_from_ip_block(Request::new(
+                pb::CreateNetworkSegmentFromIpBlockRequest {
+                    prefix_length: Some(length),
+                    ..create_segment.clone()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "/{length}: {err}");
+        assert!(err.message().contains("8 through 30"), "/{length}: {err}");
+    }
     let segment = api
         .create_network_segment_from_ip_block(Request::new(create_segment.clone()))
         .await
         .unwrap()
         .into_inner();
     let subnet = &segment.config.as_ref().unwrap().prefixes[0];
-    assert_eq!(subnet.prefix, "192.0.4.0/26");
+    assert_eq!(subnet.prefix, "192.0.4.0/30");
     assert_eq!(subnet.gateway.as_deref(), Some("192.0.4.1"));
     assert_eq!(subnet.reserve_first, 2);
 
@@ -305,14 +425,6 @@ async fn explicit_prefixes_recover_their_grant_and_enforce_ownership(pool: PgPoo
     api.create_provider_ip_allocation(Request::new(request))
         .await
         .unwrap();
-    api.create_provider_ip_allocation(Request::new(allocation(
-        other,
-        &root,
-        Value::PrefixLength(25),
-    )))
-    .await
-    .unwrap();
-
     let prefix_request = |vpc_id, cidr: &str| {
         Request::new(pb::VpcPrefixCreationRequest {
             vpc_id,
@@ -322,6 +434,25 @@ async fn explicit_prefixes_recover_their_grant_and_enforce_ownership(pool: PgPoo
             ..Default::default()
         })
     };
+    let wider = api
+        .create_vpc_prefix(prefix_request(vpc, "192.0.4.0/24"))
+        .await
+        .unwrap_err();
+    assert_eq!(wider.code(), Code::InvalidArgument, "{wider}");
+    assert!(
+        wider
+            .message()
+            .contains("192.0.4.0/24 must be contained within 192.0.4.0/25"),
+        "{wider}"
+    );
+    api.create_provider_ip_allocation(Request::new(allocation(
+        other,
+        &root,
+        Value::PrefixLength(25),
+    )))
+    .await
+    .unwrap();
+
     for (vpc_id, cidr, reason) in [
         (
             other_vpc,

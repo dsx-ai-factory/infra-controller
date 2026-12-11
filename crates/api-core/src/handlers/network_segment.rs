@@ -632,6 +632,8 @@ pub(crate) async fn add_prefix(
         .into());
     }
     reject_vpc_prefix_overlaps(txn.as_mut(), &[prefix.prefix], None).await?;
+    // An unattached Underlay has no tenant VPC. Any overlapping grant rejects
+    // the append, so a successful addition has no grant to bind.
     db::provider_ip_block::grant_for_prefix(&mut txn, None, prefix.prefix, &[]).await?;
     let segment = db::network_segment::add_prefix(&segment, &prefix, txn.as_mut())
         .await

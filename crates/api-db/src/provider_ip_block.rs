@@ -246,8 +246,13 @@ fn select(
     used: Vec<IpNetwork>,
 ) -> DatabaseResult<IpNetwork> {
     let length = match selection {
-        PrefixSelection::Length(n) => n,
+        PrefixSelection::Exact(p) if !contains(parent, p) => {
+            return Err(DatabaseError::InvalidArgument(format!(
+                "requested prefix {p} must be contained within {parent}"
+            )));
+        }
         PrefixSelection::Exact(p) => p.prefix(),
+        PrefixSelection::Length(n) => n,
     };
     if length < parent.prefix() || length > if parent.is_ipv4() { 32 } else { 128 } {
         return Err(DatabaseError::InvalidArgument(format!(
@@ -255,11 +260,6 @@ fn select(
         )));
     }
     let exact = match selection {
-        PrefixSelection::Exact(p) if !contains(parent, p) => {
-            return Err(DatabaseError::InvalidArgument(format!(
-                "{p} is outside {parent}"
-            )));
-        }
         PrefixSelection::Exact(p) => Some(p),
         PrefixSelection::Length(n) if n == parent.prefix() => Some(parent),
         _ => None,
@@ -298,12 +298,18 @@ pub async fn bind_segment_prefix(
     grant: Uuid,
 ) -> DatabaseResult<()> {
     let sql = "UPDATE network_prefixes SET provider_ip_block_id = $2 WHERE id = $1";
-    sqlx::query(sql)
+    let updated = sqlx::query(sql)
         .bind(prefix)
         .bind(grant)
         .execute(conn)
         .await
         .map_err(|e| DatabaseError::query(sql, e))?;
+    if updated.rows_affected() == 0 {
+        return Err(DatabaseError::NotFoundError {
+            kind: "network_prefix",
+            id: prefix.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -314,12 +320,18 @@ pub async fn bind_vpc_prefix(
     grant: Uuid,
 ) -> DatabaseResult<()> {
     let sql = "UPDATE network_vpc_prefixes SET provider_ip_block_id = $2 WHERE id = $1";
-    sqlx::query(sql)
+    let updated = sqlx::query(sql)
         .bind(prefix)
         .bind(grant)
         .execute(conn)
         .await
         .map_err(|e| DatabaseError::query(sql, e))?;
+    if updated.rows_affected() == 0 {
+        return Err(DatabaseError::NotFoundError {
+            kind: "vpc_prefix",
+            id: prefix.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -678,5 +690,35 @@ pub async fn grant_for_prefix(
         _ => Err(DatabaseError::FailedPrecondition(
             "prefix crosses provider grants".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[crate::sqlx_test]
+    async fn binding_a_missing_provider_consumer_identifies_the_prefix(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        let mut conn = pool.acquire().await?;
+        let grant = Uuid::new_v4();
+        let segment = NetworkPrefixId::new();
+        let vpc = VpcPrefixId::new();
+        for (result, expected_id) in [
+            (
+                bind_segment_prefix(&mut conn, segment, grant).await,
+                segment.to_string(),
+            ),
+            (
+                bind_vpc_prefix(&mut conn, vpc, grant).await,
+                vpc.to_string(),
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(DatabaseError::NotFoundError { id, .. }) if id == expected_id)
+            );
+        }
+        Ok(())
     }
 }

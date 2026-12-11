@@ -72180,7 +72180,9 @@ func (*ProviderPrefixSelection_ExactPrefix) isProviderPrefixSelection_Value() {}
 type ProviderIpGrantRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    *UUID                  `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	// The provider source or previously granted block that supplies this allocation.
+	// A provider source or a grant managed by this site's provider. The provider
+	// may delegate unused space from a grant to a different tenant. The receiving
+	// tenant owns the child grant and the source grant retains its original owner.
 	SourceId     *UUID                    `protobuf:"bytes,2,opt,name=source_id,json=sourceId,proto3" json:"source_id,omitempty"`
 	ConstraintId *UUID                    `protobuf:"bytes,3,opt,name=constraint_id,json=constraintId,proto3" json:"constraint_id,omitempty"`
 	Selection    *ProviderPrefixSelection `protobuf:"bytes,4,opt,name=selection,proto3" json:"selection,omitempty"`
@@ -72657,9 +72659,10 @@ type CreateNetworkSegmentFromIpBlockRequest struct {
 	// A tenant segment with a VPC and empty prefixes. Core supplies one IPv4
 	// prefix and its first usable address as gateway. A supplied ID already in use
 	// returns ALREADY_EXISTS, including while deletion is pending.
-	Segment      *NetworkSegmentCreationRequest `protobuf:"bytes,1,opt,name=segment,proto3" json:"segment,omitempty"`
-	GrantId      *UUID                          `protobuf:"bytes,2,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
-	PrefixLength *uint32                        `protobuf:"varint,3,opt,name=prefix_length,json=prefixLength,proto3,oneof" json:"prefix_length,omitempty"`
+	Segment *NetworkSegmentCreationRequest `protobuf:"bytes,1,opt,name=segment,proto3" json:"segment,omitempty"`
+	GrantId *UUID                          `protobuf:"bytes,2,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	// Required IPv4 Subnet prefix length, from 8 through 30 inclusive.
+	PrefixLength *uint32 `protobuf:"varint,3,opt,name=prefix_length,json=prefixLength,proto3,oneof" json:"prefix_length,omitempty"`
 	// Deployment's count of leading addresses reserved from dynamic allocation.
 	// Zero (the default) reserves no additional addresses. Negative values fail.
 	ReserveFirst  int32 `protobuf:"varint,4,opt,name=reserve_first,json=reserveFirst,proto3" json:"reserve_first,omitempty"`

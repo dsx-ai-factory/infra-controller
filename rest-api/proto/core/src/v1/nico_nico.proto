@@ -12653,7 +12653,9 @@ message ProviderPrefixSelection {
 
 message ProviderIpGrantRequest {
   common.UUID id = 1;
-  // The provider source or previously granted block that supplies this allocation.
+  // A provider source or a grant managed by this site's provider. The provider
+  // may delegate unused space from a grant to a different tenant. The receiving
+  // tenant owns the child grant and the source grant retains its original owner.
   common.UUID source_id = 2;
   common.UUID constraint_id = 3;
   ProviderPrefixSelection selection = 4;
@@ -12713,6 +12715,7 @@ message CreateNetworkSegmentFromIpBlockRequest {
   // returns ALREADY_EXISTS, including while deletion is pending.
   NetworkSegmentCreationRequest segment = 1;
   common.UUID grant_id = 2;
+  // Required IPv4 Subnet prefix length, from 8 through 30 inclusive.
   optional uint32 prefix_length = 3;
   // Deployment's count of leading addresses reserved from dynamic allocation.
   // Zero (the default) reserves no additional addresses. Negative values fail.

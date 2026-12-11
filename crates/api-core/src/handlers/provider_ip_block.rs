@@ -320,6 +320,12 @@ pub(crate) async fn create_network_segment(
         r.prefix_length
             .ok_or(CarbideError::MissingArgument("prefix_length"))?,
     )?;
+    if !(8..=30).contains(&length) {
+        return Err(CarbideError::InvalidArgument(
+            "provider Subnet prefix length must be 8 through 30".into(),
+        )
+        .into());
+    }
     super::network_segment::create_with_grant(
         api,
         segment,
