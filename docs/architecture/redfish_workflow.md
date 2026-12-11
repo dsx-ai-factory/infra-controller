@@ -182,12 +182,7 @@ With the DPU provisioned, NICo configures the host BIOS and boot order via Redfi
 
 ### BIOS Attribute Setting
 
-NICo sets BIOS attributes required for bare-metal infrastructure operation. This includes SR-IOV enablement and other platform-specific settings. BIOS operations use the libredfish `Redfish` trait:
-
-- `bios()` — Read current BIOS attributes
-- `set_bios()` — Set BIOS attribute values
-- `machine_setup()` — Apply infrastructure-specific BIOS configuration
-- `is_bios_setup()` / `machine_setup_status()` — Check configuration state
+NICo sets BIOS attributes required for bare-metal infrastructure operation, including SR-IOV enablement and platform-specific settings. With `bmc_backend = "drivers"`, BIOS operations run through the selected `bios` capability driver in `crates/bmc-drivers/`. On the legacy `bmc_backend = "libredfish"` path, they use the `libredfish` `Redfish` trait (`bios()`, `set_bios()`, `machine_setup()`, `is_bios_setup()`, and `machine_setup_status()`).
 
 These translate to Redfish calls:
 
@@ -340,18 +335,19 @@ Sensor measurements are exported as Prometheus metrics on `/telemetry` on port 9
 
 ## Redfish Libraries
 
-NICo uses **libredfish** and **nv-redfish** for Redfish access. See the
-[workspace manifest](https://github.com/dsx-ai-factory/infra-controller/blob/main/Cargo.toml)
-for dependency versions.
+NICo uses **nv-redfish** and the **BMC Driver Platform** (`bmc-platform`, `bmc-drivers`, `bmc-runtime`, and `bmc-backend`) for Redfish access, with **libredfish** retained only as a deprecated legacy path during migration. Refer to the [workspace manifest](https://github.com/dsx-ai-factory/infra-controller/blob/main/Cargo.toml) for dependency versions.
 
-| Library | Language | Used For | Location in Code |
-|---|---|---|---|
-| [libredfish](https://github.com/NVIDIA/libredfish) | Rust | Site Explorer: vendor detection, boot config, power control, BIOS, account management | `crates/site-explorer/`, via `crates/redfish/` |
-| [nv-redfish](https://github.com/NVIDIA/nv-redfish) | Rust | Site Explorer exploration and hardware health inventory collection | `crates/site-explorer/`, `crates/redfish/`, `crates/health/src/` |
+| Component | Language | Used For | Location in Code |
+| --- | --- | --- | --- |
+| **BMC Driver Platform** (`bmc-drivers`) | Rust | Stateful BMC operations across 13 capabilities (power, BIOS, boot order, lockdown, accounts, firmware, console, DPU, storage, attestation, SuperNIC) when `bmc_backend = "drivers"` | `crates/bmc-platform/`, `crates/bmc-drivers/`, `crates/bmc-runtime/`, `crates/bmc-backend/` |
+| [nv-redfish](https://github.com/NVIDIA/nv-redfish) | Rust | Site Explorer exploration, hardware health inventory collection, and the Redfish transport under the BMC Driver Platform | `crates/bmc-explorer/`, `crates/site-explorer/`, `crates/redfish/`, `crates/health/src/`, `crates/bmc-drivers/` |
+| [libredfish](https://github.com/NVIDIA/libredfish) *(Deprecated)* | Rust | Legacy stateful BMC client used when `bmc_backend = "libredfish"` and for operations not yet moved to `bmc-backend` | `crates/site-explorer/`, `crates/bmc-backend/`, `crates/redfish/src/libredfish/` |
 
-**libredfish** provides a `Redfish` trait with vendor-specific implementations (Dell, HPE, Lenovo, Supermicro, NVIDIA DPU/GB200/GH200/Viking). It handles the full breadth of BMC operations.
+**BMC Driver Platform** organizes stateful BMC control into per-capability traits and compiled drivers selected by declarative identity rules and additive firmware quirks over `nv-redfish`. Refer to [BMC Driver Platform](redfish/bmc_driver_platform.md) for the architecture and [BMC Drivers Configuration](../configuration/bmc-drivers.md) for enabling `bmc_backend = "drivers"` and configuring site overrides.
 
-**nv-redfish** uses a code-generation approach: CSDL (Redfish schema XML) is compiled into strongly-typed Rust at build time. It is feature-gated so only needed Redfish services are compiled in. Currently enabled features in NICo: `std-redfish`, `update-service`, `resource-status`.
+**nv-redfish** uses a code-generation approach: CSDL (Redfish schema XML) is compiled into strongly typed Rust at build time and feature-gated so only needed Redfish services are compiled in.
+
+**libredfish** *(Deprecated)* provides a monolithic `Redfish` trait with vendor-specific implementations (Dell, HPE, Lenovo, Supermicro, NVIDIA DPU/GB200/GH200/Viking). It is scheduled for removal once migration to the BMC Driver Platform completes.
 
 During a [normal filtered sweep with a saved service root](#sensor-collection),
 `nv-telemetry-redfish` validates selected chassis sensor payloads read through
