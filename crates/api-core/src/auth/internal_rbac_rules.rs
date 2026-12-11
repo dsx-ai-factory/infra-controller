@@ -1425,7 +1425,7 @@ mod rbac_rule_tests {
     }
 
     #[test]
-    fn vpc_allocation_operation_permissions() {
+    fn vpc_and_provider_allocation_operation_permissions() {
         // Operator certificates map to ExternalUser; its group label is not
         // compared when matching the rule.
         for (principal, allowed) in [
@@ -1449,6 +1449,8 @@ mod rbac_rule_tests {
             (Principal::Anonymous, false),
         ] {
             for method in [
+                "CreateProviderIpAllocation",
+                "ImportProviderIpAllocations",
                 "ReleaseVpcInactiveVni",
                 "GetVpcRoutingState",
                 "ChangeVpcRoutingProfile",
