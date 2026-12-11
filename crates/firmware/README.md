@@ -87,6 +87,8 @@ Merge rules, applied in oldest-to-newest directory order:
 - Per-component fields (`current_version_reported_as`,
   `preingest_upgrade_when_below`, `version_format`) are overwritten if
   the newer entry sets them.
+- An entry is skipped when a merged component would have a
+  `preingest_upgrade_when_below` that does not match its `version_format`.
 - `known_firmware` entries are appended. If a newer entry marks one
   of its firmware versions as `default`, the `default` flag is
   cleared on all previously-registered entries for that component.

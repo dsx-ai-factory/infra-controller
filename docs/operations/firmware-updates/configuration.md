@@ -79,8 +79,11 @@ version_format = "vbios"
 
 - `version_format` is optional and has no default value. Any value other than
   `vbios` is a configuration error.
-- If either version does not match the format, NICo logs a warning and treats
-  the version as one that does not compare with its minimum.
+- NICo checks each component after it merges a `metadata.toml` into the
+  catalog. If a component then has a `preingest_upgrade_when_below` that does
+  not match its format, NICo logs an error and ignores the whole file.
+- If a reported version does not match the format, NICo logs a warning and
+  does not check that component against its minimum.
 - The setting applies to the pre-ingestion threshold only. The machine
   controller ignores it: after ingestion, it starts an update when the
   reported version differs from the default version.

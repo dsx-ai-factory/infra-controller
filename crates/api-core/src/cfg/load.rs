@@ -488,6 +488,10 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
         config.firmware_global.downloads.max_download_bytes,
     )
     .wrap_err("invalid firmware_global.nic_firmware_cache_capacity_bytes configuration")?;
+    for (name, firmware) in &config.host_models {
+        carbide_firmware::config::validate_preingest_minimums(name, &firmware.components)
+            .wrap_err_with(|| format!("invalid host_models.{name} configuration"))?;
+    }
 
     if let Some(config) = &config.dsx_exchange_event_bus {
         config.periodic_state_republish.validate()?;
@@ -1471,6 +1475,50 @@ route_targets_on_exports_by_prefix = [{ prefix = "::/0", route_targets = [] }]"#
             );
             Ok(())
         })
+    }
+
+    /// A `host_models` minimum that does not match the component's version format stops
+    /// configuration loading; a matching minimum loads.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn host_models_preingest_minimum_must_match_version_format() {
+        for (minimum, loads) in [("97.10.7E.00.03", true), ("97.10.7E.00.3", false)] {
+            figment::Jail::expect_with(|jail| {
+                let config_text = format!(
+                    r#"{}
+[host_models.sr680a]
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[host_models.sr680a.components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+preingest_upgrade_when_below = "{minimum}"
+version_format = "vbios"
+"#,
+                    include_str!("test_data/min_config.toml")
+                );
+                jail.create_file("config.toml", &config_text)?;
+
+                let result = parse_carbide_config(Path::new("config.toml"), None);
+                if loads {
+                    let config = result.expect("a minimum that matches the format must load");
+                    let gpu = &config.host_models["sr680a"].components
+                        [&model::firmware::FirmwareComponentType::Gpu];
+                    assert_eq!(gpu.preingest_upgrade_when_below.as_deref(), Some(minimum));
+                } else {
+                    let error = result.expect_err("a mismatched minimum must be rejected");
+                    let message = format!("{error:#}");
+                    assert!(
+                        message.contains("invalid host_models.sr680a configuration")
+                            && message.contains(
+                                "preingest_upgrade_when_below does not match version_format"
+                            ),
+                        "{message}"
+                    );
+                }
+                Ok(())
+            });
+        }
     }
 
     #[test]

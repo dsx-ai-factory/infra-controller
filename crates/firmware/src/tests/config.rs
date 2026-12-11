@@ -318,6 +318,53 @@ current_version_reported_as = "^ExpBoard_1$"
 }
 
 #[test]
+fn merging_config_skips_entry_whose_minimum_breaks_version_format() {
+    let gpu = |extra: &str| {
+        format!(
+            r#"
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+{extra}
+"#
+        )
+    };
+    // Each case is (older entry, newer entry, kept format, kept minimum). The
+    // newer entry is skipped because the merged component is malformed.
+    let cases = [
+        (
+            "version_format = \"vbios\"\npreingest_upgrade_when_below = \"97.10.7E.00.03\"",
+            "version_format = \"vbios\"\npreingest_upgrade_when_below = \"97.10.7E.00.3\"",
+            Some(FirmwareVersionFormat::Vbios),
+            "97.10.7E.00.03",
+        ),
+        // The format and the minimum come from different entries.
+        (
+            r#"preingest_upgrade_when_below = "1.13.2""#,
+            r#"version_format = "vbios""#,
+            None,
+            "1.13.2",
+        ),
+    ];
+    for (older, newer, version_format, minimum) in cases {
+        let mut config: FirmwareConfig = Default::default();
+        config.add_test_override(gpu(older));
+        config.add_test_override(gpu(newer));
+
+        let snapshot = config.create_snapshot();
+        let component =
+            &snapshot.data["lenovo:thinksystem sr680a v4"].components[&FirmwareComponentType::Gpu];
+        assert_eq!(component.version_format, version_format);
+        assert_eq!(
+            component.preingest_upgrade_when_below.as_deref(),
+            Some(minimum)
+        );
+    }
+}
+
+#[test]
 fn merging_config() -> eyre::Result<()> {
     let cfg1 = r#"
     vendor = "Dell"
