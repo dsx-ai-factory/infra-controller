@@ -1576,23 +1576,24 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
     ];
 
     let env = create_test_env(pool).await;
-    let mut hosts = Vec::with_capacity(cases.len());
-    for case in &cases {
-        hosts.push(if case.disable_lockdown {
-            let mut expected_machine_data = ExpectedMachineData::default();
-            expected_machine_data
-                .host_lifecycle_profile
-                .disable_lockdown = Some(true);
-            create_managed_host_with_config(
-                &env,
-                ManagedHostConfig::default().with_expected_machine_data(expected_machine_data),
-            )
-            .await
+    let normal_host = create_managed_host(&env).await;
+    let mut expected_machine_data = ExpectedMachineData::default();
+    expected_machine_data
+        .host_lifecycle_profile
+        .disable_lockdown = Some(true);
+    let lockdown_disabled_host = create_managed_host_with_config(
+        &env,
+        ManagedHostConfig::default().with_expected_machine_data(expected_machine_data),
+    )
+    .await;
+
+    for case in cases {
+        let (mh, inactive_host) = if case.disable_lockdown {
+            (&lockdown_disabled_host, &normal_host)
         } else {
-            create_managed_host(&env).await
-        });
-    }
-    for (case, mh) in cases.into_iter().zip(hosts) {
+            (&normal_host, &lockdown_disabled_host)
+        };
+
         // Reset the environment-wide simulator inputs for this row's host.
         env.redfish_sim
             .set_boss_controller(Some(libredfish::BossController {
@@ -1639,6 +1640,15 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
         .await;
         env.run_machine_state_controller_iteration_no_requeue()
             .await;
+
+        assert_eq!(
+            db::machine::lookup_managed_host_state(&env.pool, inactive_host.id.into())
+                .await
+                .unwrap(),
+            Some(ManagedHostState::Ready),
+            "{}: inactive host must stay out of cleanup",
+            case.name,
+        );
 
         // Reload the persisted branch result before checking its external effects.
         let host = mh.host().db_machine(&env.pool).await;
@@ -1750,6 +1760,10 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             ),
             ExpectedLockdown::Unchecked => {}
         }
+
+        // Each pass visits both hosts. Reset this host's controller state to `Ready`
+        // so later cases do not run its leftover cleanup.
+        set_host_controller_state_stuck_in(&env, mh.host().id, &ManagedHostState::Ready, 0).await;
     }
 }
 

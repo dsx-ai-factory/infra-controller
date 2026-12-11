@@ -11,8 +11,7 @@ nico-admin-cli-bmc-machine-bmc-reset - Reset BMC
 ```text
 nico-admin-cli bmc-machine bmc-reset [--machine]
 [--switch] [--power-shelf] [--reset-type]
-[-u|--use-ipmitool] [--extended] [--sort-by]
-[-h|--help]
+[-u|--use-ipmitool] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -51,24 +50,6 @@ Redfish Manager.Reset type. Omit for the vendor default. Ignored with
 
 Use ipmitool instead of Redfish to reset the BMC. ipmitool bmc reset
 requests may be silently ignored if the BMC is in lockdown mode.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

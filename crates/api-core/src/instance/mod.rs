@@ -2877,11 +2877,7 @@ pub(crate) async fn batch_allocate_instances(
     }
 
     // ==== Phase 9: Load final instances ====
-    let machine_id_refs: Vec<&HostMachineId> = processed_requests
-        .iter()
-        .map(|(r, _)| &r.machine_id)
-        .collect();
-    let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_id_refs).await?;
+    let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_ids).await?;
     let mut final_instance_map: HashMap<_, _> = final_instances
         .into_iter()
         .map(|i| (i.machine_id, i))

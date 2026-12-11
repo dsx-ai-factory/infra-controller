@@ -464,6 +464,23 @@ service Forge {
   //
   // AdminForceDeleteMachine is a lower level admin tool for cases where there is no
   // appropriate customer-facing workflow available or where those workflows fail.
+  // Machine database preparation is limited to 300 seconds, or a shorter valid
+  // grpc-timeout measured from request receipt, including earlier queue waits.
+  // Detected row or advisory contention on Machine, history, interface, or
+  // network-group locks releases the attempt before waiting and rechecking
+  // host_query and deletion options. Relation-lock waits can still retain earlier
+  // locks until the preparation deadline. Cleanup requires current DPU row locks
+  // even when wait_for_instance_dpu=false; that flag controls acknowledgement.
+  // When the preparation timer expires, it returns DeadlineExceeded with
+  // NICO-API-504. Clients and admission middleware can impose an earlier limit
+  // on the whole request, including later cleanup, and can return DeadlineExceeded
+  // without that code. A commit already in flight can still succeed; inspect
+  // current state before retrying after a timeout.
+  // Preparation may mark an Instance deleted to request graceful service removal.
+  // Final Instance removal, external work, and resource cleanup follow commit.
+  // Those later steps are outside the preparation cap and can fail after
+  // ForceDeletion commits. This operation is not atomic across external work
+  // or API restarts.
   rpc AdminForceDeleteMachine(AdminForceDeleteMachineRequest) returns (AdminForceDeleteMachineResponse);
 
   // List the IP addresses of parked reservations that outlived their interface,
@@ -4496,6 +4513,10 @@ message Instance {
   // Current version of the extension service configuration that is applied on the instance
   string dpu_extension_service_version = 205;
   string nvlink_config_version = 206;
+  // Version of the desired SPX configuration of the instance. It advances when
+  // the SPX configuration changes, before the change is applied;
+  // status.spx_status.configs_synced reports whether it has been applied.
+  string spx_config_version = 207;
 }
 
 message InstanceUpdateStatus {
@@ -4894,11 +4915,14 @@ message MachineHealthHistoriesRequest {
 }
 
 message HealthHistories {
-  // The Health History for each Machine
+  // Health history keyed by the requested resource ID.
   map<string, HealthHistoryRecords> histories = 1;
+  // Present for paged rack history replies. Empty marks the last page.
+  // Absent for full-history replies, including those from older servers.
+  optional string next_page_token = 2;
 }
 
-// A list of health history records, starting by the oldest
+// Health history records in descending record ID order.
 message HealthHistoryRecords {
   repeated HealthHistoryRecord records = 1;
 }
@@ -6915,10 +6939,16 @@ message ForgeAgentControlResponse {
   }
 
   // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
+  // Used during initial preparation, when locating a selected card, and after activation.
   // The report has no correlation token. A confirmed empty inventory is accepted
-  // only if Scout collected it strictly after the current request's cutoff and
-  // Core is still requesting inventory. Core can advance the cutoff after
-  // activation when it needs another collection.
+  // only during an eligible firmware phase and if Scout collected it strictly
+  // after the applicable inventory cutoff. During missing-target recovery, Core
+  // infers eligibility from the phase, target absence and a recorded Scout contact
+  // (which need not be in the current phase);
+  // the state revision, reboot and settled hardware-command times bound freshness,
+  // not later heartbeats. It does not require a matching inventory request.
+  // Core can advance the cutoff
+  // after activation when it needs another collection.
   // Eligible collection times are compared at the database's
   // microsecond precision. An older report is acknowledged without replacing the
   // stored inventory; equal times may replace it.
@@ -6942,6 +6972,10 @@ message ForgeAgentControlResponse {
     MlxAction mlx_action = 11;
     FirmwareUpgrade firmware_upgrade = 12;
     MlxDeviceInfoReport mlx_device_info_report = 13;
+    // Repeat TPM preparation and host registration after a NIC firmware update.
+    // Skip the mlxconfig reset and link settings on all InfiniBand cards.
+    // A separate action keeps older Scouts from performing ordinary discovery.
+    Discovery rediscovery = 14;
   }
 }
 
@@ -9906,6 +9940,15 @@ message RackHealthHistoriesRequest {
   google.protobuf.Timestamp start_time = 2;
   // Optional: End time of the range (inclusive) for filtering health history
   google.protobuf.Timestamp end_time = 3;
+  // Zero or omitted returns all matching records. A positive value limits the
+  // total records per page across racks, capped at RuntimeConfig.max_find_by_ids.
+  // Pages are separate reads in descending history record ID order. Retention
+  // may remove older records between requests.
+  uint32 page_size = 4;
+  // Empty on the first page. Copy the preceding next_page_token and keep the
+  // rack IDs and time bounds unchanged. Invalid tokens or a token without a
+  // positive page_size return INVALID_ARGUMENT.
+  string page_token = 5;
 }
 
 message DeleteRackRequest {

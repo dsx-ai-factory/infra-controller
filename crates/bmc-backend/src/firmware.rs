@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::sync::Arc;
+
 use bmc_drivers::CatalogError;
 use bmc_platform::{
     DriverOutcome, Firmware, FirmwareComponent, FirmwareFile, ImageUpdate, PlatformError,
@@ -24,10 +26,11 @@ use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::model::service_root::RedfishVendor;
 use libredfish::model::update_service::{ComponentType, TransferProtocolType};
 use libredfish::{Redfish, RedfishError};
+use nv_redfish::schema::software_inventory::SoftwareInventory;
 use tokio::fs::File;
 
 use crate::BackendBmc;
-use crate::convert::platform_error;
+use crate::convert::{platform_error, software_inventory_from_libredfish};
 use crate::status::redfish_task;
 
 impl BackendBmc {
@@ -47,6 +50,26 @@ pub enum BackendFirmware<'a> {
 }
 
 impl BackendFirmware<'_> {
+    /// See [`Firmware::inventory`]. libredfish reads each member the
+    /// collection lists; any member it fails to read fails the inventory.
+    pub async fn inventory(&self) -> Result<Vec<Arc<SoftwareInventory>>, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                let ids = client
+                    .get_software_inventories()
+                    .await
+                    .map_err(platform_error)?;
+                let mut inventories = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    let inventory = client.get_firmware(id).await.map_err(platform_error)?;
+                    inventories.push(software_inventory_from_libredfish(inventory)?);
+                }
+                Ok(inventories)
+            }
+            Self::Drivers(firmware) => firmware.inventory().await,
+        }
+    }
+
     /// See [`Firmware::multipart_update`]. libredfish returns the id of the
     /// Task it started. libredfish has no multipart upload for a Lenovo GB300,
     /// so as its firmware driver does, a BMC image or one that names its own
@@ -171,5 +194,41 @@ mod tests {
         let task = Ok(DriverOutcome::accepted(redfish_task("0")));
         assert_eq!(multipart, task, "multipart");
         assert_eq!(simple, task, "SimpleUpdate of a DPU OS image");
+    }
+
+    #[tokio::test]
+    async fn libredfish_inventory_reads_every_listed_member() {
+        let sim = Arc::new(RedfishSim::default());
+        let access = BmcAccessInfo {
+            host: "127.0.0.1".to_string(),
+            port: Some(443),
+            mac_address: MacAddress::new([2, 0, 0, 0, 0, 2]),
+        };
+        let bmc = BackendBmc::from(sim.client_by_info(&access).await.expect("sim client"));
+
+        let inventory = bmc
+            .firmware()
+            .expect("firmware")
+            .inventory()
+            .await
+            .expect("inventory");
+
+        let read: Vec<_> = inventory
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.as_str(),
+                    entry.version.as_ref().and_then(Option::as_deref),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("BMC_Firmware", Some("BF-24.10-17")),
+                ("Bluefield_FW_ERoT", Some("00.02.0180.0000")),
+                ("DPU_NIC", Some("32.39.2048")),
+            ]
+        );
     }
 }

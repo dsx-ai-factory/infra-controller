@@ -4,7 +4,6 @@
 package simple
 
 import (
-	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,10 +12,9 @@ import (
 
 func TestClient_GetNVLinkLogicalPartition(t *testing.T) {
 	tests := []struct {
-		name    string
-		body    string
-		siteID  string
-		wantErr bool
+		name   string
+		body   string
+		siteID string
 	}{
 		{
 			name:   "returns partition site",
@@ -24,21 +22,14 @@ func TestClient_GetNVLinkLogicalPartition(t *testing.T) {
 			siteID: "site-2",
 		},
 		{
-			name:    "returns error when response misses required fields",
-			body:    `{}`,
-			wantErr: true,
+			name: "omitted site from partial response",
+			body: `{}`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := newJSONResponseClient(t, tt.body)
 			partition, apiErr := client.GetNVLinkLogicalPartition(t.Context(), "partition-1")
-			if tt.wantErr {
-				require.NotNil(t, apiErr)
-				assert.Equal(t, http.StatusOK, apiErr.Code)
-				assert.Nil(t, partition)
-				return
-			}
 			require.Nil(t, apiErr)
 			require.NotNil(t, partition)
 			assert.Equal(t, tt.siteID, partition.SiteID)

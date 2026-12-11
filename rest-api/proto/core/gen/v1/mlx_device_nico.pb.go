@@ -2199,10 +2199,14 @@ func (x *ProfileTargetConstraints) GetFwVersions() []string {
 // omit it for host-inventory storage, but S-VPC interface updates require it.
 // report.filters must be
 // absent or contain no filters. Every nonempty set is rejected, including
-// match-all filters. Core accepts an empty inventory while firmware
-// is requesting a new collection, provided collection is strictly after the
-// current request's cutoff. Core can advance that cutoff after activation when
-// it needs another collection. The report has no request ID.
+// match-all filters. Core accepts an empty inventory only in an eligible
+// firmware phase, with collection strictly after its inventory cutoff. During
+// missing-target recovery, eligibility requires a missing target and a recorded
+// Scout contact, which need not be in the current phase. Core does not require
+// proof that it sent an inventory request. The state revision, reboot and settled
+// hardware-command times bound freshness in that recovery path. Core can advance
+// the cutoff after activation when it needs another collection. The report has
+// no request ID.
 type PublishMlxDeviceReportRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Omitting report is acknowledged without changing inventory. Legacy callers

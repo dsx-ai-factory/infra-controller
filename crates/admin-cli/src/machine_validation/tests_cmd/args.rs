@@ -60,6 +60,7 @@ Enable / disable a test version:
 ")]
 pub(crate) enum Args {
     #[clap(about = "Show tests")]
+    #[command(defer = crate::cfg::cli_options::show_extended)]
     Show(ShowTestOptions),
     #[clap(about = "Verify a given test")]
     Verify(VerifyTestOptions),

@@ -46,15 +46,8 @@ func (v *FirmwareRequestSource) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := FirmwareRequestSource(value)
-	for _, existing := range AllowedFirmwareRequestSourceEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid FirmwareRequestSource", value)
+	*v = FirmwareRequestSource(value)
+	return nil
 }
 
 // NewFirmwareRequestSourceFromValue returns a pointer to a valid FirmwareRequestSource

@@ -184,6 +184,15 @@ Example tenant account detail (Ready, with active allocations):
 
 The tenant admin accepts the invitation, which moves the account to `Ready`.
 
+Before accepting, confirm the following. The API checks each one:
+
+- **The tenant org has a tenant.** Run `nicocli tenant current` with the tenant's config file first, as described in [Creating a Tenant](#creating-a-tenant). Accepting from an org that has no tenant fails.
+- **That tenant matches the invitation.** The tenant ID of the org named in the request must equal the `tenantId` on the tenant account. An invitation that does not yet carry a `tenantId` matches on the tenant org name instead.
+- **The account is in `Invited` status.**
+- **The user holds a `TENANT_ADMIN` role in the tenant org.**
+
+Refer to [Update Tenant Account](https://docs.nvidia.com/infra-controller/rest-api-reference/api-reference/tenant-account/update-tenant-account) in the REST API reference for the endpoint definition.
+
 Accepting is a tenant call, so `nicocli` has to act as the tenant. Two things decide who it acts as: the token it sends, and the org in the request path. Both have to name the tenant org.
 
 Give the tenant its own config file, and set `api.org` to the tenant org in it. Pass that file with `--config` to `nicocli login` and to every tenant command. The request then carries the tenant's token, which can act only in orgs it holds a role for. If it holds no role for the org in `api.org`, the request fails with `403 Requested organization not found in token claims`. If it holds roles in several orgs, `api.org` picks which one it acts as.
@@ -211,6 +220,14 @@ Only an account in `Invited` status can be accepted. An account that is already 
 $ nicocli --config ~/.nico/<tenant-org>.yaml tenant-account update --data '{}' <account-id>
 Error: API error 400: Tenant Account status is not Invited
 ```
+
+The accept request can fail for these other reasons:
+
+| Error | Cause | Resolution |
+|-------|-------|------------|
+| `404 Org does not have tenant` | The org in the request has no tenant | Confirm that the request targets the invited org. Check `api.org` in the config file and any `NICO_ORG` or `--org` override. Use that org's config and credentials to run `nicocli tenant current`, then retry acceptance |
+| `400 Tenant in org does not match tenant in TenantAccount` | The request reached a tenant that does not match the invitation | Accept with the invited tenant's config file, or pass `--org "<tenant-org>"` before `tenant-account` using an identity with `TENANT_ADMIN` in that org |
+| `403 User does not have Tenant Admin role with org` or `403 User does not have Provider Admin or Tenant Admin role with org` | The caller lacks `TENANT_ADMIN` in the request org | Confirm the request targets the invited org. Grant `TENANT_ADMIN` in that org if needed, then log in again. If the config file sets `auth.token`, mint a new token or remove `auth.token`, because OIDC login does not replace a token issued before the grant |
 
 ### Granting Targeted Instance Creation
 
@@ -1118,12 +1135,14 @@ Or via TUI: `tenant-account create`.
 
 ### Step 3: Accept Tenant Account (Tenant Admin)
 
+The tenant org needs a tenant from Step 1, and the account must be in `Invited` status. Use the tenant's config for both commands by passing `--config ~/.nico/<tenant-org>.yaml` before `tenant-account`. See [Accepting the Invitation](#accepting-the-invitation-tenant-side).
+
 ```bash
 # Find the invitation
-nicocli tenant-account list --tenant-id <tenant-uuid>
+nicocli --config ~/.nico/<tenant-org>.yaml tenant-account list --tenant-id <tenant-uuid>
 
 # Accept it
-nicocli tenant-account update --data '{}' <account-id>
+nicocli --config ~/.nico/<tenant-org>.yaml tenant-account update --data '{}' <account-id>
 ```
 
 ### Step 4: Create Compute Allocation (Provider Admin)

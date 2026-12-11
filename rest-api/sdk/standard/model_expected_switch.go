@@ -36,10 +36,10 @@ type ExpectedSwitch struct {
 	// Serial number of the Expected Switch
 	SwitchSerialNumber string `json:"switchSerialNumber"`
 	// NVOS ethernet ports of the Expected Switch, with the primary (eth0) port flagged. Array order is not stable across inventory synchronization; identify ports by MAC and use isPrimary for selection.
-	NvosInterfaces []NvosInterface `json:"nvosInterfaces"`
+	NvosInterfaces []NvosInterface `json:"nvosInterfaces,omitempty"`
 	// Deprecated flat NVOS MAC list retained for v2 compatibility. Use `nvosInterfaces`. Responses emit both fields, and this array contains the same MACs in the same order as `nvosInterfaces`.
 	// Deprecated
-	NvosMacAddresses []string `json:"nvosMacAddresses"`
+	NvosMacAddresses []string `json:"nvosMacAddresses,omitempty"`
 	// Optional rack identifier for this component
 	RackId NullableString `json:"rackId"`
 	// Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC.
@@ -72,14 +72,12 @@ type _ExpectedSwitch ExpectedSwitch
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedSwitch(id string, siteId string, bmcMacAddress string, switchSerialNumber string, nvosInterfaces []NvosInterface, nvosMacAddresses []string, rackId NullableString, bmcIpAddress NullableString, name NullableString, manufacturer NullableString, model NullableString, description NullableString, slotId NullableInt32, trayIdx NullableInt32, hostId NullableInt32, labels map[string]string, created time.Time, updated time.Time) *ExpectedSwitch {
+func NewExpectedSwitch(id string, siteId string, bmcMacAddress string, switchSerialNumber string, rackId NullableString, bmcIpAddress NullableString, name NullableString, manufacturer NullableString, model NullableString, description NullableString, slotId NullableInt32, trayIdx NullableInt32, hostId NullableInt32, labels map[string]string, created time.Time, updated time.Time) *ExpectedSwitch {
 	this := ExpectedSwitch{}
 	this.Id = id
 	this.SiteId = siteId
 	this.BmcMacAddress = bmcMacAddress
 	this.SwitchSerialNumber = switchSerialNumber
-	this.NvosInterfaces = nvosInterfaces
-	this.NvosMacAddresses = nvosMacAddresses
 	this.RackId = rackId
 	this.BmcIpAddress = bmcIpAddress
 	this.Name = name
@@ -231,52 +229,68 @@ func (o *ExpectedSwitch) SetSwitchSerialNumber(v string) {
 	o.SwitchSerialNumber = v
 }
 
-// GetNvosInterfaces returns the NvosInterfaces field value
+// GetNvosInterfaces returns the NvosInterfaces field value if set, zero value otherwise.
 func (o *ExpectedSwitch) GetNvosInterfaces() []NvosInterface {
-	if o == nil {
+	if o == nil || IsNil(o.NvosInterfaces) {
 		var ret []NvosInterface
 		return ret
 	}
-
 	return o.NvosInterfaces
 }
 
-// GetNvosInterfacesOk returns a tuple with the NvosInterfaces field value
+// GetNvosInterfacesOk returns a tuple with the NvosInterfaces field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *ExpectedSwitch) GetNvosInterfacesOk() ([]NvosInterface, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.NvosInterfaces) {
 		return nil, false
 	}
 	return o.NvosInterfaces, true
 }
 
-// SetNvosInterfaces sets field value
+// HasNvosInterfaces returns a boolean if a field has been set.
+func (o *ExpectedSwitch) HasNvosInterfaces() bool {
+	if o != nil && !IsNil(o.NvosInterfaces) {
+		return true
+	}
+
+	return false
+}
+
+// SetNvosInterfaces gets a reference to the given []NvosInterface and assigns it to the NvosInterfaces field.
 func (o *ExpectedSwitch) SetNvosInterfaces(v []NvosInterface) {
 	o.NvosInterfaces = v
 }
 
-// GetNvosMacAddresses returns the NvosMacAddresses field value
+// GetNvosMacAddresses returns the NvosMacAddresses field value if set, zero value otherwise.
 // Deprecated
 func (o *ExpectedSwitch) GetNvosMacAddresses() []string {
-	if o == nil {
+	if o == nil || IsNil(o.NvosMacAddresses) {
 		var ret []string
 		return ret
 	}
-
 	return o.NvosMacAddresses
 }
 
-// GetNvosMacAddressesOk returns a tuple with the NvosMacAddresses field value
+// GetNvosMacAddressesOk returns a tuple with the NvosMacAddresses field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // Deprecated
 func (o *ExpectedSwitch) GetNvosMacAddressesOk() ([]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.NvosMacAddresses) {
 		return nil, false
 	}
 	return o.NvosMacAddresses, true
 }
 
-// SetNvosMacAddresses sets field value
+// HasNvosMacAddresses returns a boolean if a field has been set.
+func (o *ExpectedSwitch) HasNvosMacAddresses() bool {
+	if o != nil && !IsNil(o.NvosMacAddresses) {
+		return true
+	}
+
+	return false
+}
+
+// SetNvosMacAddresses gets a reference to the given []string and assigns it to the NvosMacAddresses field.
 // Deprecated
 func (o *ExpectedSwitch) SetNvosMacAddresses(v []string) {
 	o.NvosMacAddresses = v
@@ -517,6 +531,7 @@ func (o *ExpectedSwitch) SetHostId(v int32) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *ExpectedSwitch) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -527,9 +542,9 @@ func (o *ExpectedSwitch) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExpectedSwitch) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -605,8 +620,12 @@ func (o ExpectedSwitch) ToMap() (map[string]interface{}, error) {
 	}
 	toSerialize["bmcMacAddress"] = o.BmcMacAddress
 	toSerialize["switchSerialNumber"] = o.SwitchSerialNumber
-	toSerialize["nvosInterfaces"] = o.NvosInterfaces
-	toSerialize["nvosMacAddresses"] = o.NvosMacAddresses
+	if !IsNil(o.NvosInterfaces) {
+		toSerialize["nvosInterfaces"] = o.NvosInterfaces
+	}
+	if !IsNil(o.NvosMacAddresses) {
+		toSerialize["nvosMacAddresses"] = o.NvosMacAddresses
+	}
 	toSerialize["rackId"] = o.RackId.Get()
 	toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
 	toSerialize["name"] = o.Name.Get()
@@ -623,27 +642,37 @@ func (o ExpectedSwitch) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedSwitch) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varExpectedSwitch := _ExpectedSwitch{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExpectedSwitch)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedSwitch(varExpectedSwitch)
+
+	return err
+}
+
+func (o *ExpectedSwitch) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"siteId",
 		"bmcMacAddress",
 		"switchSerialNumber",
-		"nvosInterfaces",
-		"nvosMacAddresses",
-		"labels",
 		"created",
 		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedSwitch")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -678,19 +707,18 @@ func (o *ExpectedSwitch) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["hostId"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "hostId")
 	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
 
 	varExpectedSwitch := _ExpectedSwitch{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExpectedSwitch)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedSwitch)
 	if err != nil {
 		return err
 	}
 
 	*o = ExpectedSwitch(varExpectedSwitch)
-
-	return err
+	return nil
 }
 
 type NullableExpectedSwitch struct {

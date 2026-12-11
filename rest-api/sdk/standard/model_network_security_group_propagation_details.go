@@ -268,9 +268,21 @@ func (o NetworkSecurityGroupPropagationDetails) ToMap() (map[string]interface{},
 }
 
 func (o *NetworkSecurityGroupPropagationDetails) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varNetworkSecurityGroupPropagationDetails := _NetworkSecurityGroupPropagationDetails{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varNetworkSecurityGroupPropagationDetails)
+
+	if err != nil {
+		return err
+	}
+
+	*o = NetworkSecurityGroupPropagationDetails(varNetworkSecurityGroupPropagationDetails)
+
+	return err
+}
+
+func (o *NetworkSecurityGroupPropagationDetails) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"objectId",
 		"detailedStatus",
@@ -278,11 +290,12 @@ func (o *NetworkSecurityGroupPropagationDetails) UnmarshalJSON(data []byte) (err
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into NetworkSecurityGroupPropagationDetails")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -301,17 +314,13 @@ func (o *NetworkSecurityGroupPropagationDetails) UnmarshalJSON(data []byte) (err
 	}
 
 	varNetworkSecurityGroupPropagationDetails := _NetworkSecurityGroupPropagationDetails{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varNetworkSecurityGroupPropagationDetails)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNetworkSecurityGroupPropagationDetails)
 	if err != nil {
 		return err
 	}
 
 	*o = NetworkSecurityGroupPropagationDetails(varNetworkSecurityGroupPropagationDetails)
-
-	return err
+	return nil
 }
 
 type NullableNetworkSecurityGroupPropagationDetails struct {

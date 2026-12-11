@@ -44,15 +44,8 @@ func (v *FirmwareTaskOperation) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := FirmwareTaskOperation(value)
-	for _, existing := range AllowedFirmwareTaskOperationEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid FirmwareTaskOperation", value)
+	*v = FirmwareTaskOperation(value)
+	return nil
 }
 
 // NewFirmwareTaskOperationFromValue returns a pointer to a valid FirmwareTaskOperation

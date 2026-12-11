@@ -10,8 +10,7 @@ nico-admin-cli-sku-update-metadata - Update the metadata of a SKU
 
 ```text
 nico-admin-cli sku update-metadata [--description]
-[--device-type] [--extended] [--sort-by]
-[-h|--help] <SKU_ID>
+[--device-type] [-h|--help] <SKU_ID>
 ```
 
 ## DESCRIPTION
@@ -27,24 +26,6 @@ Update the SKU's description
 `--device-type <DEVICE_TYPE>`
 
 Update the SKU's device type
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

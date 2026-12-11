@@ -124,27 +124,6 @@ func (o MachinePowerControlRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachinePowerControlRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"action",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachinePowerControlRequest := _MachinePowerControlRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -157,6 +136,36 @@ func (o *MachinePowerControlRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = MachinePowerControlRequest(varMachinePowerControlRequest)
 
 	return err
+}
+
+func (o *MachinePowerControlRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"action",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachinePowerControlRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMachinePowerControlRequest := _MachinePowerControlRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachinePowerControlRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = MachinePowerControlRequest(varMachinePowerControlRequest)
+	return nil
 }
 
 type NullableMachinePowerControlRequest struct {

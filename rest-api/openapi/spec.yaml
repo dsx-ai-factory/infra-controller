@@ -9573,9 +9573,11 @@ paths:
                             name: busybox
                             serviceType: KubernetesPod
                             dpuTarget: null
+                            serviceVpcInterfaces: []
                             latestVersion: V1-T1761856992374052
                             status: Ready
                           version: V1-T1761856992374052
+                          serviceVpcIds: []
                           status: Running
                           created: '2019-08-24T14:15:22Z'
                           updated: '2019-08-24T14:15:22Z'
@@ -10038,9 +10040,11 @@ paths:
                           name: busybox
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10578,9 +10582,11 @@ paths:
                           name: busybox
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10773,9 +10779,11 @@ paths:
                           name: busybox
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1761856992374052
                           status: Ready
                         version: V1-T1761856992374052
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10786,9 +10794,11 @@ paths:
                           name: openssh-server
                           serviceType: KubernetesPod
                           dpuTarget: null
+                          serviceVpcInterfaces: []
                           latestVersion: V1-T1762294647497908
                           status: Ready
                         version: V1-T1762294647497908
+                        serviceVpcIds: []
                         status: Running
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
@@ -10827,8 +10837,21 @@ paths:
           description: A resource conflict prevents the update.
           $ref: '#/components/responses/GenericHttpError'
         '412':
-          description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
-          $ref: '#/components/responses/GenericHttpError'
+          description: |-
+            The following independent conditions return HTTP 412:
+
+            - The Site's `dpsPowerManagement` capability is `false`, and the request supplies a nonempty `powerProfile`.
+            - A requested DPU Extension Service reattachment is blocked because cleanup of the previous service interfaces is incomplete.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                Example 1:
+                  value:
+                    source: nico
+                    message: Error handling API request
+                    data: null
         '429':
           $ref: '#/components/responses/ResourceExhaustedError'
       description: |-
@@ -19580,12 +19603,22 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '412':
+          description: A service update precondition failed, including when active or terminating instance attachments prevent changing service VPC interfaces.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       description: |-
         Update a specific DPU Extension Service.
 
         DPU Extension Service must be owned by current Tenant. A new version will be created if data or credentials are modified.
 
         For a `DpfHelmChart` service, `credentials` and `observability` are unsupported, and `data` is accepted only while the service is `Ready` and only when it differs from the current definition.
+
+        Concurrent PATCH requests can return `409 Conflict`. Retry after the earlier update completes.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
       requestBody:
@@ -22885,7 +22918,6 @@ components:
       description: One component entry in a stored host firmware config response.
       required:
         - type
-        - driveModel
         - firmware
       properties:
         type:
@@ -23637,7 +23669,6 @@ components:
         - inUse
         - ready
         - error
-        - decommissioning
         - decommissioned
         - maintenance
         - unknown
@@ -24075,7 +24106,6 @@ components:
         - statusHistory
         - created
         - updated
-        - siteCapabilities
       properties:
         id:
           type: string
@@ -24145,7 +24175,6 @@ components:
       required:
         - siteIds
         - targetedInstanceCreation
-        - crossTenantInterfaceCreation
       properties:
         siteIds:
           type: array
@@ -24377,7 +24406,6 @@ components:
         - contact
         - capabilities
         - machineStats
-        - gpuStats
       properties:
         id:
           type: string
@@ -24563,8 +24591,6 @@ components:
         - nvLinkPartition
         - flow
         - imageBasedOperatingSystem
-        - vpcSlaac
-        - dpsPowerManagement
       properties:
         tenantSitePrefix:
           type: boolean
@@ -25243,10 +25269,7 @@ components:
         - siteId
         - controllerVpcId
         - networkVirtualizationType
-        - slaacEnabled
         - routingProfile
-        - powerResourceGroup
-        - routingProfileOverrides
         - requestedVni
         - vni
         - networkSecurityGroupId
@@ -25365,7 +25388,9 @@ components:
           format: uuid
           description: ID of the default NVLink Logical Partition that GPUs for all Instances in the VPC will attach to
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: String key-value pairs describing VPC labels
         status:
           $ref: '#/components/schemas/VpcStatus'
@@ -26089,7 +26114,6 @@ components:
       required:
         - id
         - name
-        - labels
         - siteId
         - vpcId
         - ipBlockId
@@ -26687,7 +26711,9 @@ components:
           description: 'Whether SHARP is enabled for the InfiniBand Partition'
           readOnly: true
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: String key-value pairs describing InfiniBand Partition labels. Up to 10 key-value pairs can be specified
         status:
           $ref: '#/components/schemas/InfiniBandPartitionStatus'
@@ -27397,9 +27423,6 @@ components:
         - rootFsId
         - rootFsLabel
         - ipxeScript
-        - ipxeTemplateId
-        - ipxeTemplateParameters
-        - ipxeTemplateArtifacts
         - userData
         - isCloudInit
         - phoneHomeEnabled
@@ -28162,7 +28185,9 @@ components:
           description: 'ID of the Site that owns the Instance Type'
           format: uuid
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'User-defined key-value labels for the Instance Type'
         machineCapabilities:
           type: array
@@ -28649,9 +28674,11 @@ components:
                 name: busybox
                 serviceType: KubernetesPod
                 dpuTarget: null
+                serviceVpcInterfaces: []
                 latestVersion: V1-T1761856992374052
                 status: Ready
               version: V1-T1761856992374052
+              serviceVpcIds: []
               status: Running
               created: '2019-08-24T14:15:22Z'
               updated: '2019-08-24T14:15:22Z'
@@ -28773,7 +28800,9 @@ components:
             - 'null'
           description: 'UserData is inherited from Operating System or specified by user if allowed'
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'User-specified Instance labels'
         isUpdatePending:
           type: boolean
@@ -28814,7 +28843,9 @@ components:
           items:
             $ref: '#/components/schemas/DpuExtensionServiceDeployment'
         sshKeyGroupIds:
-          type: array
+          type:
+            - array
+            - 'null'
           description: IDs of SSH Key Groups associated with this Instance
           items:
             type: string
@@ -28866,7 +28897,6 @@ components:
         - machineId
         - operatingSystemId
         - networkSecurityGroupId
-        - powerProfile
         - networkSecurityGroupPropagationDetails
         - networkSecurityGroupInherited
         - controllerInstanceId
@@ -28880,7 +28910,6 @@ components:
         - autoNetwork
         - interfaces
         - infinibandInterfaces
-        - spectrumXAttachments
         - nvLinkInterfaces
         - dpuExtensionServiceDeployments
         - sshKeyGroupIds
@@ -29628,8 +29657,6 @@ components:
       required:
         - id
         - instanceId
-        - instanceTenantId
-        - vpcTenantId
         - subnetId
         - vpcPrefixId
         - isPhysical
@@ -29638,7 +29665,6 @@ components:
         - virtualFunctionId
         - macAddress
         - ipAddresses
-        - ipPrefixes
         - requestedIpAddress
         - inlineRoutingProfile
         - status
@@ -29816,7 +29842,9 @@ components:
             - 'null'
           description: 'MAC address of the Interface'
         ipAddresses:
-          type: array
+          type:
+            - array
+            - 'null'
           description: A list of IPv4 or IPv6 addresses
           items:
             type: string
@@ -30395,11 +30423,6 @@ components:
         - model
         - serialNumber
         - description
-        - operationStatus
-        - operationStatusDetails
-        - nvLinkDomainIds
-        - taskStats
-        - health
       examples:
         - id: rack-01
           name: Rack-01
@@ -30656,8 +30679,6 @@ components:
       description: A single component difference found during rack validation
       required:
         - type
-        - id
-        - macAddress
       properties:
         type:
           type: string
@@ -30727,8 +30748,6 @@ components:
         - powerState
         - operationStatus
         - leakStatus
-        - leakHandlingStatus
-        - health
       properties:
         id:
           type: string
@@ -30837,14 +30856,9 @@ components:
         - powerState
         - operationStatus
         - leakStatus
-        - leakHandlingStatus
         - position
         - bmcs
-        - nvosPorts
         - rackId
-        - nvLinkDomainId
-        - taskStats
-        - health
       examples:
         - id: fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g
           operationStatus: Ready
@@ -34715,7 +34729,6 @@ components:
 
         Clients pick the decoder by the `version` field; future report schemas will be exposed as `TaskReportV2` etc. and conveyed via a parallel response field, leaving v1 consumers untouched.
       required:
-        - targetResolution
         - version
         - stages
       properties:
@@ -34811,10 +34824,6 @@ components:
       required:
         - componentType
         - status
-        - totalComponents
-        - succeededComponents
-        - failedComponents
-        - targets
       properties:
         targets:
           type: array
@@ -35525,7 +35534,6 @@ components:
         - associatedDpuMachineIds
         - placementInRack
         - maintenanceMessage
-        - scoutVersion
         - health
         - labels
         - status
@@ -35640,7 +35648,9 @@ components:
           $ref: '#/components/schemas/MachineMetadata'
           description: Only available to Providers. Returned if the `includeMetadata` query parameter is specified. Otherwise attribute is omitted from response.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'User-specified Machine labels'
         status:
           $ref: '#/components/schemas/MachineStatus'
@@ -35984,15 +35994,6 @@ components:
       title: MachineMetadata
       type: object
       description: Describes metadata for various Machine components. Every field is present; unavailable DMI, BMC, and lifecycle data is null, while unavailable inventory and LLDP collections are empty arrays.
-      required:
-        - dmiData
-        - bmcInfo
-        - gpus
-        - disks
-        - networkInterfaces
-        - infinibandInterfaces
-        - lifecycleState
-        - lldpNeighbors
       examples:
         - dmiData:
             boardName: 7Z23CTOLWB
@@ -36420,7 +36421,6 @@ components:
         - totalMemory
         - frequency
         - pciBusId
-        - deviceId
       properties:
         name:
           type:
@@ -36745,7 +36745,6 @@ components:
         - numaNode
         - description
         - slot
-        - deviceId
       properties:
         macAddress:
           type:
@@ -36809,7 +36808,6 @@ components:
         - numaNode
         - description
         - slot
-        - deviceId
       properties:
         guid:
           type:
@@ -37087,7 +37085,6 @@ components:
         - bmcMacAddress
         - chassisSerialNumber
         - fallbackDPUSerialNumbers
-        - interfaces
         - skuId
         - machineId
         - rackId
@@ -37096,13 +37093,10 @@ components:
         - manufacturer
         - model
         - description
-        - serverName
         - slotId
         - trayIdx
         - hostId
         - isDpfEnabled
-        - dpuPolicy
-        - retainBmcCredentials
         - labels
         - created
         - updated
@@ -37129,7 +37123,9 @@ components:
           type: string
           description: Serial number of the Expected Machine's chassis
         fallbackDPUSerialNumbers:
-          type: array
+          type:
+            - array
+            - 'null'
           description: Serial numbers of the Expected Machine's fallback DPUs (Data Processing Units)
           items:
             type: string
@@ -37210,7 +37206,9 @@ components:
           format: int32
           description: Host ID within the tray
         isDpfEnabled:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: |-
             When true, this host is eligible for DPF-based provisioning.
             Returns the effective setting: true when no value is configured.
@@ -37232,7 +37230,9 @@ components:
             This is the stored setting, not the current credential state: if it changed to true after rotation, NICo still holds the rotated password.
             Returns false when no value is stored, as for Expected Machines created before this field existed.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: User-defined key-value pairs for organizing and categorizing Expected Machines
         hostLifecycleProfile:
           $ref: '#/components/schemas/HostLifecycleProfile'
@@ -37757,7 +37757,9 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves
         created:
           type: string
@@ -38040,7 +38042,6 @@ components:
         - rackId
         - siteId
         - rackProfileId
-        - rackGroupId
         - name
         - description
         - labels
@@ -38079,7 +38080,9 @@ components:
           type: string
           description: Human-readable description of the Expected Rack
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: |-
             User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
         created:
@@ -38316,7 +38319,9 @@ components:
           description: ID of the Site the Expected Rack Group belongs to
           readOnly: true
         site:
-          $ref: '#/components/schemas/SiteSummary'
+          oneOf:
+            - $ref: '#/components/schemas/SiteSummary'
+            - type: 'null'
           description: Summary of the Site, present when requested through includeRelation
           readOnly: true
         topology:
@@ -38745,8 +38750,6 @@ components:
         - siteId
         - bmcMacAddress
         - switchSerialNumber
-        - nvosInterfaces
-        - nvosMacAddresses
         - rackId
         - bmcIpAddress
         - name
@@ -38843,7 +38846,9 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: User-defined key-value pairs for organizing and categorizing Expected Switches
         created:
           type: string
@@ -39203,8 +39208,6 @@ components:
       required:
         - id
         - siteId
-        - description
-        - schemaVersion
         - deviceType
         - associatedMachineIds
         - components
@@ -39621,7 +39624,6 @@ components:
         - siteId
         - infrastructureProviderId
         - tenantId
-        - managed
         - routingType
         - prefix
         - prefixLength
@@ -39719,7 +39721,6 @@ components:
       required:
         - id
         - name
-        - managed
         - routingType
         - prefix
         - prefixLength
@@ -39986,7 +39987,9 @@ components:
             - type: 'null'
           description: Attachment statistics for the Network Security Group. Returned when the `includeAttachmentStats` query parameter is set to true in retrieval endpoints.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: 'Set of labels/tags for the Network Security Group'
         created:
           type: string
@@ -40894,6 +40897,7 @@ components:
           serviceType: KubernetesPod
           deploymentType: DemandDriven
           dpuTarget: null
+          serviceVpcInterfaces: []
           siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
           tenantId: f97df110-f4de-492e-8849-4a6af68026b0
           version: V1-T1761856992374052
@@ -40928,8 +40932,6 @@ components:
         - name
         - description
         - serviceType
-        - deploymentType
-        - dpuTarget
         - siteId
         - tenantId
         - version
@@ -40966,6 +40968,8 @@ components:
             - $ref: '#/components/schemas/DpuExtensionServiceDpuTarget'
             - type: 'null'
           description: Immutable host-scoped placement for `DemandDriven` Helm services; null for `Baseline` Helm and KubernetesPod services
+        serviceVpcInterfaces:
+          $ref: '#/components/schemas/ServiceVpcInterfaceRequirements'
         siteId:
           type: string
           format: uuid
@@ -41009,6 +41013,31 @@ components:
           format: date-time
           description: Date/time when the DPU Extension Service was last updated
           readOnly: true
+    ServiceVpcInterfaceRequirement:
+      title: ServiceVpcInterfaceRequirement
+      type: object
+      description: Address family required by one service-facing interface on a tenant DPU
+      examples:
+        - addressFamily: IPv4
+      properties:
+        addressFamily:
+          type: string
+          description: Required IP family for this service-facing interface
+          enum:
+            - IPv4
+            - IPv6
+      required:
+        - addressFamily
+    ServiceVpcInterfaceRequirements:
+      title: ServiceVpcInterfaceRequirements
+      type: array
+      description: Service-facing interface requirements in attachment ordinal order. Reported values can lag configuration changes. An empty array can mean that no interfaces are required or that requirements have not yet been reported. Servers with service VPC support always return this array. Earlier servers can omit the field.
+      maxItems: 1
+      items:
+        $ref: '#/components/schemas/ServiceVpcInterfaceRequirement'
+      examples:
+        - []
+        - - addressFamily: IPv6
     DpuExtensionServiceStatus:
       title: DpuExtensionServiceStatus
       type: string
@@ -41054,14 +41083,13 @@ components:
           serviceType: KubernetesPod
           deploymentType: DemandDriven
           dpuTarget: null
+          serviceVpcInterfaces: []
           latestVersion: V1-T1761856992374052
           status: Ready
       required:
         - id
         - name
         - serviceType
-        - deploymentType
-        - dpuTarget
         - latestVersion
         - status
       properties:
@@ -41086,6 +41114,8 @@ components:
             - $ref: '#/components/schemas/DpuExtensionServiceDpuTarget'
             - type: 'null'
           description: Immutable host-scoped placement for `DemandDriven` Helm services; null for `Baseline` Helm and KubernetesPod services
+        serviceVpcInterfaces:
+          $ref: '#/components/schemas/ServiceVpcInterfaceRequirements'
         latestVersion:
           type:
             - string
@@ -41281,6 +41311,8 @@ components:
           serviceType: DpfHelmChart
           deploymentType: DemandDriven
           dpuTarget: AllActive
+          serviceVpcInterfaces:
+            - addressFamily: IPv4
           siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
           data: '{"repoURL":"https://helm-registry.example/dpf","chartName":"storage-client","chartVersion":"2.0.0","serviceID":"storage-client-v2","deployInCluster":false,"security":{"privileged":true,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"storage-client"},"annotations":{},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}'
       properties:
@@ -41307,6 +41339,12 @@ components:
             - $ref: '#/components/schemas/DpuExtensionServiceDpuTarget'
             - type: 'null'
           description: Required for `DemandDriven` DpfHelmChart services; omitted or null for `Baseline` Helm and KubernetesPod services
+        serviceVpcInterfaces:
+          type: [array, 'null']
+          maxItems: 1
+          items:
+            $ref: '#/components/schemas/ServiceVpcInterfaceRequirement'
+          description: At most one service-facing interface, supported only for DemandDriven DpfHelmChart services. Omission, null, or an empty array creates no service network. A nonempty array is reconciled; poll the service status for readiness.
         siteId:
           type: string
           format: uuid
@@ -41365,13 +41403,19 @@ components:
             - type: string
               maxLength: 131072
             - type: 'null'
-          description: Replacement deployment spec using the create request's format. Omission or null leaves the existing configuration unchanged.
+          description: Replacement deployment spec using the create request's format. Omission or null is accepted only for a name or description update with unchanged `serviceVpcInterfaces` and no `credentials` or `observability`. All definition changes require a complete valid deployment specification, including changes to `serviceVpcInterfaces` for `DpfHelmChart`.
         credentials:
           $ref: '#/components/schemas/DpuExtensionServiceCredentials'
           description: Credentials to download resources specified in DPU Extension Service data; unsupported for DpfHelmChart
         observability:
           $ref: '#/components/schemas/DpuExtensionServiceObservability'
           description: Observability configuration for the DPU Extension Service version; unsupported for DpfHelmChart
+        serviceVpcInterfaces:
+          type: [array, 'null']
+          maxItems: 1
+          items:
+            $ref: '#/components/schemas/ServiceVpcInterfaceRequirement'
+          description: Complete desired service-facing interface requirements in attachment ordinal order. Send an empty array to remove the service network. Omission or null preserves the list stored by REST, including for metadata-only updates. A nonempty array is supported only for DemandDriven DpfHelmChart services. Changing this list requires a complete valid Helm configuration string in `data`. Core rejects changes while active or terminating instance attachments reference the service and applies its service lifecycle update rules otherwise. Using service VPCs requires versions of both the Site Agent and Core that support service VPCs.
     DpuExtensionServiceCredentials:
       title: DpuExtensionServiceCredentials
       type: object
@@ -41476,9 +41520,11 @@ components:
             name: busybox
             serviceType: KubernetesPod
             dpuTarget: null
+            serviceVpcInterfaces: []
             latestVersion: V1-T1761856992374052
             status: Ready
           version: V1-T1761856992374052
+          serviceVpcIds: []
           status: Running
           created: '2019-08-24T14:15:22Z'
           updated: '2019-08-24T14:15:22Z'
@@ -41503,6 +41549,13 @@ components:
         version:
           type: string
           description: Deployed version of the DPU Extension Service
+        serviceVpcIds:
+          type: array
+          maxItems: 1
+          description: Selected VPC IDs in registered service-interface order. Empty when no service VPC is selected. Retained while the deployment is terminating.
+          items:
+            type: string
+            format: uuid
         status:
           $ref: '#/components/schemas/DpuExtensionServiceDeploymentStatus'
           description: Status of the DPU Extension Service Deployment
@@ -41542,6 +41595,17 @@ components:
         version:
           type: string
           description: Version of the DPU Extension Service to deploy
+        serviceVpcIds:
+          type:
+            - array
+            - 'null'
+          maxItems: 1
+          description: VPC IDs in registered service-interface order. Supported for demand-driven DpfHelmChart services and FNN VPCs. VPCs must be `Ready` for a new attachment or reattachment and must belong to the Instance's Site. A new attachment to a VPC owned by another Tenant requires the Instance Tenant's effective `crossTenantInterfaceCreation` capability at that Site. A new attachment must match the service's registered interface requirements. Omission, null, or an empty array preserves the selection on an existing attachment. An existing deployment whose status is not `Terminating` can retain its selection after capability revocation when `serviceVpcIds` is unchanged, omitted, null, or empty. Reattaching a `Terminating` deployment to another Tenant's VPC requires the effective capability even when `serviceVpcIds` is omitted, null, or empty. A nonempty selection must match the existing selection. A different selection returns 400 while the deployment remains in the Instance GET response. To change VPCs, remove the deployment and wait until it disappears from that response before retrying reattachment. Service VPCs do not add tenant OS interfaces and do not need to appear in vpcId or secondaryVpcIds.
+          items:
+            type: string
+            format: uuid
+          examples:
+            - [497f6eca-6276-4993-bfeb-53cbbbba6f08]
     User:
       title: User
       type: object
@@ -42779,7 +42843,9 @@ components:
             - type: 'null'
           description: Health information for the DPU
         labels:
-          type: object
+          type:
+            - object
+            - 'null'
           additionalProperties:
             type: string
           description: Labels associated with the DPU
@@ -42821,7 +42887,6 @@ components:
         - dpuNetworkConfig
         - lastRebooted
         - placementInRack
-        - lldpNeighbors
     DpuMachineSummary:
       title: DpuMachineSummary
       type: object
@@ -42874,7 +42939,9 @@ components:
             - type: 'null'
           description: Health information for the DPU
         labels:
-          type: object
+          type:
+            - object
+            - 'null'
           additionalProperties:
             type: string
           description: Labels associated with the DPU
@@ -42918,7 +42985,6 @@ components:
         - dpuNetworkConfig
         - lastRebooted
         - placementInRack
-        - lldpNeighbors
     DpuMachineInterface:
       title: DpuMachineInterface
       type: object

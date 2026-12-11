@@ -246,7 +246,7 @@ async fn power_shelf_health_history(
 
 /// The `FindPowerShelfHealthHistories` handler must forward both time bounds
 /// from the request into the shared query. This proves the power-shelf-specific
-/// wiring; the shared range-filtering query in `find_by_object_ids` is also
+/// wiring; the shared range-filtering query in `find_page_by_object_ids` is also
 /// exercised by the machine time-range test.
 #[sqlx_test]
 async fn test_power_shelf_health_history_respects_time_range(
