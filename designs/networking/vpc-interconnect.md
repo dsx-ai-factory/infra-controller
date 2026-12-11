@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft.
+Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review.
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
@@ -114,7 +114,7 @@ All three designs use one tenant, `acme`:
 
 - VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. VPC `analytics`, `10.30.0.0/16`, VNI 2024502, is peered with it. The site's `datacenter_asn` is 64512.
 - acme's office network is `172.16.0.0/16` behind AS 65010. The operator has cabled port `swp31` on `border-1` and `border-2` to acme's router as port `acme-ix-1`.
-- The attachment `acme-office` connects `prod` to the office over VLAN 812, with attachment VNI 4100012 and link addresses from the site's interconnect link pool, `100.127.250.0/24`.
+- The attachment `acme-office` connects `prod` to the office over VLAN 812, with attachment VNI 4100012 and link addresses from the site's interconnect link prefix, `100.127.250.0/24`.
 - The office must reach `prod` and must not reach `analytics`, and `analytics` must not learn the office's routes.
 
 ### 2.4 Routes
@@ -147,7 +147,7 @@ flowchart TB
 Each piece copies a pattern NICo already has:
 
 - **Model and API.** `InterconnectPort` and `InterconnectAttachment` in `api-model`, `api-db` and `forge.proto`, with RBAC entries, admin-cli commands and `/v2` REST resources, in the shape of the network security group objects.
-- **Pools.** The attachment VNI and the link /31s come from resource pools, like the VPC VNI pool.
+- **Pools.** The attachment VNI and a link number for each leg come from integer resource pools, like the VPC VNI pool.
 - **Vetting.** Remote prefixes are checked against the VPC, its peers and the site under the `tenant_prefix_overlap` lock that VPC peering and VPC prefix writers take. The check always runs, including on sites where the tenant prefix overlap checks are off.
 - **DPU import.** Core resolves the attachment VNIs in `resolve_vpc_network_config`, where it resolves peer VNIs, and sends them for both host and service interfaces. The agent composes them through `RouteTargetContributions`.
 - **Readiness and teardown.** A state controller in the shape of `vpc_peering_controller`, which keeps a deleting peering until every receiving DPU has acknowledged it. The DPU's report follows the `service_vpc_network_observation` contract.
@@ -199,7 +199,7 @@ POST /v2/org/acme/nico/interconnect-attachment
 }
 ```
 
-Core vets the request (section 3.6), allocates an attachment VNI from the `interconnect-vni` pool and one /31 per leg from the `interconnect-link` pool, and stores the attachment as `Pending`. The session key is write-only. The tenant sets it on create and rotates it with an update, Core stores it with its other credentials, and no response or log ever contains it. The REST layer handles it like any other secret field.
+Core vets the request (section 3.6), allocates an attachment VNI from the `interconnect-vni` pool and a link number per leg from the `interconnect-link` pool, and stores the attachment as `Pending`. The session key is write-only. The tenant sets it on create and rotates it with an update, Core stores it with its other credentials, and no response or log ever contains it. The REST layer handles it like any other secret field.
 
 ```json
 {
@@ -222,7 +222,7 @@ Core vets the request (section 3.6), allocates an attachment VNI from the `inter
 }
 ```
 
-The customer configures two sessions, one per leg. The attachment is `Ready` once the provider reports both legs configured and every DPU of the VPC reports the import (section 3.8). BGP state is shown per leg and does not gate `Ready`, because the far end belongs to the customer. An attachment the customer has not configured yet is ready on NICo's side and shows `bgpState: "Active"` on both legs.
+The customer configures two sessions, one per leg. The attachment is `Ready` once the provider reports both legs at the attachment's current generation and every DPU of the VPC reports the import (section 3.8). A leg is `configured` when it runs the current spec, so after a change to `remotePrefixes` or `sessionKey` the attachment is `Pending` until both routers have applied it. BGP state is shown per leg and does not gate `Ready`, because the far end belongs to the customer. An attachment the customer has not configured yet is ready on NICo's side and shows `bgpState: "Active"` on both legs.
 
 `localAsn` is the border pair's ASN, which the provider reports for the port. It can differ from the `datacenter_asn` that forms route targets.
 
@@ -230,7 +230,7 @@ After creation, `remotePrefixes`, `maxPrefixes`, `bfd` and `sessionKey` can chan
 
 ### 3.3 Route Targets and the Attachment VNI
 
-Each attachment gets a VNI from a new integer pool, defined like the VPC VNI pools, and its link addresses from an IPv4 pool:
+Each attachment gets a VNI and a link number per leg from two new integer pools, defined like the VPC VNI pools. Link n is the /31 at offset 2n in the site's link prefix. An IPv4 pool hands out single addresses at random and can't keep both ends of a /31 together, so this pool counts links instead:
 
 ```toml
 [pools.interconnect-vni]
@@ -238,8 +238,11 @@ type = "integer"
 ranges = [{ start = "4100000", end = "4100999" }]
 
 [pools.interconnect-link]
-type = "ipv4"
-prefix = "100.127.250.0/24"
+type = "integer"
+ranges = [{ start = "0", end = "127" }]
+
+[interconnect]
+link_prefix = "100.127.250.0/24"
 ```
 
 For `acme-office`:
@@ -248,22 +251,24 @@ For `acme-office`:
 - Every DPU that carries `prod`, for an instance or for a service in a service-VPC slot, imports `64512:4100012` into prod's VRF.
 - The attachment VNI goes back to the pool only after the provider no longer lists the attachment and no DPU reports the import (section 3.8).
 
-Core refuses to start if `interconnect-vni` overlaps a VPC VNI pool, using the overlap check the resource pools already have (`find_integer_overlap`). An overlap would let an attachment target equal some VPC's native target.
+Core refuses to start if `interconnect-vni` overlaps a VPC VNI pool. An overlap would let an attachment target equal some VPC's native target. `find_integer_overlap` already compares integer pools, but Core runs it only when a VPC's routing changes, so the check at startup is new. Core also refuses to start if `link_prefix` holds fewer /31s than the link pool has numbers, or overlaps the site's fabric prefixes or, where the public IP design is configured, its pools and link plan.
+
+Route targets can also be written out literally: in routing profiles, in the site's `additional_route_target_imports` and `common_internal_route_target`, and in a VPC's routing overrides. Today Core checks those only for their format. It refuses to start if any of them names `<datacenter_asn>:<vni>` with a VNI in `interconnect-vni`, and refuses a VPC routing override that names one. Such a target would import an attachment's routes into another VPC.
 
 ### 3.4 On the DPUs
 
-Core sends the attachment VNIs of the interface's VPC next to the peer VNIs. Field numbers are the next free ones at the time of writing.
+Next to the peer VNIs, Core sends the VNIs whose route targets the interface's VPC imports for edge services. Here those are the VPC's attachment VNIs, and the load-balancer design's optional NAT gateway adds its gateway VNI to the same list. Field numbers are the next free ones at the time of writing.
 
 ```protobuf
 message FlatInterfaceConfig {
   // ...existing fields...
-  // Attachment VNIs of this interface's VPC, imported as <datacenter_asn>:<vni>.
-  repeated uint32 interconnect_vnis = 110;
+  // Edge-service VNIs of this interface's VPC, imported as <datacenter_asn>:<vni>.
+  repeated uint32 edge_import_vnis = 110;
 }
 
 message ManagedHostServiceInterfaceConfig {
   // ...existing fields...
-  repeated uint32 interconnect_vnis = 18;
+  repeated uint32 edge_import_vnis = 18;
 }
 ```
 
@@ -283,18 +288,18 @@ route-import:
 
 Unlike `vpc_peer_vnis`, the list needs no authoritative marker. An older Core never sends it, so a rolling upgrade adds no import until Core and agent both know the field.
 
-An older agent ignores the field yet still reports the network config version it applied, so the version alone cannot show that the import was rendered. The agent therefore reports which attachment VNIs it rendered, as a complete replacement of its previous report, like `service_vpc_network_observation`. The observation describes the config named by the same report's `network_config_version`:
+An older agent ignores the field yet still reports the network config version it applied, so the version alone cannot show that the import was rendered. The agent therefore reports which edge VNIs it rendered, as a complete replacement of its previous report, and names the network config version they came from, as `service_vpc_network_observation` does. The report's outer `network_config_version` isn't enough, because the agent keeps its last applied report when it skips an apply, so the two can describe different configs:
 
 ```protobuf
 message DpuNetworkStatus {
   // ...existing fields...
   // 21 is proposed by the sibling public IP design. Whichever lands second takes the next free number.
-  optional InterconnectImportObservation interconnect_observation = 22;
+  optional EdgeImportObservation edge_import_observation = 22;
 }
 
-// Describes the config named by DpuNetworkStatus.network_config_version.
-message InterconnectImportObservation {
-  repeated uint32 imported_vnis = 1;   // attachment VNIs in the VRFs HBN accepted
+message EdgeImportObservation {
+  repeated uint32 imported_vnis = 1;            // edge VNIs in the VRFs HBN accepted
+  optional string network_config_version = 2;   // the config they were rendered from
 }
 ```
 
@@ -346,12 +351,12 @@ Core refuses an attachment, or a change to one, when:
 1. The port is assigned to another organization, or the VLAN is outside the port's range or already used on it.
 2. The peer ASN is not in the port's `allowed_peer_asns`.
 3. A remote prefix is not inside the port's `allowed_prefixes`.
-4. A remote prefix overlaps the site's fabric prefixes, a prefix of the VPC, or a prefix of any VPC peered with it. A more specific route wins over the site's null routes, so the first would send traffic for fabric addresses to the customer. The others would let the customer attract traffic meant for instances. Core runs this check holding the `tenant_prefix_overlap` lock that peering and VPC prefix writers take, so a peering or prefix created at the same moment cannot slip past it, and those writers check attachment prefixes in turn. The existing receiver-prefix checks run only when tenant prefix overlap is in use, so this one does not join them and always runs.
+4. A remote prefix overlaps the site's fabric prefixes, the public IP design's pools where configured, a prefix of the VPC, or a prefix of any VPC peered with it. A more specific route wins over the site's null routes, so the first would send traffic for fabric addresses to the customer. The others would let the customer attract traffic meant for instances. Core runs this check holding the `tenant_prefix_overlap` lock that peering and VPC prefix writers take, so a peering or prefix created at the same moment cannot slip past it, and those writers check attachment prefixes in turn. The existing receiver-prefix checks run only when tenant prefix overlap is in use, so this one does not join them and always runs.
 5. A remote prefix is a default route. A customer who wants the VPC's default to point at their network is a later capability (open question 3).
-6. The VPC is not an FNN VPC, or its effective routing profile is not in the site's `interconnect.allowed_routing_profiles`.
+6. The VPC is not an FNN VPC, its routing profile is not in the site's `interconnect.allowed_routing_profiles`, or it has routing overrides. An override can add imports and leaks the listed profile doesn't have.
 7. The VPC reuses another VPC's prefixes under the tenant prefix overlap rules. Those rules admit duplicate prefixes only for VPCs without additional route targets, and an attachment is one. The reverse holds too: a VPC with an attachment cannot take a duplicate prefix (open question 7).
 
-While a VPC has attachments, Core also refuses to change its routing profile. A profile change moves the VPC to a new VNI, and the border VRF would keep importing the old native target.
+While a VPC has attachments, Core also refuses to change its routing profile or give it routing overrides. A profile change moves the VPC to a new VNI, and the border VRF would keep importing the old native target.
 
 On the border, the inbound prefix list holds exactly the accepted remote prefixes, `maxPrefixes` tears the session down when the customer announces more than agreed, and the outbound list holds only the VPC's aggregates. A customer router therefore cannot become a transit path into other VPCs, and other VPCs never learn the customer's routes.
 
@@ -365,18 +370,18 @@ The provider is a gRPC service with an equivalent Rust trait, in the same style 
 | `EnsurePort`, `GetPort`, `ListPorts` | Confirm the legs exist and report their link state. The operator creates and removes ports on the switches. |
 | `EnsureAttachment` | Converge one attachment to the full spec: VLAN, attachment VNI, route targets, link addresses, peer ASN, session key, accepted prefixes, advertised aggregates, max-prefix, BFD. |
 | `DeleteAttachment` | Remove the attachment from both border routers. |
-| `GetAttachment`, `ListAttachments` | Per leg: configured or not, BGP state, prefixes received and accepted, and a message for operators. |
+| `GetAttachment`, `ListAttachments` | Per leg: the generation it last realized, BGP state, prefixes received and accepted, and a message for operators. |
 
-The rules are the ones [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) section 3.6 sets out for its provider:
+The rules are the ones [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) section 3.6 sets out for its provider, applied to ports and attachments:
 
 - Calls are idempotent.
-- Calls for one object take effect in the order received.
-- A newer `Ensure` or `Delete` supersedes an older one that has not finished.
-- `Get` and `List` report what is on the routers, never what was merely recorded.
-- The provider lists only objects it holds for NICo.
-- Every change is tagged with NICo's request id.
+- Every `Ensure` and `Delete` carries the object's generation, which Core raises in the same transaction as each change and the delete. The provider applies calls for one object in generation order and refuses one older than the last it accepted with `ABORTED`.
+- The provider keeps the id and last generation of a deleted attachment for good, and NICo never reuses attachment ids. So a late `Ensure` can't bring a VRF back, even after its VNI has gone to another attachment.
+- `Get` and `List` report what is on the routers, never what was merely recorded, with the generation each leg last realized.
+- The provider lists only objects created under the calling client identity.
+- Every change is tagged with a request id, `<object id>:<generation>`, for audit. Ordering comes from the generation, never from the id.
 
-Request ids make retries idempotent but do not order calls from two workers. The work lock the manager holds, like the InfiniBand and NVLink monitors, is a lease that expires and cannot fence a worker that stalled. So every call also carries the attachment's generation, which Core raises on every change and on delete. The provider refuses a call older than the last one it applied for that attachment, and keeps a deleted attachment's generation until NICo has seen the delete. A late `Ensure` from a stale worker therefore cannot bring a deleted VRF back after its VNI has gone to someone else. The conformance suite tests this.
+The generation is there because the manager's work lock, like the InfiniBand and NVLink monitors', is a lease. Once it expires, a worker that stalled can still send a call, and arrival order would let that call undo a newer one. The conformance suite tests the fencing.
 
 If [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) lands first, these calls can join that contract as one more object kind with no change to the rules.
 
@@ -384,30 +389,27 @@ If [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) lands f
 
 The two halves of an attachment converge separately, and its state waits for both.
 
-**Border.** The interconnect manager reads desired state, lists what the provider holds, ensures what is missing or changed, deletes what NICo no longer wants, and writes the reported state back. Request ids are derived from the object id and the hash of its spec, so a retry after a crash carries the same id and nothing has to be persisted before a call.
+**Border.** The interconnect manager reads desired state, lists what the provider holds, ensures what is missing or changed, and writes the reported state back. It deletes only attachments NICo no longer wants that have a row in its provider object table, so it leaves alone anything it didn't create. Request ids are `<object id>:<generation>`, so a retry after a crash carries the same id and a later change never repeats an earlier one.
 
-**DPUs.** When an attachment is created, Core advances the network config version of every host that carries the VPC, in the same transaction, with `try_update_network_config`. VPC peering deletion does the same. The attachment controller then waits until each of those hosts reports the host's current network config version, the same equality check the peering controller makes, with the attachment VNI in `imported_vnis`. Like the peering controller, it reads the hosts again on every pass, so a host that joins the VPC in the meantime is waited for too. An instance created later gets the import with the rest of its network config.
+**DPUs.** When an attachment is created, Core advances the network config version of every host that carries the VPC, in the same transaction, with `try_update_network_config`. VPC peering deletion does the same. The attachment controller then waits until each of those hosts reports an edge import observation for the host's current network config version, the same equality check the peering controller makes, with the attachment VNI in `imported_vnis`. Like the peering controller, it reads the hosts again on every pass, so a host that joins the VPC in the meantime is waited for too. An instance created later gets the import with the rest of its network config.
 
 ```mermaid
 %%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
 sequenceDiagram
-    participant T as Tenant
     participant C as NICo Core
     participant D as DPUs of prod
     participant M as Interconnect<br/>manager
     participant P as Provider and<br/>border routers
-    T->>C: create attachment
-    C->>C: vet, allocate VNI<br/>4100012 and two /31s,<br/>advance hosts
-    C-->>T: Pending
+    Note over C: tenant creates the attachment,<br/>Core vets it, allocates VNI 4100012<br/>and two links, advances hosts,<br/>attachment is Pending
     D->>C: fetch config (import<br/>64512:4100012)
     D->>C: imported_vnis<br/>includes 4100012
-    M->>P: EnsureAttachment<br/>(spec, request id)
+    M->>P: EnsureAttachment<br/>(spec, generation 1)
     Note over P: border VRF, BGP,<br/>route targets
     M->>P: ListAttachments
-    P-->>M: legs configured,<br/>BGP Active
+    P-->>M: legs at generation 1,<br/>BGP Active
     C->>C: Ready
     Note over P: customer<br/>configures its side
-    P-->>D: 172.16.0.0/16 under 64512:4100012
+    P-->>D: 172.16.0.0/16 under<br/>64512:4100012
     M->>P: ListAttachments
     P-->>M: legs Established,<br/>1 prefix accepted
 ```
@@ -415,19 +417,21 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> Pending: created and vetted
-    Pending --> Ready: both legs configured, every DPU of the VPC reports the import
+    Pending --> Ready: both legs at the current generation, every DPU of the VPC reports the import
     Pending --> Error: provider refused the spec
     Ready --> Pending: spec changed
     Error --> Pending: spec changed or retry succeeded
     Ready --> Deleting: tenant deletes
     Pending --> Deleting
     Error --> Deleting
-    Deleting --> [*]: provider no longer lists it, no DPU reports the import, VNI and /31s released
+    Deleting --> [*]: provider no longer lists it, no DPU reports the import, VNI and link numbers released
 ```
 
-Deletion copies `vpc_peering_controller`. The delete request advances the same hosts' network config versions and records a deletion version, in one transaction. The provider removes the VRF from both border routers and the DPUs drop the import, in parallel. The controller deletes the row and releases the VNI and the /31s only when both are done. Releasing on either alone is unsafe. If a DPU still imported `64512:4100012` when the VNI went to another tenant's attachment, prod would learn that tenant's routes. If the provider still held the old VRF, it would keep exporting under a target that now belongs to someone else.
+Deletion copies `vpc_peering_controller`. The delete request advances the same hosts' network config versions and records a deletion version, in one transaction. The provider removes the VRF from both border routers and the DPUs drop the import, in parallel. The controller deletes the row and releases the VNI and the link numbers only when both are done. Releasing on either alone is unsafe. If a DPU still imported `64512:4100012` when the VNI went to another tenant's attachment, prod would learn that tenant's routes. If the provider still held the old VRF, it would keep exporting under a target that now belongs to someone else.
 
-A host whose agent sends no `interconnect_observation` counts as clear once it reports the deletion's version, because an agent that does not send it never rendered the import. A VPC cannot be deleted while it has attachments.
+A host whose agent sends no `edge_import_observation` counts as clear once it reports the deletion's version, because an agent that does not send it never rendered the import. A VPC cannot be deleted while it has attachments.
+
+A force-deleted host never goes through release, and its DPU keeps its saved HBN configuration, imports included. Core keeps the VNIs that host last reported as imported out of the pool until the host is ingested again and reports them gone, or a provider admin confirms its DPU was reimaged or its ports shut.
 
 ### 3.9 Redundancy and Failure
 
@@ -486,7 +490,7 @@ message InterconnectAttachment {
 }
 ```
 
-- RPCs: `CreateInterconnectPort`, `FindInterconnectPortIds`, `FindInterconnectPortsByIds`, `UpdateInterconnectPort`, `DeleteInterconnectPort`, and the same five for `InterconnectAttachment`. `CreateInterconnectAttachment` returns the session key once. Each RPC gets an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`, like the network security group RPCs.
+- RPCs: `CreateInterconnectPort`, `FindInterconnectPortIds`, `FindInterconnectPortsByIds`, `UpdateInterconnectPort`, `DeleteInterconnectPort`, and the same five for `InterconnectAttachment`. The create and update requests carry `session_key`, and no response does. Each RPC gets an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`, like the network security group RPCs.
 - The provider service, `interconnect_provider.v1alpha1`: the calls of section 3.7, over mTLS.
 - REST: `/v2/org/{org}/nico/interconnect-port` for provider admins, with read access for the assigned tenant, and `/v2/org/{org}/nico/interconnect-attachment` for tenant admins.
 - admin-cli: `interconnect-port create|show|update|delete` and `interconnect-attachment create|show|update|delete`.
@@ -515,7 +519,7 @@ Each step is its own pull request, touches at most two of the review domains in 
 
 ### 4.1 Security
 
-- **A tenant reaches another tenant's VPC through an attachment.** Route targets are never tenant input. The tenant names a VPC and a port, and NICo derives every target from VNIs it allocated, checks that the port and the VPC belong to the caller's organization, and imports the attachment target only into that VPC.
+- **A tenant reaches another tenant's VPC through an attachment.** Route targets are never tenant input. The tenant names a VPC and a port, and NICo derives every target from VNIs it allocated, checks that the port and the VPC belong to the caller's organization, and imports the attachment target only into that VPC. Literal route targets in profiles, site configuration and VPC overrides can't name an attachment VNI (section 3.3).
 - **A customer announces addresses it does not own, or addresses inside the site.** The operator sets the vetted ASNs and prefixes on the port after an out-of-band ownership check, and a tenant can only narrow them. Core refuses prefixes that overlap the fabric, the VPC or its peers, and the border filters to exactly the accepted list.
 - **A customer router turns into a transit path.** The border advertises only the VPC's aggregates and exports only under the attachment target. Peers never import that target, and DPUs do not re-advertise EVPN routes.
 - **The session is hijacked or flooded with routes.** Sessions run with `ttl-security hops 1`, a per-attachment key and `maxPrefixes`. The key is write-only: set by the tenant, passed to the provider in the `Ensure` call, stored by NICo with its other credentials, and never returned.
@@ -559,7 +563,7 @@ Attachments are bounded by the VRFs a border pair can hold and by the `interconn
 ## 6. Relationship to Other Work
 
 - **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue for VPC edge services. This document covers its interconnect item.
-- **VPC public IPs and internet egress, VPC load balancing.** The other edge services from [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988), in sibling design documents. Neither depends on this one, and this one depends on neither.
+- **VPC public IPs and internet egress, VPC load balancing.** The other edge services from [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988), in sibling design documents. This one depends on neither, and the public IP design doesn't depend on this one. The load-balancer design's optional NAT gateway imports its gateway route target through this design's `edge_import_vnis` and observation (section 3.4), so the gateway needs those two pieces.
 - **[#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) (External VPC providers).** Same provider shape and the same contract rules. Attachments can become one more object kind in that contract.
 - **VPC peering.** Unchanged and kept non-transitive by the separate attachment target. Its deletion controller is the model for attachment teardown.
 - **Tenant prefix overlap.** Attachment prefixes join its receiver checks, and an attachment counts as an additional route target for its admission rules.
