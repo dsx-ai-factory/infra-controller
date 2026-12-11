@@ -372,7 +372,7 @@ async fn explicit_prefixes_recover_their_grant_and_enforce_ownership(pool: PgPoo
             .unwrap()
             .into_inner()
             .ids;
-        assert_eq!(ids, [grant.clone()]);
+        assert_eq!(ids.as_slice(), std::slice::from_ref(&grant));
     }
 }
 
