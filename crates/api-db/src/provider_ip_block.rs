@@ -596,12 +596,18 @@ pub async fn delete_allocation(
     Ok(())
 }
 
+/// Provider Subnets require IPv4. VPC Prefixes support either address family.
+pub enum GrantPrefixSelection {
+    Ipv4Subnet(u8),
+    Prefix(PrefixSelection),
+}
+
 /// Choose space while the caller holds the overlap lock through resource persistence.
 pub async fn select_for_vpc(
     conn: &mut PgConnection,
     grant_id: Uuid,
     vpc: VpcId,
-    selection: PrefixSelection,
+    selection: GrantPrefixSelection,
 ) -> DatabaseResult<(IpNetwork, Option<SitePrefixId>)> {
     select_for_vpc_with_adoption(conn, grant_id, vpc, selection, &[]).await
 }
@@ -610,7 +616,7 @@ async fn select_for_vpc_with_adoption(
     conn: &mut PgConnection,
     grant_id: Uuid,
     vpc: VpcId,
-    selection: PrefixSelection,
+    selection: GrantPrefixSelection,
     adopted: &[NetworkPrefixId],
 ) -> DatabaseResult<(IpNetwork, Option<SitePrefixId>)> {
     let grant = block(&mut *conn, grant_id).await?;
@@ -634,6 +640,15 @@ async fn select_for_vpc_with_adoption(
             "VPC and grant must belong to the same tenant".into(),
         ));
     }
+    let selection = match selection {
+        GrantPrefixSelection::Ipv4Subnet(_) if grant.prefix.is_ipv6() => {
+            return Err(DatabaseError::InvalidArgument(
+                "a provider Subnet requires an IPv4 grant".into(),
+            ));
+        }
+        GrantPrefixSelection::Ipv4Subnet(length) => PrefixSelection::Length(length),
+        GrantPrefixSelection::Prefix(selection) => selection,
+    };
     check_site_prefix(
         conn,
         grant.root_site_prefix_id,
@@ -649,12 +664,16 @@ async fn select_for_vpc_with_adoption(
     ))
 }
 
-async fn overlapping_leaf_grants(
+async fn grants_for_explicit_prefix(
     conn: impl DbReader<'_>,
     prefix: IpNetwork,
 ) -> DatabaseResult<Vec<Uuid>> {
-    let sql = "SELECT b.id FROM provider_ip_blocks b WHERE b.parent_id IS NOT NULL AND b.prefix && $1
-        AND NOT EXISTS (SELECT 1 FROM provider_ip_blocks child WHERE child.parent_id = b.id AND child.prefix && $1)";
+    // The deepest grant containing the request accounts for its own delegated space.
+    // If no grant contains the request, report the top-level grants it crosses.
+    let sql = "SELECT b.id FROM provider_ip_blocks b
+        JOIN provider_ip_blocks parent ON parent.id = b.parent_id
+        WHERE b.prefix && $1 AND (parent.parent_id IS NULL OR b.prefix >>= $1)
+        AND NOT EXISTS (SELECT 1 FROM provider_ip_blocks child WHERE child.parent_id = b.id AND child.prefix >>= $1)";
     sqlx::query_scalar(sql)
         .bind(prefix)
         .fetch_all(conn)
@@ -670,18 +689,18 @@ pub async fn grant_for_prefix(
     prefix: IpNetwork,
     adopted: &[NetworkPrefixId],
 ) -> DatabaseResult<Option<(Uuid, Option<SitePrefixId>)>> {
-    let ids = overlapping_leaf_grants(&mut *conn, prefix).await?;
-    match ids.as_slice() {
-        [] => Ok(None),
-        [id] => {
-            let vpc = vpc.ok_or_else(|| {
-                DatabaseError::FailedPrecondition("a provider grant requires its tenant VPC".into())
-            })?;
+    let ids = grants_for_explicit_prefix(&mut *conn, prefix).await?;
+    match (ids.as_slice(), vpc) {
+        ([], _) => Ok(None),
+        (_, None) => Err(DatabaseError::FailedPrecondition(format!(
+            "prefix {prefix} overlaps a provider grant reserved for tenant VPCs"
+        ))),
+        ([id], Some(vpc)) => {
             let (_, site_prefix) = select_for_vpc_with_adoption(
                 conn,
                 *id,
                 vpc,
-                PrefixSelection::Exact(prefix),
+                GrantPrefixSelection::Prefix(PrefixSelection::Exact(prefix)),
                 adopted,
             )
             .await?;

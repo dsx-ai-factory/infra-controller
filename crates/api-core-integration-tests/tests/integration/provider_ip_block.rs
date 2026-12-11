@@ -178,6 +178,17 @@ async fn provider_can_delegate_a_managed_grant_to_another_tenant(pool: PgPool) {
     assert_eq!(child.prefix, "192.0.4.0/26");
 
     let vpc = tenant_vpc(api, parent_tenant, "parent VPC").await;
+    let conflict = api
+        .create_vpc_prefix(Request::new(pb::VpcPrefixCreationRequest {
+            vpc_id: Some(vpc),
+            config: Some(pb::VpcPrefixConfig {
+                prefix: parent.prefix.clone(),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code(), Code::ResourceExhausted, "{conflict}");
     let next = api
         .create_vpc_prefix_from_ip_block(Request::new(pb::CreateVpcPrefixFromIpBlockRequest {
             vpc_prefix: Some(pb::VpcPrefixCreationRequest {
@@ -193,6 +204,28 @@ async fn provider_can_delegate_a_managed_grant_to_another_tenant(pool: PgPool) {
         .unwrap()
         .into_inner();
     assert_eq!(next.config.unwrap().prefix, "192.0.4.64/26");
+
+    let child_vpc = tenant_vpc(api, child_tenant, "child VPC").await;
+    let prefix = api
+        .create_vpc_prefix(Request::new(pb::VpcPrefixCreationRequest {
+            vpc_id: Some(child_vpc),
+            config: Some(pb::VpcPrefixConfig {
+                prefix: child.prefix,
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let bindings = api
+        .find_provider_ip_block_ids(Request::new(pb::ProviderIpBlockSearchFilter {
+            vpc_prefix_id: prefix.id,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(bindings.ids, [child.id.unwrap()]);
 }
 
 #[sqlx_test]
@@ -225,7 +258,7 @@ async fn unattached_underlay_cannot_append_a_provider_grant(pool: PgPool) {
         .unwrap_err();
     assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
     assert!(
-        error.message().contains("requires its tenant VPC"),
+        error.message().contains("overlaps a provider grant"),
         "{error}"
     );
     let updated = api
@@ -293,6 +326,30 @@ async fn allocated_subnet_and_vpc_prefix_share_space_and_recover_the_grant(pool:
         assert_eq!(err.code(), Code::InvalidArgument, "/{length}: {err}");
         assert!(err.message().contains("8 through 30"), "/{length}: {err}");
     }
+    let ipv6 = source(api, "2001:db8::/64").await;
+    let ipv6_grant = api
+        .create_provider_ip_allocation(Request::new(allocation(
+            owner,
+            &ipv6,
+            Value::PrefixLength(64),
+        )))
+        .await
+        .unwrap()
+        .into_inner()
+        .blocks
+        .remove(0);
+    let err = api
+        .create_network_segment_from_ip_block(Request::new(
+            pb::CreateNetworkSegmentFromIpBlockRequest {
+                grant_id: ipv6_grant.id,
+                ..create_segment.clone()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+    assert!(err.message().contains("requires an IPv4 grant"), "{err}");
+
     let segment = api
         .create_network_segment_from_ip_block(Request::new(create_segment.clone()))
         .await
