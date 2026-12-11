@@ -2708,7 +2708,7 @@ paths:
             type: string
           in: query
           name: query
-          description: 'Search for matches across all IP Blocks. Input will be matched against name, description, and status fields'
+          description: 'Search for matches across all IP Blocks. Input will be matched against name, description, status, and labels fields'
         - schema:
             type: array
             items:
@@ -3356,7 +3356,7 @@ paths:
             type: string
           in: query
           name: query
-          description: 'Search for matches across all derived IP Blocks. Input will be matched against name, description, and status fields'
+          description: 'Search for matches across all derived IP Blocks. Input will be matched against name, description, status, and labels fields'
         - schema:
             type: array
             items:
@@ -39618,6 +39618,9 @@ components:
           infrastructureProviderId: e94bcfda-f6cb-42e4-80ec-516811e5abbf
           tenantId: null
           managed: true
+          labels:
+            environment: production
+            owner: networking
           routingType: Public
           prefix: 202.168.16.0
           prefixLength: 20
@@ -39679,6 +39682,11 @@ components:
           type: boolean
           readOnly: true
           description: Always present. True for Site fabric/root/overlay blocks and blocks allocated to a Tenant by the Infrastructure Provider; false for blocks created by a Tenant. This classification is independent of the Tenant assignment and cannot be changed by clients.
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          description: String key-value pairs describing IP Block labels. Always present; an IP Block without labels returns an empty object. Values can be empty. Labels of an IP Block with `managed` false mirror the labels the Site reports for it and may hold up to 16 pairs; other IP Blocks are labeled through IP Block create and update and hold up to 10 pairs
         routingType:
           type: string
           description: 'RoutingType of the IP Block'
@@ -39846,6 +39854,9 @@ components:
           prefix: 202.168.1.0
           prefixLength: 24
           protocolVersion: IPv4
+          labels:
+            environment: production
+            owner: networking
       properties:
         name:
           type: string
@@ -39857,6 +39868,9 @@ components:
             - string
             - 'null'
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys
         siteId:
           type: string
           description: 'ID of the site'
@@ -39889,10 +39903,13 @@ components:
     IpBlockUpdateRequest:
       title: IpBlockUpdateRequest
       type: object
-      description: Request data for editing IP Block metadata. For tenant-created blocks, names require printable ASCII; omitted or null fields preserve the value; an empty description clears it. Only name and description can be updated.
+      description: Request data for editing IP Block metadata. For tenant-created blocks, names require printable ASCII; omitted or null fields preserve the value; an empty description clears it. Omitting `labels` preserves the labels; for tenant-created blocks these are the labels the Site holds, which the response then reflects. Only name, description and labels can be updated.
       examples:
         - name: Public Network Overlay for Site SJC4
           description: This is the primary IP overlay for SJC4. All IPs are publicly routable
+          labels:
+            environment: production
+            owner: networking
       properties:
         name:
           type:
@@ -39906,6 +39923,9 @@ components:
             - string
             - 'null'
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them. Tenant requests require ASCII label keys
     NetworkSecurityGroup:
       type: object
       examples:
