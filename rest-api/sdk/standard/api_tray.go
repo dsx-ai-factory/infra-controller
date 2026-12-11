@@ -2240,15 +2240,15 @@ func (a *TrayAPIService) GetTrayTasksExecute(r ApiGetTrayTasksRequest) ([]Task, 
 }
 
 type ApiPowerControlTrayRequest struct {
-	ctx                     context.Context
-	ApiService              *TrayAPIService
-	org                     string
-	id                      string
-	updatePowerStateRequest *UpdatePowerStateRequest
+	ctx                         context.Context
+	ApiService                  *TrayAPIService
+	org                         string
+	id                          string
+	updateTrayPowerStateRequest *UpdateTrayPowerStateRequest
 }
 
-func (r ApiPowerControlTrayRequest) UpdatePowerStateRequest(updatePowerStateRequest UpdatePowerStateRequest) ApiPowerControlTrayRequest {
-	r.updatePowerStateRequest = &updatePowerStateRequest
+func (r ApiPowerControlTrayRequest) UpdateTrayPowerStateRequest(updateTrayPowerStateRequest UpdateTrayPowerStateRequest) ApiPowerControlTrayRequest {
+	r.updateTrayPowerStateRequest = &updateTrayPowerStateRequest
 	return r
 }
 
@@ -2303,8 +2303,8 @@ func (a *TrayAPIService) PowerControlTrayExecute(r ApiPowerControlTrayRequest) (
 	localVarHeaderParams := make(map[string]string)
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
-	if r.updatePowerStateRequest == nil {
-		return localVarReturnValue, nil, reportError("updatePowerStateRequest is required and must be specified")
+	if r.updateTrayPowerStateRequest == nil {
+		return localVarReturnValue, nil, reportError("updateTrayPowerStateRequest is required and must be specified")
 	}
 
 	// to determine the Content-Type header
@@ -2325,7 +2325,7 @@ func (a *TrayAPIService) PowerControlTrayExecute(r ApiPowerControlTrayRequest) (
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
 	// body params
-	localVarPostBody = r.updatePowerStateRequest
+	localVarPostBody = r.updateTrayPowerStateRequest
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
 		return localVarReturnValue, nil, err

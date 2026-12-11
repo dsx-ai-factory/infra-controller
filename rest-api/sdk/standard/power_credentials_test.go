@@ -15,7 +15,7 @@ func TestPowerCredentialRequestJSON(t *testing.T) {
 		name    string
 		request any
 	}{
-		{"single tray", &UpdatePowerStateRequest{}},
+		{"single tray", &UpdateTrayPowerStateRequest{}},
 		{"batch trays", &BatchUpdateTrayPowerStateRequest{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -26,4 +26,14 @@ func TestPowerCredentialRequestJSON(t *testing.T) {
 			require.JSONEq(t, body, string(got))
 		})
 	}
+}
+
+func TestTrayPowerRequestWithSharedFields(t *testing.T) {
+	const body = `{"siteId":"58fe7a29-58b7-4d61-9b64-e355eaff6024","state":"Cycle","ruleId":"8bbcd47d-338e-4617-a839-e7dc468be3cb","executionMode":"Strict","overrideReadinessCheck":true}`
+	var shared UpdatePowerStateRequest
+	require.NoError(t, json.Unmarshal([]byte(body), &shared))
+	request := ApiPowerControlTrayRequest{}.UpdatePowerStateRequest(shared)
+	got, err := json.Marshal(request.updateTrayPowerStateRequest)
+	require.NoError(t, err)
+	require.JSONEq(t, body, string(got))
 }

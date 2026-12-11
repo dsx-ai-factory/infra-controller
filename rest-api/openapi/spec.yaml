@@ -18488,7 +18488,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UpdatePowerStateRequest'
+              $ref: '#/components/schemas/UpdateTrayPowerStateRequest'
             examples:
               power-on:
                 value:
@@ -35158,6 +35158,66 @@ components:
             on the owning rack for rack-scoped components) are reported as not
             ready by their persisted status. Intended for operator-supervised
             maintenance.
+      examples:
+        - siteId: 550e8400-e29b-41d4-a716-446655440000
+          state: 'On'
+        - siteId: 550e8400-e29b-41d4-a716-446655440000
+          state: 'Off'
+        - siteId: 550e8400-e29b-41d4-a716-446655440000
+          state: Cycle
+    UpdateTrayPowerStateRequest:
+      title: UpdateTrayPowerStateRequest
+      type: object
+      description: Request body for single-tray power control operations
+      required:
+        - siteId
+        - state
+      properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site
+        state:
+          type: string
+          enum:
+            - 'On'
+            - 'Off'
+            - Cycle
+            - ForceOff
+            - ForceCycle
+            - ACPowerCycle
+            - 'on'
+            - 'off'
+            - cycle
+            - forceoff
+            - forcecycle
+            - acpowercycle
+          description: |-
+            Power control state to apply:
+            - `On`: Power on the target(s)
+            - `Off`: Graceful power off
+            - `Cycle`: Graceful power cycle (restart)
+            - `ForceOff`: Forced power off (immediate)
+            - `ForceCycle`: Forced power cycle (immediate restart)
+            - `ACPowerCycle`: Remove and restore AC power (unsupported on Viking systems)
+
+            Exact lowercase forms are also accepted for compatibility.
+        ruleId:
+          type: string
+          format: uuid
+          description: |-
+            Optional Operation Rule UUID. When set, pins this operation to the
+            named rule and overrides Flow's default rule resolution.
+        overrideReadinessCheck:
+          type: boolean
+          default: false
+          description: |-
+            When true, proceed even if one or more target components (or hosts
+            on the owning rack for rack-scoped components) are reported as not
+            ready by their persisted status. Intended for operator-supervised
+            maintenance.
         deviceCredentialOverrides:
           oneOf:
             - $ref: '#/components/schemas/PowerDeviceCredentialOverrides'
@@ -35166,15 +35226,15 @@ components:
           description: |-
             Optional per-request device logins for direct tray power dispatch.
             Requires overrideReadinessCheck to be true. Omission or null uses
-            configured credentials. This field applies only to tray power
-            endpoints. The same supplied pairs apply to each tray that reaches dispatch.
-      examples:
-        - siteId: 550e8400-e29b-41d4-a716-446655440000
-          state: 'On'
-        - siteId: 550e8400-e29b-41d4-a716-446655440000
-          state: 'Off'
-        - siteId: 550e8400-e29b-41d4-a716-446655440000
-          state: Cycle
+            configured credentials.
+      example:
+        siteId: 550e8400-e29b-41d4-a716-446655440000
+        state: Cycle
+        overrideReadinessCheck: true
+        deviceCredentialOverrides:
+          nvos:
+            username: operator
+            password: example-nvos-password
     UpdatePowerStateResponse:
       title: UpdatePowerStateResponse
       type: object
