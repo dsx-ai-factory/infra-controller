@@ -387,26 +387,74 @@ async fn test_dpu_for_set_clear_reprovisioning(pool: sqlx::PgPool) {
 
 /// Finishes terminal DPU reprovisioning without holding a DPU while waiting for a host writer,
 /// preventing release deadlocks after an accepted reboot. A newer host controller-state version
-/// preserves the DPU request and discards the queued reboot timestamp instead of committing stale
-/// work.
+/// or Restart request preserves the DPU request and discards the queued reboot timestamp.
+/// A later persistence failure rolls back the clear; a preserved Restart is consumed next pass.
 #[crate::sqlx_test]
 async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::PgPool) {
-    // Use one managed host and attached DPU while varying only the competing writer.
+    #[derive(Clone, Copy)]
+    enum CompetingWrite {
+        Unchanged,
+        State,
+        Restart,
+        RebootRecordFailure,
+    }
+
+    enum Completion {
+        Committed,
+        Invalidated,
+        WriteFailed,
+    }
+
+    struct Case {
+        scenario: &'static str,
+        competing_write: CompetingWrite,
+        blocked_query: &'static str,
+        completion: Completion,
+    }
+
+    // Reuse one host across contention, Restart, and a late persistence failure.
     let env = create_test_env(pool).await;
     let host = create_managed_host(&env).await;
     let dpu = host.dpu();
+    // Public Restart requires HostUpdateInProgress; keep that admission condition in every case.
+    host.mark_machine_for_updates().await;
 
-    for (scenario, supersede_state, blocked_query) in [
+    for Case {
+        scenario,
+        competing_write,
+        blocked_query,
+        completion,
+    } in [
         // A host writer must still acquire the DPU while the reboot waits for its host lock.
-        ("current state commits after contention", false, "machines"),
+        Case {
+            scenario: "current state commits after contention",
+            competing_write: CompetingWrite::Unchanged,
+            blocked_query: "machines",
+            completion: Completion::Committed,
+        },
         // A state writer holds history first, so the reboot must reject its snapshot after that writer commits.
-        (
-            "newer state rejects stale reboot writes",
-            true,
-            "pg_advisory_xact_lock",
-        ),
+        Case {
+            scenario: "newer state rejects stale reboot writes",
+            competing_write: CompetingWrite::State,
+            blocked_query: "pg_advisory_xact_lock",
+            completion: Completion::Invalidated,
+        },
+        // Restart advances only its timestamp here, leaving the original request time and host version intact.
+        Case {
+            scenario: "newer Restart survives old reboot completion",
+            competing_write: CompetingWrite::Restart,
+            blocked_query: "pg_advisory_xact_lock",
+            completion: Completion::Invalidated,
+        },
+        // A later queued-write failure must roll back a successful request clear.
+        Case {
+            scenario: "reboot record failure rolls back completion",
+            competing_write: CompetingWrite::RebootRecordFailure,
+            blocked_query: "machines",
+            completion: Completion::WriteFailed,
+        },
     ] {
-        // Seed a started request before RebootHost so the operator-restart check cannot preempt it.
+        // Seed the request's Restart timestamp before entering RebootHost so it predates that state version.
         let rebooting = host.new_dpu_reprovision_state(ReprovisionState::RebootHost);
         let mut setup = env
             .pool
@@ -436,6 +484,32 @@ async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::
             .await
             .reprovision_requested
             .clone();
+        if let CompetingWrite::RebootRecordFailure = competing_write {
+            // The trigger only fails after it sees this transaction's successful request clear.
+            // Only validated MachineIds are interpolated into this test-only DDL.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                r#"
+                CREATE FUNCTION fail_terminal_reboot_record() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF EXISTS (SELECT 1 FROM machines
+                               WHERE id = '{}' AND reprovisioning_requested IS NULL) THEN
+                        RAISE EXCEPTION 'terminal reboot record failed after clearing request';
+                    END IF;
+                    RAISE EXCEPTION 'terminal completion has not cleared the request';
+                END;
+                $$;
+                CREATE TRIGGER fail_terminal_reboot_record
+                BEFORE UPDATE OF last_reboot_requested ON machines
+                FOR EACH ROW WHEN (NEW.id = '{}' AND NEW.last_reboot_requested IS NOT NULL)
+                EXECUTE FUNCTION fail_terminal_reboot_record();
+                "#,
+                dpu.id, host.id,
+            )))
+            .execute(setup.as_mut())
+            .await
+            .expect("install host-scoped reboot-record failure");
+        }
         setup.commit().await.expect("commit terminal reboot setup");
 
         // Leave the competing writes uncommitted so the controller still reads the preceding version.
@@ -448,26 +522,39 @@ async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::
             .fetch_one(competing.as_mut())
             .await
             .expect("read competing writer PID");
-        if supersede_state {
-            // A real state writer acquires history before the host and advances the version of both machines.
-            assert_eq!(
-                db::machine::try_update_controller_state(
-                    competing.as_mut(),
-                    &host.id,
-                    reboot_snapshot.state.version,
-                    reboot_snapshot.state.version.increment(),
-                    &rebooting,
-                )
-                .await
-                .expect("stage competing controller state"),
-                db::ConditionalWrite::Applied(()),
-            );
-        } else {
-            // Release already holds the host when it requests the attached DPU rows.
-            db::machine::lock_by_id_for_update(competing.as_mut(), &host.id.into())
-                .await
-                .expect("lock the competing writer's host");
-        }
+        let expected_version = match competing_write {
+            CompetingWrite::State => {
+                // A real state writer acquires history before the host and advances both machines.
+                let version = reboot_snapshot.state.version.increment();
+                assert_eq!(
+                    db::machine::try_update_controller_state(
+                        competing.as_mut(),
+                        &host.id,
+                        reboot_snapshot.state.version,
+                        version,
+                        &rebooting,
+                    )
+                    .await
+                    .expect("stage competing controller state"),
+                    db::ConditionalWrite::Applied(()),
+                );
+                version
+            }
+            CompetingWrite::Restart => {
+                // Hold only host history so the public Restart can acquire the host and DPUs.
+                db::machine::lock_machine_state_history(competing.as_mut(), &host.id.into())
+                    .await
+                    .expect("block completion before it locks the host");
+                reboot_snapshot.state.version
+            }
+            CompetingWrite::Unchanged | CompetingWrite::RebootRecordFailure => {
+                // Release already holds the host when it requests the attached DPU rows.
+                db::machine::lock_by_id_for_update(competing.as_mut(), &host.id.into())
+                    .await
+                    .expect("lock the competing writer's host");
+                reboot_snapshot.state.version
+            }
+        };
         let reboot_timepoint = env.redfish_sim.timepoint();
         let complete_competing_writer = async {
             common::postgres::wait_for_blocked_query(&env.pool, blocker_pid, blocked_query).await;
@@ -478,27 +565,57 @@ async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::
                 vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
                 "{scenario}",
             );
-            sqlx::query("SELECT id FROM machines WHERE id=$1 FOR UPDATE NOWAIT")
-                .bind(dpu.id)
-                .execute(competing.as_mut())
-                .await
-                .expect("competing writer can lock the DPU while the reboot waits");
+            let expected_request = match competing_write {
+                CompetingWrite::Restart => {
+                    host.host()
+                        .trigger_dpu_reprovisioning(Mode::Restart, false)
+                        .await;
+                    assert_eq!(
+                        host.host().db_machine(&env.pool).await.state.version,
+                        reboot_snapshot.state.version,
+                        "Restart must not change any part of the host version",
+                    );
+                    let restarted = dpu.db_machine(&env.pool).await.reprovision_requested;
+                    let mut expected = pending_request.clone().expect("seeded request exists");
+                    let restart_time = restarted
+                        .as_ref()
+                        .expect("Restart retains the request")
+                        .restart_reprovision_requested_at;
+                    assert_ne!(expected.restart_reprovision_requested_at, restart_time);
+                    assert!(restart_time > reboot_snapshot.state.version.timestamp());
+                    expected.restart_reprovision_requested_at = restart_time;
+                    assert_eq!(restarted, Some(expected), "only the restart time changes");
+                    restarted
+                }
+                CompetingWrite::Unchanged
+                | CompetingWrite::State
+                | CompetingWrite::RebootRecordFailure => {
+                    sqlx::query("SELECT id FROM machines WHERE id=$1 FOR UPDATE NOWAIT")
+                        .bind(dpu.id)
+                        .execute(competing.as_mut())
+                        .await
+                        .expect("competing writer can lock the DPU while the reboot waits");
+                    pending_request.clone()
+                }
+            };
 
             competing
                 .commit()
                 .await
                 .expect("commit competing host writer");
+            expected_request
         };
 
         // Run the real controller through reboot, request clearing, queued writes, and state persistence.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(
-                env.run_machine_state_controller_iteration_no_requeue(),
-                complete_competing_writer,
-            );
-        })
-        .await
-        .expect("terminal reboot finishes after the competing host writer commits");
+        let (_, expected_request) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(
+                    env.run_machine_state_controller_iteration_no_requeue(),
+                    complete_competing_writer,
+                )
+            })
+            .await
+            .expect("terminal reboot finishes after the competing host writer commits");
 
         // Reload both rows so returned handler values cannot hide rolled-back or missing writes.
         let mut observation = env
@@ -512,49 +629,80 @@ async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::
             .commit()
             .await
             .expect("finish persisted reboot observation");
-        // Either the reboot or the competing state writer must commit exactly one host version.
         assert_eq!(
-            persisted_host.state.version.version_nr(),
-            reboot_snapshot.state.version.version_nr() + 1,
-            "{scenario}",
+            persisted_dpu.current_state(),
+            persisted_host.current_state(),
+            "{scenario}: host and DPU states commit together",
         );
-        if supersede_state {
-            // A stale reboot must preserve the competing version without clearing requests or applying queued writes.
-            assert_eq!(persisted_host.current_state(), &rebooting, "{scenario}");
-            assert_eq!(
-                persisted_dpu.reprovision_requested, pending_request,
-                "{scenario}"
-            );
-            assert!(
-                persisted_host.status.last_reboot_requested.is_none(),
-                "{scenario}"
-            );
-        } else {
-            // The accepted reboot must publish its timestamp and clear the request with the terminal transition.
-            assert_eq!(
-                persisted_host.current_state(),
-                &ManagedHostState::HostInit {
-                    machine_state: MachineState::Discovered {
-                        skip_reboot_wait: false
+        assert_eq!(
+            persisted_dpu.state.version, persisted_host.state.version,
+            "{scenario}: host and DPU versions commit together",
+        );
+        match completion {
+            Completion::Invalidated | Completion::WriteFailed => {
+                // Rejected completion preserves the current state and request, with no queued reboot record.
+                assert_eq!(persisted_host.state.version, expected_version, "{scenario}");
+                assert_eq!(persisted_host.current_state(), &rebooting, "{scenario}");
+                assert_eq!(
+                    persisted_dpu.reprovision_requested, expected_request,
+                    "{scenario}"
+                );
+                assert!(
+                    persisted_host.status.last_reboot_requested.is_none(),
+                    "{scenario}"
+                );
+                match completion {
+                    Completion::Invalidated => assert_eq!(
+                        persisted_host.controller_state_outcome,
+                        reboot_snapshot.controller_state_outcome,
+                        "{scenario}: invalidation must not record a handler error",
+                    ),
+                    Completion::WriteFailed => {
+                        assert!(
+                            matches!(&persisted_host.controller_state_outcome,
+                            Some(PersistentStateHandlerOutcome::Error { err, .. })
+                                if err.contains("terminal reboot record failed after clearing request")),
+                            "{scenario}: the injected failure must occur after the clear: {:?}",
+                            persisted_host.controller_state_outcome,
+                        );
+                        sqlx::raw_sql(
+                            "DROP TRIGGER fail_terminal_reboot_record ON machines;
+                         DROP FUNCTION fail_terminal_reboot_record();",
+                        )
+                        .execute(&env.pool)
+                        .await
+                        .expect("remove injected reboot-record failure");
+                    }
+                    Completion::Committed => unreachable!(),
+                }
+            }
+            Completion::Committed => {
+                // The accepted reboot must publish its timestamp and clear the request with the terminal transition.
+                assert_eq!(
+                    persisted_host.state.version.version_nr(),
+                    expected_version.version_nr() + 1,
+                    "{scenario}",
+                );
+                assert_eq!(
+                    persisted_host.current_state(),
+                    &ManagedHostState::HostInit {
+                        machine_state: MachineState::Discovered {
+                            skip_reboot_wait: false
+                        },
                     },
-                },
-                "{scenario}",
-            );
-            assert_eq!(
-                persisted_dpu.current_state(),
-                persisted_host.current_state(),
-                "{scenario}"
-            );
-            assert!(persisted_dpu.reprovision_requested.is_none(), "{scenario}");
-            assert_eq!(
-                persisted_host
-                    .status
-                    .last_reboot_requested
-                    .expect("persist queued reboot timestamp")
-                    .mode,
-                MachineLastRebootRequestedMode::Reboot,
-                "{scenario}",
-            );
+                    "{scenario}",
+                );
+                assert!(persisted_dpu.reprovision_requested.is_none(), "{scenario}");
+                assert_eq!(
+                    persisted_host
+                        .status
+                        .last_reboot_requested
+                        .expect("persist queued reboot timestamp")
+                        .mode,
+                    MachineLastRebootRequestedMode::Reboot,
+                    "{scenario}",
+                );
+            }
         }
         // Finishing or invalidating the contended iteration must not issue another reboot.
         assert_eq!(
@@ -562,6 +710,44 @@ async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::
             vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
             "a contended iteration must issue one reboot: {scenario}",
         );
+        if let CompetingWrite::Restart = competing_write {
+            // A fresh pass must act on the preserved Restart instead of repeating terminal completion.
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let restarted_host = host.host().db_machine(&env.pool).await;
+            let restarted_dpu = dpu.db_machine(&env.pool).await;
+            assert_eq!(
+                restarted_host.current_state(),
+                &host.new_dpu_reprovision_state(ReprovisionState::InstallDpuOs {
+                    substate: InstallDpuOsState::InstallingBFB,
+                }),
+            );
+            assert_eq!(
+                restarted_dpu.current_state(),
+                restarted_host.current_state()
+            );
+            assert_eq!(restarted_dpu.state.version, restarted_host.state.version);
+            let restarted_request = restarted_dpu
+                .reprovision_requested
+                .expect("the next pass retains the Restart request");
+            let mut expected = expected_request.expect("Restart was committed by the RPC");
+            assert!(restarted_request.started_at > expected.started_at);
+            expected.started_at = restarted_request.started_at;
+            assert_eq!(restarted_request, expected);
+            // Starting DPU reprovisioning reboots the DPU, but must not repeat the host reboot.
+            assert_eq!(
+                env.redfish_sim.actions_since(&reboot_timepoint).for_host(
+                    &persisted_host
+                        .status
+                        .bmc_info
+                        .ip
+                        .expect("host has a BMC IP")
+                        .to_string(),
+                ),
+                vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
+                "the preserved Restart must not repeat the terminal host reboot",
+            );
+        }
     }
 }
 

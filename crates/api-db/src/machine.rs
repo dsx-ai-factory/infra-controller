@@ -3301,6 +3301,60 @@ pub async fn clear_dpu_reprovisioning_request(
     Ok(())
 }
 
+/// Clears DPU reprovision requests only when every request still matches `dpu_snapshots`.
+/// Missing rows and changed requests return `NotApplied` without clearing any.
+/// Repeated snapshots for one DPU must describe the same captured request and
+/// are compared once. SQL/JSON null both mean no request.
+/// Malformed requests and database failures remain errors.
+///
+/// The caller must hold the host's controller-state lock in this transaction
+/// and retain it through the completion transition. DPU row locks are acquired
+/// in ID order and retained on `Applied` and `NotApplied` while the transaction
+/// remains open; roll back rejected completion.
+///
+/// # Arguments
+///
+/// * `txn` - The transaction that owns the host lock and will persist completion.
+/// * `dpu_snapshots` - Captured requests for every DPU, including idle DPUs.
+pub async fn try_clear_dpu_reprovisioning_requests(
+    txn: &mut Transaction<'_>,
+    dpu_snapshots: &[DpuMachine],
+) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
+    let expected: HashMap<_, _> = dpu_snapshots
+        .iter()
+        .map(|dpu| (dpu.id, dpu.reprovision_requested.as_ref()))
+        .collect();
+    let ids: Vec<_> = expected.keys().copied().collect();
+    // Match the other DPU writers' ID order independently of the database locale.
+    let query = "SELECT id, COALESCE(reprovisioning_requested, 'null'::jsonb)
+                 FROM machines WHERE id = ANY($1)
+                 ORDER BY id COLLATE \"C\" FOR NO KEY UPDATE";
+    let stored: Vec<(DpuMachineId, sqlx::types::Json<Option<ReprovisionRequest>>)> =
+        sqlx::query_as(query)
+            .bind(&ids)
+            .fetch_all(txn.as_mut())
+            .await
+            .map_err(|error| DatabaseError::query(query, error))?;
+
+    // Compare decoded requests so legacy defaults and timestamp spellings remain valid.
+    // Check the whole set before clearing any request, including previously idle DPUs.
+    if stored.len() != expected.len()
+        || stored
+            .iter()
+            .any(|(id, sqlx::types::Json(request))| expected.get(id) != Some(&request.as_ref()))
+    {
+        return Ok(ConditionalWrite::NotApplied(ControllerStateNotCurrent));
+    }
+
+    let query = "UPDATE machines SET reprovisioning_requested = NULL WHERE id = ANY($1)";
+    sqlx::query(query)
+        .bind(&ids)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(ConditionalWrite::Applied(()))
+}
+
 pub async fn list_machines_requested_for_reprovisioning(
     txn: impl DbReader<'_>,
 ) -> Result<Vec<DpuMachine>, DatabaseError> {
@@ -8704,6 +8758,242 @@ mod test {
             );
             txn.rollback().await?;
         }
+        Ok(())
+    }
+
+    /// Checks compatibility, all-or-nothing clearing, and errors without touching an unrelated DPU.
+    /// `test_dpu_reprovision_terminal_reboot_locks_host_before_dpu` covers public Restart and persistence.
+    #[crate::sqlx_test]
+    async fn dpu_reprovision_completion_preserves_changed_requests(pool: sqlx::PgPool) {
+        use carbide_test_support::Outcome::{Fails, Yields};
+        use carbide_test_support::{Case, assert_outcome};
+
+        use crate::{ConditionalWrite, ControllerStateNotCurrent};
+
+        #[derive(Clone, Copy)]
+        enum Change {
+            EquivalentJson,
+            NewRequest,
+            MissingDpu,
+            MalformedRequest,
+        }
+
+        let ids: [DpuMachineId; 2] = [
+            "fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng"
+                .parse()
+                .expect("parse first DPU ID"),
+            "fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80"
+                .parse()
+                .expect("parse second DPU ID"),
+        ];
+        let unrelated: DpuMachineId = "fm100ds27v4uuq7sgs4gsjummskt0b3tedugtpevjrbfh6su081n9jufcq0"
+            .parse()
+            .expect("parse unrelated DPU ID");
+        let observed_ids = [unrelated, ids[0], ids[1]];
+        for Case {
+            scenario,
+            input: change,
+            expect,
+        } in [
+            Case {
+                scenario: "legacy JSON and repeated DPU snapshots complete",
+                input: Change::EquivalentJson,
+                expect: Yields(ConditionalWrite::Applied(())),
+            },
+            Case {
+                scenario: "new request on an idle DPU preserves all requests",
+                input: Change::NewRequest,
+                expect: Yields(ConditionalWrite::NotApplied(ControllerStateNotCurrent)),
+            },
+            Case {
+                scenario: "missing DPU prevents partial clearing",
+                input: Change::MissingDpu,
+                expect: Yields(ConditionalWrite::NotApplied(ControllerStateNotCurrent)),
+            },
+            // Bad persisted data must remain an error, not an absent request or a stale snapshot.
+            Case {
+                scenario: "malformed request preserves data and its decode error",
+                input: Change::MalformedRequest,
+                expect: Fails,
+            },
+        ] {
+            let mut txn = pool.txn_begin().await.expect("begin completion fixture");
+            for id in observed_ids {
+                super::create(
+                    txn.as_mut(),
+                    None,
+                    &id.into(),
+                    ManagedHostState::Ready,
+                    None,
+                    super::CURRENT_STATE_MODEL_VERSION,
+                )
+                .await
+                .expect("create fixture DPU");
+            }
+            // Legacy data omits defaulted fields and can spell UTC with an offset.
+            let request = serde_json::json!({
+                "requested_at": "2026-10-01T00:00:00+00:00",
+                "initiator": "AdminCli",
+                "update_firmware": false
+            });
+            sqlx::query("UPDATE machines SET reprovisioning_requested=$1 WHERE id=ANY($2)")
+                .bind(&request)
+                .bind(&[unrelated, ids[0]][..])
+                .execute(txn.as_mut())
+                .await
+                .expect("seed active and unrelated requests");
+            let mut snapshots = Vec::new();
+            for id in ids {
+                snapshots.push(
+                    super::find_one(txn.as_mut(), &id, Default::default())
+                        .await
+                        .expect("load captured DPU")
+                        .expect("captured DPU exists"),
+                );
+            }
+            // Multiple interfaces can put the same DPU into the managed-host snapshot.
+            snapshots.push(snapshots[0].clone());
+
+            match change {
+                Change::EquivalentJson => {
+                    sqlx::query(
+                        "UPDATE machines SET reprovisioning_requested='null'::jsonb WHERE id=$1",
+                    )
+                    .bind(ids[1])
+                    .execute(txn.as_mut())
+                    .await
+                    .expect("store equivalent JSON absence");
+                }
+                Change::NewRequest => {
+                    sqlx::query("UPDATE machines SET reprovisioning_requested=$1 WHERE id=$2")
+                        .bind(&request)
+                        .bind(ids[1])
+                        .execute(txn.as_mut())
+                        .await
+                        .expect("add a request to the idle DPU");
+                }
+                Change::MissingDpu => {
+                    sqlx::query("DELETE FROM machines WHERE id=$1")
+                        .bind(ids[1])
+                        .execute(txn.as_mut())
+                        .await
+                        .expect("remove the captured DPU");
+                }
+                Change::MalformedRequest => {
+                    sqlx::query(
+                        "UPDATE machines SET reprovisioning_requested='{}'::jsonb WHERE id=$1",
+                    )
+                    .bind(ids[1])
+                    .execute(txn.as_mut())
+                    .await
+                    .expect("store a malformed request after snapshot capture");
+                }
+            }
+            let read_requests = "SELECT id, reprovisioning_requested FROM machines
+                                     WHERE id = ANY($1) ORDER BY id";
+            let before: Vec<(DpuMachineId, Option<serde_json::Value>)> =
+                sqlx::query_as(read_requests)
+                    .bind(&observed_ids[..])
+                    .fetch_all(txn.as_mut())
+                    .await
+                    .expect("read raw requests before completion");
+
+            let result = super::try_clear_dpu_reprovisioning_requests(&mut txn, &snapshots).await;
+            let after: Vec<(DpuMachineId, Option<serde_json::Value>)> =
+                sqlx::query_as(read_requests)
+                    .bind(&observed_ids[..])
+                    .fetch_all(txn.as_mut())
+                    .await
+                    .expect("read raw requests after completion");
+            match change {
+                Change::EquivalentJson => assert_eq!(
+                    after,
+                    vec![(unrelated, Some(request)), (ids[0], None), (ids[1], None)],
+                    "{scenario}: clear only captured requests",
+                ),
+                Change::NewRequest | Change::MissingDpu | Change::MalformedRequest => {
+                    assert_eq!(after, before, "{scenario}: preserve every raw request");
+                }
+            }
+            if let Change::MalformedRequest = change {
+                assert!(
+                    matches!(&result, Err(crate::DatabaseError::Sqlx(error))
+                            if matches!(&error.source, sqlx::Error::ColumnDecode { .. })),
+                    "{scenario}: expected a decode error, got {result:?}",
+                );
+            }
+            assert_outcome(result.map_err(|error| error.to_string()), expect, scenario);
+            txn.rollback().await.expect("roll back completion fixture");
+        }
+    }
+
+    /// An in-flight writer must be observed by the locking read before any request is cleared.
+    /// Changing approval alone also rejects predicates that compare only request timestamps.
+    #[crate::sqlx_test]
+    async fn dpu_reprovision_completion_waits_for_changed_request(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dpu_id: DpuMachineId =
+            "fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng".parse()?;
+        let mut setup = pool.txn_begin().await?;
+        super::create(
+            setup.as_mut(),
+            None,
+            &dpu_id.into(),
+            ManagedHostState::Ready,
+            None,
+            super::CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?;
+        super::trigger_dpu_reprovisioning_request(&dpu_id, setup.as_mut(), "AdminCli", false)
+            .await?;
+        let captured = super::find_one(setup.as_mut(), &dpu_id, Default::default())
+            .await?
+            .expect("captured DPU exists");
+        let mut expected = captured
+            .reprovision_requested
+            .clone()
+            .expect("captured request exists");
+        expected.user_approval_received = true;
+        setup.commit().await?;
+
+        let mut writer = pool.txn_begin().await?;
+        let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(writer.as_mut())
+            .await?;
+        super::approve_dpu_reprovision_request(&dpu_id, writer.as_mut()).await?;
+
+        let completion = async {
+            let mut txn = pool.txn_begin().await?;
+            let result =
+                super::try_clear_dpu_reprovisioning_requests(&mut txn, &[captured]).await?;
+            txn.rollback().await?;
+            Ok::<_, Box<dyn std::error::Error>>(result)
+        };
+        let commit_writer = async {
+            let mut observer = pool.acquire().await?;
+            // An unlocked read would see the old request and only the later UPDATE would wait.
+            crate::test_support::postgres::wait_for_blocked_query(
+                &mut *observer,
+                writer_pid,
+                "SELECT id, COALESCE(reprovisioning_requested",
+            )
+            .await;
+            writer.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(completion, commit_writer)
+        })
+        .await??;
+        assert_eq!(
+            result,
+            crate::ConditionalWrite::NotApplied(crate::ControllerStateNotCurrent),
+        );
+        let stored = super::find_one(&pool, &dpu_id, Default::default())
+            .await?
+            .expect("DPU remains after rejection");
+        assert_eq!(stored.reprovision_requested, Some(expected));
         Ok(())
     }
 
