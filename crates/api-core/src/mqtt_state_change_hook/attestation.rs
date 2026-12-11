@@ -258,6 +258,9 @@ impl<P: MqttPublisher> AttestationPublisher<P> {
 /// fit in a packet.
 fn payload(message: &AttestationMessage) -> Result<Vec<u8>, String> {
     let mut message = message.clone();
+    if let Some(waiver) = &mut message.state.standing_waiver {
+        cut(&mut waiver.reason);
+    }
     for alert in &mut message.state.health_alerts {
         cut(&mut alert.message);
         if let Some(text) = &mut alert.tenant_message {
@@ -302,7 +305,9 @@ mod tests {
 
     use carbide_test_support::value_scenarios;
     use carbide_uuid::machine::{MachineIdSource, MachineType};
-    use model::attestation::spdm::{SpdmAttestationStatus, SpdmFailureCategory};
+    use model::attestation::spdm::{
+        AttestationStandingWaiver, SpdmAttestationStatus, SpdmFailureCategory,
+    };
     use model::attestation_message::{
         AttesterEntry, AttesterFailure, AttesterResult, MachineAttestationState, WhatChanged,
     };
@@ -374,6 +379,22 @@ mod tests {
                     true,
                 ),
             }
+        );
+    }
+
+    #[test]
+    fn payload_cuts_a_long_standing_waiver_reason() {
+        let mut message = failed("GPU_0".to_string(), String::new());
+        message.state.standing_waiver = Some(AttestationStandingWaiver {
+            set_by: "admin".to_string(),
+            set_at: Utc::now(),
+            reason: "a".repeat(MAX_PACKET_SIZE),
+        });
+        let payload = payload(&message).unwrap();
+        let message: AttestationMessage = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            message.state.standing_waiver.unwrap().reason,
+            format!("{}{TRUNCATED}", "a".repeat(MAX_TEXT_SIZE - TRUNCATED.len()))
         );
     }
 

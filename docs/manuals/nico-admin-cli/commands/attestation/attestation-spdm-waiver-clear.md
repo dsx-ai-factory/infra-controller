@@ -10,8 +10,8 @@ standing waiver
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm waiver clear [--sort-by]
-[-h|--help] <MACHINE_ID>
+nico-admin-cli attestation spdm waiver clear [-h|--help]
+<MACHINE_ID>
 ```
 
 ## DESCRIPTION
@@ -21,16 +21,6 @@ allocation again. A machine without a waiver is left unchanged. Refused
 while SPDM is disabled.
 
 ## OPTIONS
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 
