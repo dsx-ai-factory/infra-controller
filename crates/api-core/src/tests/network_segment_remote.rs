@@ -3550,7 +3550,7 @@ async fn provider_grant_rejects_admin_segment_before_external_preparation(
 }
 
 #[crate::sqlx_test]
-async fn provider_subnet_serializes_with_operator_root_reconciliation(
+async fn provider_subnet_and_explicit_vpc_prefix_serialize_with_root_reconciliation(
     database: PgPool,
 ) -> eyre::Result<()> {
     let mut fixture = segment_fixture(database, &[]).await?;
@@ -3574,11 +3574,7 @@ async fn provider_subnet_serializes_with_operator_root_reconciliation(
         .await?
         .into_inner()
         .id;
-    // Pause reconciliation after its namespace lock, before it updates the roots.
-    let mut reconciliation = fixture.env.pool.txn_begin().await?;
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('site_prefixes:configured_reconcile', 0))")
-        .fetch_one(reconciliation.as_mut()).await?;
-    let mut create = Box::pin(api.create_network_segment_from_ip_block(Request::new(
+    let subnet = api.create_network_segment_from_ip_block(Request::new(
         forge::CreateNetworkSegmentFromIpBlockRequest {
             segment: Some(forge::NetworkSegmentCreationRequest {
                 name: "linked grant subnet".into(),
@@ -3589,10 +3585,37 @@ async fn provider_subnet_serializes_with_operator_root_reconciliation(
             prefix_length: Some(26),
             reserve_first: 2,
         },
-    )));
+    ));
+    let subnet = create_during_root_reconciliation(&fixture.env.pool, root, subnet).await?;
+    assert_eq!(subnet.config.unwrap().prefixes[0].prefix, "192.0.4.0/26");
+
+    let explicit = api.create_vpc_prefix(Request::new(forge::VpcPrefixCreationRequest {
+        vpc_id: vpc,
+        site_prefix_id: Some(site),
+        config: Some(forge::VpcPrefixConfig {
+            prefix: "192.0.4.64/26".into(),
+        }),
+        ..Default::default()
+    }));
+    let explicit = create_during_root_reconciliation(&fixture.env.pool, root, explicit).await?;
+    assert_eq!(explicit.config.unwrap().prefix, "192.0.4.64/26");
+    assert_eq!(explicit.site_prefix_id, Some(site));
+    fixture.stop().await
+}
+
+async fn create_during_root_reconciliation<T>(
+    pool: &PgPool,
+    root: ipnetwork::IpNetwork,
+    create: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> eyre::Result<T> {
+    // Pause reconciliation after its namespace lock, before it updates the roots.
+    let mut reconciliation = pool.txn_begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('site_prefixes:configured_reconcile', 0))")
+        .fetch_one(reconciliation.as_mut()).await?;
+    let mut create = Box::pin(create);
     crate::tests::common::postgres::pending_at(
         create.as_mut(),
-        &fixture.env.pool,
+        pool,
         pid,
         "pg_advisory_xact_lock_shared",
     )
@@ -3601,13 +3624,9 @@ async fn provider_subnet_serializes_with_operator_root_reconciliation(
         db::site_prefix::reconcile_configured(&mut reconciliation, &[root]).await?;
         reconciliation.commit().await
     };
-    let (reconciled, segment) = tokio::join!(reconcile, create);
+    let (reconciled, created) = tokio::join!(reconcile, create);
     reconciled?;
-    assert_eq!(
-        segment?.into_inner().config.unwrap().prefixes[0].prefix,
-        "192.0.4.0/26"
-    );
-    fixture.stop().await
+    Ok(created?.into_inner())
 }
 
 /// The CIDR seen by preliminary admission may be taken while the provider

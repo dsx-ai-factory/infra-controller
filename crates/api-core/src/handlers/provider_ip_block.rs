@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use ::rpc::{common, forge as rpc};
 use db::provider_ip_block as blocks;
 use ipnetwork::IpNetwork;
+use itertools::Itertools;
 use model::provider_ip_block::{
     AllocationRequest, GrantRequest, PrefixSelection, ProviderIpBlock, ProviderIpRoutingType,
 };
@@ -193,6 +194,13 @@ fn parse_allocation(r: rpc::CreateProviderIpAllocationRequest) -> CarbideResult<
         if !sources.insert(source_id) {
             return Err(CarbideError::InvalidArgument(
                 "an allocation requires distinct sources".into(),
+            ));
+        }
+        if !g.existing_subnet_ids.iter().all_unique()
+            || !g.existing_vpc_prefix_ids.iter().all_unique()
+        {
+            return Err(CarbideError::InvalidArgument(
+                "a grant requires distinct existing child IDs".into(),
             ));
         }
         grants.push(GrantRequest {

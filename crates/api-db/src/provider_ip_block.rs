@@ -3,6 +3,8 @@
 
 //! Provider address space and its Allocation grants. Mutating callers take the
 //! tenant prefix overlap lock before reading membership or choosing a CIDR.
+use std::collections::HashSet;
+
 use carbide_uuid::network::{NetworkPrefixId, NetworkSegmentId};
 use carbide_uuid::site_prefix::SitePrefixId;
 use carbide_uuid::vpc::{VpcId, VpcPrefixId};
@@ -370,16 +372,22 @@ async fn adopt_consumers(conn: &mut PgConnection, grant: &GrantRequest) -> Datab
               AND ns.network_segment_type = 'tenant' AND ns.can_stretch IS DISTINCT FROM false
               AND family(np.prefix) = 4 AND np.prefix <<= g.prefix AND v.organization_id = g.tenant_organization_id
               AND (np.provider_ip_block_id IS NULL OR np.provider_ip_block_id = g.id)
-              AND NOT EXISTS (SELECT 1 FROM provider_ip_blocks child WHERE child.parent_id = g.id AND child.prefix && np.prefix)";
-        let updated = sqlx::query(sql)
+              AND NOT EXISTS (SELECT 1 FROM provider_ip_blocks child WHERE child.parent_id = g.id AND child.prefix && np.prefix) RETURNING np.segment_id";
+        let updated: HashSet<NetworkSegmentId> = sqlx::query_scalar(sql)
             .bind(grant.id)
             .bind(&grant.existing_subnet_ids)
-            .execute(&mut *conn)
+            .fetch_all(&mut *conn)
             .await
-            .map_err(|e| DatabaseError::query(sql, e))?;
-        if updated.rows_affected() != grant.existing_subnet_ids.len() as u64 {
+            .map_err(|e| DatabaseError::query(sql, e))?
+            .into_iter()
+            .collect();
+        if let Some(id) = grant
+            .existing_subnet_ids
+            .iter()
+            .find(|id| !updated.contains(*id))
+        {
             return Err(DatabaseError::FailedPrecondition(format!(
-                "a supplied Subnet cannot be adopted by grant {}",
+                "Subnet {id} cannot be adopted by grant {}",
                 grant.id
             )));
         }
@@ -392,16 +400,22 @@ async fn adopt_consumers(conn: &mut PgConnection, grant: &GrantRequest) -> Datab
               AND (vp.provider_ip_block_id IS NULL OR vp.provider_ip_block_id = g.id)
               AND (root.site_prefix_id IS NULL OR vp.site_prefix_id IS NULL OR root.site_prefix_id = vp.site_prefix_id)
               AND NOT EXISTS (SELECT 1 FROM site_prefixes sp WHERE sp.id = vp.site_prefix_id AND sp.authority = 'tenant_managed')
-              AND NOT EXISTS (SELECT 1 FROM provider_ip_blocks child WHERE child.parent_id = g.id AND child.prefix && vp.prefix)";
-        let updated = sqlx::query(sql)
+              AND NOT EXISTS (SELECT 1 FROM provider_ip_blocks child WHERE child.parent_id = g.id AND child.prefix && vp.prefix) RETURNING vp.id";
+        let updated: HashSet<VpcPrefixId> = sqlx::query_scalar(sql)
             .bind(grant.id)
             .bind(&grant.existing_vpc_prefix_ids)
-            .execute(conn)
+            .fetch_all(conn)
             .await
-            .map_err(|e| DatabaseError::query(sql, e))?;
-        if updated.rows_affected() != grant.existing_vpc_prefix_ids.len() as u64 {
+            .map_err(|e| DatabaseError::query(sql, e))?
+            .into_iter()
+            .collect();
+        if let Some(id) = grant
+            .existing_vpc_prefix_ids
+            .iter()
+            .find(|id| !updated.contains(*id))
+        {
             return Err(DatabaseError::FailedPrecondition(format!(
-                "a supplied VPC Prefix cannot be adopted by grant {}",
+                "VPC Prefix {id} cannot be adopted by grant {}",
                 grant.id
             )));
         }
