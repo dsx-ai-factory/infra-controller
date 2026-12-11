@@ -58,26 +58,70 @@ path.
 {{- end }}
 {{- end -}}
 
+{{/*
+Where the client identity this chart issues is mounted. The Secret is the
+chart's own and nothing outside the pod reads it, so the location is fixed
+rather than configured: the config and the mount cannot drift, and the key
+cannot be named into a directory the chart never mounts. config.siteManager
+.tls.caPath stays configurable, since that bundle can come from elsewhere.
+*/}}
+{{- define "nico-rest-workflow.siteManagerClientDir" -}}
+/var/secrets/site-manager-client
+{{- end -}}
+
+{{- define "nico-rest-workflow.validateSiteManagerTLS" -}}
+{{- $tls := (.Values.config.siteManager | default dict).tls | default dict -}}
+{{- $clientDir := include "nico-rest-workflow.siteManagerClientDir" . -}}
+{{- range $path := list "certPath" "keyPath" -}}
+{{- if get $tls $path -}}
+{{- fail (printf "nico-rest-workflow: config.siteManager.tls.%s is chart-managed and must not be set; the client identity is always mounted at %s, and clientCertificate.secretName is what chooses the Secret behind it" $path $clientDir) -}}
+{{- end -}}
+{{- end -}}
+{{/*
+caPath is configurable, and its directory becomes a mountPath. Two volumes
+cannot share one, so it has to be unique vs every mount the container already
+declares. Nesting is fine and already used, which is why this compares
+directories rather than testing containment.
+*/}}
+{{- $mounts := dict
+    "/app/config.yaml" "config"
+    "/var/secrets/temporal" "temporal-encryption-key"
+    "/var/secrets/temporal/certs" "temporal-tls-certs"
+    "/tmp" "tmp" -}}
+{{- if .Values.clientCertificate.enabled -}}
+{{- $_ := set $mounts $clientDir "site-manager-client" -}}
+{{- end -}}
+{{- if .Values.secrets.dbCreds -}}
+{{- $_ := set $mounts "/var/secrets/db" "db-creds" -}}
+{{- end -}}
+{{- if .Values.siteManagerCa.secretName -}}
+{{- $caDir := clean (dir ($tls.caPath | default "")) -}}
+{{- if hasKey $mounts $caDir -}}
+{{- fail (printf "nico-rest-workflow: config.siteManager.tls.caPath is %q, whose directory %s is already the mountPath of the %q volume. Two volumes cannot share a mountPath, so the API server would reject the cloud worker. Give caPath a directory of its own, or clear siteManagerCa.secretName if the bundle is supplied another way" $tls.caPath $caDir (get $mounts $caDir)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "nico-rest-workflow.siteManagerClientVolumeMount" -}}
 {{- if .Values.clientCertificate.enabled -}}
 - name: site-manager-client
-  mountPath: {{ dir .Values.config.siteManager.tls.certPath }}
+  mountPath: {{ include "nico-rest-workflow.siteManagerClientDir" . }}
   readOnly: true
 {{- end }}
 {{- end -}}
 
 {{- define "nico-rest-workflow.siteManagerClientVolume" -}}
 {{- if .Values.clientCertificate.enabled -}}
-# This service's identity for Site Manager, under the names
-# config.siteManager.tls reads.
+# This service's identity for Site Manager, under the names the configmap
+# writes into config.siteManager.tls.
 - name: site-manager-client
   secret:
     secretName: {{ .Values.clientCertificate.secretName }}
     items:
       - key: tls.crt
-        path: {{ base .Values.config.siteManager.tls.certPath }}
+        path: tls.crt
       - key: tls.key
-        path: {{ base .Values.config.siteManager.tls.keyPath }}
+        path: tls.key
 {{- end }}
 {{- end -}}
 

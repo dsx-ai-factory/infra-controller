@@ -119,14 +119,14 @@ config:
       # -- CA bundle used to verify Site Manager, read from the siteManagerCa
       # mount below, which is projected into this directory under this name.
       # Point it elsewhere only if you also arrange for a bundle to exist at
-      # that path.
+      # that path. Its directory becomes a mountPath on the cloud worker, so it
+      # has to be one no other mount there already uses.
       caPath: /var/secrets/site-manager-ca/ca.crt
-      # -- Client identity presented to Site Manager, read from the
-      # clientCertificate mount below, which is projected into this directory
-      # under these names. Both paths are dropped from the rendered config when
-      # clientCertificate.enabled is false, since nothing is mounted to read.
-      certPath: /var/secrets/site-manager-client/tls.crt
-      keyPath: /var/secrets/site-manager-client/tls.key
+      # The client identity presented to Site Manager is always read from
+      # /var/secrets/site-manager-client/tls.crt and tls.key, where the cloud
+      # worker mounts clientCertificate.secretName. certPath and keyPath are
+      # written into the rendered config from that mount rather than configured
+      # here, so the two cannot drift; setting either is rejected.
   ngc:
     api:
       baseUrl: ""

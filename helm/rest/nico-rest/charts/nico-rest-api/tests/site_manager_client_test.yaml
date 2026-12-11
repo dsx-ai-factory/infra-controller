@@ -84,12 +84,10 @@ tests:
         template: deployment.yaml
 
   # One setting drives both the config and the mount, so an operator who
-  # repoints a path does not have to touch the deployment to match.
-  - it: mounts each Secret where the configured paths point
+  # repoints the CA does not have to touch the deployment to match.
+  - it: mounts the CA Secret where the configured path points
     set:
       config.siteManager.tls.caPath: /etc/pki/trust/site-manager.pem
-      config.siteManager.tls.certPath: /etc/pki/identity/client.pem
-      config.siteManager.tls.keyPath: /etc/pki/identity/client-key.pem
     template: deployment.yaml
     asserts:
       - contains:
@@ -107,23 +105,28 @@ tests:
               items:
                 - key: tls.crt
                   path: site-manager.pem
+      # Repointing the CA leaves the identity where the chart mounts it.
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             name: site-manager-client
-            mountPath: /etc/pki/identity
+            mountPath: /var/secrets/site-manager-client
             readOnly: true
+
+  # Nothing is mounted for the identity, so the CA has that directory to
+  # itself and there is no collision to reject.
+  - it: allows a CA path there when no identity is mounted
+    template: deployment.yaml
+    set:
+      clientCertificate.enabled: false
+      config.siteManager.tls.caPath: /var/secrets/site-manager-client/ca.crt
+    asserts:
       - contains:
-          path: spec.template.spec.volumes
+          path: spec.template.spec.containers[0].volumeMounts
           content:
-            name: site-manager-client
-            secret:
-              secretName: nico-rest-api-client-tls
-              items:
-                - key: tls.crt
-                  path: client.pem
-                - key: tls.key
-                  path: client-key.pem
+            name: site-manager-ca
+            mountPath: /var/secrets/site-manager-client
+            readOnly: true
 
   # The CA comes from the issuer's own Secret, not from the client Secret, and
   # only the certificate is projected so the signing key stays put.
@@ -246,8 +249,6 @@ tests:
       siteManagerCa.secretName: ""
       clientCertificate.enabled: false
       config.siteManager.tls.caPath: ""
-      config.siteManager.tls.certPath: ""
-      config.siteManager.tls.keyPath: ""
     asserts:
       - notMatchRegex:
           path: data["config.yaml"]
@@ -266,21 +267,19 @@ tests:
           any: true
         template: deployment.yaml
 
-  # The operator mounted these themselves, so the chart defaults must not
-  # replace them.
-  - it: preserves explicit TLS paths
+  # The operator mounted the bundle themselves, so the chart default must not
+  # replace it, and the identity it does mount is still named alongside.
+  - it: preserves an explicit CA path
     set:
       config.siteManager.tls.caPath: /etc/pki/site-manager/ca.crt
-      config.siteManager.tls.certPath: /etc/pki/site-manager/tls.crt
-      config.siteManager.tls.keyPath: /etc/pki/site-manager/tls.key
     template: configmap.yaml
     asserts:
       - matchRegex:
           path: data["config.yaml"]
-          pattern: '\n  tls:\n    caPath: /etc/pki/site-manager/ca.crt\n    certPath: /etc/pki/site-manager/tls.crt\n    keyPath: /etc/pki/site-manager/tls.key'
+          pattern: '\n  tls:\n    caPath: /etc/pki/site-manager/ca.crt\n    certPath: /var/secrets/site-manager-client/tls.crt\n    keyPath: /var/secrets/site-manager-client/tls.key'
       - notMatchRegex:
           path: data["config.yaml"]
-          pattern: '/var/secrets/site-manager'
+          pattern: '/var/secrets/site-manager-ca'
 
   # The database password is injected into the same deep copy of the config.
   - it: keeps the database password path alongside the client TLS paths

@@ -89,7 +89,7 @@ spec:
             {{- end }}
             {{- if and .Values.clientCertificate.enabled .Values.config.siteManager.enabled }}
             - name: site-manager-client
-              mountPath: {{ dir .Values.config.siteManager.tls.certPath }}
+              mountPath: {{ include "nico-rest-api.siteManagerClientDir" . }}
               readOnly: true
             {{- end }}
             {{- if .Values.secrets.dbCreds }}
@@ -160,16 +160,16 @@ spec:
                 path: {{ base .Values.config.siteManager.tls.caPath }}
         {{- end }}
         {{- if and .Values.clientCertificate.enabled .Values.config.siteManager.enabled }}
-        # This service's identity for Site Manager, under the names
-        # config.siteManager.tls reads.
+        # This service's identity for Site Manager, under the names the
+        # configmap writes into config.siteManager.tls.
         - name: site-manager-client
           secret:
             secretName: {{ .Values.clientCertificate.secretName }}
             items:
               - key: tls.crt
-                path: {{ base .Values.config.siteManager.tls.certPath }}
+                path: tls.crt
               - key: tls.key
-                path: {{ base .Values.config.siteManager.tls.keyPath }}
+                path: tls.key
         {{- end }}
         {{- if .Values.secrets.dbCreds }}
         - name: db-creds

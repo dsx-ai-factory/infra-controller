@@ -20,17 +20,16 @@ data:
     {{- /*
     Server trust and client identity are mounted from separate Secrets, so a
     deployment can verify Site Manager without presenting an identity to it.
-    Disabling the site manager or the client identity will result in these
-    being omitted.
+    caPath comes from the values; the identity paths name the mount this chart
+    creates, so they are written here rather than configured.
     */ -}}
     {{- $tls := (default dict (get (default dict $config.siteManager) "tls")) -}}
-    {{- if and $tls (not .Values.config.siteManager.enabled) -}}
+    {{- if not .Values.config.siteManager.enabled -}}
     {{- $_ := unset $config.siteManager "tls" -}}
-    {{- else if and $tls (not .Values.clientCertificate.enabled) -}}
-    {{- $_ := unset $tls "certPath" -}}
-    {{- $_ := unset $tls "keyPath" -}}
-    {{- if not $tls -}}
-    {{- $_ := unset $config.siteManager "tls" -}}
-    {{- end -}}
+    {{- else if .Values.clientCertificate.enabled -}}
+    {{- $clientDir := include "nico-rest-api.siteManagerClientDir" . -}}
+    {{- $_ := set $tls "certPath" (printf "%s/tls.crt" $clientDir) -}}
+    {{- $_ := set $tls "keyPath" (printf "%s/tls.key" $clientDir) -}}
+    {{- $_ := set $config.siteManager "tls" $tls -}}
     {{- end -}}
     {{- $config | toYaml | nindent 4 }}
