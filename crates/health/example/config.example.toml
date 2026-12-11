@@ -291,6 +291,7 @@ discovery_concurrency = 1
 
 # Optional direct TCP checks for ports used by eligible enabled collectors.
 # Every check emits a metric; "unreachable" logs failures and "all" logs every result.
+# Successful checks also emit TCP connect duration in milliseconds from the same attempt.
 # Checks bypass BMC proxies and do not verify TLS, authentication, or protocol readiness.
 # Results never create health reports or alerts.
 [collectors.reachability]
