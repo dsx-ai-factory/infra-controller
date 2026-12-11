@@ -192,7 +192,15 @@ pub(crate) async fn create_initial_networks(
     // Each prepared pair reaches its entity transaction before we ask for the
     // next segment. Earlier commits survive a later provider or SQL failure.
     for (name, def) in networks.iter().sorted_by_key(|(name, _)| *name) {
-        create_initial_network_individually(api, name, def, domain_id, admin_networks).await?;
+        // Boxed: this future is large enough to overflow a 2 MiB test-thread stack.
+        Box::pin(create_initial_network_individually(
+            api,
+            name,
+            def,
+            domain_id,
+            admin_networks,
+        ))
+        .await?;
     }
     // Earlier segments are committed. Shutdown can stop this site-wide audit
     // without imposing a provider reservation deadline on normal SQL work.
