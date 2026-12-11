@@ -157,9 +157,10 @@ nico-hardware-health:
 
 The chart sets the shard variables when `config` is set, so `shard` and
 `shards_count` in the file have no effect. With `shards` at `1`, the pod runs
-as shard `0` of `1`. The exception is an `env` that sets any shard variable.
-The chart then adds none, and `env` and the file decide the shard. With
-`shards` above `1`, each pod gets its own shard. An environment variable
+as shard `0` of `1`. The exception is an `env` that sets both a shard and a
+shard count, under either prefix. The chart then adds no shard variables.
+Rendering fails when `env` sets only one of the two. With `shards` above `1`,
+each pod gets its own shard. An environment variable
 for a list setting replaces the whole list in the file. For example, when `env`
 sets `CARBIDE_HEALTH__SINKS__OTLP__TARGETS`, the service ignores every
 `[[sinks.otlp.targets]]` table in the file. Remove that variable from `env`

@@ -263,17 +263,26 @@ spec:
         - name: CARBIDE_HEALTH__SHARDS_COUNT
           value: {{ $shards | quote }}
         {{- else if $config }}
-        {{- /* One pod must cover every endpoint, whatever the file says. Shard variables in env keep control. */}}
+        {{- /* One pod must cover every endpoint, whatever the file says. A shard and count pair in env keeps control. */}}
         {{- $shardDefaults := dict "NICO_HEALTH__SHARD" "0" "NICO_HEALTH__SHARDS_COUNT" "1" "CARBIDE_HEALTH__SHARD" "0" "CARBIDE_HEALTH__SHARDS_COUNT" "1" }}
-        {{- $envOwnsShards := false }}
+        {{- $hasShardIndex := false }}
+        {{- $hasShardCount := false }}
         {{- if kindIs "map" .Values.env }}
         {{- range $key, $_ := .Values.env }}
-        {{- if hasKey $shardDefaults (upper $key) }}
-        {{- $envOwnsShards = true }}
+        {{- $normalizedKey := upper $key }}
+        {{- if hasKey $shardDefaults $normalizedKey }}
+        {{- if hasSuffix "__SHARD" $normalizedKey }}
+        {{- $hasShardIndex = true }}
+        {{- else }}
+        {{- $hasShardCount = true }}
         {{- end }}
         {{- end }}
         {{- end }}
-        {{- if not $envOwnsShards }}
+        {{- end }}
+        {{- if ne $hasShardIndex $hasShardCount }}
+        {{- fail "nico-hardware-health: with config set, provide both shard and shards_count in env or leave both unset" }}
+        {{- end }}
+        {{- if not $hasShardIndex }}
         {{- range $key, $value := $shardDefaults }}
         - name: {{ $key }}
           value: {{ $value | quote }}
