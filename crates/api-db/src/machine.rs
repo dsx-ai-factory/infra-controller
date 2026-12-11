@@ -893,7 +893,6 @@ pub async fn find_ids_by_instance_type_id(
 
     builder
         .build_query_as()
-        .bind(instance_type_id)
         .fetch_all(txn)
         .await
         .map_err(|e| DatabaseError::query(builder.sql(), e))
@@ -4021,8 +4020,6 @@ pub async fn update_machine_validation_id(
 
     query
         .build_query_as()
-        .bind(validation_id)
-        .bind(machine_id)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::query(query.sql(), e))
