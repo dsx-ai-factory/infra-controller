@@ -322,18 +322,18 @@ impl PlatformTimingProfile {
                 firmware_upgrade: FIRMWARE_UPGRADE_DEFAULT,
             },
 
-            // Supermicro GB300 NVL and generic Supermicro.
-            HardwareType::SupermicroGb300Nvl | HardwareType::GenericSupermicro => {
-                LifecycleTimings {
-                    power_on_os_ready: Duration::ZERO,
-                    power_off_graceful: Duration::ZERO,
-                    power_off_force,
-                    reboot: Duration::from_secs(480),
-                    bmc_ssh_ready_offset: Duration::from_secs(30),
-                    bmc_reset: Duration::from_secs(90),
-                    firmware_upgrade: FIRMWARE_UPGRADE_DEFAULT,
-                }
-            }
+            // Supermicro GB300 NVL and the other Supermicro servers.
+            HardwareType::SupermicroGb300Nvl
+            | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroServer => LifecycleTimings {
+                power_on_os_ready: Duration::ZERO,
+                power_off_graceful: Duration::ZERO,
+                power_off_force,
+                reboot: Duration::from_secs(480),
+                bmc_ssh_ready_offset: Duration::from_secs(30),
+                bmc_reset: Duration::from_secs(90),
+                firmware_upgrade: FIRMWARE_UPGRADE_DEFAULT,
+            },
 
             // HPE iLO6: faster BMC reset than most platforms.
             HardwareType::HpeProliantDl380aGen11 => LifecycleTimings {
@@ -420,6 +420,7 @@ mod tests {
             HardwareType::SupermicroGb300Nvl,
             HardwareType::GenericAmi,
             HardwareType::GenericSupermicro,
+            HardwareType::SupermicroServer,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::LiteOnPowerShelf,
             HardwareType::DeltaPowerShelf,
@@ -489,6 +490,7 @@ mod tests {
             HardwareType::SupermicroGb300Nvl,
             HardwareType::GenericAmi,
             HardwareType::GenericSupermicro,
+            HardwareType::SupermicroServer,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::LiteOnPowerShelf,
             HardwareType::DeltaPowerShelf,

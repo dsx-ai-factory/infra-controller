@@ -201,6 +201,11 @@ pub enum HardwareType {
     /// the `is_gb300()` gate keeps such a box classified as generic `Supermicro`.
     #[serde(rename = "generic_supermicro")]
     GenericSupermicro,
+    /// A Supermicro rack server whose system, manager and chassis are all "1", like a
+    /// real Supermicro BMC's: its manager carries the Supermicro OEM block and its
+    /// rack-mount chassis reports the system's serial.
+    #[serde(rename = "supermicro_server")]
+    SupermicroServer,
 }
 
 impl fmt::Display for HardwareType {
@@ -221,6 +226,7 @@ impl fmt::Display for HardwareType {
             Self::GenericAmi => "Generic AMI Server".fmt(f),
             Self::HpeProliantDl380aGen11 => "HPE ProLiant DL380a Gen11".fmt(f),
             Self::GenericSupermicro => "Generic Supermicro Server".fmt(f),
+            Self::SupermicroServer => "Supermicro Server".fmt(f),
         }
     }
 }
@@ -256,6 +262,7 @@ impl HardwareType {
             Self::GenericAmi => None,
             Self::HpeProliantDl380aGen11 => None,
             Self::GenericSupermicro => None,
+            Self::SupermicroServer => None,
         }
     }
 
@@ -278,7 +285,8 @@ impl HardwareType {
             | Self::NvidiaSwitchN5700Ld
             | Self::NvidiaDgxH100
             | Self::GenericAmi
-            | Self::GenericSupermicro => true,
+            | Self::GenericSupermicro
+            | Self::SupermicroServer => true,
         }
     }
 }

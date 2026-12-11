@@ -98,7 +98,8 @@ impl HardwareTypeExt for HardwareType {
             | HardwareType::NvidiaSwitchN5700Ld
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => 0,
+            | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroServer => 0,
         }
     }
 }
@@ -233,7 +234,8 @@ impl DpuMachineInfo {
             | HardwareType::NvidiaDgxH100
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => hw::bluefield3::Mode::SuperNIC {
+            | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroServer => hw::bluefield3::Mode::SuperNIC {
                 nic_mode: self.settings.nic_mode,
             },
             // GB-class cold-aisle DPU mode. Confirmed for GB200; for DGX/SMC GB300 the BF3
@@ -274,6 +276,7 @@ impl DpuMachineInfo {
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
             | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroServer
             | HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
             | HardwareType::NvidiaDgxGb300
@@ -303,6 +306,7 @@ impl DpuMachineInfo {
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
             | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroServer
             | HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
             | HardwareType::NvidiaDgxGb300
@@ -502,7 +506,9 @@ impl HostMachineInfo {
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
             | HardwareType::GenericSupermicro => OemState::Other,
-            HardwareType::SupermicroGb300Nvl => OemState::Supermicro(Arc::default()),
+            HardwareType::SupermicroGb300Nvl | HardwareType::SupermicroServer => {
+                OemState::Supermicro(Arc::default())
+            }
         }
     }
 
@@ -531,6 +537,7 @@ impl HostMachineInfo {
             HardwareType::GenericSupermicro => {
                 self.generic_server().supermicro_service_root_config()
             }
+            HardwareType::SupermicroServer => self.supermicro_server().service_root_config(),
             HardwareType::LiteOnPowerShelf => self.liteon_power_shelf().service_root_config(),
             HardwareType::DeltaPowerShelf => self.delta_power_shelf().service_root_config(),
         }
@@ -556,6 +563,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().manager_config()
             }
+            HardwareType::SupermicroServer => self.supermicro_server().manager_config(),
         }
     }
 
@@ -590,6 +598,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().system_config(callbacks)
             }
+            HardwareType::SupermicroServer => self.supermicro_server().system_config(callbacks),
         }
     }
 
@@ -613,6 +622,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().chassis_config()
             }
+            HardwareType::SupermicroServer => self.supermicro_server().chassis_config(),
         }
     }
 
@@ -642,6 +652,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().event_service_config()
             }
+            HardwareType::SupermicroServer => self.supermicro_server().event_service_config(),
         }
     }
 
@@ -671,6 +682,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().update_service_config()
             }
+            HardwareType::SupermicroServer => self.supermicro_server().update_service_config(),
         };
 
         // Apply operator-supplied initial host firmware versions on top of the
@@ -1138,6 +1150,27 @@ impl HostMachineInfo {
             nics,
         }
     }
+
+    fn supermicro_server(&self) -> hw::supermicro_server::SupermicroServer<'_> {
+        let nics = if self.dpus.is_empty() {
+            self.non_dpu_mac_address
+                .iter()
+                .enumerate()
+                .map(|(index, mac_address)| (index + 1, hw::nic::Nic::rooftop(*mac_address)))
+                .collect()
+        } else {
+            self.dpus
+                .iter()
+                .enumerate()
+                .map(|(index, dpu)| (index + 1, dpu.bluefield3().host_nic()))
+                .collect()
+        };
+        hw::supermicro_server::SupermicroServer {
+            bmc_mac_address: self.bmc_mac_address,
+            product_serial_number: Cow::Borrowed(&self.serial),
+            nics,
+        }
+    }
 }
 
 impl MachineInfo {
@@ -1151,7 +1184,8 @@ impl MachineInfo {
                 | HardwareType::NvidiaDgxVr
                 | HardwareType::NvidiaSwitchNd5200Ld
                 | HardwareType::NvidiaSwitchN5700Ld
-                | HardwareType::GenericSupermicro => true,
+                | HardwareType::GenericSupermicro
+                | HardwareType::SupermicroServer => true,
                 HardwareType::DellPowerEdgeR750
                 | HardwareType::DellPowerEdgeR760Bf4
                 | HardwareType::LenovoGB300Nvl

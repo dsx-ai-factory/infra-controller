@@ -92,7 +92,8 @@ fn vendor_class_for(machine: DhcpMachine, requester: DhcpRequester) -> Option<&'
                 | HardwareType::NvidiaSwitchN5700Ld
                 | HardwareType::NvidiaDgxH100
                 | HardwareType::GenericAmi
-                | HardwareType::GenericSupermicro,
+                | HardwareType::GenericSupermicro
+                | HardwareType::SupermicroServer,
             ),
             DhcpRequester::Bmc,
         ) => None,
@@ -112,7 +113,8 @@ fn vendor_class_for(machine: DhcpMachine, requester: DhcpRequester) -> Option<&'
                 | HardwareType::NvidiaDgxH100
                 | HardwareType::GenericAmi
                 | HardwareType::HpeProliantDl380aGen11
-                | HardwareType::GenericSupermicro,
+                | HardwareType::GenericSupermicro
+                | HardwareType::SupermicroServer,
             ),
             DhcpRequester::System,
         ) => Some("PXEClient:Arch:00007:UNDI:003000"),
