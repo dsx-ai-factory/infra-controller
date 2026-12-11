@@ -301,6 +301,9 @@ pub(super) async fn create_with_grant(
 ) -> Result<Response<rpc::VpcPrefix>, Status> {
     let mut txn = api.txn_begin().await?;
     ::db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    // Grant inference can consult a second operator root even with an explicit
+    // SitePrefix. Follow reconciliation's namespace-before-row lock order.
+    ::db::site_prefix::lock_operator_managed_site_prefix_attachments(&mut txn).await?;
     if let Some((id, selection)) = grant {
         if let Some(id) = request.id
             && !db::get_for_allocation_by_ids(&mut *txn, &[id])
@@ -352,10 +355,6 @@ pub(super) async fn create_with_grant(
                 })?,
         )
     } else {
-        // Reconciliation uses the corresponding exclusive namespace lock.
-        // Take the shared form before reading so a concurrent first operator
-        // root cannot be missed when there is not yet a row to lock.
-        ::db::site_prefix::lock_operator_managed_site_prefix_attachments(&mut txn).await?;
         let mut candidates =
             ::db::site_prefix::find_legacy_operator_managed_for_vpc_prefix_attachment(
                 &mut txn,

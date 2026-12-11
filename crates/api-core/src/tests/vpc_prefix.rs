@@ -3399,8 +3399,8 @@ async fn flat_vpc_accepts_ipv6_prefix(pool: PgPool) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// A tenant-owned SitePrefix can overlap idle provider space on either side
-/// of an import. Only provider consumers acquire a grant association.
+/// VPC Prefixes with tenant-managed SitePrefix lineage retain that ownership
+/// across grant import. Direct Subnets have no such lineage.
 #[crate::sqlx_test]
 async fn provider_grant_preserves_tenant_managed_prefix_ownership(
     pool: PgPool,
@@ -3484,6 +3484,29 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
             "10.123.0.64/26",
         )))
         .await?;
+
+    let direct_error = env
+        .api
+        .create_network_segment(Request::new(attached_segment_request(
+            NetworkSegmentId::new(),
+            vpc,
+            "10.123.0.192/28",
+            "10.123.0.193",
+            rpc::forge::NetworkSegmentType::Tenant,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        direct_error.code(),
+        tonic::Code::FailedPrecondition,
+        "{direct_error}"
+    );
+    assert!(
+        direct_error
+            .message()
+            .contains("VPC and grant must belong to the same tenant"),
+        "{direct_error}"
+    );
 
     let provider_vpc =
         create_fnn_vpc_for_tenant(&env, provider_tenant, "provider VPC", Some("OVERLAP")).await;

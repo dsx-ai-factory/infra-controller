@@ -3495,6 +3495,7 @@ async fn check_segment_id_taken_during_preparation(
 async fn fixture_provider_grant(
     fixture: &RemotePoolFixture,
     prefix: &str,
+    site_prefix_id: Option<carbide_uuid::site_prefix::SitePrefixId>,
 ) -> eyre::Result<rpc::common::Uuid> {
     let api = &fixture.env.api;
     let id = || rpc::common::Uuid {
@@ -3505,7 +3506,7 @@ async fn fixture_provider_grant(
     api.register_provider_ip_source(Request::new(forge::RegisterProviderIpSourceRequest {
         id: Some(root.clone()),
         prefix: prefix.into(),
-        site_prefix_id: None,
+        site_prefix_id,
         routing_type: forge::ProviderIpRoutingType::Public as i32,
     }))
     .await?;
@@ -3534,7 +3535,7 @@ async fn provider_grant_rejects_admin_segment_before_external_preparation(
     create_fixture_tenant(&fixture.env, FIXTURE_TENANT_ORG_ID).await?;
     let segment_id = NetworkSegmentId::new();
     let request = creation_request(segment_id, "admin in tenant grant");
-    fixture_provider_grant(&fixture, &request.prefixes[0].prefix).await?;
+    fixture_provider_grant(&fixture, &request.prefixes[0].prefix, None).await?;
     let err = fixture
         .env
         .api
@@ -3545,6 +3546,67 @@ async fn provider_grant_rejects_admin_segment_before_external_preparation(
     assert!(err.message().contains("requires its tenant VPC"), "{err}");
     assert_eq!(segment_rows(&fixture, segment_id).await?, 0);
     assert_eq!(fixture.provider.allocations.load(Ordering::SeqCst), 0);
+    fixture.stop().await
+}
+
+#[crate::sqlx_test]
+async fn provider_subnet_serializes_with_operator_root_reconciliation(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let mut fixture = segment_fixture(database, &[]).await?;
+    let cidr = "192.0.4.0/24";
+    let root = cidr.parse()?;
+    Arc::make_mut(&mut fixture.env.config).site_fabric_prefixes = vec![root];
+    fixture.initialize(PoolDefinitionSource::ListenOnly).await?;
+    let mut txn = fixture.env.pool.txn_begin().await?;
+    db::site_prefix::reconcile_configured(&mut txn, &[root]).await?;
+    txn.commit().await?;
+    create_fixture_tenant(&fixture.env, FIXTURE_TENANT_ORG_ID).await?;
+    let api = &fixture.env.api;
+    let site = api
+        .find_site_prefix_ids(Request::new(forge::SitePrefixSearchFilter::default()))
+        .await?
+        .into_inner()
+        .site_prefix_ids[0];
+    let grant = fixture_provider_grant(&fixture, cidr, Some(site)).await?;
+    let vpc = api
+        .create_vpc(VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID).tonic_request())
+        .await?
+        .into_inner()
+        .id;
+    // Pause reconciliation after its namespace lock, before it updates the roots.
+    let mut reconciliation = fixture.env.pool.txn_begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended('site_prefixes:configured_reconcile', 0))")
+        .fetch_one(reconciliation.as_mut()).await?;
+    let mut create = Box::pin(api.create_network_segment_from_ip_block(Request::new(
+        forge::CreateNetworkSegmentFromIpBlockRequest {
+            segment: Some(forge::NetworkSegmentCreationRequest {
+                name: "linked grant subnet".into(),
+                vpc_id: vpc,
+                ..Default::default()
+            }),
+            grant_id: Some(grant),
+            prefix_length: Some(26),
+            reserve_first: 2,
+        },
+    )));
+    crate::tests::common::postgres::pending_at(
+        create.as_mut(),
+        &fixture.env.pool,
+        pid,
+        "pg_advisory_xact_lock_shared",
+    )
+    .await;
+    let reconcile = async {
+        db::site_prefix::reconcile_configured(&mut reconciliation, &[root]).await?;
+        reconciliation.commit().await
+    };
+    let (reconciled, segment) = tokio::join!(reconcile, create);
+    reconciled?;
+    assert_eq!(
+        segment?.into_inner().config.unwrap().prefixes[0].prefix,
+        "192.0.4.0/26"
+    );
     fixture.stop().await
 }
 
@@ -3562,7 +3624,7 @@ async fn provider_subnet_reselects_after_external_preparation(
         .await?
         .into_inner()
         .id;
-    let grant = fixture_provider_grant(&fixture, "192.0.4.0/24").await?;
+    let grant = fixture_provider_grant(&fixture, "192.0.4.0/24", None).await?;
     let pause = &fixture.provider.allocate_pause;
     pause.pause_next.store(true, Ordering::SeqCst);
     let creation = api.create_network_segment_from_ip_block(Request::new(
