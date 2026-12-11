@@ -4,15 +4,23 @@
 //! Checks a [`NetworkProvider`] against the contract.
 //!
 //! [`verify_provider`] uses only the trait, so it runs against any implementation. A failed check
-//! panics and names the invariant or status code it violates. For a capability the provider does
-//! not declare, the suite checks that calls needing it are refused. Downstream writes and the
-//! request ids on them (invariants 1, 2 and 7) are not visible through the contract, so they are
-//! left to each provider's own tests.
+//! panics and names the invariant or status code it violates.
+//!
+//! It checks that the provider is on the same major contract version, invariants 3 to 6, that a
+//! repeated call gets the same result, and the refusals a client can provoke: UNIMPLEMENTED for
+//! each capability the provider does not declare, NOT_FOUND, FAILED_PRECONDITION, INVALID_ARGUMENT,
+//! including generation 0 and a change to a fixed segment field, and ABORTED for a call older
+//! than one already accepted, also after a delete.
+//!
+//! The rest is left to each provider's own tests. That a converged call makes no downstream writes
+//! (invariant 1) and that each write carries its request id (invariant 7) can't be seen through the
+//! contract. Ownership (invariant 2) and PERMISSION_DENIED need a second client identity.
+//! RESOURCE_EXHAUSTED and UNAVAILABLE depend on the provider's capacity and health.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use carbide_network_provider_api::CONTRACT_VERSION;
 use ipnetwork::IpNetwork;
@@ -22,7 +30,7 @@ use tonic::{Code, Status};
 
 use crate::{
     Allocation, AttachmentSpec, Capabilities, Endpoint, EndpointSpec, HostRef, InterfaceRef,
-    NetworkProvider, NetworkProviderError, ObjectRef, ObjectStatus, Segment, SegmentMode,
+    NetworkProvider, NetworkProviderError, ObjectRef, ObjectStatus, Page, Segment, SegmentMode,
     SegmentSpec, State, Vpc, VpcSpec,
 };
 
@@ -77,6 +85,7 @@ impl Default for Fixture {
             },
             interface: InterfaceRef {
                 name: "eth0".to_owned(),
+                physical_name: None,
                 mac_address: MacAddress::new([0x00, 0x00, 0x5e, 0x00, 0x53, host]),
             },
         };
@@ -98,16 +107,23 @@ pub async fn verify_provider(provider: &dyn NetworkProvider, fixture: &Fixture) 
         .await
         .expect("GetCapabilities failed");
     assert_eq!(
-        compatibility(&capabilities.contract_version),
-        compatibility(CONTRACT_VERSION),
+        major(&capabilities.contract_version),
+        major(CONTRACT_VERSION),
         "contract version {} is not compatible with {CONTRACT_VERSION}",
         capabilities.contract_version
     );
+    // Generations start from the clock, so this run's calls are newer than any an earlier run
+    // left on the provider, deleted objects included.
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is past 1970");
+    let start = u64::try_from(since_epoch.as_nanos()).expect("the clock is before 2554");
     let mut run = Run {
         provider,
         fixture,
         capabilities,
-        requests: 0,
+        stale: start,
+        generation: start,
         segments: Vec::new(),
     };
     // On a clean provider these delete objects that do not exist, which must succeed.
@@ -119,18 +135,21 @@ pub async fn verify_provider(provider: &dyn NetworkProvider, fixture: &Fixture) 
     run.deletes().await;
 }
 
-// The parts of a version that must match: the major, and before 1.0 the minor too. `None` when
-// it is not a full semantic version.
-fn compatibility(version: &str) -> Option<(u64, Option<u64>)> {
-    let version = semver::Version::parse(version).ok()?;
-    Some((version.major, (version.major == 0).then_some(version.minor)))
+// The major version, which must match. `None` when it is not a semantic version.
+fn major(version: &str) -> Option<u64> {
+    semver::Version::parse(version)
+        .ok()
+        .map(|version| version.major)
 }
 
 struct Run<'a> {
     provider: &'a dyn NetworkProvider,
     fixture: &'a Fixture,
     capabilities: Capabilities,
-    requests: usize,
+    // Older than any generation the run sends.
+    stale: u64,
+    // The last generation the run sent. One counter for every object still raises each one's.
+    generation: u64,
     // The suite's segments once realized, in the order of `SEGMENTS`.
     segments: Vec<Segment>,
 }
@@ -138,19 +157,22 @@ struct Run<'a> {
 impl Run<'_> {
     /// EnsureVpc, and peering or its refusal.
     async fn vpcs(&mut self) {
-        let [a, b] = VPCS.map(|id| VpcSpec {
-            nico_vpc_id: id.to_owned(),
-            tenant: "conformance".to_owned(),
-            name: id.to_owned(),
-            import_from: BTreeSet::new(),
-        });
-        let request = self.request_id();
+        let [a, b] = VPCS.map(vpc);
+        let generation = self.next_generation();
         let nameless = VpcSpec {
             nico_vpc_id: String::new(),
             ..a.clone()
         };
-        let result = self.provider.ensure_vpc(&nameless, &request).await;
+        let result = self
+            .provider
+            .ensure_vpc(&nameless, generation, &request_id("", generation))
+            .await;
         assert_refused(result, Code::InvalidArgument, "EnsureVpc without an id");
+        let result = self
+            .provider
+            .ensure_vpc(&a, 0, &request_id(&a.nico_vpc_id, 0))
+            .await;
+        assert_refused(result, Code::InvalidArgument, "EnsureVpc at generation 0");
 
         self.ensure_vpc(&a).await;
         self.ensure_vpc(&b).await;
@@ -164,8 +186,15 @@ impl Run<'_> {
             self.ensure_vpc(&a).await;
             self.ensure_vpc(&b).await;
         } else {
-            let request = self.request_id();
-            let result = self.provider.ensure_vpc(&import(&a, &b), &request).await;
+            let generation = self.next_generation();
+            let result = self
+                .provider
+                .ensure_vpc(
+                    &import(&a, &b),
+                    generation,
+                    &request_id(VPCS[0], generation),
+                )
+                .await;
             assert_refused(result, Code::Unimplemented, "EnsureVpc with import_from");
         }
     }
@@ -190,6 +219,18 @@ impl Run<'_> {
             dhcp_relay: Vec::new(),
             service_prefixes: vec!["198.51.100.0/24".parse().expect("valid prefix")],
         };
+        // Invariant 3: the delete at the start of the run still refuses older calls, also on a
+        // provider that never had the segment.
+        let result = self
+            .provider
+            .ensure_segment(&template, self.stale, &request_id(SEGMENTS[0], self.stale))
+            .await;
+        assert_refused(
+            result,
+            Code::Aborted,
+            "EnsureSegment older than its DeleteSegment",
+        );
+
         let mut refusals = vec![
             (
                 SegmentSpec {
@@ -244,8 +285,12 @@ impl Run<'_> {
             ));
         }
         for (spec, code, call) in refusals {
-            let request = self.request_id();
-            let result = self.provider.ensure_segment(&spec, &request).await;
+            let generation = self.next_generation();
+            let request = request_id(&spec.nico_segment_id, generation);
+            let result = self
+                .provider
+                .ensure_segment(&spec, generation, &request)
+                .await;
             assert_refused(result, code, call);
         }
 
@@ -273,22 +318,47 @@ impl Run<'_> {
             "changing the service prefixes of {} changed its prefixes",
             SEGMENTS[0]
         );
+        // Invariant 3: a Delete older than the segment's Ensure is refused and changes nothing.
+        let result = self
+            .provider
+            .delete_segment(
+                &reference(SEGMENTS[0]),
+                self.stale,
+                &request_id(SEGMENTS[0], self.stale),
+            )
+            .await;
+        assert_refused(
+            result,
+            Code::Aborted,
+            "DeleteSegment older than its EnsureSegment",
+        );
+        let kept = self
+            .provider
+            .get_segment(&reference(SEGMENTS[0]))
+            .await
+            .expect("GetSegment failed");
+        assert_eq!(
+            kept.as_ref(),
+            Some(&segment),
+            "invariant 3: a refused DeleteSegment changed {}",
+            SEGMENTS[0]
+        );
+
         let moved = SegmentSpec {
             nico_vpc_id: VPCS[1].to_owned(),
             ..template.clone()
         };
-        let request = self.request_id();
-        let result = self.provider.ensure_segment(&moved, &request).await;
+        let generation = self.next_generation();
+        let result = self
+            .provider
+            .ensure_segment(&moved, generation, &request_id(SEGMENTS[0], generation))
+            .await;
         assert_refused(
             result,
             Code::InvalidArgument,
             "EnsureSegment moving a segment to another VPC",
         );
-        let in_b = self
-            .provider
-            .list_segments(Some(VPCS[1]))
-            .await
-            .expect("ListSegments failed");
+        let in_b = self.all_segments(Some(VPCS[1])).await;
         assert!(
             in_b.is_empty(),
             "ListSegments for {} reports segments of another VPC: {in_b:?}",
@@ -353,8 +423,12 @@ impl Run<'_> {
             ));
         }
         for (spec, code, call) in refusals {
-            let request = self.request_id();
-            let result = self.provider.ensure_endpoint(&spec, &request).await;
+            let generation = self.next_generation();
+            let request = request_id(&spec.nico_endpoint_id, generation);
+            let result = self
+                .provider
+                .ensure_endpoint(&spec, generation, &request)
+                .await;
             assert_refused(result, code, call);
         }
         if let Some(unmappable) = &fixture.unmappable {
@@ -399,15 +473,26 @@ impl Run<'_> {
         self.ensure_endpoint(&endpoint(ENDPOINTS[0], first, Vec::new()))
             .await;
 
-        // Invariant 3: an attach superseded by an isolation before it is realized never takes
-        // effect.
-        let request = self.request_id();
+        // Invariant 3, as when a release races a stalled pass: an attach superseded by an
+        // isolation before it is realized never takes effect, and repeating it is refused.
+        let attach = endpoint(ENDPOINTS[0], first, vec![plain(&s1)]);
+        let generation = self.next_generation();
+        let request = request_id(ENDPOINTS[0], generation);
         self.provider
-            .ensure_endpoint(&endpoint(ENDPOINTS[0], first, vec![plain(&s1)]), &request)
+            .ensure_endpoint(&attach, generation, &request)
             .await
             .expect("EnsureEndpoint failed");
         self.ensure_endpoint(&endpoint(ENDPOINTS[0], first, Vec::new()))
             .await;
+        let result = self
+            .provider
+            .ensure_endpoint(&attach, generation, &request)
+            .await;
+        assert_refused(
+            result,
+            Code::Aborted,
+            "EnsureEndpoint older than one already accepted",
+        );
         sleep(fixture.ready_timeout).await;
         let isolated = self
             .provider
@@ -421,6 +506,10 @@ impl Run<'_> {
             ENDPOINTS[0],
             s1.nico_segment_id
         );
+        // Release isolates at a new generation even an endpoint that already is, and waits for
+        // it to be ready at that generation.
+        self.ensure_endpoint(&endpoint(ENDPOINTS[0], first, Vec::new()))
+            .await;
     }
 
     /// Invariant 5: attaching and isolating more times than the segment has addresses works only
@@ -440,39 +529,75 @@ impl Run<'_> {
     }
 
     /// Deletes are refused while children exist and succeed after, also for objects that are
-    /// already gone.
+    /// already gone, and a deleted object stays deleted.
     async fn deletes(&mut self) {
-        let request = self.request_id();
+        let generation = self.next_generation();
         let result = self
             .provider
-            .delete_segment(&reference(SEGMENTS[0]), &request)
+            .delete_segment(
+                &reference(SEGMENTS[0]),
+                generation,
+                &request_id(SEGMENTS[0], generation),
+            )
             .await;
         assert_refused(
             result,
             Code::FailedPrecondition,
             "DeleteSegment while an endpoint is attached",
         );
-        let request = self.request_id();
+        let generation = self.next_generation();
         let result = self
             .provider
-            .delete_vpc(&reference(VPCS[0]), &request)
+            .delete_vpc(
+                &reference(VPCS[0]),
+                generation,
+                &request_id(VPCS[0], generation),
+            )
             .await;
         assert_refused(
             result,
             Code::FailedPrecondition,
             "DeleteVpc while it has segments",
         );
+
+        // Invariant 3: a deleted object keeps its generation, so an Ensure sent before the Delete
+        // and delivered after it can't bring the object back.
+        let late = self.next_generation();
         self.delete_all().await;
+        let result = self
+            .provider
+            .ensure_vpc(&vpc(VPCS[0]), late, &request_id(VPCS[0], late))
+            .await;
+        assert_refused(result, Code::Aborted, "EnsureVpc older than its DeleteVpc");
+        let isolated = endpoint(ENDPOINTS[0], &self.fixture.interfaces[0], Vec::new());
+        let result = self
+            .provider
+            .ensure_endpoint(&isolated, late, &request_id(ENDPOINTS[0], late))
+            .await;
+        assert_refused(
+            result,
+            Code::Aborted,
+            "EnsureEndpoint older than its DeleteEndpoint",
+        );
+        let vpc = self.provider.get_vpc(&reference(VPCS[0])).await;
+        let endpoint = self.provider.get_endpoint(&reference(ENDPOINTS[0])).await;
+        assert!(
+            vpc.expect("GetVpc failed").is_none()
+                && endpoint.expect("GetEndpoint failed").is_none(),
+            "invariant 3: a refused Ensure brought back {} or {}",
+            VPCS[0],
+            ENDPOINTS[0]
+        );
         self.delete_all().await;
     }
 
     // Deletes the suite's objects, children first, and waits until each is gone from Get and List.
     async fn delete_all(&mut self) {
         for id in ENDPOINTS {
-            let request = self.request_id();
+            let generation = self.next_generation();
             let object = reference(id);
             self.provider
-                .delete_endpoint(&object, &request)
+                .delete_endpoint(&object, generation, &request_id(id, generation))
                 .await
                 .expect("DeleteEndpoint failed");
             self.wait(&format!("endpoint {id} to be gone"), async || {
@@ -483,20 +608,19 @@ impl Run<'_> {
                     .then_some(())
             })
             .await;
-            let listed = self.provider.list_endpoints(None).await;
+            let listed = self.all_endpoints(None).await;
             assert!(
                 !listed
-                    .expect("ListEndpoints failed")
                     .iter()
                     .any(|endpoint| endpoint.nico_endpoint_id == id),
                 "ListEndpoints reports {id} after it is gone"
             );
         }
         for id in SEGMENTS {
-            let request = self.request_id();
+            let generation = self.next_generation();
             let object = reference(id);
             self.provider
-                .delete_segment(&object, &request)
+                .delete_segment(&object, generation, &request_id(id, generation))
                 .await
                 .expect("DeleteSegment failed");
             self.wait(&format!("segment {id} to be gone"), async || {
@@ -504,20 +628,17 @@ impl Run<'_> {
                 segment.expect("GetSegment failed").is_none().then_some(())
             })
             .await;
-            let listed = self.provider.list_segments(None).await;
+            let listed = self.all_segments(None).await;
             assert!(
-                !listed
-                    .expect("ListSegments failed")
-                    .iter()
-                    .any(|segment| segment.nico_segment_id == id),
+                !listed.iter().any(|segment| segment.nico_segment_id == id),
                 "ListSegments reports {id} after it is gone"
             );
         }
         for id in VPCS {
-            let request = self.request_id();
+            let generation = self.next_generation();
             let object = reference(id);
             self.provider
-                .delete_vpc(&object, &request)
+                .delete_vpc(&object, generation, &request_id(id, generation))
                 .await
                 .expect("DeleteVpc failed");
             self.wait(&format!("VPC {id} to be gone"), async || {
@@ -525,25 +646,23 @@ impl Run<'_> {
                 vpc.expect("GetVpc failed").is_none().then_some(())
             })
             .await;
-            let listed = self.provider.list_vpcs().await;
+            let listed = self.all_vpcs().await;
             assert!(
-                !listed
-                    .expect("ListVpcs failed")
-                    .iter()
-                    .any(|vpc| vpc.nico_vpc_id == id),
+                !listed.iter().any(|vpc| vpc.nico_vpc_id == id),
                 "ListVpcs reports {id} after it is gone"
             );
         }
     }
 
-    // Ensures the VPC and waits until it is ready. Get, List and a repeat of the call must then
-    // all report the same VPC.
+    // Ensures the VPC at a new generation and waits until it is ready at it. Get, List and a
+    // repeat of the call must then all report the same VPC.
     async fn ensure_vpc(&mut self, spec: &VpcSpec) -> Vpc {
         let id = &spec.nico_vpc_id;
-        let request = self.request_id();
+        let generation = self.next_generation();
+        let request = request_id(id, generation);
         let first = self
             .provider
-            .ensure_vpc(spec, &request)
+            .ensure_vpc(spec, generation, &request)
             .await
             .expect("EnsureVpc failed");
         let object = ObjectRef {
@@ -556,13 +675,12 @@ impl Run<'_> {
                 let vpc = vpc.unwrap_or_else(|| {
                     panic!("invariant 4: GetVpc does not report {id} after EnsureVpc")
                 });
-                is_ready(&format!("VPC {id}"), &vpc.status).then_some(vpc)
+                is_ready(&format!("VPC {id}"), &vpc.status, generation).then_some(vpc)
             })
             .await;
-        let request = self.request_id();
         let repeated = self
             .provider
-            .ensure_vpc(spec, &request)
+            .ensure_vpc(spec, generation, &request)
             .await
             .expect("repeated EnsureVpc failed");
         assert_eq!(
@@ -573,7 +691,7 @@ impl Run<'_> {
             repeated, ready,
             "invariant 1: repeating EnsureVpc for the converged {id} changed it"
         );
-        let listed = self.provider.list_vpcs().await.expect("ListVpcs failed");
+        let listed = self.all_vpcs().await;
         assert!(
             listed.contains(&ready),
             "ListVpcs does not report {ready:?}"
@@ -581,14 +699,15 @@ impl Run<'_> {
         ready
     }
 
-    // Ensures the segment and waits until it is ready, then checks its prefixes. Get, List and a
-    // repeat of the call must all report the same segment.
+    // Ensures the segment at a new generation and waits until it is ready at it, then checks its
+    // prefixes. Get, List and a repeat of the call must all report the same segment.
     async fn ensure_segment(&mut self, spec: &SegmentSpec) -> Segment {
         let id = &spec.nico_segment_id;
-        let request = self.request_id();
+        let generation = self.next_generation();
+        let request = request_id(id, generation);
         let first = self
             .provider
-            .ensure_segment(spec, &request)
+            .ensure_segment(spec, generation, &request)
             .await
             .expect("EnsureSegment failed");
         let object = ObjectRef {
@@ -605,13 +724,12 @@ impl Run<'_> {
                 let segment = segment.unwrap_or_else(|| {
                     panic!("invariant 4: GetSegment does not report {id} after EnsureSegment")
                 });
-                is_ready(&format!("segment {id}"), &segment.status).then_some(segment)
+                is_ready(&format!("segment {id}"), &segment.status, generation).then_some(segment)
             })
             .await;
-        let request = self.request_id();
         let repeated = self
             .provider
-            .ensure_segment(spec, &request)
+            .ensure_segment(spec, generation, &request)
             .await
             .expect("repeated EnsureSegment failed");
         assert_eq!(
@@ -622,11 +740,7 @@ impl Run<'_> {
             repeated, ready,
             "invariant 1: repeating EnsureSegment for the converged {id} changed it"
         );
-        let listed = self
-            .provider
-            .list_segments(Some(&spec.nico_vpc_id))
-            .await
-            .expect("ListSegments failed");
+        let listed = self.all_segments(Some(&spec.nico_vpc_id)).await;
         assert!(
             listed.contains(&ready),
             "ListSegments for {} does not report {ready:?}",
@@ -666,9 +780,10 @@ impl Run<'_> {
         ready
     }
 
-    // Ensures the endpoint and waits until it is ready, checking its allocations, that a repeat
-    // returns the same ones, that removed attachments are gone before added ones are ready, and
-    // that Get, List and a repeat of the call all report the same endpoint.
+    // Ensures the endpoint at a new generation and waits until it is ready at it, checking its
+    // allocations, that a repeat returns the same ones, that removed attachments are gone before
+    // added ones are ready, and that Get, List and a repeat of the call all report the same
+    // endpoint.
     async fn ensure_endpoint(&mut self, spec: &EndpointSpec) -> Endpoint {
         let id = spec.nico_endpoint_id.as_str();
         let object = reference(id);
@@ -690,17 +805,17 @@ impl Run<'_> {
         let removed: Vec<&str> = held.difference(&wanted).copied().collect();
         let added: BTreeSet<&str> = wanted.difference(&held).copied().collect();
 
-        let request = self.request_id();
+        let generation = self.next_generation();
+        let request = request_id(id, generation);
         let first = self
             .provider
-            .ensure_endpoint(spec, &request)
+            .ensure_endpoint(spec, generation, &request)
             .await
             .expect("EnsureEndpoint failed");
         self.check_allocations(spec, &first);
-        let request = self.request_id();
         let retried = self
             .provider
-            .ensure_endpoint(spec, &request)
+            .ensure_endpoint(spec, generation, &request)
             .await
             .expect("repeated EnsureEndpoint failed");
         assert_eq!(
@@ -732,7 +847,8 @@ impl Run<'_> {
                         );
                     }
                 }
-                is_ready(&format!("endpoint {id}"), &endpoint.status).then_some(endpoint)
+                is_ready(&format!("endpoint {id}"), &endpoint.status, generation)
+                    .then_some(endpoint)
             })
             .await;
         assert_eq!(
@@ -740,10 +856,9 @@ impl Run<'_> {
             holdings(&first),
             "invariant 5: the allocations of {id} changed while it was realized"
         );
-        let request = self.request_id();
         let repeated = self
             .provider
-            .ensure_endpoint(spec, &request)
+            .ensure_endpoint(spec, generation, &request)
             .await
             .expect("repeated EnsureEndpoint failed");
         assert_eq!(
@@ -762,11 +877,7 @@ impl Run<'_> {
                 "ListEndpoints for {segment} does not report {id}"
             );
         }
-        let listed = self
-            .provider
-            .list_endpoints(None)
-            .await
-            .expect("ListEndpoints failed");
+        let listed = self.all_endpoints(None).await;
         assert!(
             listed.contains(&ready),
             "ListEndpoints does not report {ready:?}"
@@ -879,14 +990,31 @@ impl Run<'_> {
 
     // Whether ListEndpoints for `segment` reports the endpoint `id`.
     async fn lists(&self, segment: &str, id: &str) -> bool {
-        let endpoints = self
-            .provider
-            .list_endpoints(Some(segment))
-            .await
-            .expect("ListEndpoints failed");
+        let endpoints = self.all_endpoints(Some(segment)).await;
         endpoints
             .iter()
             .any(|endpoint| endpoint.nico_endpoint_id == id)
+    }
+
+    async fn all_vpcs(&self) -> Vec<Vpc> {
+        all_pages("ListVpcs", async |token| {
+            self.provider.list_vpcs(token).await
+        })
+        .await
+    }
+
+    async fn all_segments(&self, nico_vpc_id: Option<&str>) -> Vec<Segment> {
+        all_pages("ListSegments", async |token| {
+            self.provider.list_segments(nico_vpc_id, token).await
+        })
+        .await
+    }
+
+    async fn all_endpoints(&self, nico_segment_id: Option<&str>) -> Vec<Endpoint> {
+        all_pages("ListEndpoints", async |token| {
+            self.provider.list_endpoints(nico_segment_id, token).await
+        })
+        .await
     }
 
     // Polls until `poll` returns a value, at most for the fixture's ready timeout. The timeout
@@ -909,9 +1037,48 @@ impl Run<'_> {
         })
     }
 
-    fn request_id(&mut self) -> String {
-        self.requests += 1;
-        format!("conformance-{}", self.requests)
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+}
+
+// Every page of a listing. A provider that hands out the same page token twice would never
+// finish, so that fails the suite.
+async fn all_pages<T>(
+    call: &str,
+    mut list: impl AsyncFnMut(Option<&str>) -> Result<Page<T>, NetworkProviderError>,
+) -> Vec<T> {
+    let mut items = Vec::new();
+    let mut tokens = BTreeSet::new();
+    let mut token = None;
+    loop {
+        let page = list(token.as_deref())
+            .await
+            .unwrap_or_else(|error| panic!("{call} failed: {error}"));
+        items.extend(page.items);
+        let Some(next) = page.next_page_token else {
+            return items;
+        };
+        assert!(
+            tokens.insert(next.clone()),
+            "{call} returned the page token {next} twice"
+        );
+        token = Some(next);
+    }
+}
+
+// The request id NICo sends with a call: the object's id and the call's generation.
+fn request_id(id: &str, generation: u64) -> String {
+    format!("{id}:{generation}")
+}
+
+fn vpc(id: &str) -> VpcSpec {
+    VpcSpec {
+        nico_vpc_id: id.to_owned(),
+        tenant: "conformance".to_owned(),
+        name: id.to_owned(),
+        import_from: BTreeSet::new(),
     }
 }
 
@@ -952,15 +1119,21 @@ fn holdings(endpoint: &Endpoint) -> BTreeMap<&str, Holding<'_>> {
         .collect()
 }
 
-// Whether the object is realized. The suite's objects are all realizable, so ERROR fails it.
-fn is_ready(what: &str, status: &ObjectStatus) -> bool {
+// Whether the object is realized at `generation`, the newest the suite sent for it. The suite's
+// objects are all realizable, so ERROR fails it.
+fn is_ready(what: &str, status: &ObjectStatus, generation: u64) -> bool {
     assert_ne!(
         status.state,
         State::Error,
         "the provider gave up on {what}: {}",
         status.message
     );
-    status.state == State::Ready
+    assert!(
+        status.observed_generation <= generation,
+        "invariant 4: {what} reports generation {} realized, but the newest sent is {generation}",
+        status.observed_generation
+    );
+    status.state == State::Ready && status.observed_generation == generation
 }
 
 #[track_caller]
@@ -984,10 +1157,10 @@ mod tests {
     use crate::{Attachment, InMemoryConfig, InMemoryNetworkProvider, SegmentPrefix};
 
     #[tokio::test(start_paused = true)]
-    #[should_panic(expected = "contract version 0.1 is not compatible")]
-    async fn a_version_without_a_patch_fails() {
+    #[should_panic(expected = "contract version 2.0.0 is not compatible")]
+    async fn another_major_version_fails() {
         let mut config = InMemoryConfig::new("192.0.2.0/24".parse().expect("valid pool"), None);
-        config.capabilities.contract_version = "0.1".to_owned();
+        config.capabilities.contract_version = "2.0.0".to_owned();
         verify_provider(&InMemoryNetworkProvider::new(config), &Fixture::default()).await;
     }
 
@@ -1003,13 +1176,15 @@ mod tests {
         let fixture = Fixture::default();
         let ready = ObjectStatus {
             state: State::Ready,
+            observed_generation: 1,
             message: String::new(),
         };
         let run = Run {
             provider: &provider,
             fixture: &fixture,
             capabilities: Capabilities::default(),
-            requests: 0,
+            stale: 0,
+            generation: 1,
             segments: vec![Segment {
                 nico_segment_id: SEGMENTS[0].to_owned(),
                 nico_vpc_id: VPCS[0].to_owned(),
@@ -1067,7 +1242,8 @@ mod tests {
             provider: &provider,
             fixture: &fixture,
             capabilities: Capabilities::default(),
-            requests: 0,
+            stale: 0,
+            generation: 0,
             segments: Vec::new(),
         };
         run.wait("endpoint conformance-endpoint-1 to be ready", async || {

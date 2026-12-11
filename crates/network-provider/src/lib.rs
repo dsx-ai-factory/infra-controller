@@ -29,7 +29,11 @@ pub use in_memory::{Action, CabledInterface, Change, InMemoryConfig, InMemoryNet
 /// The calls NICo makes on a network provider, one per RPC of `network_provider.v1alpha1`, whose
 /// protobuf documents the invariants every implementation keeps.
 ///
-/// Mutating calls take the NICo request id that the provider records on its downstream changes.
+/// An implementation calls the provider as one client identity, the one it authenticates with, and
+/// sees only the objects that identity created. Mutating calls take the object's generation and
+/// the NICo request id, `<nico id>:<generation>`, that the provider records on its downstream
+/// changes. A call older than one the provider already accepted for the object is refused with
+/// [`NetworkProviderError::Aborted`], also after the object is deleted.
 #[async_trait]
 pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
     /// Returns the contract version, the adapter identity and the declared capabilities.
@@ -39,6 +43,7 @@ pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
     async fn ensure_vpc(
         &self,
         vpc: &VpcSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Vpc, NetworkProviderError>;
 
@@ -47,14 +52,16 @@ pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
     async fn delete_vpc(
         &self,
         vpc: &ObjectRef,
+        generation: u64,
         request_id: &str,
     ) -> Result<(), NetworkProviderError>;
 
     /// Returns the VPC as realized, or `None` when the provider has no such VPC.
     async fn get_vpc(&self, vpc: &ObjectRef) -> Result<Option<Vpc>, NetworkProviderError>;
 
-    /// Lists the VPCs the provider owns.
-    async fn list_vpcs(&self) -> Result<Vec<Vpc>, NetworkProviderError>;
+    /// Lists the VPCs a page at a time. `page_token` is the previous page's `next_page_token`, or
+    /// `None` for the first page.
+    async fn list_vpcs(&self, page_token: Option<&str>) -> Result<Page<Vpc>, NetworkProviderError>;
 
     /// Creates the segment or converges it to `segment`. The provider chooses the segment's
     /// prefixes and gateways and reports them once the segment is realized. Only `dhcp_relay` and
@@ -63,6 +70,7 @@ pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
     async fn ensure_segment(
         &self,
         segment: &SegmentSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Segment, NetworkProviderError>;
 
@@ -71,6 +79,7 @@ pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
     async fn delete_segment(
         &self,
         segment: &ObjectRef,
+        generation: u64,
         request_id: &str,
     ) -> Result<(), NetworkProviderError>;
 
@@ -80,25 +89,28 @@ pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
         segment: &ObjectRef,
     ) -> Result<Option<Segment>, NetworkProviderError>;
 
-    /// Lists the segments, or only those of the VPC `nico_vpc_id`.
+    /// Lists the segments, or only those of the VPC `nico_vpc_id`, a page at a time.
     async fn list_segments(
         &self,
         nico_vpc_id: Option<&str>,
-    ) -> Result<Vec<Segment>, NetworkProviderError>;
+        page_token: Option<&str>,
+    ) -> Result<Page<Segment>, NetworkProviderError>;
 
     /// Converges the endpoint's attachments to `endpoint` and returns the allocations of each. An
     /// empty attachment list isolates the endpoint and is never refused.
     async fn ensure_endpoint(
         &self,
         endpoint: &EndpointSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Endpoint, NetworkProviderError>;
 
-    /// Isolates the endpoint, releases its allocations and forgets it. Deleting an endpoint that
-    /// does not exist succeeds.
+    /// Isolates the endpoint, releases its allocations and forgets it, apart from its generation.
+    /// Deleting an endpoint that does not exist succeeds.
     async fn delete_endpoint(
         &self,
         endpoint: &ObjectRef,
+        generation: u64,
         request_id: &str,
     ) -> Result<(), NetworkProviderError>;
 
@@ -108,11 +120,22 @@ pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
         endpoint: &ObjectRef,
     ) -> Result<Option<Endpoint>, NetworkProviderError>;
 
-    /// Lists the endpoints, or only those attached to the segment `nico_segment_id`.
+    /// Lists the endpoints, or only those attached to the segment `nico_segment_id`, a page at a
+    /// time.
     async fn list_endpoints(
         &self,
         nico_segment_id: Option<&str>,
-    ) -> Result<Vec<Endpoint>, NetworkProviderError>;
+        page_token: Option<&str>,
+    ) -> Result<Page<Endpoint>, NetworkProviderError>;
+}
+
+/// One page of a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    /// The objects on the page.
+    pub items: Vec<T>,
+    /// Passed back to get the next page, or `None` on the last one.
+    pub next_page_token: Option<String>,
 }
 
 /// A failed provider call, by the status code the contract gives it.
@@ -128,9 +151,13 @@ pub enum NetworkProviderError {
     /// children (`FAILED_PRECONDITION`).
     #[error("failed precondition: {0}")]
     FailedPrecondition(String),
-    /// The intent is malformed (`INVALID_ARGUMENT`).
+    /// The intent is malformed or changes a fixed field (`INVALID_ARGUMENT`).
     #[error("invalid intent: {0}")]
     Invalid(String),
+    /// The call's generation is older than one the provider already accepted for the object
+    /// (`ABORTED`). NICo drops the call, since something newer is in place.
+    #[error("superseded: {0}")]
+    Aborted(String),
     /// NICo's identity is not allowed (`PERMISSION_DENIED`).
     #[error("permission denied: {0}")]
     PermissionDenied(String),
@@ -150,6 +177,7 @@ impl From<NetworkProviderError> for Status {
             NetworkProviderError::NotFound(message) => Self::not_found(message),
             NetworkProviderError::FailedPrecondition(message) => Self::failed_precondition(message),
             NetworkProviderError::Invalid(message) => Self::invalid_argument(message),
+            NetworkProviderError::Aborted(message) => Self::aborted(message),
             NetworkProviderError::PermissionDenied(message) => Self::permission_denied(message),
             NetworkProviderError::Exhausted(message) => Self::resource_exhausted(message),
             NetworkProviderError::Unavailable(message) => Self::unavailable(message),
@@ -161,7 +189,8 @@ impl From<NetworkProviderError> for Status {
 /// [`NetworkProviderError::Unsupported`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capabilities {
-    /// Semantic version of the contract the provider implements.
+    /// Semantic version of the contract the provider implements. NICo won't talk to a provider on
+    /// a different major version.
     pub contract_version: String,
     /// Adapter identity, for status pages and logs.
     pub adapter: String,
@@ -210,6 +239,9 @@ pub enum State {
 pub struct ObjectStatus {
     /// How far the object is realized.
     pub state: State,
+    /// The generation of the spec last realized on the fabric, or 0 before the first one is. With
+    /// [`State::Ready`], every field of that spec is realized.
+    pub observed_generation: u64,
     /// For operators. NICo shows it without interpreting it.
     pub message: String,
 }
@@ -310,6 +342,9 @@ pub struct HostRef {
 pub struct InterfaceRef {
     /// The interface's name in NICo's host inventory, stable across reboots and reinstalls.
     pub name: String,
+    /// The physical interface identifier, the one cabling records use, when the host inventory
+    /// declares one.
+    pub physical_name: Option<String>,
     /// The interface's MAC address.
     pub mac_address: MacAddress,
 }

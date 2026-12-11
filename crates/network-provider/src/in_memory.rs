@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, MutexGuard};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{fmt, mem};
 
@@ -14,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::{
     Allocation, Attachment, AttachmentSpec, Capabilities, Endpoint, EndpointSpec, HostRef,
-    InterfaceRef, NetworkProvider, NetworkProviderError, ObjectRef, ObjectStatus, Segment,
+    InterfaceRef, NetworkProvider, NetworkProviderError, ObjectRef, ObjectStatus, Page, Segment,
     SegmentMode, SegmentPrefix, SegmentSpec, State, Vpc, VpcSpec,
 };
 
@@ -26,9 +27,13 @@ use crate::{
 /// new ones. Segment and delegated prefixes are carved from the configured pools, endpoint
 /// addresses from their segment's prefix, and both go back when the fabric no longer uses them.
 /// Objects are found by NICo id; handles are returned but not checked.
+///
+/// Each value calls the provider as one client identity. [`Self::for_client`] calls the same
+/// fabric as another, which shares the pools but none of the objects.
 #[derive(Debug)]
 pub struct InMemoryNetworkProvider {
-    state: Mutex<ProviderState>,
+    state: Arc<Mutex<ProviderState>>,
+    client: String,
 }
 
 /// How an [`InMemoryNetworkProvider`] behaves.
@@ -43,13 +48,16 @@ pub struct InMemoryConfig {
     /// How long after a change the fabric has it. The change is realized on the first call after
     /// the delay.
     pub realize_delay: Duration,
+    /// The most objects a List call returns.
+    pub page_size: NonZeroUsize,
     /// The host interfaces the provider can map to a switch port, or `None` to map any.
     pub cabling: Option<Vec<CabledInterface>>,
 }
 
 impl InMemoryConfig {
     /// A provider that declares every capability its pools support except overlapping
-    /// addresses, maps any host interface and realizes changes on the next call.
+    /// addresses, maps any host interface, realizes changes on the next call and lists 100
+    /// objects a page.
     pub fn new(ipv4_pool: Ipv4Network, ipv6_pool: Option<Ipv6Network>) -> Self {
         Self {
             capabilities: Capabilities {
@@ -69,6 +77,7 @@ impl InMemoryConfig {
             ipv4_pool,
             ipv6_pool,
             realize_delay: Duration::ZERO,
+            page_size: NonZeroUsize::new(100).expect("100 is not zero"),
             cabling: None,
         }
     }
@@ -121,17 +130,42 @@ pub enum Action {
 
 #[derive(Debug)]
 struct ProviderState {
+    fabric: Fabric,
+    // The objects of each client identity.
+    clients: BTreeMap<String, Objects>,
+}
+
+// What every client identity shares.
+#[derive(Debug)]
+struct Fabric {
     capabilities: Capabilities,
     realize_delay: Duration,
+    page_size: NonZeroUsize,
     cabling: Option<Vec<CabledInterface>>,
     pools: Pools,
     // Endpoint addresses in use, in every segment.
     hosts: BTreeSet<IpAddr>,
+    changes: Vec<Change>,
+    handles: Handles,
+}
+
+// The objects one client identity created.
+#[derive(Debug, Default)]
+struct Objects {
     vpcs: BTreeMap<String, Record<VpcSpec>>,
     segments: BTreeMap<String, SegmentRecord>,
     endpoints: BTreeMap<String, EndpointRecord>,
-    changes: Vec<Change>,
-    handles: Handles,
+    // The newest generation accepted for each object. It stays after the object is gone, so an
+    // older call can't bring it back (invariant 3). NICo never reuses ids, so nothing more of a
+    // deleted object is kept.
+    accepted: BTreeMap<(Kind, String), u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Vpc,
+    Segment,
+    Endpoint,
 }
 
 // An object's intent and how much of it the fabric has.
@@ -141,6 +175,11 @@ struct Record<S> {
     // `None` once deleted. The record goes when the fabric no longer has the object either.
     intent: Option<S>,
     realized: Option<S>,
+    // The generation of `intent`.
+    generation: u64,
+    // The generation of the last intent the fabric had in full. Reported while the fabric is
+    // behind `intent`.
+    observed: u64,
     // The request that last changed `intent`, recorded on the change that realizes it.
     request_id: String,
     // When `intent` last changed, which the realize delay counts from.
@@ -160,6 +199,9 @@ struct SegmentRecord {
 struct EndpointRecord {
     handle: String,
     deleted: bool,
+    generation: u64,
+    // As in `Record`, the generation of the last spec the fabric had in full.
+    observed: u64,
     // The attachments of the spec, in its order.
     attachments: Vec<AttachmentRecord>,
     // Removed attachments the fabric still has.
@@ -196,37 +238,49 @@ enum Family {
 }
 
 impl InMemoryNetworkProvider {
-    /// A provider with an empty fabric.
+    /// A provider with an empty fabric, called as one client identity.
     pub fn new(config: InMemoryConfig) -> Self {
         let supernets = [
             Some(config.ipv4_pool.into()),
             config.ipv6_pool.map(Into::into),
         ];
+        let fabric = Fabric {
+            capabilities: config.capabilities,
+            realize_delay: config.realize_delay,
+            page_size: config.page_size,
+            cabling: config.cabling,
+            pools: Pools {
+                supernets: supernets.into_iter().flatten().collect(),
+                used: BTreeSet::new(),
+            },
+            hosts: BTreeSet::new(),
+            changes: Vec::new(),
+            handles: Handles::default(),
+        };
         Self {
-            state: Mutex::new(ProviderState {
-                capabilities: config.capabilities,
-                realize_delay: config.realize_delay,
-                cabling: config.cabling,
-                pools: Pools {
-                    supernets: supernets.into_iter().flatten().collect(),
-                    used: BTreeSet::new(),
-                },
-                hosts: BTreeSet::new(),
-                vpcs: BTreeMap::new(),
-                segments: BTreeMap::new(),
-                endpoints: BTreeMap::new(),
-                changes: Vec::new(),
-                handles: Handles::default(),
-            }),
+            state: Arc::new(Mutex::new(ProviderState {
+                fabric,
+                clients: BTreeMap::new(),
+            })),
+            client: String::new(),
         }
     }
 
-    /// Every change made to the fabric so far, oldest first. A real provider's downstream writes
-    /// are not visible through the contract, so tests read them here.
+    /// The same fabric, called as the client identity `client`. It sees and changes only the
+    /// objects it created itself (invariant 2), as two NICo sites sharing one agent do.
+    pub fn for_client(&self, client: &str) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            client: client.to_owned(),
+        }
+    }
+
+    /// Every change made to the fabric so far, by any client, oldest first. A real provider's
+    /// downstream writes are not visible through the contract, so tests read them here.
     pub fn changes(&self) -> Vec<Change> {
         let mut state = self.state();
         state.realize();
-        state.changes.clone()
+        state.fabric.changes.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, ProviderState> {
@@ -238,13 +292,44 @@ impl InMemoryNetworkProvider {
     // Every call goes through here, so each one sees the changes whose delay has passed.
     fn call<T>(
         &self,
-        apply: impl FnOnce(&mut ProviderState) -> Result<T, NetworkProviderError>,
+        apply: impl FnOnce(&mut Objects, &mut Fabric) -> Result<T, NetworkProviderError>,
     ) -> Result<T, NetworkProviderError> {
         let mut state = self.state();
         state.realize();
-        let result = apply(&mut state)?;
-        state.forget_removed();
+        let ProviderState { fabric, clients } = &mut *state;
+        let objects = clients.entry(self.client.clone()).or_default();
+        let result = apply(objects, fabric)?;
+        objects.forget_removed(&mut fabric.pools);
         Ok(result)
+    }
+
+    // A call that changes the object `id`. It is refused when a newer generation was already
+    // accepted for the object, and its own generation counts once it succeeds (invariant 3).
+    fn mutate<T>(
+        &self,
+        kind: Kind,
+        id: &str,
+        generation: u64,
+        apply: impl FnOnce(&mut Objects, &mut Fabric) -> Result<T, NetworkProviderError>,
+    ) -> Result<T, NetworkProviderError> {
+        self.call(|objects, fabric| {
+            if generation == 0 {
+                return Err(NetworkProviderError::Invalid(format!(
+                    "generation 0 of {id}; generations start at 1"
+                )));
+            }
+            let key = (kind, id.to_owned());
+            if let Some(&accepted) = objects.accepted.get(&key)
+                && generation < accepted
+            {
+                return Err(NetworkProviderError::Aborted(format!(
+                    "generation {generation} of {id} is older than the accepted {accepted}"
+                )));
+            }
+            let result = apply(objects, fabric)?;
+            objects.accepted.insert(key, generation);
+            Ok(result)
+        })
     }
 }
 
@@ -252,7 +337,15 @@ impl ProviderState {
     // Brings the fabric to the recorded intent, for changes whose delay has passed.
     fn realize(&mut self) {
         let now = Instant::now();
-        let delay = self.realize_delay;
+        for objects in self.clients.values_mut() {
+            objects.realize(&mut self.fabric, now);
+        }
+    }
+}
+
+impl Objects {
+    fn realize(&mut self, fabric: &mut Fabric, now: Instant) {
+        let delay = fabric.realize_delay;
         let due = |changed: Instant| changed + delay <= now;
 
         for (id, vpc) in &mut self.vpcs {
@@ -261,7 +354,7 @@ impl ProviderState {
                     Some(_) => Action::ApplyVpc(id.clone()),
                     None => Action::RemoveVpc(id.clone()),
                 };
-                self.changes.push(vpc.change(action));
+                fabric.changes.push(vpc.change(action));
                 vpc.realized = vpc.intent.clone();
             }
         }
@@ -280,7 +373,7 @@ impl ProviderState {
                     Some(_) => Action::ApplySegment(id.clone()),
                     None => Action::RemoveSegment(id.clone()),
                 };
-                self.changes.push(record.change(action));
+                fabric.changes.push(record.change(action));
                 record.realized = record.intent.clone();
             }
         }
@@ -292,7 +385,7 @@ impl ProviderState {
             // Removals go first (invariant 6), so the endpoint never reaches an old segment and a
             // new one at once.
             for attachment in endpoint.removing.drain(..) {
-                self.changes.push(Change {
+                fabric.changes.push(Change {
                     request_id: attachment.request_id.clone(),
                     action: Action::Detach {
                         endpoint: id.clone(),
@@ -307,7 +400,7 @@ impl ProviderState {
                     .get(&attachment.spec.nico_segment_id)
                     .is_some_and(|segment| segment.record.realized.is_some());
                 if !attachment.realized && segment_realized {
-                    self.changes.push(Change {
+                    fabric.changes.push(Change {
                         request_id: attachment.request_id.clone(),
                         action: Action::Attach {
                             endpoint: id.clone(),
@@ -319,20 +412,21 @@ impl ProviderState {
             }
         }
         for attachment in released {
-            self.release(attachment);
+            self.release(fabric, attachment);
         }
-        self.forget_removed();
+        self.forget_removed(&mut fabric.pools);
     }
 
-    // Drops objects that are neither intended nor on the fabric, releasing their prefixes.
-    fn forget_removed(&mut self) {
+    // Drops objects that are neither intended nor on the fabric, releasing their prefixes. Their
+    // generations stay in `accepted`.
+    fn forget_removed(&mut self, pools: &mut Pools) {
         self.vpcs.retain(|_, vpc| !vpc.is_gone());
         for (_, segment) in self
             .segments
             .extract_if(.., |_, segment| segment.record.is_gone())
         {
             for prefix in segment.prefixes {
-                self.pools.release(prefix.prefix);
+                pools.release(prefix.prefix);
             }
         }
         self.endpoints
@@ -341,22 +435,29 @@ impl ProviderState {
 
     fn ensure_vpc(
         &mut self,
+        fabric: &mut Fabric,
         spec: &VpcSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Vpc, NetworkProviderError> {
         require("nico_vpc_id", &spec.nico_vpc_id)?;
-        if !spec.import_from.is_empty() && !self.capabilities.peering {
+        if !spec.import_from.is_empty() && !fabric.capabilities.peering {
             return Err(NetworkProviderError::Unsupported("peering".to_owned()));
         }
         let vpc = self
             .vpcs
             .entry(spec.nico_vpc_id.clone())
-            .or_insert_with(|| Record::new(self.handles.next("vpc")));
-        vpc.set(Some(spec.clone()), request_id);
+            .or_insert_with(|| Record::new(fabric.handles.next("vpc")));
+        vpc.set(Some(spec.clone()), generation, request_id);
         Ok(vpc.vpc(&spec.nico_vpc_id))
     }
 
-    fn delete_vpc(&mut self, id: &str, request_id: &str) -> Result<(), NetworkProviderError> {
+    fn delete_vpc(
+        &mut self,
+        id: &str,
+        generation: u64,
+        request_id: &str,
+    ) -> Result<(), NetworkProviderError> {
         if self
             .segments
             .values()
@@ -367,25 +468,28 @@ impl ProviderState {
             )));
         }
         if let Some(vpc) = self.vpcs.get_mut(id) {
-            vpc.set(None, request_id);
+            vpc.set(None, generation, request_id);
         }
         Ok(())
     }
 
     fn ensure_segment(
         &mut self,
+        fabric: &mut Fabric,
         spec: &SegmentSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Segment, NetworkProviderError> {
         require("nico_segment_id", &spec.nico_segment_id)?;
+        let capabilities = &fabric.capabilities;
         let (mode_declared, mode) = match spec.mode {
-            SegmentMode::Bridged => (self.capabilities.bridged_segments, "bridged_segments"),
-            SegmentMode::Routed => (self.capabilities.routed_segments, "routed_segments"),
+            SegmentMode::Bridged => (capabilities.bridged_segments, "bridged_segments"),
+            SegmentMode::Routed => (capabilities.routed_segments, "routed_segments"),
         };
         if !mode_declared {
             return Err(NetworkProviderError::Unsupported(mode.to_owned()));
         }
-        if !spec.dhcp_relay.is_empty() && !self.capabilities.dhcp_relay {
+        if !spec.dhcp_relay.is_empty() && !capabilities.dhcp_relay {
             return Err(NetworkProviderError::Unsupported("dhcp_relay".to_owned()));
         }
         let families: Vec<(Family, u8)> = [
@@ -394,7 +498,12 @@ impl ProviderState {
         ]
         .into_iter()
         .filter(|&(_, wanted, _)| wanted)
-        .map(|(family, _, length)| (family, length.unwrap_or(family.default_length(&self.pools))))
+        .map(|(family, _, length)| {
+            (
+                family,
+                length.unwrap_or(family.default_length(&fabric.pools)),
+            )
+        })
         .collect();
         if families.is_empty() {
             return Err(NetworkProviderError::Invalid(
@@ -402,7 +511,7 @@ impl ProviderState {
             ));
         }
         for &(family, length) in &families {
-            if !family.declared(&self.capabilities) {
+            if !family.declared(capabilities) {
                 return Err(NetworkProviderError::Unsupported(family.to_string()));
             }
             // The first host address is the gateway, and an endpoint needs another one.
@@ -434,27 +543,29 @@ impl ProviderState {
                     spec.nico_segment_id
                 )));
             }
-            segment.record.set(Some(spec.clone()), request_id);
+            segment
+                .record
+                .set(Some(spec.clone()), generation, request_id);
             return Ok(segment.segment(&spec.nico_segment_id));
         }
 
         let mut prefixes = Vec::new();
         for (family, length) in families {
-            match self.pools.carve(family, length) {
+            match fabric.pools.carve(family, length) {
                 Ok(prefix) => prefixes.push(SegmentPrefix {
                     prefix,
                     gateway: first_host(prefix),
                 }),
                 Err(error) => {
                     for prefix in prefixes {
-                        self.pools.release(prefix.prefix);
+                        fabric.pools.release(prefix.prefix);
                     }
                     return Err(error);
                 }
             }
         }
-        let mut record = Record::new(self.handles.next("segment"));
-        record.set(Some(spec.clone()), request_id);
+        let mut record = Record::new(fabric.handles.next("segment"));
+        record.set(Some(spec.clone()), generation, request_id);
         let segment = SegmentRecord {
             created: spec.clone(),
             prefixes,
@@ -465,7 +576,12 @@ impl ProviderState {
         Ok(view)
     }
 
-    fn delete_segment(&mut self, id: &str, request_id: &str) -> Result<(), NetworkProviderError> {
+    fn delete_segment(
+        &mut self,
+        id: &str,
+        generation: u64,
+        request_id: &str,
+    ) -> Result<(), NetworkProviderError> {
         if self
             .endpoints
             .values()
@@ -476,18 +592,20 @@ impl ProviderState {
             )));
         }
         if let Some(segment) = self.segments.get_mut(id) {
-            segment.record.set(None, request_id);
+            segment.record.set(None, generation, request_id);
         }
         Ok(())
     }
 
     fn ensure_endpoint(
         &mut self,
+        fabric: &mut Fabric,
         spec: &EndpointSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Endpoint, NetworkProviderError> {
         require("nico_endpoint_id", &spec.nico_endpoint_id)?;
-        self.check_attachments(spec)?;
+        self.check_attachments(fabric, spec)?;
         let id = &spec.nico_endpoint_id;
 
         // An attachment the endpoint holds, or one whose removal has not taken effect, is kept
@@ -535,10 +653,10 @@ impl ProviderState {
             .copied()
             .collect();
         for address in &freed_addresses {
-            self.hosts.remove(address);
+            fabric.hosts.remove(address);
         }
         for prefix in &freed_prefixes {
-            self.pools.release(*prefix);
+            fabric.pools.release(*prefix);
         }
         let mut added = Vec::new();
         let mut allocated = Ok(());
@@ -551,17 +669,17 @@ impl ProviderState {
                 addresses: Vec::new(),
                 delegated_prefixes: Vec::new(),
             };
-            allocated = self.allocate(&mut attachment, &mut vlans);
+            allocated = self.allocate(fabric, &mut attachment, &mut vlans);
             added.push(attachment);
             if allocated.is_err() {
                 break;
             }
         }
-        self.hosts.extend(freed_addresses);
-        self.pools.used.extend(freed_prefixes);
+        fabric.hosts.extend(freed_addresses);
+        fabric.pools.used.extend(freed_prefixes);
         if let Err(error) = allocated {
             for attachment in added {
-                self.release(attachment);
+                self.release(fabric, attachment);
             }
             return Err(error);
         }
@@ -570,12 +688,15 @@ impl ProviderState {
             .endpoints
             .entry(id.clone())
             .or_insert_with(|| EndpointRecord {
-                handle: self.handles.next("endpoint"),
+                handle: fabric.handles.next("endpoint"),
                 deleted: false,
+                generation: 0,
+                observed: 0,
                 attachments: Vec::new(),
                 removing: Vec::new(),
                 changed: Instant::now(),
             });
+        endpoint.advance(generation);
         let wanted = |attachment: &AttachmentRecord| spec.attachments.contains(&attachment.spec);
         let (kept, dropped): (Vec<_>, Vec<_>) = mem::take(&mut endpoint.attachments)
             .into_iter()
@@ -598,13 +719,17 @@ impl ProviderState {
         endpoint.attachments = attachments;
         let view = endpoint.endpoint(id);
         for attachment in released {
-            self.release(attachment);
+            self.release(fabric, attachment);
         }
         Ok(view)
     }
 
-    fn check_attachments(&self, spec: &EndpointSpec) -> Result<(), NetworkProviderError> {
-        let capabilities = &self.capabilities;
+    fn check_attachments(
+        &self,
+        fabric: &Fabric,
+        spec: &EndpointSpec,
+    ) -> Result<(), NetworkProviderError> {
+        let capabilities = &fabric.capabilities;
         let mut segments = BTreeSet::new();
         for attachment in &spec.attachments {
             let segment = &attachment.nico_segment_id;
@@ -654,7 +779,7 @@ impl ProviderState {
         if spec.attachments.is_empty() {
             return Ok(());
         }
-        let cabled = self.cabling.as_ref().is_none_or(|cabling| {
+        let cabled = fabric.cabling.as_ref().is_none_or(|cabling| {
             cabling
                 .iter()
                 .any(|cabled| cabled.matches(&spec.host, &spec.interface))
@@ -671,7 +796,8 @@ impl ProviderState {
     // Allocates the attachment's VLAN tag, an address in each prefix of its segment and its
     // delegated prefixes. On failure the caller releases what was allocated.
     fn allocate(
-        &mut self,
+        &self,
+        fabric: &mut Fabric,
         attachment: &mut AttachmentRecord,
         vlans: &mut BTreeSet<u16>,
     ) -> Result<(), NetworkProviderError> {
@@ -696,26 +822,26 @@ impl ProviderState {
                 .iter()
                 .skip(2)
                 .filter(|address| Some(*address) != broadcast)
-                .find(|address| !self.hosts.contains(address))
+                .find(|address| !fabric.hosts.contains(address))
                 .ok_or_else(|| {
                     NetworkProviderError::Exhausted(format!(
                         "no free address left in {} of segment {}",
                         prefix.prefix, spec.nico_segment_id
                     ))
                 })?;
-            self.hosts.insert(address);
+            fabric.hosts.insert(address);
             attachment.addresses.push(Allocation {
                 address,
                 prefix_length: prefix.prefix.prefix(),
                 gateway: prefix.gateway,
-                handle: self.handles.next("allocation"),
+                handle: fabric.handles.next("allocation"),
             });
         }
         for (family, length) in delegated(spec) {
             if let Some(length) = length {
                 attachment
                     .delegated_prefixes
-                    .push(self.pools.carve(family, length)?);
+                    .push(fabric.pools.carve(family, length)?);
             }
         }
         Ok(())
@@ -723,7 +849,7 @@ impl ProviderState {
 
     // A replacement can hold what the attachment it replaced did (see ensure_endpoint), so only
     // what no other attachment holds goes back.
-    fn release(&mut self, attachment: AttachmentRecord) {
+    fn release(&self, fabric: &mut Fabric, attachment: AttachmentRecord) {
         let others: Vec<&AttachmentRecord> = self
             .endpoints
             .values()
@@ -735,7 +861,7 @@ impl ProviderState {
                 .flat_map(|other| &other.addresses)
                 .any(|held| held.address == allocation.address);
             if !shared {
-                self.hosts.remove(&allocation.address);
+                fabric.hosts.remove(&allocation.address);
             }
         }
         for prefix in attachment.delegated_prefixes {
@@ -743,15 +869,22 @@ impl ProviderState {
                 .iter()
                 .any(|other| other.delegated_prefixes.contains(&prefix));
             if !shared {
-                self.pools.release(prefix);
+                fabric.pools.release(prefix);
             }
         }
     }
 
-    fn delete_endpoint(&mut self, id: &str, request_id: &str) -> Result<(), NetworkProviderError> {
+    fn delete_endpoint(
+        &mut self,
+        fabric: &mut Fabric,
+        id: &str,
+        generation: u64,
+        request_id: &str,
+    ) -> Result<(), NetworkProviderError> {
         let Some(endpoint) = self.endpoints.get_mut(id) else {
             return Ok(());
         };
+        endpoint.advance(generation);
         let attachments = mem::take(&mut endpoint.attachments);
         // A retried delete must not restart the delay of the detach it is waiting for.
         if !endpoint.deleted {
@@ -759,31 +892,27 @@ impl ProviderState {
         }
         endpoint.deleted = true;
         for attachment in endpoint.remove(attachments, request_id) {
-            self.release(attachment);
+            self.release(fabric, attachment);
         }
         Ok(())
     }
+}
 
-    fn vpcs(&self) -> Vec<Vpc> {
-        self.vpcs.iter().map(|(id, vpc)| vpc.vpc(id)).collect()
-    }
-
-    fn segments(&self, nico_vpc_id: Option<&str>) -> Vec<Segment> {
-        self.segments
-            .iter()
-            .filter(|(_, segment)| nico_vpc_id.is_none_or(|vpc| segment.created.nico_vpc_id == vpc))
-            .map(|(id, segment)| segment.segment(id))
-            .collect()
-    }
-
-    fn endpoints(&self, nico_segment_id: Option<&str>) -> Vec<Endpoint> {
-        self.endpoints
-            .iter()
-            .filter(|(_, endpoint)| {
-                nico_segment_id.is_none_or(|segment| endpoint.attached_to(segment))
-            })
-            .map(|(id, endpoint)| endpoint.endpoint(id))
-            .collect()
+// The page of `objects` after `page_token`. Objects come in NICo id order, and the token is the
+// last id of the previous page, so objects created or deleted between calls don't make the
+// others repeat or go missing.
+fn page<'a, T>(
+    objects: impl Iterator<Item = (&'a str, T)>,
+    page_token: Option<&str>,
+    size: NonZeroUsize,
+) -> Page<T> {
+    let mut rest = objects
+        .filter(|(id, _)| page_token.is_none_or(|token| *id > token))
+        .peekable();
+    let (ids, items): (Vec<&str>, Vec<T>) = rest.by_ref().take(size.get()).unzip();
+    Page {
+        items,
+        next_page_token: rest.peek().and(ids.last()).map(|id| (*id).to_owned()),
     }
 }
 
@@ -796,15 +925,19 @@ fn require(field: &str, value: &str) -> Result<(), NetworkProviderError> {
     Ok(())
 }
 
-fn status(ready: bool) -> ObjectStatus {
-    if ready {
+// An object the fabric has in full is realized at its current generation. One that is behind
+// reports the last generation it was realized at.
+fn status(realized: bool, generation: u64, observed: u64) -> ObjectStatus {
+    if realized {
         ObjectStatus {
             state: State::Ready,
+            observed_generation: generation,
             message: String::new(),
         }
     } else {
         ObjectStatus {
             state: State::Pending,
+            observed_generation: observed,
             message: "waiting for the fabric".to_owned(),
         }
     }
@@ -839,13 +972,20 @@ impl<S: PartialEq> Record<S> {
             handle,
             intent: None,
             realized: None,
+            generation: 0,
+            observed: 0,
             request_id: String::new(),
             changed: Instant::now(),
         }
     }
 
-    // A repeat of the current intent changes nothing, so it adds nothing to realize.
-    fn set(&mut self, intent: Option<S>, request_id: &str) {
+    // A repeat of the current intent changes nothing, so it adds nothing to realize. It still
+    // moves the generation, which the fabric then has at once.
+    fn set(&mut self, intent: Option<S>, generation: u64, request_id: &str) {
+        if self.intent == self.realized {
+            self.observed = self.generation;
+        }
+        self.generation = generation;
         if self.intent != intent {
             self.intent = intent;
             self.request_id = request_id.to_owned();
@@ -865,7 +1005,7 @@ impl<S: PartialEq> Record<S> {
     }
 
     fn status(&self) -> ObjectStatus {
-        status(self.intent == self.realized)
+        status(self.intent == self.realized, self.generation, self.observed)
     }
 }
 
@@ -898,27 +1038,41 @@ impl SegmentRecord {
 
 impl EndpointRecord {
     fn endpoint(&self, id: &str) -> Endpoint {
-        let ready = self.removing.is_empty()
-            && self
-                .attachments
-                .iter()
-                .all(|attachment| attachment.realized);
         Endpoint {
             nico_endpoint_id: id.to_owned(),
             handle: self.handle.clone(),
-            status: status(ready),
+            status: status(self.realized(), self.generation, self.observed),
             attachments: self
                 .attachments
                 .iter()
                 .map(|attachment| Attachment {
                     nico_segment_id: attachment.spec.nico_segment_id.clone(),
-                    status: status(attachment.realized),
+                    // An attachment of the spec is realized at the endpoint's generation once it
+                    // is realized at all, and never was before.
+                    status: status(attachment.realized, self.generation, 0),
                     vlan: attachment.vlan,
                     addresses: attachment.addresses.clone(),
                     delegated_prefixes: attachment.delegated_prefixes.clone(),
                 })
                 .collect(),
         }
+    }
+
+    // Whether the fabric has every attachment of the spec and none of the removed ones.
+    fn realized(&self) -> bool {
+        self.removing.is_empty()
+            && self
+                .attachments
+                .iter()
+                .all(|attachment| attachment.realized)
+    }
+
+    // Moves the endpoint to a new generation, keeping the last one the fabric has in full.
+    fn advance(&mut self, generation: u64) {
+        if self.realized() {
+            self.observed = self.generation;
+        }
+        self.generation = generation;
     }
 
     // Whether the endpoint reaches the segment, or will once its intent is realized.
@@ -1066,60 +1220,84 @@ impl fmt::Display for Family {
 #[async_trait]
 impl NetworkProvider for InMemoryNetworkProvider {
     async fn get_capabilities(&self) -> Result<Capabilities, NetworkProviderError> {
-        self.call(|state| Ok(state.capabilities.clone()))
+        self.call(|_, fabric| Ok(fabric.capabilities.clone()))
     }
 
     async fn ensure_vpc(
         &self,
         vpc: &VpcSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Vpc, NetworkProviderError> {
-        self.call(|state| state.ensure_vpc(vpc, request_id))
+        self.mutate(
+            Kind::Vpc,
+            &vpc.nico_vpc_id,
+            generation,
+            |objects, fabric| objects.ensure_vpc(fabric, vpc, generation, request_id),
+        )
     }
 
     async fn delete_vpc(
         &self,
         vpc: &ObjectRef,
+        generation: u64,
         request_id: &str,
     ) -> Result<(), NetworkProviderError> {
-        self.call(|state| state.delete_vpc(&vpc.nico_id, request_id))
+        self.mutate(Kind::Vpc, &vpc.nico_id, generation, |objects, _| {
+            objects.delete_vpc(&vpc.nico_id, generation, request_id)
+        })
     }
 
     async fn get_vpc(&self, vpc: &ObjectRef) -> Result<Option<Vpc>, NetworkProviderError> {
-        self.call(|state| {
-            Ok(state
+        self.call(|objects, _| {
+            Ok(objects
                 .vpcs
                 .get(&vpc.nico_id)
                 .map(|record| record.vpc(&vpc.nico_id)))
         })
     }
 
-    async fn list_vpcs(&self) -> Result<Vec<Vpc>, NetworkProviderError> {
-        self.call(|state| Ok(state.vpcs()))
+    async fn list_vpcs(&self, page_token: Option<&str>) -> Result<Page<Vpc>, NetworkProviderError> {
+        self.call(|objects, fabric| {
+            let vpcs = objects
+                .vpcs
+                .iter()
+                .map(|(id, vpc)| (id.as_str(), vpc.vpc(id)));
+            Ok(page(vpcs, page_token, fabric.page_size))
+        })
     }
 
     async fn ensure_segment(
         &self,
         segment: &SegmentSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Segment, NetworkProviderError> {
-        self.call(|state| state.ensure_segment(segment, request_id))
+        self.mutate(
+            Kind::Segment,
+            &segment.nico_segment_id,
+            generation,
+            |objects, fabric| objects.ensure_segment(fabric, segment, generation, request_id),
+        )
     }
 
     async fn delete_segment(
         &self,
         segment: &ObjectRef,
+        generation: u64,
         request_id: &str,
     ) -> Result<(), NetworkProviderError> {
-        self.call(|state| state.delete_segment(&segment.nico_id, request_id))
+        self.mutate(Kind::Segment, &segment.nico_id, generation, |objects, _| {
+            objects.delete_segment(&segment.nico_id, generation, request_id)
+        })
     }
 
     async fn get_segment(
         &self,
         segment: &ObjectRef,
     ) -> Result<Option<Segment>, NetworkProviderError> {
-        self.call(|state| {
-            Ok(state
+        self.call(|objects, _| {
+            Ok(objects
                 .segments
                 .get(&segment.nico_id)
                 .map(|record| record.segment(&segment.nico_id)))
@@ -1129,32 +1307,56 @@ impl NetworkProvider for InMemoryNetworkProvider {
     async fn list_segments(
         &self,
         nico_vpc_id: Option<&str>,
-    ) -> Result<Vec<Segment>, NetworkProviderError> {
-        self.call(|state| Ok(state.segments(nico_vpc_id)))
+        page_token: Option<&str>,
+    ) -> Result<Page<Segment>, NetworkProviderError> {
+        self.call(|objects, fabric| {
+            let segments = objects
+                .segments
+                .iter()
+                .filter(|(_, segment)| {
+                    nico_vpc_id.is_none_or(|vpc| segment.created.nico_vpc_id == vpc)
+                })
+                .map(|(id, segment)| (id.as_str(), segment.segment(id)));
+            Ok(page(segments, page_token, fabric.page_size))
+        })
     }
 
     async fn ensure_endpoint(
         &self,
         endpoint: &EndpointSpec,
+        generation: u64,
         request_id: &str,
     ) -> Result<Endpoint, NetworkProviderError> {
-        self.call(|state| state.ensure_endpoint(endpoint, request_id))
+        self.mutate(
+            Kind::Endpoint,
+            &endpoint.nico_endpoint_id,
+            generation,
+            |objects, fabric| objects.ensure_endpoint(fabric, endpoint, generation, request_id),
+        )
     }
 
     async fn delete_endpoint(
         &self,
         endpoint: &ObjectRef,
+        generation: u64,
         request_id: &str,
     ) -> Result<(), NetworkProviderError> {
-        self.call(|state| state.delete_endpoint(&endpoint.nico_id, request_id))
+        self.mutate(
+            Kind::Endpoint,
+            &endpoint.nico_id,
+            generation,
+            |objects, fabric| {
+                objects.delete_endpoint(fabric, &endpoint.nico_id, generation, request_id)
+            },
+        )
     }
 
     async fn get_endpoint(
         &self,
         endpoint: &ObjectRef,
     ) -> Result<Option<Endpoint>, NetworkProviderError> {
-        self.call(|state| {
-            Ok(state
+        self.call(|objects, _| {
+            Ok(objects
                 .endpoints
                 .get(&endpoint.nico_id)
                 .map(|record| record.endpoint(&endpoint.nico_id)))
@@ -1164,8 +1366,18 @@ impl NetworkProvider for InMemoryNetworkProvider {
     async fn list_endpoints(
         &self,
         nico_segment_id: Option<&str>,
-    ) -> Result<Vec<Endpoint>, NetworkProviderError> {
-        self.call(|state| Ok(state.endpoints(nico_segment_id)))
+        page_token: Option<&str>,
+    ) -> Result<Page<Endpoint>, NetworkProviderError> {
+        self.call(|objects, fabric| {
+            let endpoints = objects
+                .endpoints
+                .iter()
+                .filter(|(_, endpoint)| {
+                    nico_segment_id.is_none_or(|segment| endpoint.attached_to(segment))
+                })
+                .map(|(id, endpoint)| (id.as_str(), endpoint.endpoint(id)));
+            Ok(page(endpoints, page_token, fabric.page_size))
+        })
     }
 }
 
@@ -1177,9 +1389,11 @@ mod tests {
     use crate::conformance::{Fixture, verify_provider};
 
     // Pools with room for the conformance suite's two /28 segments and two /28s to delegate, so
-    // an attachment that is never released runs out. Only the fixture's interfaces are cabled.
+    // an attachment that is never released runs out. One object a page, so the suite's listings
+    // span pages. Only the fixture's interfaces are cabled.
     fn conformance_config(fixture: &Fixture) -> InMemoryConfig {
         InMemoryConfig {
+            page_size: NonZeroUsize::MIN,
             cabling: Some(
                 fixture
                     .interfaces
@@ -1236,6 +1450,7 @@ mod tests {
             },
             interface: InterfaceRef {
                 name: "eth0".to_owned(),
+                physical_name: None,
                 mac_address: MacAddress::new([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]),
             },
             attachments: segments
@@ -1290,37 +1505,37 @@ mod tests {
         verify_provider(&provider, &fixture).await;
     }
 
-    // Invariants 1 and 7: each change carries the request that caused it, and a repeat of a
-    // converged call changes nothing.
+    // Invariants 1 and 7: each change carries the request that caused it, and a converged call
+    // changes nothing, even at a new generation.
     #[tokio::test]
-    async fn changes_carry_their_request_and_converged_repeats_change_nothing() {
+    async fn changes_carry_their_request_and_converged_calls_change_nothing() {
         let provider = provider(Duration::ZERO);
-        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider.ensure_vpc(&vpc(), 1, "vpc:1").await.unwrap();
         provider
-            .ensure_segment(&segment("s1"), "create-segment")
+            .ensure_segment(&segment("s1"), 1, "s1:1")
             .await
             .unwrap();
         provider
-            .ensure_endpoint(&endpoint(&["s1"]), "attach")
+            .ensure_endpoint(&endpoint(&["s1"]), 1, "endpoint:1")
             .await
             .unwrap();
         let changes = provider.changes();
         assert_eq!(
             changes,
             [
-                change("create-vpc", Action::ApplyVpc("vpc".to_owned())),
-                change("create-segment", Action::ApplySegment("s1".to_owned())),
-                change("attach", attach("s1")),
+                change("vpc:1", Action::ApplyVpc("vpc".to_owned())),
+                change("s1:1", Action::ApplySegment("s1".to_owned())),
+                change("endpoint:1", attach("s1")),
             ]
         );
 
-        provider.ensure_vpc(&vpc(), "repeat-vpc").await.unwrap();
+        provider.ensure_vpc(&vpc(), 2, "vpc:2").await.unwrap();
         provider
-            .ensure_segment(&segment("s1"), "repeat-segment")
+            .ensure_segment(&segment("s1"), 2, "s1:2")
             .await
             .unwrap();
         provider
-            .ensure_endpoint(&endpoint(&["s1"]), "repeat-attach")
+            .ensure_endpoint(&endpoint(&["s1"]), 2, "endpoint:2")
             .await
             .unwrap();
         assert_eq!(provider.changes(), changes);
@@ -1330,16 +1545,19 @@ mod tests {
     #[tokio::test]
     async fn moving_an_endpoint_detaches_before_it_attaches() {
         let provider = provider(Duration::ZERO);
-        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider.ensure_vpc(&vpc(), 1, "vpc:1").await.unwrap();
         for id in ["s1", "s2"] {
-            provider.ensure_segment(&segment(id), id).await.unwrap();
+            provider
+                .ensure_segment(&segment(id), 1, &format!("{id}:1"))
+                .await
+                .unwrap();
         }
         provider
-            .ensure_endpoint(&endpoint(&["s1"]), "attach")
+            .ensure_endpoint(&endpoint(&["s1"]), 1, "endpoint:1")
             .await
             .unwrap();
         provider
-            .ensure_endpoint(&endpoint(&["s2"]), "move")
+            .ensure_endpoint(&endpoint(&["s2"]), 2, "endpoint:2")
             .await
             .unwrap();
         let changes = provider.changes();
@@ -1349,7 +1567,10 @@ mod tests {
         };
         assert_eq!(
             changes[changes.len() - 2..],
-            [change("move", detach), change("move", attach("s2"))]
+            [
+                change("endpoint:2", detach),
+                change("endpoint:2", attach("s2"))
+            ]
         );
     }
 
@@ -1358,25 +1579,27 @@ mod tests {
     async fn a_superseded_attach_never_takes_effect() {
         let delay = Duration::from_secs(5);
         let provider = provider(delay);
-        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider.ensure_vpc(&vpc(), 1, "vpc:1").await.unwrap();
         provider
-            .ensure_segment(&segment("s1"), "create-segment")
+            .ensure_segment(&segment("s1"), 1, "s1:1")
             .await
             .unwrap();
         tokio::time::advance(delay).await;
         let attached = provider
-            .ensure_endpoint(&endpoint(&["s1"]), "attach")
+            .ensure_endpoint(&endpoint(&["s1"]), 1, "endpoint:1")
             .await
             .unwrap();
         provider
-            .ensure_endpoint(&endpoint(&[]), "isolate")
+            .ensure_endpoint(&endpoint(&[]), 2, "endpoint:2")
             .await
             .unwrap();
         tokio::time::advance(delay).await;
 
         let changes = provider.changes();
         assert!(
-            !changes.iter().any(|change| change.request_id == "attach"),
+            !changes
+                .iter()
+                .any(|change| change.request_id == "endpoint:1"),
             "{changes:?}"
         );
         let isolated = provider
@@ -1389,7 +1612,7 @@ mod tests {
             .expect("the isolated endpoint is reported");
         assert_eq!(isolated.status.state, State::Ready);
         let reattached = provider
-            .ensure_endpoint(&endpoint(&["s1"]), "reattach")
+            .ensure_endpoint(&endpoint(&["s1"]), 3, "endpoint:3")
             .await
             .unwrap();
         assert_eq!(
@@ -1404,13 +1627,13 @@ mod tests {
             "192.0.2.0/26".parse().expect("valid pool"),
             None,
         ));
-        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider.ensure_vpc(&vpc(), 1, "vpc:1").await.unwrap();
         let unsized_segment = SegmentSpec {
             ipv4_prefix_length: None,
             ..segment("s1")
         };
         provider
-            .ensure_segment(&unsized_segment, "create-segment")
+            .ensure_segment(&unsized_segment, 1, "s1:1")
             .await
             .unwrap();
         let realized = provider
@@ -1433,14 +1656,17 @@ mod tests {
             "192.0.2.0/27".parse().expect("valid pool"),
             None,
         ));
-        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider.ensure_vpc(&vpc(), 1, "vpc:1").await.unwrap();
         provider
-            .ensure_segment(&segment("s1"), "create-segment")
+            .ensure_segment(&segment("s1"), 1, "s1:1")
             .await
             .unwrap();
         let mut spec = endpoint(&["s1"]);
         spec.attachments[0].ipv4_delegated_prefix_length = Some(28);
-        provider.ensure_endpoint(&spec, "attach").await.unwrap();
+        provider
+            .ensure_endpoint(&spec, 1, "endpoint:1")
+            .await
+            .unwrap();
         let object = ObjectRef {
             nico_id: "endpoint".to_owned(),
             handle: None,
@@ -1454,7 +1680,7 @@ mod tests {
         // A /27 does not fit even with the /28 back, so the old attachment stays.
         let mut grown = spec.clone();
         grown.attachments[0].ipv4_delegated_prefix_length = Some(27);
-        let refused = provider.ensure_endpoint(&grown, "grow").await;
+        let refused = provider.ensure_endpoint(&grown, 2, "endpoint:2").await;
         assert!(
             matches!(refused, Err(NetworkProviderError::Exhausted(_))),
             "{refused:?}"
@@ -1465,7 +1691,10 @@ mod tests {
         );
 
         spec.attachments[0].tagged = true;
-        let replaced = provider.ensure_endpoint(&spec, "tag").await.unwrap();
+        let replaced = provider
+            .ensure_endpoint(&spec, 3, "endpoint:3")
+            .await
+            .unwrap();
         assert_eq!(
             replaced.attachments[0].delegated_prefixes,
             attached.attachments[0].delegated_prefixes
@@ -1476,7 +1705,7 @@ mod tests {
             nico_endpoint_id: "other".to_owned(),
             ..spec
         };
-        let refused = provider.ensure_endpoint(&other, "other").await;
+        let refused = provider.ensure_endpoint(&other, 1, "other:1").await;
         assert!(
             matches!(refused, Err(NetworkProviderError::Exhausted(_))),
             "{refused:?}"
@@ -1496,14 +1725,14 @@ mod tests {
     async fn a_retried_delete_still_completes() {
         let delay = Duration::from_secs(5);
         let provider = provider(delay);
-        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider.ensure_vpc(&vpc(), 1, "vpc:1").await.unwrap();
         provider
-            .ensure_segment(&segment("s1"), "create-segment")
+            .ensure_segment(&segment("s1"), 1, "s1:1")
             .await
             .unwrap();
         tokio::time::advance(delay).await;
         provider
-            .ensure_endpoint(&endpoint(&["s1"]), "attach")
+            .ensure_endpoint(&endpoint(&["s1"]), 1, "endpoint:1")
             .await
             .unwrap();
         tokio::time::advance(delay).await;
@@ -1511,13 +1740,40 @@ mod tests {
             nico_id: "endpoint".to_owned(),
             handle: None,
         };
-        for retry in 0..delay.as_secs() {
+        for _ in 0..delay.as_secs() {
             provider
-                .delete_endpoint(&object, &format!("delete-{retry}"))
+                .delete_endpoint(&object, 2, "endpoint:2")
                 .await
                 .unwrap();
             tokio::time::advance(Duration::from_secs(1)).await;
         }
         assert_eq!(provider.get_endpoint(&object).await.unwrap(), None);
+    }
+
+    // Invariant 2: another client identity on the same fabric neither sees nor changes the VPC,
+    // and its generations don't fence this client's calls.
+    #[tokio::test]
+    async fn a_client_sees_and_changes_only_its_own_objects() {
+        let site_a = provider(Duration::ZERO);
+        let site_b = site_a.for_client("site-b");
+        site_a.ensure_vpc(&vpc(), 5, "vpc:5").await.unwrap();
+
+        let object = ObjectRef {
+            nico_id: "vpc".to_owned(),
+            handle: None,
+        };
+        assert_eq!(site_b.get_vpc(&object).await.unwrap(), None);
+        assert_eq!(site_b.list_vpcs(None).await.unwrap().items, []);
+        site_b.delete_vpc(&object, 9, "vpc:9").await.unwrap();
+
+        site_a.ensure_vpc(&vpc(), 6, "vpc:6").await.unwrap();
+        let listed = site_a.list_vpcs(None).await.unwrap().items;
+        assert_eq!(
+            listed
+                .iter()
+                .map(|vpc| (vpc.nico_vpc_id.as_str(), vpc.status.state))
+                .collect::<Vec<_>>(),
+            [("vpc", State::Ready)]
+        );
     }
 }

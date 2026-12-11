@@ -16,15 +16,32 @@ package network_provider.v1alpha1;
 // Objects are addressed by NICo's id. The provider returns an opaque handle
 // for each object, which NICo stores and sends back on later calls.
 //
+// Every Ensure and Delete carries the object's generation, which starts at 1
+// and which NICo raises each time it changes the object's spec, and a request
+// id, `<nico id>:<generation>`, for audit. A retry sends both unchanged.
+// Generation 0 is refused with INVALID_ARGUMENT, since `observed_generation` 0
+// means nothing is realized yet.
+//
+// The agent scopes what it holds to the client identity that created it, the
+// one NICo authenticates with over mTLS, so two NICo sites can share one
+// agent without seeing each other's objects. List calls return a page at a
+// time, in a page size the provider chooses.
+//
 // Every provider guarantees these invariants:
-//   1. Every mutating call can be repeated with the same result, and a call
-//      that finds the object converged makes no downstream writes.
-//   2. The provider owns the objects it creates and nothing else.
-//   3. Calls for one object are applied in the order they are received. A
-//      newer Ensure or Delete for an object supersedes an older one that has
-//      not finished, which then never takes effect.
+//   1. Every mutating call can be repeated with the same generation and gets
+//      the same result, and a call that finds the object converged makes no
+//      downstream writes.
+//   2. The provider owns the objects it creates for one client identity and
+//      nothing else, so listing and garbage collection never touch objects
+//      that other tools or other NICo sites created.
+//   3. Calls for one object take effect in generation order. A call older
+//      than one already accepted is refused with ABORTED and never takes
+//      effect, and a newer call supersedes an older one that has not
+//      finished. The provider keeps the last accepted generation of a deleted
+//      object, so a late, older Ensure can't bring it back.
 //   4. Get and List report what is realized on the fabric. Something that was
-//      recorded but failed to deploy is reported as not ready.
+//      recorded but failed to deploy is reported as not ready. READY with
+//      `observed_generation` N means every field of spec N is realized.
 //   5. An endpoint attachment keeps its addresses and allocation handle from
 //      the call that creates it until the attachment is removed. Repeating
 //      EnsureEndpoint never allocates again, and removing an attachment
@@ -39,18 +56,22 @@ package network_provider.v1alpha1;
 // declare, NOT_FOUND when a referenced parent object does not exist or Get
 // names an object the provider does not have, FAILED_PRECONDITION when the
 // provider cannot map an endpoint to its fabric or an object to delete still
-// has children, INVALID_ARGUMENT for malformed intent, PERMISSION_DENIED when
-// the client identity is not allowed, RESOURCE_EXHAUSTED when no prefix,
-// address or tag is left for the request, and UNAVAILABLE for a controller or
-// agent failure. RESOURCE_EXHAUSTED and UNAVAILABLE are retryable.
+// has children, INVALID_ARGUMENT for malformed intent or a change to a fixed
+// field, ABORTED when the call's generation is older than one already
+// accepted for the object, PERMISSION_DENIED when the client identity is not
+// allowed, RESOURCE_EXHAUSTED when no prefix, address or tag is left for the
+// request, and UNAVAILABLE for a controller or agent failure.
+// RESOURCE_EXHAUSTED and UNAVAILABLE are retryable.
 service NetworkProvider {
   // Returns the contract version, the adapter identity and the capabilities.
+  // NICo calls it at startup and before each pass.
   rpc GetCapabilities(GetCapabilitiesRequest) returns (Capabilities);
 
   // Creates the VPC or converges it to the spec, including its route imports.
   rpc EnsureVpc(EnsureVpcRequest) returns (Vpc);
   // Removes the VPC. Refused with FAILED_PRECONDITION while it has segments.
-  // Deleting a VPC that does not exist succeeds.
+  // Deleting a VPC that does not exist succeeds, and still refuses older
+  // calls for it afterwards.
   rpc DeleteVpc(DeleteVpcRequest) returns (DeleteVpcResponse);
   rpc GetVpc(GetVpcRequest) returns (Vpc);
   rpc ListVpcs(ListVpcsRequest) returns (ListVpcsResponse);
@@ -62,7 +83,8 @@ service NetworkProvider {
   // any other field is refused with INVALID_ARGUMENT.
   rpc EnsureSegment(EnsureSegmentRequest) returns (Segment);
   // Removes the segment. Refused with FAILED_PRECONDITION while an endpoint is
-  // attached to it. Deleting a segment that does not exist succeeds.
+  // attached to it. Deleting a segment that does not exist succeeds, and
+  // still refuses older calls for it afterwards.
   rpc DeleteSegment(DeleteSegmentRequest) returns (DeleteSegmentResponse);
   rpc GetSegment(GetSegmentRequest) returns (Segment);
   rpc ListSegments(ListSegmentsRequest) returns (ListSegmentsResponse);
@@ -71,9 +93,10 @@ service NetworkProvider {
   // allocations of each attachment. An empty attachment list isolates the
   // endpoint.
   rpc EnsureEndpoint(EnsureEndpointRequest) returns (Endpoint);
-  // Isolates the endpoint, releases its allocations and forgets it. Used when
-  // a host leaves the site. Deleting an endpoint that does not exist
-  // succeeds.
+  // Isolates the endpoint, releases its allocations and forgets it, apart
+  // from its generation. Used when a host leaves the site. Deleting an
+  // endpoint that does not exist succeeds, and still refuses older calls for
+  // it afterwards.
   rpc DeleteEndpoint(DeleteEndpointRequest) returns (DeleteEndpointResponse);
   rpc GetEndpoint(GetEndpointRequest) returns (Endpoint);
   rpc ListEndpoints(ListEndpointsRequest) returns (ListEndpointsResponse);
@@ -86,7 +109,8 @@ message GetCapabilitiesRequest {
 // is refused with UNIMPLEMENTED.
 message Capabilities {
   // Semantic version of this contract the provider implements, for example
-  // "0.1.0".
+  // "1.0.0-alpha.1". NICo won't talk to a provider on a different major
+  // version.
   string contract_version = 1;
   // Adapter identity, for status pages and logs.
   string adapter = 2;
@@ -122,8 +146,11 @@ enum State {
 // The realized state of an object.
 message ObjectStatus {
   State state = 1;
+  // The generation of the spec last realized on the fabric, or 0 before the
+  // first one is.
+  uint64 observed_generation = 2;
   // For operators. NICo shows it without interpreting it.
-  string message = 2;
+  string message = 3;
 }
 
 // A tenant VPC as NICo intends it.
@@ -142,8 +169,11 @@ message VpcSpec {
 
 message EnsureVpcRequest {
   VpcSpec vpc = 1;
-  // NICo request id, recorded on every downstream change the call makes.
-  string request_id = 2;
+  // The VPC's generation. Requests for segments and endpoints carry theirs.
+  uint64 generation = 2;
+  // NICo request id, recorded on every downstream change the call makes. It
+  // is for audit only. Calls are ordered by generation.
+  string request_id = 3;
 }
 
 message Vpc {
@@ -157,7 +187,8 @@ message DeleteVpcRequest {
   string nico_vpc_id = 1;
   // The handle from EnsureVpc, when NICo has it.
   optional string handle = 2;
-  string request_id = 3;
+  uint64 generation = 3;
+  string request_id = 4;
 }
 
 message DeleteVpcResponse {
@@ -169,10 +200,14 @@ message GetVpcRequest {
 }
 
 message ListVpcsRequest {
+  // `next_page_token` of the previous page, or empty for the first page.
+  string page_token = 1;
 }
 
 message ListVpcsResponse {
   repeated Vpc vpcs = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
 }
 
 enum SegmentMode {
@@ -205,7 +240,8 @@ message SegmentSpec {
 
 message EnsureSegmentRequest {
   SegmentSpec segment = 1;
-  string request_id = 2;
+  uint64 generation = 2;
+  string request_id = 3;
 }
 
 // A prefix the provider assigned to a segment.
@@ -228,7 +264,8 @@ message Segment {
 message DeleteSegmentRequest {
   string nico_segment_id = 1;
   optional string handle = 2;
-  string request_id = 3;
+  uint64 generation = 3;
+  string request_id = 4;
 }
 
 message DeleteSegmentResponse {
@@ -242,10 +279,12 @@ message GetSegmentRequest {
 message ListSegmentsRequest {
   // Lists only the segments of this VPC. Unset lists all.
   optional string nico_vpc_id = 1;
+  string page_token = 2;
 }
 
 message ListSegmentsResponse {
   repeated Segment segments = 1;
+  string next_page_token = 2;
 }
 
 // The host an endpoint belongs to, by identifiers NICo and the provider
@@ -260,8 +299,11 @@ message InterfaceRef {
   // The interface's name in NICo's host inventory, stable across reboots and
   // reinstalls.
   string name = 1;
+  // The physical interface identifier, the one cabling records use, when the
+  // host inventory declares one.
+  optional string physical_name = 2;
   // The interface's MAC address.
-  string mac_address = 2;
+  string mac_address = 3;
 }
 
 // One segment an endpoint is attached to. Changing `tagged` or a delegated
@@ -292,7 +334,8 @@ message EndpointSpec {
 
 message EnsureEndpointRequest {
   EndpointSpec endpoint = 1;
-  string request_id = 2;
+  uint64 generation = 2;
+  string request_id = 3;
 }
 
 // An address the provider allocated to an attachment.
@@ -330,7 +373,8 @@ message Endpoint {
 message DeleteEndpointRequest {
   string nico_endpoint_id = 1;
   optional string handle = 2;
-  string request_id = 3;
+  uint64 generation = 3;
+  string request_id = 4;
 }
 
 message DeleteEndpointResponse {
@@ -345,8 +389,10 @@ message ListEndpointsRequest {
   // Lists only the endpoints attached to this segment, including those whose
   // removal from it has not taken effect yet. Unset lists all.
   optional string nico_segment_id = 1;
+  string page_token = 2;
 }
 
 message ListEndpointsResponse {
   repeated Endpoint endpoints = 1;
+  string next_page_token = 2;
 }
