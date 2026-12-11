@@ -7733,6 +7733,28 @@ fn ready_boot_config_may_have_opened_lockdown(state: &ReadyBootConfigState) -> b
     }
 }
 
+/// Returns whether a Ready boot substate takes the unlocked read that a
+/// Supermicro `LockHost` publishes as verified instead of reading again.
+///
+/// Keep this match exhaustive so a new substate must state whether its read
+/// can reach `LockHost` as that proof.
+fn ready_boot_config_takes_supermicro_lock_proof(state: &ReadyBootConfigState) -> bool {
+    match state {
+        ReadyBootConfigState::CheckHostConfig => true,
+        ReadyBootConfigState::SetBootOrder {
+            set_boot_order_info,
+        } => set_boot_order_info.set_boot_order_state == SetBootOrderState::CheckBootOrder,
+        ReadyBootConfigState::Prepare
+        | ReadyBootConfigState::UnlockHost { .. }
+        | ReadyBootConfigState::ConfigureBios { .. }
+        | ReadyBootConfigState::WaitingForBiosJob { .. }
+        | ReadyBootConfigState::PollingBiosSetup { .. }
+        | ReadyBootConfigState::LockHost { .. }
+        | ReadyBootConfigState::RestoreFullLockdown { .. }
+        | ReadyBootConfigState::Failed { .. } => false,
+    }
+}
+
 /// `ManagedHostState::BootConfiguring` must dispatch so `Prepare` can wait for
 /// DPU snapshots or `LockHost` can restore lockdown.
 fn ready_boot_config_handles_missing_dpu_snapshots(state: &ManagedHostState) -> bool {
@@ -8073,6 +8095,22 @@ async fn handle_ready_boot_config(
                     .to_string(),
             ));
         }
+    }
+
+    // Supermicro `LockHost` publishes this read as its unlocked proof without
+    // reading again. Hold the read, and the lockdown restoration behind it,
+    // for the UEFI boot wait after the latest recorded host power request, so
+    // a restart that applies BIOS settings or a boot order can finish first.
+    // Like the `UnlockHost` wait, this applies whatever the lockdown profile.
+    if mh_snapshot.host_snapshot.bmc_vendor().is_supermicro()
+        && ready_boot_config_takes_supermicro_lock_proof(&boot_config_state)
+        && let Some(last_power_request) = mh_snapshot.host_snapshot.status.last_reboot_requested
+        && wait(&last_power_request.time, reachability_params.uefi_boot_wait)
+    {
+        return Ok(StateHandlerOutcome::wait(format!(
+            "Waiting for UEFI boot to complete on {} before verifying boot configuration",
+            mh_snapshot.host_snapshot.id
+        )));
     }
 
     match boot_config_state {
