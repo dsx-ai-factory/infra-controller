@@ -654,6 +654,15 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 			}
 		}
 
+		name := reportedVpcPrefix.Name
+		if existingVpcPrefix != nil {
+			name = existingVpcPrefix.Name
+		}
+		name, nameErr := lockRecoveryName(ctx, tx, vpc.TenantID, site.ID, controllerVpcPrefixID, name)
+		if nameErr != nil {
+			return nil, fmt.Errorf("choose VPC Prefix recovery name: %w", nameErr)
+		}
+
 		// If the VPC Prefix was soft-deleted, undelete it
 		// reuse the existing VPC Prefix ID and Status from the Site inventory to avoid creating a new VPC Prefix
 		if existingVpcPrefix != nil {
@@ -676,6 +685,7 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 			}
 			updated, updateErr := vpcPrefixDAO.Update(ctx, tx, cdbm.VpcPrefixUpdateInput{
 				VpcPrefixID: restored.ID,
+				Name:        &name,
 				Labels:      labels,
 				Status:      &status,
 			})
@@ -691,17 +701,6 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 			return updated, nil
 		}
 
-		// If an active VPC Prefix already uses this name for the Tenant/Site, append a recovered suffix.
-		nameConflictVpcPrefixes, _, nameErr := vpcPrefixDAO.GetAll(ctx, tx, cdbm.VpcPrefixFilterInput{
-			Names: []string{reportedVpcPrefix.Name}, TenantIDs: []uuid.UUID{vpc.TenantID}, SiteIDs: []uuid.UUID{site.ID},
-		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if nameErr != nil {
-			return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to retrieve VPC Prefix by name, DB error: %w", nameErr)
-		}
-		if len(nameConflictVpcPrefixes) > 0 {
-			reportedVpcPrefix.Name = fmt.Sprintf("%s-recovered-%s", reportedVpcPrefix.Name, reportedVpcPrefix.ID.String()[:8])
-		}
-
 		// If the VPC Prefix was not soft-deleted, create a new VPC Prefix
 		// use the controller VPC Prefix ID and Status from the Site inventory to avoid creating a new VPC Prefix
 		status, message := cdbm.VpcPrefixStatusReady, "VPC Prefix was found on Site, Ready for use"
@@ -710,7 +709,7 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 		}
 		created, createErr := vpcPrefixDAO.Create(ctx, tx, cdbm.VpcPrefixCreateInput{
 			VpcPrefixID:  &controllerVpcPrefixID,
-			Name:         reportedVpcPrefix.Name,
+			Name:         name,
 			TenantOrg:    vpc.Org,
 			SiteID:       site.ID,
 			VpcID:        vpc.ID,
@@ -740,6 +739,26 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 	return vpcPrefix
 }
 
+// Prefer the original name. A tenant may also have claimed the recovered name
+// while the prefix was absent, so reserve each candidate before using it.
+func lockRecoveryName(ctx context.Context, tx *cdb.Tx, tenantID, siteID, prefixID uuid.UUID, original string) (string, error) {
+	candidate := original
+	fallback := fmt.Sprintf("%s-recovered-%s", original, prefixID.String()[:8])
+	for attempt := 1; ; attempt++ {
+		conflict, err := cdbm.LockVpcPrefixName(ctx, tx, tenantID, siteID, candidate)
+		if err != nil {
+			return "", err
+		}
+		if conflict == nil {
+			return candidate, nil
+		}
+		candidate = fallback
+		if attempt > 1 {
+			candidate = fmt.Sprintf("%s-%d", fallback, attempt)
+		}
+	}
+}
+
 // updateVpcPrefixMetadataFromSite copies the name and labels the Site reports
 // into the REST row. Core is the source of truth for both, and the REST handlers
 // already write to Core synchronously, so a difference means Core changed.
@@ -764,7 +783,7 @@ func (mvp ManageVpcPrefix) updateVpcPrefixMetadataFromSite(
 		return nil
 	}
 
-	updated, err := cdb.WithTxResult(ctx, mvp.dbSession, func(tx *cdb.Tx) (*cdbm.VpcPrefix, error) {
+	updated, err := cdb.WithTxResultOpts(ctx, mvp.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) (*cdbm.VpcPrefix, error) {
 		// Same lock as UpdateVpcPrefixHandler, so an API update cannot interleave.
 		lockErr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(vpcPrefix.ID.String()), nil)
 		if lockErr != nil {
@@ -789,15 +808,13 @@ func (mvp ManageVpcPrefix) updateVpcPrefixMetadataFromSite(
 			}
 		}
 		if nameChanged {
-			nameConflicts, _, nameErr := vpcPrefixDAO.GetAll(ctx, tx, cdbm.VpcPrefixFilterInput{
-				Names: []string{reportedVpcPrefix.Name}, TenantIDs: []uuid.UUID{locked.TenantID}, SiteIDs: []uuid.UUID{locked.SiteID},
-			}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+			conflict, nameErr := cdbm.LockVpcPrefixName(ctx, tx, locked.TenantID, locked.SiteID, reportedVpcPrefix.Name)
 			if nameErr != nil {
 				return nil, fmt.Errorf("failed to retrieve VPC Prefix by name, DB error: %w", nameErr)
 			}
 			// REST keeps names unique for the Tenant on the Site and Core does not,
 			// so a name another VPC Prefix already uses is not copied.
-			if len(nameConflicts) == 0 {
+			if conflict == nil {
 				input.Name = &reportedVpcPrefix.Name
 			}
 		}
@@ -934,8 +951,23 @@ func (mvp ManageVpcPrefix) updateVpcPrefixStatusInDB(ctx context.Context, prefix
 	return cdb.WithTx(ctx, mvp.dbSession, func(tx *cdb.Tx) error {
 		dao := cdbm.NewVpcPrefixDAO(mvp.dbSession)
 		updated, err := dao.UpdateStatusByIDIfCurrent(ctx, tx, prefix.ID, prefix.Status, status)
-		if err != nil || !updated {
+		if err != nil {
 			return err
+		}
+		if !updated {
+			current, err := dao.GetByID(ctx, tx, prefix.ID, nil)
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			switch current.Status {
+			case status, cdbm.VpcPrefixStatusDeleting, cdbm.VpcPrefixStatusDeleted:
+				return nil
+			default:
+				return fmt.Errorf("VPC Prefix %s changed from %s to %s before inventory could apply %s", prefix.ID, prefix.Status, current.Status, status)
+			}
 		}
 		_, err = cdbm.NewStatusDetailDAO(mvp.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: prefix.ID.String(), Status: status, Message: &message})
 		return err

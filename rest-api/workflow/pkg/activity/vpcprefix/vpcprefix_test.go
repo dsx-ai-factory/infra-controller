@@ -645,6 +645,10 @@ func TestManageVpcPrefix_UpdateVpcPrefixesInDB(t *testing.T) {
 			run:  testMixedParentVpcPrefixRecovery,
 		},
 		{
+			name: "reports conflicting live inventory status and accepts a fresh observation",
+			run:  testConcurrentVpcPrefixStatus,
+		},
+		{
 			name: "updates tenant child status while a sibling deletion holds the parent lock",
 			run:  testTenantVpcPrefixSiblingStatus,
 		},
@@ -815,6 +819,31 @@ func (f tenantVpcPrefixFixture) createObservedChild(t *testing.T, root *cdbm.IPB
 	})
 	require.NoError(t, err)
 	return child
+}
+
+func testConcurrentVpcPrefixStatus(t *testing.T) {
+	ctx := context.Background()
+	f := newTenantVpcPrefixFixture(t)
+	child := f.createObservedChild(t, f.publishRetiringRoot(t), cdbm.VpcPrefixStatusProvisioning)
+	manager := NewManageVpcPrefix(f.session, nil)
+	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusReady, "ready"))
+	err := manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusError, "failed")
+	require.ErrorContains(t, err, cdbm.VpcPrefixStatusReady)
+	dao := cdbm.NewVpcPrefixDAO(f.session)
+	current, err := dao.GetByID(ctx, nil, child.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, cdbm.VpcPrefixStatusReady, current.Status)
+	details, _, err := cdbm.NewStatusDetailDAO(f.session).GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{child.ID.String()}}, cdbp.PageInput{})
+	require.NoError(t, err)
+	for _, detail := range details {
+		require.NotEqual(t, cdbm.VpcPrefixStatusError, detail.Status)
+	}
+	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, current, cdbm.VpcPrefixStatusError, "failed"))
+	current, err = dao.GetByID(ctx, nil, child.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, cdbm.VpcPrefixStatusError, current.Status)
+	require.NoError(t, dao.Delete(ctx, nil, child.ID))
+	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusReady, "late observation"))
 }
 
 func testTenantVpcPrefixSiblingStatus(t *testing.T) {
@@ -1317,6 +1346,10 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 			Exec(ctx)
 		require.NoError(t, err)
 
+		// Both names were claimed while the original row was soft-deleted.
+		fallback := existing[0].Name + "-recovered-" + controllerVpcPrefixID.String()[:8]
+		testVPCBuildVPCPrefix(t, dbSession, existing[0].Name, site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.91.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
+		testVPCBuildVPCPrefix(t, dbSession, fallback, site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.92.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
 		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, inventory)
 		require.NoError(t, err)
 		assert.Contains(t, logOutput.String(), "created or undeleted VPC Prefix from Site inventory")
@@ -1324,6 +1357,7 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		restored, err := vpcPrefixDAO.GetByID(ctx, nil, controllerVpcPrefixID, nil)
 		require.NoError(t, err)
 		assert.Nil(t, restored.Deleted)
+		assert.Equal(t, fallback+"-2", restored.Name)
 		assert.Empty(t, restored.Labels)
 		assert.False(t, restored.IsMissingOnSite)
 		assert.Equal(t, cdbm.VpcPrefixStatusReady, restored.Status)

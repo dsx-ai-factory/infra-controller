@@ -4801,7 +4801,7 @@ paths:
           description: REST resolved the request, but the Site could not find the VPC identified by vpcId or the parent network identified by ipBlockId.
           $ref: '#/components/responses/NotFoundError'
         '409':
-          description: A VPC Prefix with the requested name already exists for the Tenant at the Site, or another request holds the Site or tenant-created IP Block lock. Retry lock conflicts after the other request finishes.
+          description: A VPC Prefix with the requested name already exists for the Tenant at the Site, or another request holds the lock for that name, the Site, or the tenant-created IP Block. Retry lock conflicts after the other request finishes.
           $ref: '#/components/responses/ConflictError'
         '412':
           description: Tenant-created IP Blocks are disabled at the Site, or the Site rejected the request because a precondition failed, such as the parent network no longer being Ready.
@@ -4925,7 +4925,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: Another VPC Prefix with the requested name already exists for the Tenant at the Site.
+          description: Another VPC Prefix uses the requested name for the Tenant at the Site, or a concurrent operation holds the lock for that name. Retry lock conflicts after the other operation finishes.
           $ref: '#/components/responses/ConflictError'
       tags:
         - VPC Prefix

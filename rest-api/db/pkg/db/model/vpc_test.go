@@ -1038,6 +1038,8 @@ func TestVpc_GetAll(t *testing.T) {
 			got, total, err := vsd.GetAll(tt.args.ctx, nil, filterInput, pageInput, tt.args.paramRelations)
 			if tt.wantErr {
 				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
 			}
 
 			assert.Equal(t, tt.wantCount, len(got))

@@ -492,6 +492,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		check              func(*testing.T)
 		holdRootLock       bool
 		recoverTimeout     bool
+		site4Calls         []string
 		expectedTenantRoot *cdbm.IPBlock
 		expectedFullGrant  *cdbm.IPBlock
 		verifyChildSpanner bool
@@ -691,12 +692,14 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedStatus: http.StatusInternalServerError,
 			expectedErr:    true,
 			recoverTimeout: true,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
 		},
 		{
 			name:           "Site cannot find the selected tenant parent",
 			reqOrgName:     tnOrg2,
 			user:           tnu,
 			reqBody:        tenantRequest("missing-parent", vpc7, uncertainRoot, missingParentPrefix),
+			site4Calls:     []string{"ExecuteWorkflow"},
 			expectedStatus: http.StatusNotFound,
 			expectedErr:    true,
 			expectedErrMsg: "site prefix not found",
@@ -914,6 +917,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			name:           "vpcprefix creation fails, sync workflow timeout",
 			reqOrgName:     tnOrg2,
 			reqBody:        okBodyTimeout,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -922,6 +926,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			name:           "explicit full grant rolls back on workflow timeout",
 			reqOrgName:     tnOrg2,
 			reqBody:        fullGrantTimeoutBody,
+			site4Calls:     []string{"ExecuteWorkflow", "TerminateWorkflow"},
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -978,6 +983,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 				return ec, rec
 			}
 			tscCallCount := len(tsc.Calls)
+			site4CallCount := len(tsc1.Calls)
 			ec, rec := post(tc.reqBody)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusCreated)
 			require.Equal(t, tc.expectedStatus, rec.Code, rec.Body.String())
@@ -1015,6 +1021,14 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			}
 			if tc.expectedErr {
 				assert.Len(t, tsc.Calls, tscCallCount)
+				calls := tsc1.Calls[site4CallCount:]
+				require.Len(t, calls, len(tc.site4Calls))
+				for i, method := range tc.site4Calls {
+					require.Equal(t, method, calls[i].Method)
+					if method == "ExecuteWorkflow" {
+						assert.Equal(t, "CreateVpcPrefix", calls[i].Arguments.Get(2))
+					}
+				}
 				if tc.expectedErrMsg != "" {
 					assert.Contains(t, rec.Body.String(), tc.expectedErrMsg)
 				}
@@ -1104,6 +1118,10 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			if tc.reuseVpc != nil {
 				_, secondResponse := post(tenantRequest("second tenant exact child", tc.reuseVpc, root, actualPrefix))
 				require.Equal(t, http.StatusCreated, secondResponse.Code, secondResponse.Body.String())
+				secondCall := tsc.Calls[len(tsc.Calls)-1]
+				require.Equal(t, "CreateVpcPrefix", secondCall.Arguments.Get(2))
+				secondRequest := secondCall.Arguments.Get(3).(*corev1.VpcPrefixCreationRequest)
+				assert.Equal(t, tc.reuseVpc.GetSiteID().String(), secondRequest.GetVpcId().GetValue())
 				var second model.APIVpcPrefix
 				require.NoError(t, json.Unmarshal(secondResponse.Body.Bytes(), &second))
 				require.NotEqual(t, resp.ID, second.ID)
@@ -1125,6 +1143,57 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("concurrent creates under different roots share the tenant and Site name", func(t *testing.T) {
+		otherRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "other-name-test-root", site, ip, tenant1, "10.88.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+		siteClient := &tmocks.Client{}
+		pool := sc.NewClientPool(tcfg)
+		pool.IDClientMap[site.ID.String()] = siteClient
+		handler := NewCreateVpcPrefixHandler(dbSession, tempClient, pool, cfg)
+		request := func(method, id string, body []byte, handle echo.HandlerFunc) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, "/", bytes.NewReader(body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			ec := echo.New().NewContext(req, rec)
+			ec.SetParamNames("orgName", "id")
+			ec.SetParamValues(tnOrg1, id)
+			ec.Set("user", tnu)
+			require.NoError(t, handle(ec))
+			return rec
+		}
+		post := func(name string, root *cdbm.IPBlock, cidr string) *httptest.ResponseRecorder {
+			return request(http.MethodPost, "", tenantRequest(name, vpc1, root, cidr), handler.Handle)
+		}
+		const name = "concurrent-prefix"
+		const firstCIDR = "10.96.200.0/24"
+		// The first request has inserted its row and is waiting for the Site.
+		// Run the competing requests while that transaction is still open.
+		siteClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateVpcPrefix", mock.Anything).
+			Run(func(args mock.Arguments) {
+				if args.Get(3).(*corev1.VpcPrefixCreationRequest).GetConfig().GetPrefix() == firstCIDR {
+					duplicate := post(name, otherRoot, "10.88.1.0/24")
+					assert.Equal(t, http.StatusConflict, duplicate.Code, duplicate.Body.String())
+					distinct := post("other-concurrent-prefix", otherRoot, "10.88.2.0/24")
+					require.Equal(t, http.StatusCreated, distinct.Code, distinct.Body.String())
+					var child model.APIVpcPrefix
+					require.NoError(t, json.Unmarshal(distinct.Body.Bytes(), &child))
+					renameBody, err := json.Marshal(model.APIVpcPrefixUpdateRequest{Name: cutil.GetPtr(name)})
+					require.NoError(t, err)
+					update := NewUpdateVpcPrefixHandler(dbSession, tempClient, pool, cfg)
+					rename := request(http.MethodPatch, child.ID, renameBody, update.Handle)
+					assert.Equal(t, http.StatusConflict, rename.Code, rename.Body.String())
+				}
+			}).Return(wrun, nil)
+		first := post(name, tenantRoot, firstCIDR)
+		require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
+		require.Len(t, siteClient.Calls, 2)
+		rows, _, err := cdbm.NewVpcPrefixDAO(dbSession).GetAll(ctx, nil, cdbm.VpcPrefixFilterInput{
+			Names: []string{name}, SiteIDs: []uuid.UUID{site.ID}, TenantIDs: []uuid.UUID{tenant1.ID},
+		}, paginator.PageInput{}, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, firstCIDR, rows[0].Prefix)
+	})
 
 	t.Run("workflow failures roll back reservations for reuse", func(t *testing.T) {
 		ipamer := cipam.NewWithStorage(ipamStorage)

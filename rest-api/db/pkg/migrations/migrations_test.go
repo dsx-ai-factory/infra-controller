@@ -67,6 +67,43 @@ func TestMigrations(t *testing.T) {
 	}
 }
 
+func TestVpcSiteIdentityIndexMigration(t *testing.T) {
+	ctx := context.Background()
+	dbSession := util.GetTestDBSession(t, true)
+	defer dbSession.Close()
+	model.TestSetupSchema(t, dbSession)
+
+	target := migrate.NewMigrations()
+	for _, migration := range Migrations.Sorted() {
+		if migration.Name == "20261210213000" {
+			target.Add(migration)
+		}
+	}
+	require.Len(t, target.Sorted(), 1)
+
+	migrator := migrate.NewMigrator(dbSession.DB, target, migrate.WithMarkAppliedOnSuccess(true))
+	require.NoError(t, migrator.Init(ctx))
+	_, err := migrator.Migrate(ctx)
+	require.NoError(t, err)
+	_, err = migrator.Rollback(ctx)
+	require.NoError(t, err)
+	var indexRemoved bool
+	err = dbSession.DB.QueryRowContext(ctx, `SELECT to_regclass('vpc_site_identity_idx') IS NULL`).Scan(&indexRemoved)
+	require.NoError(t, err)
+	require.True(t, indexRemoved)
+
+	group, err := migrator.Migrate(ctx)
+	require.NoError(t, err)
+	require.Len(t, group.Migrations, 1)
+
+	var definition string
+	err = dbSession.DB.QueryRowContext(ctx, `
+		SELECT pg_get_indexdef('vpc_site_identity_idx'::regclass)
+	`).Scan(&definition)
+	require.NoError(t, err)
+	require.Contains(t, definition, "(site_id, COALESCE(controller_vpc_id, id)) WHERE (deleted IS NULL)")
+}
+
 func TestVpcPrefixLabelsMigration(t *testing.T) {
 	ctx := context.Background()
 	dbSession := util.GetTestDBSession(t, true)

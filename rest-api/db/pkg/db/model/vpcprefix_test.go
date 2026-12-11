@@ -208,24 +208,8 @@ func testVpcPrefixInitDB(t *testing.T) *db.Session {
 
 // reset the tables needed for VpcPrefix tests
 func testVpcPrefixSetupSchema(t *testing.T, dbSession *db.Session) {
-	// create Vpc table
-	err := dbSession.DB.ResetModel(context.Background(), (*Vpc)(nil))
-	assert.Nil(t, err)
-	// create VpcPrefix table
-	err = dbSession.DB.ResetModel(context.Background(), (*VpcPrefix)(nil))
-	assert.Nil(t, err)
-	// create domain table
-	err = dbSession.DB.ResetModel(context.Background(), (*Domain)(nil))
-	assert.Nil(t, err)
-	// create tenant table
-	err = dbSession.DB.ResetModel(context.Background(), (*Tenant)(nil))
-	assert.Nil(t, err)
-	// create ipblock table
-	err = dbSession.DB.ResetModel(context.Background(), (*IPBlock)(nil))
-	assert.Nil(t, err)
-	// create User table
-	err = dbSession.DB.ResetModel(context.Background(), (*User)(nil))
-	assert.Nil(t, err)
+	testVpcSetupSchema(t, dbSession)
+	require.NoError(t, dbSession.DB.ResetModel(context.Background(), (*User)(nil), (*Domain)(nil), (*IPBlock)(nil), (*VpcPrefix)(nil)))
 }
 
 func testVpcPrefixBuildTenant(t *testing.T, dbSession *db.Session, name string) *Tenant {
