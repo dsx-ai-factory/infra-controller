@@ -962,6 +962,15 @@ async fn instance_reboot_uses_one_backend_attempt(pool: sqlx::PgPool) {
     }
     let env = create_test_env(pool).await;
     let segment = env.create_vpc_and_tenant_segment().await;
+    let host = create_managed_host(&env).await;
+    let instance = create_instance(&env, &host, false, segment).await;
+    assert!(
+        machine(&env, *host.id)
+            .await
+            .status
+            .hardware_dispatch
+            .is_none()
+    );
     for (name, drivers, use_ipmi, missing_credentials) in [
         ("libredfish IPMI workaround", false, true, false),
         ("Drivers IPMI workaround", true, true, false),
@@ -969,8 +978,17 @@ async fn instance_reboot_uses_one_backend_attempt(pool: sqlx::PgPool) {
         ("Drivers IPMI missing credentials", true, true, true),
         ("Drivers HTTP lost response", true, false, false),
     ] {
-        let host = create_managed_host(&env).await;
-        let instance = create_instance(&env, &host, false, segment).await;
+        // Uncertain and unsent attempts retain dispatch ownership between cases.
+        assert_eq!(
+            sqlx::query("UPDATE machines SET hardware_dispatch = NULL WHERE id = $1")
+                .bind(*host.id)
+                .execute(&env.pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1,
+            "{name}: reset one host's dispatch"
+        );
         let address = machine(&env, *host.id).await.status.bmc_info.ip.unwrap();
         let mut txn = env.pool.txn_begin().await.unwrap();
         let endpoint = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![address])
