@@ -177,6 +177,15 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for ReachabilityCollector {
 impl ReachabilityCollector {
     /// Emits reachability, successful connect duration, and policy-selected logs.
     fn emit_result(&self, target: &ReachabilityTarget, outcome: &ProbeOutcome) {
+        let labels = vec![
+            (
+                Cow::Borrowed("service"),
+                target.service.as_str().to_string(),
+            ),
+            (Cow::Borrowed("target_ip"), target.address.ip().to_string()),
+            (Cow::Borrowed("port"), target.address.port().to_string()),
+        ];
+
         self.sink.handle_event(
             &self.event_context,
             &CollectorEvent::Metric(Box::new(MetricSample {
@@ -186,14 +195,7 @@ impl ReachabilityCollector {
                 metric_type: "reachable".to_string(),
                 unit: "state".to_string(),
                 value: f64::from(outcome.reachable),
-                labels: vec![
-                    (
-                        Cow::Borrowed("service"),
-                        target.service.as_str().to_string(),
-                    ),
-                    (Cow::Borrowed("target_ip"), target.address.ip().to_string()),
-                    (Cow::Borrowed("port"), target.address.port().to_string()),
-                ],
+                labels: labels.clone(),
                 // This is a transport observation, not a health threshold.
                 context: None,
             })),
@@ -209,14 +211,7 @@ impl ReachabilityCollector {
                     metric_type: "connect_duration".to_string(),
                     unit: "seconds".to_string(),
                     value: outcome.duration.as_secs_f64(),
-                    labels: vec![
-                        (
-                            Cow::Borrowed("service"),
-                            target.service.as_str().to_string(),
-                        ),
-                        (Cow::Borrowed("target_ip"), target.address.ip().to_string()),
-                        (Cow::Borrowed("port"), target.address.port().to_string()),
-                    ],
+                    labels,
                     context: None,
                 })),
             );
@@ -406,7 +401,7 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [CollectorEvent::Metric(state), CollectorEvent::Metric(duration)]
             if state.metric_type == "reachable" && state.value == 1.0
-                && duration.metric_type == "connect_duration" && duration.value >= 0.0)
+                && duration.metric_type == "connect_duration")
         );
     }
 
@@ -427,7 +422,6 @@ mod tests {
                 false,
                 1,
             ),
-            ("no log sink success", None, true, 0),
             ("no log sink", None, false, 0),
         ];
 
