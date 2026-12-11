@@ -3,11 +3,11 @@
 
 //! Ordinary instance reboot requests, executed by the existing machine controller.
 
+use bmc_backend::BackendBmc;
 use bmc_platform::ResetType;
 use carbide_utils::redfish::BmcAccessInfo;
 use db::TransactionVending as _;
 use futures_util::FutureExt;
-use libredfish::model::sel::LogEntry;
 use model::hardware_dispatch::{HardwareDispatch, HardwareDispatchOwner};
 use model::machine::{
     InstanceState, MachineLastRebootRequested, MachineLastRebootRequestedMode, ManagedHostState,
@@ -248,21 +248,21 @@ async fn attempt(
             missing: "saved BMC MAC",
         })?,
     };
-    // Restart evidence uses the existing read-only pool for both backends. An
-    // unavailable mutation backend must not prevent settlement from valid evidence.
+    // Restart evidence is read before the mutation is prepared, so a mutation
+    // client that cannot be prepared does not prevent settlement from valid evidence.
     let observed_attempt = if let Some(last_attempt) = *last_attempt_at {
         let first_attempt = first_attempt_at.unwrap_or(last_attempt);
         let now = tokio::time::Instant::now();
         let observation_deadline = now + deadline.saturating_duration_since(now) / 2;
         match tokio::time::timeout_at(
             observation_deadline,
-            ctx.services.redfish_client_pool.client_by_info(&access),
+            ctx.services.connect_bmc_at((*machine_id).into(), &access),
         )
         .await
         {
-            Ok(Ok(client)) => {
+            Ok(Ok(bmc)) => {
                 read_restart_logs(
-                    client.as_ref(),
+                    &bmc,
                     *machine_id,
                     first_attempt,
                     last_attempt,
@@ -549,18 +549,20 @@ fn retry_outcome(
 
 /// Check the latest log window first so an older first page cannot hide a recent reset.
 async fn read_restart_logs(
-    client: &dyn libredfish::Redfish,
+    bmc: &BackendBmc,
     machine_id: carbide_uuid::machine::HostMachineId,
     first_attempt: chrono::DateTime<chrono::Utc>,
     last_attempt: chrono::DateTime<chrono::Utc>,
     deadline: tokio::time::Instant,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    let read = async |from| match before_deadline(deadline, async {
-        Ok(client.get_bmc_event_log(Some(from)).await)
+    let read = async |from: chrono::DateTime<chrono::Utc>| match before_deadline(deadline, async {
+        Ok(async { bmc.power()?.restarted_since(from.into()).await }.await)
     })
     .await
     {
-        Ok(Ok(logs)) => observed_restart_attempt(&logs, first_attempt, last_attempt),
+        Ok(Ok(restarted)) => {
+            observed_restart_attempt(restarted.map(Into::into), first_attempt, last_attempt)
+        }
         Ok(Err(error)) => {
             tracing::debug!(host_machine_id = %machine_id, %from, %error, "Could not read instance reboot logs");
             None
@@ -595,28 +597,17 @@ async fn read_restart_logs(
     observed.max(remaining.await)
 }
 
-/// Return the newest saved attempt that a host restart event can verify.
-/// Generic power faults and DPU events say nothing about the host's reboot.
+/// Return the newest saved attempt that the host's last logged restart, if
+/// any, strictly follows.
 fn observed_restart_attempt(
-    logs: &[LogEntry],
+    restarted: Option<chrono::DateTime<chrono::Utc>>,
     first_attempt: chrono::DateTime<chrono::Utc>,
     last_attempt: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    let latest_event = logs
-        .iter()
-        .filter(|log| {
-            matches!(
-                log.message.as_str(),
-                "Server reset." | "Server power restored." // HPE reset or the initial-Off On fallback
-                    | "The server is restarted by chassis control command." // Lenovo
-                    | "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service." // GB200
-            )
-        })
-        .filter_map(|log| chrono::DateTime::parse_from_rfc3339(&log.created).ok())
-        .max()?;
+    let restarted = restarted?;
     [last_attempt, first_attempt]
         .into_iter()
-        .find(|attempt| latest_event > *attempt)
+        .find(|attempt| restarted > *attempt)
 }
 
 /// Clear exclusion only for the request whose response or cancellation was established.
@@ -637,63 +628,25 @@ async fn settle(
 mod tests {
     use super::*;
 
-    /// Each supported vendor event must strictly follow the checkpoint it verifies.
+    /// A restart verifies the newest checkpoint it strictly follows.
     #[test]
     fn restart_observation_requires_a_fresh_host_event() {
-        let first = "2026-11-19T01:00:00.500Z".parse().unwrap();
-        let retry = "2026-11-19T01:00:02Z".parse().unwrap();
-        let entry = |message: &str, created: &str| -> LogEntry {
-            serde_json::from_value(serde_json::json!({
-                "@odata.id": "/event", "@odata.type": "#LogEntry.v1_15_0.LogEntry",
-                "Created": created, "EntryType": "Event", "Id": "event",
-                "Message": message, "Name": "Event", "Severity": "OK"
-            }))
-            .unwrap()
-        };
-        let earlier = entry("Server reset.", "2026-11-19T01:00:01Z");
-        let later = entry("Server power restored.", "2026-11-19T01:00:03Z");
-        for (logs, expected) in [
-            // Both HPE messages can appear on the same page in either order.
-            (vec![earlier.clone(), later.clone()], Some(retry)),
-            (vec![later, earlier.clone()], Some(retry)),
-            (vec![earlier], Some(first)),
-            // The Lenovo entry at the retry checkpoint can only verify the earlier send.
-            (
-                vec![entry(
-                    "The server is restarted by chassis control command.",
-                    "2026-11-19T01:00:02Z",
-                )],
-                Some(first),
-            ),
-            (
-                vec![entry(
-                    "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service.",
-                    "2026-11-19T01:00:03Z",
-                )],
-                Some(retry),
-            ),
-            // A server may return entries in the rounded lower-bound second.
-            (vec![entry("Server reset.", "2026-11-19T01:00:00Z")], None),
-            (
-                vec![entry("Server reset.", "2026-11-19T01:00:00.500Z")],
-                None,
-            ),
-            // Neither invalid timestamps nor unrelated power events verify an attempt.
-            (vec![entry("Server reset.", "invalid")], None),
-            (
-                vec![entry(
-                    "Power supply redundancy lost",
-                    "2026-11-19T01:00:03Z",
-                )],
-                None,
-            ),
-        ] {
-            assert_eq!(
-                observed_restart_attempt(&logs, first, retry),
-                expected,
-                "{logs:?}"
-            );
-        }
+        let at = |timestamp: &str| timestamp.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let first = at("2026-11-19T01:00:00.500Z");
+        let retry = at("2026-11-19T01:00:02Z");
+        carbide_test_support::value_scenarios!(
+            run = |restarted| observed_restart_attempt(restarted, first, retry);
+            "after a checkpoint" {
+                Some(at("2026-11-19T01:00:03Z")) => Some(retry),
+                Some(at("2026-11-19T01:00:01Z")) => Some(first),
+                Some(at("2026-11-19T01:00:02Z")) => Some(first),
+            }
+            "not after any checkpoint" {
+                Some(at("2026-11-19T01:00:00.500Z")) => None,
+                Some(at("2026-11-19T01:00:00Z")) => None,
+                None => None,
+            }
+        );
     }
 
     /// A worker resuming after the shared deadline must not start the wider BMC query.
@@ -709,21 +662,24 @@ mod tests {
             fn get_bmc_event_log(
                 &self,
                 from: Option<chrono::DateTime<chrono::Utc>>,
-            ) -> libredfish::RedfishFuture<'_, Result<Vec<LogEntry>, libredfish::RedfishError>>
-            {
+            ) -> libredfish::RedfishFuture<
+                '_,
+                Result<Vec<libredfish::model::sel::LogEntry>, libredfish::RedfishError>,
+            > {
                 assert_eq!(from, Some(self.0), "wider query started after its deadline");
                 Box::pin(std::future::pending())
             }
         }
 
         let latest = chrono::Utc::now();
-        let client = StalledLatestLog(latest);
+        let bmc =
+            BackendBmc::from(Box::new(StalledLatestLog(latest)) as Box<dyn libredfish::Redfish>);
         let host = "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
             .parse()
             .unwrap();
         let budget = std::time::Duration::from_secs(10);
         let logs = read_restart_logs(
-            &client,
+            &bmc,
             host,
             latest - chrono::Duration::minutes(1),
             latest,

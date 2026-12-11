@@ -1130,8 +1130,8 @@ async fn instance_reboot_uses_one_backend_attempt(pool: sqlx::PgPool) {
                 *http_requests.lock().unwrap(),
                 vec![serde_json::json!({"ResetType": "ForceRestart"})]
             );
-            // The Drivers mutation backend still uses the controller's existing readonly
-            // libredfish pool for supported restart observations.
+            // The drivers also read the restart evidence, so a restart the libredfish
+            // pool would report does not settle the request.
             let mut retryable = attempted.clone();
             let HardwareDispatchOwner::InstanceReboot {
                 last_attempt_at,
@@ -1157,8 +1157,8 @@ async fn instance_reboot_uses_one_backend_attempt(pool: sqlx::PgPool) {
                 }))
                 .unwrap(),
             ]);
-            // A lost exploration root blocks mutation preparation, but the saved
-            // target and independently available restart log still permit settlement.
+            // A lost exploration root leaves the drivers unable to read the restart
+            // log or prepare a resend, so the request stays unsettled.
             let mut txn = env.pool.txn_begin().await.unwrap();
             let endpoint = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![address])
                 .await
@@ -1180,10 +1180,10 @@ async fn instance_reboot_uses_one_backend_attempt(pool: sqlx::PgPool) {
                 db::ConditionalWrite::Applied(())
             );
             txn.commit().await.unwrap();
-            iterate(&env, &host, transport).await.unwrap();
-            let settled = dispatch(&env, *host.id).await;
-            assert_eq!(settled.token, attempted.token);
-            assert!(!settled.is_pending());
+            iterate(&env, &host, transport).await.unwrap_err();
+            let unsettled = dispatch(&env, *host.id).await;
+            assert_eq!(unsettled.token, attempted.token);
+            assert!(unsettled.is_pending());
             assert_eq!(http_requests.lock().unwrap().len(), 1);
         }
         if let Some(mut mock) = mock {

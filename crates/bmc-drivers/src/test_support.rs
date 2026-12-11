@@ -210,6 +210,11 @@ impl FixtureBmc {
         OpCx::new(self.bmc.as_ref(), &self.root, &self.identity)
     }
 
+    /// Every request issued since the last call.
+    pub(crate) fn requests(&self) -> Vec<RecordedRequest> {
+        self.client.take_requests()
+    }
+
     /// Every request other than `GET` issued since the last call.
     pub(crate) fn writes(&self) -> Vec<RecordedRequest> {
         self.client

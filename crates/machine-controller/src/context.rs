@@ -124,6 +124,16 @@ impl MachineStateHandlerServices {
             .await
     }
 
+    /// Connects to the BMC at the captured `access` for reads, which do not
+    /// need the single-attempt client of [`Self::connect_bmc_for_mutation`].
+    pub(crate) async fn connect_bmc_at(
+        &self,
+        machine_id: MachineId,
+        access: &BmcAccessInfo,
+    ) -> Result<BackendBmc, StateHandlerError> {
+        self.connect_by_access(machine_id, access, false).await
+    }
+
     /// Use a captured endpoint and one mutation attempt for a durable hardware request.
     pub(crate) async fn connect_bmc_for_mutation(
         &self,

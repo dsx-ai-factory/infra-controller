@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use nv_redfish::core::Bmc;
 use nv_redfish::resource::{PowerState, ResetType};
@@ -94,5 +96,19 @@ pub trait Power<B: Bmc>: Send + Sync {
         self.standard()
             .chassis_reset(cx, chassis_id, reset_type)
             .await
+    }
+
+    /// When the system last restarted at or after `since`, to the whole
+    /// second, as the BMC's log records it; `None` when the log records no
+    /// restart since then. Only the messages the platform logs for a restart
+    /// count, and only the entries the BMC returns in one response are read.
+    /// [`PlatformError::Unsupported`] on a platform whose log records no
+    /// restart.
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        self.standard().restarted_since(cx, since).await
     }
 }

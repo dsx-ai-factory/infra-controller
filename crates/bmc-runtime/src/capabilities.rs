@@ -21,6 +21,7 @@
 //! for this BMC; callers never see drivers or operation contexts.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bmc_drivers::CatalogError;
 use bmc_platform::{
@@ -244,6 +245,7 @@ capability_operations!(power: Power {
     fn ac_power_cycle_supported(&self) -> bool;
     fn set(&self, reset_type: ResetType) -> DriverOutcome;
     fn chassis_reset(&self, chassis_id: &str, reset_type: ResetType) -> DriverOutcome;
+    fn restarted_since(&self, since: SystemTime) -> Option<SystemTime>;
 });
 
 capability_operations!(secure_boot: SecureBoot {
