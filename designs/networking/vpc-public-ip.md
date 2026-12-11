@@ -69,25 +69,22 @@ Out of scope for v1: IPv6 (open question 6), tenant-owned public blocks (open qu
 The same figure appears in all three edge-service designs for [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988). This document covers the parts on each host's own DPU.
 
 ```mermaid
-flowchart LR
-    subgraph hosts["Tenant hosts"]
-        web["web-1, web-2, web-3"]
-        db["db-1"]
-        bastion["bastion-1"]
-    end
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+flowchart TB
+    hosts["Tenant hosts<br/>bastion-1, db-1, web-1 to web-3"]
     dpu["Each host's own DPU<br/>public IPs, egress, load-balancer listeners<br/>(this document and the load-balancer design)"]
+    edge["Edge pair, optional<br/>shared NAT gateway, with its own<br/>leaf link (load-balancer design)"]
     leaf["Leaf internet VRF<br/>same configuration on every tray port"]
     border["Border pair<br/>interconnect VRFs (interconnect design)"]
-    edge["Edge pair, optional<br/>shared NAT gateway (load-balancer design)"]
     inet(("Internet"))
     office["Customer router"]
     hosts --> dpu
     dpu -->|"VLAN sub-interfaces, eBGP"| leaf
-    leaf --> border --> inet
-    border <-->|"eBGP"| office
-    dpu <-->|"EVPN"| border
     dpu <-->|"EVPN"| edge
-    edge --> leaf
+    dpu <-->|"EVPN"| border
+    leaf --> border
+    border --> inet
+    border <-->|"eBGP"| office
     classDef focus stroke-width:3px
     class dpu focus
 ```
@@ -96,18 +93,18 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    subgraph today["Today: a gateway the site builds"]
-        t1["Host 1"] --> tl["Leaf"]
-        t2["Host N"] --> tl
-        tl -->|"EVPN default from<br/>the routing profile"| t3["Gateway VRF and NAT appliance<br/>state for every flow of every host"]
-        t3 --> t4(("Internet"))
-    end
     subgraph proposed["With this design: each host's own DPU"]
         p1["Host 1"] --> d1["DPU 1<br/>host 1's state only"]
         p2["Host N"] --> d2["DPU N<br/>host N's state only"]
         d1 -->|"VLAN sub-interface"| pl["Leaf internet VRF"]
         d2 -->|"VLAN sub-interface"| pl
         pl --> p4(("Internet"))
+    end
+    subgraph today["Today: a gateway the site builds"]
+        t1["Host 1"] --> tl["Leaf"]
+        t2["Host N"] --> tl
+        tl -->|"EVPN default from<br/>the routing profile"| t3["Gateway VRF and NAT appliance<br/>state for every flow of every host"]
+        t3 --> t4(("Internet"))
     end
 ```
 
@@ -367,16 +364,16 @@ In the VPC's BGP instance on the DPU:
 ### 3.6 What Stays on the Host
 
 ```mermaid
-flowchart LR
+flowchart TB
     leaf["Leaf internet VRF"]
     vrf["bastion-1's DPU<br/>VRF prod"]
     others["Other DPUs<br/>of VPC prod"]
     peer["DPUs of the peered<br/>VPC analytics"]
-    leaf -->|"0/0, local preference 200"| vrf
+    leaf -->|"0/0, local<br/>preference 200"| vrf
     vrf -->|"203.0.113.25/32<br/>203.0.113.130/32"| leaf
-    vrf -->|"instance routes, as today"| others
-    vrf -->|"instance routes, as today"| peer
-    vrf -.->|"never: link /31s, public /32s, leaf default"| others
+    vrf -->|"instance routes,<br/>as today"| others
+    vrf -->|"instance routes,<br/>as today"| peer
+    vrf -.->|"never: link /31s, public<br/>/32s, leaf default"| others
     vrf -.->|"never"| peer
 ```
 
