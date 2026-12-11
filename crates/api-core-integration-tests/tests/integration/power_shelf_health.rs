@@ -233,6 +233,7 @@ async fn power_shelf_health_history(
                 power_shelf_ids: vec![id],
                 start_time: start_time.map(Into::into),
                 end_time: end_time.map(Into::into),
+                ..Default::default()
             },
         ))
         .await
@@ -310,6 +311,7 @@ async fn test_find_power_shelf_health_histories_rejects_empty_ids(
                 power_shelf_ids: vec![],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             },
         ))
         .await

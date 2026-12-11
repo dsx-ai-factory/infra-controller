@@ -162,15 +162,17 @@ pub(crate) async fn remove_machine_health_report(
 
 /// Shared implementation of the `Find<Type>HealthHistories` RPCs. Each per-type
 /// handler unwraps its request and forwards the object IDs, the target history
-/// table, and the optional inclusive time range. Paged rack requests supply a
-/// record limit and, on continuation, the last record ID from the preceding page.
+/// table, the optional inclusive time range, and the request's page size and
+/// token. A positive page size limits the reply and, on continuation, the token
+/// carries the last record ID from the preceding page.
 pub(crate) async fn find_health_histories<Id, Ts>(
     api: &Api,
     ids: Vec<Id>,
     table_id: db::health_history::HealthHistoryTableId,
     start_time: Option<Ts>,
     end_time: Option<Ts>,
-    page: Option<db::health_history::HistoryPageRequest>,
+    page_size: u32,
+    page_token: &str,
 ) -> Result<Response<rpc::HealthHistories>, Status>
 where
     Id: std::fmt::Display,
@@ -197,6 +199,27 @@ where
         .map(chrono::DateTime::<chrono::Utc>::try_from)
         .transpose()
         .map_err(|_| CarbideError::InvalidArgument("invalid end_time timestamp".to_string()))?;
+
+    let before_id = if page_token.is_empty() {
+        None
+    } else {
+        let id = page_token
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                CarbideError::InvalidArgument("invalid health history page token".into())
+            })?;
+        if page_size == 0 {
+            return Err(CarbideError::InvalidArgument(
+                "page_token requires a positive page_size".into(),
+            )
+            .into());
+        }
+        Some(id)
+    };
+    let page = std::num::NonZeroU32::new(page_size.min(api.runtime_config.max_find_by_ids))
+        .map(|size| db::health_history::HistoryPageRequest { size, before_id });
 
     let results = db::health_history::find_page_by_object_ids(
         api.pg_pool(),

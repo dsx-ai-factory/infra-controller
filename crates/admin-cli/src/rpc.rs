@@ -708,6 +708,7 @@ impl ApiClient {
                 switch_ids: vec![switch_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -728,6 +729,7 @@ impl ApiClient {
                 power_shelf_ids: vec![power_shelf_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
@@ -808,6 +810,7 @@ impl ApiClient {
                 machine_ids: vec![machine_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             })
             .await?;
 
