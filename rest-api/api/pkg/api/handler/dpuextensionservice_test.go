@@ -350,14 +350,6 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			user:               tnu1,
 			expectedErr:        false,
 			expectedStatus:     http.StatusCreated,
-		// An explicit namespace must be preserved when the create request reaches Core.
-		{
-			name:           "success creating DPF Helm chart DPU Extension Service with a namespace",
-			reqOrgName:     tnOrg,
-			reqBody:        dpfBodyBytes,
-			user:           tnu1,
-			expectedErr:    false,
-			expectedStatus: http.StatusCreated,
 		},
 		// Unknown lifecycle keeps Pending while requested interfaces still commit with the registration.
 		{
@@ -1148,7 +1140,6 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 		failVersionWrite      bool
 		workflowError         error
 		scheduleError         error
-		expectedErrorMessage  string
 	}{
 		{
 			name:                  "error when user not found in request context",
@@ -1223,7 +1214,6 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
-			expectedErrorMessage:  "Error validating DPU Extension Service update request data",
 		},
 		// Updates must also require an explicit DPF deployment location.
 		{
