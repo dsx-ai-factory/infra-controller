@@ -2,7 +2,7 @@
 
 **Implements:** [dsx-ai-factory/infra-controller#7706](https://github.com/dsx-ai-factory/infra-controller/issues/7706)
 
-**Status:** Implemented, except the verifier result checks (§3.2) and retry limits (§3.3)
+**Status:** Implemented, except the retry limits (§3.3) and the remaining work in §9.1
 
 ## Revision History
 
@@ -149,7 +149,7 @@ Clearing it restores `PreventAllocations` on current failures. It does not evict
 
 With SPDM off, the SPDM controller does not run. `TriggerMachineAttestation`, `WaiveAttestation`, `FailAttestation`, and standing waiver changes are refused.
 
-At startup with SPDM off, NICo stores each machine's final event message (`SpdmDisabled`, §5.3), then deletes all attestation results, finished or not, and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
+At startup with SPDM off, NICo stores each machine's final event message (`SpdmDisabled`, §5.3), then deletes those machines' attestation results, finished or not, and all attestation history, and clears their standing waivers, scheduling decisions, and `attestation` health alerts. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
 
 A machine gets a final message if it has something to clear, or its last message is not `SpdmDisabled`. A later startup with SPDM off sends nothing.
 
@@ -285,7 +285,7 @@ For `NotAttested`, `not_attested_reason` names the first case that matches. For 
 | `PartiallySatisfied` | Some attesters were attested, but a profile requirement matched no attester |
 | `NoResult` | A selected attester has no result |
 
-`NoProfile` to `PartiallySatisfied` are the outcome of the latest scheduling decision. If the machine's current profile now selects no attester, for example because the profile was deleted, `NoProfile` to `PolicyMatchedNothing` say why instead. `not_attested_reason` can gain values. Treat an unknown value like `NoResult`: the machine is not attested, so keep any quarantine.
+`NoProfile` to `PartiallySatisfied` are the outcome of the latest scheduling decision. If the machine's current profile now selects no attester, for example because the profile was deleted, `NoProfile` to `PolicyMatchedNothing` say why instead. A profile change records no message. After one, attest again (§6.4) before relying on `Passed`. `not_attested_reason` can gain values. Treat an unknown value like `NoResult`: the machine is not attested, so keep any quarantine.
 
 `NotAttested` and `SpdmDisabled` are new status values. Existing APIs never return them. Allocation follows the health alerts (§4), not the status.
 
@@ -564,7 +564,7 @@ Only `Passed` releases a quarantine:
 | `Failed` | `null` | For each failed attester, use the action for its reason in §3.1. For a reason the consumer does not know, act on the category. For category `Unknown`, read the failure text |
 | `InProgress` | `null` | Wait for the job, and keep any quarantine. An earlier failure still blocks allocation |
 | `Waived` | `null` | Keep it away from work that requires a pass. Record it for audit, with the standing waiver or the job's operator request |
-| `SpdmDisabled` | `null` | Wait. Once SPDM is on, the next message, or an API read, says `NotAttested` |
+| `SpdmDisabled` | `null` | Wait. Once SPDM is on, read `GetMachineAttestationState` and act on its status. A machine with no stored message gets no new message |
 | `NotAttested` | `MachineRemoved` | Drop the machine |
 | `NotAttested` | `NoResult` | Attest again (§6.4) |
 | `NotAttested` | `NoAttestersFound` | Check the hardware and BMC, then attest again |
@@ -602,7 +602,7 @@ A consumer can attest a machine at any time, in any machine state:
 
 1. Call `TriggerMachineAttestation` and keep the job ID. A response without a job ID scheduled nothing; its outcome says why. With SPDM off, the call is refused.
 2. Wait for the `JobFinished` message with that job ID, or `OperatorFailed` or `JobWaived` if an admin ended the job. Close changes can go out as one message (§7), so also accept any message whose scheduling decision names that job and whose status is not `InProgress`. Stop waiting on `SpdmDisabled` or `MachineRemoved`.
-3. If a later message shows a different job in the scheduling decision, a newer job replaced yours, from another trigger or the machine's lifecycle. Follow the newer job.
+3. If a later message shows a different job in the scheduling decision, a newer job replaced yours, from another trigger or the machine's lifecycle. Follow the newer job. A newer decision with no job, `NotScheduled`, also ends the wait. `GetAttestation` returns the old job's result by its ID.
 4. Act on the status.
 
 ### 6.5 `InProgress` for too long
@@ -670,7 +670,6 @@ Steps 1 to 10 are in [PR #10145](https://github.com/dsx-ai-factory/infra-control
 - **Expiry check always on, from step 1.** `validate_jwt_expiry` stays. Removing it needs the NRAS client owner's agreement. Existing configs must keep loading: accept the field, ignore it, and log a warning when it is `false`.
 - **Step 11, the consumer guide.** Not started.
 - **The default `nras_issuer`** (§11).
-- **A stored failure reason this version does not know.** A reason written by a newer NICo version must read as category `Unknown`. Verify this, and add a test.
 - **`FirmwareVersionUnavailable`.** Confirm with the owners of [#9964](https://github.com/dsx-ai-factory/infra-controller/pull/9964) that failing the attester, rather than recording `Passed`, is intended.
 
 ## 10 Not in this design
