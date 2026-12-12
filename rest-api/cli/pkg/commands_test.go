@@ -1272,6 +1272,45 @@ func testNewApp_DpuExtensionServiceServiceVpcInterfaces(t *testing.T) {
 	}
 }
 
+func TestTrayCredentialObjectFlags(t *testing.T) {
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+	tray := app.Command("tray")
+	require.NotNil(t, tray)
+	for _, action := range []string{"power", "power-all", "firmware", "firmware-all"} {
+		t.Run(action, func(t *testing.T) {
+			command := tray.Command(action)
+			require.NotNil(t, command)
+			require.NotNil(t, command.Action)
+			var names []string
+			for _, flag := range command.Flags {
+				names = append(names, flag.Names()...)
+			}
+			assert.NotContains(t, names, "device-credential-overrides")
+			assert.Contains(t, names, "data-file")
+			assert.Contains(t, names, "override-readiness-check")
+		})
+	}
+}
+
+func TestTrayPowerCredentialDataFile(t *testing.T) {
+	const body = `{"state":"Cycle","siteId":"60189e9c-7d12-438c-b9ca-6998d9c364b1","overrideReadinessCheck":true,"deviceCredentialOverrides":{"nvos":{"username":"operator","password":"example"}}}`
+	requestPath := filepath.Join(t.TempDir(), "power.json")
+	require.NoError(t, os.WriteFile(requestPath, []byte(body), 0600))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, body, string(data))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"taskIds":[]}`)
+	}))
+	t.Cleanup(server.Close)
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+	require.NoError(t, app.Run([]string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token",
+		"tray", "power", "--data-file", requestPath, "90189e9c-7d12-438c-b9ca-6998d9c364b1"}))
+}
+
 // TestBuildActionCommand_UsageTextUsesBinaryName guards against regressing the
 // dynamic usage string back to the literal "cli" prefix. Per-command --help
 // output renders UsageText, so a wrong prefix shows up as

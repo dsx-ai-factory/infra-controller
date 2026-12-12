@@ -661,6 +661,9 @@ message UpgradeFirmwareRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 13;
+    // Reuses supplied logins for later power actions on one explicit component.
+    // Requires device_credential_overrides and a single component selector.
+    bool reuse_credentials_for_target_power = 14;
 }
 
 // FirmwareAuthenticationData selects either one value shared by every target
@@ -853,6 +856,9 @@ message PowerOnRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 9;
 }
 
 // Targets must resolve exclusively to ingested switches. Domain selectors must
@@ -884,6 +890,9 @@ message PowerOffRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 10;
 }
 
 message PowerResetRackRequest {
@@ -906,6 +915,9 @@ message PowerResetRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 10;
 }
 
 message ACPowerCycleRackRequest {
@@ -927,6 +939,9 @@ message ACPowerCycleRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
+    // Optional device logins for direct dispatch. Requires override_readiness_check.
+    // Omitted pairs retain configured credential lookup.
+    DeviceCredentialOverrides device_credential_overrides = 9;
 }
 
 message BringUpRackRequest {

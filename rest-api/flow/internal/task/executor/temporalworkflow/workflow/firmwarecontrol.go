@@ -4,6 +4,7 @@
 package workflow
 
 import (
+	"fmt"
 	"maps"
 	"time"
 
@@ -94,13 +95,35 @@ func firmwareControl(
 		return updateFinishedTaskStatus(ctx, reqInfo.TaskID, err, nil)
 	}
 
+	rule := reqInfo.RuleDefinition
+	if info.PostFirmwarePowerCredentials != nil &&
+		workflow.GetVersion(ctx, firmwareTargetPowerChangeID, workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+		if len(reqInfo.Components) != 1 {
+			return updateFinishedTaskStatus(ctx, reqInfo.TaskID, fmt.Errorf("firmware power credential reuse requires a single resolved target"), nil)
+		}
+		componentType := reqInfo.Components[0].Type
+		target := typeToTargets[componentType]
+		err := target.Validate()
+		if err != nil {
+			return updateFinishedTaskStatus(ctx, reqInfo.TaskID, err, nil)
+		}
+		rule = firmwareTargetPowerRule(rule, componentType)
+		if byType, ok := operationInfo.(componentOperationInfo); ok {
+			if selected, ok := byType[componentType].(*operations.FirmwareControlTaskInfo); ok {
+				byType[componentType] = firmwareTargetPowerInfo{FirmwareControlTaskInfo: selected, PowerTarget: target}
+			}
+		} else {
+			operationInfo = firmwareTargetPowerInfo{FirmwareControlTaskInfo: info, PowerTarget: target}
+		}
+	}
+
 	report, err := executeRuleBasedOperation(
 		ctx,
 		reqInfo.TaskID,
 		executionTargets,
 		typeToTargets,
 		operationInfo,
-		reqInfo.RuleDefinition,
+		rule,
 		reqInfo.TargetResolution,
 		continuations...,
 	)

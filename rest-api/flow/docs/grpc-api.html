@@ -1426,6 +1426,14 @@ All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
                 </tr>
 
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
+                </tr>
+
             </tbody>
           </table>
 
@@ -8127,6 +8135,14 @@ All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
                 </tr>
 
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
+                </tr>
+
             </tbody>
           </table>
 
@@ -8194,6 +8210,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
                 </tr>
 
             </tbody>
@@ -8301,6 +8325,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
                 </tr>
 
             </tbody>
@@ -10840,6 +10872,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>reuse_credentials_for_target_power</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>Reuses supplied logins for later power actions on one explicit component.
+Requires device_credential_overrides and a single component selector. </p></td>
                 </tr>
 
             </tbody>

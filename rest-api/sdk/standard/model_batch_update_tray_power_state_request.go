@@ -35,6 +35,8 @@ type BatchUpdateTrayPowerStateRequest struct {
 	RuleId *string `json:"ruleId,omitempty"`
 	// When true, proceed even if one or more target components (or hosts on the owning rack for rack-scoped components) are reported as not ready by their persisted status. Intended for operator-supervised maintenance.
 	OverrideReadinessCheck *bool `json:"overrideReadinessCheck,omitempty"`
+	// Optional per-request device logins for direct tray power dispatch. Requires overrideReadinessCheck to be true. Omission or null uses configured credentials. This field applies only to tray power endpoints. The same supplied pairs apply to each tray that reaches dispatch.
+	DeviceCredentialOverrides NullablePowerDeviceCredentialOverrides `json:"deviceCredentialOverrides,omitempty"`
 }
 
 type _BatchUpdateTrayPowerStateRequest BatchUpdateTrayPowerStateRequest
@@ -242,6 +244,49 @@ func (o *BatchUpdateTrayPowerStateRequest) SetOverrideReadinessCheck(v bool) {
 	o.OverrideReadinessCheck = &v
 }
 
+// GetDeviceCredentialOverrides returns the DeviceCredentialOverrides field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *BatchUpdateTrayPowerStateRequest) GetDeviceCredentialOverrides() PowerDeviceCredentialOverrides {
+	if o == nil || IsNil(o.DeviceCredentialOverrides.Get()) {
+		var ret PowerDeviceCredentialOverrides
+		return ret
+	}
+	return *o.DeviceCredentialOverrides.Get()
+}
+
+// GetDeviceCredentialOverridesOk returns a tuple with the DeviceCredentialOverrides field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *BatchUpdateTrayPowerStateRequest) GetDeviceCredentialOverridesOk() (*PowerDeviceCredentialOverrides, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DeviceCredentialOverrides.Get(), o.DeviceCredentialOverrides.IsSet()
+}
+
+// HasDeviceCredentialOverrides returns a boolean if a field has been set.
+func (o *BatchUpdateTrayPowerStateRequest) HasDeviceCredentialOverrides() bool {
+	if o != nil && o.DeviceCredentialOverrides.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDeviceCredentialOverrides gets a reference to the given NullablePowerDeviceCredentialOverrides and assigns it to the DeviceCredentialOverrides field.
+func (o *BatchUpdateTrayPowerStateRequest) SetDeviceCredentialOverrides(v PowerDeviceCredentialOverrides) {
+	o.DeviceCredentialOverrides.Set(&v)
+}
+
+// SetDeviceCredentialOverridesNil sets the value for DeviceCredentialOverrides to be an explicit nil
+func (o *BatchUpdateTrayPowerStateRequest) SetDeviceCredentialOverridesNil() {
+	o.DeviceCredentialOverrides.Set(nil)
+}
+
+// UnsetDeviceCredentialOverrides ensures that no value is present for DeviceCredentialOverrides, not even an explicit nil
+func (o *BatchUpdateTrayPowerStateRequest) UnsetDeviceCredentialOverrides() {
+	o.DeviceCredentialOverrides.Unset()
+}
+
 func (o BatchUpdateTrayPowerStateRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -265,6 +310,9 @@ func (o BatchUpdateTrayPowerStateRequest) ToMap() (map[string]interface{}, error
 	}
 	if !IsNil(o.OverrideReadinessCheck) {
 		toSerialize["overrideReadinessCheck"] = o.OverrideReadinessCheck
+	}
+	if o.DeviceCredentialOverrides.IsSet() {
+		toSerialize["deviceCredentialOverrides"] = o.DeviceCredentialOverrides.Get()
 	}
 	return toSerialize, nil
 }

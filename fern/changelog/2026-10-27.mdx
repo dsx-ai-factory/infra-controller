@@ -6,6 +6,10 @@ tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "pro
 
 These notes cover changes available in builds that contain the linked pull requests. For shipped changes, refer to the numbered release notes.
 
+### Device login overrides for tray power control
+
+Provider admins can supply per-request device logins for direct power commands on supported trays through the single-tray and batch-tray REST APIs. Set `overrideReadinessCheck: true` with `deviceCredentialOverrides`. See [tray power credential requirements](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/architecture/flow.md#device-login-overrides-for-tray-power-control).
+
 ### NVLink partitioning configuration defaults
 
 [PR #7336](https://github.com/dsx-ai-factory/infra-controller/pull/7336)

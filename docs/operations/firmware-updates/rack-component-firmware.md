@@ -333,6 +333,13 @@ configured credential lookup for that pair. A failed login with a supplied pair
 does not fall back to stored credentials. These device logins are separate from
 `downloadCredentials`, which authenticates firmware file downloads.
 
+For a single-tray request, an existing power action that follows successful
+firmware work on the same tray also uses the supplied pairs for direct
+dispatch. Related compute restarts use those trays' configured credentials.
+Batch requests use their overrides for firmware and firmware status polling.
+A backend that registers devices during power dispatch can write the supplied
+credentials again for the reboot.
+
 Device overrides require `overrideReadinessCheck: true` and a supported direct
 tray firmware path. Rack REST endpoints ignore `deviceCredentialOverrides` and
 do not forward it to Flow. Standalone compute reprovisioning, DPU updates,
@@ -343,8 +350,9 @@ not support the requested options. Power shelves also require an operation rule
 that includes their firmware step.
 
 Flow encrypts device overrides before persisting tasks or passing them through
-Temporal, and decrypts them inside firmware dispatch and status activities. Task
-reads and audit logs do not return the values. Core does not write overrides to
+Temporal. Firmware dispatch, firmware status polling and eligible same-tray
+power dispatch decrypt the overrides inside their activities. Task reads and
+audit logs do not return the values. Core does not write overrides to
 its credential store; backend registration can persist them in its own store.
 The same Flow encryption key must remain available through retries and restarts.
 
@@ -352,7 +360,7 @@ This protection begins at Flow. For the earlier REST API-to-site hop, refer to
 [proxy confidentiality limitations](../../architecture/flow.md#persisted-firmware-authentication).
 The shared proxy correction is tracked in [#9433](https://github.com/dsx-ai-factory/infra-controller/issues/9433).
 
-Deploy matching Core, Flow and REST versions, replacing older Flow workers before
+Deploy matching Core, Flow, REST and Site Agent versions, replacing older Flow workers before
 accepting tasks with device overrides. Existing clients can continue using
 `authenticationData`; sending both download-authentication aliases with non-null
 values is rejected.

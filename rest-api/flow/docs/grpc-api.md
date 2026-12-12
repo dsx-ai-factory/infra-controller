@@ -317,6 +317,7 @@
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the AC power cycle even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-AddComponentRequest"></a>
 
@@ -2375,6 +2376,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-off even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOnRackRequest"></a>
 
@@ -2388,6 +2390,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-on even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOperations"></a>
 
@@ -2413,6 +2416,7 @@ Core maintenance and Flow tasks are separate records without a correlation ID.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the reset even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerTaskDetails"></a>
 
@@ -3213,6 +3217,7 @@ UpdateTaskScheduleScopeResponse returns the complete scope after reconciliation.
 | override_version_check | [bool](#bool) |  | Overrides firmware version-based checks when deciding whether to apply the update. This allows same-version reapplication and downgrade when the selected component backend supports those operations. It does not bypass readiness checks or state-controller routing. |
 | device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Write-only device login overrides for direct firmware dispatch. Requires override_readiness_check. Unsupported for DPU updates and legacy compute controllers. Omitted pairs retain configured lookup. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| reuse_credentials_for_target_power | [bool](#bool) |  | Reuses supplied logins for later power actions on one explicit component. Requires device_credential_overrides and a single component selector. |
 
 <a name="v1-ValidateComponentsRequest"></a>
 

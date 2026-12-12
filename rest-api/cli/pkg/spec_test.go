@@ -25,6 +25,41 @@ func TestParseSpec_EmbeddedSpec(t *testing.T) {
 	}
 }
 
+func TestPowerCredentialFieldsAreTrayOnly(t *testing.T) {
+	spec, err := ParseSpec(openapi.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]bool{
+		"power-control-tray":           true,
+		"power-control-trays":          true,
+		"power-control-rack":           false,
+		"power-control-racks":          false,
+		"power-control-nvlink-domain":  false,
+		"power-control-nvlink-domains": false,
+	}
+	for _, info := range GeneratedCommandInfos(spec) {
+		want, ok := expected[info.OperationID]
+		if !ok {
+			continue
+		}
+		delete(expected, info.OperationID)
+		found := false
+		for _, field := range info.BodyFormFields {
+			if field.JSONName == "deviceCredentialOverrides" {
+				found = true
+				break
+			}
+		}
+		if found != want {
+			t.Errorf("%s exposes deviceCredentialOverrides = %t, want %t", info.OperationID, found, want)
+		}
+	}
+	if len(expected) != 0 {
+		t.Errorf("missing power commands: %v", expected)
+	}
+}
+
 func TestParseSpec_SchemaTypeNullable(t *testing.T) {
 	yaml := `
 openapi: "3.1.0"

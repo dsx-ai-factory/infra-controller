@@ -72,6 +72,36 @@ inspect Temporal payloads and know the site ID. Flow's secret-key envelopes
 protect its own persisted tasks and worker payloads after receipt; they do not
 replace the generic proxy's key management.
 
+## Device login overrides for tray power control
+
+Provider admins can supply `deviceCredentialOverrides` to
+`PATCH /v2/org/{org}/nico/tray/{id}/power` or
+`PATCH /v2/org/{org}/nico/tray/power` with `overrideReadinessCheck: true`.
+Supply at least one non-null `bmc` or `nvos` pair with a nonempty
+`username` and `password`. The same pairs apply to each tray that reaches
+power dispatch.
+Use a batch filter for NVSwitch trays when supplying NVOS credentials.
+Omitting the field or setting it to `null` uses configured credentials.
+Omitting a pair or setting it to `null` uses the configured lookup for
+that pair. Rack and NVLink domain power
+endpoints ignore the field.
+
+Flow requires `FLOW_DATA_ENCRYPTION_KEY_PATH` for requests with device
+overrides. It encrypts the credentials before storing the power task and
+opens them inside the power dispatch activity. The REST-to-site proxy has
+the [same confidentiality boundary as firmware requests](#persisted-firmware-authentication).
+Deploy matching REST, Site Agent, Flow server and worker versions before
+submitting requests with device overrides.
+
+Core uses the supplied pairs for direct power dispatch on supported managers.
+Backends that register devices, such as NSM or PSM, can retain the supplied
+credentials in their own stores.
+An unsupported manager, a non-NVSwitch target with an NVOS pair, or an
+unsupported power action can fail the asynchronous task. Power-state
+verification uses the existing inventory path. A task can report verification
+failure after Core accepted a power command if inventory does not report the
+expected state.
+
 ## Developer references
 
 - [Local development and service startup](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/flow/README.md)

@@ -1870,6 +1870,9 @@ func (c *grpcClient) InvokeInstancePower(
 func (c *grpcClient) ComponentPowerControl(ctx context.Context, req *corev1.ComponentPowerControlRequest) (*corev1.ComponentPowerControlResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.grpcTimeout)
 	defer cancel()
+	if req.GetCredentialOverrides() != nil {
+		ctx = grpclog.WithoutStatusMessage(ctx)
+	}
 	return c.gclient.ComponentPowerControl(ctx, req)
 }
 

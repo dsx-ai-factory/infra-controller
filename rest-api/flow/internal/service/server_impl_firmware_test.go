@@ -187,10 +187,12 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 		direct     bool
 		subTargets []string
 		code       codes.Code
+		reusePower bool
 	}{
-		{"encrypted submission", true, nil, codes.OK},
-		{"routing required", false, nil, codes.InvalidArgument},
-		{"mixed DPU rejected", true, []string{"bmc", "dpu"}, codes.InvalidArgument},
+		{"encrypted submission", true, nil, codes.OK, false},
+		{"same-tray power credentials use their own authenticated purpose", true, nil, codes.OK, true},
+		{"routing required", false, nil, codes.InvalidArgument, false},
+		{"mixed DPU rejected", true, []string{"bmc", "dpu"}, codes.InvalidArgument, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cipher := newServiceTestCipher(t)
@@ -199,6 +201,7 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 			_, err := server.UpgradeFirmware(context.Background(), &pb.UpgradeFirmwareRequest{
 				TargetSpec:             &pb.OperationTargetSpec{Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}}}}},
 				OverrideReadinessCheck: tc.direct, SubTargets: tc.subTargets, DeviceCredentialOverrides: credentials,
+				ReuseCredentialsForTargetPower: tc.reusePower,
 			})
 			require.Equal(t, tc.code, status.Code(err))
 			if tc.code != codes.OK {
@@ -211,6 +214,58 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 			got, err := firmwareauth.DecryptDeviceCredentials(cipher, info.DeviceCredentials)
 			require.NoError(t, err)
 			require.Equal(t, "device-secret", got.GetBmc().GetPassword())
+			if !tc.reusePower {
+				require.Nil(t, info.PostFirmwarePowerCredentials)
+				return
+			}
+			got, err = firmwareauth.DecryptPowerDeviceCredentials(cipher, info.PostFirmwarePowerCredentials)
+			require.NoError(t, err)
+			require.Equal(t, "device-secret", got.GetBmc().GetPassword())
+			_, err = firmwareauth.DecryptPowerDeviceCredentials(cipher, info.DeviceCredentials)
+			require.Error(t, err)
+
+		})
+	}
+}
+
+func TestFlowServerImpl_PowerCredentials(t *testing.T) {
+	cipher := newServiceTestCipher(t)
+	credentials := &pb.DeviceCredentialOverrides{Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-secret"}}
+	for _, tc := range []struct {
+		name     string
+		direct   bool
+		key      *secret.Cipher
+		wantCode codes.Code
+	}{
+		{"encrypts before submitting", true, cipher, codes.OK},
+		{"direct dispatch required", false, cipher, codes.InvalidArgument},
+		{"missing key rejects before submission", true, nil, codes.FailedPrecondition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := &firmwareTaskManager{}
+			server := &FlowServerImpl{taskManager: manager, dataCipher: tc.key}
+			_, err := server.PowerOnRack(context.Background(), &pb.PowerOnRackRequest{
+				TargetSpec: &pb.OperationTargetSpec{
+					Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{
+						Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}},
+					}},
+				},
+				OverrideReadinessCheck:    tc.direct,
+				DeviceCredentialOverrides: credentials,
+			})
+			require.Equal(t, tc.wantCode, status.Code(err))
+			if tc.wantCode != codes.OK {
+				require.Nil(t, manager.request)
+				return
+			}
+			require.NotContains(t, string(manager.request.Operation.Info), "device-secret")
+			var info operations.PowerControlTaskInfo
+			require.NoError(t, info.Unmarshal(manager.request.Operation.Info))
+			opened, err := firmwareauth.DecryptPowerDeviceCredentials(cipher, info.DeviceCredentials)
+			require.NoError(t, err)
+			require.Equal(t, "device-secret", opened.GetBmc().GetPassword())
+			_, err = firmwareauth.DecryptDeviceCredentials(cipher, info.DeviceCredentials)
+			require.Error(t, err, "power ciphertext cannot be used for firmware")
 		})
 	}
 }
