@@ -4,6 +4,11 @@
 {{- if and .Values.metrics.enabled (eq (int .Values.metrics.port) (int .Values.service.port)) }}
 {{- fail "metrics.port must differ from service.port: metrics are served on a separate listener" }}
 {{- end }}
+{{- range $k, $_ := .Values.extraEnv }}
+{{- if hasPrefix "NICO_" $k }}
+{{- fail (printf "extraEnv must not set %s: configure nico-mcp through chart values, which do not expose tokens" $k) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,6 +25,10 @@ spec:
     metadata:
       labels:
         {{- include "nico-mcp.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
@@ -62,6 +71,13 @@ spec:
             - containerPort: {{ .Values.metrics.port }}
               name: metrics
             {{- end }}
+          {{- with .Values.extraEnv }}
+          env:
+            {{- range $k, $v := . }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          {{- end }}
           # The MCP endpoint only answers JSON-RPC POSTs, so use a TCP probe
           # rather than an HTTP health check.
           readinessProbe:

@@ -4,17 +4,29 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/signal"
+	"slices"
+	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
+	urfave "github.com/urfave/cli/v2"
 
 	appcli "github.com/NVIDIA/infra-controller/rest-api/cli/pkg"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
@@ -405,4 +417,247 @@ func TestRegisterHandler_InvalidPatternReturnsError(t *testing.T) {
 	err := registerHandler(mux, "/{", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid --path")
+}
+
+// TestRun protects the tracing the real binary starts: an endpoint variable
+// turns export on before the MCP server is built, a bad tracing variable is
+// logged and does not stop the server, and the spans still queued are flushed
+// when it stops, after the listeners have drained and within the flush timeout.
+func TestRun(t *testing.T) {
+	// docs/operations/nico-mcp.md promises this value; the bounds below are counted from it.
+	require.Equal(t, 5*time.Second, tracingShutdownTimeout)
+	for _, tc := range []struct {
+		name string
+		// scheduleDelay is OTEL_BSP_SCHEDULE_DELAY, in milliseconds.
+		scheduleDelay string
+		// inFlight sends SIGTERM while the tool call is waiting for NICo REST.
+		inFlight bool
+		// collectorHangs makes the collector take the export and never answer.
+		collectorHangs bool
+		// wantExports is the number of OTLP requests the collector receives,
+		// none of them before the server stops.
+		wantExports int
+		// wantErrorLogs are the error-level messages Run logs.
+		wantErrorLogs []string
+	}{
+		{
+			// The batch delay outlasts the test, so only the flush on shutdown can deliver the span.
+			name:          "an endpoint variable exports the tool call span when the server stops",
+			scheduleDelay: "10000",
+			wantExports:   1,
+		},
+		{
+			name:          "a bad tracing variable is logged and leaves the server running without tracing",
+			scheduleDelay: "not-a-number",
+			wantErrorLogs: []string{"nico-mcp: failed to initialize tracing: OTEL_BSP_SCHEDULE_DELAY must be an integer from 100 through 10000"},
+		},
+		{
+			// The call's span ends while the listeners drain, so a flush before the drain would lose it.
+			name:          "the span of a call in flight at SIGTERM is exported",
+			scheduleDelay: "10000",
+			inFlight:      true,
+			wantExports:   1,
+		},
+		{
+			// Only the flush timeout ends this wait; without it the exporter retries for 30 seconds.
+			name:           "a collector that does not answer holds shutdown for the flush timeout only",
+			scheduleDelay:  "10000",
+			collectorHangs: true,
+			wantExports:    1,
+			wantErrorLogs:  []string{"nico-mcp: failed to shut down tracing: context deadline exceeded"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTracing(t)
+			// Run logs through the standard logrus logger.
+			logs := &logtest.Hook{}
+			previousHooks := logrus.StandardLogger().ReplaceHooks(logrus.LevelHooks{})
+			logrus.StandardLogger().AddHook(logs)
+			t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(previousHooks) })
+
+			// release lets a held collector or NICo REST request finish.
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseHeld := func() { releaseOnce.Do(func() { close(release) }) }
+
+			var mu sync.Mutex
+			var exports [][]byte
+			exported := func() [][]byte {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Clone(exports)
+			}
+			collector := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				exports = append(exports, body)
+				mu.Unlock()
+				if tc.collectorHangs {
+					<-release
+				}
+			}))
+			defer collector.Close()
+			arrived := make(chan struct{}, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.inFlight {
+					arrived <- struct{}{}
+					<-release
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer upstream.Close()
+			// Deferred last so it runs first: the servers wait for held requests to finish.
+			defer releaseHeld()
+
+			// Blank these, so that of the variables named here only the two set
+			// last configure tracing, whatever the tests inherit.
+			for _, name := range []string{
+				"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+				"OTEL_EXPORTER_OTLP_COMPRESSION", "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "OTEL_SERVICE_NAME",
+				"OTEL_RESOURCE_ATTRIBUTES", "OTEL_TRACES_SAMPLER", "OTEL_PROPAGATORS",
+				"OTEL_EXPORTER_OTLP_TIMEOUT", "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "OTEL_BSP_EXPORT_TIMEOUT",
+				"OTEL_BSP_MAX_QUEUE_SIZE", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE",
+			} {
+				t.Setenv(name, "")
+			}
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.URL)
+			t.Setenv("OTEL_BSP_SCHEDULE_DELAY", tc.scheduleDelay)
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			address := listener.Addr().String()
+			require.NoError(t, listener.Close())
+
+			// The test takes SIGTERM as well, so one sent before Run listens for
+			// it cannot end the test binary.
+			signals := make(chan os.Signal, 1)
+			signal.Notify(signals, syscall.SIGTERM)
+			defer signal.Stop(signals)
+
+			app := &urfave.App{
+				Flags: ServeFlags(),
+				Action: func(c *urfave.Context) error {
+					return Run(c, []byte(synthSpec))
+				},
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- app.Run([]string{"nico-mcp", "--listen", address, "--base-url", upstream.URL, "--org", "tester"})
+			}()
+			listening := func() bool {
+				conn, dialErr := net.Dial("tcp", address)
+				if dialErr != nil {
+					return false
+				}
+				_ = conn.Close()
+				return true
+			}
+			require.Eventually(t, listening, 10*time.Second, 10*time.Millisecond, "nico-mcp is not listening")
+
+			// The call runs beside the test, so SIGTERM can arrive while it waits.
+			type callResult struct {
+				status int
+				body   []byte
+				err    error
+			}
+			called := make(chan callResult, 1)
+			go func() {
+				var result callResult
+				defer func() { called <- result }()
+				var req *http.Request
+				req, result.err = http.NewRequest(http.MethodPost, "http://"+address+"/mcp", bytes.NewReader(jsonrpcRequest(1, "tools/call", map[string]any{
+					"name":      "nico_get_all_foo",
+					"arguments": map[string]any{},
+				})))
+				if result.err != nil {
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				var resp *http.Response
+				resp, result.err = http.DefaultClient.Do(req)
+				if result.err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				result.status = resp.StatusCode
+				result.body, result.err = io.ReadAll(resp.Body)
+			}()
+			requireCalled := func() {
+				result := <-called
+				require.NoError(t, result.err)
+				require.Equal(t, http.StatusOK, result.status)
+				toolResult := decodeToolCallResult(t, result.body)
+				require.False(t, toolResult.IsError, "tool call failed: %s", result.body)
+				// A JSON-RPC error has no result, so it decodes as one that did not fail.
+				require.NotEmpty(t, firstText(toolResult), "tool call returned no result: %s", result.body)
+			}
+			if tc.inFlight {
+				select {
+				case <-arrived:
+				case result := <-called:
+					require.Failf(t, "the tool call ended without waiting for NICo REST", "status %d, error %v: %s", result.status, result.err, result.body)
+				}
+			} else {
+				requireCalled()
+			}
+			require.Empty(t, exported(), "exports before the server stops")
+
+			// The signal is sent again when Run was not yet listening for it.
+			// The test sees each one arrive before going on, so none is still
+			// on its way when the test stops taking them.
+			process, err := os.FindProcess(os.Getpid())
+			require.NoError(t, err)
+			sigterm := func() {
+				_ = process.Signal(syscall.SIGTERM)
+				<-signals
+			}
+			if tc.inFlight {
+				// A closed listener shows that Run is draining the call.
+				require.Eventually(t, func() bool {
+					sigterm()
+					return !listening()
+				}, 10*time.Second, 10*time.Millisecond, "the listener did not close after SIGTERM")
+				require.Empty(t, exported(), "exports while the call is in flight")
+				releaseHeld()
+				requireCalled()
+			}
+			if tc.collectorHangs {
+				// Uptime before the stop, so a flush timeout that began when
+				// the server started would run out early.
+				time.Sleep(250 * time.Millisecond)
+			}
+			stopping := time.Now()
+			var runErr error
+			require.Eventually(t, func() bool {
+				sigterm()
+				select {
+				case runErr = <-done:
+					return true
+				case <-time.After(50 * time.Millisecond):
+					return false
+				}
+			}, tracingShutdownTimeout+3*time.Second, time.Millisecond, "Run did not return within the flush timeout after SIGTERM")
+			require.NoError(t, runErr)
+			if tc.collectorHangs {
+				// The flush gets its whole timeout, counted from the stop.
+				require.GreaterOrEqual(t, time.Since(stopping), tracingShutdownTimeout, "the flush gave up before its timeout")
+			}
+
+			flushed := exported()
+			require.Len(t, flushed, tc.wantExports)
+			for _, export := range flushed {
+				require.True(t, bytes.Contains(export, []byte("nico-mcp")), "the export does not name the nico-mcp service")
+				require.True(t, bytes.Contains(export, []byte("tools/call nico_get_all_foo")), "the export does not hold the tool call span")
+			}
+			var errorLogs []string
+			for _, entry := range logs.AllEntries() {
+				if entry.Level == logrus.ErrorLevel {
+					errorLogs = append(errorLogs, entry.Message)
+				}
+			}
+			require.Equal(t, tc.wantErrorLogs, errorLogs)
+		})
+	}
 }
