@@ -95,7 +95,8 @@ pub async fn for_tenant(
     tenant_organization_id: String,
 ) -> Result<Vec<LogicalPartition>, DatabaseError> {
     let results: Vec<LogicalPartition> = {
-        let query = "SELECT * FROM nvlink_logical_partitions WHERE tenant_organization_id=$1";
+        let query = "SELECT row_to_json(p.*) FROM nvlink_logical_partitions p
+                     WHERE tenant_organization_id=$1";
         let partitions: Vec<LogicalPartitionSnapshotPgJson> = sqlx::query_as(query)
             .bind(tenant_organization_id)
             .fetch_all(txn)
@@ -282,6 +283,35 @@ mod tests {
 
     const MULTICAST_SCALE_MIGRATION: &str =
         include_str!("../migrations/20261202101500_nvlink_multicast_scale_with_gpu_count.sql");
+
+    #[crate::sqlx_test]
+    async fn for_tenant_returns_only_matching_partitions(pool: sqlx::PgPool) {
+        let expected = create(
+            &NewLogicalPartition {
+                id: uuid::Uuid::new_v4().into(),
+                config: LogicalPartitionConfig {
+                    metadata: Metadata {
+                        name: "partition".to_string(),
+                        labels: [("team".to_string(), "compute".to_string())].into(),
+                        ..Default::default()
+                    },
+                    tenant_organization_id: "example".parse().unwrap(),
+                    scale_multicast_with_gpu_count: false,
+                },
+            },
+            &mut pool.acquire().await.unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let matches = for_tenant(&pool, "example".to_string()).await.unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, expected.id);
+        assert_eq!(matches[0].labels, expected.labels);
+
+        let other = for_tenant(&pool, "other".to_string()).await.unwrap();
+        assert!(other.is_empty());
+    }
 
     // sqlx_test applies every migration on empty tables, which never exercises the
     // new column defaults against existing rows. Rewind to the predecessor schema first.
