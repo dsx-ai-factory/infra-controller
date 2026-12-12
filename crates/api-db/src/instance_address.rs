@@ -1045,6 +1045,7 @@ mod tests {
                         segment_type: NetworkSegmentType::Tenant,
                         allocation_strategy: Default::default(),
                         infer_slaac_eui64_addresses: false,
+                        ignore_unexpected_devices: false,
                     },
                     status: NetworkSegmentStatus {
                         controller_state: Versioned {
@@ -1677,6 +1678,7 @@ mod segment_has_allocations_tests {
                 can_stretch: Some(false),
                 allocation_strategy: AllocationStrategy::Reserved,
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
             txn.deref_mut(),
             NetworkSegmentControllerState::Ready,
@@ -1756,6 +1758,7 @@ mod segment_has_allocations_tests {
                 can_stretch: Some(false),
                 allocation_strategy: AllocationStrategy::Reserved,
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
             txn.deref_mut(),
             NetworkSegmentControllerState::Ready,

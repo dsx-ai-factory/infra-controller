@@ -655,6 +655,7 @@ fn initial_network_matches(actual: &NetworkSegment, expected: &NewNetworkSegment
         && actual.config.mtu == expected.mtu
         && actual.config.allocation_strategy == expected.allocation_strategy
         && actual.config.infer_slaac_eui64_addresses == expected.infer_slaac_eui64_addresses
+        && actual.config.ignore_unexpected_devices == expected.ignore_unexpected_devices
         && actual.prefixes.len() == expected.prefixes.len()
         && expected.prefixes.iter().all(|expected| {
             actual.prefixes.iter().any(|actual| {
@@ -1313,6 +1314,7 @@ pub(crate) async fn ensure_static_assignments_segment(
         can_stretch: Some(false),
         allocation_strategy: model::network_segment::AllocationStrategy::Reserved,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
     let segment = crate::handlers::network_segment::save_initial_segment(
         api,

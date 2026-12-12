@@ -3935,6 +3935,7 @@ mod tests {
             reserve_first: 0,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: None,
         }
     }

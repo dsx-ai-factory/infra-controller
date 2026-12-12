@@ -75,6 +75,7 @@ macro_rules! network_segment_snapshot_query {
         ns.controller_state, ns.controller_state_version, ns.controller_state_outcome,
         ns.vlan_id, ns.vni_id, ns.network_segment_type, ns.can_stretch,
         ns.allocation_strategy, ns.infer_slaac_eui64_addresses,
+        ns.ignore_unexpected_devices,
         ns.created, ns.updated, ns.deleted,
         COALESCE(prefixes_agg.json, '[]'::json) AS prefixes
      FROM network_segments ns
@@ -97,6 +98,7 @@ macro_rules! network_segment_snapshot_with_history_query {
         ns.controller_state, ns.controller_state_version, ns.controller_state_outcome,
         ns.vlan_id, ns.vni_id, ns.network_segment_type, ns.can_stretch,
         ns.allocation_strategy, ns.infer_slaac_eui64_addresses,
+        ns.ignore_unexpected_devices,
         ns.created, ns.updated, ns.deleted,
         COALESCE(prefixes_agg.json, '[]'::json) AS prefixes,
         COALESCE(history_agg.json, '[]'::json) AS history
@@ -140,8 +142,9 @@ pub async fn persist(
                 network_segment_type,
                 can_stretch,
                 allocation_strategy,
-                infer_slaac_eui64_addresses)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                infer_slaac_eui64_addresses,
+                ignore_unexpected_devices)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             RETURNING id";
     let segment_id: NetworkSegmentId = sqlx::query_as(query)
         .bind(value.id)
@@ -158,6 +161,7 @@ pub async fn persist(
         .bind(value.can_stretch)
         .bind(value.allocation_strategy)
         .bind(value.infer_slaac_eui64_addresses)
+        .bind(value.ignore_unexpected_devices)
         .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
@@ -1475,6 +1479,7 @@ mod tests {
             can_stretch: None,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         };
         let segment_id = segment.id;
 
@@ -1518,6 +1523,7 @@ mod tests {
                 can_stretch: None,
                 allocation_strategy: Default::default(),
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
             &mut txn,
             NetworkSegmentControllerState::Ready,
@@ -1731,6 +1737,7 @@ mod tests {
                 can_stretch: Some(false),
                 allocation_strategy: model::network_segment::AllocationStrategy::Reserved,
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
             &mut txn,
             NetworkSegmentControllerState::Ready,
@@ -1876,6 +1883,7 @@ mod tests {
             reserve_first: 5,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: None,
         };
 
@@ -1928,6 +1936,7 @@ mod tests {
             reserve_first: 3,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: None,
         }
     }
@@ -2455,6 +2464,7 @@ mod tests {
                 can_stretch: Some(true),
                 allocation_strategy: Default::default(),
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
             setup_txn.as_mut(),
             NetworkSegmentControllerState::Ready,

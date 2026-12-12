@@ -60,6 +60,7 @@ async fn parked_address_is_absent_from_active_lookups(
         can_stretch: None,
         allocation_strategy: Default::default(),
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
     let network_segment =
         db::network_segment::persist(new_ns, &mut txn, NetworkSegmentControllerState::Ready)

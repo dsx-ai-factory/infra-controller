@@ -131,6 +131,7 @@ async fn create_stretchable_segment_for_svi_test_with_vpc_type(
             can_stretch: Some(true),
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         txn.as_mut(),
         NetworkSegmentControllerState::Ready,
@@ -194,6 +195,7 @@ async fn test_advance_network_prefix_state(
             can_stretch: None,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         &mut txn,
         NetworkSegmentControllerState::Provisioning,
@@ -304,6 +306,7 @@ async fn test_overlapping_prefix(pool: sqlx::PgPool) -> Result<(), eyre::Report>
         vpc_id: None,
         segment_type: rpc::forge::NetworkSegmentType::Tenant as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
     match env.api.create_network_segment(Request::new(request)).await {
         Ok(_) => Err(eyre::eyre!(
@@ -448,6 +451,7 @@ fn initial_underlay_definition(prefix: &str, gateway: &str) -> NetworkDefinition
         reserve_first: 5,
         allocation_strategy: Default::default(),
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
         vpc_name: None,
     }
 }
@@ -754,6 +758,7 @@ pub(in crate::tests) async fn test_create_initial_vpc_and_attached_network(
             reserve_first: 1,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: Some("zero-dpu-vpc".to_string()),
         },
     )]);
@@ -1296,6 +1301,7 @@ pub(in crate::tests) async fn test_create_initial_network_fails_for_missing_vpc_
             reserve_first: 1,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: Some("missing-vpc".to_string()),
         },
     )]);
@@ -1397,6 +1403,7 @@ async fn test_31_prefix_not_allowed(pool: sqlx::PgPool) -> Result<(), eyre::Repo
         vpc_id: None,
         segment_type: rpc::forge::NetworkSegmentType::Tenant as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
 
     for prefix in &[31, 32] {
@@ -2336,6 +2343,7 @@ async fn test_create_network_segment_with_ipv6_prefix(
         vpc_id: None,
         segment_type: rpc::forge::NetworkSegmentType::Admin as i32,
         infer_slaac_eui64_addresses: true,
+        ignore_unexpected_devices: false,
     };
 
     let response = env
@@ -2429,6 +2437,7 @@ async fn test_create_dual_stack_tenant_segment(pool: sqlx::PgPool) -> Result<(),
         vpc_id: vpc.id,
         segment_type: rpc::forge::NetworkSegmentType::Tenant as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
 
     let response = env
@@ -2518,6 +2527,7 @@ async fn test_ipv6_tenant_prefix_rejected_when_not_in_site_fabric(
         vpc_id: vpc.id,
         segment_type: rpc::forge::NetworkSegmentType::Tenant as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
 
     let result = env.api.create_network_segment(Request::new(request)).await;
@@ -2693,6 +2703,7 @@ async fn flat_vpc_accepts_host_inband_segment(
         vpc_id: vpc.id,
         segment_type: rpc::forge::NetworkSegmentType::HostInband as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
 
     let created = env
@@ -2751,6 +2762,7 @@ async fn flat_vpc_rejects_tenant_segment(
         vpc_id: vpc.id,
         segment_type: rpc::forge::NetworkSegmentType::Tenant as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
 
     let err = env
@@ -2807,6 +2819,7 @@ async fn etv_vpc_rejects_host_inband_segment(
         vpc_id: vpc.id,
         segment_type: rpc::forge::NetworkSegmentType::HostInband as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
 
     let err = env
@@ -3017,6 +3030,7 @@ async fn create_unattached_segment(
             vpc_id: None,
             segment_type: segment_type as i32,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         }))
         .await
         .map(|response| response.into_inner())

@@ -341,6 +341,22 @@ async fn ensure_dhcp_address_for_family(
         )));
     }
 
+    // Addresses that already exist returned above. A managed device keeps getting
+    // addresses; an interface without an owner needs an expected device declaration.
+    // Read the owner columns from the locked row: a cleanup can release the
+    // interface after the caller read its snapshot, and it keeps the association type.
+    if segment.config.ignore_unexpected_devices {
+        let locked_interface =
+            db::machine_interface::find_one(&mut *txn, machine_interface.id).await?;
+        let has_owner = locked_interface.machine_id.is_some()
+            || locked_interface.attached_dpu_machine_id.is_some()
+            || locked_interface.switch_id.is_some()
+            || locked_interface.power_shelf_id.is_some();
+        if !has_owner {
+            db::machine_interface::validate_expected_device(&mut *txn, segment, parsed_mac).await?;
+        }
+    }
+
     let initial_allocation = db::machine_interface::can_apply_expected_allocation(
         &mut *txn,
         machine_interface.id,
@@ -1132,4 +1148,86 @@ pub(crate) async fn discover_dhcp(
     apply_dhcp_overrides(&mut record, &dhcp_overrides, address_family);
 
     Ok(Response::new(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_uuid::switch::SwitchId;
+    use db::TransactionVending as _;
+    use model::machine_interface_address::InterfaceAssociationType;
+
+    use super::*;
+    use crate::test_support::network_segment::FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY;
+
+    /// DHCP reads the interface before it locks the row. A cleanup that releases
+    /// the owner in between must not let an undeclared MAC skip the expected-device
+    /// check, so the check reads ownership from the locked row.
+    #[crate::sqlx_test]
+    async fn checks_expected_device_against_locked_interface(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let env = crate::tests::create_test_env(pool.clone()).await;
+        let relay = FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY.ip();
+        let mac: MacAddress = "7A:7B:7C:7D:7E:5C".parse()?;
+
+        let lease = discover_dhcp(
+            &env.api,
+            rpc::DhcpDiscovery::builder(mac, relay).tonic_request(),
+        )
+        .await?
+        .into_inner();
+        let underlay_segment = lease
+            .segment_id
+            .expect("the lease should name the underlay segment");
+        let interface_id = lease
+            .machine_interface_id
+            .expect("the lease should name its interface");
+
+        // The segment starts ignoring unexpected devices and the lease is released.
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query("UPDATE network_segments SET ignore_unexpected_devices = true WHERE id = $1")
+            .bind(underlay_segment)
+            .execute(&mut *txn)
+            .await?;
+        let released = db::machine_interface_address::delete_by_interface_family(
+            &mut txn,
+            interface_id,
+            IpAddressFamily::Ipv4,
+            AllocationType::Dhcp,
+        )
+        .await?;
+        assert!(released);
+        txn.commit().await?;
+
+        // The snapshot still shows the owner that the cleanup removed.
+        let mut stale_interface = db::machine_interface::find_one(&pool, interface_id).await?;
+        stale_interface.association_type = Some(InterfaceAssociationType::Switch);
+        stale_interface.switch_id = Some(SwitchId::from(uuid::Uuid::new_v4()));
+
+        let mut txn = pool.txn_begin().await?;
+        let segment = db::network_segment::find_by(
+            txn.as_mut(),
+            db::ObjectColumnFilter::One(db::network_segment::IdColumn, &underlay_segment),
+            NetworkSegmentSearchConfig::default(),
+        )
+        .await?
+        .remove(0);
+        let error = ensure_dhcp_address_for_family(
+            &mut txn,
+            &stale_interface,
+            &segment,
+            mac,
+            IpAddressFamily::Ipv4,
+            &[underlay_segment],
+            None,
+        )
+        .await
+        .expect_err("a stale owner must not skip the expected-device check");
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("ignores unexpected devices"));
+        txn.rollback().await?;
+
+        Ok(())
+    }
 }
