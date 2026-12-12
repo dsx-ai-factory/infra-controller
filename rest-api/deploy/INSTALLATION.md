@@ -995,6 +995,31 @@ Each agent pod also reports its own bootstrap, Temporal, and Core gRPC state as 
 | `TEMPORAL_CERT_PATH` | `/etc/temporal-certs` | Path to mounted Temporal TLS certs |
 | `BOOTSTRAP_SECRET_NAME` | `site-registration` | Name of the registration Secret mounted at `/etc/sitereg`. When Cloud rotates the Temporal certificate, the Site Agent writes the new OTP to this Secret's `otp` key. The binary falls back to `bootstrap-info` when it is unset |
 
+### Optional environment variables
+
+The base ConfigMap does not set the variables in this table, so the Site Agent uses its built-in defaults. To change one, add it to the `nico-rest-site-agent-config` ConfigMap. The `nico-rest-site-agent` Helm chart sets none of them either. With the chart, set `envConfig.<NAME>`, which the chart renders into that ConfigMap.
+
+Each value is an integer and applies to one Site Agent pod. The Site Agent reads it once at startup, so a change takes effect when the pod restarts. Changing the ConfigMap does not restart the pods. An unset or empty variable uses the default. Zero is outside every range, and no value is clamped. A variable value that is not an integer stops the Site Agent at startup with `error loading config, <NAME> "<value>" is not a valid integer`, even when the flag is set. A flag value that is not an integer stops it with `invalid value "<value>" for flag -<flag>: parse error`, followed by the flag usage text. A `TEMPORAL_WORKER_*` value outside its range, from the variable or the flag, stops it with `error loading config, <NAME> (flag -<flag>) <value> must be between <minimum> and <maximum>`. An `INVENTORY_CLOUD_PAGE_SIZE` value outside its range stops it with `error loading config, INVENTORY_CLOUD_PAGE_SIZE <value> must be at least 1` or `error loading config, INVENTORY_CLOUD_PAGE_SIZE <value> exceeds the 100 maximum`. The flag named in each row overrides the environment variable.
+
+| Variable | Binary default | Range | Description |
+|---|---|---|---|
+| `INVENTORY_CLOUD_PAGE_SIZE` | `25` | `1` to `100` | Items per inventory page published to Cloud. The value is the starting size: the Site Agent splits a page that would exceed the Temporal payload budget into smaller pages. It applies to every paged inventory except five. Expected Machine, Expected Switch, and Expected Power Shelf pages hold up to `100` items. Expected Rack and Expected Rack Group pages hold up to `25` items, and stay at `25` until their publishers can split a page that exceeds the Temporal payload budget. Site configuration inventory is one unpaged message. The Cloud activity timeout for one page was sized for `25` items. It is `60s`, with Instance Type, Machine, and Instance pages doing the most database work, and `5m` for SSH Key Group, where Cloud waits on the Site for each object. With a value above `25`, a page can run past that timeout. Cloud retries the page once. If the retry also times out, Cloud does not finish applying that page in that cycle. Flag: `-inventoryCloudPageSize` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS` | `10` | `1` to `20` | Maximum number of activity task pollers the Temporal worker runs. Each poller holds one long poll to Temporal. Flag: `-temporalWorkerMaxConcurrentActivityPollers` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS` | `10` | `2` to `20` | Maximum number of workflow task pollers the Temporal worker runs. Each poller holds one long poll to Temporal. The minimum is `2` because the Temporal SDK rejects `1`. Flag: `-temporalWorkerMaxConcurrentWorkflowTaskPollers` |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE` | `128` | `1` to `1000` | Maximum number of activities the Temporal worker runs at once. It caps concurrency and does not bound memory. Flag: `-temporalWorkerMaxConcurrentActivityExecutionSize` |
+
+### Site Agent resources and sizing
+
+The `nico-rest-site-agent` Helm chart defaults each Site Agent pod to requests of `100m` CPU and `128Mi` memory and limits of `1000m` CPU and `1Gi` memory, under `resources`. The chart sets `GOMEMLIMIT` in the Site Agent ConfigMap to 85 percent of `resources.limits.memory`, rounded down to whole MiB. It sets none when that limit is absent, when it is not a whole number of `Mi` or `Gi` with at most nine digits, such as `1.5Gi` or `2G`, or when the result is below 1 MiB. At the default limit, it sets `870MiB`. The Go runtime reads `GOMEMLIMIT` once, when the Site Agent starts.
+
+An `envConfig.GOMEMLIMIT` value replaces the derived value. This chart has no `extraEnv` key, so `extraEnv.GOMEMLIMIT` has no effect and gives no error. Write the value as a quoted string, for example `"1500MiB"`, or `"off"` or `""` for no limit. A `null` value counts as unset, so the chart sets the derived value. Any other value that is not a string fails the render with `envConfig.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"`. In a values file, an unquoted `off` or `false` is a boolean and an unquoted number is a number. The chart does not check a string value. Apart from `off` and the empty string, the Go runtime accepts only digits with an optional `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix. Any other string, such as `1Gi`, stops the Site Agent at startup.
+
+A change to `resources`, including a chart upgrade that changes these defaults, changes the pod template, so the pods restart. A change to `envConfig` alone, including `envConfig.GOMEMLIMIT`, does not restart the pods. It applies at their next restart. A chart upgrade that changes only the ConfigMap also applies at the next restart. One example is an upgrade that adds the derived `GOMEMLIMIT` to a release that sets both limits itself.
+
+The Kustomize base in `base/site-agent/statefulset.yaml` keeps limits of `500m` CPU and `512Mi` memory and sets no `GOMEMLIMIT`. To use the chart defaults with Kustomize, set the limits and `GOMEMLIMIT` in an overlay.
+
+Site Agent CPU and memory use at the default limits was not measured.
+
 ### Secrets mounted at runtime
 
 | Secret | Mount path | Description |

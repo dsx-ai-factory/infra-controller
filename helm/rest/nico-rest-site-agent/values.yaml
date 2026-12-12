@@ -49,13 +49,17 @@ livenessProbe:
     port: http
   periodSeconds: 30
 
+# Requests and limits for each Site Agent pod. `limits.memory` also sets GOMEMLIMIT to
+# 85 percent of it, rounded down to whole MiB, only when it is a whole number of Mi or Gi.
+# `envConfig.GOMEMLIMIT` replaces that value and must be a quoted string, for example
+# "1500MiB", or "off" for no limit.
 resources:
   requests:
     memory: "128Mi"
     cpu: "100m"
   limits:
-    memory: "512Mi"
-    cpu: "500m"
+    memory: "1Gi"
+    cpu: "1000m"
 
 secrets:
   siteRegistration: site-registration
@@ -99,6 +103,8 @@ bootstrap:
     address: nico-rest-site-manager.nico-rest:8100
     tlsSecret: site-manager-tls
 
+# Free-form map of environment variable name to value, rendered into the ConfigMap the
+# Site Agent container loads. The values here are chart defaults.
 envConfig:
   DEV_MODE: "true"
   ENABLE_DEBUG: "true"
@@ -122,5 +128,21 @@ envConfig:
   TEMPORAL_SUBSCRIBE_NAMESPACE: ""
   TEMPORAL_SUBSCRIBE_QUEUE: ""
   TEMPORAL_INVENTORY_SCHEDULE: "@every 3m"
+  # Items per inventory page published to Cloud, 1 to 100. Unset by default,
+  # so the Site Agent default of 25 applies. It does not apply to Expected
+  # Machine, Expected Switch, and Expected Power Shelf pages, which hold up to
+  # 100 items, or to Expected Rack and Expected Rack Group pages, which stay
+  # at 25 until their publishers can split a page that exceeds the Temporal
+  # payload budget.
+  # INVENTORY_CLOUD_PAGE_SIZE: "25"
   TEMPORAL_CERT_PATH: "/etc/temporal-certs"
   TEMPORAL_CERT: "temporal-client-site-agent-certs"
+  # Temporal worker tuning, per pod. The chart sets none of these, so the Site Agent
+  # defaults apply. The Site Agent reads them once at startup and exits on a value
+  # that is not an integer in the stated range.
+  # Concurrent activity task pollers, 1 to 20. Default 10.
+  # TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS: "10"
+  # Concurrent workflow task pollers, 2 to 20. Default 10.
+  # TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS: "10"
+  # Activities one pod runs at once, 1 to 1000. Default 128.
+  # TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE: "128"

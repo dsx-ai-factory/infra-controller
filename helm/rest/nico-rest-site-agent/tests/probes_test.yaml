@@ -80,3 +80,4 @@ tests:
           value:
             ESA_PORT: "8080"
             METRICS_PORT: "2112"
+            GOMEMLIMIT: "870MiB"

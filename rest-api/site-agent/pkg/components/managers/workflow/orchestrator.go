@@ -233,8 +233,13 @@ func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker = worker.New(
 		ManagerAccess.Data.EB.Managers.Workflow.Temporal.Subscriber,
 		ManagerAccess.Conf.EB.Temporal.TemporalSubscribeQueue,
+		// A zero option keeps the Temporal SDK default. The config loader rejects zero, so only
+		// a config built by hand has one.
 		worker.Options{
-			WorkflowPanicPolicy: worker.FailWorkflow,
+			WorkflowPanicPolicy:                worker.FailWorkflow,
+			MaxConcurrentActivityExecutionSize: ManagerAccess.Conf.EB.Temporal.WorkerMaxConcurrentActivityExecutionSize,
+			MaxConcurrentActivityTaskPollers:   ManagerAccess.Conf.EB.Temporal.WorkerMaxConcurrentActivityPollers,
+			MaxConcurrentWorkflowTaskPollers:   ManagerAccess.Conf.EB.Temporal.WorkerMaxConcurrentWorkflowTaskPollers,
 			OnFatalError: func(err error) {
 				stopWorker(eb, status, err)
 			},

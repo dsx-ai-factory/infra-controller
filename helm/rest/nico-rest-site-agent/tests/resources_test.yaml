@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: Site Agent resources
+templates:
+  - configmap.yaml
+  - statefulset.yaml
+release:
+  namespace: nico-rest
+tests:
+  - it: sets the default resources and GOMEMLIMIT to 85 percent of the memory limit
+    asserts:
+      - template: statefulset.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              memory: 128Mi
+              cpu: 100m
+            limits:
+              memory: 1Gi
+              cpu: 1000m
+      - template: configmap.yaml
+        equal:
+          path: data.GOMEMLIMIT
+          value: 870MiB
+
+  - it: derives GOMEMLIMIT from a memory limit in Mi
+    set:
+      resources:
+        limits:
+          memory: 1536Mi
+    asserts:
+      - template: configmap.yaml
+        equal:
+          path: data.GOMEMLIMIT
+          value: 1305MiB
+
+  - it: renders an envConfig GOMEMLIMIT in place of the derived value
+    set:
+      envConfig:
+        GOMEMLIMIT: "off"
+    asserts:
+      - template: configmap.yaml
+        equal:
+          path: data.GOMEMLIMIT
+          value: "off"
+
+  # An unquoted off in a values file reaches the chart as this boolean.
+  - it: rejects an envConfig GOMEMLIMIT that is not a string
+    template: configmap.yaml
+    set:
+      envConfig:
+        GOMEMLIMIT: false
+    asserts:
+      - failedTemplate:
+          errorMessage: envConfig.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"
+
+  - it: derives GOMEMLIMIT when the envConfig GOMEMLIMIT is null
+    set:
+      envConfig:
+        GOMEMLIMIT: null
+    asserts:
+      - template: configmap.yaml
+        equal:
+          path: data.GOMEMLIMIT
+          value: 870MiB
+
+  - it: sets no GOMEMLIMIT for a fractional memory limit
+    set:
+      resources:
+        limits:
+          memory: 1.5Gi
+    asserts:
+      - template: configmap.yaml
+        notExists:
+          path: data.GOMEMLIMIT
+
+  - it: renders without limits and sets no GOMEMLIMIT
+    set:
+      resources:
+        limits: null
+    asserts:
+      - template: statefulset.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              memory: 128Mi
+              cpu: 100m
+      - template: configmap.yaml
+        notExists:
+          path: data.GOMEMLIMIT

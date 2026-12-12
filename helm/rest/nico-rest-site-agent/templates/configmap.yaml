@@ -12,6 +12,21 @@ data:
   {{- /* The probes, containerPorts, and Service use these ports, so envConfig can't override them. */}}
   ESA_PORT: {{ .Values.service.port | quote }}
   METRICS_PORT: {{ .Values.service.metricsPort | quote }}
-  {{- range $key, $value := omit (.Values.envConfig | default dict) "ESA_PORT" "METRICS_PORT" }}
+  {{- $envConfig := .Values.envConfig | default dict }}
+  {{- /* A null GOMEMLIMIT counts as unset. */}}
+  {{- if kindIs "invalid" (get $envConfig "GOMEMLIMIT") }}
+  {{- $envConfig = omit $envConfig "GOMEMLIMIT" }}
+  {{- end }}
+  {{- range $key, $value := omit $envConfig "ESA_PORT" "METRICS_PORT" }}
   {{ $key }}: {{ $value | quote }}
+  {{- end }}
+  {{- /* A GOMEMLIMIT in envConfig replaces the one derived from the memory limit. */}}
+  {{- if hasKey $envConfig "GOMEMLIMIT" }}
+  {{- if not (kindIs "string" (get $envConfig "GOMEMLIMIT")) }}
+  {{- fail "envConfig.GOMEMLIMIT must be a quoted string, for example \"1500MiB\" or \"off\"" }}
+  {{- end }}
+  {{- else }}
+  {{- with include "nico-rest-site-agent.goMemLimit" .Values.resources }}
+  GOMEMLIMIT: {{ . | quote }}
+  {{- end }}
   {{- end }}

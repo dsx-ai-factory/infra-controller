@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	// InventoryCloudPageSize is the number of items to be sent to Cloud at a time
+	// InventoryCloudPageSize is the number of items to be sent to Cloud at a time. It stays at
+	// 25, whatever INVENTORY_CLOUD_PAGE_SIZE is, until this inventory moves to the shared collector.
 	InventoryCloudPageSize = 25
 )
 

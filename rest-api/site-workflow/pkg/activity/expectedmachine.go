@@ -6,13 +6,13 @@ package activity
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	tClient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -23,13 +23,10 @@ import (
 
 // ManageExpectedMachineInventory is an activity wrapper for Expected Machine inventory collection and publishing
 type ManageExpectedMachineInventory struct {
-	siteID                uuid.UUID
-	coreGrpcAtomicClient  *cclient.CoreGrpcAtomicClient
-	temporalPublishClient tClient.Client
-	temporalPublishQueue  string
-	cloudPageSize         int
+	config ManageInventoryConfig
 }
 
+// linkedExpectedMachineInfo pairs an Expected Machine with its linked record, so both are published on the same page
 type linkedExpectedMachineInfo struct {
 	expectedMachine       *corev1.ExpectedMachine
 	linkedExpectedMachine *corev1.LinkedExpectedMachine
@@ -40,165 +37,76 @@ func (memi *ManageExpectedMachineInventory) DiscoverExpectedMachineInventory(ctx
 	logger := log.With().Str("Activity", "DiscoverExpectedMachineInventory").Logger()
 	logger.Info().Msg("Starting activity")
 
-	// Define workflow options
-	workflowOptions := tClient.StartWorkflowOptions{
-		ID:        "update-expectedmachine-inventory-" + memi.siteID.String(),
-		TaskQueue: memi.temporalPublishQueue,
+	inventoryImpl := manageInventoryImpl[string, linkedExpectedMachineInfo, *corev1.ExpectedMachineInventory]{
+		itemType:               "ExpectedMachine",
+		config:                 memi.config,
+		internalFindIDs:        expectedMachineFindIDs,
+		internalFindByIDs:      expectedMachineFindByIDs,
+		internalPagedInventory: expectedMachinePagedInventory,
+		internalFindFallback: func(ctx context.Context, grpcClient *cclient.CoreGrpcClient) ([]string, []linkedExpectedMachineInfo, error) {
+			return expectedMachineFindFallback(ctx, &logger, grpcClient)
+		},
 	}
+	return inventoryImpl.CollectAndPublishInventory(ctx, &logger)
+}
 
-	// Get Site Controller gRPC client
-	grpcClient := memi.coreGrpcAtomicClient.GetClient()
-	if grpcClient == nil {
-		return cclient.ErrCoreGrpcClientNotConnected
-	}
+// Core has no paged find API for Expected Machines, so the ID-based collection path is
+// unimplemented and collection goes through the fallback.
+func expectedMachineFindIDs(ctx context.Context, grpcClient *cclient.CoreGrpcClient) ([]string, error) {
+	return nil, status.Error(codes.Unimplemented, "")
+}
+
+func expectedMachineFindByIDs(ctx context.Context, grpcClient *cclient.CoreGrpcClient, ids []string) ([]linkedExpectedMachineInfo, error) {
+	return nil, status.Error(codes.Unimplemented, "")
+}
+
+// expectedMachineFindFallback returns every Expected Machine on the Site paired with its linked record.
+// A record without an ID is left out of both results, so the two stay the same length.
+func expectedMachineFindFallback(ctx context.Context, logger *zerolog.Logger, grpcClient *cclient.CoreGrpcClient) ([]string, []linkedExpectedMachineInfo, error) {
 	grpcServiceClient := grpcClient.GrpcServiceClient()
 
 	// Call GetAllExpectedMachines to get full list of ExpectedMachines on Site
 	emList, err := grpcServiceClient.GetAllExpectedMachines(ctx, &emptypb.Empty{})
 	if err != nil {
 		logger.Warn().Err(err).Msg("Failed to retrieve ExpectedMachines using Core gRPC API")
-
-		// Error encountered before we've published anything, report inventory collection error to Cloud
-		inventory := &corev1.ExpectedMachineInventory{
-			Timestamp: &timestamppb.Timestamp{
-				Seconds: time.Now().Unix(),
-			},
-			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_FAILED,
-			StatusMsg:       err.Error(),
-		}
-
-		_, serr := memi.temporalPublishClient.ExecuteWorkflow(context.Background(), workflowOptions, "UpdateExpectedMachineInventory", memi.siteID, inventory)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("Failed to publish ExpectedMachine inventory error to Cloud")
-			return serr
-		}
-		return err
+		return nil, nil, err
 	}
 
 	// Call GetAllExpectedMachinesLinked to get linked Machine IDs
-	linkedList, lerr := grpcServiceClient.GetAllExpectedMachinesLinked(ctx, &emptypb.Empty{})
-	if lerr != nil {
-		logger.Warn().Err(lerr).Msg("Failed to retrieve linked Machine IDs using Core gRPC API")
-
-		// Fatal error - report inventory collection error to Cloud
-		inventory := &corev1.ExpectedMachineInventory{
-			Timestamp: &timestamppb.Timestamp{
-				Seconds: time.Now().Unix(),
-			},
-			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_FAILED,
-			StatusMsg:       lerr.Error(),
-		}
-
-		_, serr := memi.temporalPublishClient.ExecuteWorkflow(context.Background(), workflowOptions, "UpdateExpectedMachineInventory", memi.siteID, inventory)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("Failed to publish ExpectedMachine inventory error to Cloud")
-			return serr
-		}
-		return lerr
+	linkedList, err := grpcServiceClient.GetAllExpectedMachinesLinked(ctx, &emptypb.Empty{})
+	if err != nil {
+		logger.Warn().Err(err).Msg("Failed to retrieve linked Machine IDs using Core gRPC API")
+		return nil, nil, err
 	}
 
-	// LinkedExpectedMachine data is missing ExpectedMachine ID so we build an intermediate map using MAC address
+	// Linked records are paired with their Expected Machine by BMC MAC address
 	linkedMachinesByKey := make(map[string]*corev1.LinkedExpectedMachine)
-	for _, linked := range linkedList.ExpectedMachines {
+	for _, linked := range linkedList.GetExpectedMachines() {
 		linkedMachinesByKey[linked.BmcMacAddress] = linked
 	}
 
-	// Build list of ExpectedMachine paired with LinkedExpectedMachine
-	linkedExpectedMachinesInfo := []linkedExpectedMachineInfo{}
-	allExpectedMachineIDs := []string{}
-	for _, em := range emList.ExpectedMachines {
+	ids := []string{}
+	items := []linkedExpectedMachineInfo{}
+	for _, em := range emList.GetExpectedMachines() {
 		// Discard records without ID
 		if em.Id == nil || em.Id.Value == "" {
 			logger.Warn().Str("MAC", em.BmcMacAddress).Str("Serial", em.ChassisSerialNumber).Msg("Discarding ExpectedMachine without ID")
 			continue
 		}
-		allExpectedMachineIDs = append(allExpectedMachineIDs, em.Id.Value)
-		// Find matching LinkedMachine record by MAC address if it exists
-		linked := linkedMachinesByKey[em.BmcMacAddress]
-		linkedExpectedMachinesInfo = append(linkedExpectedMachinesInfo, linkedExpectedMachineInfo{
+		ids = append(ids, em.Id.Value)
+		items = append(items, linkedExpectedMachineInfo{
 			expectedMachine:       em,
-			linkedExpectedMachine: linked,
+			linkedExpectedMachine: linkedMachinesByKey[em.BmcMacAddress],
 		})
 	}
-	totalCount := len(linkedExpectedMachinesInfo)
 
-	logger.Info().Int("ExpectedMachine Count", totalCount).Msg("Built ExpectedMachine list")
-
-	if totalCount == 0 {
-		inventoryPage := getPagedExpectedMachineInventory([]linkedExpectedMachineInfo{}, allExpectedMachineIDs, totalCount, 1, memi.cloudPageSize, corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, "No ExpectedMachines reported by Site Controller")
-
-		_, serr := memi.temporalPublishClient.ExecuteWorkflow(context.Background(), workflowOptions, "UpdateExpectedMachineInventory", memi.siteID, inventoryPage)
-		if serr != nil {
-			logger.Error().Err(serr).Msg("Failed to publish ExpectedMachine inventory to Cloud")
-			return serr
-		}
-		return nil
-	}
-
-	// Calculate total pages needed for Cloud
-	totalCloudPages := totalCount / memi.cloudPageSize
-	if totalCount%memi.cloudPageSize > 0 {
-		totalCloudPages++
-	}
-
-	// Publish ExpectedMachine inventory to Cloud in separate chunks
-	for cloudPage := 1; cloudPage <= totalCloudPages; cloudPage++ {
-		startIndex := (cloudPage - 1) * memi.cloudPageSize
-		endIndex := startIndex + memi.cloudPageSize
-		if endIndex > totalCount {
-			endIndex = totalCount
-		}
-
-		pagedWorkflowOptions := tClient.StartWorkflowOptions{
-			ID:        fmt.Sprintf("%v-%v", workflowOptions.ID, cloudPage),
-			TaskQueue: workflowOptions.TaskQueue,
-		}
-
-		// Create an inventory page with the subset of ExpectedMachines
-		// Slice the list directly for this page
-		pagedInfo := linkedExpectedMachinesInfo[startIndex:endIndex]
-		inventoryPage := getPagedExpectedMachineInventory(
-			pagedInfo,
-			allExpectedMachineIDs,
-			totalCount,
-			cloudPage,
-			memi.cloudPageSize,
-			corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
-			"Successfully retrieved ExpectedMachines from Site Controller",
-		)
-
-		logger.Info().Msgf("Publishing ExpectedMachine inventory page %d to Cloud", cloudPage)
-
-		_, serr := memi.temporalPublishClient.ExecuteWorkflow(context.Background(), pagedWorkflowOptions, "UpdateExpectedMachineInventory", memi.siteID, inventoryPage)
-		if serr != nil {
-			logger.Error().Err(serr).Int("Cloud Page", cloudPage).Msg("Failed to publish ExpectedMachine inventory to Cloud")
-			return serr
-		}
-	}
-
-	return nil
+	return ids, items, nil
 }
 
-// getPagedExpectedMachineInventory returns a subset of ExpectedMachineInventory for a given page
-func getPagedExpectedMachineInventory(
-	pagedInfo []linkedExpectedMachineInfo,
-	allExpectedMachineIDs []string,
-	totalCount int,
-	page int,
-	pageSize int,
-	status corev1.InventoryStatus,
-	statusMessage string,
-) *corev1.ExpectedMachineInventory {
-	totalPages := totalCount / pageSize
-	if totalCount%pageSize > 0 {
-		totalPages++
-	}
-
-	// Build lists for this page from the sliced info list
-	pagedExpectedMachines := make([]*corev1.ExpectedMachine, 0, len(pagedInfo))
-	pagedLinkedMachines := make([]*corev1.LinkedExpectedMachine, 0, len(pagedInfo))
-
-	for _, info := range pagedInfo {
+func expectedMachinePagedInventory(allItemIDs []string, pagedItems []linkedExpectedMachineInfo, input *pagedInventoryInput) *corev1.ExpectedMachineInventory {
+	pagedExpectedMachines := make([]*corev1.ExpectedMachine, 0, len(pagedItems))
+	pagedLinkedMachines := make([]*corev1.LinkedExpectedMachine, 0, len(pagedItems))
+	for _, info := range pagedItems {
 		pagedExpectedMachines = append(pagedExpectedMachines, info.expectedMachine)
 		// Only add LinkedExpectedMachine if it exists (it may be nil if no match was found)
 		if info.linkedExpectedMachine != nil {
@@ -207,34 +115,26 @@ func getPagedExpectedMachineInventory(
 	}
 
 	// Create an inventory page with the subset of ExpectedMachines and matching LinkedMachines
-	inventoryPage := &corev1.ExpectedMachineInventory{
+	inventory := &corev1.ExpectedMachineInventory{
 		ExpectedMachines: pagedExpectedMachines,
 		LinkedMachines:   pagedLinkedMachines,
 		Timestamp: &timestamppb.Timestamp{
 			Seconds: time.Now().Unix(),
 		},
-		InventoryStatus: status,
-		StatusMsg:       statusMessage,
-		InventoryPage: &corev1.InventoryPage{
-			TotalPages:  int32(totalPages),
-			CurrentPage: int32(page),
-			PageSize:    int32(pageSize),
-			TotalItems:  int32(totalCount),
-			ItemIds:     itemIDsForPage(page, totalPages, allExpectedMachineIDs),
-		},
+		InventoryStatus: input.status,
+		StatusMsg:       input.statusMessage,
+		InventoryPage:   input.buildPage(),
 	}
-
-	return inventoryPage
+	if inventory.InventoryPage != nil {
+		inventory.InventoryPage.ItemIds = allItemIDs
+	}
+	return inventory
 }
 
 // NewManageExpectedMachineInventory returns a ManageInventory implementation for Expected Machine activity
-func NewManageExpectedMachineInventory(siteID uuid.UUID, coreGrpcAtomicClient *cclient.CoreGrpcAtomicClient, temporalPublishClient tClient.Client, temporalPublishQueue string, cloudPageSize int) ManageExpectedMachineInventory {
+func NewManageExpectedMachineInventory(config ManageInventoryConfig) ManageExpectedMachineInventory {
 	return ManageExpectedMachineInventory{
-		siteID:                siteID,
-		coreGrpcAtomicClient:  coreGrpcAtomicClient,
-		temporalPublishClient: temporalPublishClient,
-		temporalPublishQueue:  temporalPublishQueue,
-		cloudPageSize:         cloudPageSize,
+		config: config,
 	}
 }
 
