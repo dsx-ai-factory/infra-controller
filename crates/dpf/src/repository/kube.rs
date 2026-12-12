@@ -589,8 +589,20 @@ impl DpuServiceRepository for KubeRepository {
 
     async fn create(&self, service: &DPUService) -> Result<DPUService, DpfError> {
         let namespace = service.meta().namespace.as_deref().unwrap_or("default");
-        let api = self.api(namespace);
-        Ok(api.create(&PostParams::default(), service).await?)
+        let api: Api<DPUService> = self.api(namespace);
+        match api.create(&PostParams::default(), service).await {
+            // NamespaceLifecycle rejects the POST if the namespace is missing, including if it
+            // disappeared just before the write. Keep this distinct from a missing CRD.
+            Err(kube::Error::Api(status))
+                if status.is_not_found()
+                    && status.details.as_ref().is_some_and(|details| {
+                        details.kind == "namespaces" && details.name == namespace
+                    }) =>
+            {
+                Err(DpfError::not_found("Namespace", namespace))
+            }
+            result => Ok(result?),
+        }
     }
 
     async fn patch(
@@ -1008,6 +1020,7 @@ mod tests {
     use super::KubeRepository;
     use crate::crds::dpuservicechains_generated::DPUServiceChain;
     use crate::crds::dpuserviceinterfaces_generated::DPUServiceInterface;
+    use crate::crds::dpuservices_generated::DPUService;
     use crate::error::DpfError;
     use crate::repository::{
         DpuServiceChainRepository, DpuServiceInterfaceRepository, DpuServiceRepository,
@@ -1066,6 +1079,62 @@ mod tests {
             },
         }))
         .expect("chain fixture follows the generated CRD schema")
+    }
+
+    /// Verifies the namespaced create sends a single POST and identifies a missing namespace so
+    /// the controller can wait for provisioning without creating the service anywhere else.
+    #[tokio::test]
+    async fn dpu_service_create_reports_missing_namespace() {
+        // Use a management namespace distinct from the client's default.
+        let (service, mut handle) = mock::pair::<Request<Body>, Response<Body>>();
+        let repository = KubeRepository::with_client(Client::new(service, "default"));
+        let service: DPUService = serde_json::from_value(json!({
+            "apiVersion": "svc.dpu.nvidia.com/v1alpha1",
+            "kind": "DPUService",
+            "metadata": {"name": "extension-service", "namespace": "tenant-workloads"},
+            "spec": {"helmChart": {"source": {
+                "repoURL": "https://charts.example.com",
+                "chart": "extension",
+                "version": "1.0.0",
+            }}}
+        }))
+        .expect("valid DPUService fixture");
+
+        // Simulate the API server rejecting a create because the selected namespace is absent.
+        let create = DpuServiceRepository::create(&repository, &service);
+        let reject = async {
+            let (request, send_response) = handle.next_request().await.unwrap();
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(
+                request.uri().path(),
+                "/apis/svc.dpu.nvidia.com/v1alpha1/namespaces/tenant-workloads/dpuservices"
+            );
+            let response = json!({
+                "status": "Failure",
+                "reason": "NotFound",
+                "code": 404,
+                "message": "namespaces \"tenant-workloads\" not found",
+                "details": {"kind": "namespaces", "name": "tenant-workloads"},
+            });
+            send_response.send_response(
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(response.to_string().into_bytes()))
+                    .unwrap(),
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(create, reject)
+        })
+        .await
+        .expect("the rejected create must return without a second Kubernetes request");
+
+        // Surface the requested namespace as the missing resource for reconciliation.
+        assert!(matches!(
+            result,
+            Err(DpfError::NotFound { kind: "Namespace", name }) if name == "tenant-workloads"
+        ));
     }
 
     /// Verifies DPUService patches use RFC 6902, classify HTTP 409 as retryable conflict, preserve

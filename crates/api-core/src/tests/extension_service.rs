@@ -100,6 +100,39 @@ const TEST_DPF_HELM_CHART_SERVICE_DATA_VERSION_2: &str = r#"{
     "updateStrategy": {"type": "OnDelete"}
   }
 }"#;
+const TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE: &str = r#"{
+  "repoURL": "oci://registry.example.com/charts",
+  "chartName": "tenant-service",
+  "chartVersion": "1.2.3",
+  "serviceID": "tenant-service-v1",
+  "namespace": "tenant-workloads",
+  "deployInCluster": false,
+  "security": {"privileged": false, "spiffe": {}},
+  "values": {"serviceDaemonSet": {"labels": {"chart-path": "preserved"}}},
+  "serviceDaemonSet": {
+    "labels": {"app.kubernetes.io/name": "tenant-service"},
+    "annotations": {"example.com/owner": "tenant"},
+    "resources": {"nvidia.com/bf_sf": 1},
+    "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1}}
+  }
+}"#;
+const TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE_VERSION_2: &str = r#"{
+  "repoURL": "oci://registry.example.com/charts",
+  "chartName": "tenant-service",
+  "chartVersion": "2.0.0",
+  "serviceID": "tenant-service-v1",
+  "namespace": "tenant-workloads",
+  "deployInCluster": false,
+  "security": {"privileged": true},
+  "values": {"replicas": 2, "serviceDaemonSet": {"labels": {"chart-path": "still-preserved"}}},
+  "serviceDaemonSet": {
+    "labels": {"app.kubernetes.io/name": "tenant-service-v2"},
+    "annotations": {},
+    "resources": {"nvidia.com/bf_sf": "2"},
+    "updateStrategy": {"type": "OnDelete"}
+  }
+}"#;
+const TEST_DPU_SERVICE_NAMESPACE: &str = "tenant-workloads";
 const CREDENTIAL_CLEANUP_FAILURE_METRIC: &str =
     "carbide_extension_service_credential_cleanup_failures_total";
 
@@ -795,7 +828,7 @@ async fn test_networked_dpf_registration_waits_then_deletes_before_reconciliatio
     mock.expect_create_dpu_service().times(0);
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_chains()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -1021,7 +1054,7 @@ async fn test_networked_dpf_registration_reconciles_two_slot_inventory(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning({
@@ -1211,7 +1244,7 @@ async fn test_networked_dpf_registration_retries_partial_parent_creation(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(3)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(3)
         .returning({
@@ -1380,7 +1413,7 @@ async fn test_networked_registration_accepts_owned_interface_create_conflict(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -1487,7 +1520,7 @@ async fn test_networked_registration_rejects_foreign_interface_create_conflict(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -1584,7 +1617,7 @@ async fn test_networked_registration_rejects_foreign_chain_create_conflict(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -1672,7 +1705,7 @@ async fn test_networked_registration_waits_for_terminating_interface_create_conf
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -1777,7 +1810,7 @@ async fn test_networked_dpf_registration_waits_for_desired_interface_finalizer(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(2)
-        .returning(move |_| Ok(Some(service.clone())));
+        .returning(move |_, _| Ok(Some(service.clone())));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(2)
         .returning({
@@ -1898,7 +1931,7 @@ async fn test_networked_dpf_registration_waits_for_desired_chain_finalizer(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(3)
-        .returning(move |_| Ok(Some(service.clone())));
+        .returning(move |_, _| Ok(Some(service.clone())));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(3)
         .returning(move |_| Ok(interfaces.clone()));
@@ -2030,7 +2063,7 @@ async fn test_networked_dpf_registration_rejects_foreign_parent_after_scoped_lis
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -2118,7 +2151,7 @@ async fn test_networked_dpf_registration_rejects_foreign_chain_after_scoped_list
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -2277,7 +2310,7 @@ async fn assert_disabled_registration_resumes_after_enabled_restart(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -2414,7 +2447,7 @@ async fn test_ready_networked_registration_repairs_expanded_slots_after_family_d
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(2)
-        .returning(move |_| Ok(Some(observed_service.clone())));
+        .returning(move |_, _| Ok(Some(observed_service.clone())));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(2)
         .returning({
@@ -2611,7 +2644,7 @@ async fn test_ready_networked_registration_repairs_mutable_dpu_service_drift(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service().times(4).returning({
         let live_service = Arc::clone(&live_service);
-        move |_| Ok(Some(live_service.lock().unwrap().clone()))
+        move |_, _| Ok(Some(live_service.lock().unwrap().clone()))
     });
     mock.expect_list_detached_dpu_service_interfaces()
         .times(3)
@@ -2632,7 +2665,7 @@ async fn test_ready_networked_registration_repairs_mutable_dpu_service_drift(
     mock.expect_patch_dpu_service().times(3).returning({
         let live_service = Arc::clone(&live_service);
         let patch_attempts = Arc::clone(&patch_attempts);
-        move |name, patch| {
+        move |name, _, patch| {
             assert_eq!(name, expected_service_name.as_str());
             // Every retry must restore the automatically derived quantity, not just security.
             let resources = patch
@@ -2947,7 +2980,7 @@ async fn test_ready_networked_registration_repairs_mutable_parent_drift(
     let observed_service = dpu_service_observation(&projection.service);
     mock.expect_get_dpu_service()
         .times(4)
-        .returning(move |_| Ok(Some(observed_service.clone())));
+        .returning(move |_, _| Ok(Some(observed_service.clone())));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(4)
         .returning({
@@ -3242,7 +3275,7 @@ async fn test_chain_exclusions_survive_restart_repair_and_registration_recreatio
     let observed_service = dpu_service_observation(&original.service);
     mock.expect_get_dpu_service()
         .times(4)
-        .returning(move |_| Ok(Some(observed_service.clone())));
+        .returning(move |_, _| Ok(Some(observed_service.clone())));
     let observed_interfaces = original
         .interfaces
         .iter()
@@ -3468,7 +3501,7 @@ async fn test_ready_networked_registration_rejects_service_interface_network_dri
     let observed_service = dpu_service_observation(&desired.service);
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(move |_| Ok(Some(observed_service.clone())));
+        .returning(move |_, _| Ok(Some(observed_service.clone())));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .return_once(move |_| Ok(observed_interfaces));
@@ -3704,7 +3737,7 @@ async fn test_retained_endpoint_defers_shrunk_slots_until_capacity_drains(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service().returning({
         let live_service = Arc::clone(&live_service);
-        move |_| Ok(live_service.lock().unwrap().clone())
+        move |_, _| Ok(live_service.lock().unwrap().clone())
     });
     mock.expect_list_detached_dpu_service_interfaces()
         .returning({
@@ -3771,7 +3804,7 @@ async fn test_retained_endpoint_defers_shrunk_slots_until_capacity_drains(
         let live_service = Arc::clone(&live_service);
         let service_patch_calls = Arc::clone(&service_patch_calls);
         let expected_service_name = original.service.name.clone();
-        move |name, patch| {
+        move |name, _, patch| {
             assert_eq!(name, expected_service_name.as_str());
             assert_eq!(patch, expected_service_patch);
             service_patch_calls.fetch_add(1, Ordering::Relaxed);
@@ -4019,12 +4052,12 @@ async fn test_networked_to_unnetworked_replacement_retries_and_preserves_mac(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service().times(5).returning({
         let live_service = Arc::clone(&live_service);
-        move |_| Ok(live_service.lock().unwrap().clone())
+        move |_, _| Ok(live_service.lock().unwrap().clone())
     });
     mock.expect_delete_dpu_service().times(1).returning({
         let live_service = Arc::clone(&live_service);
         let deletion_order = Arc::clone(&deletion_order);
-        move |name, _| {
+        move |name, _, _| {
             *live_service.lock().unwrap() = None;
             deletion_order
                 .lock()
@@ -4277,7 +4310,7 @@ async fn test_topology_replacement_refuses_placement_drift_without_deleting(
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .return_once(move |_| Ok(Some(drifted_service)));
+        .return_once(move |_, _| Ok(Some(drifted_service)));
     mock.expect_delete_dpu_service().times(0);
     mock.expect_delete_detached_dpu_service_chain().times(0);
     mock.expect_delete_detached_dpu_service_interface().times(0);
@@ -4388,11 +4421,11 @@ async fn test_ipv4_to_ipv6_replacement_finalizes_old_graph_without_creating_ipv6
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service().times(4).returning({
         let live_service = Arc::clone(&live_service);
-        move |_| Ok(live_service.lock().unwrap().clone())
+        move |_, _| Ok(live_service.lock().unwrap().clone())
     });
     mock.expect_delete_dpu_service().times(1).returning({
         let live_service = Arc::clone(&live_service);
-        move |_, _| {
+        move |_, _, _| {
             *live_service.lock().unwrap() = None;
             Ok(())
         }
@@ -4530,9 +4563,8 @@ async fn test_ipv4_to_ipv6_replacement_finalizes_old_graph_without_creating_ipv6
     Ok(())
 }
 
-/// Verifies registration rejects a missing family, multiple interfaces, and
-/// non-DPF delivery because the current allocator cannot realize those
-/// contracts, preventing invalid definitions from becoming durable state.
+/// Verifies Service VPC rejects unsupported interfaces, delivery types, and namespaces before
+/// persisting registrations the controller cannot realize.
 #[crate::sqlx_test]
 async fn test_service_vpc_registration_rejects_invalid_shapes(
     db_pool: sqlx::PgPool,
@@ -4542,6 +4574,7 @@ async fn test_service_vpc_registration_rejects_invalid_shapes(
     let unspecified_id = ExtensionServiceId::new();
     let too_many_id = ExtensionServiceId::new();
     let wrong_type_id = ExtensionServiceId::new();
+    let custom_namespace_id = ExtensionServiceId::new();
 
     // The zero enum value means "not provided" and must not become IPv4.
     let unspecified = env
@@ -4614,6 +4647,30 @@ async fn test_service_vpc_registration_rejects_invalid_shapes(
         .expect_err("service VPC interfaces require DPF Helm delivery");
     assert_eq!(wrong_type.code(), tonic::Code::InvalidArgument);
 
+    // A valid Helm service and IPv4 requirement cannot be combined in a custom namespace.
+    let error = env
+        .api
+        .create_dpu_extension_service(Request::new(rpc::CreateDpuExtensionServiceRequest {
+            service_id: Some(custom_namespace_id.to_string()),
+            service_name: "custom-namespace-service-vpc".to_string(),
+            tenant_organization_id: "best_org".to_string(),
+            service_type: rpc::DpuExtensionServiceType::DpfHelmChart.into(),
+            dpu_target: Some(rpc::DpuExtensionServiceDpuTarget::All as i32),
+            service_vpc_interfaces: vec![rpc::ServiceVpcInterfaceRequirement {
+                address_family: rpc::ServiceVpcAddressFamily::Ipv4 as i32,
+            }],
+            data: TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE.to_string(),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("custom namespace must not be accepted with a Service VPC interface");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error
+            .message()
+            .contains("service VPC interfaces require the DPF operator namespace")
+    );
+
     // Rejected requests must not leave registrations that later become visible.
     let persisted = env
         .api
@@ -4622,6 +4679,7 @@ async fn test_service_vpc_registration_rejects_invalid_shapes(
                 unspecified_id.to_string(),
                 too_many_id.to_string(),
                 wrong_type_id.to_string(),
+                custom_namespace_id.to_string(),
             ],
         }))
         .await?
@@ -5132,28 +5190,26 @@ async fn test_dpf_contract_removal_rejects_existing_attachments(
     Ok(())
 }
 
-/// Verifies mutable DPF fields replace stable V1 while retaining identity and the observed
-/// revision.
-/// The revision guard prevents stale reconciliation from overwriting a newer Kubernetes object.
+/// Verifies mutable DPF fields replace stable V1 in the selected namespace using the observed
+/// revision. This guards against stale writes, namespace moves, and unsupported network updates.
 #[crate::sqlx_test]
 async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
     db_pool: sqlx::PgPool,
 ) -> Result<(), eyre::Report> {
     let service_id = ExtensionServiceId::new();
-    let initial_data =
-        model::extension_service::DpfHelmChartServiceData::parse(TEST_DPF_HELM_CHART_SERVICE_DATA)?;
+    let initial_data_json = TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE;
+    let initial_data = model::extension_service::DpfHelmChartServiceData::parse(initial_data_json)?;
     let initial_projection = project_dpu_service(
         service_id,
-        carbide_dpf::NAMESPACE,
+        TEST_DPU_SERVICE_NAMESPACE,
         &initial_data,
         ExtensionServiceDeploymentType::DemandDriven,
     );
-    let updated_data_json = TEST_DPF_HELM_CHART_SERVICE_DATA_VERSION_2.to_string();
-    let updated_data =
-        model::extension_service::DpfHelmChartServiceData::parse(&updated_data_json)?;
+    let updated_data_json = TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE_VERSION_2;
+    let updated_data = model::extension_service::DpfHelmChartServiceData::parse(updated_data_json)?;
     let updated_projection = project_dpu_service(
         service_id,
-        carbide_dpf::NAMESPACE,
+        TEST_DPU_SERVICE_NAMESPACE,
         &updated_data,
         ExtensionServiceDeploymentType::DemandDriven,
     );
@@ -5166,18 +5222,27 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
     let mut mock = MockDpfOperations::new();
     mock.expect_create_dpu_service()
         .times(1)
-        .returning(|service| Ok(dpu_service_observation(service)));
+        .returning(|service| {
+            assert_eq!(service.namespace, TEST_DPU_SERVICE_NAMESPACE);
+            Ok(dpu_service_observation(service))
+        });
     mock.expect_get_dpu_service()
         .times(1)
         .withf({
             let expected_name = expected_name.clone();
-            move |name| name == expected_name.as_str()
+            move |name, namespace| {
+                name == expected_name.as_str() && namespace == TEST_DPU_SERVICE_NAMESPACE
+            }
         })
-        .returning(move |_| Ok(Some(existing.clone())));
+        .returning(move |_, _| Ok(Some(existing.clone())));
     mock.expect_patch_dpu_service()
         .times(1)
-        .withf(move |name, patch| name == expected_name.as_str() && patch == &expected_patch)
-        .returning(move |_, _| Ok(patched.clone()));
+        .withf(move |name, namespace, patch| {
+            name == expected_name.as_str()
+                && namespace == TEST_DPU_SERVICE_NAMESPACE
+                && patch == &expected_patch
+        })
+        .returning(move |_, _, _| Ok(patched.clone()));
     let env = create_dpf_controller_test_env(db_pool, mock).await;
     create_test_tenants(&env).await?;
 
@@ -5191,7 +5256,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
             description: Some("before update".to_string()),
             tenant_organization_id: "best_org".to_string(),
             service_type: rpc::DpuExtensionServiceType::DpfHelmChart.into(),
-            data: TEST_DPF_HELM_CHART_SERVICE_DATA.to_string(),
+            data: initial_data_json.to_string(),
             credential: None,
             observability: None,
             deployment_type: 0,
@@ -5211,7 +5276,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
             service_id: service_id.to_string(),
             service_name: None,
             description: None,
-            data: TEST_DPF_HELM_CHART_SERVICE_DATA_VERSION_2.to_string(),
+            data: updated_data_json.to_string(),
             credential: None,
             observability: None,
             if_version_ctr_match: Some(0),
@@ -5219,6 +5284,40 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
         .await
         .expect_err("a stale API revision must be rejected before replacing V1");
     assert_eq!(stale_update.code(), tonic::Code::FailedPrecondition);
+
+    // A replacement cannot drop the custom namespace or add a Service VPC interface there.
+    for (data, service_vpc_interfaces, expected_message) in [
+        // Omitting the custom namespace would change the Kubernetes object identity.
+        (
+            TEST_DPF_HELM_CHART_SERVICE_DATA_VERSION_2.to_string(),
+            None,
+            "namespace cannot be changed",
+        ),
+        // Preserving the namespace still forbids adding a Service VPC interface.
+        (
+            updated_data_json.to_string(),
+            Some(rpc::ServiceVpcInterfaceRequirements {
+                interfaces: vec![rpc::ServiceVpcInterfaceRequirement {
+                    address_family: rpc::ServiceVpcAddressFamily::Ipv4 as i32,
+                }],
+            }),
+            "service VPC interfaces require the DPF operator namespace",
+        ),
+    ] {
+        let error = env
+            .api
+            .update_dpu_extension_service(Request::new(rpc::UpdateDpuExtensionServiceRequest {
+                service_id: service_id.to_string(),
+                service_vpc_interfaces,
+                data,
+                if_version_ctr_match: Some(1),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("the invalid topology must be rejected before replacing V1");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains(expected_message));
+    }
 
     // Replace V1 through the public API and request asynchronous reconciliation.
     let updated = env
@@ -5228,7 +5327,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
             service_id: service_id.to_string(),
             service_name: Some("updated-dpf-service".to_string()),
             description: Some("after update".to_string()),
-            data: updated_data_json.clone(),
+            data: updated_data_json.to_string(),
             credential: None,
             observability: None,
             if_version_ctr_match: Some(1),
@@ -5255,7 +5354,7 @@ async fn test_dpf_helm_chart_update_replaces_v1_and_requests_reconciliation(
     );
     assert_eq!(
         latest_version.data,
-        model::extension_service::DpfHelmChartServiceData::parse(&updated_data_json)?
+        model::extension_service::DpfHelmChartServiceData::parse(updated_data_json)?
             .normalized_json()?
     );
 
@@ -5418,7 +5517,7 @@ async fn test_networked_dpf_delete_releases_mac_only_after_owned_parents_disappe
     mock.expect_get_dpu_service().times(6).returning({
         let get_calls = Arc::clone(&get_calls);
         // Return live, then finalizing, then absent so cleanup cannot start before finalization.
-        move |_| match get_calls.fetch_add(1, Ordering::Relaxed) {
+        move |_, _| match get_calls.fetch_add(1, Ordering::Relaxed) {
             0 => Ok(Some(existing_service.clone())),
             1 => Ok(Some(finalizing_service.clone())),
             _ => Ok(None),
@@ -5426,8 +5525,8 @@ async fn test_networked_dpf_delete_releases_mac_only_after_owned_parents_disappe
     });
     mock.expect_delete_dpu_service()
         .times(1)
-        .withf(move |name, _| name == expected_name)
-        .returning(|_, _| Ok(()));
+        .withf(move |name, _, _| name == expected_name)
+        .returning(|_, _, _| Ok(()));
     mock.expect_list_detached_dpu_service_chains()
         .times(4)
         .withf({
@@ -5658,11 +5757,11 @@ async fn test_dpf_helm_chart_delete_waits_for_dpf_finalization(
     db_pool: sqlx::PgPool,
 ) -> Result<(), eyre::Report> {
     let service_id = ExtensionServiceId::new();
-    let data =
-        model::extension_service::DpfHelmChartServiceData::parse(TEST_DPF_HELM_CHART_SERVICE_DATA)?;
+    let data_json = TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE;
+    let data = model::extension_service::DpfHelmChartServiceData::parse(data_json)?;
     let projected = project_dpu_service(
         service_id,
-        carbide_dpf::NAMESPACE,
+        TEST_DPU_SERVICE_NAMESPACE,
         &data,
         ExtensionServiceDeploymentType::DemandDriven,
     );
@@ -5679,22 +5778,30 @@ async fn test_dpf_helm_chart_delete_waits_for_dpf_finalization(
     let mut mock = MockDpfOperations::new();
     mock.expect_create_dpu_service()
         .times(1)
-        .returning(|service| Ok(dpu_service_observation(service)));
-    mock.expect_get_dpu_service().times(4).returning({
-        let get_calls = Arc::clone(&get_calls);
-        move |_| match get_calls.fetch_add(1, Ordering::Relaxed) {
-            0 => Ok(Some(existing.clone())),
-            1 => Ok(Some(replacement.clone())),
-            2 => Ok(Some(finalizing.clone())),
-            _ => Ok(None),
-        }
-    });
+        .returning(|service| {
+            assert_eq!(service.namespace, TEST_DPU_SERVICE_NAMESPACE);
+            Ok(dpu_service_observation(service))
+        });
+    mock.expect_get_dpu_service()
+        .times(4)
+        .withf(|_, namespace| namespace == TEST_DPU_SERVICE_NAMESPACE)
+        .returning({
+            let get_calls = Arc::clone(&get_calls);
+            move |_, _| match get_calls.fetch_add(1, Ordering::Relaxed) {
+                0 => Ok(Some(existing.clone())),
+                1 => Ok(Some(replacement.clone())),
+                2 => Ok(Some(finalizing.clone())),
+                _ => Ok(None),
+            }
+        });
     mock.expect_delete_dpu_service()
         .times(2)
-        .withf(move |name, _| name == expected_name.as_str())
+        .withf(move |name, namespace, _| {
+            name == expected_name.as_str() && namespace == TEST_DPU_SERVICE_NAMESPACE
+        })
         .returning({
             let delete_calls = Arc::clone(&delete_calls);
-            move |_, preconditions| {
+            move |_, _, preconditions| {
                 if delete_calls.fetch_add(1, Ordering::Relaxed) == 0 {
                     assert_eq!(preconditions.uid, format!("uid-{}", projected.name));
                     assert_eq!(preconditions.resource_version, "1");
@@ -5721,7 +5828,7 @@ async fn test_dpf_helm_chart_delete_waits_for_dpf_finalization(
             description: Some("delete controller test".to_string()),
             tenant_organization_id: "best_org".to_string(),
             service_type: rpc::DpuExtensionServiceType::DpfHelmChart.into(),
-            data: TEST_DPF_HELM_CHART_SERVICE_DATA.to_string(),
+            data: data_json.to_string(),
             credential: None,
             observability: None,
             deployment_type: 0,
@@ -5954,7 +6061,7 @@ async fn test_dpf_helm_chart_delete_refuses_unowned_dpu_service(
     // NICo's owner label must never be deleted.
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(move |_| Ok(Some(unowned.clone())));
+        .returning(move |_, _| Ok(Some(unowned.clone())));
     let env = create_dpf_controller_test_env(db_pool, mock).await;
     create_test_tenants(&env).await?;
 
@@ -6041,7 +6148,7 @@ async fn test_dpf_helm_chart_delete_recovers_after_controller_restart(
     restarted_mock
         .expect_get_dpu_service()
         .times(1)
-        .returning(|_| Err(DpfError::not_found("DPUService", "already-gone")));
+        .returning(|_, _| Err(DpfError::not_found("DPUService", "already-gone")));
     let mut config = get_config();
     config.dpf.enabled = true;
     let mut restart_overrides =
@@ -6648,6 +6755,7 @@ async fn test_dpf_helm_chart_create_reconciliation_transitions_to_active(
 ) -> Result<(), eyre::Report> {
     let mut mock = MockDpfOperations::new();
     mock.expect_create_dpu_service()
+        .withf(|service| service.namespace == carbide_dpf::NAMESPACE)
         .times(1)
         .returning(|service| Ok(dpu_service_observation(service)));
     let env = create_dpf_controller_test_env(db_pool, mock).await;
@@ -6694,7 +6802,7 @@ async fn test_dpf_helm_chart_create_reconciliation_waits_for_mutable_convergence
     let mut mock = MockDpfOperations::new();
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(|_| Ok(None));
+        .returning(|_, _| Ok(None));
     mock.expect_list_detached_dpu_service_interfaces()
         .times(1)
         .returning(|_| Ok(Vec::new()));
@@ -6995,7 +7103,7 @@ async fn test_dpf_helm_chart_create_reconciliation_accepts_owned_already_exists(
         });
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(move |_| Ok(Some(expected_observation.clone())));
+        .returning(move |_, _| Ok(Some(expected_observation.clone())));
     let env = create_dpf_controller_test_env(db_pool, mock).await;
     create_test_tenants(&env).await?;
     seed_dpf_helm_chart_service_with_id(&env, service_id, "controller-already-exists").await?;
@@ -7052,7 +7160,7 @@ async fn test_dpf_helm_chart_create_reconciliation_waits_for_terminating_already
     });
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(move |_| Ok(Some(terminating.clone())));
+        .returning(move |_, _| Ok(Some(terminating.clone())));
     let env = create_dpf_controller_test_env(db_pool, mock).await;
     create_test_tenants(&env).await?;
     // Seed the known UUID directly to isolate controller conflict handling from API admission.
@@ -7116,7 +7224,7 @@ async fn test_dpf_helm_chart_create_reconciliation_refuses_unowned_existing_serv
         });
     mock.expect_get_dpu_service()
         .times(1)
-        .returning(move |_| Ok(Some(unowned.clone())));
+        .returning(move |_, _| Ok(Some(unowned.clone())));
     let env = create_dpf_controller_test_env(db_pool, mock).await;
     create_test_tenants(&env).await?;
     seed_dpf_helm_chart_service_with_id(&env, service_id, "controller-ownership-conflict").await?;
@@ -7130,6 +7238,69 @@ async fn test_dpf_helm_chart_create_reconciliation_refuses_unowned_existing_serv
     assert_eq!(
         record.status.controller_state.value,
         ExtensionServiceLifecycleState::Failed
+    );
+
+    Ok(())
+}
+
+/// Verifies a missing management namespace keeps NICo in Creating until Kubernetes accepts the
+/// DPUService there. Retrying must preserve the requested namespace across controller passes.
+#[crate::sqlx_test]
+async fn test_dpf_helm_chart_create_retries_missing_namespace(
+    db_pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Return Kubernetes NamespaceLifecycle's rejection before accepting a second attempt.
+    let mut mock = MockDpfOperations::new();
+    let mut missing_namespace = Some(DpfError::not_found("Namespace", TEST_DPU_SERVICE_NAMESPACE));
+    mock.expect_create_dpu_service()
+        .withf(|service| service.namespace == TEST_DPU_SERVICE_NAMESPACE)
+        .times(2)
+        .returning(move |service| match missing_namespace.take() {
+            Some(error) => Err(error),
+            None => Ok(dpu_service_observation(service)),
+        });
+
+    // Register through the API so retries use the namespace in the committed Helm definition.
+    let env = create_dpf_controller_test_env(db_pool, mock).await;
+    create_test_tenants(&env).await?;
+    let service_id = ExtensionServiceId::new();
+    env.api
+        .create_dpu_extension_service(Request::new(rpc::CreateDpuExtensionServiceRequest {
+            service_id: Some(service_id.to_string()),
+            service_name: "retry-missing-namespace".to_string(),
+            tenant_organization_id: "best_org".to_string(),
+            service_type: rpc::DpuExtensionServiceType::DpfHelmChart.into(),
+            dpu_target: Some(rpc::DpuExtensionServiceDpuTarget::All as i32),
+            data: TEST_DPF_HELM_CHART_SERVICE_DATA_CUSTOM_NAMESPACE.to_string(),
+            ..Default::default()
+        }))
+        .await?;
+
+    // Persist the wait reason after the rejection and before retrying the same registration.
+    env.run_extension_service_controller_iteration().await;
+    let record = db::extension_service::find_by_ids(&env.pool, &[service_id], false)
+        .await?
+        .pop()
+        .expect("the registration stays visible while its namespace is unavailable");
+    assert_eq!(
+        record.status.controller_state.value,
+        ExtensionServiceLifecycleState::Creating
+    );
+    assert!(matches!(
+        record.status.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { ref reason, .. })
+            if reason == "DPUService namespace tenant-workloads does not exist in the management cluster; retrying"
+    ));
+
+    // Kubernetes acceptance in that namespace lets the retry complete the registration.
+    env.run_extension_service_controller_iteration().await;
+    let record = db::extension_service::find_by_ids(&env.pool, &[service_id], false)
+        .await?
+        .pop()
+        .expect("the retried registration remains visible");
+    assert_eq!(
+        record.status.controller_state.value,
+        ExtensionServiceLifecycleState::Ready
     );
 
     Ok(())

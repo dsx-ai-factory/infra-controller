@@ -14,6 +14,7 @@ import (
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
 	k8scorev1 "k8s.io/api/core/v1"
+	k8svalidation "k8s.io/apimachinery/pkg/api/validate/content"
 	intstr "k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
 
@@ -80,6 +81,7 @@ type dpfHelmChartData struct {
 	ChartName        string                        `json:"chartName"`
 	ChartVersion     string                        `json:"chartVersion"`
 	ServiceID        *string                       `json:"serviceID,omitempty"`
+	Namespace        *string                       `json:"namespace,omitempty"`
 	DeployInCluster  *bool                         `json:"deployInCluster,omitempty"`
 	Security         *dpfHelmChartSecurity         `json:"security"`
 	Values           map[string]any                `json:"values,omitempty"`
@@ -113,9 +115,8 @@ type dpfDaemonSetRollingUpdate struct {
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 }
 
-// ValidateDpfHelmChartData checks the REST-facing shape of a DPF Helm chart
-// data and rejects the known NICo-owned placement override. Kubernetes
-// and DPF semantic validation is canonical in Core before persistence.
+// ValidateDpfHelmChartData checks the REST-facing Helm chart data, including
+// the optional namespace, before Core validates and persists the registration.
 func ValidateDpfHelmChartData(jsonData []byte) error {
 	var chart dpfHelmChartData
 	if err := json.Unmarshal(jsonData, &chart); err != nil {
@@ -140,6 +141,10 @@ func ValidateDpfHelmChartData(jsonData []byte) error {
 
 	if chart.ServiceID == nil || *chart.ServiceID == "" {
 		return errors.New("serviceID must not be empty")
+	}
+
+	if chart.Namespace != nil && len(k8svalidation.IsDNS1123Label(*chart.Namespace)) > 0 {
+		return errors.New("namespace must be at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit")
 	}
 
 	if chart.DeployInCluster == nil || *chart.DeployInCluster {

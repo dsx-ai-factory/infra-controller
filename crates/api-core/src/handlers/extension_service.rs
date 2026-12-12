@@ -241,6 +241,7 @@ pub(crate) async fn create(
         }
         ExtensionServiceType::DpfHelmChart => {
             let data = parse_dpf_helm_chart_data(&req.data)?;
+            reject_namespace_with_service_vpc(&data, &service_vpc_interfaces)?;
             let dpf_service_id = data.service_id.clone();
             let normalized_data = data
                 .normalized_json()
@@ -566,10 +567,22 @@ async fn update_dpf_helm_chart(
 
     validate_extension_service_data_size(&req.data)?;
 
-    let desired_data = parse_dpf_helm_chart_data(&req.data)?;
+    let mut desired_data = parse_dpf_helm_chart_data(&req.data)?;
     let existing_v1 =
         extension_service::find_version_info_of_known_service(&mut *txn, service_id, None).await?;
     let existing_data = parse_dpf_helm_chart_data(&existing_v1.data)?;
+    // Protect the identity of the existing Kubernetes object and its deployed release.
+    let [existing_namespace, desired_namespace] = [&existing_data, &desired_data]
+        .map(|data| data.namespace.as_deref().unwrap_or(carbide_dpf::NAMESPACE));
+    if desired_namespace != existing_namespace {
+        return Err(CarbideError::InvalidArgument(
+            "namespace cannot be changed for a DPF helm chart extension service".to_string(),
+        )
+        .into());
+    }
+    // Keep the original encoding when an update spells out or omits the default namespace.
+    desired_data.namespace.clone_from(&existing_data.namespace);
+    reject_namespace_with_service_vpc(&desired_data, service_vpc_interfaces)?;
     let dpf_service_id = match desired_data.service_id.as_deref() {
         None => {
             return Err(
@@ -1355,6 +1368,26 @@ fn parse_dpf_helm_chart_data(data: &str) -> Result<DpfHelmChartServiceData, Carb
     // the typed data for caller-specific processing.
     DpfHelmChartServiceData::parse(data)
         .map_err(|error| CarbideError::InvalidArgument(error.to_string()))
+}
+
+/// Keeps service VPC registrations in the namespace shared by their DPF networking resources.
+fn reject_namespace_with_service_vpc(
+    data: &DpfHelmChartServiceData,
+    service_vpc_interfaces: &[ServiceVpcInterfaceRequirement],
+) -> Result<(), CarbideError> {
+    // DPF resolves service interfaces in the DPUService namespace, and NICo's chain observer reads
+    // the operator namespace using the site's provisioned observer credentials.
+    if !service_vpc_interfaces.is_empty()
+        && data
+            .namespace
+            .as_deref()
+            .is_some_and(|ns| ns != carbide_dpf::NAMESPACE)
+    {
+        return Err(CarbideError::InvalidArgument(
+            "service VPC interfaces require the DPF operator namespace".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Rejects extension-service data that exceeds the API size limit.

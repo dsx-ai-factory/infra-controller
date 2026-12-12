@@ -56,3 +56,56 @@ tests:
       - lengthEqual:
           path: rules
           count: 17
+  # Listing namespaces must respect the chart-managed RBAC opt-out.
+  - it: skips extension service grants when RBAC creation is disabled
+    set:
+      dpf.extensionServiceNamespaces: [test-extension-services]
+    asserts:
+      - hasDocuments:
+          count: 0
+  # Grant DPUService access once per target namespace to the actual API account.
+  - it: grants scoped extension service access to the configured ServiceAccount
+    set:
+      dpf.rbacCreate: true
+      dpf.operatorNamespace: custom-dpf-operator
+      dpf.extensionServiceNamespaces:
+        [
+          test-extension-services,
+          custom-dpf-operator,
+          test-extension-services,
+          other-extension-services,
+        ]
+      nameOverride: site-api
+      namespaceOverride: site-system
+    asserts:
+      - hasDocuments:
+          count: 6
+      - documentIndex: 2
+        equal:
+          path: metadata.namespace
+          value: test-extension-services
+      - documentIndex: 2
+        equal:
+          path: rules
+          value:
+            - apiGroups: ["svc.dpu.nvidia.com"]
+              resources: ["dpuservices"]
+              verbs: ["get", "create", "patch", "delete"]
+      - documentIndex: 3
+        equal:
+          path: metadata.namespace
+          value: test-extension-services
+      - documentIndex: 3
+        equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: site-api-dpf-extension-services
+      - documentIndex: 3
+        equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: site-api
+              namespace: site-system

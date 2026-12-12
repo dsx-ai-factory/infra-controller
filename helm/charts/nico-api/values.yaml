@@ -695,6 +695,10 @@ siteConfig:
 dpf:
   rbacCreate: false
   operatorNamespace: dpf-operator-system
+  # Additional management-cluster namespaces for DpfHelmChart DPUService objects.
+  # With rbacCreate=true, grants the NICo API ServiceAccount DPUService permissions
+  # in each listed namespace. Create those namespaces before installing or upgrading.
+  extensionServiceNamespaces: []
   # DPUCluster names in operatorNamespace whose service chains NICo may observe.
   # Nonempty entries require operatorNamespace and the DPUServiceCredentialRequest CRD to exist, even with rbacCreate=false.
   # Each entry creates a DPUServiceCredentialRequest and, with rbacCreate=true,
