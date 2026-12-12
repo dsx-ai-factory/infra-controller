@@ -29,6 +29,7 @@ fn unstarted() -> (TestDomain, LibvirtActor) {
             domain: "test-domain".into(),
             virtual_media_targets: Default::default(),
             restart_loads_persistent_definition: false,
+            virtual_media_timeout: None,
         },
         stop.drop_guard(),
     );
@@ -241,6 +242,7 @@ async fn hpe_integrated_event_log_records_only_successful_backend_commands() {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition: false,
+                virtual_media_timeout: None,
             },
             stop.clone().drop_guard(),
         );
@@ -329,6 +331,7 @@ impl StubDomain {
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
                 restart_loads_persistent_definition,
+                virtual_media_timeout: None,
             },
             stop.clone().drop_guard(),
         );
@@ -722,4 +725,64 @@ async fn aux_power_cycle_reports_a_failed_tray_power_cycle() {
         Err(ActionError::Internal(_))
     ));
     domain.stop().await;
+}
+
+#[test]
+fn a_usb_cd_override_boots_the_virtual_media_cd_like_cd() {
+    let devices = |duration, target: &str| {
+        override_boot_devices(&BootSourceOverride {
+            mode: Some("UEFI".to_owned()),
+            duration: Some(duration),
+            target: Some(target.to_owned()),
+        })
+        .map_err(|error| error.to_string())
+    };
+    for duration in [
+        BootSourceOverrideEnabled::Once,
+        BootSourceOverrideEnabled::Continuous,
+    ] {
+        assert_eq!(devices(duration, "UsbCd"), devices(duration, "Cd"));
+        assert_eq!(
+            devices(duration, "UsbCd"),
+            Ok(Some(&["cdrom", "hd"][..])),
+            "{duration:?}"
+        );
+    }
+    assert_eq!(
+        devices(BootSourceOverrideEnabled::Disabled, "UsbCd"),
+        Ok(Some(&["hd"][..]))
+    );
+    assert!(devices(BootSourceOverrideEnabled::Once, "Floppy").is_err());
+}
+
+#[tokio::test]
+async fn a_media_change_runs_under_the_virtual_media_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("hold-media"), "").unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/libvirt/testdata/fake-virsh");
+    let uri = format!("test://{}", directory.path().display());
+    let virsh = Virsh {
+        path: &path,
+        uri: &uri,
+        domain: "test-domain",
+        media_timeout: Duration::from_millis(300),
+    };
+    let media = || VirshCommand::UpdateDevice {
+        xml: device_xml::DeviceXml::virtual_media("Cd", "sdb", &crate::VirtualMediaContents::Empty)
+            .unwrap(),
+        configuration: commands::DeviceConfiguration::LiveAndPersistent,
+    };
+    assert_eq!(virsh.deadline(&media()), Duration::from_millis(300));
+    assert_eq!(
+        virsh.deadline(&VirshCommand::DomainState),
+        VIRSH_COMMAND_TIMEOUT
+    );
+
+    let error = virsh.execute(media()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("timed out after 300ms"),
+        "{error:#}"
+    );
+    std::fs::remove_file(directory.path().join("hold-media")).unwrap();
+    virsh.execute(media()).await.unwrap();
 }
