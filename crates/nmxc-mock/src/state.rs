@@ -31,7 +31,13 @@ pub(crate) struct Partition {
     pub id: u32,
     pub name: String,
     pub gpu_uids: Vec<u64>,
+    /// The multicast groups limit the partition was created with.
+    pub multicast_groups_limit: u32,
 }
+
+/// Multicast groups an NVLink domain has in total, as on a GB200 NVL72 rack. Every
+/// partition's limit is drawn from it, and the factory default partition holds all of it.
+pub(crate) const DOMAIN_MULTICAST_GROUPS: u32 = 1024;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PartitionError {
@@ -51,6 +57,8 @@ pub(crate) enum PartitionError {
     Unidentified,
     #[error("location-based GPU references are not supported; send GPU uids")]
     LocationBased,
+    #[error("a multicast groups limit of {requested} exceeds the {available} the domain has free")]
+    MulticastGroupsExhausted { requested: u32, available: u32 },
 }
 
 impl PartitionError {
@@ -64,6 +72,7 @@ impl PartitionError {
             Self::GpuInUse { .. } => nmx::StReturnCode::NmxStResourceInUse,
             Self::UnknownGpu(_) | Self::Unidentified => nmx::StReturnCode::NmxStBadparam,
             Self::LocationBased => nmx::StReturnCode::NmxStNotSupported,
+            Self::MulticastGroupsExhausted { .. } => nmx::StReturnCode::NmxStResourceExhausted,
         }
     }
 }
@@ -110,6 +119,7 @@ impl DomainState {
                     id,
                     name: name.to_string(),
                     gpu_uids: gpu_uids.iter().copied().collect(),
+                    multicast_groups_limit: DOMAIN_MULTICAST_GROUPS,
                 },
             );
         }
@@ -143,13 +153,35 @@ impl DomainState {
             .map(|partition| partition.id)
     }
 
-    /// Creates a partition holding `gpu_uids`, allocating the next free ID when
-    /// none is requested.
+    /// Multicast groups no partition's limit holds.
+    pub(crate) fn available_multicast_groups(&self) -> u32 {
+        let held: u32 = self
+            .partitions()
+            .map(|partition| partition.multicast_groups_limit)
+            .fold(0, u32::saturating_add);
+        DOMAIN_MULTICAST_GROUPS.saturating_sub(held)
+    }
+
+    /// Creates a partition holding `gpu_uids` with no multicast groups.
+    #[cfg(test)]
     pub(crate) fn create(
         &mut self,
         name: &str,
         gpu_uids: &[u64],
         requested_id: Option<u32>,
+    ) -> Result<u32, PartitionError> {
+        self.create_with_multicast_groups_limit(name, gpu_uids, requested_id, 0)
+    }
+
+    /// Creates a partition holding `gpu_uids`, allocating the next free ID when
+    /// none is requested. Fails with `MulticastGroupsExhausted`, as NMX-C reports
+    /// `NMX_ST_RESOURCE_EXHAUSTED`, when the limit exceeds the domain's free groups.
+    pub(crate) fn create_with_multicast_groups_limit(
+        &mut self,
+        name: &str,
+        gpu_uids: &[u64],
+        requested_id: Option<u32>,
+        multicast_groups_limit: u32,
     ) -> Result<u32, PartitionError> {
         if !name.is_empty() && self.partitions().any(|partition| partition.name == name) {
             return Err(PartitionError::NameInUse(name.to_string()));
@@ -160,6 +192,13 @@ impl DomainState {
             return Err(PartitionError::IdInUse(id));
         }
         let gpu_uids = self.claimable(gpu_uids, None)?;
+        let available = self.available_multicast_groups();
+        if multicast_groups_limit > available {
+            return Err(PartitionError::MulticastGroupsExhausted {
+                requested: multicast_groups_limit,
+                available,
+            });
+        }
         let id = match requested_id {
             Some(id) if id != 0 => id,
             _ => self.allocate_id(),
@@ -178,7 +217,15 @@ impl DomainState {
         } else {
             name.to_string()
         };
-        self.partitions.insert(id, Partition { id, name, gpu_uids });
+        self.partitions.insert(
+            id,
+            Partition {
+                id,
+                name,
+                gpu_uids,
+                multicast_groups_limit,
+            },
+        );
         Ok(id)
     }
 
@@ -425,5 +472,49 @@ mod tests {
         assert_eq!(domain.find(&[1], &[]).len(), 1);
         assert_eq!(domain.find(&[], &["p".into()]).len(), 1);
         assert_eq!(domain.find(&[2], &[]).len(), 0);
+    }
+
+    /// Partition limits draw on the domain's 1024 multicast groups: the factory
+    /// partition holds them all, a create that does not fit is refused, and a delete
+    /// frees its limit.
+    #[test]
+    fn multicast_groups_limits_draw_on_the_domain_budget() {
+        let mut domain = DomainState::new(GPUS, Some((32766, "Default")));
+        assert_eq!(domain.available_multicast_groups(), 0);
+        domain.delete(PartitionRef::Id(32766)).unwrap();
+        assert_eq!(domain.available_multicast_groups(), DOMAIN_MULTICAST_GROUPS);
+
+        assert_eq!(
+            domain.create_with_multicast_groups_limit("a", &[0x10], None, 1000),
+            Ok(1)
+        );
+        assert_eq!(domain.available_multicast_groups(), 24);
+        assert_eq!(
+            domain.create_with_multicast_groups_limit("b", &[0x11], None, 28),
+            Err(PartitionError::MulticastGroupsExhausted {
+                requested: 28,
+                available: 24
+            })
+        );
+        assert_eq!(
+            PartitionError::MulticastGroupsExhausted {
+                requested: 28,
+                available: 24
+            }
+            .return_code(),
+            nmx::StReturnCode::NmxStResourceExhausted
+        );
+        assert_eq!(
+            domain.partition_of(0x11),
+            None,
+            "a refused create holds no GPUs"
+        );
+
+        domain.delete(PartitionRef::Id(1)).unwrap();
+        assert_eq!(
+            domain.create_with_multicast_groups_limit("b", &[0x11], None, 28),
+            Ok(2)
+        );
+        assert_eq!(domain.available_multicast_groups(), 996);
     }
 }

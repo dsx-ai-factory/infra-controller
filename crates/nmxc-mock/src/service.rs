@@ -114,6 +114,19 @@ nmx_controller_impl! {
             Ok(Response::new(properties))
         }
 
+        /// The domain's multicast groups that no partition's limit holds.
+        async fn get_domain_state_info(
+            &self,
+            request: Request<nmx::GetDomainStateInfoRequest>,
+        ) -> RpcResult<nmx::DomainStateInfo> {
+            let response = self.with_domain(&request, |domain, state| nmx::DomainStateInfo {
+                server_header: Some(self.header(domain, Ok(()))),
+                available_multicast_groups: state.available_multicast_groups(),
+                ..Default::default()
+            })?;
+            Ok(Response::new(response))
+        }
+
         /// Number of compute nodes in the addressed domain.
         async fn get_compute_node_count(
             &self,
@@ -298,7 +311,11 @@ nmx_controller_impl! {
                             health: nmx::PartitionHealth::NmxPartitionHealthHealthy as i32,
                             partition_type: nmx::PartitionType::NmxPartitionTypeGpuuidBased as i32,
                             num_allocated_multicast_groups: 0,
-                            attr: None,
+                            attr: Some(nmx::PartitionAttr {
+                                resiliency_mode: nmx::ResiliencyMode::NmxResiliencyModeUndefined
+                                    as i32,
+                                multicast_groups_limit: partition.multicast_groups_limit,
+                            }),
                         })
                         .collect(),
                 }
@@ -315,8 +332,19 @@ nmx_controller_impl! {
             let create = request.get_ref();
             let requested_id = create.partition_id.as_ref().map(|id| id.partition_id);
             let response = self.with_domain(&request, |domain, state| {
-                let result = gpu_uids(&create.gpu_resource_id)
-                    .and_then(|uids| state.create(&create.name, &uids, requested_id));
+                let multicast_groups_limit = create
+                    .attr
+                    .as_ref()
+                    .map(|attr| attr.multicast_groups_limit)
+                    .unwrap_or_default();
+                let result = gpu_uids(&create.gpu_resource_id).and_then(|uids| {
+                    state.create_with_multicast_groups_limit(
+                        &create.name,
+                        &uids,
+                        requested_id,
+                        multicast_groups_limit,
+                    )
+                });
                 nmx::CreatePartitionResponse {
                     server_header: Some(self.header(domain, result.as_ref().map(drop))),
                     context: None,
@@ -386,7 +414,6 @@ nmx_controller_impl! {
         set_static_config(SetStaticConfigRequest) -> ReturnCode,
         get_admin_state(GetAdminStateRequest) -> GetAdminStateResponse,
         set_admin_state(SetAdminStateRequest) -> SetAdminStateResponse,
-        get_domain_state_info(GetDomainStateInfoRequest) -> DomainStateInfo,
         get_topology_info(GetTopologyInfoRequest) -> FmTopologyInfo,
         get_compute_node_location_list(GetComputeNodeLocationListRequest) -> GetComputeNodeLocationListResponse,
         get_switch_node_location_list(GetSwitchNodeLocationListRequest) -> GetSwitchNodeLocationListResponse,

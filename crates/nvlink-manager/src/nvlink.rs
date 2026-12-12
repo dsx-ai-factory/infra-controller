@@ -346,11 +346,25 @@ pub mod test_support {
             _context: Option<nmxc_model::Context>,
             _gateway_id: &str,
         ) -> Result<nmxc_model::DomainStateInfo, NmxcError> {
+            // Free groups are the budget less the limits the partitions hold. With no
+            // budget set, creates are never refused, so every group is free.
+            let held = self
+                ._partitions
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|p| p.multicast_groups_limit)
+                .fold(0, u32::saturating_add);
+            let budget = self
+                ._multicast_groups_budget
+                .lock()
+                .unwrap()
+                .unwrap_or(u32::MAX);
             Ok(nmxc_model::DomainStateInfo {
                 server_header: Some(Self::success_server_header()),
                 context: None,
                 control_plane_state: 0,
-                available_multicast_groups: 0,
+                available_multicast_groups: budget.saturating_sub(held),
                 config_status_description: String::new(),
                 nmx_controller_health: 0,
             })
@@ -511,13 +525,13 @@ pub mod test_support {
                 .map(|attr| attr.multicast_groups_limit)
                 .unwrap_or_default();
             if let Some(budget) = *self._multicast_groups_budget.lock().unwrap() {
-                let held: u32 = self
+                let held = self
                     ._partitions
                     .lock()
                     .unwrap()
                     .iter()
                     .map(|p| p.multicast_groups_limit)
-                    .sum();
+                    .fold(0, u32::saturating_add);
                 if held.saturating_add(multicast_groups_limit) > budget {
                     return Err(NmxcError::NmxReturnCode {
                         return_code: nmxc_model::StReturnCode::NmxStResourceExhausted as i32,

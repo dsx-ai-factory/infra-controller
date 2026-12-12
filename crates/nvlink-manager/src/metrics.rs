@@ -437,6 +437,86 @@ pub(super) struct NvlPartitionMonitorStageFinished {
     pub(super) latency: Duration,
 }
 
+/// Which way a resize moves a partition's multicast groups limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
+pub(super) enum MulticastResizeDirectionLabel {
+    /// The new limit is higher than the one the partition holds.
+    Grow,
+    /// The new limit is lower than the one the partition holds.
+    Shrink,
+    /// The limit the partition holds is not known.
+    Unknown,
+}
+
+/// What became of one planned resize of a partition's multicast groups limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
+pub(super) enum MulticastResizeOutcome {
+    /// A delete and a create at the new limit were queued.
+    Queued,
+    /// The domain does not have the free multicast groups the new limit needs, so the
+    /// partition was left as it is and is checked again next pass.
+    NoBudget,
+    /// NMX-C did not report the domain's free multicast groups, so the partition was
+    /// left as it is and is checked again next pass.
+    BudgetUnknown,
+}
+
+/// One planned resize of an opted-in partition's multicast groups limit: the
+/// partition's GPU count changed, so its limit no longer matches.
+#[derive(Event)]
+#[event(
+    event_name = "nvlink_partition_multicast_resize",
+    metric_name = "carbide_nvlink_partition_monitor_multicast_resizes_total",
+    component = "nvlink-manager",
+    log = dynamic,
+    metric = counter,
+    message = dynamic,
+    describe = "Number of resize decisions the partition monitor made for opted-in NVLink partitions whose multicast groups limit no longer matched their GPU count, by direction and outcome (queued, no_budget, budget_unknown); queued means a delete and a create were queued, which can still fail, and a partition not resized is counted again on each pass that checks it"
+)]
+pub(super) struct NvlPartitionMulticastResize {
+    #[label]
+    pub(super) direction: MulticastResizeDirectionLabel,
+    #[label]
+    pub(super) outcome: MulticastResizeOutcome,
+    #[context]
+    pub(super) nvlink_logical_partition_id: String,
+    #[context]
+    pub(super) nmx_c_partition_id: u32,
+    #[context]
+    pub(super) gpu_count: usize,
+    #[context]
+    pub(super) granted_multicast_groups_limit: String,
+    #[context]
+    pub(super) allowed_multicast_groups_limit: u32,
+}
+
+impl DynamicLog for NvlPartitionMulticastResize {
+    fn log_at(&self) -> LogAt {
+        match self.outcome {
+            MulticastResizeOutcome::Queued => LogAt::Level(tracing::Level::INFO),
+            MulticastResizeOutcome::NoBudget => LogAt::Level(tracing::Level::WARN),
+            // The pass logs the GetDomainStateInfo failure once for the group.
+            MulticastResizeOutcome::BudgetUnknown => LogAt::Off,
+        }
+    }
+}
+
+impl DynamicMessage for NvlPartitionMulticastResize {
+    fn message(&self) -> &'static str {
+        match self.outcome {
+            MulticastResizeOutcome::Queued => {
+                "Recreating NVLink partition to resize its multicast groups limit"
+            }
+            MulticastResizeOutcome::NoBudget => {
+                "Not resizing NVLink partition: the domain lacks the multicast groups the new limit needs"
+            }
+            MulticastResizeOutcome::BudgetUnknown => {
+                "Not resizing NVLink partition: NMX-C did not report free multicast groups"
+            }
+        }
+    }
+}
+
 /// How the partition monitor finished one machine group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 pub(super) enum GroupOutcome {
@@ -448,6 +528,9 @@ pub(super) enum GroupOutcome {
     /// Every operation completed but GPU health could not be fetched or a
     /// host alert write failed, so the group is checked again next iteration.
     HealthNotRecorded,
+    /// Every operation completed but an opted-in partition's multicast groups limit
+    /// could not be resized, so the group is checked again next iteration.
+    ResizeDeferred,
     /// The group's inputs were unchanged since its last good check and its
     /// full check was not due, so NMX-C was not contacted.
     SkippedUnchanged,
@@ -1192,6 +1275,11 @@ mod tests {
                     scenario: "health not recorded",
                     input: GroupOutcome::HealthNotRecorded,
                     expect: "health_not_recorded".to_string(),
+                },
+                Check {
+                    scenario: "resize deferred",
+                    input: GroupOutcome::ResizeDeferred,
+                    expect: "resize_deferred".to_string(),
                 },
                 Check {
                     scenario: "skipped unchanged",
