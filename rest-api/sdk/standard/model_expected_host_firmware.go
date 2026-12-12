@@ -143,29 +143,6 @@ func (o ExpectedHostFirmware) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedHostFirmware) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"vendor",
-		"model",
-		"entries",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExpectedHostFirmware := _ExpectedHostFirmware{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -178,6 +155,38 @@ func (o *ExpectedHostFirmware) UnmarshalJSON(data []byte) (err error) {
 	*o = ExpectedHostFirmware(varExpectedHostFirmware)
 
 	return err
+}
+
+func (o *ExpectedHostFirmware) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"vendor",
+		"model",
+		"entries",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedHostFirmware")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varExpectedHostFirmware := _ExpectedHostFirmware{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedHostFirmware)
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedHostFirmware(varExpectedHostFirmware)
+	return nil
 }
 
 type NullableExpectedHostFirmware struct {

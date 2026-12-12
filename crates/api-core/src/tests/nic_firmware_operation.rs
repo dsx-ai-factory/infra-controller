@@ -79,6 +79,8 @@ use crate::tests::mlx_device_report::{
     live_report, observation as stored_inventory, scout_connection,
 };
 
+mod initial_preparation;
+
 fn authenticated<T>(message: T, machine_id: MachineId) -> Request<T> {
     let mut request = Request::new(message);
     let mut auth = AuthContext::default();
@@ -682,11 +684,9 @@ async fn empty_scout_inventory_waits_for_the_current_firmware_phase(pool: sqlx::
     .expect("the publication must finish after the transition commits");
     let error = result.unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
-    assert!(
-        error
-            .message()
-            .contains("requires a current firmware inventory request")
-    );
+    assert!(error.message().contains(
+        "requires an eligible firmware phase and a collection after its inventory cutoff"
+    ));
     assert_eq!(
         stored_inventory(&env.pool, id).await.as_ref(),
         Some(&original)

@@ -893,7 +893,6 @@ pub async fn find_ids_by_instance_type_id(
 
     builder
         .build_query_as()
-        .bind(instance_type_id)
         .fetch_all(txn)
         .await
         .map_err(|e| DatabaseError::query(builder.sql(), e))
@@ -1324,17 +1323,17 @@ pub async fn update_discovery_time(
     Ok(())
 }
 
+/// Return the version held by the contact update so a waiting poll can discard a stale action.
 pub async fn update_scout_contact_time(
     machine_id: &MachineId,
     txn: &mut PgConnection,
-) -> Result<(), DatabaseError> {
-    let query = "UPDATE machines SET last_scout_contact_time=NOW() WHERE id=$1 RETURNING id";
-    let _id = sqlx::query_as::<_, MachineId>(query)
+) -> Result<ConfigVersion, DatabaseError> {
+    let query = "UPDATE machines SET last_scout_contact_time=NOW() WHERE id=$1 RETURNING controller_state_version";
+    sqlx::query_scalar(query)
         .bind(machine_id)
         .fetch_one(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    Ok(())
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 pub async fn update_last_scout_observed_version(
@@ -4021,8 +4020,6 @@ pub async fn update_machine_validation_id(
 
     query
         .build_query_as()
-        .bind(validation_id)
-        .bind(machine_id)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::query(query.sql(), e))

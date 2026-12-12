@@ -288,6 +288,16 @@ fn narrower_identity_outranks_broader_rules() {
             ],
         },
         Case {
+            scenario: "LP30 uses LPX drivers without DPU assumptions",
+            identity: identity("NVIDIA", Some("LP30")),
+            expect: vec![
+                (Bios, driver(NvidiaLpxBios)),
+                (BootOrder, driver(NvidiaLpxBootOrder)),
+                (Dpu, Unsupported),
+                (SuperNic, Unsupported),
+            ],
+        },
+        Case {
             scenario: "DGX Viking",
             identity: viking(),
             expect: vec![

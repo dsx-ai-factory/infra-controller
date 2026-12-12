@@ -87,27 +87,6 @@ func (o AllocationConstraintUpdateRequest) ToMap() (map[string]interface{}, erro
 }
 
 func (o *AllocationConstraintUpdateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"constraintValue",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varAllocationConstraintUpdateRequest := _AllocationConstraintUpdateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -120,6 +99,36 @@ func (o *AllocationConstraintUpdateRequest) UnmarshalJSON(data []byte) (err erro
 	*o = AllocationConstraintUpdateRequest(varAllocationConstraintUpdateRequest)
 
 	return err
+}
+
+func (o *AllocationConstraintUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"constraintValue",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into AllocationConstraintUpdateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varAllocationConstraintUpdateRequest := _AllocationConstraintUpdateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varAllocationConstraintUpdateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = AllocationConstraintUpdateRequest(varAllocationConstraintUpdateRequest)
+	return nil
 }
 
 type NullableAllocationConstraintUpdateRequest struct {

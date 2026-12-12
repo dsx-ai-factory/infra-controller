@@ -932,6 +932,8 @@ request_timeout_seconds = 5"#
             let config = parse_carbide_config(Path::new("config.toml"), None)
                 .expect("existing firmware settings accept omitted delivery controls");
             assert_eq!(config.firmware_global.max_uploads, 1);
+            assert!(!config.firmware_global.nic_firmware_updates_enabled);
+            assert!(config.firmware_global.nic_firmware_platforms.is_empty());
             assert_eq!(
                 config.firmware_global.downloads,
                 FirmwareDownloadConfig::default()
@@ -944,6 +946,55 @@ request_timeout_seconds = 5"#
                 config.firmware_global.nic_firmware_delivery_mode,
                 FirmwareDeliveryMode::SiteCache
             );
+            Ok(())
+        })
+    }
+
+    /// Core startup loads the qualification table and rejects invalid entries.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn nic_firmware_platforms_load_through_core_startup() {
+        let entry = r#"[[firmware_global.nic_firmware_platforms]]
+sys_vendor = "vendor"
+product_name = "host"
+part_number = "card"
+psid = "first"
+[firmware_global.nic_firmware_platforms.options]
+verify_image = false
+verify_version = true
+[firmware_global.nic_firmware_platforms.options.activation.CardReset]
+reset_level = 3
+"#;
+        figment::Jail::expect_with(|jail| {
+            let load = |entries: &str| {
+                jail.create_file(
+                    "config.toml",
+                    &format!(
+                        "{}\n[firmware_global]\nnic_firmware_updates_enabled = true\n{entries}",
+                        include_str!("test_data/min_config.toml")
+                    ),
+                )
+                .unwrap();
+                parse_carbide_config(Path::new("config.toml"), None)
+            };
+            let config = load(entry).expect("qualified site policy");
+            let global = &config.firmware_global;
+            assert!(global.nic_firmware_updates_enabled);
+            assert_eq!(global.nic_firmware_platforms.len(), 1);
+            assert_eq!(global.nic_firmware_platforms[0].psid, "first");
+
+            for (entries, error) in [
+                // Duplicate identities would make execution depend on list order.
+                (entry.repeat(2), "duplicate NIC firmware platform identity"),
+                // The startup check uses the same timing limits as a saved operation.
+                (
+                    format!("{entry}post_reset_verify_timeout_seconds = 0"),
+                    "1..=1800",
+                ),
+            ] {
+                let diagnostic = format!("{:#}", load(&entries).expect_err("invalid site policy"));
+                assert!(diagnostic.contains(error), "{diagnostic}");
+            }
             Ok(())
         })
     }

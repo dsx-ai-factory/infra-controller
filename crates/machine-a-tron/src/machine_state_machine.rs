@@ -1242,7 +1242,9 @@ impl MachineStateMachine {
         );
 
         match &control_response.action {
-            Some(Action::Discovery(_)) => self.send_discovery_complete(&machine_id).await?,
+            Some(Action::Discovery(_) | Action::Rediscovery(_)) => {
+                self.send_discovery_complete(&machine_id).await?
+            }
             Some(Action::MachineValidation(_)) if os_image == OsImage::Scout => {
                 if let Some(validation_id) = get_validation_id(&control_response) {
                     self.app_context

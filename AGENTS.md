@@ -18,7 +18,8 @@ For files under `rest-api/`, [REST API guidance](rest-api/AGENTS.md) takes
 precedence wherever it conflicts with this guide.
 Explicit exceptions here, including test selection below, narrow the style guide.
 For repository conventions, follow `STYLE_GUIDE.md` over conflicting user-global
-`AGENTS.md` guidance. Explicit task instructions still take precedence.
+`AGENTS.md` guidance. Explicit task instructions still take precedence, except
+over [pull request scope](#pull-request-scope).
 
 Follow [Engineering Guidelines](CONTRIBUTING.md#engineering-guidelines) for scope,
 evidence, and verification. When implementing review feedback, follow
@@ -41,6 +42,79 @@ maintainer decision. Keep PR narratives, review disputes, and PR-specific
 workarounds or exceptions in the relevant PR or issue, not in `AGENTS.md`.
 Keep component-only rules with the component and shared rules here; link
 canonical procedures instead of repeating them.
+
+## Pull request scope
+
+Review, not writing code, is the slowest step in landing a change here, and no
+reviewer covers more than two of these domains in depth. A pull request may touch
+at most two of them:
+
+| Domain | Expertise | Current paths |
+| --- | --- | --- |
+| Core | Machine and network lifecycle state machines, gRPC handlers, the API server, and its database queries | `crates/state-controller*/`, `crates/*-controller/` except rack management's, `crates/api/`, `crates/api-core/`, `crates/firmware/`, `crates/dpa*/`, `crates/mockdpa/`, `crates/api-db/` except `migrations/` |
+| Database schema | Schema design and migrations | `crates/api-db/migrations/` |
+| Admin web UI | The server-rendered admin UI | `crates/api-web/` |
+| REST API | The Go REST services and their OpenAPI contracts | `rest-api/` |
+| Host and DPU agents | Software that runs on managed hosts and DPUs | `crates/scout/`, `crates/agent/`, `crates/dpu-*/`, `crates/fmds/`, `crates/dhcp-server/`, `bluefield/` |
+| DPF | DPU provisioning through the DOCA Platform Framework | `crates/dpf/` |
+| Rack management | Rack-scale hardware: power shelves, switches, NVLink, and RMS | `crates/rack*/`, `crates/power-shelf-controller/`, `crates/switch-controller/`, `crates/nvlink-*/`, `crates/libnmx*/`, `crates/nmx*/`, `crates/rms-*/` |
+| BMC and out-of-band management | Redfish, IPMI, BMC drivers, out-of-band discovery, and the serial console | `crates/redfish/`, `crates/bmc-*/`, `crates/ipmi/`, `crates/ssh-console*/`, `crates/site-explorer/`, `crates/preingestion-manager/` |
+| PXE and boot artifacts | Network boot: iPXE scripts and boot images | `pxe/`, `crates/pxe/`, `crates/ipxe-renderer/` |
+| Helm and deployment | Helm charts and deployment prerequisites | `helm/`, `helm-prereqs/` |
+| CI and build toolchain | CI workflows, build containers, the toolchain, and dependency choices | `.github/`, `dev/docker/`, top-level `Makefile*`, `rust-toolchain.toml`, `lints/`, `include/`, every `Cargo.toml`, `Cargo.lock` |
+| Documentation | Operator documentation and the docs site | `docs/`, `fern/`, `book/` |
+
+Each domain is an area of review expertise; the paths show where it applies
+today. File patterns take precedence over directories: a `Cargo.toml` under
+`crates/api-core/` counts toward CI and build, not Core. Protobuf definitions in
+`crates/rpc/` and tests in `tests/` count toward no domain: every reviewer reads
+the protobufs, and tests belong with the code they exercise.
+
+The table cannot list every path. For a path it does not list, or a case it does
+not settle, apply its purpose: one reviewer should be able to review the whole
+pull request in depth. Count an unlisted path toward the domain whose expertise
+reviewing it requires, or toward no domain if any reviewer could judge it. This
+settles gaps in the table; it never permits more than two domains. Add a domain
+only when a new area of expertise appears; a new crate in an existing area needs
+no edit here.
+
+A new workspace crate or top-level directory almost always belongs to an
+existing domain. When a change adds one, judge where it fits from its intended
+scope and from authorship: who maintains the code around it, and where the
+change author's other commits land. Raise it with the author only when no domain
+fits; the author should then add a domain to the table. Be hesitant but not
+stubborn about that: the goal is neither a sprawl of domains nor code reviewed
+without the relevant experts.
+
+- Plan the pull requests before writing code. When a feature spans more than two
+  domains, split it into separate pull requests and give the author the planned
+  series before starting.
+- Separate commits in one pull request do not satisfy this limit. The reviewer
+  still receives every domain at once.
+- Each pull request must build, pass CI, and leave `main` releasable on its own.
+  Land providers before their consumers, such as a schema before the code that
+  reads it, and stack pull requests when a later one needs an earlier one's code.
+- Link related pull requests in the description: the other parts of the split
+  and any other in-flight work that bears on this one. When a provider lands
+  ahead of its consumer, this replaces STYLE_GUIDE.md's advice to land an API
+  with its caller. That exception applies only when the consumer is already
+  planned and usually already written; it does not permit landing code with no
+  planned consumer.
+- Documentation for a code change goes in its own pull request. Link it from the
+  code pull request, or state that the change needs none. A code pull request
+  that links its documentation pull request is complete; this replaces
+  CONTRIBUTING.md's advice to keep documentation in sync within the same change,
+  and the [documentation review](#documentation-review) checks apply to the
+  documentation pull request.
+- Generated files count toward the domain of the source that produces them.
+- A purely mechanical change counts toward no domain when it applies the same
+  edit across the repository, such as a copyright header, string, or typo fix,
+  or a fix for a newly enabled lint. It must change no behavior, be the only
+  change in the pull request apart from enabling that lint, and be reviewable by
+  anyone without domain knowledge. A change that needs judgment at any site is
+  not mechanical.
+- The limit holds when the author asks for a single pull request. Explain the
+  limit, propose the split, and do not open a pull request that exceeds it.
 
 ## Find the authoritative source
 

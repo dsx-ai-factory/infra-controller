@@ -3,14 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Reconcile an already admitted NIC firmware operation. Production admission is
-//! tracked by https://github.com/dsx-ai-factory/infra-controller/issues/6680.
+//! Reconcile NIC firmware operations and resume their saved lifecycle purpose.
 //! Each transition is a committed recovery point. Scout command delivery consumes
 //! that state independently, while this handler owns activation and continuation.
 
 use std::time::Duration;
 
 use bmc_platform::ResetType;
+use carbide_libmlx_model::device::identity::normalize_pci_address;
 use carbide_libmlx_model::firmware::operation::FirmwareOperationState;
 use chrono::{DateTime, Utc};
 use db::TransactionVending as _;
@@ -18,6 +18,7 @@ use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::nic_firmware::baseline::{
     NicFirmwareVerification, VerifiedNicFirmware, observed_identity,
 };
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::nic_firmware::{
     NicFirmwareActivation, NicFirmwareBaselineContinuation, NicFirmwareLockdownPolicy,
     NicFirmwareLockdownProgress, NicFirmwareLockdownResult, NicFirmwareLockdownStep,
@@ -33,6 +34,8 @@ use state_controller::state_handler::{
 };
 
 use crate::context::MachineStateHandlerContextObjects;
+
+pub(super) mod initial;
 
 // One attempt includes client/credential lookup and the power request. A timeout
 // leaves activation pending: only Scout's reboot report can advance the phase.
@@ -748,7 +751,7 @@ fn accept_inventory(
             .map_err(|error| error.to_string())?;
         let device = &observation.devices[index];
         let firmware = &target.resolution.entry.firmware;
-        if device.pci_name != target.pci_name
+        if normalize_pci_address(&device.pci_name).as_deref() != Some(target.pci_name.as_str())
             || device.part_number.as_deref() != Some(firmware.part_number.as_str())
             || device.psid.as_deref() != Some(firmware.psid.as_str())
             || device.fw_version_current.as_deref() != Some(firmware.version.as_str())
@@ -777,7 +780,7 @@ async fn complete(
     operation: &NicFirmwareOperation,
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
-    let continuation = match &operation.purpose {
+    let mut continuation = match &operation.purpose {
         NicFirmwarePurpose::Baseline { continuation } => match continuation {
             NicFirmwareBaselineContinuation::InitialPreparation { skip_reboot_wait } => {
                 ManagedHostState::HostInit {
@@ -814,22 +817,49 @@ async fn complete(
     )
     .await?
     .check_applied()?;
-    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. })
-        && !db::nic_firmware::baseline::update_with_inventory(
+    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. }) {
+        let verified = db::nic_firmware::baseline::update_with_inventory(
             &mut txn,
             snapshot.host_snapshot.id,
             |baseline, latest| {
-                let devices = latest.map_or(&[][..], |report| report.devices.as_slice());
-                baseline.finish(&operation.operation_id, operation.targets.len(), devices)
+                if matches!(continuation, ManagedHostState::HostInit { .. })
+                    && matches!(
+                        baseline.initial_preparation,
+                        Some(InitialNicFirmwareStage::Requalifying { .. })
+                    )
+                {
+                    // Confirm this operation's collection before repeating platform discovery.
+                    // Operations without that marker keep their original continuation.
+                    if !baseline
+                        .restoring
+                        .as_ref()
+                        .is_some_and(|v| v.operation_id == operation.operation_id)
+                    {
+                        return false;
+                    }
+                    continuation = ManagedHostState::HostInit {
+                        machine_state: MachineState::WaitingForPlatformConfiguration {
+                            retry_count: 0,
+                        },
+                    };
+                }
+                baseline.finish(
+                    &operation.operation_id,
+                    operation.targets.len(),
+                    latest.map_or(&[][..], |report| report.devices.as_slice()),
+                )
             },
         )
-        .await?
-    {
-        // A later write or conflicting inventory requires fresh verification.
-        let not_before = db::machine::database_now(txn.as_pgconn()).await?;
-        return Ok(
-            transition(operation, NicFirmwarePhase::Reobserving { not_before }).with_txn(txn),
-        );
+        .await?;
+        if !verified {
+            // The saved collection can be missing or invalidated by fresh inventory
+            // or a later write. Repeat verification and lockdown checks before
+            // completing this firmware operation.
+            let not_before = db::machine::database_now(txn.as_pgconn()).await?;
+            return Ok(
+                transition(operation, NicFirmwarePhase::Reobserving { not_before }).with_txn(txn),
+            );
+        }
     }
     Ok(StateHandlerOutcome::transition(continuation).with_txn(txn))
 }

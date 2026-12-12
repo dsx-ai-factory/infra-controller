@@ -17,10 +17,11 @@ nico-admin-cli extension-service show-instances
 
 ## DESCRIPTION
 
-Show the selected service VPC and attachment ID for each matching
-instance. Without a version filter the active attachment is preferred.
-If only terminating attachments remain, Core can return any retained
-version. Removing indicates asynchronous cleanup.
+Show the selected service VPC and attachment ID for each instance that
+uses the service. Without a version filter, the active attachment is
+preferred. If only terminating attachments remain, Core can return any
+retained version. A Config Status of Removing indicates asynchronous
+cleanup.
 
 ## OPTIONS
 
@@ -30,7 +31,7 @@ The extension service ID
 
 `-v, --version <VERSION>`
 
-Exact service version (V`<number>`-T`<timestamp>`)
+Exact service version, in the form `V<number>-T<timestamp>`
 
 `-h, --help`
 

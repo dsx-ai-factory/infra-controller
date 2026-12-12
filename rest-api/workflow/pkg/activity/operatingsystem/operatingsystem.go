@@ -150,24 +150,13 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 
 			reportedOsImageIDMap[ossa.OperatingSystemID] = true
 
-			// Reset missing flag if necessary
-			if ossa.IsMissingOnSite {
-				// Update Operating System Site Association missing flag as it is now found on Site
-				_, serr := ossaDAO.Update(
-					ctx,
-					nil,
-					cdbm.OperatingSystemSiteAssociationUpdateInput{
-						OperatingSystemSiteAssociationID: ossa.ID,
-						IsMissingOnSite:                  cutil.GetPtr(false),
-					},
-				)
-				if serr != nil {
-					slogger.Error().Err(serr).Msg("failed to update OS Image Site Association missing flag in DB")
-					continue
-				}
-			}
-
 			if ossa.Status == cdbm.OperatingSystemSiteAssociationStatusDeleting {
+				if ossa.IsMissingOnSite {
+					_, serr := ossaDAO.UpdateInventoryState(ctx, nil, ossa, ossa.Status, false)
+					if serr != nil {
+						slogger.Error().Err(serr).Msg("failed to clear missing flag for deleting OS Image Site Association")
+					}
+				}
 				continue
 			}
 
@@ -193,12 +182,10 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 				}
 			}
 
-			// if determined status is different that current
-			// only that case update
-			if ossaStatus != ossa.Status {
-				serr := mos.updateOperatingSystemSiteAssociationStatusInDB(ctx, nil, ossa.ID, cutil.GetPtr(ossaStatus), ossaStatusMessage)
+			if ossaStatus != ossa.Status || ossa.IsMissingOnSite {
+				serr := mos.recordImageInventoryState(ctx, ossa, ossaStatus, false, ossaStatusMessage)
 				if serr != nil {
-					slogger.Error().Err(serr).Msg("failed to update OS Image Site Association status detail in DB")
+					slogger.Error().Err(serr).Msg("failed to record OS Image Site Association inventory")
 				}
 				updatedOperatingSystemMap[ossa.OperatingSystemID] = true
 			}
@@ -228,13 +215,27 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 	for _, ossa := range ossasToDelete {
 		slogger := logger.With().Str("OS Image Site Association ID", ossa.ID.String()).Logger()
 
-		// Operating System was not found on Site
-		if ossa.Status == cdbm.OperatingSystemSiteAssociationStatusDeleting {
+		// A missing association can be removed when successful inventory confirms
+		// absence and the parent still has a committed DELETE.
+		deletingParent := osImageInventory.InventoryStatus == corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS &&
+			ossa.OperatingSystem != nil && ossa.OperatingSystem.Status == cdbm.OperatingSystemStatusDeleting
+		if ossa.Status == cdbm.OperatingSystemSiteAssociationStatusDeleting || deletingParent {
 			// Keep the association available for the next inventory if locking or finalization fails.
 			serr := cdb.WithTx(ctx, mos.dbSession, func(tx *cdb.Tx) error {
 				err := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(ossa.OperatingSystemID.String()), nil)
 				if err != nil {
 					return err
+				}
+				if ossa.Status != cdbm.OperatingSystemSiteAssociationStatusDeleting {
+					// PATCH can update the parent without the advisory lock. Lock the
+					// Deleting row through cleanup or retry on the next inventory.
+					deleting, err := tx.GetBunTx().NewSelect().Model((*cdbm.OperatingSystem)(nil)).
+						Where("os.id = ?", ossa.OperatingSystemID).
+						Where("os.status = ?", cdbm.OperatingSystemStatusDeleting).
+						For("NO KEY UPDATE NOWAIT").Exists(ctx)
+					if err != nil || !deleting {
+						return err
+					}
 				}
 				err = ossaDAO.Delete(ctx, tx, ossa.ID)
 				if err != nil {
@@ -251,23 +252,9 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 				continue
 			}
 
-			// Set isMissingOnSite flag to true and update status, user can decide on deletion
-			_, serr := ossaDAO.Update(
-				ctx,
-				nil,
-				cdbm.OperatingSystemSiteAssociationUpdateInput{
-					OperatingSystemSiteAssociationID: ossa.ID,
-					IsMissingOnSite:                  cutil.GetPtr(true),
-				},
-			)
+			serr := mos.recordImageInventoryState(ctx, ossa, cdbm.OperatingSystemSiteAssociationStatusError, true, cutil.GetPtr("Operating System is missing on Site"))
 			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to set missing on Site flag in DB for Operating System Site Association")
-				continue
-			}
-
-			serr = mos.updateOperatingSystemSiteAssociationStatusInDB(ctx, nil, ossa.ID, cutil.GetPtr(cdbm.OperatingSystemSiteAssociationStatusError), cutil.GetPtr("Operating System is missing on Site"))
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to update Operating System Site Association status detail in DB")
+				slogger.Error().Err(serr).Msg("failed to record missing OS Image Site Association")
 			}
 
 			updatedOperatingSystemMap[ossa.OperatingSystemID] = true
@@ -615,30 +602,22 @@ func (mos ManageOsImage) createOrUpdateOperatingSystemFromSite(ctx context.Conte
 	})
 }
 
-// updateOperatingSystemSiteAssociationStatusInDB is helper function to write OperatingSystemSiteAssociation updates to DB
-func (mos ManageOsImage) updateOperatingSystemSiteAssociationStatusInDB(ctx context.Context, tx *cdb.Tx, ossaID uuid.UUID, status *string, statusMessage *string) error {
-	if status != nil {
-		ossaDAO := cdbm.NewOperatingSystemSiteAssociationDAO(mos.dbSession)
-
-		_, err := ossaDAO.Update(
-			ctx,
-			tx,
-			cdbm.OperatingSystemSiteAssociationUpdateInput{
-				OperatingSystemSiteAssociationID: ossaID,
-				Status:                           status,
-			},
-		)
-		if err != nil {
+// recordImageInventoryState records the observation and its history together.
+// If another writer changed the association, it leaves both alone.
+func (mos ManageOsImage) recordImageInventoryState(ctx context.Context, ossa *cdbm.OperatingSystemSiteAssociation, status string, missing bool, message *string) error {
+	return cdb.WithTx(ctx, mos.dbSession, func(tx *cdb.Tx) error {
+		updated, err := cdbm.NewOperatingSystemSiteAssociationDAO(mos.dbSession).UpdateInventoryState(ctx, tx, ossa, status, missing)
+		if err != nil || !updated {
 			return err
 		}
-
-		statusDetailDAO := cdbm.NewStatusDetailDAO(mos.dbSession)
-		_, err = statusDetailDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: ossaID.String(), Status: *status, Message: statusMessage})
-		if err != nil {
-			return err
+		if !missing && status == ossa.Status {
+			return nil
 		}
-	}
-	return nil
+		_, err = cdbm.NewStatusDetailDAO(mos.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
+			EntityID: ossa.ID.String(), Status: status, Message: message,
+		})
+		return err
+	})
 }
 
 // UpdateOperatingSystemStatusInDB is helper function to write Operating System updates to DB

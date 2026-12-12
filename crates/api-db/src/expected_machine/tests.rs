@@ -13,6 +13,35 @@ use sqlx::Connection;
 use super::*;
 use crate::TransactionVending as _;
 
+/// A batch must lock every requested row before doing address work. A missing
+/// ID could otherwise be inserted and locked by DHCP after the batch has taken
+/// an allocator lock. Repeated existing IDs still describe one lock target.
+#[crate::sqlx_test]
+async fn batch_lock_rejects_missing_ids(pool: sqlx::PgPool) -> Result<(), DatabaseError> {
+    let existing = Uuid::from_u128(1);
+    let missing = Uuid::from_u128(2);
+    let mut txn = pool.txn_begin().await?;
+    let query = "INSERT INTO expected_machines
+        (id, serial_number, bmc_mac_address, bmc_username, bmc_password)
+        VALUES ($1, 'batch-lock', '02:00:00:00:01:01', '', '')";
+    sqlx::query(query)
+        .bind(existing)
+        .execute(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+
+    // Compare identities, not row counts: duplicate requested IDs are allowed.
+    lock_batch_for_update(&mut txn, &[existing, existing]).await?;
+    let error = lock_batch_for_update(&mut txn, &[existing, missing])
+        .await
+        .expect_err("the batch must reject an unlocked target before returning");
+    assert!(
+        matches!(error, DatabaseError::NotFoundError { kind: "expected_machine", id } if id == missing.to_string())
+    );
+    txn.rollback().await?;
+    Ok(())
+}
+
 #[crate::sqlx_test]
 async fn expected_machine_queries_survive_alter_bmc_password_and_bmc_username_columns(
     pool: sqlx::PgPool,

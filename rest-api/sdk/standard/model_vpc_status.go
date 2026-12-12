@@ -46,15 +46,8 @@ func (v *VpcStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := VpcStatus(value)
-	for _, existing := range AllowedVpcStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid VpcStatus", value)
+	*v = VpcStatus(value)
+	return nil
 }
 
 // NewVpcStatusFromValue returns a pointer to a valid VpcStatus

@@ -37,6 +37,8 @@ use model::bmc_info::BmcInfo;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use model::hardware_info::MachineNvLinkInfo;
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+use model::machine::nic_firmware::{NicFirmwareOperation, NicFirmwarePhase};
 use model::machine::{
     DpuMachine, HostMachine, LoadSnapshotOptions, Machine, MachineStatus, ManagedHostState,
     ManagedHostStateSnapshot,
@@ -366,6 +368,8 @@ pub(crate) async fn find_machine_health_histories(
         db::health_history::HealthHistoryTableId::Machine,
         request.start_time,
         request.end_time,
+        request.page_size,
+        &request.page_token,
     )
     .await
 }
@@ -1454,6 +1458,60 @@ async fn prepare_force_delete_attempt(
         return Ok(ForceDeleteAttempt::Retry(None));
     }
 
+    let mut retire_initial_firmware = false;
+    if let Some(host_machine) = &host_machine {
+        let host_machine_id = host_machine.id;
+        // Keep recovery evidence until the firmware operation has finished.
+        // A host can then be retired even if later platform discovery cannot finish.
+        if let Some(baseline) =
+            db::nic_firmware::baseline::find(txn.as_pgconn(), host_machine_id).await?
+            && let Some(
+                InitialNicFirmwareStage::Requalifying { .. }
+                | InitialNicFirmwareStage::Checked { .. },
+            ) = &baseline.initial_preparation
+        {
+            let firmware_finished = match host_machine.current_state() {
+                ManagedHostState::NicFirmwareUpdating { operation } => {
+                    matches!(operation.phase, NicFirmwarePhase::Failed { .. })
+                }
+                _ => true,
+            };
+            let hardware_command_pending = host_machine
+                .status
+                .hardware_dispatch
+                .as_ref()
+                .is_some_and(|dispatch| dispatch.is_pending());
+            let can_retire = firmware_finished
+                && baseline.restoring.is_none()
+                // A MAC-selected card's write may be stored under its learned GUID.
+                // Retirement must preserve every unresolved write, regardless of alias.
+                && baseline.writes.is_empty()
+                && !hardware_command_pending;
+            if !can_retire {
+                let recovery = match host_machine.current_state() {
+                    ManagedHostState::Failed { .. }
+                    | ManagedHostState::NicFirmwareUpdating {
+                        operation:
+                            NicFirmwareOperation {
+                                phase: NicFirmwarePhase::Failed { .. },
+                                ..
+                            },
+                    } => {
+                        "operator reconciliation is required; inspect the saved NIC firmware operation before retrying deletion"
+                    }
+                    _ => "wait for the initial NIC firmware update and post-flash checks to finish",
+                };
+                return Err(CarbideError::FailedPrecondition(format!(
+                    "cannot delete host {host_machine_id}: {recovery} (unresolved firmware writes: {}, lockdown restoration pending: {}, hardware command pending: {hardware_command_pending})",
+                    baseline.writes.len(),
+                    baseline.restoring.is_some(),
+                ))
+                .into());
+            }
+            retire_initial_firmware = true;
+        }
+    }
+
     if let Some(host_machine) = &host_machine {
         response.managed_host_machine_id = host_machine.id.to_string();
         if let Some(iface) = host_machine.status.interfaces.first() {
@@ -1596,6 +1654,14 @@ async fn prepare_force_delete_attempt(
                 None,
             )
             .await?;
+            if retire_initial_firmware {
+                // ForceDeletion commits before external cleanup. Clear the completed
+                // firmware marker with it so a failed cleanup can be retried.
+                db::nic_firmware::baseline::update(&mut *txn, host_machine.id, |baseline| {
+                    baseline.initial_preparation = None;
+                })
+                .await?;
+            }
         }
         let instance_id = db::instance::find_id_by_machine_id(&mut *txn, &host_machine.id).await?;
         if let Some(instance_id) = instance_id {
@@ -2133,14 +2199,14 @@ fn snapshot_map_to_rpc_machines(
             snapshot.into_rpc_machine_state(dpu_machine_id.as_ref(), sla_config)
         {
             if let Some(gpu_chassis_skus) = gpu_chassis_skus
-                && let Some(discovery_info) = rpc_machine
-                    .status
-                    .as_mut()
-                    .and_then(|status| status.discovery_info.as_mut())
+                && let Some(status) = rpc_machine.status.as_mut()
             {
-                for gpu in &mut discovery_info.gpus {
-                    gpu.sku = GpuChassisSku::sku_for_gpu_serial(gpu_chassis_skus, &gpu.serial)
-                        .map(str::to_owned);
+                status.gpu_skus = GpuChassisSku::distinct_skus(gpu_chassis_skus);
+                if let Some(discovery_info) = status.discovery_info.as_mut() {
+                    for gpu in &mut discovery_info.gpus {
+                        gpu.sku = GpuChassisSku::sku_for_gpu_serial(gpu_chassis_skus, &gpu.serial)
+                            .map(str::to_owned);
+                    }
                 }
             }
             if let Some(spectrum_x_capabilities) = spectrum_x_capabilities

@@ -3039,6 +3039,8 @@ async fn hardware_dispatch_unattached_dpu_keeps_its_existing_wait(pool: sqlx::Pg
 /// settlement path rather than authenticated ingress.
 #[crate::sqlx_test]
 async fn hardware_dispatch_sender_outcomes(pool: sqlx::PgPool) {
+    use carbide_uuid::machine::{MachineIdSource, MachineType};
+    use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
     use rpc::protos::mlx_device as pb;
     enum Outcome {
         Success,
@@ -3048,16 +3050,33 @@ async fn hardware_dispatch_sender_outcomes(pool: sqlx::PgPool) {
         Timeout,
     }
     let env = create_test_env(pool).await;
-    for outcome in [
-        Outcome::Success,
-        Outcome::SettlementFailure,
-        Outcome::VendorError,
-        Outcome::Uncertain,
-        Outcome::Timeout,
+    for (seed, outcome) in [
+        (1, Outcome::Success),
+        (2, Outcome::SettlementFailure),
+        (3, Outcome::VendorError),
+        (4, Outcome::Uncertain),
+        (5, Outcome::Timeout),
     ] {
-        let host = create_managed_host(&env).await;
-        let host_id = *host.id;
-        let machine_id: MachineId = host_id.into();
+        // Host dispatch needs only this row. Each case needs its own host because
+        // an earlier pending reservation would reject the next command.
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [seed; 32],
+            MachineType::Host,
+        );
+        let host_id = HostMachineId::try_from(machine_id).expect("host machine ID");
+        let mut txn = env.db_txn().await;
+        db::machine::create(
+            &mut txn,
+            None,
+            &machine_id,
+            ManagedHostState::Ready,
+            None,
+            CURRENT_STATE_MODEL_VERSION,
+        )
+        .await
+        .expect("create minimal machine");
+        txn.commit().await.expect("commit machine fixture");
         let authenticated = matches!(outcome, Outcome::Timeout).then_some(machine_id);
         let (sender, mut requests) = scout_connection(&env.api, machine_id, authenticated)
             .await

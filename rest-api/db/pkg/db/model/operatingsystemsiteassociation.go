@@ -163,6 +163,8 @@ type OperatingSystemSiteAssociationDAO interface {
 	//
 	Update(ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationUpdateInput) (*OperatingSystemSiteAssociation, error)
 	//
+	UpdateInventoryState(ctx context.Context, tx *db.Tx, observed *OperatingSystemSiteAssociation, status string, missing bool) (bool, error)
+	//
 	Clear(ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationClearInput) (*OperatingSystemSiteAssociation, error)
 	//
 	Delete(ctx context.Context, tx *db.Tx, id uuid.UUID) error
@@ -432,6 +434,28 @@ func (ossasd OperatingSystemSiteAssociationSQLDAO) Update(
 		return nil, err
 	}
 	return nv, nil
+}
+
+// UpdateInventoryState sets the status and missing flag if both still match the
+// inventory snapshot. A changed, missing, or soft-deleted row returns (false, nil).
+func (ossasd OperatingSystemSiteAssociationSQLDAO) UpdateInventoryState(ctx context.Context, tx *db.Tx, observed *OperatingSystemSiteAssociation, status string, missing bool) (_ bool, retErr error) {
+	ctx, span := cotel.StartSpan(ctx, "OperatingSystemSiteAssociationDAO.UpdateInventoryState")
+	defer func() { cotel.EndSpan(span, retErr) }()
+	cotel.SetAttribute(span, attribute.String("id", observed.ID.String()))
+	cotel.SetAttribute(span, attribute.String("status", status))
+
+	result, err := db.GetIDB(tx, ossasd.dbSession).NewUpdate().
+		Model(&OperatingSystemSiteAssociation{Status: status, IsMissingOnSite: missing}).
+		Column("status", "is_missing_on_site", "updated").
+		Where("ossa.id = ?", observed.ID).
+		Where("ossa.status = ?", observed.Status).
+		Where("ossa.is_missing_on_site = ?", observed.IsMissingOnSite).
+		Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
 }
 
 // Clear sets selected nullable fields on an OperatingSystemSiteAssociation to NULL.

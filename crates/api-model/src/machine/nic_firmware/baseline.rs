@@ -29,6 +29,7 @@ use config_version::ConfigVersion;
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 
+use super::initial::{InitialNicFirmwareStage, merge_verified_card_selectors};
 use super::{NicFirmwareLockdownStep, NicFirmwareTarget};
 use crate::nic_firmware::{
     NicFirmwareArtifact, NicFirmwareCardSelector, NicFirmwareHardware, NicFirmwareProfileId,
@@ -46,6 +47,9 @@ pub struct NicFirmwareBaseline {
     pub writes: Vec<NicFirmwareWrite>,
     /// Matching inventory accepted before the controller finished restoring lockdown.
     pub restoring: Option<NicFirmwareVerification>,
+    /// Where initial NIC preparation resumes across platform setup and rediscovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_preparation: Option<InitialNicFirmwareStage>,
 }
 
 /// One whole-host collection already checked against the operation's frozen targets.
@@ -130,6 +134,23 @@ fn reported_guid(device: &MlxDeviceInfo) -> Option<NicFirmwareCardSelector> {
 }
 
 impl VerifiedNicFirmware {
+    /// Match two known GUIDs exactly. Without both GUIDs, the MAC and hardware
+    /// pair identify which saved approvals can apply to this device.
+    pub fn matches_hardware(&self, device: &MlxDeviceInfo) -> bool {
+        if let NicFirmwareCardSelector::Guid(expected) = &self.identity
+            && let Some(reported) = &device.base_guid
+            && NicFirmwareCardSelector::Guid(reported.clone())
+                .validate()
+                .is_ok()
+        {
+            return expected == reported;
+        }
+        self.base_mac.is_some()
+            && self.base_mac == usable_mac(device)
+            && device.part_number.as_ref() == Some(&self.firmware.part_number)
+            && device.psid.as_ref() == Some(&self.firmware.psid)
+    }
+
     /// Confirm a lockdown readback against the accepted inventory. Distinct valid
     /// GUIDs identify different cards even when every other field matches. Without
     /// both GUIDs, require the saved MAC, part number and installed version. A
@@ -183,7 +204,8 @@ impl VerifiedNicFirmware {
     }
 }
 
-fn usable_mac(device: &MlxDeviceInfo) -> Option<MacAddress> {
+/// A missing, multicast or zero MAC cannot identify hardware for firmware management.
+pub fn usable_mac(device: &MlxDeviceInfo) -> Option<MacAddress> {
     device
         .base_mac
         .filter(|mac| NicFirmwareCardSelector::Mac(*mac).validate().is_ok())
@@ -256,7 +278,29 @@ impl NicFirmwareVerification {
     }
 }
 
+impl NicFirmwareWrite {
+    /// A write can affect an observed NIC only if its selector and hardware match.
+    pub fn affects_observed(&self, device: &MlxDeviceInfo, firmware: &FirmwareSpec) -> bool {
+        self.identity.matches(device) && compatible(&self.hardware, firmware)
+    }
+
+    /// A known approval may identify the same card even when Scout omits its GUID.
+    pub fn affects_approval(&self, card: &VerifiedNicFirmware) -> bool {
+        self.identity == card.identity && compatible(&self.hardware, &card.firmware)
+    }
+}
+
 impl NicFirmwareBaseline {
+    /// Refresh current firmware under its observed identity without retiring a
+    /// historical alias or clearing an earlier firmware write.
+    pub fn remember_current(&mut self, cards: impl IntoIterator<Item = VerifiedNicFirmware>) {
+        for card in cards {
+            self.cards
+                .retain(|prior| prior.identity != card.identity || prior.firmware != card.firmware);
+            self.cards.push(card);
+        }
+    }
+
     /// Preserve historical images when a scan shows that another NIC could own
     /// the MAC. The verified NIC can still finish under its own identity.
     pub fn note_ambiguous_macs(&mut self, devices: &[MlxDeviceInfo]) {
@@ -668,8 +712,225 @@ impl NicFirmwareBaseline {
             // Settle the writes from the verified collection first. Keep the
             // latest MAC for future commands if the same GUID moved to a new MAC.
             card.base_mac = usable_mac(&devices[index]).or(card.base_mac);
+            // Only accepted inventory can change which card must pass rediscovery.
+            // A cached MAC cannot establish that two saved selectors name one card.
+            if let Some(InitialNicFirmwareStage::Requalifying { cards, .. }) =
+                &mut self.initial_preparation
+            {
+                let current_alias = reported_guid(&devices[index]).as_ref() == Some(&card.identity)
+                    && usable_mac(&devices[index]).is_some_and(|mac| {
+                        NicFirmwareCardSelector::Mac(mac)
+                            .device_index(devices)
+                            .is_ok_and(|found| found == index)
+                    });
+                if current_alias {
+                    merge_verified_card_selectors(cards, std::slice::from_ref(&card), devices);
+                } else if let Some(selector) = cards.iter_mut().find(|id| **id == card.selector) {
+                    selector.clone_from(&card.identity);
+                }
+            }
             self.cards.push(card);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A current version read refreshes its own record, but cannot discharge an
+    /// earlier write or replace a card saved under another observed identity.
+    #[test]
+    fn initial_inventory_preserves_unresolved_writes_and_other_cards() {
+        let mut current = crate::test_support::nic_firmware::verified_card("current", "ConnectX-7");
+        let other = crate::test_support::nic_firmware::verified_card("other", "ConnectX-7");
+        let mut baseline = NicFirmwareBaseline {
+            cards: vec![current.clone(), other.clone()],
+            ..Default::default()
+        };
+        baseline.record_submission("previous", &current.identity, &current.firmware, &[]);
+        let writes = baseline.writes.clone();
+        current.received_at += chrono::Duration::seconds(1);
+        baseline.remember_current([current.clone()]);
+        assert_eq!(baseline.cards, [other, current]);
+        assert_eq!(baseline.writes, writes);
+    }
+
+    /// A rejected collection must not select the card used by later rediscovery.
+    /// Successful completion uses the identity confirmed by the final inventory.
+    #[test]
+    fn initial_preparation_identity_changes_only_after_verified_completion() {
+        let target = crate::test_support::nic_firmware::target();
+        let mut device: MlxDeviceInfo = serde_json::from_value(serde_json::json!({
+            "pci_name": target.pci_name,
+            "device_type": "ConnectX-7",
+        }))
+        .unwrap();
+        device.base_mac = Some("02:00:00:00:00:01".parse().unwrap());
+        device.part_number = Some(target.resolution.entry.firmware.part_number.clone());
+        device.psid = Some(target.resolution.entry.firmware.psid.clone());
+        device.fw_version_current = Some(target.resolution.entry.firmware.version.clone());
+        device.fw_version_running = device.fw_version_current.clone();
+        for (scenario, first_guid, retry_guid) in [
+            // Rejected GUID evidence cannot survive a later MAC-only confirmation.
+            (
+                "rejected GUID then MAC-only recovery",
+                Some("0011223344556677"),
+                None,
+            ),
+            // The final inventory may reveal a GUID absent from the earlier collection.
+            (
+                "GUID first observed at completion",
+                None,
+                Some("0011223344556688"),
+            ),
+        ] {
+            let mut device = device.clone();
+            device.base_guid = first_guid.map(str::to_owned);
+            let now = Utc::now();
+            let collected = |device: &MlxDeviceInfo| NicFirmwareVerification {
+                operation_id: "initial".into(),
+                cards: vec![VerifiedNicFirmware::from_inventory(
+                    &target,
+                    observed_identity(&target.selector, std::slice::from_ref(device)),
+                    device,
+                    now,
+                    now,
+                )],
+                ambiguous_macs: Vec::new(),
+            };
+            let original_stage = Some(InitialNicFirmwareStage::Requalifying {
+                cards: vec![target.selector.clone()],
+                submitted: Vec::new(),
+            });
+            let mut baseline = NicFirmwareBaseline {
+                restoring: Some(collected(&device)),
+                initial_preparation: original_stage.clone(),
+                ..Default::default()
+            };
+            let mut rejected = device.clone();
+            rejected.fw_version_running = Some("different-version".into());
+            assert!(!baseline.finish("initial", 1, &[rejected]), "{scenario}");
+            assert_eq!(baseline.initial_preparation, original_stage, "{scenario}");
+            assert!(baseline.cards.is_empty(), "{scenario}");
+
+            device.base_guid = None;
+            baseline.restoring = Some(collected(&device));
+            device.base_guid = retry_guid.map(str::to_owned);
+            assert!(
+                baseline.finish("initial", 1, std::slice::from_ref(&device)),
+                "{scenario}"
+            );
+            let confirmed = match retry_guid {
+                Some(guid) => NicFirmwareCardSelector::Guid(guid.into()),
+                None => NicFirmwareCardSelector::Mac("02:00:00:00:00:01".parse().unwrap()),
+            };
+            assert_eq!(baseline.cards[0].identity, confirmed, "{scenario}");
+            assert_eq!(
+                baseline.initial_preparation,
+                Some(InitialNicFirmwareStage::Requalifying {
+                    cards: vec![confirmed],
+                    submitted: Vec::new(),
+                }),
+                "{scenario}"
+            );
+        }
+
+        // A later operation can freeze the GUID while the original MAC remains
+        // due from an earlier flash. Only a positive, unique current alias merges them.
+        let mut guid_target = target;
+        let guid = NicFirmwareCardSelector::Guid("0011223344556699".into());
+        guid_target.selector = guid.clone();
+        device.base_guid = Some("0011223344556699".into());
+        let now = Utc::now();
+        let verification = NicFirmwareVerification {
+            operation_id: "guid-target".into(),
+            cards: vec![VerifiedNicFirmware::from_inventory(
+                &guid_target,
+                guid.clone(),
+                &device,
+                now,
+                now,
+            )],
+            ambiguous_macs: Vec::new(),
+        };
+        let unrelated = NicFirmwareCardSelector::Guid("another-card".into());
+        let original_cards = vec![
+            NicFirmwareCardSelector::Mac(device.base_mac.unwrap()),
+            guid.clone(),
+            unrelated.clone(),
+        ];
+        let mut missing_mac = device.clone();
+        missing_mac.base_mac = None;
+        let mut duplicate_mac = device.clone();
+        duplicate_mac.base_guid = Some("different-card".into());
+        duplicate_mac.pci_name = "0000:02:00.0".into();
+        for (scenario, devices, expected_cards) in [
+            // Verified GUID completion removes its old MAC, not the unrelated card.
+            (
+                "current unique alias",
+                vec![device.clone()],
+                vec![guid.clone(), unrelated],
+            ),
+            // The approval's saved MAC is not evidence that this report links it.
+            ("cached MAC only", vec![missing_mac], original_cards.clone()),
+            // A shared current MAC cannot collapse distinct readiness obligations.
+            (
+                "ambiguous current MAC",
+                vec![device, duplicate_mac],
+                original_cards.clone(),
+            ),
+        ] {
+            let original_stage = Some(InitialNicFirmwareStage::Requalifying {
+                cards: original_cards.clone(),
+                submitted: Vec::new(),
+            });
+            let mut baseline = NicFirmwareBaseline {
+                restoring: Some(verification.clone()),
+                initial_preparation: original_stage.clone(),
+                ..Default::default()
+            };
+            let mut rejected = devices.clone();
+            rejected[0].fw_version_running = Some("different-version".into());
+            assert!(!baseline.finish("guid-target", 1, &rejected), "{scenario}");
+            assert_eq!(baseline.initial_preparation, original_stage, "{scenario}");
+            assert!(baseline.cards.is_empty(), "{scenario}");
+
+            baseline.restoring = Some(verification.clone());
+            assert!(baseline.finish("guid-target", 1, &devices), "{scenario}");
+            assert_eq!(baseline.cards[0].identity, guid, "{scenario}");
+            assert_eq!(
+                baseline.initial_preparation,
+                Some(InitialNicFirmwareStage::Requalifying {
+                    cards: expected_cards,
+                    submitted: Vec::new(),
+                }),
+                "{scenario}",
+            );
+        }
+    }
+
+    /// A stored approval only carries a continuation once initial discovery starts.
+    #[test]
+    fn initial_preparation_is_absent_on_existing_baselines() {
+        let legacy = serde_json::json!({"cards": [], "writes": [], "restoring": null});
+        let mut baseline: NicFirmwareBaseline = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(baseline.initial_preparation, None);
+        assert_eq!(serde_json::to_value(&baseline).unwrap(), legacy);
+
+        // Rediscovery must retain the physical card from this update across a process restart.
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: vec![NicFirmwareCardSelector::Guid("0011223344556677".into())],
+            submitted: Vec::new(),
+        });
+        let mut saved = legacy;
+        saved["initial_preparation"] =
+            serde_json::json!({"Requalifying": {"cards": [{"BaseGuid": "0011223344556677"}]}});
+        assert_eq!(serde_json::to_value(&baseline).unwrap(), saved);
+        assert_eq!(
+            serde_json::from_value::<NicFirmwareBaseline>(saved).unwrap(),
+            baseline
+        );
     }
 }

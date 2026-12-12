@@ -152,28 +152,6 @@ func (o DpuExtensionServiceDeploymentRequest) ToMap() (map[string]interface{}, e
 }
 
 func (o *DpuExtensionServiceDeploymentRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"dpuExtensionServiceId",
-		"version",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varDpuExtensionServiceDeploymentRequest := _DpuExtensionServiceDeploymentRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -186,6 +164,37 @@ func (o *DpuExtensionServiceDeploymentRequest) UnmarshalJSON(data []byte) (err e
 	*o = DpuExtensionServiceDeploymentRequest(varDpuExtensionServiceDeploymentRequest)
 
 	return err
+}
+
+func (o *DpuExtensionServiceDeploymentRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"dpuExtensionServiceId",
+		"version",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuExtensionServiceDeploymentRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varDpuExtensionServiceDeploymentRequest := _DpuExtensionServiceDeploymentRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceDeploymentRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = DpuExtensionServiceDeploymentRequest(varDpuExtensionServiceDeploymentRequest)
+	return nil
 }
 
 type NullableDpuExtensionServiceDeploymentRequest struct {

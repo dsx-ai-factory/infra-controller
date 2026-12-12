@@ -61,15 +61,8 @@ func (v *HostFirmwareComponentType) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := HostFirmwareComponentType(value)
-	for _, existing := range AllowedHostFirmwareComponentTypeEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid HostFirmwareComponentType", value)
+	*v = HostFirmwareComponentType(value)
+	return nil
 }
 
 // NewHostFirmwareComponentTypeFromValue returns a pointer to a valid HostFirmwareComponentType

@@ -1214,22 +1214,34 @@ pub(crate) async fn do_cleanup(
     Ok(cleanup_result)
 }
 
-pub(crate) async fn run_no_api(tpm_path: &str) -> Result<(), CarbideClientError> {
+/// Prepare host registration, preserving mlxconfig parameters after a firmware update.
+/// Storage cleanup remains owned by RESET and its reported cleanup result.
+pub(crate) async fn prepare_discovery(
+    tpm_path: &str,
+    kind: crate::discovery::DiscoveryKind,
+) -> Result<(), CarbideClientError> {
     if !platform::is_host() {
         tracing::info!("No cleanup needed on DPU.");
         return Ok(());
     }
-    tracing::info!("no_api deprovision starts.");
+    prepare_host_discovery(kind, || crate::tpm::clear_tpm(tpm_path), reset_ib_devices).await
+}
 
-    crate::tpm::clear_tpm(tpm_path)?;
-
-    tracing::info!("Skipping NVMe and HDD/SAS cleanup in no-api path; RESET owns storage cleanup.");
-
-    // P1 failure stops startup unless the settled command reports P1 is unsupported.
-    // Optional P2 rejection may continue only after its process has stopped;
-    // unknown completion keeps hardware access blocked.
-    reset_ib_devices().await?;
-    tracing::debug!("IB devices reset OK");
+async fn prepare_host_discovery(
+    kind: crate::discovery::DiscoveryKind,
+    clear_tpm: impl FnOnce() -> Result<(), CarbideClientError>,
+    reset_ib: impl AsyncFnOnce() -> Result<(), CarbideClientError>,
+) -> Result<(), CarbideClientError> {
+    clear_tpm()?;
+    // The first discovery prepared every IB card. Repeating mlxconfig after a
+    // flash would overwrite settings, including on cards outside the update.
+    if kind == crate::discovery::DiscoveryKind::Initial {
+        // P1 failure stops startup unless the settled command reports P1 is unsupported.
+        // Optional P2 rejection may continue only after its process has stopped;
+        // unknown completion keeps hardware access blocked.
+        reset_ib().await?;
+        tracing::debug!("IB devices reset OK");
+    }
     Ok(())
 }
 
@@ -1242,6 +1254,37 @@ mod tests {
     use libmlx::firmware::operation::has_unresolved_firmware_claim;
 
     use super::*;
+
+    /// Both registration paths prepare the TPM. Only the first configures IB devices.
+    #[tokio::test]
+    async fn post_flash_discovery_preserves_ib_configuration() {
+        use crate::discovery::DiscoveryKind;
+
+        for (kind, expect_reset) in [
+            // Ordinary discovery still configures the host's IB devices.
+            (DiscoveryKind::Initial, true),
+            // Core requested fresh hardware discovery after flashing a selected NIC.
+            (DiscoveryKind::AfterFirmwareUpdate, false),
+        ] {
+            let mut tpm_cleared = false;
+            let mut ib_reset = false;
+            prepare_host_discovery(
+                kind,
+                || {
+                    tpm_cleared = true;
+                    Ok(())
+                },
+                async || {
+                    ib_reset = true;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(tpm_cleared, "{kind:?}");
+            assert_eq!(ib_reset, expect_reset, "{kind:?}");
+        }
+    }
 
     /// Keep claim tests in a private root accepted by supervisor validation,
     /// independently of the build's ordinary temporary-directory permissions.

@@ -31,7 +31,7 @@ Timeout in seconds for Redfish operations while triggering attestation
 Override profile selection, including mode NONE or a missing profile,
 for this request only. Uses Rust regex syntax; matching is
 case-sensitive by default and searches within each reported attester ID
-unless anchored with ^ and \$. Device eligibility checks and site-wide
+unless anchored with ^ and $. Device eligibility checks and site-wide
 SPDM enablement still apply. Empty or invalid patterns are rejected. If
 no eligible attester matches, no job is created. Omit this option to use
 the profile for this machine.

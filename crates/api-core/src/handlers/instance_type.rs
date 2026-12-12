@@ -499,28 +499,9 @@ pub(crate) async fn associate_machines(
         .collect::<Result<Vec<HostMachineId>, MachineIdSubtypeParseError>>()
         .map_err(|e| CarbideError::from(RpcDataConversionError::InvalidMachineId(e.to_string())))?;
 
-    let instance_type_id = req
-        .instance_type_id
-        .parse::<InstanceTypeId>()
-        .map_err(|e| {
-            CarbideError::from(RpcDataConversionError::InvalidInstanceTypeId(e.value()))
-        })?;
-
-    // Query the DB to make sure the instance type is valid/active.
-    let instance_types =
-        instance_type::find_by_ids(&mut txn, std::slice::from_ref(&instance_type_id), true).await?;
-
     if instance_types.len() > 1 {
         return Err(CarbideError::Internal {
             message: format!("multiple InstanceType records found for '{instance_type_id}'"),
-        }
-        .into());
-    }
-
-    if instance_types.is_empty() {
-        return Err(CarbideError::NotFoundError {
-            kind: "InstanceType",
-            id: req.instance_type_id,
         }
         .into());
     }

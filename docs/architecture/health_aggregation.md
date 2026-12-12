@@ -415,7 +415,7 @@ If a ManagedHost's health is overridden, the remaining behavior is exactly the s
 as if the overridden Health report would have been directly derived from monitoring
 hardware health:
 
-- The host will be allocatable depending on whether any `PreventAllocations` classification is present in the aggregate host health
+- Health permits allocation depending on whether any `PreventAllocations` classification is present in the aggregate host health. An override changes only the allocation checks that are based on health. The other allocation checks still apply, such as [the applied DPU network configuration](../playbooks/stuck_objects/waiting_for_network_config.md#allocation-requires-the-applied-configuration).
 - State transitions behave as if NICo integrated monitoring would have detected
   the same health status:
   - A ManagedHost whose health status is overridden from healthy to not-healthy

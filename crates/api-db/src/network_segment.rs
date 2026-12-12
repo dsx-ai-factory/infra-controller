@@ -1190,6 +1190,18 @@ pub async fn mark_as_deleted(
     value: &NetworkSegment,
     txn: &mut PgConnection,
 ) -> DatabaseResult<NetworkSegmentId> {
+    // Physical allocation, including ordinary DHCP, must finish before deletion
+    // checks whether this segment is empty. Do not wait while an API caller may
+    // hold other rows the allocator needs; a contended deletion can be retried
+    // without losing a MAC reservation. Tenant allocation keeps its own locking.
+    if value.config.segment_type != NetworkSegmentType::Tenant
+        && !crate::machine_interface::try_lock_network_segment_exclusive(txn, value.id).await?
+    {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "network segment {} is allocating addresses; retry deletion",
+            value.id,
+        )));
+    }
     // This check is not strictly necessary here, since the segment state machine
     // will also wait until all allocated addresses have been freed before actually
     // deleting the segment. However it gives the user some early feedback for
@@ -1350,12 +1362,46 @@ pub async fn mark_as_deleted_no_validation(
 /// prefix's SVI address. Existing assignments are left unchanged.
 ///
 /// A prefix reserving at least three addresses designates the third as its SVI.
-/// On physical networks, a parked reservation at that address must be resolved
-/// before retrying. Other prefixes use the next available address.
+/// On physical networks, a MAC reservation at that address must be resolved
+/// before retrying. Other prefixes use the next available address. Contention
+/// with physical DHCP allocation returns a retryable FailedPrecondition.
 pub async fn allocate_svi_ip(
     value: &NetworkSegment,
     txn: &mut crate::Transaction<'_>,
 ) -> Result<IpAddr, DatabaseError> {
+    // DHCP holds the same allocator lock through marking or restoration. Check
+    // ownership only after obtaining it, so neither write can miss the other.
+    // VPC updates may already hold instance rows; waiting here could reverse
+    // DHCP's lock order. Existing SVI assignments need no allocation lock.
+    let refreshed;
+    let value = if value.config.segment_type != NetworkSegmentType::Tenant
+        && value.prefixes.iter().any(|prefix| prefix.svi_ip.is_none())
+    {
+        if !crate::machine_interface::try_lock_network_segment_exclusive(txn.as_mut(), value.id)
+            .await?
+        {
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "network segment {} is allocating addresses; retry SVI allocation",
+                value.id,
+            )));
+        }
+        // The caller can have read its snapshot before another SVI transaction
+        // committed. Preserve that assignment instead of selecting a second IP.
+        refreshed = find_by(
+            txn,
+            ObjectColumnFilter::One(IdColumn, &value.id),
+            NetworkSegmentSearchConfig::default(),
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "network_segment",
+            id: value.id.to_string(),
+        })?;
+        &refreshed
+    } else {
+        value
+    };
     let mut first_svi_ip = None;
 
     // A tenant prefix with fewer than three reserved addresses falls back to
@@ -1388,12 +1434,10 @@ pub async fn allocate_svi_ip(
             // allocator below. Tenant VPCs have independent address namespaces.
             // A designated SVI cannot move to another IP when a MAC reserves it.
             if value.config.segment_type != NetworkSegmentType::Tenant
-                && !crate::machine_interface_address::find_reserved_by_ids(txn.as_mut(), &[address])
-                    .await?
-                    .is_empty()
+                && crate::machine_interface_address::is_reserved(txn.as_mut(), address).await?
             {
                 return Err(DatabaseError::FailedPrecondition(format!(
-                    "SVI address {address} in prefix {} has a parked reservation",
+                    "SVI address {address} in prefix {} has a MAC reservation",
                     prefix.prefix
                 )));
             }

@@ -2645,6 +2645,19 @@ async fn initialize_and_start_controllers<'a>(
         .build_and_spawn(join_set, cancel_token.clone())
         .expect("Unable to build RackStateController");
 
+    if carbide_config.managed_domain {
+        join_set
+            .build_task()
+            .name("nvlink_domain_default_reconciler")
+            .spawn(carbide_nvlink_domain_controller::reconcile_default_domains(
+                db_pool.clone(),
+                carbide_config
+                    .nvlink_domain_state_controller
+                    .controller
+                    .iteration_time,
+                cancel_token.clone(),
+            ))?;
+    }
     StateController::<NvLinkDomainStateControllerIO>::builder()
         .database(
             db_pool.clone(),
@@ -2689,6 +2702,18 @@ async fn initialize_and_start_controllers<'a>(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
                 bmc_rotation_enabled: carbide_config.bmc_rotation_enabled,
+                // Probe only where the site enabled switch reachability checks.
+                nvos_prober: match carbide_config
+                    .nvlink_config
+                    .as_ref()
+                    .filter(|config| config.switch_reachability_enabled())
+                {
+                    Some(config) => Arc::new(carbide_switch_controller::context::TcpNvosProber {
+                        port: config.switch_reachability.nvos_port,
+                        timeout: config.switch_reachability.probe_timeout,
+                    }),
+                    None => Arc::new(carbide_switch_controller::context::SkipNvosProbe),
+                },
             }
             .into(),
         )

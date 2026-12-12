@@ -153,19 +153,21 @@ func TestInstance_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		name        string
 		detailsJSON string
-		wantErr     string
+		wantEncoded string
 	}{
 		{
-			name:    "missing propagation details",
-			wantErr: "required property networkSecurityGroupPropagationDetails",
+			name:        "missing propagation details from older server",
+			wantEncoded: "null",
 		},
 		{
 			name:        "null propagation details",
 			detailsJSON: "null",
+			wantEncoded: "null",
 		},
 		{
 			name:        "populated propagation details",
 			detailsJSON: `{"objectId":"497f6eca-6276-4993-bfeb-53cbbbba6f08","detailedStatus":"Partial","status":"Synchronizing","details":null,"relatedInstanceIds":[],"unpropagatedInstanceIds":[]}`,
+			wantEncoded: `{"objectId":"497f6eca-6276-4993-bfeb-53cbbbba6f08","detailedStatus":"Partial","status":"Synchronizing","details":null,"relatedInstanceIds":[],"unpropagatedInstanceIds":[]}`,
 		},
 	}
 	for _, tt := range tests {
@@ -179,17 +181,13 @@ func TestInstance_UnmarshalJSON(t *testing.T) {
 			require.NoError(t, err)
 			var instance standard.Instance
 			err = json.Unmarshal(payload, &instance)
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				return
-			}
 			require.NoError(t, err)
 			encoded, err := json.Marshal(instance)
 			require.NoError(t, err)
 			var fields map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(encoded, &fields))
 			require.Contains(t, fields, "networkSecurityGroupPropagationDetails")
-			assert.JSONEq(t, tt.detailsJSON, string(fields["networkSecurityGroupPropagationDetails"]))
+			assert.JSONEq(t, tt.wantEncoded, string(fields["networkSecurityGroupPropagationDetails"]))
 		})
 	}
 }

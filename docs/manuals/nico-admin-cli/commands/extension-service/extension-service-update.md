@@ -48,7 +48,8 @@ enabled. Use extension-service show to check the Lifecycle Reason.
 `--clear-service-vpc`
 
 Remove the service interface requirement from a Ready Helm registration
-with no active or terminating attachments
+with no active or terminating attachments. Requires the complete chart
+definition in --data.
 
 `-n, --name <SERVICE_NAME>`
 
@@ -62,10 +63,11 @@ New extension service description (optional)
 
 Complete desired service definition. For a metadata-only update, pass
 --data '' with --name or --description, keep the existing family, and
-omit credential and observability flags. Helm definition updates require
-Ready, keep the chart's serviceID, and revise stable V1. Core rejects a
-Helm definition update when the parsed chart data and family requirement
-are both unchanged.
+omit credential and observability flags. A Helm definition update
+requires the registration to be Ready and the data to keep the
+registration's existing serviceID. Core updates version V1 in place.
+Core rejects a Helm definition update when the parsed chart data and
+family requirement are both unchanged.
 
 `--registry-url <REGISTRY_URL>`
 
@@ -81,9 +83,10 @@ New password for the service credential (optional)
 
 `--if-version-ctr-match <IF_VERSION_CTR_MATCH>`
 
-Update only if the registration's version counter matches this revision.
-When resubmitting the stored family, the CLI defaults to the revision it
-read
+Update only if the registration's version counter (the Version Counter
+column of extension-service show) matches this value. When you omit both
+--service-vpc-family and --clear-service-vpc, the CLI defaults this
+value to the version counter it read.
 
 `--observability <OBSERVABILITY>`
 

@@ -46,6 +46,12 @@ The Site capability `nvLinkPartition` is now owned by Site configuration invento
 Enabling NVLink partitioning on a rack with running instances removes the NMX-C default partition on the first monitor pass, so those instances lose NVLink connectivity until tenants configure NVLink partitions through NICo.
 </Note>
 
+### Service VPC interfaces for DPU Extension Services
+
+Builds containing [PR #10084](https://github.com/dsx-ai-factory/infra-controller/pull/10084) let tenants set one IPv4 or IPv6 `serviceVpcInterfaces` requirement when creating or updating a demand-driven DPF Helm extension service. The field is also returned in service details and summaries. Use Site Agent and Core versions that support service VPCs at the target Site.
+
+To change the requirement, PATCH the `Ready` service with a complete valid Helm configuration in `data`. The configuration can match the current definition. Send `serviceVpcInterfaces: []` to remove the network or omit the field to keep the stored requirements. If a service with a requirement was registered before the REST API supported the field, omission returns HTTP `400` until Site inventory records the list. Until then, REST responses show the list as `[]`, and sending that value can remove the network, so wait for the inventory update or send the list that Core reports. An active or terminating instance attachment blocks the change with HTTP `412`. If PATCH returns HTTP `409` because another update is in progress, retry after it completes.
+
 ### KMIP installer integration
 
 On `main`, set `NICO_KMIP_CLIENT_DIR` to have `setup.sh` create the `nico-system/nico-kmip-client` Secret from `ca.pem`, `client.pem`, and `client.key` before deploying Core. Preflight verifies that the configured TLS files refer to a Secret that exists or to files mounted by the chart, such as the site CA. This check requires Python 3.11 or later, or the `tomli` package. [#8364](https://github.com/dsx-ai-factory/infra-controller/pull/8364)

@@ -34,7 +34,8 @@ use db::{TransactionVending as _, switch as db_switch};
 use librms::protos::rack_manager as rms;
 use model::component_manager::ConfigureSwitchCertificateState;
 use model::switch::{
-    ConfigureCertificateState, Switch, SwitchControllerState, SwitchMaintenanceOperation,
+    ConfigureCertificateState, ConfiguringState, Switch, SwitchControllerState,
+    SwitchMaintenanceOperation,
 };
 use model::test_support::TEST_RMS_RACK_PROFILE_ID;
 use rpc::common::SystemPowerControl;
@@ -160,6 +161,7 @@ fn services_without_component_manager(env: &ControllerEnv) -> SwitchStateHandler
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     }
 }
 
@@ -176,6 +178,7 @@ async fn services_with_component_manager(env: &ControllerEnv) -> SwitchStateHand
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     }
 }
 
@@ -502,6 +505,78 @@ async fn preserves_replacement_maintenance_after_power_completion(pool: sqlx::Pg
             calls.last().unwrap().operation,
             rms::PowerOperation::Off as i32
         );
+    }
+}
+
+#[sqlx_test]
+async fn reconfigure_certificate_from_error_resumes_bring_up_only_when_marked(pool: sqlx::PgPool) {
+    let env = ControllerEnv::new(pool.clone()).await;
+
+    for resume_bring_up in [true, false] {
+        let switch_id = new_switch(&env, None, None).await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
+        set_switch_rack_id(&mut txn, &switch_id, &"rack-id-1".into())
+            .await
+            .unwrap();
+        set_switch_controller_state(
+            &mut txn,
+            &switch_id,
+            SwitchControllerState::Error {
+                cause: "NVOS unreachable".into(),
+                resume_bring_up,
+            },
+        )
+        .await
+        .unwrap();
+        db_switch::set_switch_maintenance_requested(
+            &mut txn,
+            switch_id,
+            "certificate-test",
+            SwitchMaintenanceOperation::ReconfigureCertificate,
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+
+        run_switch_controller_with_services(
+            pool.clone(),
+            env.api.work_lock_manager_handle(),
+            services_without_component_manager(&env),
+        )
+        .await;
+
+        let switch = load_switch(&env, &switch_id).await;
+        if resume_bring_up {
+            // Bring-up restarts at the certificate step, so password rotation
+            // and validation still follow; the request is consumed.
+            assert!(
+                matches!(
+                    switch.controller_state.value,
+                    SwitchControllerState::Configuring {
+                        config_state: ConfiguringState::ConfigureCertificate {
+                            configure_certificate: ConfigureCertificateState::Start,
+                            mtls_removed: true,
+                            ..
+                        },
+                    }
+                ),
+                "got {:?}",
+                switch.controller_state.value
+            );
+            assert!(switch.switch_maintenance_requested.is_none());
+        } else {
+            assert!(
+                matches!(
+                    switch.controller_state.value,
+                    SwitchControllerState::Maintenance {
+                        operation: SwitchMaintenanceOperation::ReconfigureCertificate,
+                        ..
+                    }
+                ),
+                "got {:?}",
+                switch.controller_state.value
+            );
+        }
     }
 }
 

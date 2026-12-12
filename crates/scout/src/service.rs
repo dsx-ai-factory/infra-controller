@@ -362,8 +362,8 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                 }
             }
 
-            // Retry a deferred startup scan on the next poll. A confirmed empty
-            // startup scan or an acknowledged complete inventory request also finishes it.
+            // Retry a deferred scan, including inventory requested by a missing
+            // firmware receipt. Receipt polling continues while hardware is busy.
             mlx_device::publish_device_report_if_pending(
                 config,
                 machine_id,
@@ -529,13 +529,18 @@ async fn handle_action(
     device_report_pending: &mut bool,
 ) -> Result<(), CarbideClientError> {
     match action {
-        fac::Action::Discovery(_) => {
+        fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => {
             // Discovery prep must not scrub storage. NVMe/HDD cleanup is owned by RESET so
             // cleanup status is reported to the API and retried through the cleanup state.
             let registration = if service_discovery.is_some() {
                 register::Registration::ServiceDiscovery
             } else {
                 register::Registration::StandaloneDiscovery
+            };
+            let kind = if matches!(action, fac::Action::Discovery(_)) {
+                discovery::DiscoveryKind::Initial
+            } else {
+                discovery::DiscoveryKind::AfterFirmwareUpdate
             };
             let retry = registration::DiscoveryRetry {
                 secs: config.discovery_retry_secs,
@@ -554,7 +559,7 @@ async fn handle_action(
             service_discovery
                 .unwrap_or(&mut standalone)
                 .run(
-                    platform.prepare_discovery(&config.tpm_path),
+                    platform.prepare_discovery(&config.tpm_path, kind),
                     registration.run(
                         platform,
                         &config.api,
@@ -632,7 +637,8 @@ async fn handle_action(
             return ret;
         }
         fac::Action::MlxAction(mlx_action) => {
-            handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
+            *device_report_pending |=
+                handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
@@ -896,13 +902,14 @@ pub(super) fn truncate(value: &str, limit: usize) -> String {
     truncated
 }
 
-/// Dispatch Core's MLX actions and publish a nonempty observation report.
+/// Dispatch Core's MLX actions, publish their observations, and report whether
+/// missing firmware work needs a fresh inventory on the normal polling loop.
 async fn handle_mlxreport_action(
     config: &Options,
     machine_id: &MachineId,
     mlx_action: fac::MlxAction,
     instrumentation: &Instrumentation,
-) {
+) -> bool {
     let supervisor_config = SupervisorConfig::from_env();
     collect_and_publish_mlx_observations(
         machine_id,
@@ -913,9 +920,11 @@ async fn handle_mlxreport_action(
         |request| mlx_device::publish_mlx_observation_report(config, request),
         instrumentation,
     )
-    .await;
+    .await
 }
 
+/// Publish correlated results and request fresh inventory if a supervisor has
+/// no receipt. Core may still be waiting for a previously absent card to return.
 pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     machine_id: &MachineId,
     commands: Vec<fac::MlxDeviceAction>,
@@ -924,7 +933,8 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     discover: impl FnMut(&str) -> Result<rpc::protos::mlx_device::MlxDeviceInfo, DeviceDiscoveryError>,
     publish: impl FnOnce(PublishMlxObservationReportRequest) -> PublishFuture,
     instrumentation: &Instrumentation,
-) where
+) -> bool
+where
     PublishFuture:
         std::future::Future<Output = CarbideClientResult<PublishMlxObservationReportResponse>>,
 {
@@ -987,8 +997,21 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     // Deferred commands have nothing to report yet. Core rejects an empty
     // report, which would turn an expected wait into a publish failure.
     if report.observations.is_empty() {
-        return;
+        return false;
     }
+    let refresh_inventory = report.observations.iter().any(|observation| {
+        matches!(
+            observation
+                .firmware_update_result
+                .as_ref()
+                .and_then(|result| result.result.as_ref()),
+            Some(
+                rpc::protos::mlx_device::mlx_device_update_firmware_result::Result::MissingReceipt(
+                    _
+                )
+            )
+        )
+    });
     let req = PublishMlxObservationReportRequest {
         report: Some(report),
     };
@@ -997,6 +1020,7 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
             error: error.to_string(),
         });
     }
+    refresh_inventory
 }
 
 // A configuration error can contain credentials, so its text stays local and
@@ -1659,6 +1683,119 @@ mod tests {
 
     use super::*;
 
+    /// Scout's action dispatcher passes the discovery kind through the platform seam.
+    /// Stop after preparation so this wiring proof needs neither hardware nor a Core server.
+    #[tokio::test]
+    async fn discovery_dispatch_preserves_the_requested_preparation() {
+        use std::sync::Mutex;
+
+        use carbide_host_support::lldp_collector::{LldpCollectorResult, LldpNeighbor};
+        use carbide_uuid::machine_validation::MachineValidationId;
+
+        struct DiscoveryPlatform(Mutex<Vec<discovery::DiscoveryKind>>);
+
+        #[async_trait::async_trait]
+        impl ScoutPlatform for DiscoveryPlatform {
+            fn inventory(&self) -> CarbideClientResult<rpc::DiscoveryInfo> {
+                unreachable!("registration must follow successful preparation")
+            }
+
+            fn is_host(&self) -> bool {
+                unreachable!("discovery preparation belongs to the platform")
+            }
+
+            fn has_tpm(&self, _: &str) -> bool {
+                unreachable!("registration must follow successful preparation")
+            }
+
+            fn reboot_reported(&self) -> bool {
+                unreachable!("discovery does not report a reboot")
+            }
+
+            fn mark_reboot_reported(&self) -> std::io::Result<()> {
+                unreachable!("discovery does not report a reboot")
+            }
+
+            fn log_tail(&self, _: usize) -> String {
+                unreachable!("discovery does not collect logs")
+            }
+
+            async fn cloud_init_outcome(&self) -> CloudInitOutcome {
+                unreachable!("discovery does not query cloud-init")
+            }
+
+            async fn lldp_neighbors(&self) -> LldpCollectorResult<Vec<LldpNeighbor>> {
+                unreachable!("discovery does not collect LLDP")
+            }
+
+            async fn prepare_discovery(
+                &self,
+                _: &str,
+                kind: discovery::DiscoveryKind,
+            ) -> CarbideClientResult<()> {
+                self.0.lock().unwrap().push(kind);
+                Err(CarbideClientError::GenericError(
+                    "preparation test stop".into(),
+                ))
+            }
+
+            async fn cleanup(
+                &self,
+                _: &MachineId,
+                _: &Instrumentation,
+            ) -> CarbideClientResult<rpc_forge::MachineCleanupInfo> {
+                unreachable!("discovery must not run RESET cleanup")
+            }
+
+            async fn validate(
+                &self,
+                _: &Options,
+                _: &MachineId,
+                _: MachineValidationId,
+                _: fac::MachineValidation,
+                _: &Instrumentation,
+            ) -> CarbideClientResult<()> {
+                unreachable!("discovery does not start machine validation")
+            }
+        }
+
+        let config = Options::parse_from(["forge-scout"]);
+        let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+            .parse()
+            .unwrap();
+        for (action, expected) in [
+            // Ordinary discovery must retain the original platform preparation.
+            (Action::discovery(), discovery::DiscoveryKind::Initial),
+            // Post-flash discovery must reach the parameter-preserving preparation.
+            (
+                Action::Rediscovery(fac::Discovery {}),
+                discovery::DiscoveryKind::AfterFirmwareUpdate,
+            ),
+        ] {
+            let platform = DiscoveryPlatform(Mutex::default());
+            let error = handle_action(
+                action,
+                &machine_id,
+                uuid::Uuid::nil(),
+                ActionContext {
+                    config: &config,
+                    platform: &platform,
+                    instrumentation: &Instrumentation::noop(),
+                },
+                None,
+                Some(&mut discovery::DiscoveryAction::default()),
+                &mut false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, CarbideClientError::GenericError(ref message) if message == "preparation test stop"),
+                "{expected:?}: preparation failure must stop registration: {error}",
+            );
+            assert_eq!(*platform.0.lock().unwrap(), [expected]);
+        }
+    }
+
     /// Capture the actual Scout poll so its advertised delivery support cannot drift.
     #[tokio::test]
     async fn control_poll_advertises_site_cache_support() {
@@ -1884,7 +2021,7 @@ mod tests {
             ),
         ));
         let mut published = None;
-        let ((), logs) = capture_logs_async(collect_and_publish_mlx_observations(
+        let (refresh_inventory, logs) = capture_logs_async(collect_and_publish_mlx_observations(
             &machine_id,
             commands,
             Err(&configuration_error),
@@ -1897,6 +2034,10 @@ mod tests {
             &carbide_instrument::Instrumentation::noop(),
         ))
         .await;
+        assert!(
+            !refresh_inventory,
+            "configuration failures do not request inventory"
+        );
 
         let report = published
             .expect("generic configuration failure must be published")

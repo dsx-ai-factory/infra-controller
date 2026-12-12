@@ -433,7 +433,8 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
                 | hw::HwType::LiteonPowerShelf
                 | hw::HwType::DeltaPowerShelf
                 | hw::HwType::NvSwitch
-                | hw::HwType::Sushy,
+                | hw::HwType::Sushy
+                | hw::HwType::Lpx,
             ) => false,
             None => false,
         })
@@ -679,6 +680,15 @@ pub(crate) fn hw_type<B: Bmc>(
 
     if root.product() == Some(Product::new("VR NVL72")) {
         return Some(hw::HwType::VeraRubin);
+    }
+
+    if root.vendor() == Some(Vendor::new("NVIDIA"))
+        && matches!(
+            root.product(),
+            Some(product) if product.into_inner() == "LP30"
+        )
+    {
+        return Some(hw::HwType::Lpx);
     }
 
     root.vendor()
@@ -1461,6 +1471,38 @@ fn machine_setup_status<B: Bmc>(
                                 && path.inner().ends_with("/Uri()")
                         })
                     });
+                if let Some(diff) = compare_boot_options(expected, actual) {
+                    diffs.push(diff)
+                }
+            }
+        }
+
+        hw::HwType::Lpx => {
+            if explored_system
+                .secure_boot_status()
+                .is_ok_and(|s| s.is_some_and(|s| s.is_enabled))
+            {
+                diffs.push(MachineSetupDiff {
+                    key: "SecureBoot".to_string(),
+                    expected: "false".to_string(),
+                    actual: "true".to_string(),
+                })
+            }
+            if let Some(mac) = boot_interface_mac {
+                let mac_str = uefi_mac_needle(mac);
+                let actual = explored_system.boot_order_first_option();
+                let expected = actual.filter(|option| {
+                    option.enabled() != Some(false)
+                        && option.uefi_device_path().is_some_and(|path| {
+                            path.inner()
+                                .split_once("/Uri(")
+                                .is_some_and(|(device, uri)| {
+                                    device.contains(&mac_str)
+                                        && device.contains("/IPv4(")
+                                        && uri.ends_with(')')
+                                })
+                        })
+                });
                 if let Some(diff) = compare_boot_options(expected, actual) {
                     diffs.push(diff)
                 }

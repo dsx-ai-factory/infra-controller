@@ -30,9 +30,9 @@ type Sku struct {
 	// ID of the Site this SKU belongs to
 	SiteId string `json:"siteId"`
 	// Human-readable SKU description
-	Description string `json:"description"`
+	Description *string `json:"description,omitempty"`
 	// Core SKU schema version when available
-	SchemaVersion uint32 `json:"schemaVersion"`
+	SchemaVersion *uint32 `json:"schemaVersion,omitempty"`
 	// Optional device type identifier (e.g. \"gpu\", \"cpu\", \"storage\")
 	DeviceType NullableString `json:"deviceType"`
 	// List of machine IDs associated with this SKU
@@ -49,12 +49,10 @@ type _Sku Sku
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSku(id string, siteId string, description string, schemaVersion uint32, deviceType NullableString, associatedMachineIds []string, components NullableSkuComponents, created NullableTime) *Sku {
+func NewSku(id string, siteId string, deviceType NullableString, associatedMachineIds []string, components NullableSkuComponents, created NullableTime) *Sku {
 	this := Sku{}
 	this.Id = id
 	this.SiteId = siteId
-	this.Description = description
-	this.SchemaVersion = schemaVersion
 	this.DeviceType = deviceType
 	this.AssociatedMachineIds = associatedMachineIds
 	this.Components = components
@@ -118,52 +116,68 @@ func (o *Sku) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetDescription returns the Description field value
+// GetDescription returns the Description field value if set, zero value otherwise.
 func (o *Sku) GetDescription() string {
-	if o == nil {
+	if o == nil || IsNil(o.Description) {
 		var ret string
 		return ret
 	}
-
-	return o.Description
+	return *o.Description
 }
 
-// GetDescriptionOk returns a tuple with the Description field value
+// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Sku) GetDescriptionOk() (*string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Description) {
 		return nil, false
 	}
-	return &o.Description, true
+	return o.Description, true
 }
 
-// SetDescription sets field value
+// HasDescription returns a boolean if a field has been set.
+func (o *Sku) HasDescription() bool {
+	if o != nil && !IsNil(o.Description) {
+		return true
+	}
+
+	return false
+}
+
+// SetDescription gets a reference to the given string and assigns it to the Description field.
 func (o *Sku) SetDescription(v string) {
-	o.Description = v
+	o.Description = &v
 }
 
-// GetSchemaVersion returns the SchemaVersion field value
+// GetSchemaVersion returns the SchemaVersion field value if set, zero value otherwise.
 func (o *Sku) GetSchemaVersion() uint32 {
-	if o == nil {
+	if o == nil || IsNil(o.SchemaVersion) {
 		var ret uint32
 		return ret
 	}
-
-	return o.SchemaVersion
+	return *o.SchemaVersion
 }
 
-// GetSchemaVersionOk returns a tuple with the SchemaVersion field value
+// GetSchemaVersionOk returns a tuple with the SchemaVersion field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Sku) GetSchemaVersionOk() (*uint32, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.SchemaVersion) {
 		return nil, false
 	}
-	return &o.SchemaVersion, true
+	return o.SchemaVersion, true
 }
 
-// SetSchemaVersion sets field value
+// HasSchemaVersion returns a boolean if a field has been set.
+func (o *Sku) HasSchemaVersion() bool {
+	if o != nil && !IsNil(o.SchemaVersion) {
+		return true
+	}
+
+	return false
+}
+
+// SetSchemaVersion gets a reference to the given uint32 and assigns it to the SchemaVersion field.
 func (o *Sku) SetSchemaVersion(v uint32) {
-	o.SchemaVersion = v
+	o.SchemaVersion = &v
 }
 
 // GetDeviceType returns the DeviceType field value
@@ -281,8 +295,12 @@ func (o Sku) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["siteId"] = o.SiteId
-	toSerialize["description"] = o.Description
-	toSerialize["schemaVersion"] = o.SchemaVersion
+	if !IsNil(o.Description) {
+		toSerialize["description"] = o.Description
+	}
+	if !IsNil(o.SchemaVersion) {
+		toSerialize["schemaVersion"] = o.SchemaVersion
+	}
 	toSerialize["deviceType"] = o.DeviceType.Get()
 	toSerialize["associatedMachineIds"] = o.AssociatedMachineIds
 	toSerialize["components"] = o.Components.Get()
@@ -291,22 +309,33 @@ func (o Sku) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *Sku) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"siteId",
-		"description",
-		"schemaVersion",
-	}
+	varSku := _Sku{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varSku)
 
 	if err != nil {
 		return err
+	}
+
+	*o = Sku(varSku)
+
+	return err
+}
+
+func (o *Sku) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"siteId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Sku")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -328,17 +357,13 @@ func (o *Sku) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varSku := _Sku{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varSku)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSku)
 	if err != nil {
 		return err
 	}
 
 	*o = Sku(varSku)
-
-	return err
+	return nil
 }
 
 type NullableSku struct {

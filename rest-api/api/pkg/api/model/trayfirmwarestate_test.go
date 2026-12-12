@@ -317,38 +317,95 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 		name      string
 		mutate    func(map[string]any)
 		wantError string
+		check     func(*testing.T, standard.FirmwareObservation)
 	}{
-		// Required lookup identity and version must not silently become unsupported fields.
-		{"missing inventory identity", func(v map[string]any) { delete(v["entries"].([]any)[0].(map[string]any), "inventoryId") }, "required property inventoryId"},
-		// Reported identity has its own required key, separate from the lookup identity.
-		{"missing reported identity", func(v map[string]any) {
-			delete(v["entries"].([]any)[0].(map[string]any)["component"].(map[string]any), "id")
-		}, "required property id"},
-		{"missing version", func(v map[string]any) {
-			delete(v["entries"].([]any)[0].(map[string]any)["component"].(map[string]any), "version")
-		}, "required property version"},
-		// A missing error key would erase the difference between success and unsupported evidence.
-		{"missing collection error", func(v map[string]any) { delete(v, "error") }, "required property error"},
-		// Inventory always has an array, even when a reader cannot return any members.
-		{"null entries", func(v map[string]any) { v["entries"] = nil }, "required property entries"},
-		// Source is a bounded wire enum, unlike the open component metadata strings.
-		{"unknown source", func(v map[string]any) { v["source"] = "FutureReader" }, "FirmwareSource"},
-		// Format assertions must reject a string that is not a receipt timestamp.
-		{"invalid observed", func(v map[string]any) { v["observed"] = "not-a-time" }, "parsing time"},
+		// OpenAPI requires lookup identity and version; omitting them leaves SDK NullableString wrappers unset.
+		{
+			name:   "missing inventory identity",
+			mutate: func(v map[string]any) { delete(v["entries"].([]any)[0].(map[string]any), "inventoryId") },
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				require.Len(t, got.Entries, 1)
+				_, set := got.Entries[0].GetInventoryIdOk()
+				assert.False(t, set)
+			},
+		},
+		// Reported identity has its own required key in OpenAPI, separate from lookup identity.
+		{
+			name: "missing reported identity",
+			mutate: func(v map[string]any) {
+				delete(v["entries"].([]any)[0].(map[string]any)["component"].(map[string]any), "id")
+			},
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				require.Len(t, got.Entries, 1)
+				_, set := got.Entries[0].Component.Get().GetIdOk()
+				assert.False(t, set)
+			},
+		},
+		{
+			name: "missing version",
+			mutate: func(v map[string]any) {
+				delete(v["entries"].([]any)[0].(map[string]any)["component"].(map[string]any), "version")
+			},
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				require.Len(t, got.Entries, 1)
+				_, set := got.Entries[0].Component.Get().GetVersionOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI requires error; omitting it leaves Error unset rather than explicit null.
+		{
+			name:   "missing collection error",
+			mutate: func(v map[string]any) { delete(v, "error") },
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				_, set := got.GetErrorOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI requires an array for entries while lenient SDK decoding accepts null as nil.
+		{
+			name:   "null entries",
+			mutate: func(v map[string]any) { v["entries"] = nil },
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				assert.Nil(t, got.Entries)
+			},
+		},
+		// OpenAPI bounds source while lenient SDK enum decoding preserves future server strings.
+		{
+			name:   "unknown source",
+			mutate: func(v map[string]any) { v["source"] = "FutureReader" },
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				src, set := got.GetSourceOk()
+				require.True(t, set)
+				require.NotNil(t, src)
+				assert.Equal(t, standard.FirmwareSource("FutureReader"), *src)
+				assert.False(t, src.IsValid())
+			},
+		},
+		// Format assertions reject a string that is not a receipt timestamp.
+		{
+			name:      "invalid observed",
+			mutate:    func(v map[string]any) { v["observed"] = "not-a-time" },
+			wantError: "parsing time",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var payload map[string]any
 			require.NoError(t, json.Unmarshal(encoded, &payload))
 			tc.mutate(payload)
+			require.Error(t, schema.Validate(payload))
 			invalid, err := json.Marshal(payload)
 			require.NoError(t, err)
 
 			var value standard.FirmwareObservation
 			err = json.Unmarshal(invalid, &value)
 
-			require.ErrorContains(t, err, tc.wantError)
-			require.Error(t, schema.Validate(payload))
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			tc.check(t, value)
 		})
 	}
 }
@@ -368,7 +425,7 @@ func TestExpectedFirmware_UnmarshalJSON(t *testing.T) {
 		{"empty comparison", []APIFirmwareComparison{}, false},
 		// A populated accessor must return its rows, not merely a non-nil slice.
 		{"populated comparison", []APIFirmwareComparison{{ComponentName: cutil.GetPtr("GPU"), Status: "Matched"}}, false},
-		// Nullable does not make the JSON key optional.
+		// Nullable does not make the JSON key optional in OpenAPI.
 		{"missing comparisons", nil, true},
 	}
 	for _, tc := range cases {
@@ -393,8 +450,11 @@ func TestExpectedFirmware_UnmarshalJSON(t *testing.T) {
 			err = json.Unmarshal(encoded, &decoded)
 
 			if tc.omit {
-				require.ErrorContains(t, err, "required property comparisons")
+				require.NoError(t, err)
 				require.Error(t, schema.Validate(payload))
+				comparisons, nonNull := decoded.GetComparisonsOk()
+				assert.False(t, nonNull)
+				assert.Nil(t, comparisons)
 				return
 			}
 			require.NoError(t, err)
@@ -439,22 +499,47 @@ func TestExpectedHostFirmwareComponent_UnmarshalJSON(t *testing.T) {
 	require.True(t, driveModelSet)
 	require.Nil(t, driveModel)
 	cases := []struct {
-		name, payload, errorText string
+		name    string
+		payload string
+		check   func(*testing.T, standard.ExpectedHostFirmwareComponent)
 	}{
-		// A null type is supported for older producers, but its key is required.
-		{"missing type", `{"driveModel":null,"version":"1.0"}`, "required property type"},
-		// A missing drive-model key must not look like a supported but absent identity.
-		{"missing drive model", `{"type":null,"version":"1.0"}`, "required property driveModel"},
-		// Configured defaults always have a version; installed metadata may omit it.
-		{"null version", `{"type":null,"driveModel":null,"version":null}`, "required property version"},
+		// OpenAPI requires type; omitting it leaves Type unset in the SDK.
+		{
+			name:    "missing type",
+			payload: `{"driveModel":null,"version":"1.0"}`,
+			check: func(t *testing.T, got standard.ExpectedHostFirmwareComponent) {
+				_, set := got.GetTypeOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI requires driveModel; omitting it leaves DriveModel unset in the SDK.
+		{
+			name:    "missing drive model",
+			payload: `{"type":null,"version":"1.0"}`,
+			check: func(t *testing.T, got standard.ExpectedHostFirmwareComponent) {
+				_, set := got.GetDriveModelOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI requires a non-null version while lenient SDK decoding yields empty string.
+		{
+			name:    "null version",
+			payload: `{"type":null,"driveModel":null,"version":null}`,
+			check: func(t *testing.T, got standard.ExpectedHostFirmwareComponent) {
+				assert.Empty(t, got.GetVersion())
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var decoded standard.ExpectedHostFirmwareComponent
-			require.ErrorContains(t, json.Unmarshal([]byte(tc.payload), &decoded), tc.errorText)
 			var data any
 			require.NoError(t, json.Unmarshal([]byte(tc.payload), &data))
 			require.Error(t, schema.Validate(data))
+
+			var decoded standard.ExpectedHostFirmwareComponent
+			err := json.Unmarshal([]byte(tc.payload), &decoded)
+			require.NoError(t, err)
+			tc.check(t, decoded)
 		})
 	}
 }
@@ -953,42 +1038,104 @@ func TestAPIFirmwareRequestedTargets_FromProto(t *testing.T) {
 }
 
 // TestFirmwareOperations_UnmarshalJSON protects required nullable fields and bare
-// arrays, so omitted support cannot silently decode as a successful empty response.
+// arrays in OpenAPI while checking lenient SDK decoding of omitted or null fields.
 func TestFirmwareOperations_UnmarshalJSON(t *testing.T) {
 	schema := testComponentSchema(t, "FirmwareOperations")
-	cases := []struct{ name, payload, errorText string }{
-		// Explicit null metadata is valid; its required keys distinguish it from omission.
-		{"null current target", `{"actions":[{"current":{"target":null,"jobId":null,"started":null,"passwordRecoveryJobId":null},"request":null,"job":null,"unresolved":null,"localStage":null}],"actionsError":null,"tasks":[],"tasksError":null}`, ""},
-		// Each section must advertise whether its read succeeded, even when empty.
-		{"missing action error", `{"actions":[],"tasks":[],"tasksError":null}`, "required property actionsError"},
-		// The independent task section also requires its explicit availability field.
-		{"missing task error", `{"actions":[],"actionsError":null,"tasks":[]}`, "required property tasksError"},
-		// Action results are always an array, including when a read is unavailable.
-		{"null actions", `{"actions":null,"actionsError":null,"tasks":[],"tasksError":null}`, "required property actions"},
-		// The generated task array has its own required non-null contract.
-		{"null tasks", `{"actions":[],"actionsError":null,"tasks":null,"tasksError":null}`, "required property tasks"},
-		// An action payload with unknown identity still has a required nullable target.
-		{"missing current target", `{"actions":[{"current":{"jobId":null,"started":null,"passwordRecoveryJobId":null},"request":null,"job":null,"unresolved":null,"localStage":null}],"actionsError":null,"tasks":[],"tasksError":null}`, "required property target"},
-		// An unresolved reference must explain why its job state is unavailable.
-		{"null unresolved error", `{"actions":[{"current":null,"request":null,"job":null,"unresolved":{"kind":"FirmwareObject","jobId":"retained-job","error":null,"source":null,"observed":null},"localStage":null}],"actionsError":null,"tasks":[],"tasksError":null}`, "required property error"},
+	// Explicit null metadata is valid; its required keys distinguish it from omission.
+	validPayload := `{"actions":[{"current":{"target":null,"jobId":null,"started":null,"passwordRecoveryJobId":null},"request":null,"job":null,"unresolved":null,"localStage":null}],"actionsError":null,"tasks":[],"tasksError":null}`
+	var validSDK standard.FirmwareOperations
+	require.NoError(t, json.Unmarshal([]byte(validPayload), &validSDK))
+	var validData any
+	require.NoError(t, json.Unmarshal([]byte(validPayload), &validData))
+	require.NoError(t, schema.Validate(validData))
+	actionErr, hasActionError := validSDK.GetActionsErrorOk()
+	taskErr, hasTaskError := validSDK.GetTasksErrorOk()
+	assert.True(t, hasActionError, "explicit null action error remains present")
+	assert.Nil(t, actionErr)
+	assert.True(t, hasTaskError, "explicit null task error remains present")
+	assert.Nil(t, taskErr)
+	require.Len(t, validSDK.GetActions(), 1)
+	validCurrent, hasCurrent := validSDK.Actions[0].GetCurrentOk()
+	require.True(t, hasCurrent)
+	require.NotNil(t, validCurrent)
+	validTarget, hasTarget := validCurrent.GetTargetOk()
+	assert.True(t, hasTarget, "explicit null target remains present")
+	assert.Nil(t, validTarget)
+
+	cases := []struct {
+		name    string
+		payload string
+		check   func(*testing.T, standard.FirmwareOperations)
+	}{
+		// OpenAPI requires actionsError; omitting it leaves ActionsError unset in the SDK.
+		{
+			name:    "missing action error",
+			payload: `{"actions":[],"tasks":[],"tasksError":null}`,
+			check: func(t *testing.T, got standard.FirmwareOperations) {
+				_, set := got.GetActionsErrorOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI requires tasksError; omitting it leaves TasksError unset in the SDK.
+		{
+			name:    "missing task error",
+			payload: `{"actions":[],"actionsError":null,"tasks":[]}`,
+			check: func(t *testing.T, got standard.FirmwareOperations) {
+				_, set := got.GetTasksErrorOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI requires a non-null actions array while lenient SDK decoding yields nil.
+		{
+			name:    "null actions",
+			payload: `{"actions":null,"actionsError":null,"tasks":[],"tasksError":null}`,
+			check: func(t *testing.T, got standard.FirmwareOperations) {
+				assert.Nil(t, got.GetActions())
+			},
+		},
+		// OpenAPI requires a non-null tasks array while lenient SDK decoding yields nil.
+		{
+			name:    "null tasks",
+			payload: `{"actions":[],"actionsError":null,"tasks":null,"tasksError":null}`,
+			check: func(t *testing.T, got standard.FirmwareOperations) {
+				assert.Nil(t, got.GetTasks())
+			},
+		},
+		// OpenAPI requires target on FirmwareCurrentWork; omitting it leaves Target unset.
+		{
+			name:    "missing current target",
+			payload: `{"actions":[{"current":{"jobId":null,"started":null,"passwordRecoveryJobId":null},"request":null,"job":null,"unresolved":null,"localStage":null}],"actionsError":null,"tasks":[],"tasksError":null}`,
+			check: func(t *testing.T, got standard.FirmwareOperations) {
+				require.Len(t, got.GetActions(), 1)
+				current, ok := got.Actions[0].GetCurrentOk()
+				require.True(t, ok)
+				require.NotNil(t, current)
+				_, hasTarget := current.GetTargetOk()
+				assert.False(t, hasTarget)
+			},
+		},
+		// OpenAPI requires non-null error on FirmwareUnresolvedReference; null yields empty enum.
+		{
+			name:    "null unresolved error",
+			payload: `{"actions":[{"current":null,"request":null,"job":null,"unresolved":{"kind":"FirmwareObject","jobId":"retained-job","error":null,"source":null,"observed":null},"localStage":null}],"actionsError":null,"tasks":[],"tasksError":null}`,
+			check: func(t *testing.T, got standard.FirmwareOperations) {
+				require.Len(t, got.GetActions(), 1)
+				unresolved, ok := got.Actions[0].GetUnresolvedOk()
+				require.True(t, ok)
+				require.NotNil(t, unresolved)
+				assert.Empty(t, unresolved.GetError())
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var sdk standard.FirmwareOperations
-			err := json.Unmarshal([]byte(tc.payload), &sdk)
 			var data any
 			require.NoError(t, json.Unmarshal([]byte(tc.payload), &data))
-			if tc.errorText == "" {
-				require.NoError(t, err)
-				require.NoError(t, schema.Validate(data))
-				_, hasActionError := sdk.GetActionsErrorOk()
-				_, hasTaskError := sdk.GetTasksErrorOk()
-				assert.True(t, hasActionError, "explicit null action error remains present")
-				assert.True(t, hasTaskError, "explicit null task error remains present")
-			} else {
-				require.ErrorContains(t, err, tc.errorText)
-				require.Error(t, schema.Validate(data))
-			}
+			require.Error(t, schema.Validate(data))
+
+			var sdk standard.FirmwareOperations
+			require.NoError(t, json.Unmarshal([]byte(tc.payload), &sdk))
+			tc.check(t, sdk)
 		})
 	}
 }

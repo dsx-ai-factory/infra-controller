@@ -41,15 +41,8 @@ func (v *FirmwareJobKind) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := FirmwareJobKind(value)
-	for _, existing := range AllowedFirmwareJobKindEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid FirmwareJobKind", value)
+	*v = FirmwareJobKind(value)
+	return nil
 }
 
 // NewFirmwareJobKindFromValue returns a pointer to a valid FirmwareJobKind

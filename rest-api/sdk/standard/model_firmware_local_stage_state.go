@@ -42,15 +42,8 @@ func (v *FirmwareLocalStageState) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := FirmwareLocalStageState(value)
-	for _, existing := range AllowedFirmwareLocalStageStateEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid FirmwareLocalStageState", value)
+	*v = FirmwareLocalStageState(value)
+	return nil
 }
 
 // NewFirmwareLocalStageStateFromValue returns a pointer to a valid FirmwareLocalStageState

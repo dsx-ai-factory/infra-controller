@@ -245,6 +245,7 @@ mod tests {
     use crate::bios::nvidia::bluefield4::BlueField4Bios;
     use crate::bios::nvidia::gbx00::Gbx00Bios;
     use crate::bios::nvidia::gh200::Gh200Bios;
+    use crate::bios::nvidia::lpx::LpxBios;
     use crate::bios::nvidia::switch::SwitchBios;
     use crate::bios::nvidia::vera_rubin::VeraRubinBios;
     use crate::bios::nvidia::viking::VikingBios;
@@ -365,6 +366,13 @@ mod tests {
                 })),
             ),
             ("NVIDIA GBx00", &Gbx00Bios, host(option_roms.clone())),
+            (
+                "NVIDIA LP30",
+                &LpxBios,
+                host(
+                    json!({"OpRomRpDisMask_low": 4294902015u32, "OpRomRpDisMask_high": 4294967295u32}),
+                ),
+            ),
             (
                 "NVIDIA Vera Rubin",
                 &VeraRubinBios,

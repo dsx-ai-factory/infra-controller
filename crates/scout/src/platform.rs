@@ -29,6 +29,7 @@ use rpc::forge_agent_control_response::MachineValidation;
 use smbioslib::{SMBiosSystemInformation, table_load_from_device};
 
 use crate::cfg::Options;
+use crate::discovery::DiscoveryKind;
 use crate::service::{CloudInitOutcome, get_cloud_init_outcome, get_log_str};
 use crate::{CarbideClientResult, deprovision, machine_validation, tpm};
 
@@ -46,7 +47,11 @@ pub(super) trait ScoutPlatform: Send + Sync {
 
     async fn cloud_init_outcome(&self) -> CloudInitOutcome;
     async fn lldp_neighbors(&self) -> LldpCollectorResult<Vec<LldpNeighbor>>;
-    async fn prepare_discovery(&self, tpm_path: &str) -> CarbideClientResult<()>;
+    async fn prepare_discovery(
+        &self,
+        tpm_path: &str,
+        kind: DiscoveryKind,
+    ) -> CarbideClientResult<()>;
     async fn cleanup(
         &self,
         machine_id: &MachineId,
@@ -99,8 +104,12 @@ impl ScoutPlatform for LinuxScout {
         carbide_host_support::lldp_collector::collect_lldp_neighbors().await
     }
 
-    async fn prepare_discovery(&self, tpm_path: &str) -> CarbideClientResult<()> {
-        deprovision::run_no_api(tpm_path).await
+    async fn prepare_discovery(
+        &self,
+        tpm_path: &str,
+        kind: DiscoveryKind,
+    ) -> CarbideClientResult<()> {
+        deprovision::prepare_discovery(tpm_path, kind).await
     }
 
     async fn cleanup(
