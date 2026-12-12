@@ -384,6 +384,21 @@ _reject_retired_dpf_vars() {
 }
 _reject_retired_dpf_vars
 
+# The upgrade guards below query the cluster before preflight.sh checks the
+# required tools, so fail with a clear message instead of a bare
+# "command not found" or, under a conditional, a misread empty result.
+_require_guard_tools() {
+    local _tool _missing=""
+    for _tool in kubectl helm jq; do
+        command -v "${_tool}" &>/dev/null || _missing="${_missing:+${_missing}, }${_tool}"
+    done
+    if [[ -n "${_missing}" ]]; then
+        echo "ERROR: required tools not found in PATH: ${_missing}. Install them before running setup.sh." >&2
+        return 1
+    fi
+}
+_require_guard_tools
+
 # The predecessor Flow chart bundled PSM and NSM in the Flow Deployment. This
 # release does not provide an automatic migration for those workloads. Stop
 # before preflight creates temporary check Pods or any installation phase can
@@ -481,6 +496,142 @@ _reject_bundled_flow_manager_upgrade() {
 }
 
 _reject_bundled_flow_manager_upgrade
+
+# Succeeds when version $1 is lower than $2, comparing <major>.<minor>.<patch>
+# only: a leading "v" and any "-<suffix>" or "+<build>" are ignored.
+_version_lt() {
+    local _a="${1#v}" _b="${2#v}"
+    local -a _av _bv
+    local _i
+    IFS=. read -r -a _av <<< "${_a%%[-+]*}"
+    IFS=. read -r -a _bv <<< "${_b%%[-+]*}"
+    for _i in 0 1 2; do
+        (( 10#${_av[_i]:-0} < 10#${_bv[_i]:-0} )) && return 0
+        (( 10#${_av[_i]:-0} > 10#${_bv[_i]:-0} )) && return 1
+    done
+    return 1
+}
+
+# External Secrets Operator stops serving external-secrets.io/v1beta1 after
+# 0.16.2. The nico-prereqs release manifest of an older install records its
+# ClusterSecretStore and ClusterExternalSecret objects as v1beta1, and Helm
+# cannot build that manifest once the API server no longer serves v1beta1, so
+# phase 5 would fail after the ESO upgrade. ESO 0.16.2 serves both versions;
+# phase 5 re-syncs nico-prereqs to v1 before upgrading ESO past it.
+# Read from helmfile.yaml so this check and the release stay on one version.
+# Match the release by name, so a reordered block fails instead of picking up
+# another release's version.
+_ESO_STAGING_VERSION="0.16.2"
+_ESO_CHART_VERSION=$(awk '
+    /^releases:/ { in_releases = 1; next }
+    in_releases && /^[[:space:]]*- name:/ { in_eso = ($3 == "external-secrets"); next }
+    in_eso && /^[[:space:]]*version:/ { gsub(/["\047]/, "", $2); print $2; exit }
+' "${SCRIPT_DIR}/helmfile.yaml")
+if [[ -z "${_ESO_CHART_VERSION}" ]]; then
+    echo "ERROR: could not read the external-secrets release version from helmfile.yaml" >&2
+    exit 1
+fi
+
+# Prints the nico-prereqs release manifest, or nothing when the release does
+# not exist. Fails when the release cannot be read or has a pending operation.
+_nico_prereqs_manifest() {
+    local _json _status
+    if ! _json=$(helm list -n nico-system --all -o json --filter '^nico-prereqs$'); then
+        echo "ERROR: could not list releases in nico-system; fix cluster access and rerun" >&2
+        return 1
+    fi
+    if ! _status=$(jq -r '.[0].status // ""' <<< "${_json}"); then
+        echo "ERROR: could not parse the nico-prereqs Helm release status" >&2
+        return 1
+    fi
+    [[ -n "${_status}" ]] || return 0
+    if [[ "${_status}" == pending-* ]]; then
+        echo "ERROR: nico-prereqs is in '${_status}' state; resolve the pending Helm operation (e.g. 'helm rollback nico-prereqs -n nico-system') and rerun" >&2
+        return 1
+    fi
+    if ! helm get manifest nico-prereqs -n nico-system; then
+        echo "ERROR: could not read the nico-prereqs release manifest; fix cluster access and rerun" >&2
+        return 1
+    fi
+}
+
+_records_eso_v1beta1() {
+    grep -q '^apiVersion: external-secrets\.io/v1beta1$' <<< "$1"
+}
+
+# Returns 0 when nico-prereqs records external-secrets.io/v1beta1 objects, 1
+# when it does not or is absent, and 2 when its manifest cannot be read. The
+# manifest carries the SSH private key and the Vault token, so the read and the
+# check run with xtrace off even when setup runs with --debug.
+_nico_prereqs_records_eso_v1beta1() {
+    local _restore_xtrace=false _rc=1 _manifest
+    if [[ "$-" == *x* ]]; then
+        set +x
+        _restore_xtrace=true
+    fi
+    if ! _manifest=$(_nico_prereqs_manifest); then
+        _rc=2
+    elif _records_eso_v1beta1 "${_manifest}"; then
+        _rc=0
+    fi
+    _manifest=""
+    if "${_restore_xtrace}"; then
+        set -x
+    fi
+    return "${_rc}"
+}
+
+_reject_unstaged_eso_upgrade() {
+    local _helm_out _installed _status _records_rc=0
+    if ! _helm_out=$(helm list -n external-secrets --all -o json --filter '^external-secrets$'); then
+        echo "ERROR: unable to inspect the external-secrets Helm release; exiting." >&2
+        return 1
+    fi
+    if ! _status=$(jq -r '.[0].status // ""' <<< "${_helm_out}") || \
+       ! _installed=$(jq -r '.[0].chart // "" | sub("^external-secrets-"; "")' <<< "${_helm_out}"); then
+        echo "ERROR: could not parse the external-secrets Helm release; exiting." >&2
+        return 1
+    fi
+
+    # Fresh install
+    [[ -n "${_status}" ]] || return 0
+
+    # A pending revision reports its target chart, not the running one.
+    if [[ "${_status}" == pending-* ]]; then
+        echo "ERROR: external-secrets is in '${_status}' state; resolve the pending Helm operation (e.g. 'helm rollback external-secrets -n external-secrets') and rerun" >&2
+        return 1
+    fi
+
+    # Upgrade verification
+    if _version_lt "${_installed}" "${_ESO_STAGING_VERSION}" && \
+       _version_lt "${_ESO_STAGING_VERSION}" "${_ESO_CHART_VERSION}"; then
+        echo "ERROR: external-secrets ${_installed} cannot be upgraded directly to ${_ESO_CHART_VERSION}." >&2
+        echo "  ESO ${_ESO_CHART_VERSION} no longer serves external-secrets.io/v1beta1, which the nico-prereqs" >&2
+        echo "  release still records, so Helm could not upgrade nico-prereqs afterwards." >&2
+        echo "  Fix: Upgrade ESO to ${_ESO_STAGING_VERSION}, which serves both v1beta1 and v1:" >&2
+        echo "         1) helm upgrade external-secrets external-secrets --repo https://charts.external-secrets.io \\" >&2
+        echo "          --version ${_ESO_STAGING_VERSION} -n external-secrets --reuse-values --wait --timeout 10m" >&2
+        echo "         2) Rerun setup.sh: phase 5 moves nico-prereqs to v1 before upgrading ESO to ${_ESO_CHART_VERSION}." >&2
+        return 1
+    fi
+
+    # ESO already stopped serving v1beta1: phase 5 cannot re-sync nico-prereqs.
+    if _version_lt "${_ESO_STAGING_VERSION}" "${_installed}"; then
+        _nico_prereqs_records_eso_v1beta1 || _records_rc=$?
+        (( _records_rc != 2 )) || return 1
+        if (( _records_rc == 0 )); then
+            echo "ERROR: external-secrets ${_installed} no longer serves external-secrets.io/v1beta1, but the" >&2
+            echo "  nico-prereqs release still records v1beta1 objects, so Helm cannot upgrade it." >&2
+            echo "  Do not downgrade ESO. Rewrite the recorded API versions in the nico-prereqs release as" >&2
+            echo "  described in helm-prereqs/README.md (\"ESO already past 0.16.2\"), then rerun setup.sh." >&2
+            return 1
+        fi
+    fi
+}
+
+# Runs before preflight and before the EXIT trap is registered, so a rejected
+# upgrade leaves the cluster untouched and never offers cleanup.
+_reject_unstaged_eso_upgrade
 
 # shellcheck source=preflight.sh
 source "${SCRIPT_DIR}/preflight.sh"
@@ -1579,6 +1730,19 @@ if ! "${INSTALL_VAULT}"; then
     fi
 fi
 export NICO_PREREQS_VAULT_ENABLED
+
+# re-sync ESO/v1beta1 nico-prereqs to v1.
+_NICO_PREREQS_RECORDS_RC=0
+_nico_prereqs_records_eso_v1beta1 || _NICO_PREREQS_RECORDS_RC=$?
+if (( _NICO_PREREQS_RECORDS_RC == 2 )); then
+    exit 1
+fi
+if (( _NICO_PREREQS_RECORDS_RC == 0 )); then
+    echo "nico-prereqs still records external-secrets.io/v1beta1 objects: moving them to v1 before upgrading ESO..."
+    helmfile sync -l name=nico-prereqs ${_NICO_PREREQS_SYNC_ARGS[@]+"${_NICO_PREREQS_SYNC_ARGS[@]}"}
+fi
+unset _NICO_PREREQS_RECORDS_RC
+
 helmfile sync -l name=external-secrets
 helmfile sync -l name=nico-prereqs ${_NICO_PREREQS_SYNC_ARGS[@]+"${_NICO_PREREQS_SYNC_ARGS[@]}"}
 unset NICO_PREREQS_APPROLE_ROLE_ID NICO_PREREQS_APPROLE_SECRET_ID NICO_PREREQS_VAULT_TOKEN_B64

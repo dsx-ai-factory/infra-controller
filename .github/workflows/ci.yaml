@@ -2869,6 +2869,9 @@ jobs:
       - name: Test legacy Flow upgrade guard
         run: bash helm-prereqs/tests/setup-legacy-flow-upgrade-guard_test.sh
 
+      - name: Test ESO staged upgrade guard
+        run: bash helm-prereqs/tests/setup-eso-staged-upgrade-guard_test.sh
+
       - name: Test Flow cleanup order
         run: bash helm-prereqs/tests/setup-flow-cleanup-order_test.sh
 
