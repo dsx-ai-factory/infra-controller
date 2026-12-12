@@ -2006,10 +2006,6 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 				logger.Warn().Msgf("unable to recover Interface: no VPC was found for Controller ID: %s", controllerVpcID)
 				return nil, nil
 			}
-			if vpcs[0].IsCreationPendingOrRejected() {
-				logger.Warn().Msgf("unable to recover Interface: VPC creation for Controller ID %s does not establish ownership of the Site VPC", controllerVpcID)
-				return nil, nil
-			}
 			input.VpcID = &vpcs[0].ID
 		}
 

@@ -82,6 +82,8 @@ async fn exercise_vpc_queries(
         leak_default_route_from_underlay: Some(true),
         ..Default::default()
     };
+    let nvlink_partition_id =
+        carbide_uuid::nvlink::NvLinkLogicalPartitionId::from(uuid::Uuid::new_v4());
     let mut vpc = persist(
         NewVpc {
             id,
@@ -89,6 +91,7 @@ async fn exercise_vpc_queries(
             network_virtualization_type: VpcVirtualizationType::EthernetVirtualizer,
             metadata: metadata.clone(),
             network_security_group_id: Some(nsg_id.clone()),
+            default_nvlink_logical_partition_id: Some(nvlink_partition_id),
             routing_profile_type: Some("initial".to_string()),
             routing_profile_overrides: Some(overrides.clone()),
             power_resource_group: Some("rack-a".to_string()),
@@ -108,7 +111,7 @@ async fn exercise_vpc_queries(
             tenant_keyset_id: None,
             network_virtualization_type: VpcVirtualizationType::EthernetVirtualizer,
             network_security_group_id: Some(nsg_id),
-            default_nvlink_logical_partition_id: None,
+            default_nvlink_logical_partition_id: Some(nvlink_partition_id),
             vni: Some(vni),
             routing_profile_type: Some("initial".to_string()),
             routing_profile_overrides: Some(overrides),
@@ -158,9 +161,12 @@ async fn exercise_vpc_queries(
         assert_eq!(rows, vec![vpc.clone()], "{operation}");
     }
 
+    let replacement_nvlink_partition_id =
+        carbide_uuid::nvlink::NvLinkLogicalPartitionId::from(uuid::Uuid::new_v4());
     let update_request = UpdateVpc {
         id,
         network_security_group_id: vpc.config.network_security_group_id.clone(),
+        default_nvlink_logical_partition_id: Some(replacement_nvlink_partition_id),
         routing_profile_overrides: Some(VpcRoutingProfileOverrides {
             leak_tenant_host_routes_to_underlay: Some(false),
             ..Default::default()
@@ -176,6 +182,7 @@ async fn exercise_vpc_queries(
     vpc.metadata = update_request.metadata;
     assert_eq!(updated.version.version_nr(), vpc.version.version_nr() + 1);
     vpc.version = updated.version;
+    vpc.config.default_nvlink_logical_partition_id = Some(replacement_nvlink_partition_id);
     vpc.config.routing_profile_overrides = update_request.routing_profile_overrides;
     vpc.config.power_resource_group = Some("rack-b".to_string());
     assert_eq!(updated, vpc);

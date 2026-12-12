@@ -213,6 +213,45 @@ func (c *Client) CreateResourceGroup(ctx context.Context, resourceGroup string, 
 	return responseStatus("ResourceGroupCreate", response.GetStatus())
 }
 
+// EnsureResourceGroup creates a DPS resource group, or confirms that a group
+// with the same name already carries externalID. It reports whether this call
+// created the group, so callers only compensate for groups they created. A
+// conflicting group that does not match returns ErrResourceGroupAlreadyExists.
+func (c *Client) EnsureResourceGroup(ctx context.Context, resourceGroup string, externalID int64) (bool, error) {
+	resourceGroup, err := requiredName("resource group", resourceGroup)
+	if err != nil {
+		return false, err
+	}
+
+	createErr := c.CreateResourceGroup(ctx, resourceGroup, externalID)
+	if createErr == nil {
+		return true, nil
+	}
+	if !errors.Is(createErr, ErrResourceGroupAlreadyExists) {
+		return false, createErr
+	}
+
+	// DPS keeps both the group name and the external ID unique, and its list
+	// call has no name filter, so find the conflicting group in the full list.
+	requestCtx, cancel := c.requestContext(ctx)
+	defer cancel()
+
+	response, err := c.resourceGroups.ResourceGroupList(requestCtx, &dpsv1.ResourceGroupListAllRequest{})
+	if err != nil {
+		return false, fmt.Errorf("DPS ResourceGroupList: %w", err)
+	}
+	err = responseStatus("ResourceGroupList", response.GetStatus())
+	if err != nil {
+		return false, err
+	}
+	for _, group := range response.GetResourceGroups() {
+		if group.GetGroupName() == resourceGroup && group.GetExternalId() == externalID {
+			return false, nil
+		}
+	}
+	return false, createErr
+}
+
 // DeleteResourceGroup deletes a DPS resource group. An already-absent group is
 // considered successfully deleted.
 func (c *Client) DeleteResourceGroup(ctx context.Context, resourceGroup string) error {

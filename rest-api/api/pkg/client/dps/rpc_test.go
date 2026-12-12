@@ -34,6 +34,9 @@ type testDPSServer struct {
 	validationResult *dpsv1.ValidateAllocationResponse_AllocationValidationResult
 	createRequest    *dpsv1.ResourceGroupCreateRequest
 	createError      error
+	listGroups       []*dpsv1.ResourceGroupListAllResponse_ResourceGroupInfo
+	listError        error
+	listCalls        int
 	addRequest       *dpsv1.ResourceGroupAddResourcesRequest
 	updateRequest    *dpsv1.ResourceGroupUpdateResourcesRequest
 	removeRequest    *dpsv1.ResourceGroupRemoveResourcesRequest
@@ -82,6 +85,14 @@ func (s *testDPSServer) ResourceGroupCreate(_ context.Context, request *dpsv1.Re
 		return nil, s.createError
 	}
 	return &dpsv1.ResourceGroupCreateResponse{Status: s.okStatus()}, nil
+}
+
+func (s *testDPSServer) ResourceGroupList(context.Context, *dpsv1.ResourceGroupListAllRequest) (*dpsv1.ResourceGroupListAllResponse, error) {
+	s.listCalls++
+	if s.listError != nil {
+		return nil, s.listError
+	}
+	return &dpsv1.ResourceGroupListAllResponse{Status: &dpsv1.Status{Ok: true}, ResourceGroups: s.listGroups}, nil
 }
 
 func (s *testDPSServer) ResourceGroupDelete(_ context.Context, request *dpsv1.ResourceGroupDeleteRequest) (*dpsv1.ResourceGroupDeleteResponse, error) {
@@ -229,6 +240,88 @@ func TestClient_CreateResourceGroup(t *testing.T) {
 			assert.True(t, test.server.createRequest.GetDpmEnable())
 			assert.True(t, test.server.createRequest.GetPrsEnabled())
 			assert.True(t, test.server.createRequest.GetSharedGpuEnable())
+		})
+	}
+}
+
+func TestClient_EnsureResourceGroup(t *testing.T) {
+	collision := status.Error(codes.AlreadyExists, "resource group definition conflicts with existing state")
+	tests := []struct {
+		name              string
+		server            *testDPSServer
+		expectedCreated   bool
+		expectedError     string
+		expectedTarget    error
+		expectedListCalls int
+	}{
+		{
+			name:            "creates missing resource group without listing",
+			server:          &testDPSServer{},
+			expectedCreated: true,
+		},
+		{
+			name: "reuses resource group with matching name and external ID",
+			server: &testDPSServer{
+				createError: collision,
+				listGroups: []*dpsv1.ResourceGroupListAllResponse_ResourceGroupInfo{
+					{GroupName: "group-b", ExternalId: 7},
+					{GroupName: "group-a", ExternalId: 42},
+				},
+			},
+			expectedListCalls: 1,
+		},
+		{
+			name: "rejects name held by another external ID",
+			server: &testDPSServer{
+				createError: collision,
+				listGroups:  []*dpsv1.ResourceGroupListAllResponse_ResourceGroupInfo{{GroupName: "group-a", ExternalId: 7}},
+			},
+			expectedError:     "conflicts with existing state",
+			expectedTarget:    ErrResourceGroupAlreadyExists,
+			expectedListCalls: 1,
+		},
+		{
+			name: "rejects external ID held under another name",
+			server: &testDPSServer{
+				createError: collision,
+				listGroups:  []*dpsv1.ResourceGroupListAllResponse_ResourceGroupInfo{{GroupName: "group-b", ExternalId: 42}},
+			},
+			expectedError:     "conflicts with existing state",
+			expectedTarget:    ErrResourceGroupAlreadyExists,
+			expectedListCalls: 1,
+		},
+		{
+			name: "reports list failure without classifying it as a collision",
+			server: &testDPSServer{
+				createError: collision,
+				listError:   status.Error(codes.Unavailable, "DPS is restarting"),
+			},
+			expectedError:     "DPS ResourceGroupList",
+			expectedListCalls: 1,
+		},
+		{
+			name:          "reports create failure without listing",
+			server:        &testDPSServer{createError: status.Error(codes.Unavailable, "DPS is restarting")},
+			expectedError: "DPS ResourceGroupCreate",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := newTestClient(t, test.server)
+			created, err := client.EnsureResourceGroup(context.Background(), " group-a ", 42)
+			if test.expectedError != "" {
+				require.ErrorContains(t, err, test.expectedError)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, test.expectedTarget != nil, errors.Is(err, ErrResourceGroupAlreadyExists))
+			assert.Equal(t, test.expectedCreated, created)
+			assert.Equal(t, test.expectedListCalls, test.server.listCalls)
+
+			require.NotNil(t, test.server.createRequest)
+			assert.Equal(t, "group-a", test.server.createRequest.GetGroupName())
+			assert.EqualValues(t, 42, test.server.createRequest.GetExternalId())
 		})
 	}
 }

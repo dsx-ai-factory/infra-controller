@@ -2829,13 +2829,14 @@ impl ApiClient {
         version: String,
         metadata: Option<rpc::Metadata>,
         network_security_group_id: Option<String>,
+        default_nvlink_logical_partition_id: Option<carbide_uuid::nvlink::NvLinkLogicalPartitionId>,
     ) -> CarbideCliResult<rpc::Vpc> {
         let request = rpc::VpcUpdateRequest {
             id: Some(vpc_id),
             if_version_match: Some(version),
             metadata,
             network_security_group_id,
-            default_nvlink_logical_partition_id: None,
+            default_nvlink_logical_partition_id,
             routing_profile_overrides: None,
             power_resource_group: None,
         };

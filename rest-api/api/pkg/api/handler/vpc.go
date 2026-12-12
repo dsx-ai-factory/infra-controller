@@ -5,16 +5,13 @@ package handler
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/labstack/echo/v4"
 
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -23,7 +20,6 @@ import (
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 
 	"go.opentelemetry.io/otel/attribute"
-	temporalEnums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tp "go.temporal.io/sdk/temporal"
@@ -82,10 +78,6 @@ func NewCreateVPCHandler(dbSession *cdb.Session, tc temporalClient.Client, sc *s
 // @Router /v2/org/{org}/nico/vpc [post]
 func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("VPC", "Create", c)
-	// Prerequisites, the Site call and local completion share one response budget.
-	// This leaves time to send the response before the server's write deadline.
-	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
-	defer cancel()
 	if handlerSpan != nil {
 		defer handlerSpan.End()
 	}
@@ -368,38 +360,63 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to provision Tenant on Site", nil)
 	}
 
-	stc, err := cvh.scp.GetClientByID(site.ID)
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
-	}
-	if apiRequest.ID == nil {
-		apiRequest.ID = cutil.GetPtr(uuid.New())
-	}
 	dpsGroupCreated := false
 	if cvh.cfg.GetDPSEnabled() && apiRequest.PowerResourceGroup != nil {
 		if cvh.dps == nil {
 			return cutil.NewAPIErrorResponse(c, http.StatusServiceUnavailable, "DPS power provisioning is unavailable", nil)
 		}
-		externalID, derr := dpsclient.ExternalIDFromVPCID(apiRequest.ID.String())
+		if apiRequest.ID == nil {
+			apiRequest.ID = cutil.GetPtr(uuid.New())
+		}
+		externalID, derr := dpsclient.ExternalIDForVPCGroup(apiRequest.ID.String(), *apiRequest.PowerResourceGroup)
 		if derr != nil {
 			logger.Error().Err(derr).Str("vpcID", apiRequest.ID.String()).Msg("failed to derive DPS resource group ID")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to derive DPS resource group ID", nil)
 		}
-		derr = cvh.dps.CreateResourceGroup(ctx, *apiRequest.PowerResourceGroup, externalID)
+		// A group left by an earlier attempt for the same VPC ID and group name
+		// is reused, so a retry after an ambiguous create does not conflict with
+		// its own group.
+		created, derr := cvh.dps.EnsureResourceGroup(ctx, *apiRequest.PowerResourceGroup, externalID)
 		if derr != nil {
 			logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to create DPS resource group")
 			apiErr := powerResourceGroupAPIError(derr, "Failed to create DPS resource group")
 			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 		}
-		dpsGroupCreated = true
+		if !created {
+			// The DPS external ID is a 63-bit digest of the VPC ID and group
+			// name, so reuse the group only when no VPC references it.
+			_, groupUsers, derr := vpcDAO.GetAll(ctx, nil, cdbm.VpcFilterInput{PowerResourceGroup: apiRequest.PowerResourceGroup}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+			if derr != nil {
+				logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("db error checking for VPCs using DPS resource group")
+				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Vpc due to DB error", nil)
+			}
+			if groupUsers > 0 {
+				logger.Warn().Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("DPS resource group is already used by a VPC")
+				apiErr := powerResourceGroupAPIError(dpsclient.ErrResourceGroupAlreadyExists, "Failed to create DPS resource group")
+				return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+			}
+		}
+		dpsGroupCreated = created
 	}
 
-	// Save the caller's identity and intent before Core can create the VPC.
-	vpc, err := cdb.WithTxResult(ctx, cvh.dbSession, func(tx *cdb.Tx) (*cdbm.Vpc, error) {
-		created, derr := vpcDAO.Create(ctx, tx, cdbm.VpcCreateInput{
+	sdDAO := cdbm.NewStatusDetailDAO(cvh.dbSession)
+
+	var vpc *cdbm.Vpc
+	var ssd *cdbm.StatusDetail
+	var statusDetails []cdbm.StatusDetail
+
+	// timeoutResp signals a post-rollback handler so TerminateWorkflow runs
+	// after the DB transaction unwinds.
+	var timeoutResp func() error
+
+	// coreMayHoldVPC records that Core returned the VPC or that the outcome of
+	// a dispatched create is unknown, so a later failure must not delete the DPS
+	// resource group the VPC references.
+	coreMayHoldVPC := false
+
+	err = cdb.WithTx(ctx, cvh.dbSession, func(tx *cdb.Tx) error {
+		vpcInput := cdbm.VpcCreateInput{
 			ID:                        apiRequest.ID,
-			ControllerVpcID:           apiRequest.ID,
 			Name:                      apiRequest.Name,
 			Description:               apiRequest.Description,
 			Org:                       org,
@@ -410,148 +427,198 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			NetworkVirtualizationType: networkVirtualizationType,
 			SlaacEnabled:              slaacEnabled,
 			RoutingProfile:            routingProfile,
-			RoutingProfileOverrides:   apiRequest.RoutingProfileOverrides.ToDB(),
 			PowerResourceGroup:        apiRequest.PowerResourceGroup,
+			RoutingProfileOverrides:   apiRequest.RoutingProfileOverrides.ToDB(),
 			NVLinkLogicalPartitionID:  defaultNvllPartitionId,
 			Labels:                    labels,
-			Status:                    cdbm.VpcStatusPending,
+			Status:                    cdbm.VpcStatusProvisioning,
 			CreatedBy:                 *dbUser,
 			Vni:                       apiRequest.Vni,
-		})
+		}
+
+		createdVpc, derr := vpcDAO.Create(ctx, tx, vpcInput)
 		if derr != nil {
-			if (&cdb.PostgresErrorChecker{}).IsUniqueConstraintError(derr) {
-				return nil, cutil.NewAPIError(http.StatusConflict, "A VPC with specified ID already exists", validation.Errors{
+			if (&cdb.PostgresErrorChecker{}).IsUniqueConstraintError(derr) && apiRequest.ID != nil {
+				return cutil.NewAPIError(http.StatusConflict, "A VPC with specified ID already exists", validation.Errors{
 					"id": errors.New(apiRequest.ID.String()),
 				}).WithCause(derr)
 			}
-			logger.Error().Err(derr).Msg("failed to create VPC record")
-			return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to create VPC record", nil).WithCause(derr)
+			logger.Error().Err(derr).Msg("error creating VPC DB entry")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed creating new VPC record, DB error", nil)
 		}
-		_, derr = cdbm.NewStatusDetailDAO(cvh.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
-			EntityID: created.ID.String(),
-			Status:   cdbm.VpcStatusPending,
-			Message:  cutil.GetPtr("VPC creation is awaiting its original Site result"),
-		})
+
+		// Set ControllerVpcID to match the VPC ID.
+		uvpcInput := cdbm.VpcUpdateInput{
+			VpcID:           createdVpc.ID,
+			ControllerVpcID: cutil.GetPtr(createdVpc.ID),
+		}
+		updatedVpc, derr := vpcDAO.Update(ctx, tx, uvpcInput)
 		if derr != nil {
-			logger.Error().Err(derr).Msg("failed to save Pending VPC history")
-			return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to create VPC status detail", nil).WithCause(derr)
+			logger.Error().Err(derr).Msg("error creating VPC DB entry")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed updating new VPC record, DB error", nil)
 		}
-		return created, nil
+		vpc = updatedVpc
+
+		createdSsd, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: vpc.ID.String(), Status: cdbm.VpcStatusProvisioning, Message: cutil.GetPtr("VPC provisioning has been initiated on Site")})
+		if derr != nil {
+			logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for VPC", nil)
+		}
+		if createdSsd == nil {
+			logger.Error().Msg("Status Detail DB entry not returned from Create")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to get new Status Detail for VPC", nil)
+		}
+		ssd = createdSsd
+
+		stc, clientErr := cvh.scp.GetClientByID(vpc.SiteID)
+		if clientErr != nil {
+			logger.Error().Err(clientErr).Msg("failed to retrieve Temporal client for Site")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
+		}
+
+		createVpcRequest := apiRequest.ToProto(vpc)
+
+		workflowOptions := temporalClient.StartWorkflowOptions{
+			ID:                       "vpc-create-" + vpc.ID.String(),
+			TaskQueue:                queue.SiteTaskQueue,
+			WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
+			// A run for this VPC ID that is still active belongs to an earlier
+			// request. Fail the start instead of adopting that run's result.
+			WorkflowExecutionErrorWhenAlreadyStarted: true,
+		}
+
+		logger.Info().Msg("triggering VPC create workflow")
+
+		wfCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+		defer cancel()
+
+		we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "CreateVPCV2", createVpcRequest)
+		if wferr != nil {
+			var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+			if errors.As(wferr, &alreadyStarted) {
+				logger.Warn().Err(wferr).Msg("an earlier create workflow for the VPC is still running")
+				return cutil.NewAPIError(http.StatusConflict, "A create request for the VPC with specified ID is still in progress", validation.Errors{
+					"id": errors.New(vpc.ID.String()),
+				})
+			}
+			// The Site can have accepted the workflow before the start failed.
+			coreMayHoldVPC = true
+			logger.Error().Err(wferr).Msg("failed to synchronously start Temporal workflow to create VPC")
+			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed start sync workflow to create VPC on Site: %s", wferr), nil)
+		}
+
+		wid := we.GetID()
+		logger.Info().Str("Workflow ID", wid).Msg("executed synchronous create VPC workflow")
+
+		controllerVpc := &corev1.Vpc{}
+		wferr = we.Get(wfCtx, controllerVpc)
+		if wferr != nil {
+			var timeoutErr *tp.TimeoutError
+			if errors.As(wferr, &timeoutErr) || errors.Is(wferr, context.DeadlineExceeded) || wfCtx.Err() != nil {
+				logger.Error().Err(wferr).Msg("failed to create VPC, timeout occurred executing workflow on Site.")
+				timeoutCause := wferr
+				timeoutResp = func() error {
+					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "VPC", "CreateVPCV2")
+				}
+				return cutil.NewAPIError(http.StatusInternalServerError, "VPC create workflow timed out", nil)
+			}
+
+			code, unwrapped := common.UnwrapWorkflowError(wferr)
+			// Only a Core rejection proves that Core did not create the VPC.
+			// An unclassified, unavailable or deadline-exceeded result leaves
+			// that outcome unknown.
+			coreMayHoldVPC = code == http.StatusInternalServerError || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
+			logger.Error().Err(unwrapped).Msg("failed to synchronously execute Temporal workflow to create VPC")
+			return cutil.NewAPIError(code, fmt.Sprintf("Failed to execute sync workflow to create VPC on Site: %s", unwrapped), nil)
+		}
+		coreMayHoldVPC = true
+
+		statusDetails = []cdbm.StatusDetail{*ssd}
+		controllerVpcModel := &cdbm.Vpc{}
+		controllerVpcModel.FromProto(controllerVpc)
+		if controllerVpcModel.RoutingProfile != nil {
+			updatedVpc, derr := vpcDAO.Update(ctx, tx, cdbm.VpcUpdateInput{
+				VpcID:          vpc.ID,
+				RoutingProfile: controllerVpcModel.RoutingProfile,
+			})
+			if derr != nil {
+				logger.Error().Err(derr).Msg("error persisting Core-resolved VPC routing profile")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to persist Core-resolved VPC routing profile", nil)
+			}
+			vpc = updatedVpc
+		}
+
+		activeVni := controllerVpcModel.ActiveVni
+		effectiveRoutingProfile := controllerVpcModel.EffectiveRoutingProfile
+		if activeVni != nil || effectiveRoutingProfile != nil {
+			uvpcInput := cdbm.VpcUpdateInput{
+				VpcID:                   vpc.ID,
+				ActiveVni:               activeVni,
+				EffectiveRoutingProfile: effectiveRoutingProfile,
+			}
+			if activeVni != nil {
+				uvpcInput.Status = cutil.GetPtr(cdbm.VpcStatusReady)
+			}
+			updatedVpc, derr := vpcDAO.Update(ctx, tx, uvpcInput)
+			if derr != nil {
+				logger.Error().Err(derr).Msg("error persisting controller-reported VPC VNI and effective routing profile")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to persist controller-reported VPC state", nil)
+			}
+			vpc = updatedVpc
+
+			if activeVni != nil {
+				readySsd, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{
+					EntityID: vpc.ID.String(),
+					Status:   cdbm.VpcStatusReady,
+					Message:  cutil.GetPtr("VPC is ready for use"),
+				})
+				if derr != nil {
+					logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for VPC", nil)
+				}
+				if readySsd == nil {
+					logger.Error().Msg("Status Detail DB entry not returned from Create")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to get new Status Detail for VPC", nil)
+				}
+				statusDetails = append(statusDetails, *readySsd)
+			}
+		}
+
+		logger.Info().Str("Workflow ID", wid).Msg("completed synchronous create VPC workflow")
+		return nil
 	})
 	if err != nil {
-		// This request has not submitted a VPC creation workflow.
-		// A constraint rejection or an already-rolled-back transaction proves
-		// this save did not commit. A lost reply or context error alone does not.
-		var pgErr *pgconn.PgError
-		commitRejected := errors.Is(err, cdb.ErrTransactionCommit) && (errors.Is(err, sql.ErrTxDone) || (errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "23")))
-		if errors.Is(err, cdb.ErrTransactionCommit) && !commitRejected {
-			logger.Error().Err(err).Str("vpcID", apiRequest.ID.String()).Interface("powerResourceGroup", apiRequest.PowerResourceGroup).Msg("VPC persistence is unconfirmed; retaining DPS dependency")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to confirm persistence of VPC %s; inspect the original ID before creating another request", apiRequest.ID), nil)
-		}
 		var apiErr *cutil.APIError
-		conflict := errors.As(err, &apiErr) && apiErr.Code == http.StatusConflict
-		if dpsGroupCreated {
-			// Cleanup has its own short budget after the caller stops waiting.
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), cutil.WorkflowContextNewAfterTimeout)
-			defer cancelCleanup()
-			cleanup := true
-			if conflict || commitRejected {
-				winners, _, readErr := vpcDAO.GetAll(cleanupCtx, nil, cdbm.VpcFilterInput{VpcIDs: []uuid.UUID{*apiRequest.ID}, IncludeDeleted: true}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
-				if readErr != nil || (conflict && len(winners) != 1) {
-					logger.Error().Err(readErr).Str("vpcID", apiRequest.ID.String()).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("cannot establish DPS group ownership after failed VPC persistence; retaining group")
-					cleanup = false
-				} else if len(winners) != 0 {
-					cleanup = winners[0].PowerResourceGroup == nil || *winners[0].PowerResourceGroup != *apiRequest.PowerResourceGroup
-				}
-			}
-			if cleanup {
-				cleanupErr := cvh.dps.DeleteResourceGroup(cleanupCtx, *apiRequest.PowerResourceGroup)
+		if !errors.As(err, &apiErr) || timeoutResp == nil {
+			// Delete the DPS resource group this request created unless Core
+			// holds or may hold the VPC. VPC inventory then restores any Core
+			// VPC along with its group, while EnsureResourceGroup lets a
+			// same-ID retry reuse it.
+			if dpsGroupCreated && !coreMayHoldVPC {
+				cleanupCtx := context.WithoutCancel(ctx)
+				// A concurrent request for the same VPC ID can have reused this
+				// group and saved its VPC first, so keep a group a VPC references.
+				_, groupUsers, cleanupErr := vpcDAO.GetAll(cleanupCtx, nil, cdbm.VpcFilterInput{PowerResourceGroup: apiRequest.PowerResourceGroup}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
 				if cleanupErr != nil {
-					logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group before VPC dispatch; external reconciliation is required")
+					logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("db error checking for VPCs using DPS resource group, retaining it")
+				}
+				if cleanupErr == nil && groupUsers == 0 {
+					cleanupErr = cvh.dps.DeleteResourceGroup(cleanupCtx, *apiRequest.PowerResourceGroup)
+					if cleanupErr != nil {
+						logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group after VPC creation failure")
+					}
 				}
 			}
+			return common.HandleTxError(c, logger, err, "Failed to create VPC due to DB transaction error")
 		}
-		return common.HandleTxError(c, logger, err, fmt.Sprintf("Failed to create VPC record %s", apiRequest.ID))
+	}
+	if timeoutResp != nil {
+		// Core may have committed the VPC before the wait timed out, so keep any
+		// newly created DPS resource group rather than deleting a live VPC's group.
+		return timeoutResp()
 	}
 
-	// Only the successful INSERT owner starts this execution. Inventory recovers a lost reply.
-	workflowOptions := temporalClient.StartWorkflowOptions{
-		ID:                                       "vpc-create-" + vpc.ID.String(),
-		TaskQueue:                                queue.SiteTaskQueue,
-		WorkflowExecutionTimeout:                 cutil.WorkflowExecutionTimeout,
-		WorkflowIDReusePolicy:                    temporalEnums.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-		WorkflowIDConflictPolicy:                 temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
-		WorkflowExecutionErrorWhenAlreadyStarted: true,
-	}
-	wfCtx := ctx
-	if wfCtx.Err() != nil {
-		// ExecuteWorkflow has not been called, so this process can prove non-dispatch.
-		decisionCtx, cancelDecision := context.WithTimeout(context.WithoutCancel(ctx), cutil.WorkflowContextNewAfterTimeout)
-		defer cancelDecision()
-		decision, decisionErr := vpcDAO.RejectCreation(decisionCtx, vpc.ID)
-		if decisionErr != nil {
-			logger.Error().Err(decisionErr).Msg("failed to record that VPC creation was not dispatched")
-			return cutil.NewAPIErrorResponse(c, http.StatusGatewayTimeout, fmt.Sprintf("VPC creation was not dispatched; inspect VPC %s to confirm its state because its failure could not be saved", vpc.ID), nil)
-		}
-		return cutil.NewAPIErrorResponse(c, http.StatusGatewayTimeout, fmt.Sprintf("VPC creation was not dispatched; VPC %s is %s", vpc.ID, decision.Status), nil)
-	}
-	we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "CreateVPCV2", apiRequest.ToProto(vpc))
-	if wferr != nil {
-		logger.Error().Err(wferr).Msg("failed to start original VPC creation workflow; retaining Pending record")
-		code := http.StatusInternalServerError
-		var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
-		var startDeadline *serviceerror.DeadlineExceeded
-		if errors.As(wferr, &alreadyStarted) {
-			code = http.StatusConflict
-		} else if wfCtx.Err() != nil || errors.As(wferr, &startDeadline) {
-			code = http.StatusGatewayTimeout
-		}
-		return cutil.NewAPIErrorResponse(c, code, fmt.Sprintf("Failed to start VPC creation workflow; inspect VPC %s to confirm its state", vpc.ID), nil)
-	}
-	controllerVpc := &corev1.Vpc{}
-	wferr = we.Get(wfCtx, controllerVpc)
-	if wferr != nil {
-		logger.Error().Err(wferr).Msg("VPC creation result is unconfirmed; retaining Pending record and dependencies")
-		var timeoutErr *tp.TimeoutError
-		if wfCtx.Err() != nil || errors.As(wferr, &timeoutErr) {
-			return cutil.NewAPIErrorResponse(c, http.StatusGatewayTimeout, fmt.Sprintf("VPC creation workflow timed out; inspect VPC %s to confirm its state", vpc.ID), nil)
-		}
-		code, unwrapped := common.UnwrapWorkflowError(wferr)
-		return cutil.NewAPIErrorResponse(c, code, fmt.Sprintf("%s; inspect VPC %s to confirm its state", unwrapped, vpc.ID), nil)
-	}
-	creationID := vpc.ID
-	vpc, err = vpcDAO.CompleteCreation(wfCtx, creationID, controllerVpc)
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to complete saved VPC creation")
-		if wfCtx.Err() != nil {
-			return cutil.NewAPIErrorResponse(c, http.StatusGatewayTimeout, fmt.Sprintf("VPC creation completion is unconfirmed after timeout; inspect VPC %s", creationID), nil)
-		}
-		if errors.Is(err, cdbm.ErrVpcCreationRejected) {
-			return cutil.NewAPIErrorResponse(c, http.StatusConflict, fmt.Sprintf("VPC creation was cancelled; inspect VPC %s to confirm its state", creationID), nil)
-		}
-		if errors.Is(err, cdbm.ErrVpcCreationConflict) {
-			return cutil.NewAPIErrorResponse(c, http.StatusConflict, fmt.Sprintf("Core VPC does not match the saved creation inputs; inspect VPC %s to confirm its state", creationID), nil)
-		}
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to complete VPC creation; inspect VPC %s to confirm its state", creationID), nil)
-	}
-	// Creation is already committed. Read the response and its history from one
-	// snapshot so concurrent deletion cannot mix Ready with Deleting history.
-	apiVpc, err := cdb.WithTxResultOpts(wfCtx, cvh.dbSession, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(tx *cdb.Tx) (model.APIVpc, error) {
-		current, err := vpcDAO.GetByID(wfCtx, tx, creationID, nil)
-		if err != nil {
-			return model.APIVpc{}, err
-		}
-		statusDetails, _, err := cdbm.NewStatusDetailDAO(cvh.dbSession).GetAll(wfCtx, tx,
-			cdbm.StatusDetailFilterInput{EntityIDs: []string{creationID.String()}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit), OrderBy: &cdbp.OrderBy{Field: "created", Order: cdbp.OrderAscending}})
-		if err != nil {
-			return model.APIVpc{}, err
-		}
-		return model.NewAPIVpc(*current, statusDetails, tenantCanViewEffectiveRoutingProfile), nil
-	})
-	if err != nil {
-		logger.Error().Err(err).Str("vpcID", creationID.String()).Msg("VPC creation completed; status history is unavailable for this response")
-		apiVpc = model.NewAPIVpc(*vpc, nil, tenantCanViewEffectiveRoutingProfile)
-	}
+	apiVpc := model.NewAPIVpc(*vpc, statusDetails, tenantCanViewEffectiveRoutingProfile)
 
 	logger.Info().Msg("finishing API handler")
 
@@ -668,12 +735,6 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 	// Check that VPC belongs to the Tenant
 	if vpc.TenantID != tenant.ID {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "VPC does not belong to current Tenant", nil)
-	}
-	if vpc.Status == cdbm.VpcStatusPending {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation is pending; its original inputs cannot be changed", nil)
-	}
-	if vpc.CreationRejectedAt != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation has stopped; delete the saved request instead", nil)
 	}
 
 	// TargetedInstanceCreation supplies both policies, but keep write authorization
@@ -799,7 +860,7 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 			}
 
 			for _, nvlIfc := range nvlIfcs {
-				if nvlIfc.NVLinkLogicalPartitionID == *vpc.NVLinkLogicalPartitionID {
+				if vpc.NVLinkLogicalPartitionID != nil && nvlIfc.NVLinkLogicalPartitionID == *vpc.NVLinkLogicalPartitionID {
 					logger.Error().Msg("Existing default NVLink Logical Partition is already being used by an Instance from the VPC")
 					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Existing default NVLink Logical Partition is already being used by an Instance from the VPC", nil)
 				}
@@ -891,6 +952,12 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 				}
 				assignments := make([]powerutil.MachinePowerAssignment, 0, len(instances))
 				for _, instance := range instances {
+					// The filter also matches Instances that only attach a
+					// secondary Interface to this VPC. Their Machines stay in
+					// the power resource group of their own VPC.
+					if instance.VpcID != vpc.ID {
+						continue
+					}
 					if instance.MachineID == nil {
 						return cutil.NewAPIError(http.StatusConflict, "Cannot change the power resource group while a VPC instance has no machine", nil)
 					}
@@ -900,7 +967,9 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 					}
 					assignments = append(assignments, assignment)
 				}
-				externalID, derr := dpsclient.ExternalIDFromVPCID(vpc.ID.String())
+				// The external ID covers the group name, so the replacement group
+				// does not collide in DPS with the group it replaces.
+				externalID, derr := dpsclient.ExternalIDForVPCGroup(vpc.ID.String(), dpsNewGroup)
 				if derr != nil {
 					logger.Error().Err(derr).Str("vpcID", vpc.ID.String()).Msg("failed to derive DPS resource group ID")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to derive DPS resource group ID", nil)
@@ -1186,12 +1255,6 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 	// Check that VPC belongs to the Tenant
 	if vpc.TenantID != tenant.ID {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "VPC does not belong to current Tenant", nil)
-	}
-	if vpc.Status == cdbm.VpcStatusPending {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation is pending; its original inputs cannot be changed", nil)
-	}
-	if vpc.CreationRejectedAt != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation has stopped; delete the saved request instead", nil)
 	}
 
 	// Validate request attributes
@@ -1794,9 +1857,6 @@ func (gavh GetAllVPCHandler) Handle(c echo.Context) error {
 
 // ~~~~~ Delete Handler ~~~~~ //
 
-// vpcDeletionCommitReserve leaves time to save a confirmed Site deletion locally.
-const vpcDeletionCommitReserve = 2 * time.Second
-
 // DeleteVPCHandler is the API Handler for deleting a VPC
 type DeleteVPCHandler struct {
 	dbSession *cdb.Session
@@ -1830,15 +1890,6 @@ func NewDeleteVPCHandler(dbSession *cdb.Session, tc temporalClient.Client, scp *
 // @Router /v2/org/{org}/nico/vpc/{id} [delete]
 func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("VPC", "Delete", c)
-	// Settling Pending creation and deleting a committed VPC must fit in one
-	// response budget, even when both operations need a Site call.
-	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
-	defer cancel()
-	// Both Site calls share an earlier deadline. The transaction retains the
-	// response budget, including any shorter deadline supplied by the caller.
-	deadline, _ := ctx.Deadline()
-	siteCtx, cancelSite := context.WithDeadline(ctx, deadline.Add(-vpcDeletionCommitReserve))
-	defer cancelSite()
 	if handlerSpan != nil {
 		defer handlerSpan.End()
 	}
@@ -1906,56 +1957,9 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 	}
 
 	// Verify if site is ready
-	if vpc.CreationRejectedAt == nil && vpc.Site.Status != cdbm.SiteStatusRegistered {
+	if vpc.Site.Status != cdbm.SiteStatusRegistered {
 		logger.Warn().Str("Site ID", vpc.SiteID.String()).Msg("Site associated with VPC must be in Registered state in order to proceed")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site associated with VPC must be in Registered state in order to proceed", nil)
-	}
-
-	var stc temporalClient.Client
-	// Core settles an unfinished create before REST releases any dependencies.
-	// It either returns the committed VPC or confirms cancellation and cleanup,
-	// including when the original request never reached Core.
-	if vpc.Status == cdbm.VpcStatusPending && vpc.CreationRejectedAt == nil {
-		var clientErr error
-		stc, clientErr = dvh.scp.GetClientByID(vpc.SiteID)
-		if clientErr != nil {
-			logger.Error().Err(clientErr).Msg("failed to retrieve Site client to cancel VPC creation")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
-		}
-		var result corev1.CancelVpcCreationResponse
-		apiErr := common.ExecuteCoreGRPC(siteCtx, stc, corev1.Forge_CancelVpcCreation_FullMethodName,
-			&corev1.CancelVpcCreationRequest{
-				Id: &corev1.VpcId{Value: vpc.GetSiteID().String()}, TenantOrganizationId: vpc.Org,
-			}, &result, "")
-		if apiErr != nil {
-			logger.Warn().Err(apiErr.Diagnosis()).Msg("Core has not settled VPC creation; deletion is blocked")
-			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
-		}
-		if result.GetCreatedVpc() == nil && result.GetCancelled() == nil {
-			logger.Error().Msg("Core cancellation reply has no result; retaining Pending creation")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Core did not confirm VPC creation or cancellation", nil)
-		}
-		if result.GetCreatedVpc() != nil {
-			completed, completeErr := vpcDAO.CompleteCreation(ctx, vpc.ID, result.GetCreatedVpc())
-			if completeErr != nil {
-				logger.Error().Err(completeErr).Msg("failed to complete VPC before deletion")
-				if errors.Is(completeErr, cdbm.ErrVpcCreationConflict) {
-					return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Core VPC does not match the saved creation inputs; deletion is blocked", nil)
-				}
-				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to complete VPC creation before deletion", nil)
-			}
-			vpc = completed
-		} else {
-			cancelled, cancelErr := vpcDAO.RejectCreation(ctx, vpc.ID)
-			if cancelErr != nil {
-				if errors.Is(cancelErr, cdb.ErrDoesNotExist) {
-					return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find VPC with specified ID", nil)
-				}
-				logger.Error().Err(cancelErr).Msg("failed to save confirmed VPC creation cancellation")
-				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to save VPC creation cancellation", nil)
-			}
-			vpc = cancelled
-		}
 	}
 
 	// Check if VPC has any resources subnet attached
@@ -1991,37 +1995,6 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 	}
 	if len(instances) > 0 {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Cannot delete VPC, one or more instances for this VPC", nil)
-	}
-
-	if vpc.CreationRejectedAt != nil {
-		// Creation has stopped and its allocation cleanup is confirmed, or this
-		// request was never sent. No Core deletion is needed for this local row.
-		deleted, deleteErr := vpcDAO.DeleteRejectedCreation(ctx, vpc.ID)
-		if deleteErr != nil {
-			logger.Error().Err(deleteErr).Msg("failed to delete rejected VPC request")
-			if vpc.PowerResourceGroup != nil {
-				logger.Error().Str("vpcID", vpc.ID.String()).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("Local VPC deletion is unconfirmed; DPS dependency may require reconciliation")
-			}
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to delete rejected VPC request", nil)
-		}
-		if !deleted {
-			return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
-		}
-		// The committed local deletion elects one cleanup caller. Failures leave the
-		// retained group reference for reconciliation, rather than retrying a reused name.
-		if vpc.PowerResourceGroup != nil {
-			if !dvh.cfg.GetDPSEnabled() || dvh.dps == nil {
-				logger.Error().Str("vpcID", vpc.ID.String()).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS power provisioning is unavailable; external reconciliation is required")
-			} else {
-				cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), cutil.WorkflowContextNewAfterTimeout)
-				defer cancelCleanup()
-				cleanupErr := dvh.dps.DeleteResourceGroup(cleanupCtx, *vpc.PowerResourceGroup)
-				if cleanupErr != nil {
-					logger.Error().Err(cleanupErr).Str("vpcID", vpc.ID.String()).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("failed to clean up rejected VPC resource group; external reconciliation is required")
-				}
-			}
-		}
-		return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
 	}
 
 	sdDAO := cdbm.NewStatusDetailDAO(dvh.dbSession)
@@ -2071,13 +2044,10 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 		}
 
 		// Get the temporal client for the site we are working with.
-		if stc == nil {
-			var clientErr error
-			stc, clientErr = dvh.scp.GetClientByID(vpc.SiteID)
-			if clientErr != nil {
-				logger.Error().Err(clientErr).Msg("failed to retrieve Temporal client for Site")
-				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
-			}
+		stc, derr := dvh.scp.GetClientByID(vpc.SiteID)
+		if derr != nil {
+			logger.Error().Err(derr).Msg("failed to retrieve Temporal client for Site")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 		}
 
 		deleteVpcRequest := &corev1.VpcDeletionRequest{
@@ -2092,13 +2062,11 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 
 		logger.Info().Msg("triggering VPC delete workflow")
 
-		// Keep the same Site deadline after settling a Pending creation.
-		wfCtx := siteCtx
+		// Add context deadlines
+		wfCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+		defer cancel()
 
 		// Trigger Site workflow
-		if wfCtx.Err() != nil {
-			return cutil.NewAPIError(http.StatusGatewayTimeout, "VPC deletion has not started; retry deletion of the same VPC", nil)
-		}
 		we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "DeleteVPCV2", deleteVpcRequest)
 		if wferr != nil {
 			logger.Error().Err(wferr).Msg("failed to synchronously start Temporal workflow to delete VPC")
@@ -2152,7 +2120,7 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 	if timeoutResp != nil {
 		return timeoutResp()
 	}
-	if vpc.CreationRejectedAt == nil && dvh.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil && dvh.dps != nil {
+	if dvh.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil && dvh.dps != nil {
 		cleanupErr := dvh.dps.DeleteResourceGroup(context.WithoutCancel(ctx), *vpc.PowerResourceGroup)
 		if cleanupErr != nil {
 			logger.Error().Err(cleanupErr).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("failed to delete DPS resource group; external reconciliation is required")
