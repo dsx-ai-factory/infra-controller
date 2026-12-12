@@ -13,6 +13,9 @@ DHCPv6 gets its NTP addresses from `nico-dhcp.dhcp.v6NtpServers`.
 A site-local recursive resolver (Unbound or equivalent) running on your site
 controller is the recommended approach.
 
+PXE service discovery can use your own DNS name and an existing site resolver instead of Unbound;
+refer to [Configure the PXE Service URL](../provisioning/ipxe-script-variables.md#configure-the-pxe-service-url).
+
 Stock DPU-agent images query `carbide-pxe.forge`, `carbide-ntp.forge`, and
 `socks.forge`, and connect to the API at `carbide-api.forge` by default. The
 rebranded `nico-pxe.nico`, `socks.nico`, and `nico-api.nico` names apply only
@@ -83,15 +86,15 @@ Serves dynamic per-machine iPXE boot scripts, cloud-init payloads, boot artifact
 
 **Consumers:**
 
-- `nico-agent` (DPU agent) - stock images resolve `carbide-pxe.forge` at startup; images rebuilt with the rebranded name resolve `nico-pxe.nico`. The agent's DHCP server advertises the resolved addresses to hosts as the PXE / UEFI HTTP boot server
+- `nico-agent` (DPU agent) - stock images resolve `carbide-pxe.forge` at startup; images rebuilt with the rebranded name resolve `nico-pxe.nico`. The resolved IPv4 address supplies numeric `next-server` and the fallback HTTP boot URL.
 - iPXE clients during initial machine network boot
 
-**Configurability:** The stock DPU agent resolves `carbide-pxe.forge` directly
-via DNS (`crates/agent/src/util.rs`). **This lookup is not overridable via
-config in the compiled agent.** The PXE service accepts a `CARBIDE_PXE_URL`
-environment variable to override the URL it advertises to clients; the default
-is `http://carbide-pxe.forge`. That setting does not change the agent's DNS
-lookup.
+**Configurability:** Set `nico_pxe_service_url` in `nico-api` and the matching `nico-dhcp` setting to select
+the endpoint for PXE boot, cloud-init, CA, and APT requests. Numeric `next-server` still uses the
+provisioning IPv4 address. Refer to [Configure the PXE Service URL](../provisioning/ipxe-script-variables.md#configure-the-pxe-service-url).
+
+The stock DPU agent still resolves `carbide-pxe.forge` directly through DNS
+(`crates/agent/src/util.rs`). None of these settings changes that lookup.
 
 > **Warning:** `carbide-pxe.forge` is hardcoded in the stock `nico-agent`
 > binary. That exact DNS record must resolve correctly on the OOB network;
@@ -152,7 +155,9 @@ The two implementations select their URLs as follows:
   It requires that implementation in the full Scout image, not only in
   `scout.efi`. Both selectors keep the text after the last `newrootfs=` on the
   command line, up to the next space. Do not include that literal marker in
-  the URL's path or query.
+  the URL's path or query. A separate PXE service endpoint does not need a
+  matching Scout image or `Last-Modified` value when this checker uses the
+  selected rootfs URL.
 - An update checker that selects `pxe_uri=` appends
   `/public/blobs/internal/<architecture>/scout.squashfs` to the parsed base URL.
   Its parser discards any text from a second `=` onward. For example,
@@ -248,14 +253,14 @@ family and select among them.
 **Protocol:** DNS  
 **In-cluster service:** `nico-unbound` in the `nico-system` namespace
 
-The site-local recursive DNS resolver. DPU agents and managed hosts use this resolver for all DNS lookups, including resolution of other `.nico` names. The resolver address is distributed to clients via DHCP option 6.
+The optional site-local recursive DNS resolver in the reference deployment. DPU agents and managed hosts use the resolver distributed through DHCP option 6. You can configure an existing site resolver instead.
 
 **Consumers:**
 
 - DPU agents - all DNS resolution during provisioning and normal operation
 - Managed host operating systems - configured as the primary name server via DHCP
 
-**Configurability:** The resolver address is not compiled into binaries; it is distributed to clients via DHCP and can be changed by updating the DHCP server configuration. The service records must be loaded into Unbound (see [DNS Configuration](#dns-configuration) below) for all other hostnames in this document to resolve correctly.
+**Configurability:** Change the resolver address in the DHCP server configuration. The selected resolver must resolve every required service hostname. If you use Unbound, refer to [DNS Configuration](#dns-configuration) for its local records.
 
 ---
 
@@ -316,6 +321,9 @@ rebuilt with the rebranded name use `socks.nico` instead.
 
 This section describes how DNS queries flow from the two client types that consume the service zones: DPU agents (during DPU provisioning and steady-state operation) and managed hosts that have been ingested but not yet allocated to a tenant.
 
+The examples use Unbound. An existing site resolver can provide the same
+resolution paths when DHCP advertises its address.
+
 ### DPU Agents
 
 The DPU agent (`nico-agent`) issues DNS queries at startup and periodically thereafter - for fetching FMDS configuration, pulling boot artifacts from the PXE service, reaching NTP, exporting telemetry to the OTel receiver, and dialing the SOCKS proxy used by extension-service pods.
@@ -323,8 +331,8 @@ The DPU agent (`nico-agent`) issues DNS queries at startup and periodically ther
 How it finds its resolver:
 
 - The DPU's network interface receives an IP and DHCP options from `nico-dhcp` (the Kea + nico hook combination).
-- DHCP option 6 (Domain Name Server) is set to the `unbound.nico` VIP. This value comes from the Kea hook parameter `nico-nameserver`.
-- The DPU agent uses this as its sole resolver. The agent has no compiled-in resolver address; changing the resolver is a DHCP-side configuration change.
+- DHCP option 6 (Domain Name Server) supplies the configured resolver addresses, such as the `unbound.nico` VIP. These come from the `nico-dhcp` hook parameter `carbide-nameservers`.
+- The DPU agent uses the system resolver configuration. Changing the advertised resolver is a DHCP configuration change.
 
 What it resolves:
 
@@ -346,7 +354,7 @@ A managed host that has been ingested but not yet allocated to a tenant remains 
 
 What it resolves:
 
-- The same service endpoints as DPU agents - for example, the PXE hostname in the URLs the PXE service advertises (`carbide-pxe.forge` unless `CARBIDE_PXE_URL` overrides it) for cloud-init userdata and the internal APT repository, the NTP hostname compiled into the deployed agent for time synchronisation, and the API URL from the same boot scripts (`carbide-api.forge` unless `CARBIDE_API_URL` overrides it) for any in-band tooling that targets the NICo API.
+- The PXE hostnames selected by [Configure the PXE Service URL](../provisioning/ipxe-script-variables.md#configure-the-pxe-service-url) for cloud-init user data, boot artifacts, and the internal APT repository, the NTP hostname compiled into the deployed agent for time synchronisation, and the API URL from the same boot scripts (`carbide-api.forge` unless `external_api_url` or `CARBIDE_API_URL` overrides it).
 - The host's own hostname and other site-zone records, through the same delegation or forward-zone path that DPU agents use.
 - External names, through Unbound's upstream forwarder.
 
@@ -367,7 +375,7 @@ For both client types:
 | Hostname | Hardcoded in | Configurable at deploy time? |
 |---|---|---|
 | `carbide-api.forge` (default) / `nico-api.nico` (rebranded image) | Default value only (`crates/host-support/src/agent_config.rs`, `crates/fmds/src/cfg.rs`, `crates/pxe/src/config.rs`) | **Partly** - no `NICO_API_URL` setting exists. The PXE service reads `CARBIDE_API_URL` and FMDS takes `--forge-api`. Stock DPU agents use the default unless the interface is on the static-assignments segment and `external_api_url` is set |
-| `carbide-pxe.forge` (stock) / `nico-pxe.nico` (rebranded image) | Compiled into `nico-agent` (`crates/agent/src/util.rs`) | **No** - requires rebuilding `nico-agent`. `CARBIDE_PXE_URL` changes only the URLs the PXE service advertises |
+| `carbide-pxe.forge` (stock) / `nico-pxe.nico` (rebranded image) | Startup lookup compiled into `nico-agent` (`crates/agent/src/util.rs`) | **Partly** - the agent lookup stays fixed. `nico_pxe_service_url` and the matching `nico-dhcp` setting select the boot/service endpoint; refer to [Configure the PXE Service URL](../provisioning/ipxe-script-variables.md#configure-the-pxe-service-url). |
 | `carbide-static-pxe.forge` (stock fallback) | Embedded fallback in Scout's loader and update checker | **Yes, at boot.** Refer to [Scout Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server) for full-image and update URL selection. |
 | `carbide-ntp.forge` | Compiled into `nico-agent` (`crates/agent/src/util.rs`) | **No** - requires changing the source and rebuilding `nico-agent` |
 | `unbound.nico` | Not compiled into binaries; distributed via DHCP option 6 | **Yes** - update DHCP server configuration |
@@ -392,9 +400,9 @@ Deployment after changing `unbound.localData`.
 
 ### Using Other DNS Providers
 
-Any DNS server that can serve authoritative responses for the required `.nico`
-and `.forge` names on your OOB management network is supported. Create A
-records for each applicable hostname. For NTP, use an A record for the
+Use a DNS provider that resolves the required service names on your OOB
+management network. Create A records for each applicable hostname, including
+your configured PXE hostname. For NTP, use an A record for the
 DPU-local IPv4 fallback and an AAAA record for the DPU-local IPv6 fallback,
 for each family in use. Point them at reachable site NTP addresses or bundled
 NTP VIPs, using the exact hostname queried by the deployed agent.
@@ -409,7 +417,12 @@ NTP VIPs, using the exact hostname queried by the deployed agent.
 
 After configuring DNS, verify the required records from a host or DPU on the
 OOB management network. The DNS and HTTP examples below assume stock agents
-and that your deployment publishes the listed records. The loop checks
+and that your deployment publishes the listed records through Unbound. With
+another resolver, use its address in place of `<UNBOUND_VIP>` and omit the
+unused `unbound.nico` record. When a PXE service URL is configured, also check that the configured URL
+resolves and serves PXE requests (refer to
+[Configure the PXE Service URL](../provisioning/ipxe-script-variables.md#configure-the-pxe-service-url)).
+The loop checks
 `carbide-static-pxe.forge`, Scout's stock fallback. If Scout's effective
 full-image or update URL names a different host, check that hostname too.
 Also check the hostname in Scout's `pxe_uri=` bootstrap-CA URL. When that
@@ -475,7 +488,7 @@ curl -sf --max-time 5 http://carbide-pxe.forge/metrics -o /dev/null && echo "nic
 # NTP
 ntpdate -q carbide-ntp.forge
 
-# DNS resolver (should return a result for an external name)
+# DNS resolver (replace unbound.nico with your resolver's address if using another implementation)
 dig +short +timeout=3 example.com @unbound.nico
 
 # OTEL receiver (TLS handshake)
